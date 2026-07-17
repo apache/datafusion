@@ -15,6 +15,7 @@ use futures::stream::StreamExt;
 
 use super::AggregateExec;
 use super::aggregate_hash_table::{ClusteredAggregateTable, PartialMarker};
+use super::restore_group_key_stream;
 use crate::aggregates::AggregateMode;
 use crate::aggregates::order::{GroupClustering, GroupClusteringMode};
 use crate::metrics::{BaselineMetrics, MetricBuilder, SpillMetrics};
@@ -269,6 +270,7 @@ impl ClusteredPartialAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
+        let batch_size = context.batch_size;
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -285,7 +287,8 @@ impl ClusteredPartialAggregateStream {
             }
             Ok(())
         });
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        restore_group_key_stream(stream, batch_size)
     }
 }
 
