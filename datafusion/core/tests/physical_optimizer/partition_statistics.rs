@@ -895,6 +895,7 @@ mod test {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics::new_unknown()
+                    .with_null_count(Precision::Exact(0))
                     .with_min_value(Precision::Inexact(ScalarValue::Int32(Some(4))))
                     .with_max_value(Precision::Inexact(ScalarValue::Int32(Some(5)))),
                 ColumnStatistics::new_unknown(),
@@ -916,6 +917,7 @@ mod test {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics::new_unknown()
+                    .with_null_count(Precision::Exact(0))
                     .with_min_value(Precision::Inexact(ScalarValue::Int32(Some(2))))
                     .with_max_value(Precision::Inexact(ScalarValue::Int32(Some(3)))),
                 ColumnStatistics::new_unknown(),
@@ -988,16 +990,17 @@ mod test {
             @"AggregateExec: mode=Partial, gby=[id@0 as id, 1 + id@0 as expr], aggr=[COUNT(c)]"
         );
 
+        let empty_group_column = ColumnStatistics {
+            distinct_count: Precision::Exact(0),
+            null_count: Precision::Exact(0),
+            ..ColumnStatistics::new_unknown()
+        };
         let empty_stat = Statistics {
             num_rows: Precision::Exact(0),
             total_byte_size: Precision::Absent,
             column_statistics: vec![
-                ColumnStatistics {
-                    distinct_count: Precision::Exact(0),
-                    null_count: Precision::Exact(0),
-                    ..ColumnStatistics::new_unknown()
-                },
-                ColumnStatistics::new_unknown(),
+                empty_group_column.clone(),
+                empty_group_column,
                 ColumnStatistics::new_unknown(),
             ],
         };

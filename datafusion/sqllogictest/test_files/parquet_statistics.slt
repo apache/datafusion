@@ -409,10 +409,9 @@ FROM (SELECT 1 AS x, 2 AS y FROM literal_ndv_empty);
 statement ok
 DROP TABLE literal_ndv_empty;
 
-# The years of the date bounds limit the groups of the final aggregate. `d`
-# has no NULLs, but the statistics of `date_part` do not keep the NULL count of
-# `d`, so one NULL group is added to the 7 years. The partial aggregate keeps
-# the input row count.
+# The years of the date bounds give `date_part` 7 distinct values, which
+# estimate the groups of both the partial and the final aggregate. The NULL
+# count of `d` is not kept, and an unknown NULL count adds no NULL group.
 statement ok
 COPY (SELECT d FROM unnest(range(DATE '1992-01-02', DATE '1998-12-02', INTERVAL '1' DAY)) AS t(d))
 TO 'test_files/scratch/parquet_statistics/dates.parquet' STORED AS PARQUET;
@@ -431,10 +430,10 @@ query TT
 EXPLAIN SELECT date_part('year', d) AS y, COUNT(*) FROM date_stats GROUP BY y;
 ----
 physical_plan
-01)ProjectionExec: expr=[date_part(Utf8("year"),date_stats.d)@0 as y, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(8), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998))),(Col[1]:)]]
-02)--AggregateExec: mode=FinalPartitioned, gby=[date_part(Utf8("year"),date_stats.d)@0 as date_part(Utf8("year"),date_stats.d)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(8), Bytes=Inexact(32), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998))),(Col[1]:)]]
-03)----RepartitionExec: partitioning=Hash([date_part(Utf8("year"),date_stats.d)@0], 2), input_partitions=1, statistics=[Rows=Inexact(2526), Bytes=Inexact(10104), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998))),(Col[1]:)]]
-04)------AggregateExec: mode=Partial, gby=[date_part(year, d@0) as date_part(Utf8("year"),date_stats.d)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(2526), Bytes=Inexact(10104), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998))),(Col[1]:)]]
+01)ProjectionExec: expr=[date_part(Utf8("year"),date_stats.d)@0 as y, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(7), Bytes=Inexact(84), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998)) Distinct=Inexact(7)),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[date_part(Utf8("year"),date_stats.d)@0 as date_part(Utf8("year"),date_stats.d)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(7), Bytes=Inexact(28), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998)) Distinct=Inexact(7)),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([date_part(Utf8("year"),date_stats.d)@0], 2), input_partitions=1, statistics=[Rows=Inexact(7), Bytes=Inexact(28), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998)) Distinct=Inexact(7)),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[date_part(year, d@0) as date_part(Utf8("year"),date_stats.d)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(7), Bytes=Inexact(28), [(Col[0]: Min=Inexact(Int32(1992)) Max=Inexact(Int32(1998)) Distinct=Inexact(7)),(Col[1]:)]]
 05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/dates.parquet]]}, projection=[d], file_type=parquet, statistics=[Rows=Exact(2526), Bytes=Exact(10104), [(Col[0]: Min=Exact(Date32("1992-01-02")) Max=Exact(Date32("1998-12-01")) Null=Exact(0) ScanBytes=Exact(10104))]]
 
 statement ok
@@ -454,8 +453,10 @@ SELECT date_part('year', d) AS y, COUNT(*) FROM date_stats GROUP BY y;
 statement ok
 DROP TABLE date_stats;
 
-# The key is nullable but has no NULLs. The partial aggregate keeps the NULL
-# count of the key, so the final aggregate adds no NULL group to the 7 values.
+# The key is nullable but has no NULLs. Its bounds give it 7 distinct values.
+# Each of the 2 partitions of the partial aggregate can hold every group, so it
+# estimates 7 x 2 groups. The partial aggregate keeps the NULL count of the key,
+# so the final aggregate adds no NULL group.
 statement ok
 COPY (SELECT CASE WHEN value < 0 THEN NULL ELSE CAST(value % 7 + 1 AS INT) END AS k FROM range(0, 10000))
 TO 'test_files/scratch/parquet_statistics/nullable_key.parquet' STORED AS PARQUET;
@@ -471,10 +472,10 @@ query TT
 EXPLAIN SELECT k, COUNT(*) FROM nullable_key GROUP BY k;
 ----
 physical_plan
-01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(7), Bytes=Inexact(84), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0)),(Col[1]:)]]
-02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(7), Bytes=Inexact(28), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0)),(Col[1]:)]]
-03)----RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=2, statistics=[Rows=Inexact(10000), Bytes=Inexact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0)),(Col[1]:)]]
-04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(10000), Bytes=Inexact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0)),(Col[1]:)]]
+01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(7), Bytes=Inexact(84), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) Distinct=Inexact(7)),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(7), Bytes=Inexact(28), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) Distinct=Inexact(7)),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([k@0], 2), input_partitions=2, statistics=[Rows=Inexact(14), Bytes=Inexact(56), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) Distinct=Inexact(7)),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))], statistics=[Rows=Inexact(14), Bytes=Inexact(56), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) Distinct=Inexact(7)),(Col[1]:)]]
 05)--------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, statistics=[Rows=Exact(10000), Bytes=Exact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) ScanBytes=Exact(40000))]]
 06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/nullable_key.parquet]]}, projection=[k], file_type=parquet, statistics=[Rows=Exact(10000), Bytes=Exact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(0) ScanBytes=Exact(40000))]]
 
@@ -492,6 +493,41 @@ SET datafusion.explain.show_statistics = false;
 
 statement ok
 DROP TABLE nullable_key;
+
+# The key expression has 7 values and NULLs. The partial aggregate reports the
+# NULL group, so both aggregates count 7 + 1 groups.
+statement ok
+COPY (SELECT CASE WHEN value % 10 = 0 THEN NULL ELSE CAST(value % 7 + 1 AS INT) END AS k FROM range(0, 10000))
+TO 'test_files/scratch/parquet_statistics/key_with_nulls.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE key_with_nulls STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/key_with_nulls.parquet';
+
+statement ok
+SET datafusion.explain.show_statistics = true;
+
+query TT
+EXPLAIN SELECT k + 1, COUNT(*) FROM key_with_nulls GROUP BY k + 1;
+----
+physical_plan
+01)ProjectionExec: expr=[key_with_nulls.k + Int64(1)@0 as key_with_nulls.k + Int64(1), count(Int64(1))@1 as count(*)], statistics=[Rows=Inexact(8), Bytes=Inexact(128), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(8)) Null=Inexact(1) Distinct=Inexact(7)),(Col[1]:)]]
+02)--AggregateExec: mode=FinalPartitioned, gby=[key_with_nulls.k + Int64(1)@0 as key_with_nulls.k + Int64(1)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(8), Bytes=Inexact(32), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(8)) Null=Inexact(1) Distinct=Inexact(7)),(Col[1]:)]]
+03)----RepartitionExec: partitioning=Hash([key_with_nulls.k + Int64(1)@0], 2), input_partitions=2, statistics=[Rows=Inexact(16), Bytes=Inexact(64), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(8)) Null=Inexact(2) Distinct=Inexact(7)),(Col[1]:)]]
+04)------AggregateExec: mode=Partial, gby=[CAST(k@0 AS Int64) + 1 as key_with_nulls.k + Int64(1)], aggr=[count(Int64(1))], statistics=[Rows=Inexact(16), Bytes=Inexact(64), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(8)) Null=Inexact(2) Distinct=Inexact(7)),(Col[1]:)]]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, statistics=[Rows=Exact(10000), Bytes=Exact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(1000) ScanBytes=Exact(40000))]]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/key_with_nulls.parquet]]}, projection=[k], file_type=parquet, statistics=[Rows=Exact(10000), Bytes=Exact(40000), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(7)) Null=Exact(1000) ScanBytes=Exact(40000))]]
+
+statement ok
+SET datafusion.explain.show_statistics = false;
+
+query I
+SELECT COUNT(*) FROM (SELECT k + 1 FROM key_with_nulls GROUP BY k + 1);
+----
+8
+
+statement ok
+DROP TABLE key_with_nulls;
 
 # Parquet has bounds for size but no distinct count. The LIKE conjunct
 # uses the default selectivity without discarding the size estimate.
