@@ -830,6 +830,14 @@ Any other extension is an error unless it implements `FileExtension::try_to_prot
 
 See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
+### `StatisticsArgs` is no longer `UnwindSafe`
+
+`StatisticsArgs` now carries an optional `SynopsisRegistry`, which holds
+`Arc<dyn SynopsisProvider>`, so it no longer implements `UnwindSafe` and
+`RefUnwindSafe`. It is still `Send` and `Sync`. Code that moves a
+`StatisticsArgs` into `std::panic::catch_unwind` must wrap it in
+`std::panic::AssertUnwindSafe`.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
