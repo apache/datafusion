@@ -39,9 +39,12 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema};
-use datafusion_common::Statistics;
+use datafusion_common::stats::Precision;
+use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::synopsis::{ExprSynopsis, SynopsisArgs};
+
+use crate::projection::bounds_statistics;
 
 /// Result of attempting to compute a synopsis with a [`SynopsisProvider`],
 /// the expression-level counterpart of `StatisticsResult`.
@@ -168,7 +171,8 @@ impl<'a> SynopsisContext<'a> {
     /// The registered providers are asked first, and the first answer is the
     /// result. Otherwise the built-in estimate applies: the expression's own
     /// rule on the synopses of its children, which are computed in the same
-    /// way.
+    /// way. A missing range comes from `evaluate_bounds` on the children's
+    /// ranges, for a provider's answer too.
     pub fn compute(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ExprSynopsis> {
         // The borrow ends here, before any recursive call.
         if let Some(cached) = self.cache.borrow().get(expr) {
@@ -184,7 +188,9 @@ impl<'a> SynopsisContext<'a> {
             return None;
         };
 
-        let mut result = self.provider_answer(expr, &data_type);
+        let mut result = self
+            .provider_answer(expr, &data_type)
+            .map(|synopsis| self.fill_missing_range(expr, &data_type, synopsis));
         if result.is_none() {
             result = self.compute_from_children(expr, &data_type);
         }
@@ -216,8 +222,9 @@ impl<'a> SynopsisContext<'a> {
         })
     }
 
-    /// Computes `expr` by computing its children through the full chain and
-    /// applying `expr`'s own rule to their synopses.
+    /// Computes `expr` by computing its children through the full chain,
+    /// applying `expr`'s own rule to their synopses, and filling a missing
+    /// range from their ranges.
     fn compute_from_children(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -242,10 +249,83 @@ impl<'a> SynopsisContext<'a> {
                     .map(ExprSynopsis::unknown),
             })
             .collect();
-        computed.and_then(|computed| {
+        let synopsis = computed.and_then(|computed| {
             expr.synopsis_from_inputs(&self.args, &computed)
                 .and_then(|s| conform(s, data_type))
-        })
+        });
+
+        // Leaves (no children) keep their own min/max, set by the `Column` and
+        // `Literal` rules.
+        if children.is_empty() {
+            return synopsis;
+        }
+        self.merge_evaluated_range(expr, &child_synopses, data_type, synopsis)
+    }
+
+    /// Fills a missing range of a provider's answer for a non-leaf `expr`,
+    /// computing its children only when needed.
+    fn fill_missing_range(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        data_type: &DataType,
+        synopsis: ExprSynopsis,
+    ) -> ExprSynopsis {
+        let children = expr.children();
+        let has_range = synopsis.column.min_value != Precision::Absent
+            && synopsis.column.max_value != Precision::Absent;
+        if children.is_empty() || has_range {
+            return synopsis;
+        }
+        let child_synopses: Vec<Option<ExprSynopsis>> =
+            children.iter().map(|child| self.compute(child)).collect();
+        self.merge_evaluated_range(
+            expr,
+            &child_synopses,
+            data_type,
+            Some(synopsis.clone()),
+        )
+        .unwrap_or(synopsis)
+    }
+
+    /// Computes `expr`'s range from its children's ranges with
+    /// [`bounds_statistics`], as a projection does, and fills the missing
+    /// min/max of `synopsis`, creating one that carries only the range when
+    /// `synopsis` is `None`.
+    fn merge_evaluated_range(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        child_synopses: &[Option<ExprSynopsis>],
+        data_type: &DataType,
+        synopsis: Option<ExprSynopsis>,
+    ) -> Option<ExprSynopsis> {
+        let child_stats: Vec<ColumnStatistics> = child_synopses
+            .iter()
+            .map(|child| {
+                child
+                    .as_ref()
+                    .map_or_else(ColumnStatistics::new_unknown, |child| {
+                        child.column.clone()
+                    })
+            })
+            .collect();
+        let bounds = bounds_statistics(expr.as_ref(), &child_stats);
+        let has_type = |bound: &Precision<ScalarValue>| {
+            bound
+                .get_value()
+                .is_some_and(|value| value.data_type() == *data_type)
+        };
+        if !has_type(&bounds.min_value) || !has_type(&bounds.max_value) {
+            return synopsis;
+        }
+        let mut synopsis =
+            synopsis.unwrap_or_else(|| ExprSynopsis::unknown(data_type.clone()));
+        if synopsis.column.min_value == Precision::Absent {
+            synopsis.column.min_value = bounds.min_value;
+        }
+        if synopsis.column.max_value == Precision::Absent {
+            synopsis.column.max_value = bounds.max_value;
+        }
+        Some(synopsis)
     }
 }
 
@@ -568,16 +648,12 @@ mod tests {
         );
     }
 
+    // A provider's answer replaces the built-in rule's.
     #[test]
-    fn provider_answer_replaces_builtin_and_skips_children() {
+    fn provider_answer_replaces_builtin() {
         let (stats, schema) = one_col_stats(42, DataType::Float64);
-        let counter = Arc::new(AtomicUsize::new(0));
-        // `OverrideBinary` is first, so it is asked first; `CountComputations`
-        // is asked only for an expression that `OverrideBinary` declines.
-        let registry = SynopsisRegistry::with_providers(vec![
-            Arc::new(OverrideBinary { ndv: 999 }),
-            Arc::new(CountComputations(Arc::clone(&counter))),
-        ]);
+        let registry =
+            SynopsisRegistry::with_providers(vec![Arc::new(OverrideBinary { ndv: 999 })]);
         let ctx = SynopsisContext::new_with_registry(&stats, &schema, &registry);
 
         let a_plus_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -585,16 +661,7 @@ mod tests {
             Operator::Plus,
             lit(1.0_f64),
         ));
-        assert_eq!(
-            ctx.compute(&a_plus_1).and_then(|s| s.ndv()),
-            Some(999),
-            "the provider's value is the result"
-        );
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            0,
-            "the built-in path never ran, so neither operand was computed"
-        );
+        assert_eq!(ctx.compute(&a_plus_1).and_then(|s| s.ndv()), Some(999));
     }
 
     /// Knows the selectivity of a named Boolean column, for example the
@@ -692,6 +759,116 @@ mod tests {
         assert!(
             (sel - 0.1).abs() < 1e-9,
             "AND selectivity = 0.2 * 0.5 = {sel}"
+        );
+    }
+
+    // Neither operand of `a + b` is a constant, so no built-in NDV rule
+    // covers it and the distinct count is absent. `evaluate_bounds` still
+    // supplies a range: the minimum is the sum of the operands' minimums
+    // and the maximum is the sum of the operands' maximums, both `Inexact`.
+    #[test]
+    fn range_from_evaluate_bounds_when_no_ndv_rule_applies() {
+        let int_cs = |min: i64, max: i64| ColumnStatistics {
+            min_value: Precision::Exact(ScalarValue::Int64(Some(min))),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(max))),
+            ..ColumnStatistics::new_unknown()
+        };
+        let stats = Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![int_cs(0, 99), int_cs(200, 300)],
+        };
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let ctx = SynopsisContext::new(&stats, &schema);
+
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let sum: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(a, Operator::Plus, b));
+
+        let synopsis = ctx
+            .compute(&sum)
+            .expect("evaluate_bounds supplies a range even with no NDV rule");
+        assert_eq!(
+            synopsis.column.min_value,
+            Precision::Inexact(ScalarValue::Int64(Some(200))),
+            "the minimum is the sum of the operands' minimums"
+        );
+        assert_eq!(
+            synopsis.column.max_value,
+            Precision::Inexact(ScalarValue::Int64(Some(399))),
+            "the maximum is the sum of the operands' maximums"
+        );
+        assert_eq!(
+            synopsis.column.distinct_count,
+            Precision::Absent,
+            "no built-in rule covers two non-constant operands"
+        );
+    }
+
+    /// Supplies a distinct count and a minimum for any binary expression,
+    /// but no maximum.
+    #[derive(Debug)]
+    struct NdvAndMinimum;
+
+    impl SynopsisProvider for NdvAndMinimum {
+        fn compute_synopsis(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            _ctx: &SynopsisContext,
+        ) -> SynopsisResult {
+            let Some(_) = expr.downcast_ref::<BinaryExpr>() else {
+                return SynopsisResult::Delegate;
+            };
+            SynopsisResult::Computed(ExprSynopsis::from_column(
+                ColumnStatistics {
+                    distinct_count: Precision::Exact(5),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(250))),
+                    ..ColumnStatistics::new_unknown()
+                },
+                DataType::Int64,
+            ))
+        }
+    }
+
+    // A provider's answer keeps the minimum it sets, and gets the maximum it
+    // leaves out from `evaluate_bounds`, as a built-in rule's answer would.
+    #[test]
+    fn provider_synopsis_gets_a_missing_range_and_keeps_its_own() {
+        let int_cs = |min: i64, max: i64| ColumnStatistics {
+            min_value: Precision::Exact(ScalarValue::Int64(Some(min))),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(max))),
+            ..ColumnStatistics::new_unknown()
+        };
+        let stats = Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![int_cs(0, 99), int_cs(200, 300)],
+        };
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let registry = SynopsisRegistry::with_providers(vec![Arc::new(NdvAndMinimum)]);
+        let ctx = SynopsisContext::new_with_registry(&stats, &schema, &registry);
+
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let sum: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(a, Operator::Plus, b));
+
+        let synopsis = ctx.compute(&sum).expect("the provider supplies a synopsis");
+        assert_eq!(synopsis.ndv(), Some(5));
+        assert_eq!(
+            synopsis.column.min_value,
+            Precision::Exact(ScalarValue::Int64(Some(250))),
+            "the provider's minimum is kept"
+        );
+        assert_eq!(
+            synopsis.column.max_value,
+            Precision::Inexact(ScalarValue::Int64(Some(399))),
+            "the missing maximum comes from evaluate_bounds"
         );
     }
 }

@@ -897,7 +897,7 @@ pub fn expr_column_statistics(
 
 /// Propagate column statistics through CAST projections. Literals report
 /// their value, and other expressions report bounds as described in
-/// [`expression_bounds_statistics`].
+/// [`bounds_statistics`].
 fn project_column_statistics_through_expr(
     expr: &dyn PhysicalExpr,
     column_stats: &[ColumnStatistics],
@@ -916,13 +916,33 @@ fn project_column_statistics_through_expr(
             .with_max_value(Precision::Exact(value.clone()));
     }
     let Some(cast_expr) = expr.downcast_ref::<CastExpr>() else {
-        return expression_bounds_statistics(expr, column_stats, input_schema);
+        let child_stats = expr
+            .children()
+            .into_iter()
+            .map(|child| {
+                project_column_statistics_through_expr(
+                    child.as_ref(),
+                    column_stats,
+                    input_schema,
+                )
+            })
+            .collect::<Vec<_>>();
+        return bounds_statistics(expr, &child_stats);
     };
     let inner_stats = project_column_statistics_through_expr(
         cast_expr.expr.as_ref(),
         column_stats,
         input_schema,
     );
+    cast_column_statistics(cast_expr, inner_stats, input_schema)
+}
+
+/// Statistics of `cast_expr` from `inner_stats`, the statistics of its input.
+pub(crate) fn cast_column_statistics(
+    cast_expr: &CastExpr,
+    inner_stats: ColumnStatistics,
+    input_schema: Option<&Schema>,
+) -> ColumnStatistics {
     let target_type = cast_expr.cast_type();
     let schema_source_type =
         input_schema.and_then(|schema| cast_expr.expr.data_type(schema).ok());
@@ -987,25 +1007,18 @@ fn project_column_statistics_through_expr(
     }
 }
 
-/// Bounds `expr` by [`PhysicalExpr::evaluate_bounds`] over the bounds of its
-/// inputs. The bounds are inexact, so that they never answer `MIN` or `MAX`
+/// Bounds `expr` by [`PhysicalExpr::evaluate_bounds`] over the bounds in
+/// `child_stats`, the statistics of its children. The bounds are inexact, so that they never answer `MIN` or `MAX`
 /// queries. Floating-point intervals cannot represent NaN, which can match
 /// in SQL comparisons, so they are excluded from derived statistics here.
-fn expression_bounds_statistics(
+pub(crate) fn bounds_statistics(
     expr: &dyn PhysicalExpr,
-    column_stats: &[ColumnStatistics],
-    input_schema: Option<&Schema>,
+    child_stats: &[ColumnStatistics],
 ) -> ColumnStatistics {
-    let input_bounds = expr
-        .children()
-        .into_iter()
-        .map(|child| {
-            let stats = project_column_statistics_through_expr(
-                child.as_ref(),
-                column_stats,
-                input_schema,
-            );
-            match (stats.min_value.get_value(), stats.max_value.get_value()) {
+    let input_bounds = child_stats
+        .iter()
+        .map(
+            |stats| match (stats.min_value.get_value(), stats.max_value.get_value()) {
                 (Some(min), Some(max))
                     if !min.is_null()
                         && !max.is_null()
@@ -1014,8 +1027,8 @@ fn expression_bounds_statistics(
                     Interval::try_new(min.clone(), max.clone()).ok()
                 }
                 _ => None,
-            }
-        })
+            },
+        )
         .collect::<Option<Vec<_>>>();
     let bounds = input_bounds
         .filter(|input_bounds| has_interval_support(expr, input_bounds))
