@@ -16184,6 +16184,9 @@ impl serde::Serialize for MaterializedCteNode {
         if self.continuation.is_some() {
             len += 1;
         }
+        if self.automatic {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.MaterializedCteNode", len)?;
         if self.id != 0 {
             #[allow(clippy::needless_borrow)]
@@ -16199,6 +16202,9 @@ impl serde::Serialize for MaterializedCteNode {
         if let Some(v) = self.continuation.as_ref() {
             struct_ser.serialize_field("continuation", v)?;
         }
+        if self.automatic {
+            struct_ser.serialize_field("automatic", &self.automatic)?;
+        }
         struct_ser.end()
     }
 }
@@ -16213,6 +16219,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
             "name",
             "cte",
             "continuation",
+            "automatic",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -16221,6 +16228,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
             Name,
             Cte,
             Continuation,
+            Automatic,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -16246,6 +16254,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
                             "name" => Ok(GeneratedField::Name),
                             "cte" => Ok(GeneratedField::Cte),
                             "continuation" => Ok(GeneratedField::Continuation),
+                            "automatic" => Ok(GeneratedField::Automatic),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -16269,6 +16278,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
                 let mut name__ = None;
                 let mut cte__ = None;
                 let mut continuation__ = None;
+                let mut automatic__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -16297,6 +16307,12 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
                             }
                             continuation__ = map_.next_value()?;
                         }
+                        GeneratedField::Automatic => {
+                            if automatic__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("automatic"));
+                            }
+                            automatic__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(MaterializedCteNode {
@@ -16304,6 +16320,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteNode {
                     name: name__.unwrap_or_default(),
                     cte: cte__,
                     continuation: continuation__,
+                    automatic: automatic__.unwrap_or_default(),
                 })
             }
         }

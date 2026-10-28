@@ -3773,6 +3773,52 @@ async fn roundtrip_materialized_cte_scans_with_projections() -> Result<()> {
     roundtrip_materialized_cte(sql, 2).await
 }
 
+/// The decoded node keeps the `automatic` flag, so the optimizer can still
+/// inline it.
+#[tokio::test]
+async fn roundtrip_automatic_materialized_cte() -> Result<()> {
+    use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config.clone());
+    let plan = ctx
+        .sql(
+            "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1), (2)) AS t(v))
+            SELECT a.v FROM c AS a JOIN c AS b ON a.v = b.v",
+        )
+        .await?
+        .logical_plan()
+        .clone();
+    let plan = plan
+        .transform_down(|node| match node {
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                Ok(Transformed::yes(LogicalPlan::MaterializedCte(
+                    MaterializedCtePlan::Cte(cte.with_automatic(true)),
+                )))
+            }
+            _ => Ok(Transformed::no(node)),
+        })?
+        .data;
+
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let ctx = SessionContext::new_with_config(config);
+    let round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(
+        normalize_materialized_cte_ids(&format!("{plan:?}")),
+        normalize_materialized_cte_ids(&format!("{round_trip:?}"))
+    );
+    let mut automatic = vec![];
+    round_trip.apply(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node {
+            automatic.push(cte.is_automatic());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(automatic, vec![true]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn roundtrip_materialized_cte_scan_in_scalar_subquery() -> Result<()> {
     roundtrip_materialized_cte(
