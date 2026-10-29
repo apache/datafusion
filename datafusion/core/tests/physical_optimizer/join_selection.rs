@@ -2499,3 +2499,74 @@ async fn join_selection_after_enforcement_keeps_output_key_for_partitioned_paren
     ");
     Ok(())
 }
+
+#[tokio::test]
+async fn join_selection_after_enforcement_keeps_group_layout_for_partitioned_parent()
+-> Result<()> {
+    use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_datasource::memory::MemorySourceConfig;
+    use datafusion_physical_expr::GroupedPartitioning;
+    use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
+
+    let grouped =
+        |batches: [RecordBatch; 2], ids: [u8; 2]| -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = batches[0].schema();
+            let key = col(schema.field(0).name(), &schema)?;
+            let groups = GroupedPartitioning::try_new(
+                vec![key],
+                "test:modulo:2".into(),
+                ids.into_iter().map(|id| vec![id]).collect(),
+            )?;
+            let scan = MemorySourceConfig::try_new_exec(
+                &batches.map(|batch| vec![batch]),
+                schema,
+                None,
+            )?;
+            Ok(Arc::new(
+                scan.as_ref()
+                    .clone()
+                    .with_partitioning(Partitioning::Grouped(groups)),
+            ))
+        };
+    let big = grouped(
+        [
+            record_batch!(("a", Int32, [1, 3]))?,
+            record_batch!(("a", Int32, [0, 2]))?,
+        ],
+        [1, 0],
+    )?;
+    let probe = grouped(
+        [
+            record_batch!(("k", Int32, [0]))?,
+            record_batch!(("k", Int32, [1]))?,
+        ],
+        [0, 1],
+    )?;
+    let cross = enforced_cross_join(big, Arc::clone(&probe));
+    let on = vec![(col("k", &probe.schema())?, col("k", &cross.schema())?)];
+    let parent: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExecBuilder::new(probe, cross, on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .build()?,
+    );
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 2;
+    check_plan_tree_sanity(&parent, &config.optimizer)?;
+
+    let optimized = JoinSelection::new().optimize(Arc::clone(&parent), &config)?;
+    check_plan_tree_sanity(&optimized, &config.optimizer)?;
+    let cross = optimized.children()[1]
+        .downcast_ref::<CrossJoinExec>()
+        .unwrap();
+    assert_eq!(cross.right().schema().field(0).name(), "k");
+
+    let ctx = SessionContext::new();
+    let expected = collect(parent, ctx.task_ctx()).await?;
+    assert_eq!(expected.iter().map(RecordBatch::num_rows).sum::<usize>(), 8);
+    let actual = collect(optimized, ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    Ok(())
+}

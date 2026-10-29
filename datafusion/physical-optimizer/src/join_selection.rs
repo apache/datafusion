@@ -33,7 +33,7 @@ use datafusion_physical_plan::joins::{
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::statistics::StatisticsArgs;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use std::sync::Arc;
 
 /// The [`JoinSelection`] rule tries to modify a given plan so that it can
@@ -467,29 +467,34 @@ fn keep_satisfied_requirements(
             TreeNodeRecursion::Continue
         })
     })?;
-    Ok((!broken && keeps_output_key(old, &merged)).then_some(merged))
+    Ok(
+        (!broken && keeps_output_key(old.properties(), merged.properties()))
+            .then_some(merged),
+    )
 }
 
-/// Returns whether `new`'s output is partitioned on the hash or range key of
-/// `old`'s output, if it had one, into as many partitions. A node above the
-/// join, such as a partitioned join, may rely on that key. A swapped
-/// partitioned join keeps it through its equal join columns, but an
-/// [`InterleaveExec`](datafusion_physical_plan::union::InterleaveExec) above
-/// needs the same columns, and only a later `EnsureRequirements` repairs it.
-fn keeps_output_key(old: &Arc<dyn ExecutionPlan>, new: &Arc<dyn ExecutionPlan>) -> bool {
+/// Preserve the output key and partition count that a parent operator may rely
+/// on. Source groups also require the same scheme and ordered group IDs.
+fn keeps_output_key(old: &PlanProperties, new: &PlanProperties) -> bool {
     let partitioning = old.output_partitioning();
-    let key = match partitioning {
-        Partitioning::Hash(exprs, _) => exprs.clone(),
-        Partitioning::Range(range) => range
+    let new_partitioning = new.output_partitioning();
+    let key = match (partitioning, new_partitioning) {
+        (Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_), _) => {
+            return true;
+        }
+        (Partitioning::Grouped(old), Partitioning::Grouped(new))
+            if old.compatible_layout(new) =>
+        {
+            old.keys().to_vec()
+        }
+        (Partitioning::Grouped(_), _) | (_, Partitioning::Grouped(_)) => return false,
+        (Partitioning::Hash(exprs, _), _) => exprs.clone(),
+        (Partitioning::Range(range), _) => range
             .ordering()
             .iter()
             .map(|sort_expr| Arc::clone(&sort_expr.expr))
             .collect(),
-        Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
-            return true;
-        }
     };
-    let new_partitioning = new.output_partitioning();
     new_partitioning.partition_count() == partitioning.partition_count()
         && new_partitioning
             .satisfaction(
@@ -742,3 +747,45 @@ fn apply_subrules(
 }
 
 // See tests in datafusion/core/tests/physical_optimizer
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_physical_expr::{
+        EquivalenceProperties, GroupedPartitioning, PhysicalExprRef,
+    };
+    use datafusion_physical_plan::execution_plan::Boundedness;
+
+    #[test]
+    fn keeps_output_key_checks_group_layout() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let properties = |layout| {
+            PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                layout,
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+        };
+        let grouped = |ids: [u8; 2]| {
+            GroupedPartitioning::try_new(
+                vec![Arc::clone(&key)],
+                "test:modulo:2".into(),
+                ids.into_iter().map(|id| vec![id]).collect(),
+            )
+            .map(Partitioning::Grouped)
+            .map(properties)
+        };
+        let original = grouped([0, 1])?;
+        let reordered = grouped([1, 0])?;
+        let hash = properties(Partitioning::Hash(vec![key], 2));
+
+        assert!(keeps_output_key(&original, &original));
+        assert!(!keeps_output_key(&original, &reordered));
+        assert!(!keeps_output_key(&original, &hash));
+        assert!(!keeps_output_key(&hash, &original));
+        Ok(())
+    }
+}
