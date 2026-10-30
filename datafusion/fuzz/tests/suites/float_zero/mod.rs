@@ -42,10 +42,10 @@ pub(crate) struct Pair {
     ctx: SessionContext,
 }
 
-fn pairs(data: &data::Dataset) -> Result<Vec<Pair>> {
+async fn pairs(data: &data::Dataset) -> Result<Vec<Pair>> {
     let mut pairs = vec![];
     for setting in Setting::all() {
-        let ctx = setting.context(data)?;
+        let ctx = setting.context(data).await?;
         for query in QUERIES.iter().filter(|q| runs(q, &setting)) {
             pairs.push(Pair {
                 query,
@@ -195,7 +195,7 @@ impl FuzzTest for FloatZeroFuzzer {
 
     fn prepare_dataset(&self, seed: u64) -> impl Future<Output = Result<Self::Dataset>> {
         let data = data::random(&mut StdRng::seed_from_u64(seed));
-        std::future::ready(pairs(&data))
+        async move { pairs(&data).await }
     }
 
     async fn run_case(&self, pairs: &Self::Dataset, seed: u64) -> Result<()> {
@@ -236,7 +236,7 @@ async fn float_zero_fixed() {
 
 /// Runs all pairs at the same time, which keeps the test fast.
 async fn check_all(data: &data::Dataset) -> Vec<(Pair, Result<(), Failure>)> {
-    let tasks = pairs(data).unwrap().into_iter().map(|pair| {
+    let tasks = pairs(data).await.unwrap().into_iter().map(|pair| {
         SpawnedTask::spawn(async move {
             let result = check(&pair).await;
             (pair, result)
@@ -255,7 +255,7 @@ async fn check_all(data: &data::Dataset) -> Vec<(Pair, Result<(), Failure>)> {
 #[tokio::test]
 async fn float_zero_negative_literal() {
     let mut errors = vec![];
-    for pair in pairs(&data::fixed()).unwrap() {
+    for pair in pairs(&data::fixed()).await.unwrap() {
         if !pair.setting.negative_literals {
             continue;
         }

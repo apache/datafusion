@@ -51,7 +51,7 @@ impl Setting {
         }
     }
 
-    pub fn context(&self, data: &Dataset) -> Result<SessionContext> {
+    pub async fn context(&self, data: &Dataset) -> Result<SessionContext> {
         let mut config = SessionConfig::new()
             .with_target_partitions(self.target_partitions)
             .with_batch_size(self.batch_size);
@@ -59,7 +59,7 @@ impl Setting {
         let ctx = SessionContext::new_with_config(config);
         for (name, partitions) in [("raw", &data.raw), ("canonical", &data.canonical)] {
             let table = MemTable::try_new(Arc::clone(&data.schema), partitions.clone())?;
-            ctx.register_table(name, Arc::new(table))?;
+            ctx.register_table(name, Arc::new(table)).await?;
         }
         Ok(ctx)
     }

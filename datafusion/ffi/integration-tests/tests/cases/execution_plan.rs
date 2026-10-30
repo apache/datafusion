@@ -366,7 +366,8 @@ mod foreign_requirements {
             let ffi = get_requirements_exec(hard_ordering)?;
             let foreign: Arc<dyn ExecutionPlan> = (&ffi).try_into()?;
             let ctx = SessionContext::new();
-            ctx.register_table("t", Arc::new(ForeignScanTable(foreign)))?;
+            ctx.register_table("t", Arc::new(ForeignScanTable(foreign)))
+                .await?;
             let plan = ctx
                 .sql("SELECT * FROM t")
                 .await?

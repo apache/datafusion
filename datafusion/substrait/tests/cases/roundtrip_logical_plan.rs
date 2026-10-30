@@ -444,7 +444,8 @@ async fn reject_table_scan_fetch_above_i64_max() -> Result<()> {
             "x",
             Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef,
         )])?,
-    )?;
+    )
+    .await?;
     let plan = ctx
         .sql("SELECT * FROM t LIMIT 9223372036854775807 OFFSET 1")
         .await?
@@ -1663,7 +1664,7 @@ async fn roundtrip_union_join_duplicate_column_names() -> Result<()> {
     ])?;
     let ctx = SessionContext::new();
     for table in ["t1", "t2", "t3"] {
-        ctx.register_batch(table, batch.clone())?;
+        ctx.register_batch(table, batch.clone()).await?;
     }
 
     // List-item nullability changes during the round trip, so the schemas differ.

@@ -1286,7 +1286,8 @@ pub mod tests {
         )?;
         let config = SessionConfig::new().with_target_partitions(4);
         let ctx = SessionContext::new_with_config(config.clone());
-        ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))?;
+        ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))
+            .await?;
         let plan = ctx
             .sql("SELECT a % 2 AS parity, count(*) AS n FROM t GROUP BY 1")
             .await?

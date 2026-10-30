@@ -2309,7 +2309,8 @@ async fn join_selection_after_enforcement_keeps_merged_build_side() -> Result<()
     for (name, batches) in [("big", big), ("small", small)] {
         let schema = batches[0].schema();
         let partitions = batches.into_iter().map(|batch| vec![batch]).collect();
-        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
+        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))
+            .await?;
     }
 
     let batches = ctx
@@ -2352,10 +2353,12 @@ async fn join_selection_swaps_larger_single_partition_input() -> Result<()> {
     ctx.register_table(
         "big",
         Arc::new(MemTable::try_new(big.schema(), vec![vec![big]])?),
-    )?;
+    )
+    .await?;
     let schema = small[0].schema();
     let partitions = small.into_iter().map(|batch| vec![batch]).collect();
-    ctx.register_table("small", Arc::new(MemTable::try_new(schema, partitions)?))?;
+    ctx.register_table("small", Arc::new(MemTable::try_new(schema, partitions)?))
+        .await?;
 
     let plan = ctx
         .sql("SELECT a, b FROM big, small")
@@ -2470,7 +2473,8 @@ async fn join_selection_after_enforcement_keeps_output_key_for_partitioned_paren
     for (name, batches) in tables {
         let schema = batches[0].schema();
         let partitions = batches.into_iter().map(|batch| vec![batch]).collect();
-        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
+        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))
+            .await?;
     }
 
     let batches = ctx
