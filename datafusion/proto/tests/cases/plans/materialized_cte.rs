@@ -415,3 +415,24 @@ async fn roundtrip_and_execute_mirroring_scan_in_scalar_subquery() -> Result<()>
     )
     .await
 }
+/// The decoded `LazyMemoryExec` of `generate_series` loses its output
+/// ordering, so the decoded body does not have the ordering that the scans
+/// claim, and the scans fail at execution.
+#[tokio::test]
+async fn generate_series_body_loses_its_ordering_in_a_round_trip() -> Result<()> {
+    let sql = "WITH c AS MATERIALIZED (\
+         SELECT value AS v FROM generate_series(1, 100)) \
+         SELECT count(*) FROM c AS a JOIN c AS b ON a.v = b.v";
+    let ctx = context();
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert!(scan_orderings(&plan).iter().all(Option::is_some));
+    let bytes = physical_plan_to_bytes(plan)?;
+
+    let ctx = context();
+    let decoded = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref())?;
+    let err = collect(decoded, ctx.task_ctx()).await.unwrap_err();
+    let err = err.strip_backtrace();
+    let expected = "Internal error: MaterializedCteScanExec c reports properties that the CTE body does not have";
+    assert!(err.starts_with(expected), "{err}");
+    Ok(())
+}
