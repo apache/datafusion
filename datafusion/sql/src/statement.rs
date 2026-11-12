@@ -13,6 +13,7 @@ use crate::parser::{
 };
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::utils::normalize_ident;
+use datafusion_common::config::IdentNormalization;
 
 use arrow::datatypes::{FieldRef, Fields, Metadata};
 use datafusion_common::datatype::FieldExt;
@@ -77,18 +78,6 @@ fn object_name_to_string(object_name: &ObjectName) -> String {
         })
         .collect::<Vec<String>>()
         .join(".")
-}
-
-fn get_schema_name(schema_name: &SchemaName) -> String {
-    match schema_name {
-        SchemaName::Simple(schema_name) => object_name_to_string(schema_name),
-        SchemaName::UnnamedAuthorization(auth) => ident_to_string(auth),
-        SchemaName::NamedAuthorization(schema_name, auth) => format!(
-            "{}.{}",
-            object_name_to_string(schema_name),
-            ident_to_string(auth)
-        ),
-    }
 }
 
 /// Construct `TableConstraint`(s) for the given columns by iterating over
@@ -218,6 +207,34 @@ fn calc_inline_constraints_from_columns(columns: &[ColumnDef]) -> Vec<TableConst
 }
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
+    fn ident_to_string(&self, ident: &Ident) -> String {
+        self.legacy_normalizer(IdentNormalization::Lower)
+            .normalize(ident.clone())
+    }
+
+    fn object_name_to_string(&self, name: &ObjectName) -> String {
+        name.0
+            .iter()
+            .map(|part| {
+                part.as_ident()
+                    .map_or_else(String::new, |ident| self.ident_to_string(ident))
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    fn get_schema_name(&self, schema_name: &SchemaName) -> String {
+        match schema_name {
+            SchemaName::Simple(name) => self.object_name_to_string(name),
+            SchemaName::UnnamedAuthorization(auth) => self.ident_to_string(auth),
+            SchemaName::NamedAuthorization(name, auth) => format!(
+                "{}.{}",
+                self.object_name_to_string(name),
+                self.ident_to_string(auth),
+            ),
+        }
+    }
+
     /// Generate a logical plan from an DataFusion SQL statement
     pub fn statement_to_plan(&self, statement: DFStatement) -> Result<LogicalPlan> {
         let plan = match statement {
@@ -748,7 +765,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 ..
             } => Ok(LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(
                 CreateCatalogSchema {
-                    schema_name: get_schema_name(&schema_name),
+                    schema_name: self.get_schema_name(&schema_name),
                     if_not_exists,
                     schema: Arc::new(DFSchema::empty()),
                 },
@@ -759,7 +776,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 ..
             } => Ok(LogicalPlan::Ddl(DdlStatement::CreateCatalog(
                 CreateCatalog {
-                    catalog_name: object_name_to_string(&db_name),
+                    catalog_name: self.object_name_to_string(&db_name),
                     if_not_exists,
                     schema: Arc::new(DFSchema::empty()),
                 },
@@ -831,7 +848,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     }
                     ObjectType::Database => {
                         Ok(LogicalPlan::Ddl(DdlStatement::DropCatalog(
-                            DropCatalog::builder(object_name_to_string(&name))
+                            DropCatalog::builder(self.object_name_to_string(&name))
                                 .with_if_exists(if_exists)
                                 .with_cascade(cascade)
                                 .build(),
@@ -882,7 +899,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
 
                 Ok(LogicalPlan::Statement(PlanStatement::Prepare(Prepare {
-                    name: ident_to_string(&name),
+                    name: self.ident_to_string(&name),
                     fields,
                     input: Arc::new(plan),
                 })))
@@ -934,7 +951,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .collect::<Result<Vec<Expr>>>()?;
 
                 Ok(LogicalPlan::Statement(PlanStatement::Execute(Execute {
-                    name: object_name_to_string(&name),
+                    name: self.object_name_to_string(&name),
                     parameters,
                 })))
             }
@@ -944,7 +961,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 prepare: _,
             } => Ok(LogicalPlan::Statement(PlanStatement::Deallocate(
                 Deallocate {
-                    name: ident_to_string(&name),
+                    name: self.ident_to_string(&name),
                 },
             ))),
 
@@ -1593,7 +1610,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if_not_exists,
                 ..
             }) => {
-                let name: Option<String> = name.as_ref().map(object_name_to_string);
+                let name: Option<String> =
+                    name.as_ref().map(|name| self.object_name_to_string(name));
                 let table = self.object_name_to_table_reference(table_name)?;
                 let table_schema = self
                     .context_provider
@@ -1683,12 +1701,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let copy_source = statement.source;
         let (input, input_schema, table_ref) = match copy_source {
             CopyToSource::Relation(object_name) => {
-                let table_name = object_name_to_string(&object_name);
+                let table_name = self.object_name_to_string(&object_name);
                 let table_ref = self.object_name_to_table_reference(object_name)?;
                 let table_source =
                     self.context_provider.get_table_source(table_ref.clone())?;
+                // An explicit policy has already normalized each component; parsing a
+                // string here would lowercase names again and split quoted dots.
+                let scan_name = if self.options.ident_normalization.is_some() {
+                    table_ref.clone()
+                } else {
+                    table_name.into()
+                };
                 let plan =
-                    LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+                    LogicalPlanBuilder::scan(scan_name, table_source, None)?.build()?;
                 let input_schema = Arc::clone(plan.schema());
                 (plan, input_schema, Some(table_ref))
             }
@@ -1930,7 +1955,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Ok(LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(
             Box::new(
                 PlanCreateExternalCatalog::builder(
-                    object_name_to_string(&catalog_name),
+                    self.object_name_to_string(&catalog_name),
                     catalog_type,
                 )
                 .with_location(location)
@@ -2357,9 +2382,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .ok_or_else(|| plan_datafusion_err!("Empty column id"))?
                     .as_ident()
                     .unwrap();
+                let col_name = self
+                    .legacy_normalizer(IdentNormalization::Preserve)
+                    .normalize(col_name.clone());
                 // Validate that the assignment target column exists
-                table_schema.field_with_unqualified_name(&col_name.value)?;
-                Ok((col_name.value.clone(), assign.value.clone()))
+                table_schema.field_with_unqualified_name(&col_name)?;
+                Ok((col_name, assign.value.clone()))
             })
             .collect::<Result<HashMap<String, SQLExpr>>>()?;
 
