@@ -10,6 +10,7 @@ mod proto;
 #[cfg(feature = "proto")]
 pub use proto::{decode_physical_window_expr, encode_physical_window_expr};
 mod utils;
+mod view_buffers;
 mod window_agg_exec;
 
 use std::borrow::Borrow;
