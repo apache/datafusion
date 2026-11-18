@@ -85,30 +85,6 @@ enum EvalMethod {
     WithExprScalarLookupTable(LiteralLookupTable),
 }
 
-/// Implementing hash so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`Hash`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So implementing empty hash is still valid as the data is derived from `PhysicalExpr` s which are already hashed
-impl Hash for LiteralLookupTable {
-    fn hash<H: Hasher>(&self, _state: &mut H) {}
-}
-
-/// Implementing Equal so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`PartialEq`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So we always return true as the data is derived from `PhysicalExpr` s which are already compared
-impl PartialEq for LiteralLookupTable {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for LiteralLookupTable {}
-
 /// A [`ProjectedCaseBody`] derived from the [`CaseBody`] on first evaluation.
 ///
 /// Deriving it in [`CaseExpr::try_new`] would make rewrites of nested `CASE` expressions
