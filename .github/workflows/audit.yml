@@ -36,6 +36,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Fetch audit base commit
         if: github.event_name != 'push'
         run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
