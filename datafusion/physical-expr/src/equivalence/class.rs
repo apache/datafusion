@@ -345,6 +345,11 @@ impl EquivalenceGroup {
 
     /// Adds `expr` as a constant expression to this equivalence group.
     pub fn add_constant(&mut self, const_expr: ConstExpr) {
+        // Evaluating a volatile expression again can produce a different value,
+        // so it cannot be treated as a constant.
+        if is_volatile(&const_expr.expr) {
+            return;
+        }
         // If the expression is already in an equivalence class, we should
         // adjust the constant-ness of the class if necessary:
         if let Some(idx) = self.map.get(&const_expr.expr) {
@@ -415,6 +420,11 @@ impl EquivalenceGroup {
         left: Arc<dyn PhysicalExpr>,
         right: Arc<dyn PhysicalExpr>,
     ) -> bool {
+        // Each evaluation of a volatile expression is independent, so it cannot
+        // share an equivalence class with another expression.
+        if is_volatile(&left) || is_volatile(&right) {
+            return false;
+        }
         let first_class = self.map.get(&left).copied();
         let second_class = self.map.get(&right).copied();
         match (first_class, second_class) {
@@ -757,6 +767,11 @@ impl EquivalenceGroup {
             IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len());
         let mut augmented = None;
         for (source, targets) in mapping.iter() {
+            // Each target evaluates a volatile source again, so the targets are
+            // not equal to each other or to anything in the input.
+            if is_volatile(source) {
+                continue;
+            }
             // We need to find equivalent projected expressions. For example,
             // consider a table with columns `[a, b, c]` with `a` == `b`, and
             // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
@@ -769,7 +784,7 @@ impl EquivalenceGroup {
             }
             // Retain deterministic expressions as equalities so orderings derived
             // through strict functions can be inferred after a merge clears orderings.
-            if !source.children().is_empty() && !is_volatile(source) {
+            if !source.children().is_empty() {
                 let augmented = augmented
                     .get_or_insert_with(|| self.augment_projection_mapping(mapping));
                 if let Some(projected) = Self::project_expr_indirect(augmented, source) {
@@ -1730,6 +1745,37 @@ mod tests {
 
         assert_eq!(bridged.len(), 1, "expected a single bridged class");
         assert!(bridged.has_same_classes(&direct));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_volatile_expr_does_not_equate_targets() -> Result<()> {
+        use crate::ScalarFunctionExpr;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        let schema = abc_schema();
+        let udf = Arc::new(create_udf(
+            "f",
+            vec![DataType::Int32],
+            DataType::Int32,
+            Volatility::Volatile,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        ));
+        let volatile: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            udf,
+            vec![col("a", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        let mapping = ProjectionMapping::try_new(
+            [(Arc::clone(&volatile), "x".into()), (volatile, "y".into())],
+            &schema,
+        )?;
+
+        let projected = EquivalenceGroup::default().project(&mapping);
+        assert!(projected.is_empty());
 
         Ok(())
     }
