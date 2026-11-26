@@ -40,6 +40,7 @@ pub struct RunOpt {
 
 struct HashJoinQuery {
     sql: &'static str,
+    setup_sql: Option<&'static str>,
     density: f64,
     prob_hit: f64,
     build_size: &'static str,
@@ -53,6 +54,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
     // Build Side: nation (25 rows) | Probe Side: customer (1.5M rows)
     HashJoinQuery {
         sql: r###"SELECT n_nationkey FROM nation JOIN customer ON c_nationkey = n_nationkey"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "25",
@@ -70,6 +72,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
     JOIN (
       SELECT n_nationkey * 40 as k FROM nation
     ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.026,
         prob_hit: 1.0,
         build_size: "25",
@@ -79,6 +82,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
     // Q3: 100% Density, 100% Hit rate
     HashJoinQuery {
         sql: r###"SELECT s_suppkey FROM supplier JOIN lineitem ON s_suppkey = l_suppkey"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "100K",
@@ -95,6 +99,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 0.1,
         build_size: "100K",
@@ -111,6 +116,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 4 / 3 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.75,
         prob_hit: 1.0,
         build_size: "100K",
@@ -131,6 +137,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 4 / 3 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.75,
         prob_hit: 0.1,
         build_size: "100K",
@@ -147,6 +154,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 2 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.5,
         prob_hit: 1.0,
         build_size: "100K",
@@ -167,6 +175,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 2 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.5,
         prob_hit: 0.1,
         build_size: "100K",
@@ -183,6 +192,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 5 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.2,
         prob_hit: 1.0,
         build_size: "100K",
@@ -203,6 +213,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 5 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.2,
         prob_hit: 0.1,
         build_size: "100K",
@@ -219,6 +230,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 10 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.1,
         prob_hit: 1.0,
         build_size: "100K",
@@ -239,6 +251,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 10 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.1,
         prob_hit: 0.1,
         build_size: "100K",
@@ -255,6 +268,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         JOIN (
           SELECT s_suppkey * 100 as k FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.01,
         prob_hit: 1.0,
         build_size: "100K",
@@ -275,6 +289,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
             JOIN (
               SELECT s_suppkey * 100 as k FROM supplier
             ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.01,
         prob_hit: 0.1,
         build_size: "100K",
@@ -298,6 +313,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
                  END as k 
           FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.2,
         prob_hit: 0.1,
         build_size: "100K_(20%_dups)",
@@ -324,6 +340,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         FROM (SELECT CAST(n_nationkey AS INT) as k FROM nation) n
         RIGHT SEMI JOIN (SELECT CAST(c_nationkey AS INT) as k FROM customer) c
         ON n.k = c.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "25",
@@ -337,6 +354,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         FROM (SELECT CAST(s_suppkey AS INT) as k FROM supplier) s
         RIGHT SEMI JOIN (SELECT CAST(l_suppkey AS INT) as k FROM lineitem) l
         ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "100K",
@@ -353,6 +371,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
         ) l
         ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 0.1,
         build_size: "100K",
@@ -379,6 +398,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         FROM (SELECT CAST(n_nationkey AS INT) as k FROM nation) n
         RIGHT ANTI JOIN (SELECT CAST(c_nationkey AS INT) as k FROM customer) c
         ON n.k = c.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "25",
@@ -392,6 +412,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         FROM (SELECT CAST(s_suppkey AS INT) as k FROM supplier) s
         RIGHT ANTI JOIN (SELECT CAST(l_suppkey AS INT) as k FROM lineitem) l
         ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "100K",
@@ -408,6 +429,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
         ) l
         ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 0.1,
         build_size: "100K",
@@ -430,6 +452,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
         ) l
         ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 0.01,
         build_size: "100K_(fanout_100)",
@@ -453,6 +476,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
           WHERE l_orderkey % 265 = 0
         ) l ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "32K_(fanout~78)",
@@ -475,6 +499,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
           WHERE l_orderkey % 3000 = 0
         ) l ON s.k = l.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "3K_(single_hot_bucket)",
@@ -499,6 +524,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           FROM lineitem
           WHERE l_orderkey % 250 = 0
         ) l ON s.k1 = l.k1 AND s.k2 = l.k2"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 1.0,
         build_size: "20K_(fanout~78_multi_key)",
@@ -513,6 +539,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         sql: r###"SELECT count(*)
         FROM (SELECT o_custkey as k FROM orders WHERE o_custkey <= 40000) b
         JOIN (SELECT o_custkey as k FROM orders) p ON b.k = p.k"###,
+        setup_sql: None,
         density: 1.0,
         prob_hit: 0.027,
         build_size: "270K_dense_keys",
@@ -525,6 +552,7 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
         sql: r###"SELECT count(*)
         FROM (SELECT o_custkey as k FROM orders WHERE o_custkey % 37 = 0) b
         JOIN (SELECT o_custkey as k FROM orders) p ON b.k = p.k"###,
+        setup_sql: None,
         density: 0.027,
         prob_hit: 0.027,
         build_size: "270K_sparse_keys",
@@ -547,10 +575,34 @@ const HASH_QUERIES: &[HashJoinQuery] = &[
           SELECT CASE WHEN s_suppkey <= 100 THEN 0 ELSE s_suppkey * 80 + 2 END as k
           FROM supplier
         ) s ON l.k = s.k"###,
+        setup_sql: None,
         density: 0.01,
         prob_hit: 0.2,
         build_size: "6M_(1.5M_one_key)",
         probe_size: "100K_count",
+        isolate_partitioned_join: true,
+    },
+    // Q29: expensive build, cheap probe.
+    // Build: 3M rows, 30K distinct keys (100 rows per key), 128-byte string keys
+    // Probe: 10K rows, 1% hit rate
+    HashJoinQuery {
+        sql: r###"SELECT count(*) AS match_count
+        FROM hj_large_string_build b
+        JOIN (
+          SELECT repeat('x', 120) || lpad(CAST(
+            CASE WHEN value % 100 = 0 THEN value * 2 ELSE value * 2 + 1 END
+            AS VARCHAR), 8, '0') AS k
+          FROM range(10000)
+        ) p ON b.k = p.k"###,
+        setup_sql: Some(
+            r###"CREATE TABLE hj_large_string_build AS
+            SELECT repeat('x', 120) || lpad(CAST((value % 30000) * 2 AS VARCHAR), 8, '0') AS k
+            FROM range(3000000)"###,
+        ),
+        density: 0.5,
+        prob_hit: 0.01,
+        build_size: "3M_(fanout_100_long_keys)",
+        probe_size: "10K_long_keys_count",
         isolate_partitioned_join: true,
     },
 ];
@@ -604,6 +656,10 @@ impl RunOpt {
         for query_id in query_range {
             let query_index = query_id - 1;
             let query = &HASH_QUERIES[query_index];
+
+            if let Some(setup_sql) = query.setup_sql {
+                ctx.sql(setup_sql).await?.collect().await?;
+            }
 
             let case_name = format!(
                 "Query {}_density={}_prob_hit={}_{}*{}",
