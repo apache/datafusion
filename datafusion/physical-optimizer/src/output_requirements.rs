@@ -28,7 +28,7 @@ use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
-    ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
+    ExecutionPlanProperties, LimitBehavior, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, StatisticsArgs,
 };
 
@@ -282,12 +282,15 @@ impl ExecutionPlan for OutputRequirementExec {
         )
     }
 
+    /// Passes its input's rows through. The marker only carries requirements
+    /// between rules, but a plan optimized outside the physical planner, which
+    /// removes it, can still hold one.
     fn execute(
         &self,
-        _partition: usize,
-        _context: Arc<TaskContext>,
+        partition: usize,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        unreachable!();
+        self.input.execute(partition, context)
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
@@ -362,6 +365,10 @@ impl ExecutionPlan for OutputRequirementExec {
 
     fn fetch(&self) -> Option<usize> {
         self.fetch
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::MoveToInput
     }
 
     fn apply_expressions(
