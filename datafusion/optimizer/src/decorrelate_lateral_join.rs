@@ -180,10 +180,10 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         }
     }
 
-    // Use a left join when the user wrote LEFT LATERAL or when a scalar
-    // aggregation was pulled up (preserves outer rows with no matches).
+    // Regrouping an ungrouped aggregate by correlation keys loses its result
+    // for outer rows with no match. A left join keeps those rows for compensation.
     let join_type =
-        if original_join_type == JoinType::Left || pull_up.pulled_up_scalar_agg {
+        if original_join_type == JoinType::Left || pull_up.regrouped_scalar_agg {
             JoinType::Left
         } else {
             JoinType::Inner
@@ -215,7 +215,7 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     //   interfering with count-bug compensation.
     let (join_filter, post_join_filter, on_condition_for_projection) =
         if original_join_type == JoinType::Left {
-            if pull_up.pulled_up_scalar_agg {
+            if pull_up.regrouped_scalar_agg {
                 (correlation_filter, None, original_join_filter)
             } else {
                 let combined = conjunction(

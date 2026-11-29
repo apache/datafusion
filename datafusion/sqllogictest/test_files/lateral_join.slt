@@ -181,6 +181,43 @@ ORDER BY t1.id;
 2 b 1
 3 c 0
 
+statement ok
+CREATE TABLE lateral_outer(a INT) AS VALUES (1), (2), (4);
+
+statement ok
+CREATE TABLE lateral_inner(a INT) AS VALUES (1), (2), (2), (3);
+
+statement ok
+CREATE TABLE lateral_count_input(b INT) AS VALUES (10), (20);
+
+# An uncorrelated COUNT in the other input cannot produce a match for a = 4.
+query III
+SELECT t.a, s.a, s.c
+FROM lateral_outer t, LATERAL (
+  SELECT *
+  FROM (SELECT a FROM lateral_inner WHERE a = t.a),
+       (SELECT count(*) AS c FROM lateral_count_input) z
+) s
+ORDER BY 1, 2;
+----
+1 1 2
+2 2 2
+2 2 2
+
+query III
+SELECT t.a, s.a, s.c
+FROM lateral_outer t LEFT JOIN LATERAL (
+  SELECT *
+  FROM (SELECT a FROM lateral_inner WHERE a = t.a),
+       (SELECT count(*) AS c FROM lateral_count_input) z
+) s ON s.c = t.a
+ORDER BY 1, 2;
+----
+1 NULL NULL
+2 2 2
+2 2 2
+4 NULL NULL
+
 # SUM returns NULL for empty groups
 query ITI
 SELECT t1.id, t1.val, sub.total
