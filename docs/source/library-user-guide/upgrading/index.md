@@ -34,6 +34,33 @@ trait.
 [#28009]: https://github.com/apache/datafusion/pull/28009
 [`ScalarUdfFromProto`]: https://docs.rs/datafusion-execution/latest/datafusion_execution/proto/trait.ScalarUdfFromProto.html
 
+### `OutputRequirementExec` stays in the plan until the physical planner's final check
+
+`PhysicalOptimizer::new()` no longer includes
+`OutputRequirements::new_remove_mode()`, so that the physical planner can check
+the query's `ORDER BY` after every rule ([#26481]). If you add physical
+optimizer rules or run the rules yourself:
+
+- A rule that matches on the root node must look through
+  `OutputRequirementExec`:
+
+  ```rust,ignore
+  let root = match plan.downcast_ref::<OutputRequirementExec>() {
+      Some(marker) => marker.input(),
+      None => plan,
+  };
+  ```
+
+- A rule that breaks the query's `ORDER BY` now fails planning. If it adds a
+  node above the sort, that node must report the order it keeps in its plan
+  properties.
+- Do not position rules relative to the removal rule, which is gone from the
+  list.
+- If you run the rules without the physical planner and serialize the plan with
+  `datafusion-proto`, run `OutputRequirements::new_remove_mode()` first.
+
+[#26481]: https://github.com/apache/datafusion/issues/26481
+
 ### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
 Remove any explicit setting of `datafusion.execution.coalesce_batches`
