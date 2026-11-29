@@ -837,8 +837,7 @@ impl PullUpCorrelatedExpr {
             }
             // `f_down` checked that the pulled up filters do not read an
             // unnested column.
-            LogicalPlan::Unnest(_) => self.pass_through_pulled_up_cols(plan),
-            LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
+            LogicalPlan::Unnest(_) | LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
                 // A regrouped aggregate below gives no row for an outer row
                 // without a match, where the aggregate gave one. `IN` and the
                 // `EXISTS` retry run without count bug handling, so
