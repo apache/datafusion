@@ -790,12 +790,19 @@ impl BufferedBatch {
         }
     }
 
+    /// The buffered `batch`, reduced to the columns of `projection`, if any,
+    /// once its join keys are computed.
     fn try_new(
         batch: RecordBatch,
         range: Range<usize>,
         on_column: &[PhysicalExprRef],
+        projection: Option<&[usize]>,
     ) -> Result<Self> {
         let join_arrays = join_arrays(&batch, on_column)?;
+        let batch = match projection {
+            Some(projection) => batch.project(projection)?,
+            None => batch,
+        };
 
         let (size_estimation, join_arrays_mem) = Self::memory_sizes(&batch, &join_arrays);
 
@@ -889,6 +896,9 @@ pub(super) struct MaterializingSortMergeJoinStream {
     /// filter's order (see [`Self::materialize_pairs`]).
     pub streamed_filter_columns: Vec<usize>,
     pub buffered_filter_columns: Vec<usize>,
+    /// The buffered input's columns that buffered batches keep, when they drop
+    /// some. The buffered column indices above address the kept columns.
+    pub buffered_projection: Option<Vec<usize>>,
     /// Whether this join filters the pairs of a freeze before it materializes
     /// them (see [`Self::materialize_pairs`]). An outer join always does, which
     /// also spares the deferred filter the pairs that fail.
@@ -1135,7 +1145,7 @@ impl MaterializingSortMergeJoinStream {
     pub fn try_new(
         schema: SchemaRef,
         streamed_columns: Vec<usize>,
-        buffered_columns: Vec<usize>,
+        mut buffered_columns: Vec<usize>,
         sort_options: Vec<SortOptions>,
         null_equality: NullEquality,
         streamed: SendableRecordBatchStream,
@@ -1147,11 +1157,11 @@ impl MaterializingSortMergeJoinStream {
         batch_size: usize,
         join_metrics: SortMergeJoinMetrics,
         reservation: MemoryReservation,
-        spill_manager: SpillManager,
+        mut spill_manager: SpillManager,
         runtime_env: Arc<RuntimeEnv>,
     ) -> Result<SendableRecordBatchStream> {
         let streamed_schema = streamed.schema();
-        let buffered_schema = buffered.schema();
+        let mut buffered_schema = buffered.schema();
         debug_assert!(
             matches!(
                 join_type,
@@ -1176,7 +1186,7 @@ impl MaterializingSortMergeJoinStream {
                 .collect::<Vec<_>>()
         };
         let streamed_filter_columns = filter_columns(streamed_side);
-        let buffered_filter_columns = filter_columns(buffered_side);
+        let mut buffered_filter_columns = filter_columns(buffered_side);
         let mut streamed_gathered_columns = streamed_columns.clone();
         let mut buffered_gathered_columns = buffered_columns.clone();
         let filter = filter.map(|f| {
@@ -1214,6 +1224,25 @@ impl MaterializingSortMergeJoinStream {
                 || unread(&streamed_columns, &streamed_filter_columns)
                     + unread(&buffered_columns, &buffered_filter_columns)
                     >= 2);
+        // Buffered batches keep only the gathered columns, in their order, once
+        // their join keys are computed, so the columns are renumbered.
+        let buffered_projection = (!buffered_gathered_columns
+            .iter()
+            .copied()
+            .eq(0..buffered_schema.fields().len()))
+        .then(|| {
+            let projection = take(&mut buffered_gathered_columns);
+            let position = |c: &usize| projection.iter().position(|p| p == c).unwrap();
+            buffered_filter_columns =
+                buffered_filter_columns.iter().map(position).collect();
+            buffered_columns = (0..buffered_columns.len()).collect();
+            buffered_gathered_columns = (0..projection.len()).collect();
+            projection
+        });
+        if let Some(projection) = &buffered_projection {
+            buffered_schema = Arc::new(buffered_schema.project(projection)?);
+            spill_manager = spill_manager.with_schema(Arc::clone(&buffered_schema));
+        }
         let filter_schema = if deferred_filtering && let Some(f) = &filter {
             let mut fields = Vec::with_capacity(f.schema().fields().len());
             for (column_index, field) in
@@ -1255,6 +1284,7 @@ impl MaterializingSortMergeJoinStream {
             buffered_gathered_columns,
             streamed_filter_columns,
             buffered_filter_columns,
+            buffered_projection,
             filter_first,
             filter,
             joined_record_batches: JoinedRecordBatches {
@@ -1976,8 +2006,12 @@ impl MaterializingSortMergeJoinStream {
                     self.join_metrics.input_rows().add(batch.num_rows());
 
                     if batch.num_rows() > 0 {
-                        let buffered_batch =
-                            BufferedBatch::try_new(batch, 0..1, &self.on_buffered)?;
+                        let buffered_batch = BufferedBatch::try_new(
+                            batch,
+                            0..1,
+                            &self.on_buffered,
+                            self.buffered_projection.as_deref(),
+                        )?;
                         self.allocate_reservation(buffered_batch)?;
                         self.streamed_buffered_cmp = None;
                         return Ok(true);
@@ -2031,8 +2065,12 @@ impl MaterializingSortMergeJoinStream {
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
                         if batch.num_rows() > 0 {
-                            let buffered_batch =
-                                BufferedBatch::try_new(batch, 0..0, &self.on_buffered)?;
+                            let buffered_batch = BufferedBatch::try_new(
+                                batch,
+                                0..0,
+                                &self.on_buffered,
+                                self.buffered_projection.as_deref(),
+                            )?;
                             self.allocate_reservation(buffered_batch)?;
                             self.buffered_equality_cmp = None;
                         }
