@@ -293,6 +293,58 @@ impl ProjectionExec {
     fn overrides_metadata(&self) -> bool {
         self.overrides_metadata
     }
+
+    fn remap_sort_order(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<Option<(Vec<PhysicalSortExpr>, bool)>> {
+        let child = self.input();
+        let mut child_order = Vec::with_capacity(order.len());
+        let mut removed_cast = false;
+
+        for sort_expr in order {
+            let mut can_pushdown = true;
+            let transformed = Arc::clone(&sort_expr.expr).transform(|expr| {
+                if let Some(col) = expr.downcast_ref::<Column>() {
+                    if col.index() >= self.expr().len() {
+                        can_pushdown = false;
+                        return Ok(Transformed::no(expr));
+                    }
+
+                    let projected = &self.expr()[col.index()].expr;
+                    if projected.is::<Column>() {
+                        return Ok(Transformed::yes(Arc::clone(projected)));
+                    }
+
+                    // A lossless cast preserves the column's order, but removing
+                    // it inside a larger sort expression can change its arithmetic.
+                    if sort_expr.expr.is::<Column>()
+                        && let Some(cast) = projected.downcast_ref::<CastExpr>()
+                        && cast.expr().is::<Column>()
+                        && cast.is_bigger_cast(&cast.expr().data_type(&child.schema())?)
+                    {
+                        removed_cast = true;
+                        Ok(Transformed::yes(Arc::clone(cast.expr())))
+                    } else {
+                        can_pushdown = false;
+                        Ok(Transformed::no(expr))
+                    }
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })?;
+
+            if !can_pushdown {
+                return Ok(None);
+            }
+
+            child_order.push(PhysicalSortExpr {
+                expr: transformed.data,
+                options: sort_expr.options,
+            });
+        }
+        Ok(Some((child_order, removed_cast)))
+    }
 }
 
 impl DisplayAs for ProjectionExec {
@@ -561,58 +613,12 @@ impl ExecutionPlan for ProjectionExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        let child = self.input();
-        let mut child_order = Vec::with_capacity(order.len());
-        let mut removed_cast = false;
-
-        // Check and transform sort expressions
-        for sort_expr in order {
-            // Recursively transform the expression
-            let mut can_pushdown = true;
-            let transformed = Arc::clone(&sort_expr.expr).transform(|expr| {
-                if let Some(col) = expr.downcast_ref::<Column>() {
-                    // Check if column index is valid.
-                    // This should always be true but fail gracefully if it's not.
-                    if col.index() >= self.expr().len() {
-                        can_pushdown = false;
-                        return Ok(Transformed::no(expr));
-                    }
-
-                    let projected = &self.expr()[col.index()].expr;
-                    if projected.is::<Column>() {
-                        return Ok(Transformed::yes(Arc::clone(projected)));
-                    }
-
-                    // A lossless cast preserves the column's order, but removing
-                    // it inside a larger sort expression can change its arithmetic.
-                    if sort_expr.expr.is::<Column>()
-                        && let Some(cast) = projected.downcast_ref::<CastExpr>()
-                        && cast.expr().is::<Column>()
-                        && cast.is_bigger_cast(&cast.expr().data_type(&child.schema())?)
-                    {
-                        removed_cast = true;
-                        Ok(Transformed::yes(Arc::clone(cast.expr())))
-                    } else {
-                        can_pushdown = false;
-                        Ok(Transformed::no(expr))
-                    }
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })?;
-
-            if !can_pushdown {
-                return Ok(SortOrderPushdownResult::Unsupported);
-            }
-
-            child_order.push(PhysicalSortExpr {
-                expr: transformed.data,
-                options: sort_expr.options,
-            });
-        }
+        let Some((child_order, removed_cast)) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
 
         // Recursively push down to child node
-        match child.try_pushdown_sort(&child_order)? {
+        match self.input().try_pushdown_sort(&child_order)? {
             SortOrderPushdownResult::Exact { inner } => {
                 let new_exec =
                     replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
@@ -649,6 +655,21 @@ impl ExecutionPlan for ProjectionExec {
                 Ok(SortOrderPushdownResult::Unsupported)
             }
         }
+    }
+
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let Some((child_order, _removed_cast)) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        self.input()
+            .try_pushdown_sort_inexact(&child_order)?
+            .try_map(|inner| {
+                replace_children_if_necessary(Arc::new(self.clone()), vec![inner])
+            })
+            .map(SortOrderPushdownResult::into_inexact)
     }
 
     #[cfg(feature = "proto")]
