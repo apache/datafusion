@@ -644,6 +644,33 @@ impl FilterExec {
             input.boundedness(),
         ))
     }
+
+    fn remap_sort_order(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<Option<Vec<PhysicalSortExpr>>> {
+        match &self.projection {
+            None => Ok(Some(order.to_vec())),
+            Some(projection) => {
+                // Remap parent output column indices back to child input column indices
+                let remapper = FilterRemapper::with_column_mapping(
+                    self.input.schema(),
+                    projection.iter().copied().enumerate().collect(),
+                );
+                let mut child_order = Vec::with_capacity(order.len());
+                for sort_expr in order {
+                    let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+                        return Ok(None);
+                    };
+                    child_order.push(PhysicalSortExpr {
+                        expr,
+                        options: sort_expr.options,
+                    });
+                }
+                Ok(Some(child_order))
+            }
+        }
+    }
 }
 
 impl DisplayAs for FilterExec {
@@ -1015,31 +1042,31 @@ impl ExecutionPlan for FilterExec {
         if self.fetch.is_some() {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
-
-        let child_order = match &self.projection {
-            None => order.to_vec(),
-            Some(projection) => {
-                // Remap parent output column indices back to child input column indices
-                let remapper = FilterRemapper::with_column_mapping(
-                    self.input.schema(),
-                    projection.iter().copied().enumerate().collect(),
-                );
-                let mut child_order = Vec::with_capacity(order.len());
-                for sort_expr in order {
-                    let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
-                        return Ok(SortOrderPushdownResult::Unsupported);
-                    };
-                    child_order.push(PhysicalSortExpr {
-                        expr,
-                        options: sort_expr.options,
-                    });
-                }
-                child_order
-            }
+        let Some(child_order) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
         };
-
         self.input
             .try_pushdown_sort(&child_order)?
+            .try_map(|new_input| {
+                let new_filter = FilterExecBuilder::from(self)
+                    .with_input(new_input)
+                    .build()?;
+                Ok(Arc::new(new_filter) as Arc<dyn ExecutionPlan>)
+            })
+    }
+
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if self.fetch.is_some() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let Some(child_order) = self.remap_sort_order(order)? else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        self.input
+            .try_pushdown_sort_inexact(&child_order)?
             .try_map(|new_input| {
                 let new_filter = FilterExecBuilder::from(self)
                     .with_input(new_input)

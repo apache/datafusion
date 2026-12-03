@@ -214,6 +214,25 @@ pub trait DataSource: Any + Send + Sync + Debug {
         Ok(SortOrderPushdownResult::Unsupported)
     }
 
+    /// Push down an approximate sort order hint without requesting exact row-level ordering.
+    ///
+    /// See [`ExecutionPlan::try_pushdown_sort_inexact`] for details.
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
+        let input_partitions = self.output_partitioning().partition_count();
+        match self.try_pushdown_sort(order)? {
+            SortOrderPushdownResult::Exact { inner }
+            | SortOrderPushdownResult::Inexact { inner }
+                if inner.output_partitioning().partition_count() == input_partitions =>
+            {
+                Ok(SortOrderPushdownResult::Inexact { inner })
+            }
+            _ => Ok(SortOrderPushdownResult::Unsupported),
+        }
+    }
+
     /// Returns a variant of this `DataSource` that is aware of order-sensitivity.
     #[deprecated(
         since = "56.0.0",
@@ -571,6 +590,18 @@ impl ExecutionPlan for DataSourceExec {
         // Delegate to the data source and wrap result with DataSourceExec
         self.data_source
             .try_pushdown_sort(order)?
+            .try_map(|new_data_source| {
+                let new_exec = self.clone().with_data_source(new_data_source);
+                Ok(Arc::new(new_exec) as Arc<dyn ExecutionPlan>)
+            })
+    }
+
+    fn try_pushdown_sort_inexact(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        self.data_source
+            .try_pushdown_sort_inexact(order)?
             .try_map(|new_data_source| {
                 let new_exec = self.clone().with_data_source(new_data_source);
                 Ok(Arc::new(new_exec) as Arc<dyn ExecutionPlan>)
