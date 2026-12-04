@@ -272,13 +272,11 @@ impl DictionaryPreservation {
         let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
             return Ok(None);
         };
-        if config.limit.is_some() {
-            return Ok(None);
-        }
-        if Self::first_file_physical_statistics(config).is_none() {
-            return Ok(None);
-        }
-        if config.file_source.exact_filter().is_some() {
+        if config.limit.is_some()
+            || config.file_source.exact_filter().is_some()
+            || !Self::filter_scan_may_meet_minimum_work(config)
+            || Self::first_file_physical_statistics(config).is_none()
+        {
             return Ok(None);
         }
 
@@ -1253,6 +1251,22 @@ impl DictionaryPreservation {
         (!files_by_path.is_empty()).then(|| files_by_path.into_values().collect())
     }
 
+    fn filter_rows_can_meet_minimum_work(rows: usize) -> bool {
+        let max_work_bytes_per_row =
+            DictionaryUse::Filter.work_bytes_per_row(UTF8_VIEW_SLOT_BYTES);
+        max_work_bytes_per_row > 0
+            && rows
+                >= DictionaryUse::Filter
+                    .min_work_bytes()
+                    .div_ceil(max_work_bytes_per_row)
+    }
+
+    fn filter_scan_may_meet_minimum_work(config: &FileScanConfig) -> bool {
+        config
+            .exact_unfiltered_num_rows()
+            .is_none_or(Self::filter_rows_can_meet_minimum_work)
+    }
+
     /// Cheap reject-only gate before validating and deduplicating every file
     /// range. Acceptance still requires the full scan-wide checks below.
     fn first_file_physical_statistics(
@@ -1694,6 +1708,7 @@ impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
             };
             if scan_config.limit.is_some()
                 || scan_config.file_source.exact_filter().is_some()
+                || !DictionaryPreservation::filter_scan_may_meet_minimum_work(scan_config)
                 || DictionaryPreservation::first_file_physical_statistics(scan_config)
                     .is_none()
             {
@@ -2164,6 +2179,28 @@ mod tests {
             FilterExecBuilder::new(predicate, scan)
                 .apply_projection(Some(projection))?
                 .build()?,
+        ))
+    }
+
+    fn with_filter_scan_num_rows(
+        plan: &Arc<dyn ExecutionPlan>,
+        num_rows: Precision<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filter = plan
+            .downcast_ref::<FilterExec>()
+            .expect("test plan should be a filter");
+        let config = find_scan(plan)
+            .expect("test plan should contain a file scan")
+            .clone();
+        let mut statistics = config.statistics();
+        statistics.num_rows = num_rows;
+        let scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::from(config)
+                .with_statistics(statistics)
+                .build(),
+        );
+        Ok(Arc::new(
+            FilterExecBuilder::from(filter).with_input(scan).build()?,
         ))
     }
 
@@ -2817,6 +2854,16 @@ mod tests {
         let scan = find_scan(&no_statistics)
             .expect("no-statistics wrapper should retain the scan");
         assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+
+        config.execution.collect_statistics = true;
+        let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
+        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        let small =
+            with_filter_scan_num_rows(&plan, Precision::Exact(rows_at_threshold - 1))?;
+        let small = ProjectionPushdownWithDictionaryPreservation::new()
+            .optimize(small, &config)?;
+        let scan = find_scan(&small).expect("small plan should retain the scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
         Ok(())
     }
 
@@ -3382,6 +3429,13 @@ mod tests {
         )]));
         let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
         let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        assert_eq!(rows_at_threshold, 2_796_203);
+        assert!(!DictionaryPreservation::filter_rows_can_meet_minimum_work(
+            rows_at_threshold - 1
+        ));
+        assert!(DictionaryPreservation::filter_rows_can_meet_minimum_work(
+            rows_at_threshold
+        ));
         for (rows, expected) in [
             (Some(rows_at_threshold - 1), false),
             (Some(rows_at_threshold), true),
@@ -3452,6 +3506,34 @@ mod tests {
             None,
             DictionaryUse::Filter,
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_scan_row_count_gate_boundaries() -> Result<()> {
+        let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
+        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        for (num_rows, expected_rewrite) in [
+            (Precision::Exact(rows_at_threshold - 1), false),
+            (Precision::Exact(rows_at_threshold), true),
+            (Precision::Inexact(rows_at_threshold - 1), true),
+            (Precision::Absent, true),
+        ] {
+            let plan =
+                equality_filter_plan(false, MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE)?;
+            let plan = with_filter_scan_num_rows(&plan, num_rows)?;
+            let optimized = optimize_filter(Arc::clone(&plan))?;
+            if expected_rewrite {
+                let scan =
+                    find_scan(&optimized).expect("rewritten plan should retain the scan");
+                assert!(matches!(
+                    scan.file_schema().field(1).data_type(),
+                    DataType::Dictionary(_, _)
+                ));
+            } else {
+                assert!(Arc::ptr_eq(&optimized, &plan));
+            }
+        }
         Ok(())
     }
 

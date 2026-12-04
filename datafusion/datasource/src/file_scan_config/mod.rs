@@ -1353,6 +1353,17 @@ impl FileScanConfig {
         }
     }
 
+    /// Returns the exact table row count before source filters, when known.
+    ///
+    /// This is an upper bound on the rows a filtered scan can emit.
+    #[doc(hidden)]
+    pub fn exact_unfiltered_num_rows(&self) -> Option<usize> {
+        match self.statistics.num_rows {
+            Precision::Exact(rows) => Some(rows),
+            Precision::Inexact(_) | Precision::Absent => None,
+        }
+    }
+
     /// Returns the unprojected table statistics, marking them as inexact if filters are present.
     ///
     /// When filters are pushed down (including pruning predicates and bloom filters),
@@ -3000,6 +3011,7 @@ mod tests {
         .build();
 
         assert_eq!(config.effective_num_rows(), Precision::Exact(100));
+        assert_eq!(config.exact_unfiltered_num_rows(), Some(100));
     }
 
     #[test]
@@ -3015,6 +3027,10 @@ mod tests {
             input_num_rows: Precision<usize>,
             expected_num_rows: Precision<usize>,
         ) {
+            let expected_exact_unfiltered = match input_num_rows {
+                Precision::Exact(rows) => Some(rows),
+                Precision::Inexact(_) | Precision::Absent => None,
+            };
             let schema = Arc::new(Schema::new(vec![Field::new(
                 "col0",
                 DataType::Int32,
@@ -3039,6 +3055,10 @@ mod tests {
 
             assert_eq!(config.effective_num_rows(), expected_num_rows);
             assert_eq!(config.statistics().num_rows, expected_num_rows);
+            assert_eq!(
+                config.exact_unfiltered_num_rows(),
+                expected_exact_unfiltered
+            );
         }
     }
 

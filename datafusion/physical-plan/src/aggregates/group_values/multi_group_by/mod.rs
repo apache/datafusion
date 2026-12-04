@@ -411,6 +411,8 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     /// buffers so repeated values arrays can reuse them without allocation
     /// churn.
     #[cfg(not(feature = "force_hash_collisions"))]
+    #[cold]
+    #[inline(never)]
     fn release_dictionary_bootstrap_scratch(&mut self) {
         self.vectorized_operation_buffers.clear_shrink(0);
         self.hashes_buffer.clear();
@@ -431,6 +433,8 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     /// Interning this compact array establishes the same value-to-group mapping
     /// as the full batch without allocating equality scratch per input row.
     #[cfg(not(feature = "force_hash_collisions"))]
+    #[cold]
+    #[inline(never)]
     fn compact_dictionary_bootstrap(array: &ArrayRef) -> Result<Option<ArrayRef>> {
         let Some(dictionary) = array.as_any_dictionary_opt() else {
             return Ok(None);
