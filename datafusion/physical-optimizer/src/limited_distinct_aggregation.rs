@@ -162,8 +162,12 @@ impl LimitedDistinctAggregation {
         let preserve_dictionaries = preserve_dictionaries
             && optimizer.enable_dictionary_preservation
             && context.config_options().execution.collect_statistics;
-        if !optimize_distinct && !preserve_dictionaries {
-            return Ok(plan);
+        if !preserve_dictionaries {
+            return if optimize_distinct {
+                plan.transform_down(Self::transform_limit).data()
+            } else {
+                Ok(plan)
+            };
         }
 
         // Both optimizations target aggregates at this point in the pipeline.
@@ -180,14 +184,18 @@ impl LimitedDistinctAggregation {
                 plan
             };
 
+            // Dictionary aggregation requires at least one grouping key. Keep
+            // scalar aggregates on the existing rule's no-op path instead of
+            // entering the dictionary analysis for every aggregate stage.
+            if plan
+                .downcast_ref::<AggregateExec>()
+                .is_none_or(|aggregate| aggregate.group_expr().is_empty())
+            {
+                return Ok(Transformed::no(plan));
+            }
+
             Ok(
-                match preserve_dictionaries
-                    .then(|| {
-                        DictionaryPreservation::try_rewrite_aggregate(&plan, context)
-                    })
-                    .transpose()?
-                    .flatten()
-                {
+                match DictionaryPreservation::try_rewrite_aggregate(&plan, context)? {
                     Some(rewritten) => Transformed::yes(rewritten),
                     None => Transformed::no(plan),
                 },

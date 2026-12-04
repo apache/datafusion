@@ -12,11 +12,11 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
-use datafusion_common::{PhysicalFileStatistics, Result};
+use datafusion_common::{DictionaryDistinctCountSource, PhysicalFileStatistics, Result};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ARROW_SCHEMA_META_KEY, encode_arrow_schema};
-use parquet::basic::Encoding;
+use parquet::basic::{ColumnOrder, Encoding, SortOrder};
 use parquet::data_type::{ByteArray, ByteArrayType};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -27,9 +27,12 @@ use tempfile::tempdir;
 
 const VALUE: &str = "dictionary-value-dictionary-value";
 const OTHER_VALUE: &str = "second-dictionary-value-second-dictionary-value";
+const GROUP_VALUE: &str = "A";
+const GROUP_OTHER_VALUE: &str = "R";
 const ROWS_PER_ROW_GROUP: usize = 150_000;
 const FILTER_ROWS_PER_ROW_GROUP: usize = 1_398_102;
 const FILE_COUNT: usize = 2;
+const AGGREGATE_FILE_COUNT: usize = FILE_COUNT + 1;
 const QUERY: &str =
     "SELECT key, COUNT(*) AS count FROM t GROUP BY key ORDER BY key NULLS FIRST";
 // Keep this independent from the optimizer implementation so a policy change
@@ -39,9 +42,14 @@ const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 8;
 const MIN_AGGREGATE_VALUE_BYTES_FOR_TEST: usize = 8 * 1024 * 1024;
 const MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST: usize = 32 * 1024 * 1024;
 const FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST: usize = 12;
-const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST: usize = 10_000;
+const UTF8_VIEW_BYTES_PER_ROW_FOR_TEST: usize = 16;
 
-fn write_dictionary_file(path: &Path, rows_per_row_group: usize) -> Result<()> {
+fn write_dictionary_file(
+    path: &Path,
+    rows_per_row_group: usize,
+    row_group_values: [&str; 2],
+    include_null: bool,
+) -> Result<()> {
     let schema = Arc::new(parse_message_type(
         "message schema { OPTIONAL BYTE_ARRAY key; }",
     )?);
@@ -57,15 +65,22 @@ fn write_dictionary_file(path: &Path, rows_per_row_group: usize) -> Result<()> {
             .build(),
     );
     let mut writer = SerializedFileWriter::new(File::create(path)?, schema, properties)?;
-    for value in [VALUE, OTHER_VALUE] {
+    if rows_per_row_group == 0 {
+        writer.close()?;
+        return Ok(());
+    }
+    for value in row_group_values {
         let mut row_group = writer.next_row_group()?;
         let mut column = row_group
             .next_column()?
             .expect("test schema contains one column");
         let value = ByteArray::from(value);
-        let values = vec![value.clone(); rows_per_row_group - 1];
+        let value_count = rows_per_row_group - usize::from(include_null);
+        let values = vec![value.clone(); value_count];
         let mut definition_levels = vec![1; rows_per_row_group];
-        definition_levels[0] = 0;
+        if include_null {
+            definition_levels[0] = 0;
+        }
         column
             .typed::<ByteArrayType>()
             .write_batch_with_statistics(
@@ -74,7 +89,7 @@ fn write_dictionary_file(path: &Path, rows_per_row_group: usize) -> Result<()> {
                 None,
                 Some(&value),
                 Some(&value),
-                Some(1),
+                None,
             )?;
         column.close()?;
         row_group.close()?;
@@ -112,6 +127,42 @@ fn scan_has_physical_statistics(plan: &Arc<dyn ExecutionPlan>) -> Option<bool> {
         .find_map(scan_has_physical_statistics)
 }
 
+type DictionaryEvidence = (
+    Option<usize>,
+    Option<usize>,
+    Option<DictionaryDistinctCountSource>,
+);
+
+fn scan_dictionary_evidence(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<Vec<DictionaryEvidence>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+    {
+        return Some(
+            config
+                .file_groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .map(|file| {
+                    let statistics = file.extension::<PhysicalFileStatistics>();
+                    let column = statistics.and_then(|statistics| statistics.column(0));
+                    (
+                        statistics.and_then(|statistics| statistics.num_rows),
+                        column.and_then(|column| {
+                            column.dictionary_distinct_count_upper_bound
+                        }),
+                        column.and_then(|column| column.dictionary_distinct_count_source),
+                    )
+                })
+                .collect(),
+        );
+    }
+    plan.children()
+        .into_iter()
+        .find_map(scan_dictionary_evidence)
+}
+
 async fn register_table(ctx: &SessionContext, path: &Path) -> Result<()> {
     ctx.register_parquet(
         "t",
@@ -129,11 +180,22 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     let table_path = directory.path().join("table");
     let partition_path = table_path.join("bucket=1");
     create_dir_all(&partition_path)?;
+    write_dictionary_file(
+        &partition_path.join("part-0.parquet"),
+        0,
+        [GROUP_VALUE, GROUP_OTHER_VALUE],
+        false,
+    )?;
     let paths = (0..FILE_COUNT)
-        .map(|index| partition_path.join(format!("part-{index}.parquet")))
+        .map(|index| partition_path.join(format!("part-{}.parquet", index + 1)))
         .collect::<Vec<_>>();
     for path in &paths {
-        write_dictionary_file(path, ROWS_PER_ROW_GROUP)?;
+        write_dictionary_file(
+            path,
+            ROWS_PER_ROW_GROUP,
+            [GROUP_VALUE, GROUP_OTHER_VALUE],
+            true,
+        )?;
     }
 
     // Verify that the generated file carries every independent fact used by
@@ -151,7 +213,12 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
                 .is_none()
         );
         assert_eq!(reader.metadata().num_row_groups(), 2);
-        for (row_group, value) in [VALUE, OTHER_VALUE].into_iter().enumerate() {
+        assert_eq!(
+            reader.metadata().file_metadata().column_order(0),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)
+        );
+        for (row_group, value) in [GROUP_VALUE, GROUP_OTHER_VALUE].into_iter().enumerate()
+        {
             let column = reader.metadata().row_group(row_group).column(0);
             assert!(column.dictionary_page_offset().is_some());
             assert!(column.page_encoding_stats_mask().is_some_and(|mask| {
@@ -162,8 +229,17 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
                 column
                     .statistics()
                     .and_then(|statistics| statistics.distinct_count_opt()),
-                Some(1)
+                None
             );
+            let statistics = column
+                .statistics()
+                .expect("test row group must contain value statistics");
+            assert_eq!(statistics.null_count_opt(), Some(1));
+            assert!(!statistics.is_min_max_deprecated());
+            assert!(statistics.min_is_exact());
+            assert!(statistics.max_is_exact());
+            assert_eq!(statistics.min_bytes_opt(), Some(value.as_bytes()));
+            assert_eq!(statistics.max_bytes_opt(), Some(value.as_bytes()));
             let decoded_value_bytes = value.len() * (ROWS_PER_ROW_GROUP - 1);
             assert_eq!(
                 column.unencoded_byte_array_data_bytes(),
@@ -196,19 +272,13 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     .build()?;
     let batch = reader.next().expect("test file contains rows")?;
     assert_eq!(batch.schema(), dictionary_schema);
-    assert!(
-        FILE_COUNT * (VALUE.len() + OTHER_VALUE.len()) * (ROWS_PER_ROW_GROUP - 1)
-            >= MIN_AGGREGATE_VALUE_BYTES_FOR_TEST,
-        "test input must satisfy the aggregate workload threshold"
-    );
     const {
         assert!(
-            FILE_COUNT * ROWS_PER_ROW_GROUP * 2
-                >= FILE_COUNT * 2 * MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE_FOR_TEST,
-            "test input must satisfy the aggregate rows-per-distinct-value threshold"
+            FILE_COUNT * 2 * ROWS_PER_ROW_GROUP * UTF8_VIEW_BYTES_PER_ROW_FOR_TEST
+                >= MIN_AGGREGATE_VALUE_BYTES_FOR_TEST,
+            "test input must satisfy the aggregate workload threshold"
         );
     }
-
     let mut baseline_config = SessionConfig::new();
     baseline_config
         .options_mut()
@@ -224,6 +294,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         .await?
         .create_physical_plan()
         .await?;
+    let baseline_schema = baseline_plan.schema();
     assert_eq!(
         scan_details(&baseline_plan),
         Some((DataType::Utf8View, FILE_COUNT))
@@ -234,7 +305,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         .get_file_statistic_cache()
         .expect("file statistics cache should be enabled");
     let cached = statistics_cache.list_entries();
-    assert_eq!(cached.len(), FILE_COUNT);
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
     assert!(
         cached
             .values()
@@ -265,7 +336,7 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     assert_eq!(scan_has_physical_statistics(&unrelated_plan), Some(false));
     collect(unrelated_plan, ctx.task_ctx()).await?;
     let cached = statistics_cache.list_entries();
-    assert_eq!(cached.len(), FILE_COUNT);
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
     assert!(
         cached
             .values()
@@ -275,10 +346,11 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     // Unsupported data filters and scan limits make the dictionary rewrite
     // ineligible, so they must not backfill or attach its optional metadata.
     for query in [
-        "SELECT key, COUNT(*) FROM t WHERE key IS NOT NULL GROUP BY key",
-        "SELECT key FROM t LIMIT 1",
+        "SELECT key, COUNT(*) FROM t WHERE key IS NOT NULL GROUP BY key".to_string(),
+        format!("SELECT key FROM t WHERE key = '{GROUP_VALUE}'"),
+        "SELECT key FROM t LIMIT 1".to_string(),
     ] {
-        let ineligible_plan = ctx.sql(query).await?.create_physical_plan().await?;
+        let ineligible_plan = ctx.sql(&query).await?.create_physical_plan().await?;
         assert_eq!(scan_has_physical_statistics(&ineligible_plan), Some(false));
         assert!(matches!(
             scan_details(&ineligible_plan),
@@ -297,13 +369,36 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
     // This fixture is deliberately below the filter workload threshold: it
     // verifies metadata reachability without changing the scan representation.
     let equality_filter_plan = ctx
-        .sql(&format!("SELECT COUNT(*) FROM t WHERE key = '{VALUE}'"))
+        .sql(&format!(
+            "SELECT COUNT(*) FROM t WHERE key = '{GROUP_VALUE}'"
+        ))
         .await?
         .create_physical_plan()
         .await?;
     assert_eq!(
         scan_has_physical_statistics(&equality_filter_plan),
         Some(true)
+    );
+    let evidence = scan_dictionary_evidence(&equality_filter_plan)
+        .expect("scan should expose physical dictionary statistics");
+    assert_eq!(evidence.len(), AGGREGATE_FILE_COUNT);
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(_, _, source)| {
+                *source == Some(DictionaryDistinctCountSource::Footer)
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(_, _, source)| {
+                *source == Some(DictionaryDistinctCountSource::RowCountFallback)
+            })
+            .count(),
+        FILE_COUNT
     );
     assert!(matches!(
         scan_details(&equality_filter_plan),
@@ -312,18 +407,68 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
 
     let dataframe = ctx.sql(QUERY).await?;
     let plan = dataframe.create_physical_plan().await?;
+    let evidence = scan_dictionary_evidence(&plan)
+        .expect("scan should expose physical dictionary statistics");
+    assert_eq!(evidence.len(), AGGREGATE_FILE_COUNT);
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(rows, bound, source)| {
+                *rows == Some(0)
+                    && *bound == Some(0)
+                    && *source == Some(DictionaryDistinctCountSource::Footer)
+            })
+            .count(),
+        1,
+        "the exact empty file must be neutral"
+    );
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(_, _, source)| {
+                *source == Some(DictionaryDistinctCountSource::DictionaryPage)
+            })
+            .count(),
+        FILE_COUNT
+    );
     let cached = statistics_cache.list_entries();
-    assert_eq!(cached.len(), FILE_COUNT);
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
     assert!(
         cached
             .values()
             .all(|entry| entry.value.physical_statistics().is_some())
+    );
+    let cached_sources = cached
+        .values()
+        .filter_map(|entry| {
+            entry
+                .value
+                .physical_statistics()
+                .and_then(|statistics| statistics.column(0))
+                .and_then(|column| column.dictionary_distinct_count_source)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cached_sources.len(), AGGREGATE_FILE_COUNT);
+    assert_eq!(
+        cached_sources
+            .iter()
+            .filter(|source| **source == DictionaryDistinctCountSource::Footer)
+            .count(),
+        1
+    );
+    assert_eq!(
+        cached_sources
+            .iter()
+            .filter(|source| **source == DictionaryDistinctCountSource::DictionaryPage)
+            .count(),
+        FILE_COUNT
     );
 
     // The dictionary is an internal physical choice. SQL-visible output stays
     // Utf8View, while the actual Parquet scan preserves the file-native Utf8
     // dictionary values.
     assert_eq!(plan.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(plan.schema(), baseline_schema);
     assert_eq!(
         scan_details(&plan),
         Some((
@@ -358,20 +503,20 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         .downcast_ref::<Int64Array>()
         .expect("COUNT output should be Int64");
     assert!(key.is_null(0));
-    assert_eq!(count.value(0), (2 * FILE_COUNT) as i64);
-    assert_eq!(key.value(1), VALUE);
+    assert_eq!(count.value(0), (FILE_COUNT * 2) as i64);
+    assert_eq!(key.value(1), GROUP_VALUE);
     assert_eq!(
         count.value(1),
         (FILE_COUNT * (ROWS_PER_ROW_GROUP - 1)) as i64
     );
-    assert_eq!(key.value(2), OTHER_VALUE);
+    assert_eq!(key.value(2), GROUP_OTHER_VALUE);
     assert_eq!(
         count.value(2),
         (FILE_COUNT * (ROWS_PER_ROW_GROUP - 1)) as i64
     );
 
-    // A second plan is built from cached file metadata. Physical encoding
-    // facts must survive that path just like logical column statistics do.
+    // A second plan is built from cached file metadata. The decoded scalar NDV
+    // facts must survive that path without retaining query-local byte ranges.
     let cached_plan = ctx.sql(QUERY).await?.create_physical_plan().await?;
     assert!(matches!(
         scan_details(&cached_plan),
@@ -403,7 +548,7 @@ async fn preserves_native_dictionary_for_profitable_filter_only() -> Result<()> 
     let partition_path = table_path.join("bucket=1");
     create_dir_all(&partition_path)?;
     let path = partition_path.join("part-0.parquet");
-    write_dictionary_file(&path, FILTER_ROWS_PER_ROW_GROUP)?;
+    write_dictionary_file(&path, FILTER_ROWS_PER_ROW_GROUP, [VALUE, OTHER_VALUE], true)?;
 
     let reader = SerializedFileReader::new(File::open(&path)?)?;
     assert_eq!(reader.metadata().num_row_groups(), 2);

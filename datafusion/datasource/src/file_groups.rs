@@ -406,6 +406,11 @@ impl FileGroup {
         self.files.iter()
     }
 
+    /// Iterate mutably over the files in this group.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut PartitionedFile> {
+        self.files.iter_mut()
+    }
+
     pub fn into_inner(self) -> Vec<PartitionedFile> {
         self.files
     }

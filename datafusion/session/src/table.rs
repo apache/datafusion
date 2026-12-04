@@ -656,10 +656,11 @@ impl<'a> ScanArgs<'a> {
     /// or from some other metadata source.
     ///
     /// `TableProvider`s read these via [`Self::statistics_requests()`]; anything
-    /// a `TableProvider` cannot answer cheaply it simply ignores. DataFusion's
-    /// own `TableProvider`s ignore this field — it exists so a request can be
-    /// threaded from a custom optimizer rule (which annotates
-    /// `TableScan::statistics_requests`) through to a custom `TableProvider`.
+    /// a `TableProvider` cannot answer cheaply it simply ignores. Built-in
+    /// Parquet scans use query-relevant `DistinctCount` requests for aggregate
+    /// dictionary cardinality and `ByteSize` requests for filter-only cost and
+    /// encoding evidence. Custom optimizer rules and providers can use the
+    /// same path for other statistics.
     pub fn with_statistics_requests(
         mut self,
         statistics_requests: &'a [StatisticsRequest],

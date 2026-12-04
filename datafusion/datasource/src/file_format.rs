@@ -21,6 +21,7 @@ use datafusion_common::{
     GetExt, PhysicalFileStatistics, Result, SchemaError, Statistics, internal_err,
     not_impl_err, schema_err,
 };
+use datafusion_expr::statistics::StatisticsRequest;
 use datafusion_physical_expr::LexRequirement;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::ExecutionPlan;
@@ -101,6 +102,16 @@ impl FileMeta {
 /// [`TableProvider`]: https://docs.rs/datafusion/latest/datafusion/catalog/trait.TableProvider.html
 #[async_trait]
 pub trait FileFormat: Any + Send + Sync + fmt::Debug {
+    /// Whether this format supplies cacheable [`PhysicalFileStatistics`] for
+    /// query-aware [`StatisticsRequest`] values.
+    ///
+    /// This capability controls ListingTable's optional physical-statistics
+    /// collection. It is independent of whether a format consumes requests in
+    /// [`Self::create_physical_plan_with_statistics_requests`].
+    fn supports_physical_statistics(&self) -> bool {
+        false
+    }
+
     /// Returns the extension for this FileFormat, e.g. "file.csv" -> csv
     fn get_ext(&self) -> String;
 
@@ -189,7 +200,8 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
     /// [`Self::infer_stats_and_ordering`]. File formats that can provide
     /// physical statistics should override this method. Column indices are
     /// sorted, unique indices into `table_schema`. Omitted evidence must be
-    /// treated as unavailable by consumers.
+    /// treated as unavailable by consumers. Returned values may be shared
+    /// across queries and therefore must not contain query-local read plans.
     async fn infer_stats_and_ordering_with_physical_statistics(
         &self,
         state: &dyn Session,
@@ -200,6 +212,21 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
     ) -> Result<FileMeta> {
         self.infer_stats_and_ordering(state, store, table_schema, object)
             .await
+    }
+
+    /// Create a physical plan with query-aware statistics requests.
+    ///
+    /// The default implementation ignores the requests and delegates to
+    /// [`Self::create_physical_plan`]. Formats can override this hook when
+    /// requested metadata must be collected after the final scan file set is
+    /// known.
+    async fn create_physical_plan_with_statistics_requests(
+        &self,
+        state: &dyn Session,
+        conf: FileScanConfig,
+        _statistics_requests: &[StatisticsRequest],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.create_physical_plan(state, conf).await
     }
 
     /// Take a list of files and convert it to the appropriate executor

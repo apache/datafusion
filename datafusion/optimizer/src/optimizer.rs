@@ -338,7 +338,9 @@ impl Optimizer {
             Arc::new(ExtractLeafExpressions::new()),
             Arc::new(PushDownLeafProjections::new()),
             Arc::new(OptimizeProjections::new()),
-            Arc::new(ReplaceFilterTop1::new()),
+            // This final bottom-up traversal also attaches query-aware
+            // statistics requests for dictionary preservation.
+            Arc::new(ReplaceFilterTop1::new_with_dictionary_statistics()),
         ];
 
         Self::with_rules(rules)

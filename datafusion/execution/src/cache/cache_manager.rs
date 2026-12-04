@@ -6,7 +6,10 @@ use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{Cache, CacheValue, SchemaFingerprint, TableScopedPath};
 use datafusion_common::HashMap;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
-use datafusion_common::{PhysicalFileStatistics, Result, Statistics};
+use datafusion_common::{
+    DictionaryDistinctCountSource, PhysicalColumnStatistics, PhysicalFileStatistics,
+    Result, Statistics,
+};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -43,6 +46,37 @@ pub const DEFAULT_METADATA_CACHE_LIMIT: usize = 50 * 1024 * 1024; // 50M
 ///
 /// See [`crate::runtime_env::RuntimeEnv`] for more details
 pub type FileStatisticsCache = dyn Cache<TableScopedPath, CachedFileMetadata>;
+
+/// The file-statistics cache that supplied a partitioned file's physical
+/// statistics.
+///
+/// This travels with the file so format-specific planning can persist a
+/// refined scalar value back to the same cache, including a cache configured
+/// directly on a `ListingTable` rather than the session's runtime cache.
+///
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct FileStatisticsCacheRef {
+    cache: Arc<FileStatisticsCache>,
+}
+
+impl FileStatisticsCacheRef {
+    pub fn new(cache: Arc<FileStatisticsCache>) -> Self {
+        Self { cache }
+    }
+
+    pub fn cache(&self) -> &Arc<FileStatisticsCache> {
+        &self.cache
+    }
+}
+
+impl Debug for FileStatisticsCacheRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileStatisticsCacheRef")
+            .field("name", &self.cache.name())
+            .finish()
+    }
+}
 
 /// A cache for storing the [`ObjectMeta`]s that result from listing a path.
 ///
@@ -182,6 +216,168 @@ impl CachedFileMetadata {
             && (Arc::ptr_eq(&self.schema_fingerprint, current_schema_fingerprint)
                 || self.schema_fingerprint.as_ref()
                     == current_schema_fingerprint.as_ref())
+    }
+
+    /// Merge cache-only physical evidence from another entry for the exact
+    /// same object and file schema. Returns whether `self` gained evidence.
+    fn merge_physical_statistics_from(&mut self, other: &Self) -> bool {
+        if self.meta != other.meta
+            || self.schema_fingerprint.as_ref() != other.schema_fingerprint.as_ref()
+        {
+            return false;
+        }
+
+        let mut coverage = self.physical_statistics_coverage().to_vec();
+        coverage.extend_from_slice(other.physical_statistics_coverage());
+        coverage.sort_unstable();
+        coverage.dedup();
+
+        let physical_statistics =
+            match (self.physical_statistics(), other.physical_statistics()) {
+                (Some(current), Some(other)) => {
+                    if current.num_rows != other.num_rows {
+                        return false;
+                    }
+                    Some(Arc::new(merge_physical_file_statistics(current, other)))
+                }
+                (Some(current), None) => Some(Arc::clone(current)),
+                (None, Some(other)) => Some(Arc::clone(other)),
+                (None, None) => None,
+            };
+
+        let changed = self.physical_statistics() != physical_statistics.as_ref()
+            || self.physical_statistics_coverage() != coverage;
+        if !changed {
+            return false;
+        }
+
+        if let Some(physical_statistics) = physical_statistics {
+            Arc::make_mut(&mut self.schema_fingerprint)
+                .set_physical_statistics(physical_statistics);
+        }
+        Arc::make_mut(&mut self.schema_fingerprint)
+            .set_physical_statistics_coverage(coverage);
+        true
+    }
+}
+
+fn merge_physical_file_statistics(
+    current: &PhysicalFileStatistics,
+    other: &PhysicalFileStatistics,
+) -> PhysicalFileStatistics {
+    let mut column_statistics = current.column_statistics.clone();
+    column_statistics.sort_unstable_by_key(|(index, _)| *index);
+    column_statistics.dedup_by_key(|(index, _)| *index);
+    for (index, other_column) in &other.column_statistics {
+        match column_statistics.binary_search_by_key(index, |(index, _)| *index) {
+            Ok(position) => {
+                column_statistics[position].1 = merge_physical_column_statistics(
+                    &column_statistics[position].1,
+                    other_column,
+                );
+            }
+            Err(position) => {
+                column_statistics.insert(position, (*index, other_column.clone()));
+            }
+        }
+    }
+    PhysicalFileStatistics {
+        num_rows: current.num_rows,
+        column_statistics,
+    }
+}
+
+fn merge_physical_column_statistics(
+    current: &PhysicalColumnStatistics,
+    other: &PhysicalColumnStatistics,
+) -> PhysicalColumnStatistics {
+    let (dictionary_distinct_count_upper_bound, dictionary_distinct_count_source) =
+        preferred_dictionary_bound(current, other).unzip();
+    PhysicalColumnStatistics {
+        dictionary_distinct_count_upper_bound,
+        dictionary_distinct_count_source,
+        native_dictionary_value_type: match (
+            &current.native_dictionary_value_type,
+            &other.native_dictionary_value_type,
+        ) {
+            (Some(current), Some(other)) if current == other => Some(current.clone()),
+            _ => None,
+        },
+        min_row_group_value_bytes_per_row: merge_lower_bound(
+            current.min_row_group_value_bytes_per_row,
+            other.min_row_group_value_bytes_per_row,
+        ),
+        min_row_group_value_bytes_per_encoded_byte: merge_lower_bound(
+            current.min_row_group_value_bytes_per_encoded_byte,
+            other.min_row_group_value_bytes_per_encoded_byte,
+        ),
+    }
+}
+
+fn preferred_dictionary_bound(
+    current: &PhysicalColumnStatistics,
+    other: &PhysicalColumnStatistics,
+) -> Option<(usize, DictionaryDistinctCountSource)> {
+    let current = current
+        .dictionary_distinct_count_upper_bound
+        .zip(current.dictionary_distinct_count_source);
+    let other = other
+        .dictionary_distinct_count_upper_bound
+        .zip(other.dictionary_distinct_count_source);
+    match (current, other) {
+        (Some(current), Some(other)) => {
+            let current_rank = dictionary_source_rank(current.1);
+            let other_rank = dictionary_source_rank(other.1);
+            if other_rank > current_rank
+                || (other_rank == current_rank && other.0 < current.0)
+            {
+                Some(other)
+            } else {
+                Some(current)
+            }
+        }
+        (Some(current), None) => Some(current),
+        (None, Some(other)) => Some(other),
+        (None, None) => None,
+    }
+}
+
+fn dictionary_source_rank(source: DictionaryDistinctCountSource) -> u8 {
+    match source {
+        DictionaryDistinctCountSource::Footer => 3,
+        DictionaryDistinctCountSource::DictionaryPage => 2,
+        DictionaryDistinctCountSource::Mixed => 1,
+        DictionaryDistinctCountSource::RowCountFallback => 0,
+    }
+}
+
+fn merge_lower_bound(current: Option<usize>, other: Option<usize>) -> Option<usize> {
+    match (current, other) {
+        (Some(current), Some(other)) => Some(current.min(other)),
+        (Some(current), None) => Some(current),
+        (None, Some(other)) => Some(other),
+        (None, None) => None,
+    }
+}
+
+/// Store a file-statistics entry without losing physical-column coverage or a
+/// previously decoded dictionary-page bound. The returned previous value from
+/// each atomic `put` lets concurrent writers converge without requiring a new
+/// cache API. Physical evidence forms a finite monotonic lattice for one file
+/// schema, so finite concurrent writers converge.
+#[doc(hidden)]
+pub fn put_file_statistics_cache_entry(
+    cache: &FileStatisticsCache,
+    key: &TableScopedPath,
+    mut value: CachedFileMetadata,
+) -> CachedFileMetadata {
+    loop {
+        let Some(previous) = cache.put(key, value.clone()) else {
+            return value;
+        };
+        if !value.merge_physical_statistics_from(&previous) {
+            return value;
+        }
     }
 }
 
@@ -563,6 +759,139 @@ impl CacheManagerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
+    use datafusion_common::PhysicalColumnStatistics;
+    use datafusion_common::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+
+    fn test_object_meta(path: &str) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from(path),
+            last_modified: DateTime::parse_from_rfc3339("2026-12-03T12:00:00+00:00")
+                .unwrap()
+                .into(),
+            size: 1024,
+            e_tag: Some("stable".to_string()),
+            version: None,
+        }
+    }
+
+    fn test_cached_file_metadata(
+        meta: &ObjectMeta,
+        schema: &Schema,
+        physical_statistics: PhysicalFileStatistics,
+        coverage: Vec<usize>,
+    ) -> CachedFileMetadata {
+        CachedFileMetadata::new(
+            meta.clone(),
+            Arc::new(SchemaFingerprint::from_schema(schema)),
+            Arc::new(Statistics {
+                num_rows: Precision::Exact(100),
+                ..Statistics::new_unknown(schema)
+            }),
+            None,
+        )
+        .with_physical_statistics(physical_statistics)
+        .with_physical_statistics_coverage(coverage)
+    }
+
+    #[test]
+    fn physical_statistics_cache_put_preserves_refined_columns() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8View, true),
+            Field::new("b", DataType::Utf8View, true),
+        ]);
+        let meta = test_object_meta("data.parquet");
+        let key = TableScopedPath {
+            table: None,
+            path: meta.location.clone(),
+        };
+        let cache = DefaultCache::<TableScopedPath, CachedFileMetadata>::new(
+            DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
+        );
+        let refined = test_cached_file_metadata(
+            &meta,
+            &schema,
+            PhysicalFileStatistics {
+                num_rows: Some(100),
+                column_statistics: vec![(
+                    0,
+                    PhysicalColumnStatistics {
+                        dictionary_distinct_count_upper_bound: Some(4),
+                        dictionary_distinct_count_source: Some(
+                            DictionaryDistinctCountSource::DictionaryPage,
+                        ),
+                        native_dictionary_value_type: Some(DataType::Utf8),
+                        min_row_group_value_bytes_per_row: Some(16),
+                        min_row_group_value_bytes_per_encoded_byte: Some(4),
+                    },
+                )],
+            },
+            vec![0],
+        );
+        cache.put(&key, refined);
+
+        let refreshed = test_cached_file_metadata(
+            &meta,
+            &schema,
+            PhysicalFileStatistics {
+                num_rows: Some(100),
+                column_statistics: vec![
+                    (
+                        0,
+                        PhysicalColumnStatistics {
+                            dictionary_distinct_count_upper_bound: Some(100),
+                            dictionary_distinct_count_source: Some(
+                                DictionaryDistinctCountSource::RowCountFallback,
+                            ),
+                            native_dictionary_value_type: Some(DataType::Utf8),
+                            min_row_group_value_bytes_per_row: Some(16),
+                            min_row_group_value_bytes_per_encoded_byte: Some(4),
+                        },
+                    ),
+                    (
+                        1,
+                        PhysicalColumnStatistics {
+                            dictionary_distinct_count_upper_bound: Some(3),
+                            dictionary_distinct_count_source: Some(
+                                DictionaryDistinctCountSource::Footer,
+                            ),
+                            native_dictionary_value_type: Some(DataType::Utf8),
+                            min_row_group_value_bytes_per_row: Some(12),
+                            min_row_group_value_bytes_per_encoded_byte: Some(4),
+                        },
+                    ),
+                ],
+            },
+            vec![0, 1],
+        );
+        put_file_statistics_cache_entry(&cache, &key, refreshed);
+
+        let cached = cache.get(&key).unwrap();
+        assert_eq!(cached.physical_statistics_coverage(), &[0, 1]);
+        let statistics = cached.physical_statistics().unwrap();
+        assert_eq!(
+            statistics
+                .column(0)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::DictionaryPage)
+        );
+        assert_eq!(
+            statistics
+                .column(0)
+                .unwrap()
+                .dictionary_distinct_count_upper_bound,
+            Some(4)
+        );
+        assert_eq!(
+            statistics
+                .column(1)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::Footer)
+        );
+    }
 
     /// Test to verify that TTL is preserved when not explicitly set in config.
     /// This fixes issue #19396 where TTL was being unset from DefaultListFilesCache

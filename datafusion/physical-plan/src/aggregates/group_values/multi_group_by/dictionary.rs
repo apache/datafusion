@@ -349,13 +349,21 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         let dict = array.as_dictionary::<K>();
         let inner_slot = match dict.key(row) {
             None => self.find_or_insert_null()?,
-            Some(val_idx) if dict.values().is_null(val_idx) => {
+            Some(val_idx)
+                if dict.values().is_null(val_idx) && !self.values_are_group_unique =>
+            {
                 self.find_or_insert_null()?
             }
             Some(val_idx) => {
                 let dict_values = dict.values();
                 self.sync_value_cache(dict_values);
-                self.insert_value(dict_values, val_idx)?
+                let inner_slot = if dict_values.is_null(val_idx) {
+                    self.find_or_insert_null()?
+                } else {
+                    self.insert_value(dict_values, val_idx)?
+                };
+                self.val_to_inner[val_idx] = inner_slot;
+                inner_slot
             }
         };
         self.group_to_inner.push(inner_slot);
@@ -873,6 +881,19 @@ mod tests {
         let out = Box::new(col).build();
         assert_eq!(out.as_dictionary::<Int32Type>().values().len(), 1);
         assert_eq!(str_values(&out), vec![None, None, Some("b".into())]);
+    }
+
+    #[test]
+    fn scalar_null_value_skips_cache_when_groups_are_not_unique() {
+        let mut col = utf8_col();
+        let input = i32_dict(&[Some(0)], &[None, Some("unused")]);
+
+        col.append_val(&input, 0).unwrap();
+
+        assert_eq!(col.hash_builds, 0);
+        assert!(col.cached_values.is_none());
+        assert!(col.val_to_inner.is_empty());
+        assert_eq!(str_values(&Box::new(col).build()), vec![None]);
     }
 
     #[test]

@@ -28,8 +28,8 @@
 
 use crate::stats::Precision;
 use crate::{
-    ColumnStatistics, PhysicalColumnStatistics, PhysicalFileStatistics, ScalarValue,
-    Statistics, TableReference,
+    ColumnStatistics, DictionaryDistinctCountSource, PhysicalColumnStatistics,
+    PhysicalFileStatistics, ScalarValue, Statistics, TableReference,
 };
 use arrow::array::{
     Array, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
@@ -124,6 +124,7 @@ impl DFHeapSize for PhysicalFileStatistics {
 impl DFHeapSize for PhysicalColumnStatistics {
     fn heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
         self.dictionary_distinct_count_upper_bound.heap_size(ctx)
+            + self.dictionary_distinct_count_source.heap_size(ctx)
             + self.native_dictionary_value_type.heap_size(ctx)
             + self.min_row_group_value_bytes_per_row.heap_size(ctx)
             + self
@@ -477,6 +478,7 @@ impl_zero_heap_size!(
     UnionMode,
     TimeUnit,
     IntervalUnit,
+    DictionaryDistinctCountSource,
     DateTime<Utc>,
 );
 

@@ -5,12 +5,30 @@
 //! This module provides data structures to represent statistics
 
 use std::fmt::{self, Debug, Display};
+use std::mem::size_of;
 
 use crate::{Result, ScalarValue};
 
 use crate::error::_plan_err;
 use crate::utils::aggregate::precision_add;
 use arrow::datatypes::{DataType, Schema};
+
+/// Minimum ratio between decoded value bytes and encoded column bytes for
+/// dictionary-preserving aggregation.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE: usize = 4;
+
+/// Minimum decoded string work required for dictionary-preserving aggregation.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_AGGREGATE_VALUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum number of aggregate input rows per dictionary value.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize = 10_000;
+
+/// Bytes hashed for each `Utf8View` group key.
+#[doc(hidden)]
+pub const UTF8_VIEW_SLOT_BYTES: usize = size_of::<u128>();
 
 /// Represents a value with a degree of certainty. `Precision` is used to
 /// propagate information the precision of statistical values.
@@ -434,6 +452,10 @@ pub struct PhysicalColumnStatistics {
     /// `None` means at least one data page is not dictionary encoded, or the
     /// format does not provide enough metadata to prove an upper bound.
     pub dictionary_distinct_count_upper_bound: Option<usize>,
+    /// Source of [`Self::dictionary_distinct_count_upper_bound`].
+    ///
+    /// `None` means [`Self::dictionary_distinct_count_upper_bound`] is `None`.
+    pub dictionary_distinct_count_source: Option<DictionaryDistinctCountSource>,
     /// Native value type used by dictionary pages for this column.
     ///
     /// `None` means the type cannot be preserved by the dictionary reader.
@@ -446,6 +468,28 @@ pub struct PhysicalColumnStatistics {
     /// Smallest ratio of decoded value bytes to uncompressed encoded column
     /// bytes among non-empty row groups.
     pub min_row_group_value_bytes_per_encoded_byte: Option<usize>,
+}
+
+/// Source used to construct a dictionary distinct-count upper bound.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictionaryDistinctCountSource {
+    /// Every non-empty row group reported a usable distinct count.
+    Footer,
+    /// Every non-empty row group's dictionary page header was parsed and its
+    /// entry count contributes to the conservative upper bound.
+    DictionaryPage,
+    /// No non-empty row group reported a distinct count, so the bound uses
+    /// non-null or total row counts.
+    RowCountFallback,
+    /// Some non-empty row groups reported a usable distinct count and others
+    /// used a row-count fallback.
+    Mixed,
 }
 
 /// Returns `true` when the statistics prove that the input contains no rows.

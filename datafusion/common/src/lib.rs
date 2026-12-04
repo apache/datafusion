@@ -89,7 +89,8 @@ pub use scalar::{ScalarType, ScalarValue};
 pub use schema_reference::SchemaReference;
 pub use spans::{Location, Span, Spans};
 pub use stats::{
-    ColumnStatistics, PhysicalColumnStatistics, PhysicalFileStatistics, Statistics,
+    ColumnStatistics, DictionaryDistinctCountSource, PhysicalColumnStatistics,
+    PhysicalFileStatistics, Statistics,
 };
 pub use table_reference::{ResolvedTableReference, TableReference};
 pub use unnest::{NullHandling, RecursionUnnestOption, UnnestOptions};

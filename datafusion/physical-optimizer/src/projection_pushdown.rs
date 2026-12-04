@@ -10,7 +10,7 @@
 use crate::PhysicalOptimizerRule;
 use crate::dictionary_aggregation::DictionaryPreservation;
 use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
-use arrow::datatypes::{Fields, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Fields, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
@@ -90,16 +91,35 @@ impl ProjectionPushdown {
                 .optimizer
                 .enable_dictionary_preservation
             && context.config_options().execution.collect_statistics;
+        if !preserve_dictionaries {
+            return plan
+                .transform_down(|plan| {
+                    Ok(match try_split_leaf_projection(&plan)? {
+                        Some(new_plan) => Transformed::yes(new_plan),
+                        None => Transformed::no(plan),
+                    })
+                })
+                .data();
+        }
         plan.transform_down(|plan| {
             if let Some(new_plan) = try_split_leaf_projection(&plan)? {
                 return Ok(Transformed::yes(new_plan));
             }
+            // The dictionary filter rewrite only supports Utf8View columns.
+            // Reject numeric-only filters without entering its scan and
+            // predicate analysis.
+            if plan.downcast_ref::<FilterExec>().is_none_or(|filter| {
+                !filter
+                    .input()
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.data_type() == &DataType::Utf8View)
+            }) {
+                return Ok(Transformed::no(plan));
+            }
             Ok(
-                match preserve_dictionaries
-                    .then(|| DictionaryPreservation::try_rewrite_filter(&plan, context))
-                    .transpose()?
-                    .flatten()
-                {
+                match DictionaryPreservation::try_rewrite_filter(&plan, context)? {
                     Some(rewritten) => Transformed::yes(rewritten),
                     None => Transformed::no(plan),
                 },

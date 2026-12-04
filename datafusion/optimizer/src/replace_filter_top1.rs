@@ -6,11 +6,12 @@
 //! into a `first_value` aggregate.
 
 use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
+use crate::request_dictionary_statistics::RequestDictionaryStatistics;
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
 use datafusion_common::ScalarValue;
-use datafusion_common::tree_node::Transformed;
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Expr, Filter, LogicalPlan, Operator, Projection, SortExpr,
@@ -54,23 +55,28 @@ use datafusion_expr::{ExprFunctionExt, LogicalPlanBuilder, lit};
 #[derive(Default, Debug)]
 pub struct ReplaceFilterTop1 {}
 
+#[derive(Debug)]
+pub(crate) struct ReplaceFilterTop1WithDictionaryStatistics;
+
 impl ReplaceFilterTop1 {
     #[expect(missing_docs)]
     pub fn new() -> Self {
         Self {}
     }
-}
 
-impl OptimizerRule for ReplaceFilterTop1 {
-    fn rewrite(
+    /// Create the built-in final logical pass, which also requests statistics
+    /// for profitable dictionary preservation without adding another plan
+    /// traversal.
+    pub(crate) fn new_with_dictionary_statistics()
+    -> ReplaceFilterTop1WithDictionaryStatistics {
+        ReplaceFilterTop1WithDictionaryStatistics
+    }
+
+    fn rewrite_enabled(
         &self,
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if !config.options().optimizer.enable_row_number_to_aggregate {
-            return Ok(Transformed::no(plan));
-        }
-
         let LogicalPlan::Filter(Filter {
             ref predicate,
             ref input,
@@ -163,6 +169,61 @@ impl OptimizerRule for ReplaceFilterTop1 {
             .project(proj_exprs)?
             .build()?;
         Ok(Transformed::yes(new_plan))
+    }
+}
+
+impl OptimizerRule for ReplaceFilterTop1 {
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if !config.options().optimizer.enable_row_number_to_aggregate {
+            return Ok(Transformed::no(plan));
+        }
+        self.rewrite_enabled(plan, config)
+    }
+
+    fn name(&self) -> &str {
+        "replace_filter_top1"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(BottomUp)
+    }
+}
+
+impl OptimizerRule for ReplaceFilterTop1WithDictionaryStatistics {
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let options = config.options();
+        let top1 = if options.optimizer.enable_row_number_to_aggregate {
+            ReplaceFilterTop1::new().rewrite_enabled(plan, config)?
+        } else {
+            Transformed::no(plan)
+        };
+        if !options.optimizer.enable_dictionary_preservation
+            || !options.execution.collect_statistics
+        {
+            return Ok(top1);
+        }
+        let requests = if top1.transformed {
+            // A Top1 rewrite creates a new aggregate after the bottom-up walk
+            // has visited its children. Cover that rare subtree immediately so
+            // max_passes=1 retains the standalone rule's behavior.
+            top1.data.transform_down(|plan| {
+                RequestDictionaryStatistics::new().rewrite_enabled(plan)
+            })?
+        } else {
+            RequestDictionaryStatistics::new().rewrite_enabled(top1.data)?
+        };
+        Ok(Transformed::new_transformed(
+            requests.data,
+            top1.transformed || requests.transformed,
+        ))
     }
 
     fn name(&self) -> &str {

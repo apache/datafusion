@@ -27,9 +27,13 @@ use crate::aggregates::group_values::multi_group_by::{
 use crate::aggregates::group_values::{GroupValues, MISSING_GROUP};
 #[cfg(not(feature = "force_hash_collisions"))]
 use arrow::array::AsArray;
+#[cfg(not(feature = "force_hash_collisions"))]
+use arrow::array::UInt64Array;
 use arrow::array::{
     Array, ArrayRef, BooleanBufferBuilder, downcast_primitive, new_empty_array,
 };
+#[cfg(not(feature = "force_hash_collisions"))]
+use arrow::compute::take;
 use arrow::datatypes::{
     BinaryViewType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
     SchemaRef, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -253,6 +257,10 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
 
     /// Whether any group column is dictionary encoded.
     has_dictionary: bool,
+
+    /// Whether this instance has performed its one-time dictionary scratch release.
+    /// A later non-compact fallback may retain regrown scratch to avoid churn.
+    dictionary_bootstrap_scratch_released: bool,
 }
 
 /// Buffers to store intermediate results in `vectorized_append`
@@ -338,6 +346,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             hashes_buffer: Default::default(),
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
             has_dictionary: !STREAMING && has_dictionary,
+            dictionary_bootstrap_scratch_released: false,
         })
     }
 
@@ -395,6 +404,79 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             v.push(make_group_column(f.as_ref())?);
         }
         Ok(v)
+    }
+
+    /// Release batch-sized buffers after a compact dictionary bootstrap. This
+    /// is deliberately one-time: a later non-compact fallback retains its
+    /// buffers so repeated values arrays can reuse them without allocation
+    /// churn.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn release_dictionary_bootstrap_scratch(&mut self) {
+        self.vectorized_operation_buffers.clear_shrink(0);
+        self.hashes_buffer.clear();
+        self.hashes_buffer.shrink_to_fit();
+        self.dictionary_bootstrap_scratch_released = true;
+    }
+
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn dictionary_compaction_is_worthwhile(array: &ArrayRef) -> bool {
+        let Some(dictionary) = array.as_any_dictionary_opt() else {
+            return false;
+        };
+        let max_compact_rows = dictionary.values().len().saturating_add(1);
+        !array.is_empty() && max_compact_rows.saturating_mul(2) < array.len()
+    }
+
+    /// Return one row for each referenced dictionary key (plus one null key).
+    /// Interning this compact array establishes the same value-to-group mapping
+    /// as the full batch without allocating equality scratch per input row.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn compact_dictionary_bootstrap(array: &ArrayRef) -> Result<Option<ArrayRef>> {
+        let Some(dictionary) = array.as_any_dictionary_opt() else {
+            return Ok(None);
+        };
+        // Only take this path when the dictionary cardinality alone proves the
+        // compact batch can be materially smaller than the input. This avoids
+        // scanning and taking almost every row for near-full dictionaries.
+        if !Self::dictionary_compaction_is_worthwhile(array) {
+            return Ok(None);
+        }
+        let values_len = dictionary.values().len();
+
+        let mut seen = vec![false; values_len];
+        let mut saw_null = false;
+        let mut rows = Vec::new();
+        let array_ref = array.as_ref();
+        downcast_dictionary_array! {
+            array_ref => {
+                for row in 0..array.len() {
+                    match array_ref.key(row) {
+                        Some(key) if !seen[key] => {
+                            seen[key] = true;
+                            rows.push(row as u64);
+                        }
+                        None if !saw_null => {
+                            saw_null = true;
+                            rows.push(row as u64);
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            _ => unreachable!("checked dictionary array"),
+        }
+
+        // `create_dictionary_hashes` deliberately avoids hashing a values
+        // array more than this many times larger than its input. Pad with a
+        // repeated representative so the compact batch retains that bound
+        // while staying far smaller than the original batch.
+        let min_rows = values_len.div_ceil(MAX_DICTIONARY_VALUES_PER_ROW);
+        if rows.len() < min_rows {
+            debug_assert!(!rows.is_empty());
+            rows.resize(min_rows, rows[0]);
+        }
+        let rows = UInt64Array::from(rows);
+        Ok(Some(take(array.as_ref(), &rows, None)?))
     }
 
     // ========================================================================
@@ -548,7 +630,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         groups: &mut Vec<usize>,
     ) -> Result<()> {
         let n_rows = cols[0].len();
-
         // tracks to which group each of the input rows belongs
         groups.clear();
         groups.resize(n_rows, MISSING_GROUP);
@@ -604,7 +685,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         }
 
         self.hashes_buffer = batch_hashes;
-
         Ok(())
     }
 
@@ -1150,6 +1230,36 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
 }
 
 impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
+    #[inline(never)]
+    fn probe_single_dictionary<const INSERT: bool>(
+        &mut self,
+        column: &ArrayRef,
+        groups: &mut Vec<usize>,
+    ) -> Result<bool> {
+        if self.group_values[0].try_map_dictionary_groups(column, groups) {
+            if INSERT && !self.dictionary_bootstrap_scratch_released {
+                #[cfg(not(feature = "force_hash_collisions"))]
+                if Self::dictionary_compaction_is_worthwhile(column) {
+                    self.release_dictionary_bootstrap_scratch();
+                }
+            }
+            return Ok(true);
+        }
+        if INSERT {
+            #[cfg(not(feature = "force_hash_collisions"))]
+            if let Some(compact) = Self::compact_dictionary_bootstrap(column)? {
+                self.vectorized_intern::<true>(&[compact], groups)?;
+                if self.group_values[0].try_map_dictionary_groups(column, groups) {
+                    if !self.dictionary_bootstrap_scratch_released {
+                        self.release_dictionary_bootstrap_scratch();
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// [`GroupValues::intern`] if `INSERT`, else [`GroupValues::lookup`].
     fn probe<const INSERT: bool>(
         &mut self,
@@ -1171,7 +1281,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         // so no lazy initialization is needed here.
         if self.has_dictionary
             && self.group_values.len() == 1
-            && self.group_values[0].try_map_dictionary_groups(&cols[0], groups)
+            && self.probe_single_dictionary::<INSERT>(&cols[0], groups)?
         {
             return Ok(());
         }
@@ -1243,6 +1353,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                 let group_values = mem::replace(&mut self.group_values, fresh);
                 self.map.clear();
                 self.group_index_lists.clear();
+                self.dictionary_bootstrap_scratch_released = false;
 
                 group_values
                     .into_iter()
@@ -1318,6 +1429,9 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                 if !STREAMING {
                     self.group_index_lists.truncate(next_new_list_offset);
                 }
+                if self.map.is_empty() {
+                    self.dictionary_bootstrap_scratch_released = false;
+                }
 
                 output
             }
@@ -1383,6 +1497,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             self.emit_group_index_list_buffer.shrink_to(num_rows);
             self.vectorized_operation_buffers.clear_shrink(num_rows);
         }
+        self.dictionary_bootstrap_scratch_released = false;
     }
 }
 
@@ -2372,6 +2487,425 @@ mod tests {
         let after_emit = dictionary(vec![Some(0), Some(2), Some(1)], reordered_values);
         group_values.intern(&[after_emit], &mut groups).unwrap();
         assert_eq!(groups, vec![0, 1, 2]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_group_releases_bootstrap_scratch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let empty: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(Vec::<i8>::new()),
+            Arc::clone(&values),
+        ));
+        let mut groups = vec![];
+        group_values.intern(&[empty], &mut groups).unwrap();
+        assert!(groups.is_empty());
+        assert!(!group_values.dictionary_bootstrap_scratch_released);
+
+        let keys = Int8Array::from_iter_values((0..8192).map(|row| (row % 2) as i8));
+        let dictionary: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::new(keys, values));
+
+        let bootstrap =
+            GroupValuesColumn::<false>::compact_dictionary_bootstrap(&dictionary)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bootstrap.len(), 2);
+        assert!(Arc::ptr_eq(
+            bootstrap.as_any_dictionary().values(),
+            dictionary.as_any_dictionary().values(),
+        ));
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        let expected: Vec<usize> = (0..8192).map(|row| row % 2).collect();
+        assert_eq!(groups, expected);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        let buffers = &group_values.vectorized_operation_buffers;
+        assert_eq!(buffers.append_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_group_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_results.capacity(), 0);
+        assert_eq!(buffers.remaining_row_indices.capacity(), 0);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_compact_bootstrap_preserves_duplicates_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![
+                Some(1),
+                Some(1),
+                None,
+                Some(0),
+                None,
+                Some(2),
+                Some(0),
+                Some(1),
+                None,
+                Some(2),
+            ]),
+            Arc::new(StringArray::from(vec![Some("same"), Some("same"), None])),
+        ));
+        let bootstrap =
+            GroupValuesColumn::<false>::compact_dictionary_bootstrap(&dictionary)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bootstrap.len(), 4);
+
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let mut groups = vec![];
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+        assert_eq!(groups, [0, 0, 1, 0, 1, 1, 0, 0, 1, 1]);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_compact_bootstrap_handles_all_null_keys() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![None; 8192]),
+            Arc::new(StringArray::from(Vec::<&str>::new())),
+        ));
+        let bootstrap =
+            GroupValuesColumn::<false>::compact_dictionary_bootstrap(&dictionary)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bootstrap.len(), 1);
+
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let mut groups = vec![];
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+        assert_eq!(groups, vec![0; 8192]);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_group_releases_delayed_bootstrap_scratch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let values: ArrayRef = Arc::new(StringArray::from(
+            (0..200)
+                .map(|value| format!("v{value}"))
+                .collect::<Vec<_>>(),
+        ));
+        let dictionary = |keys: Vec<i16>| -> ArrayRef {
+            Arc::new(DictionaryArray::<arrow::datatypes::Int16Type>::new(
+                arrow::array::Int16Array::from(keys),
+                Arc::clone(&values),
+            ))
+        };
+        let mut groups = vec![];
+
+        // The values array is too large relative to this first batch to build
+        // the dictionary cache, so the scratch cannot be released yet.
+        group_values
+            .intern(&[dictionary(vec![0, 1])], &mut groups)
+            .unwrap();
+        assert_eq!(groups, [0, 1]);
+        assert!(
+            group_values
+                .vectorized_operation_buffers
+                .append_row_indices
+                .capacity()
+                > 0
+        );
+
+        // A later full batch can establish direct mapping and release the
+        // one-time bootstrap scratch even though groups already exist.
+        let keys: Vec<i16> = (0..8192).map(|row| (row % 2) as i16).collect();
+        let bootstrap = GroupValuesColumn::<false>::compact_dictionary_bootstrap(
+            &dictionary(keys.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bootstrap.len(), 4);
+        group_values
+            .intern(&[dictionary(keys)], &mut groups)
+            .unwrap();
+        let expected: Vec<usize> = (0..8192).map(|row| row % 2).collect();
+        assert_eq!(groups, expected);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        let buffers = &group_values.vectorized_operation_buffers;
+        assert_eq!(buffers.append_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_group_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_results.capacity(), 0);
+        assert_eq!(buffers.remaining_row_indices.capacity(), 0);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_compact_bootstrap_skips_near_full_dictionary() {
+        let values: ArrayRef =
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e", "f", "g"]));
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![0, 1, 2, 3, 4, 5, 6, 0]),
+            values,
+        ));
+
+        assert!(
+            GroupValuesColumn::<false>::compact_dictionary_bootstrap(&dictionary)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_compact_scratch_reuses_new_values_arrays() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let dictionary = |values: ArrayRef, len: usize| -> ArrayRef {
+            let keys = Int8Array::from_iter_values((0..len).map(|row| (row % 2) as i8));
+            Arc::new(DictionaryArray::<Int8Type>::new(keys, values))
+        };
+        let values = || -> ArrayRef { Arc::new(StringArray::from(vec!["a", "b"])) };
+        let expected: Vec<usize> = (0..8192).map(|row| row % 2).collect();
+        let mut groups = vec![];
+
+        group_values
+            .intern(&[dictionary(values(), 8192)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        assert!(group_values.dictionary_bootstrap_scratch_released);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+
+        // An empty batch with a different values array must not reset the
+        // released state or allocate scratch.
+        group_values
+            .intern(&[dictionary(values(), 0)], &mut groups)
+            .unwrap();
+        assert!(groups.is_empty());
+        assert!(group_values.dictionary_bootstrap_scratch_released);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+
+        // The next values array retains only compact scratch, which a third
+        // values array can reuse without growing the buffers again.
+        group_values
+            .intern(&[dictionary(values(), 8192)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        let compact_capacities = (
+            group_values.hashes_buffer.capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_row_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_group_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_results
+                .capacity(),
+        );
+        assert!(compact_capacities.0 > 0);
+        assert!(compact_capacities.1 > 0);
+        assert!(compact_capacities.2 > 0);
+
+        group_values
+            .intern(&[dictionary(values(), 8192)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        assert_eq!(
+            compact_capacities,
+            (
+                group_values.hashes_buffer.capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_row_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_group_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_results
+                    .capacity(),
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_noncompact_fallback_reuses_regrown_scratch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let values = || -> ArrayRef {
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e", "f", "g"]))
+        };
+        let dictionary = |values: ArrayRef, keys: Vec<i8>| -> ArrayRef {
+            Arc::new(DictionaryArray::<Int8Type>::new(
+                Int8Array::from(keys),
+                values,
+            ))
+        };
+        let mut groups = vec![];
+
+        let bootstrap_keys = (0..8192).map(|row| (row % 7) as i8).collect();
+        group_values
+            .intern(&[dictionary(values(), bootstrap_keys)], &mut groups)
+            .unwrap();
+        assert!(group_values.dictionary_bootstrap_scratch_released);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+
+        let near_full_keys = vec![0, 1, 2, 3, 4, 5, 6, 0];
+        let expected = vec![0, 1, 2, 3, 4, 5, 6, 0];
+        group_values
+            .intern(&[dictionary(values(), near_full_keys.clone())], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        let full_capacities = (
+            group_values.hashes_buffer.capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_row_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_group_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_results
+                .capacity(),
+        );
+        assert!(full_capacities.0 >= near_full_keys.len());
+        assert!(full_capacities.1 >= near_full_keys.len());
+        assert!(full_capacities.2 >= near_full_keys.len());
+
+        group_values
+            .intern(&[dictionary(values(), near_full_keys)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        assert_eq!(
+            full_capacities,
+            (
+                group_values.hashes_buffer.capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_row_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_group_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_results
+                    .capacity(),
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_lookup_reuses_regrown_scratch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let dictionary = |values: ArrayRef| -> ArrayRef {
+            let keys = Int8Array::from_iter_values((0..8192).map(|row| (row % 2) as i8));
+            Arc::new(DictionaryArray::<Int8Type>::new(keys, values))
+        };
+        let values = || -> ArrayRef { Arc::new(StringArray::from(vec!["a", "b"])) };
+        let expected: Vec<usize> = (0..8192).map(|row| row % 2).collect();
+        let mut groups = vec![];
+
+        group_values
+            .intern(&[dictionary(values())], &mut groups)
+            .unwrap();
+        assert!(group_values.dictionary_bootstrap_scratch_released);
+        assert_eq!(group_values.vectorized_operation_buffers.size(), 0);
+
+        let lookup_values = values();
+        group_values
+            .lookup(&[dictionary(Arc::clone(&lookup_values))], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        assert!(group_values.dictionary_bootstrap_scratch_released);
+        let lookup_capacities = (
+            group_values.hashes_buffer.capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_row_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_group_indices
+                .capacity(),
+            group_values
+                .vectorized_operation_buffers
+                .equal_to_results
+                .capacity(),
+        );
+        assert!(lookup_capacities.0 >= expected.len());
+        assert!(lookup_capacities.1 >= expected.len());
+        assert!(lookup_capacities.2 >= expected.len());
+
+        // A later insert can use the mapping established by the lookup and
+        // retain the fallback buffers for reuse.
+        group_values
+            .intern(&[dictionary(lookup_values)], &mut groups)
+            .unwrap();
+        assert_eq!(groups, expected);
+        assert_eq!(
+            lookup_capacities,
+            (
+                group_values.hashes_buffer.capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_row_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_group_indices
+                    .capacity(),
+                group_values
+                    .vectorized_operation_buffers
+                    .equal_to_results
+                    .capacity(),
+            )
+        );
     }
 
     #[test]
