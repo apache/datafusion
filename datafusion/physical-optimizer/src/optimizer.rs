@@ -11,13 +11,16 @@ use std::sync::Arc;
 
 use crate::aggregate_statistics::AggregateStatistics;
 use crate::combine_partial_final_agg::CombinePartialFinalAggregate;
+use crate::dictionary_aggregation::{
+    LimitedDistinctAggregationWithDictionaryPreservation,
+    ProjectionPushdownWithDictionaryPreservation,
+};
 use crate::eliminate_constant_join::EliminateConstantJoin;
 use crate::ensure_coop::EnsureCooperative;
 use crate::ensure_requirements::EnsureRequirements;
 use crate::filter_pushdown::FilterPushdown;
 use crate::join_selection::JoinSelection;
 use crate::limit_pushdown::LimitPushdown;
-use crate::limited_distinct_aggregation::LimitedDistinctAggregation;
 use crate::output_requirements::OutputRequirements;
 use crate::projection_pushdown::ProjectionPushdown;
 use crate::topk_aggregation::TopKAggregation;
@@ -184,7 +187,7 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | `aggregate_statistics`         | [`AggregateStatistics`]          | Answers some aggregates from exact statistics without scanning data.                          |
 /// | `EliminateConstantJoin`        | [`EliminateConstantJoin`]        | Replaces inner joins against a single row of literals with a filter.                          |
 /// | `join_selection`               | [`JoinSelection`]                | Chooses the join implementation, build side, and partition mode.                              |
-/// | `LimitedDistinctAggregation`   | [`LimitedDistinctAggregation`]   | Pushes distinct limit hints and preserves profitable dictionaries through grouped aggregates. |
+/// | `LimitedDistinctAggregation`   | [`LimitedDistinctAggregation`](crate::limited_distinct_aggregation::LimitedDistinctAggregation) | Pushes distinct limit hints and preserves profitable dictionaries through grouped aggregates. |
 /// | `FilterPushdown`               | [`FilterPushdown`]               | Pushes static filters toward data sources (pre-optimization phase).                           |
 /// | `WindowTopN`                   | [`WindowTopN`]                   | Replaces row-number window and filter patterns with per-partition TopK.                       |
 /// | `EnsureRequirements`           | [`EnsureRequirements`]           | Inserts the repartitioning and sorting needed to meet distribution and ordering requirements. |
@@ -240,7 +243,7 @@ impl PhysicalOptimizer {
             // Aggregate rewrites run before EnsureRequirements, which may inject
             // exchanges between partial and final aggregates. Keep dictionary
             // preservation in this existing traversal to avoid another full-plan pass.
-            Arc::new(LimitedDistinctAggregation::new_with_dictionary_preservation()),
+            Arc::new(LimitedDistinctAggregationWithDictionaryPreservation::new()),
             // The FilterPushdown rule tries to push down filters as far as it can.
             // For example, it will push down filtering from a `FilterExec` to `DataSourceExec`.
             // Note that this does not push down dynamic filters (such as those created by a `SortExec` operator in TopK mode),
@@ -315,7 +318,7 @@ impl PhysicalOptimizer {
             // discarded by FilterExec. Preserve eligible dictionaries in this
             // existing late traversal, after limit pushdown has made fetch and
             // scan limits visible.
-            Arc::new(ProjectionPushdown::new_with_dictionary_preservation()),
+            Arc::new(ProjectionPushdownWithDictionaryPreservation::new()),
             // PushdownSort: Detect sorts that can be pushed down to data sources.
             Arc::new(PushdownSort::new()),
             Arc::new(EnsureCooperative::new()),

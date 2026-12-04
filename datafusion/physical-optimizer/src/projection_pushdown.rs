@@ -8,9 +8,7 @@
 //! projection reaches a source, it can even disappear from the plan entirely.
 
 use crate::PhysicalOptimizerRule;
-use crate::dictionary_aggregation::DictionaryPreservation;
-use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
-use arrow::datatypes::{DataType, Fields, Schema, SchemaRef};
+use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,7 +23,6 @@ use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
-use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
@@ -45,26 +42,18 @@ use datafusion_physical_plan::{
 #[derive(Default, Debug)]
 pub struct ProjectionPushdown {}
 
-#[derive(Debug)]
-pub(crate) struct ProjectionPushdownWithDictionaryPreservation;
-
 impl ProjectionPushdown {
     #[expect(missing_docs)]
     pub fn new() -> Self {
         Self {}
     }
+}
 
-    /// Create the late projection pass that also preserves profitable
-    /// file-native dictionaries through supported filters.
-    pub(crate) fn new_with_dictionary_preservation()
-    -> ProjectionPushdownWithDictionaryPreservation {
-        ProjectionPushdownWithDictionaryPreservation
-    }
-
-    fn optimize_impl(
+impl PhysicalOptimizerRule for ProjectionPushdown {
+    fn optimize(
+        &self,
         plan: Arc<dyn ExecutionPlan>,
-        context: &dyn PhysicalOptimizerContext,
-        preserve_dictionaries: bool,
+        _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let alias_generator = AliasGenerator::new();
         let plan = plan
@@ -85,91 +74,13 @@ impl ProjectionPushdown {
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
-        let preserve_dictionaries = preserve_dictionaries
-            && context
-                .config_options()
-                .optimizer
-                .enable_dictionary_preservation
-            && context.config_options().execution.collect_statistics;
-        if !preserve_dictionaries {
-            return plan
-                .transform_down(|plan| {
-                    Ok(match try_split_leaf_projection(&plan)? {
-                        Some(new_plan) => Transformed::yes(new_plan),
-                        None => Transformed::no(plan),
-                    })
-                })
-                .data();
-        }
         plan.transform_down(|plan| {
-            if let Some(new_plan) = try_split_leaf_projection(&plan)? {
-                return Ok(Transformed::yes(new_plan));
-            }
-            // The dictionary filter rewrite only supports Utf8View columns.
-            // Reject numeric-only filters without entering its scan and
-            // predicate analysis.
-            if plan.downcast_ref::<FilterExec>().is_none_or(|filter| {
-                !filter
-                    .input()
-                    .schema()
-                    .fields()
-                    .iter()
-                    .any(|field| field.data_type() == &DataType::Utf8View)
-            }) {
-                return Ok(Transformed::no(plan));
-            }
-            Ok(
-                match DictionaryPreservation::try_rewrite_filter(&plan, context)? {
-                    Some(rewritten) => Transformed::yes(rewritten),
-                    None => Transformed::no(plan),
-                },
-            )
+            Ok(match try_split_leaf_projection(&plan)? {
+                Some(new_plan) => Transformed::yes(new_plan),
+                None => Transformed::no(plan),
+            })
         })
         .data()
-    }
-}
-
-impl PhysicalOptimizerRule for ProjectionPushdown {
-    fn optimize(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        config: &ConfigOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
-    }
-
-    fn optimize_with_context(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        context: &dyn PhysicalOptimizerContext,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        Self::optimize_impl(plan, context, false)
-    }
-
-    fn name(&self) -> &str {
-        "ProjectionPushdown"
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
-}
-
-impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
-    fn optimize(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        config: &ConfigOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
-    }
-
-    fn optimize_with_context(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        context: &dyn PhysicalOptimizerContext,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        ProjectionPushdown::optimize_impl(plan, context, true)
     }
 
     fn name(&self) -> &str {
@@ -184,7 +95,7 @@ impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
 /// Tries to push down parts of the filter.
 ///
 /// See [JoinFilterRewriter] for details.
-fn try_push_down_join_filter(
+pub(crate) fn try_push_down_join_filter(
     original_plan: Arc<dyn ExecutionPlan>,
     join: &NestedLoopJoinExec,
     alias_generator: &AliasGenerator,
@@ -604,7 +515,7 @@ fn leaf_column_name(index: usize) -> String {
 /// and stops that projection descending past it, so a `MoveTowardsLeafNodes`
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
-fn try_split_leaf_projection(
+pub(crate) fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {

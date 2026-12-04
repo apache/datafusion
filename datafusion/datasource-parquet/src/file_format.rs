@@ -1456,9 +1456,17 @@ impl FileFormat for ParquetFormat {
         mut conf: FileScanConfig,
         statistics_requests: &[StatisticsRequest],
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if statistics_requests
+        let has_physical_statistics = conf
+            .file_groups
             .iter()
-            .any(|request| matches!(request, StatisticsRequest::DistinctCount(_)))
+            .flat_map(|group| group.iter())
+            .next()
+            .and_then(|file| file.extension::<PhysicalFileStatistics>())
+            .is_some();
+        if has_physical_statistics
+            && statistics_requests
+                .iter()
+                .any(|request| matches!(request, StatisticsRequest::DistinctCount(_)))
         {
             self.enrich_dictionary_page_ndv_for_scan(
                 state,

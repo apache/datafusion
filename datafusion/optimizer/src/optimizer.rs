@@ -49,7 +49,7 @@ use crate::propagate_empty_relation::PropagateEmptyRelation;
 use crate::push_down_filter::PushDownFilter;
 use crate::push_down_limit::PushDownLimit;
 use crate::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
-use crate::replace_filter_top1::ReplaceFilterTop1;
+use crate::request_dictionary_statistics::RequestDictionaryStatistics;
 use crate::rewrite_set_comparison::RewriteSetComparison;
 use crate::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use crate::simplify_expressions::SimplifyExpressions;
@@ -271,7 +271,7 @@ impl OptimizerConfig for OptimizerContext {
 /// | `extract_leaf_expressions`                | [`ExtractLeafExpressions`]       | Moves cheap leaf expressions closer to the sources.                                                                              |
 /// | `push_down_leaf_projections`              | [`PushDownLeafProjections`]      | Pushes the projections created by leaf extraction toward the sources.                                                            |
 /// | `optimize_projections`                    | [`OptimizeProjections`]          | Prunes unused columns and redundant projections.                                                                                 |
-/// | `replace_filter_top1`                     | [`ReplaceFilterTop1`]            | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
+/// | `replace_filter_top1`                     | [`ReplaceFilterTop1`](crate::replace_filter_top1::ReplaceFilterTop1) | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
 #[derive(Clone, Debug)]
 pub struct Optimizer {
     /// All optimizer rules to apply
@@ -340,7 +340,7 @@ impl Optimizer {
             Arc::new(OptimizeProjections::new()),
             // This final bottom-up traversal also attaches query-aware
             // statistics requests for dictionary preservation.
-            Arc::new(ReplaceFilterTop1::new_with_dictionary_statistics()),
+            Arc::new(RequestDictionaryStatistics::new_with_replace_filter_top1()),
         ];
 
         Self::with_rules(rules)

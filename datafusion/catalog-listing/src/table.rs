@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use datafusion_catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::{Precision, is_known_empty};
-use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     Constraints, DFSchema, PhysicalFileStatistics, SchemaExt, SplitPoint, Statistics,
     internal_datafusion_err, plan_err, project_schema,
@@ -669,53 +668,91 @@ impl TableProvider for ListingTable {
 }
 
 impl ListingTable {
-    fn filter_dictionary_use(expr: &Expr, column_name: &str) -> DictionaryFilterUse {
-        let references_column = |expr: &Expr| {
-            expr.exists(|expr| {
-                Ok(matches!(expr, Expr::Column(column) if column.name == column_name))
-            })
-            .expect("logical expression column search is infallible")
-        };
+    fn record_filter_dictionary_use(
+        uses: &mut HashMap<String, DictionaryFilterUse>,
+        column_name: &str,
+        use_: DictionaryFilterUse,
+    ) {
+        uses.entry(column_name.to_owned())
+            .and_modify(|current| *current = current.combine(use_))
+            .or_insert(use_);
+    }
+
+    fn collect_filter_dictionary_uses(
+        expr: &Expr,
+        uses: &mut HashMap<String, DictionaryFilterUse>,
+    ) {
         match expr {
-            Expr::BinaryExpr(binary) => match binary.op {
-                Operator::And | Operator::Or => {
-                    Self::filter_dictionary_use(binary.left.as_ref(), column_name)
-                        .combine(Self::filter_dictionary_use(
-                            binary.right.as_ref(),
-                            column_name,
-                        ))
-                }
-                Operator::Eq => {
-                    let is_column = |expr: &Expr| matches!(expr, Expr::Column(column) if column.name == column_name);
-                    if (is_column(binary.left.as_ref())
-                        && matches!(binary.right.as_ref(), Expr::Literal(_, _)))
-                        || (is_column(binary.right.as_ref())
-                            && matches!(binary.left.as_ref(), Expr::Literal(_, _)))
-                    {
-                        DictionaryFilterUse::Supported
-                    } else if references_column(expr) {
-                        DictionaryFilterUse::Unsupported
-                    } else {
-                        DictionaryFilterUse::Unreferenced
+            Expr::BinaryExpr(binary)
+                if matches!(binary.op, Operator::And | Operator::Or) =>
+            {
+                Self::collect_filter_dictionary_uses(binary.left.as_ref(), uses);
+                Self::collect_filter_dictionary_uses(binary.right.as_ref(), uses);
+            }
+            Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+                match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::Column(column), Expr::Literal(_, _))
+                    | (Expr::Literal(_, _), Expr::Column(column)) => {
+                        Self::record_filter_dictionary_use(
+                            uses,
+                            &column.name,
+                            DictionaryFilterUse::Supported,
+                        );
+                    }
+                    _ => {
+                        for column in expr.column_refs() {
+                            Self::record_filter_dictionary_use(
+                                uses,
+                                &column.name,
+                                DictionaryFilterUse::Unsupported,
+                            );
+                        }
                     }
                 }
-                _ if references_column(expr) => DictionaryFilterUse::Unsupported,
-                _ => DictionaryFilterUse::Unreferenced,
-            },
+            }
             Expr::InList(in_list)
                 if !in_list.negated
                     && !in_list.list.is_empty()
-                    && matches!(in_list.expr.as_ref(), Expr::Column(column) if column.name == column_name)
                     && in_list
                         .list
                         .iter()
                         .all(|expr| matches!(expr, Expr::Literal(_, _))) =>
             {
-                DictionaryFilterUse::Supported
+                if let Expr::Column(column) = in_list.expr.as_ref() {
+                    Self::record_filter_dictionary_use(
+                        uses,
+                        &column.name,
+                        DictionaryFilterUse::Supported,
+                    );
+                } else {
+                    for column in expr.column_refs() {
+                        Self::record_filter_dictionary_use(
+                            uses,
+                            &column.name,
+                            DictionaryFilterUse::Unsupported,
+                        );
+                    }
+                }
             }
-            _ if references_column(expr) => DictionaryFilterUse::Unsupported,
-            _ => DictionaryFilterUse::Unreferenced,
+            _ => {
+                for column in expr.column_refs() {
+                    Self::record_filter_dictionary_use(
+                        uses,
+                        &column.name,
+                        DictionaryFilterUse::Unsupported,
+                    );
+                }
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn filter_dictionary_use(expr: &Expr, column_name: &str) -> DictionaryFilterUse {
+        let mut uses = HashMap::new();
+        Self::collect_filter_dictionary_uses(expr, &mut uses);
+        uses.get(column_name)
+            .copied()
+            .unwrap_or(DictionaryFilterUse::Unreferenced)
     }
 
     fn physical_statistics_columns(
@@ -776,25 +813,21 @@ impl ListingTable {
             }
         }
 
-        let combined_filter_use = |index: usize| {
-            filters
-                .iter()
-                .fold(DictionaryFilterUse::Unreferenced, |use_, filter| {
-                    use_.combine(Self::filter_dictionary_use(
-                        filter,
-                        file_fields[index].name(),
-                    ))
-                })
-        };
+        let mut filter_uses = HashMap::new();
+        if !filter_columns.is_empty() {
+            for filter in filters {
+                Self::collect_filter_dictionary_uses(filter, &mut filter_uses);
+            }
+        }
         let mut columns: Vec<_> = aggregate_columns
             .into_iter()
             .filter(|index| {
                 filters.is_empty()
                     && projection.is_none_or(|projection| projection.contains(index))
-                    && combined_filter_use(*index) == DictionaryFilterUse::Unreferenced
             })
             .chain(filter_columns.into_iter().filter(|index| {
-                combined_filter_use(*index) == DictionaryFilterUse::Supported
+                filter_uses.get(file_fields[*index].name()).copied()
+                    == Some(DictionaryFilterUse::Supported)
             }))
             .collect();
         columns.sort_unstable();
@@ -807,11 +840,20 @@ impl ListingTable {
         state: &'a dyn Session,
         args: ScanArgs<'a>,
     ) -> BoxFuture<'a, datafusion_common::Result<ScanResult>> {
-        if args.statistics_requests().is_empty() {
-            Box::pin(self.scan_with_args_inner(state, args))
-        } else {
-            Box::pin(self.scan_with_statistics_requests_inner(state, args))
+        if !args.statistics_requests().is_empty() {
+            return self.scan_with_statistics_requests_boxed(state, args);
         }
+        Box::pin(self.scan_with_args_inner(state, args))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_with_statistics_requests_boxed<'a>(
+        &'a self,
+        state: &'a dyn Session,
+        args: ScanArgs<'a>,
+    ) -> BoxFuture<'a, datafusion_common::Result<ScanResult>> {
+        Box::pin(self.scan_with_statistics_requests_inner(state, args))
     }
 
     fn prepare_listing_scan(
@@ -2306,6 +2348,15 @@ mod tests {
                 Some(&[0]),
             ),
             vec![0]
+        );
+        assert!(
+            ListingTable::physical_statistics_columns_for_scan(
+                &schema,
+                std::slice::from_ref(&byte_size),
+                &[col("key").eq(lit("x")), col("key").is_not_null()],
+                Some(&[0]),
+            )
+            .is_empty()
         );
         assert!(
             ListingTable::physical_statistics_columns_for_scan(

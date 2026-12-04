@@ -5,6 +5,7 @@
 //! [`RequestDictionaryStatistics`] requests distinct-count statistics for
 //! query-relevant `Utf8View` columns.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -13,6 +14,7 @@ use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::statistics::StatisticsRequest;
 use datafusion_expr::{Expr, LogicalPlan, Operator};
 
+use crate::replace_filter_top1::ReplaceFilterTop1;
 use crate::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
 /// Requests distinct-count statistics for `Utf8View` columns that can benefit
@@ -28,10 +30,20 @@ use crate::{ApplyOrder, OptimizerConfig, OptimizerRule};
 #[derive(Debug, Default)]
 pub struct RequestDictionaryStatistics;
 
+#[derive(Debug)]
+pub(crate) struct ReplaceFilterTop1WithDictionaryStatistics;
+
 impl RequestDictionaryStatistics {
     /// Create a new [`RequestDictionaryStatistics`] rule.
     pub fn new() -> Self {
         Self
+    }
+
+    /// Create the built-in final logical pass, which also requests statistics
+    /// without adding another plan traversal.
+    pub(crate) fn new_with_replace_filter_top1()
+    -> ReplaceFilterTop1WithDictionaryStatistics {
+        ReplaceFilterTop1WithDictionaryStatistics
     }
 
     /// Rewrite one plan node after the caller has checked the feature gates.
@@ -107,6 +119,61 @@ impl RequestDictionaryStatistics {
             }
             _ => Ok(Transformed::no(plan)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rewrite_after_top1(
+        top1: Transformed<LogicalPlan>,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let top1_transformed = top1.transformed;
+        let requests = if top1_transformed {
+            // A Top1 rewrite creates a new aggregate after the bottom-up walk
+            // has visited its children. Cover that rare subtree immediately so
+            // max_passes=1 retains the standalone rule's behavior.
+            top1.data.transform_down(|plan| {
+                RequestDictionaryStatistics::new().rewrite_enabled(plan)
+            })?
+        } else {
+            RequestDictionaryStatistics::new().rewrite_enabled(top1.data)?
+        };
+        Ok(Transformed::new_transformed(
+            requests.data,
+            top1_transformed || requests.transformed,
+        ))
+    }
+}
+
+impl OptimizerRule for ReplaceFilterTop1WithDictionaryStatistics {
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let top1 = ReplaceFilterTop1::new().rewrite(plan, config)?;
+        if !top1.transformed
+            && !matches!(
+                &top1.data,
+                LogicalPlan::Aggregate(_) | LogicalPlan::Projection(_)
+            )
+        {
+            return Ok(top1);
+        }
+        let options = config.options();
+        if !options.optimizer.enable_dictionary_preservation
+            || !options.execution.collect_statistics
+        {
+            return Ok(top1);
+        }
+        RequestDictionaryStatistics::rewrite_after_top1(top1)
+    }
+
+    fn name(&self) -> &str {
+        "replace_filter_top1"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
     }
 }
 
@@ -223,6 +290,9 @@ fn request_discarded_filter_columns(
     let LogicalPlan::Filter(mut filter) = plan else {
         return (plan, false);
     };
+    let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+        return (LogicalPlan::Filter(filter), false);
+    };
     let input_schema = filter.input.schema();
     // Supported dictionary filters always target an Utf8View input column.
     // Reject numeric-only filters before walking and allocating their predicate
@@ -248,9 +318,6 @@ fn request_discarded_filter_columns(
     if columns.is_empty() {
         return (LogicalPlan::Filter(filter), false);
     }
-    let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
-        return (LogicalPlan::Filter(filter), false);
-    };
     let mut scan = scan.clone();
     let source_indices = columns
         .iter()
@@ -416,18 +483,25 @@ fn insert_source_requests(
     })
 }
 
-fn supported_filter_columns(expr: &Expr) -> Vec<Column> {
+fn supported_filter_columns(expr: &Expr) -> HashSet<Column> {
+    let mut columns = HashSet::new();
+    collect_supported_filter_columns(expr, &mut columns);
+    columns
+}
+
+fn collect_supported_filter_columns(expr: &Expr, columns: &mut HashSet<Column>) {
     match expr {
         Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
-            let mut columns = supported_filter_columns(binary.left.as_ref());
-            columns.extend(supported_filter_columns(binary.right.as_ref()));
-            columns
+            collect_supported_filter_columns(binary.left.as_ref(), columns);
+            collect_supported_filter_columns(binary.right.as_ref(), columns);
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
             match (binary.left.as_ref(), binary.right.as_ref()) {
                 (Expr::Column(column), Expr::Literal(_, _))
-                | (Expr::Literal(_, _), Expr::Column(column)) => vec![column.clone()],
-                _ => vec![],
+                | (Expr::Literal(_, _), Expr::Column(column)) => {
+                    columns.insert(column.clone());
+                }
+                _ => {}
             }
         }
         Expr::InList(in_list)
@@ -438,12 +512,11 @@ fn supported_filter_columns(expr: &Expr) -> Vec<Column> {
                     .iter()
                     .all(|expr| matches!(expr, Expr::Literal(_, _))) =>
         {
-            match in_list.expr.as_ref() {
-                Expr::Column(column) => vec![column.clone()],
-                _ => vec![],
+            if let Expr::Column(column) = in_list.expr.as_ref() {
+                columns.insert(column.clone());
             }
         }
-        _ => vec![],
+        _ => {}
     }
 }
 
@@ -512,8 +585,7 @@ mod tests {
 
     fn optimize_with_built_in_final_pass(plan: LogicalPlan) -> Result<LogicalPlan> {
         Optimizer::with_rules(vec![Arc::new(
-            crate::replace_filter_top1::ReplaceFilterTop1::new_with_dictionary_statistics(
-            ),
+            RequestDictionaryStatistics::new_with_replace_filter_top1(),
         )])
         .optimize(plan, &OptimizerContext::new(), |_, _| {})
     }

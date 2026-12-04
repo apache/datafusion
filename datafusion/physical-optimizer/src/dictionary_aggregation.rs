@@ -9,6 +9,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::{
     MIN_DICTIONARY_AGGREGATE_VALUE_BYTES,
@@ -35,15 +36,21 @@ use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, aggregate_expressions,
 };
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
-use datafusion_physical_plan::joins::HashJoinExec;
-use datafusion_physical_plan::projection::ProjectionExec;
+use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
+use datafusion_physical_plan::projection::{
+    ProjectionExec, remove_unnecessary_projections,
+};
 use datafusion_physical_plan::statistics::StatisticsArgs;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions,
 };
 
 use crate::PhysicalOptimizerRule;
+use crate::limited_distinct_aggregation::LimitedDistinctAggregation;
 use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
+use crate::projection_pushdown::{
+    ProjectionPushdown, try_push_down_join_filter, try_split_leaf_projection,
+};
 
 // Every Utf8View row hashes a 16-byte view, even when its value is inline and
 // much shorter. Dictionary grouping hashes each distinct value and then uses
@@ -130,6 +137,24 @@ impl DictionaryUse {
 #[derive(Debug, Default)]
 pub struct DictionaryPreservation {
     phase: DictionaryPhase,
+}
+
+#[derive(Debug)]
+pub(crate) struct LimitedDistinctAggregationWithDictionaryPreservation;
+
+impl LimitedDistinctAggregationWithDictionaryPreservation {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProjectionPushdownWithDictionaryPreservation;
+
+impl ProjectionPushdownWithDictionaryPreservation {
+    pub(crate) fn new() -> Self {
+        Self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1528,6 +1553,178 @@ impl DictionaryPreservation {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn rewrite_dictionary_aggregate_candidate(
+    plan: Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    Ok(
+        match DictionaryPreservation::try_rewrite_aggregate(&plan, context)? {
+            Some(rewritten) => Transformed::yes(rewritten),
+            None => Transformed::no(plan),
+        },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn rewrite_dictionary_filter_candidate(
+    plan: Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    Ok(
+        match DictionaryPreservation::try_rewrite_filter(&plan, context)? {
+            Some(rewritten) => Transformed::yes(rewritten),
+            None => Transformed::no(plan),
+        },
+    )
+}
+
+impl PhysicalOptimizerRule for LimitedDistinctAggregationWithDictionaryPreservation {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let config = context.config_options();
+        if !config.optimizer.enable_dictionary_preservation
+            || !config.execution.collect_statistics
+        {
+            return LimitedDistinctAggregation::new().optimize(plan, config);
+        }
+        let optimize_distinct = config.optimizer.enable_distinct_aggregation_soft_limit;
+
+        // Both optimizations target aggregates at this point in the pipeline.
+        // Keep them in one traversal so enabling dictionary preservation does
+        // not add a whole-plan walk to queries without an eligible column.
+        plan.transform_down(|plan| {
+            let plan = if optimize_distinct {
+                let transformed = LimitedDistinctAggregation::transform_limit(plan)?;
+                if transformed.transformed {
+                    return Ok(transformed);
+                }
+                transformed.data
+            } else {
+                plan
+            };
+
+            // Dictionary aggregation requires at least one grouping key. Keep
+            // scalar aggregates on the existing rule's no-op path instead of
+            // entering the dictionary analysis for every aggregate stage.
+            if plan
+                .downcast_ref::<AggregateExec>()
+                .is_none_or(|aggregate| aggregate.group_expr().is_empty())
+            {
+                return Ok(Transformed::no(plan));
+            }
+            rewrite_dictionary_aggregate_candidate(plan, context)
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "LimitedDistinctAggregation"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let config = context.config_options();
+        if !config.optimizer.enable_dictionary_preservation
+            || !config.execution.collect_statistics
+        {
+            return ProjectionPushdown::new().optimize(plan, config);
+        }
+
+        let alias_generator = AliasGenerator::new();
+        let plan = plan
+            .transform_up(|plan| match plan.downcast_ref::<NestedLoopJoinExec>() {
+                None => Ok(Transformed::no(plan)),
+                Some(join) => {
+                    try_push_down_join_filter(Arc::clone(&plan), join, &alias_generator)
+                }
+            })
+            .map(|transformed| transformed.data)?;
+
+        let plan = plan.transform_down(remove_unnecessary_projections).data()?;
+        plan.transform_down(|plan| {
+            if let Some(new_plan) = try_split_leaf_projection(&plan)? {
+                return Ok(Transformed::yes(new_plan));
+            }
+            let Some(filter) = plan.downcast_ref::<FilterExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            let Some(projection) = filter.projection() else {
+                return Ok(Transformed::no(plan));
+            };
+            if filter.fetch().is_some() {
+                return Ok(Transformed::no(plan));
+            }
+            let Some(scan) = filter.input().downcast_ref::<DataSourceExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            let Some(scan_config) = scan.data_source().downcast_ref::<FileScanConfig>()
+            else {
+                return Ok(Transformed::no(plan));
+            };
+            if scan_config.limit.is_some()
+                || scan_config.file_source.exact_filter().is_some()
+                || DictionaryPreservation::first_file_physical_statistics(scan_config)
+                    .is_none()
+            {
+                return Ok(Transformed::no(plan));
+            }
+
+            // The dictionary filter rewrite only supports projected-away
+            // Utf8View columns. Reject other filters before entering its scan
+            // and predicate analysis.
+            if !filter.input().schema().fields().iter().enumerate().any(
+                |(input_index, field)| {
+                    field.data_type() == &DataType::Utf8View
+                        && !projection.contains(&input_index)
+                },
+            ) {
+                return Ok(Transformed::no(plan));
+            }
+            rewrite_dictionary_filter_candidate(plan, context)
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "ProjectionPushdown"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 impl PhysicalOptimizerRule for DictionaryPreservation {
     fn optimize(
         &self,
@@ -2558,7 +2755,7 @@ mod tests {
             LimitedDistinctAggregation::new().optimize(Arc::clone(&plan), &config)?;
         assert!(Arc::ptr_eq(&public, &plan));
 
-        let optimized = LimitedDistinctAggregation::new_with_dictionary_preservation()
+        let optimized = LimitedDistinctAggregationWithDictionaryPreservation::new()
             .optimize(Arc::clone(&plan), &config)?;
         let scan = rewritten_scan(&optimized);
         assert!(matches!(
@@ -2567,15 +2764,14 @@ mod tests {
         ));
 
         config.optimizer.enable_dictionary_preservation = false;
-        let disabled = LimitedDistinctAggregation::new_with_dictionary_preservation()
+        let disabled = LimitedDistinctAggregationWithDictionaryPreservation::new()
             .optimize(Arc::clone(&plan), &config)?;
         assert!(Arc::ptr_eq(&disabled, &plan));
 
         config.optimizer.enable_dictionary_preservation = true;
         config.execution.collect_statistics = false;
-        let no_statistics =
-            LimitedDistinctAggregation::new_with_dictionary_preservation()
-                .optimize(Arc::clone(&plan), &config)?;
+        let no_statistics = LimitedDistinctAggregationWithDictionaryPreservation::new()
+            .optimize(Arc::clone(&plan), &config)?;
         assert!(Arc::ptr_eq(&no_statistics, &plan));
         Ok(())
     }
@@ -2595,7 +2791,7 @@ mod tests {
             &DataType::Utf8View
         );
 
-        let optimized = ProjectionPushdown::new_with_dictionary_preservation()
+        let optimized = ProjectionPushdownWithDictionaryPreservation::new()
             .optimize(Arc::clone(&plan), &config)?;
         let scan =
             find_scan(&optimized).expect("built-in wrapper should retain the scan");
@@ -2605,7 +2801,7 @@ mod tests {
         ));
 
         config.optimizer.enable_dictionary_preservation = false;
-        let disabled = ProjectionPushdown::new_with_dictionary_preservation()
+        let disabled = ProjectionPushdownWithDictionaryPreservation::new()
             .optimize(Arc::clone(&plan), &config)?;
         let disabled_scan =
             find_scan(&disabled).expect("disabled wrapper should retain the scan");
@@ -2616,7 +2812,7 @@ mod tests {
 
         config.optimizer.enable_dictionary_preservation = true;
         config.execution.collect_statistics = false;
-        let no_statistics = ProjectionPushdown::new_with_dictionary_preservation()
+        let no_statistics = ProjectionPushdownWithDictionaryPreservation::new()
             .optimize(Arc::clone(&plan), &config)?;
         let scan = find_scan(&no_statistics)
             .expect("no-statistics wrapper should retain the scan");
