@@ -46,6 +46,30 @@ impl RequestDictionaryStatistics {
         ReplaceFilterTop1WithDictionaryStatistics
     }
 
+    /// Check whether an already-visited plan node can attach dictionary
+    /// statistics. Keep common no-op shapes out of the cold rewrite path.
+    fn has_untransformed_candidate(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Aggregate(aggregate) => {
+                !aggregate.group_expr.is_empty()
+                    && group_request_reaches_scan(aggregate.input.as_ref())
+            }
+            LogicalPlan::Projection(projection) => {
+                let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+                    return false;
+                };
+                matches!(filter.input.as_ref(), LogicalPlan::TableScan(_))
+                    && filter
+                        .input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| field.data_type() == &DataType::Utf8View)
+            }
+            _ => false,
+        }
+    }
+
     /// Rewrite one plan node after the caller has checked the feature gates.
     pub(crate) fn rewrite_enabled(
         &self,
@@ -165,6 +189,11 @@ impl OptimizerRule for ReplaceFilterTop1WithDictionaryStatistics {
         {
             return Ok(top1);
         }
+        if !top1.transformed
+            && !RequestDictionaryStatistics::has_untransformed_candidate(&top1.data)
+        {
+            return Ok(top1);
+        }
         RequestDictionaryStatistics::rewrite_after_top1(top1)
     }
 
@@ -174,6 +203,23 @@ impl OptimizerRule for ReplaceFilterTop1WithDictionaryStatistics {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::BottomUp)
+    }
+}
+
+/// Dictionary group statistics require direct lineage through this deliberately
+/// small set of nodes. Borrow the plan first so failed lineage does not rebuild
+/// every wrapper on the way to an unsupported node such as a join.
+fn group_request_reaches_scan(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            group_request_reaches_scan(projection.input.as_ref())
+        }
+        LogicalPlan::Filter(filter) => group_request_reaches_scan(filter.input.as_ref()),
+        LogicalPlan::SubqueryAlias(alias) => {
+            group_request_reaches_scan(alias.input.as_ref())
+        }
+        LogicalPlan::TableScan(_) => true,
+        _ => false,
     }
 }
 
@@ -812,13 +858,47 @@ mod tests {
                 Vec::<Expr>::new(),
             )?
             .build()?;
-        let optimized = optimize(plan, true)?;
+        let optimized = optimize(plan.clone(), true)?;
 
         assert!(
             requests_by_table(&optimized)
                 .values()
                 .all(BTreeSet::is_empty)
         );
+
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            unreachable!()
+        };
+        let original_input = Arc::clone(&aggregate.input);
+        let mut options = ConfigOptions::default();
+        options.optimizer.enable_dictionary_preservation = true;
+        let context = OptimizerContext::new_with_config_options(Arc::new(options));
+        let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
+            .rewrite(plan, &context)?;
+        assert!(!rewritten.transformed);
+        let LogicalPlan::Aggregate(aggregate) = &rewritten.data else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(&original_input, &aggregate.input));
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_final_pass_skips_scalar_aggregate_candidate() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+            .aggregate(Vec::<Expr>::new(), vec![min(col("value"))])?
+            .build()?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        let mut options = ConfigOptions::default();
+        options.optimizer.enable_dictionary_preservation = true;
+        let context = OptimizerContext::new_with_config_options(Arc::new(options));
+        let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
+            .rewrite(plan, &context)?;
+        assert!(!rewritten.transformed);
+        assert!(requests(&rewritten.data).is_empty());
         Ok(())
     }
 
