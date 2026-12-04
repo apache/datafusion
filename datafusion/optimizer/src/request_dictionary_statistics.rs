@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion_common::stats::{MIN_DICTIONARY_FILTER_ROWS, Precision};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::statistics::StatisticsRequest;
@@ -364,6 +365,11 @@ fn request_discarded_filter_columns(
     if columns.is_empty() {
         return (LogicalPlan::Filter(filter), false);
     }
+    if scan.source.statistics().is_some_and(|statistics| {
+        matches!(statistics.num_rows, Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS)
+    }) {
+        return (LogicalPlan::Filter(filter), false);
+    }
     let mut scan = scan.clone();
     let source_indices = columns
         .iter()
@@ -570,12 +576,13 @@ fn collect_supported_filter_columns(expr: &Expr, columns: &mut HashSet<Column>) 
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion_common::Statistics;
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_expr::expr_fn::cast;
     use datafusion_expr::logical_plan::table_scan;
-    use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, TableSource, col, lit};
     use datafusion_functions_aggregate::expr_fn::min;
 
     use crate::{Optimizer, OptimizerContext};
@@ -596,6 +603,22 @@ mod tests {
             Field::new("key", DataType::Utf8View, false),
             Field::new("value", DataType::Int64, false),
         ])
+    }
+
+    #[derive(Debug)]
+    struct StatisticsTableSource {
+        schema: SchemaRef,
+        rows: Precision<usize>,
+    }
+
+    impl TableSource for StatisticsTableSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+
+        fn statistics(&self) -> Option<Statistics> {
+            Some(Statistics::new_unknown(self.schema.as_ref()).with_num_rows(self.rows))
+        }
     }
 
     fn scan_with_filters(filters: Vec<Expr>) -> Result<LogicalPlan> {
@@ -799,6 +822,35 @@ mod tests {
             .build()?;
         let optimized = optimize(plan, true)?;
         assert!(requests(&optimized).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn small_table_does_not_request_filter_statistics() -> Result<()> {
+        let plan = |rows| {
+            let source = Arc::new(StatisticsTableSource {
+                schema: Arc::new(schema()),
+                rows,
+            });
+            LogicalPlanBuilder::scan("t", source, None)?
+                .filter(col("key").eq(lit("x")))?
+                .project(vec![col("value")])?
+                .build()
+        };
+
+        let optimized = optimize(
+            plan(Precision::Exact(MIN_DICTIONARY_FILTER_ROWS - 1))?,
+            true,
+        )?;
+        assert!(requests(&optimized).is_empty());
+
+        for rows in [
+            Precision::Exact(MIN_DICTIONARY_FILTER_ROWS),
+            Precision::Inexact(MIN_DICTIONARY_FILTER_ROWS - 1),
+        ] {
+            let optimized = optimize(plan(rows)?, true)?;
+            assert_eq!(requests(&optimized), BTreeSet::from([byte_size("key")]));
+        }
         Ok(())
     }
 

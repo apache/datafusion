@@ -348,10 +348,7 @@ pub trait TableProvider: Any + Debug + Sync + Send {
         ])
     }
 
-    /// Get statistics for this table, if available
-    /// Although not presently used in mainline DataFusion, this allows implementation specific
-    /// behavior for downstream repositories, in conjunction with specialized optimizer rules to
-    /// perform operations such as re-ordering of joins.
+    /// Get table-wide statistics before applying scan filters, if available.
     fn statistics(&self) -> Option<Statistics> {
         None
     }

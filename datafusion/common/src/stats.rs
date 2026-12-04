@@ -30,6 +30,16 @@ pub const MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize = 10_000;
 #[doc(hidden)]
 pub const UTF8_VIEW_SLOT_BYTES: usize = size_of::<u128>();
 
+/// Minimum decoded string work required for dictionary-preserving filters.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum input rows that can satisfy the filter work threshold. Filtering
+/// replaces each `Utf8View` with a 4-byte dictionary key.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_FILTER_ROWS: usize = MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES
+    .div_ceil(UTF8_VIEW_SLOT_BYTES - size_of::<i32>());
+
 /// Represents a value with a degree of certainty. `Precision` is used to
 /// propagate information the precision of statistical values.
 #[derive(Clone, PartialEq, Eq, Default, Copy)]

@@ -51,6 +51,9 @@ use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const UNKNOWN_UNFILTERED_NUM_ROWS: usize = usize::MAX;
 
 /// Result of a file listing operation from [`ListingTable::list_files_for_scan`].
 #[derive(Debug)]
@@ -226,6 +229,8 @@ pub struct ListingTable {
     definition: Option<String>,
     /// Cache for collected file statistics
     collected_statistics: Option<Arc<FileStatisticsCache>>,
+    /// Exact full-table row count from the latest unfiltered file listing.
+    unfiltered_num_rows: Arc<AtomicUsize>,
     /// Constraints applied to this table
     constraints: Constraints,
     /// Column default expressions for columns that are not physically present in the data files
@@ -305,6 +310,7 @@ impl ListingTable {
             options,
             definition: None,
             collected_statistics: None,
+            unfiltered_num_rows: Arc::new(AtomicUsize::new(UNKNOWN_UNFILTERED_NUM_ROWS)),
             constraints: Constraints::default(),
             column_defaults: HashMap::new(),
             expr_adapter_factory: config.expr_adapter_factory,
@@ -579,6 +585,14 @@ impl TableProvider for ListingTable {
         TableType::Base
     }
 
+    fn statistics(&self) -> Option<Statistics> {
+        let rows = self.unfiltered_num_rows.load(Ordering::Relaxed);
+        (rows != UNKNOWN_UNFILTERED_NUM_ROWS).then(|| {
+            Statistics::new_unknown(self.table_schema.as_ref())
+                .with_num_rows(Precision::Exact(rows))
+        })
+    }
+
     // Hand-written `#[async_trait]` expansion to reduce compile time. See
     // <https://github.com/apache/datafusion/issues/13814#issuecomment-5292709677>
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
@@ -668,6 +682,37 @@ impl TableProvider for ListingTable {
 }
 
 impl ListingTable {
+    fn record_unfiltered_num_rows(
+        &self,
+        file_group: &FileGroup,
+        listing_time_filters: &[Expr],
+        file_limit: Option<usize>,
+        inexact_stats: bool,
+    ) {
+        if !listing_time_filters.is_empty() || file_limit.is_some() {
+            return;
+        }
+        self.unfiltered_num_rows
+            .store(UNKNOWN_UNFILTERED_NUM_ROWS, Ordering::Relaxed);
+        if inexact_stats {
+            return;
+        }
+        let mut rows = 0usize;
+        for file in file_group.iter() {
+            let Some(statistics) = file.statistics.as_deref() else {
+                return;
+            };
+            let Precision::Exact(file_rows) = statistics.num_rows else {
+                return;
+            };
+            let Some(total_rows) = rows.checked_add(file_rows) else {
+                return;
+            };
+            rows = total_rows;
+        }
+        self.unfiltered_num_rows.store(rows, Ordering::Relaxed);
+    }
+
     fn record_filter_dictionary_use(
         uses: &mut HashMap<String, DictionaryFilterUse>,
         column_name: &str,
@@ -1365,6 +1410,8 @@ impl ListingTable {
             state.config_options().execution.keep_partition_by_columns;
 
         // Invalidate cache entries for this table if they exist
+        self.unfiltered_num_rows
+            .store(UNKNOWN_UNFILTERED_NUM_ROWS, Ordering::Relaxed);
         if let Some(lfc) = state.runtime_env().cache_manager.get_list_files_cache() {
             if let Some(table_ref) = table_path.get_table_ref() {
                 lfc.drop_table_entries(table_ref)?;
@@ -1527,7 +1574,16 @@ impl ListingTable {
                 ctx.config_options().execution.meta_fetch_concurrency.get(),
             );
 
-        get_files_with_limit(files, file_limit, ctx.config().collect_statistics()).await
+        let (file_group, inexact_stats) =
+            get_files_with_limit(files, file_limit, ctx.config().collect_statistics())
+                .await?;
+        self.record_unfiltered_num_rows(
+            &file_group,
+            listing_time_filters,
+            file_limit,
+            inexact_stats,
+        );
+        Ok((file_group, inexact_stats))
     }
 
     async fn collect_files_for_scan_with_physical_statistics<'a>(
@@ -1598,7 +1654,16 @@ impl ListingTable {
                 ctx.config_options().execution.meta_fetch_concurrency.get(),
             );
 
-        get_files_with_limit(files, file_limit, ctx.config().collect_statistics()).await
+        let (file_group, inexact_stats) =
+            get_files_with_limit(files, file_limit, ctx.config().collect_statistics())
+                .await?;
+        self.record_unfiltered_num_rows(
+            &file_group,
+            listing_time_filters,
+            file_limit,
+            inexact_stats,
+        );
+        Ok((file_group, inexact_stats))
     }
 
     /// Build a predicate that can remove files whose collected statistics prove
@@ -2296,6 +2361,40 @@ mod tests {
             .with_schema(schema);
 
         ListingTable::try_new(config).unwrap()
+    }
+
+    fn file_with_rows(path: &str, rows: usize) -> PartitionedFile {
+        PartitionedFile::new(path, 1024).with_statistics(Arc::new(Statistics {
+            num_rows: Precision::Exact(rows),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn unfiltered_row_count_cache_tracks_only_complete_exact_listings() {
+        use datafusion_expr::lit;
+
+        let table = create_test_listing_table();
+        let exact_files = FileGroup::new(vec![
+            file_with_rows("a.parquet", 10),
+            file_with_rows("b.parquet", 20),
+        ]);
+        table.record_unfiltered_num_rows(&exact_files, &[], None, false);
+        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+
+        table.record_unfiltered_num_rows(&exact_files, &[lit(true)], None, false);
+        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+        table.record_unfiltered_num_rows(&exact_files, &[], Some(1), false);
+        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+
+        let unknown_files =
+            FileGroup::new(vec![PartitionedFile::new("unknown.parquet", 1024)]);
+        table.record_unfiltered_num_rows(&unknown_files, &[], None, false);
+        assert!(table.statistics().is_none());
+
+        table.record_unfiltered_num_rows(&exact_files, &[], None, false);
+        table.record_unfiltered_num_rows(&exact_files, &[], None, true);
+        assert!(table.statistics().is_none());
     }
 
     #[test]

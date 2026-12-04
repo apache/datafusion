@@ -364,10 +364,9 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
             .all(|entry| entry.value.physical_statistics().is_none())
     );
 
-    // An equality-filtered column can be profitable when filtering is its last
-    // consumer, so the listing scan must request physical encoding metadata.
-    // This fixture is deliberately below the filter workload threshold: it
-    // verifies metadata reachability without changing the scan representation.
+    // The preceding scans cached the table's exact row count. This fixture is
+    // below the filter workload threshold, so it must not request or attach
+    // physical encoding metadata that the optimizer cannot use.
     let equality_filter_plan = ctx
         .sql(&format!(
             "SELECT COUNT(*) FROM t WHERE key = '{GROUP_VALUE}'"
@@ -377,33 +376,18 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
         .await?;
     assert_eq!(
         scan_has_physical_statistics(&equality_filter_plan),
-        Some(true)
-    );
-    let evidence = scan_dictionary_evidence(&equality_filter_plan)
-        .expect("scan should expose physical dictionary statistics");
-    assert_eq!(evidence.len(), AGGREGATE_FILE_COUNT);
-    assert_eq!(
-        evidence
-            .iter()
-            .filter(|(_, _, source)| {
-                *source == Some(DictionaryDistinctCountSource::Footer)
-            })
-            .count(),
-        1
-    );
-    assert_eq!(
-        evidence
-            .iter()
-            .filter(|(_, _, source)| {
-                *source == Some(DictionaryDistinctCountSource::RowCountFallback)
-            })
-            .count(),
-        FILE_COUNT
+        Some(false)
     );
     assert!(matches!(
         scan_details(&equality_filter_plan),
         Some((DataType::Utf8View, _))
     ));
+    let cached = statistics_cache.list_entries();
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_none())
+    );
 
     let dataframe = ctx.sql(QUERY).await?;
     let plan = dataframe.create_physical_plan().await?;

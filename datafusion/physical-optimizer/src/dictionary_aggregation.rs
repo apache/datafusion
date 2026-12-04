@@ -13,8 +13,9 @@ use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::{
     MIN_DICTIONARY_AGGREGATE_VALUE_BYTES,
-    MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE,
-    MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE, Precision, UTF8_VIEW_SLOT_BYTES,
+    MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE, MIN_DICTIONARY_FILTER_ROWS,
+    MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES, MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE,
+    Precision, UTF8_VIEW_SLOT_BYTES,
 };
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -77,8 +78,6 @@ const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize =
 // 4-byte dictionary key, capped by a 16-byte Utf8View slot. This conservative
 // work proxy avoids changing representation for short inline strings whose
 // direct comparisons are already cheap.
-const MIN_FILTER_VALUE_WORK_BYTES: usize = 32 * 1024 * 1024;
-
 #[derive(Debug, Clone, Copy)]
 enum DictionaryUse {
     Aggregate,
@@ -118,7 +117,7 @@ impl DictionaryUse {
     fn min_work_bytes(self) -> usize {
         match self {
             Self::Aggregate => MIN_AGGREGATE_VALUE_BYTES,
-            Self::Filter => MIN_FILTER_VALUE_WORK_BYTES,
+            Self::Filter => MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES,
         }
     }
 
@@ -1270,13 +1269,7 @@ impl DictionaryPreservation {
     }
 
     fn filter_rows_can_meet_minimum_work(rows: usize) -> bool {
-        let max_work_bytes_per_row =
-            DictionaryUse::Filter.work_bytes_per_row(UTF8_VIEW_SLOT_BYTES);
-        max_work_bytes_per_row > 0
-            && rows
-                >= DictionaryUse::Filter
-                    .min_work_bytes()
-                    .div_ceil(max_work_bytes_per_row)
+        rows >= MIN_DICTIONARY_FILTER_ROWS
     }
 
     fn filter_scan_may_meet_minimum_work(config: &FileScanConfig) -> bool {
@@ -2857,7 +2850,8 @@ mod tests {
 
         config.execution.collect_statistics = true;
         let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
-        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        let rows_at_threshold =
+            MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
         let small =
             with_filter_scan_num_rows(&plan, Precision::Exact(rows_at_threshold - 1))?;
         let small = ProjectionPushdownWithDictionaryPreservation::new()
@@ -3428,7 +3422,8 @@ mod tests {
             false,
         )]));
         let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
-        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        let rows_at_threshold =
+            MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
         assert_eq!(rows_at_threshold, 2_796_203);
         assert!(!DictionaryPreservation::filter_rows_can_meet_minimum_work(
             rows_at_threshold - 1
@@ -3512,7 +3507,8 @@ mod tests {
     #[test]
     fn filter_scan_row_count_gate_boundaries() -> Result<()> {
         let work_bytes_per_row = UTF8_VIEW_SLOT_BYTES - size_of::<i32>();
-        let rows_at_threshold = MIN_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
+        let rows_at_threshold =
+            MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES.div_ceil(work_bytes_per_row);
         for (num_rows, expected_rewrite) in [
             (Precision::Exact(rows_at_threshold - 1), false),
             (Precision::Exact(rows_at_threshold), true),

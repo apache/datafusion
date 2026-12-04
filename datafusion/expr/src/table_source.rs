@@ -7,7 +7,7 @@
 use crate::{Expr, LogicalPlan};
 
 use arrow::datatypes::SchemaRef;
-use datafusion_common::{Constraints, Result};
+use datafusion_common::{Constraints, Result, Statistics};
 
 use std::{any::Any, borrow::Cow};
 
@@ -90,6 +90,11 @@ pub trait TableSource: Any + Sync + Send {
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         TableType::Base
+    }
+
+    /// Get table-wide statistics before applying scan filters, if available.
+    fn statistics(&self) -> Option<Statistics> {
+        None
     }
 
     /// Tests whether the table provider can make use of any or all filter expressions
