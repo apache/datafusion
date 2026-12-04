@@ -545,40 +545,24 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
-        let mut physical_files_by_scan = HashMap::new();
-        let group_columns: Vec<_> = group_columns
-            .into_iter()
-            .filter(|column| {
-                if column.has_join_exec {
-                    return true;
-                }
-                let scan = column
-                    .scan
-                    .downcast_ref::<DataSourceExec>()
-                    .expect("group column lineage ends at a data source");
-                let config = scan
-                    .data_source()
-                    .downcast_ref::<FileScanConfig>()
-                    .expect("group column lineage ends at a file scan");
-                let physical_files = physical_files_by_scan
-                    .entry(std::ptr::from_ref(config))
-                    .or_insert_with(|| Self::unique_physical_file_statistics(config));
-                physical_files.as_deref().is_some_and(|physical_files| {
-                    Self::aggregate_candidate_can_meet_cost_with_scan_rows(
-                        physical_files,
-                        column.table_index,
-                    )
-                })
-            })
-            .collect();
-        if group_columns.len() != group_expr_count {
-            return Ok(None);
-        }
+        // Joined group keys must eventually prove the exact number of rows
+        // reaching the aggregate. Check that mandatory gate before retracing
+        // lineage and validating every file when the join is already empty or
+        // its cardinality is unknown.
+        let early_statistics = if group_columns.iter().any(|column| column.has_join_exec)
+        {
+            let statistics =
+                context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?;
+            if !matches!(statistics.num_rows, Precision::Exact(rows) if rows > 0) {
+                return Ok(None);
+            }
+            Some(statistics)
+        } else {
+            None
+        };
 
         // Prove the surviving columns are not evaluated by an intervening
-        // filter before computing fallible aggregate-input statistics.
-        // The scan-row upper bound above keeps this walk off cheap rejected
-        // paths without changing which candidates can be accepted.
+        // filter before validating and deduplicating every file range.
         let mut validated_group_columns = Vec::with_capacity(group_columns.len());
         for column in group_columns {
             let Some(target) = Self::trace_group_column(
@@ -617,11 +601,45 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
+        let mut physical_files_by_scan = HashMap::new();
+        let group_columns: Vec<_> = group_columns
+            .into_iter()
+            .filter(|column| {
+                if column.has_join_exec {
+                    return true;
+                }
+                let scan = column
+                    .scan
+                    .downcast_ref::<DataSourceExec>()
+                    .expect("group column lineage ends at a data source");
+                let config = scan
+                    .data_source()
+                    .downcast_ref::<FileScanConfig>()
+                    .expect("group column lineage ends at a file scan");
+                let physical_files = physical_files_by_scan
+                    .entry(std::ptr::from_ref(config))
+                    .or_insert_with(|| Self::unique_physical_file_statistics(config));
+                physical_files.as_deref().is_some_and(|physical_files| {
+                    Self::aggregate_candidate_can_meet_cost_with_scan_rows(
+                        physical_files,
+                        column.table_index,
+                    )
+                })
+            })
+            .collect();
+        if group_columns.len() != group_expr_count {
+            return Ok(None);
+        }
+
         // A dictionary that is cheap at the scan can still be a loss when an
         // intervening join or projection leaves too little work at the
         // aggregate. Cost the representation change where it is consumed.
-        let statistics =
-            context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?;
+        let statistics = match early_statistics {
+            Some(statistics) => statistics,
+            None => {
+                context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?
+            }
+        };
         if !matches!(statistics.num_rows, Precision::Exact(_)) {
             return Ok(None);
         }
@@ -1267,6 +1285,36 @@ impl DictionaryPreservation {
             .is_none_or(Self::filter_rows_can_meet_minimum_work)
     }
 
+    fn scan_may_have_filter_candidate(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let Some(scan) = plan.downcast_ref::<DataSourceExec>() else {
+            return false;
+        };
+        let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+            return false;
+        };
+        config.limit.is_none()
+            && config.file_source.exact_filter().is_none()
+            && Self::filter_scan_may_meet_minimum_work(config)
+            && scan
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.data_type() == &DataType::Utf8View)
+    }
+
+    fn aggregate_has_dictionary_group_candidate(aggregate: &AggregateExec) -> bool {
+        let input_schema = aggregate.input().schema();
+        !aggregate.group_expr().is_empty()
+            && aggregate.group_expr().expr().iter().all(|(expr, _)| {
+                expr.downcast_ref::<Column>().is_some_and(|column| {
+                    input_schema
+                        .fields()
+                        .get(column.index())
+                        .is_some_and(|field| field.data_type() == &DataType::Utf8View)
+                })
+            })
+    }
+
     /// Cheap reject-only gate before validating and deduplicating every file
     /// range. Acceptance still requires the full scan-wide checks below.
     fn first_file_physical_statistics(
@@ -1631,13 +1679,15 @@ impl PhysicalOptimizerRule for LimitedDistinctAggregationWithDictionaryPreservat
                 plan
             };
 
-            // Dictionary aggregation requires at least one grouping key. Keep
-            // scalar aggregates on the existing rule's no-op path instead of
-            // entering the dictionary analysis for every aggregate stage.
-            if plan
-                .downcast_ref::<AggregateExec>()
-                .is_none_or(|aggregate| aggregate.group_expr().is_empty())
-            {
+            // Keep scalar, expression, and non-string groups on the existing
+            // rule's no-op path instead of entering the cold dictionary
+            // analysis for every aggregate stage.
+            let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            if !DictionaryPreservation::aggregate_has_dictionary_group_candidate(
+                aggregate,
+            ) {
                 return Ok(Transformed::no(plan));
             }
             rewrite_dictionary_aggregate_candidate(plan, context)
@@ -1685,10 +1735,23 @@ impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
             })
             .map(|transformed| transformed.data)?;
 
-        let plan = plan.transform_down(remove_unnecessary_projections).data()?;
+        let mut may_have_filter_candidate = false;
+        let plan = plan
+            .transform_down(|plan| {
+                if !may_have_filter_candidate
+                    && DictionaryPreservation::scan_may_have_filter_candidate(&plan)
+                {
+                    may_have_filter_candidate = true;
+                }
+                remove_unnecessary_projections(plan)
+            })
+            .data()?;
         plan.transform_down(|plan| {
             if let Some(new_plan) = try_split_leaf_projection(&plan)? {
                 return Ok(Transformed::yes(new_plan));
+            }
+            if !may_have_filter_candidate {
+                return Ok(Transformed::no(plan));
             }
             let Some(filter) = plan.downcast_ref::<FilterExec>() else {
                 return Ok(Transformed::no(plan));
