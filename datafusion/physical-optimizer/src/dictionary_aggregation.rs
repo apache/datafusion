@@ -1285,23 +1285,6 @@ impl DictionaryPreservation {
             .is_none_or(Self::filter_rows_can_meet_minimum_work)
     }
 
-    fn scan_may_have_filter_candidate(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        let Some(scan) = plan.downcast_ref::<DataSourceExec>() else {
-            return false;
-        };
-        let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
-            return false;
-        };
-        config.limit.is_none()
-            && config.file_source.exact_filter().is_none()
-            && Self::filter_scan_may_meet_minimum_work(config)
-            && scan
-                .schema()
-                .fields()
-                .iter()
-                .any(|field| field.data_type() == &DataType::Utf8View)
-    }
-
     fn aggregate_has_dictionary_group_candidate(aggregate: &AggregateExec) -> bool {
         let input_schema = aggregate.input().schema();
         !aggregate.group_expr().is_empty()
@@ -1735,58 +1718,12 @@ impl PhysicalOptimizerRule for ProjectionPushdownWithDictionaryPreservation {
             })
             .map(|transformed| transformed.data)?;
 
-        let mut may_have_filter_candidate = false;
-        let plan = plan
-            .transform_down(|plan| {
-                if !may_have_filter_candidate
-                    && DictionaryPreservation::scan_may_have_filter_candidate(&plan)
-                {
-                    may_have_filter_candidate = true;
-                }
-                remove_unnecessary_projections(plan)
-            })
-            .data()?;
+        let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         plan.transform_down(|plan| {
             if let Some(new_plan) = try_split_leaf_projection(&plan)? {
                 return Ok(Transformed::yes(new_plan));
             }
-            if !may_have_filter_candidate {
-                return Ok(Transformed::no(plan));
-            }
-            let Some(filter) = plan.downcast_ref::<FilterExec>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(projection) = filter.projection() else {
-                return Ok(Transformed::no(plan));
-            };
-            if filter.fetch().is_some() {
-                return Ok(Transformed::no(plan));
-            }
-            let Some(scan) = filter.input().downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(scan_config) = scan.data_source().downcast_ref::<FileScanConfig>()
-            else {
-                return Ok(Transformed::no(plan));
-            };
-            if scan_config.limit.is_some()
-                || scan_config.file_source.exact_filter().is_some()
-                || !DictionaryPreservation::filter_scan_may_meet_minimum_work(scan_config)
-                || DictionaryPreservation::first_file_physical_statistics(scan_config)
-                    .is_none()
-            {
-                return Ok(Transformed::no(plan));
-            }
-
-            // The dictionary filter rewrite only supports projected-away
-            // Utf8View columns. Reject other filters before entering its scan
-            // and predicate analysis.
-            if !filter.input().schema().fields().iter().enumerate().any(
-                |(input_index, field)| {
-                    field.data_type() == &DataType::Utf8View
-                        && !projection.contains(&input_index)
-                },
-            ) {
+            if plan.downcast_ref::<FilterExec>().is_none() {
                 return Ok(Transformed::no(plan));
             }
             rewrite_dictionary_filter_candidate(plan, context)
