@@ -1071,11 +1071,7 @@ run_projection_subquery() {
 #   BENCH_SUBGROUP  run one subgroup (repeated, distinct)
 run_spill_views() {
     echo "Running spill_views benchmark (subgroup=${BENCH_SUBGROUP:-all})..."
-    debug_run env BENCH_NAME=spill_views \
-      BENCH_RESULTS_FILE="$(sql_results_file spill_views)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner spill_views spill_views
 }
 
 # Runs the tpch in memory (needs tpch parquet data)
