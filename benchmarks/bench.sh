@@ -1013,13 +1013,9 @@ run_predicate_eval() {
 #   RG_SIZE         parquet row-group size   (default 1_000_000)
 run_parquet_row_filter_skip() {
     echo "Running parquet_row_filter_skip benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-10000000}, rg_size=${RG_SIZE:-1000000})..."
-    debug_run env BENCH_NAME=parquet_row_filter_skip \
-      BENCH_RESULTS_FILE="$(sql_results_file parquet_row_filter_skip)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      PRED_ROWS="${PRED_ROWS:-10000000}" \
-      RG_SIZE="${RG_SIZE:-1000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner parquet_row_filter_skip parquet_row_filter_skip \
+      --rows "${PRED_ROWS:-10000000}" \
+      --rg-size "${RG_SIZE:-1000000}"
 }
 
 # Runs the null_aware_join suite: NOT IN (null-aware) hash joins. The load SQL
