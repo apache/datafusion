@@ -1523,18 +1523,14 @@ data_sort_pushdown() {
 }
 
 run_sort_pushdown() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown.json"
     echo "Running sort pushdown benchmark (no WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown sort_pushdown --subgroup baseline --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with WITH ORDER (enables sort elimination)
 run_sort_pushdown_sorted() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_sorted.json"
     echo "Running sort pushdown benchmark (with WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_sorted sort_pushdown --subgroup sorted --path "${DATA_DIR}"
 }
 
 # Generates data for sort pushdown Inexact benchmark.
@@ -1704,22 +1700,16 @@ run_sort_pushdown_inexact() {
 # Tests the Unsupported path in try_pushdown_sort where RG reorder by
 # statistics can still help TopK queries without any file ordering guarantee.
 run_sort_pushdown_inexact_unsorted() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_unsorted.json"
     echo "Running sort pushdown Inexact benchmark (no WITH ORDER, Unsupported path)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_unsorted" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_unsorted sort_pushdown --subgroup inexact_unsorted --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with multi-file scrambled RG order.
 # Simulates streaming data with network delays — multiple files, each with
 # scrambled RGs. Tests both RG-level reorder and TopK stats initialization.
 run_sort_pushdown_inexact_overlap() {
-    OVERLAP_DIR="${DATA_DIR}/sort_pushdown_inexact_overlap"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_overlap.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, streaming data pattern)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${OVERLAP_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_overlap" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_overlap sort_pushdown --subgroup inexact_overlap --path "${DATA_DIR}"
 }
 
 # Runs the sort integration benchmark
