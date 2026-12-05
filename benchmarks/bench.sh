@@ -1848,10 +1848,8 @@ run_hj() {
 
 # Runs the smj benchmark
 run_smj() {
-    RESULTS_FILE="${RESULTS_DIR}/smj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running smj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- smj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner smj smj
 }
 
 # Runs the dict benchmark
