@@ -697,9 +697,10 @@ impl ListingTable {
         if !listing_time_filters.is_empty() || file_limit.is_some() {
             return;
         }
-        self.unfiltered_num_rows
-            .store(UNKNOWN_UNFILTERED_NUM_ROWS, Ordering::Relaxed);
-        if inexact_stats {
+        if inexact_stats
+            || self.unfiltered_num_rows.load(Ordering::Relaxed)
+                != UNKNOWN_UNFILTERED_NUM_ROWS
+        {
             return;
         }
         let mut rows = 0usize;
@@ -1582,12 +1583,18 @@ impl ListingTable {
         let (file_group, inexact_stats) =
             get_files_with_limit(files, file_limit, ctx.config().collect_statistics())
                 .await?;
-        self.record_unfiltered_num_rows(
-            &file_group,
-            listing_time_filters,
-            file_limit,
-            inexact_stats,
-        );
+        if ctx
+            .config_options()
+            .optimizer
+            .enable_dictionary_preservation
+        {
+            self.record_unfiltered_num_rows(
+                &file_group,
+                listing_time_filters,
+                file_limit,
+                inexact_stats,
+            );
+        }
         Ok((file_group, inexact_stats))
     }
 
@@ -1662,12 +1669,18 @@ impl ListingTable {
         let (file_group, inexact_stats) =
             get_files_with_limit(files, file_limit, ctx.config().collect_statistics())
                 .await?;
-        self.record_unfiltered_num_rows(
-            &file_group,
-            listing_time_filters,
-            file_limit,
-            inexact_stats,
-        );
+        if ctx
+            .config_options()
+            .optimizer
+            .enable_dictionary_preservation
+        {
+            self.record_unfiltered_num_rows(
+                &file_group,
+                listing_time_filters,
+                file_limit,
+                inexact_stats,
+            );
+        }
         Ok((file_group, inexact_stats))
     }
 
@@ -2376,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn unfiltered_row_count_cache_tracks_only_complete_exact_listings() {
+    fn unfiltered_row_count_cache_keeps_first_complete_exact_listing() {
         use datafusion_expr::lit;
 
         let table = create_test_listing_table();
@@ -2384,6 +2397,13 @@ mod tests {
             file_with_rows("a.parquet", 10),
             file_with_rows("b.parquet", 20),
         ]);
+        let unknown_files =
+            FileGroup::new(vec![PartitionedFile::new("unknown.parquet", 1024)]);
+        table.record_unfiltered_num_rows(&unknown_files, &[], None, false);
+        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
+        table.record_unfiltered_num_rows(&exact_files, &[], None, true);
+        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
+
         table.record_unfiltered_num_rows(&exact_files, &[], None, false);
         assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
 
@@ -2392,14 +2412,10 @@ mod tests {
         table.record_unfiltered_num_rows(&exact_files, &[], Some(1), false);
         assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
 
-        let unknown_files =
-            FileGroup::new(vec![PartitionedFile::new("unknown.parquet", 1024)]);
         table.record_unfiltered_num_rows(&unknown_files, &[], None, false);
-        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
-
-        table.record_unfiltered_num_rows(&exact_files, &[], None, false);
+        assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
         table.record_unfiltered_num_rows(&exact_files, &[], None, true);
-        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
+        assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
     }
 
     #[test]
