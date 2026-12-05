@@ -998,6 +998,9 @@ queries, whose cost grows with its square, and `NAJ_LARGE_ROWS` (default
 
 # Or, with more rows for the correlated queries (~4x the per-pair filter work)
 NAJ_ROWS=20000 ./bench.sh run null_aware_join
+
+# Or, directly with the benchmark runner
+cargo run --release --bin benchmark_runner -- null_aware_join -r 20000
 ```
 
 ## Sort Merge Join
