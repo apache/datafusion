@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::TableProvider;
 
 use arrow::datatypes::SchemaRef;
-use datafusion_common::{Constraints, Statistics, internal_err};
+use datafusion_common::stats::Precision;
+use datafusion_common::{Constraints, internal_err};
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableSource, TableType};
 
 /// Implements [`TableSource`] for a [`TableProvider`]
@@ -48,8 +49,8 @@ impl TableSource for DefaultTableSource {
         self.table_provider.table_type()
     }
 
-    fn statistics(&self) -> Option<Statistics> {
-        self.table_provider.statistics()
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        self.table_provider.unfiltered_num_rows()
     }
 
     /// Tests whether the table provider can make use of any or all filter expressions
@@ -93,7 +94,7 @@ pub fn source_as_provider(
 }
 
 #[test]
-fn preserves_table_type_and_statistics() {
+fn preserves_table_type_and_row_count() {
     use arrow::datatypes::Schema;
     use async_trait::async_trait;
     use datafusion_common::{DataFusionError, stats::Precision};
@@ -111,11 +112,8 @@ fn preserves_table_type_and_statistics() {
             Arc::new(Schema::empty())
         }
 
-        fn statistics(&self) -> Option<Statistics> {
-            Some(
-                Statistics::new_unknown(self.schema().as_ref())
-                    .with_num_rows(Precision::Exact(7)),
-            )
+        fn unfiltered_num_rows(&self) -> Precision<usize> {
+            Precision::Exact(7)
         }
 
         async fn scan(
@@ -132,8 +130,5 @@ fn preserves_table_type_and_statistics() {
 
     let table_source = DefaultTableSource::new(Arc::new(TestTempTable));
     assert_eq!(table_source.table_type(), TableType::Temporary);
-    assert_eq!(
-        table_source.statistics().unwrap().num_rows,
-        Precision::Exact(7)
-    );
+    assert_eq!(table_source.unfiltered_num_rows(), Precision::Exact(7));
 }

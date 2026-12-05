@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::session::Session;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion_common::stats::Precision;
 use datafusion_common::{Constraints, Statistics, not_impl_err};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 use datafusion_expr::Expr;
@@ -351,6 +352,21 @@ pub trait TableProvider: Any + Debug + Sync + Send {
     /// Get table-wide statistics before applying scan filters, if available.
     fn statistics(&self) -> Option<Statistics> {
         None
+    }
+
+    /// Get a table-wide row-count hint captured before scan filters, if available.
+    ///
+    /// This may describe a previously listed snapshot and must only be used to
+    /// skip optional optimizations.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        Precision::Absent
     }
 
     /// Return an [`ExecutionPlan`] to insert data into this table, if

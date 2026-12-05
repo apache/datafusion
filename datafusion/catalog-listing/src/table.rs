@@ -585,12 +585,8 @@ impl TableProvider for ListingTable {
         TableType::Base
     }
 
-    fn statistics(&self) -> Option<Statistics> {
-        let rows = self.unfiltered_num_rows.load(Ordering::Relaxed);
-        (rows != UNKNOWN_UNFILTERED_NUM_ROWS).then(|| {
-            Statistics::new_unknown(self.table_schema.as_ref())
-                .with_num_rows(Precision::Exact(rows))
-        })
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        self.cached_unfiltered_num_rows()
     }
 
     // Hand-written `#[async_trait]` expansion to reduce compile time. See
@@ -682,6 +678,15 @@ impl TableProvider for ListingTable {
 }
 
 impl ListingTable {
+    fn cached_unfiltered_num_rows(&self) -> Precision<usize> {
+        let rows = self.unfiltered_num_rows.load(Ordering::Relaxed);
+        if rows == UNKNOWN_UNFILTERED_NUM_ROWS {
+            Precision::Absent
+        } else {
+            Precision::Exact(rows)
+        }
+    }
+
     fn record_unfiltered_num_rows(
         &self,
         file_group: &FileGroup,
@@ -2380,21 +2385,21 @@ mod tests {
             file_with_rows("b.parquet", 20),
         ]);
         table.record_unfiltered_num_rows(&exact_files, &[], None, false);
-        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+        assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
 
         table.record_unfiltered_num_rows(&exact_files, &[lit(true)], None, false);
-        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+        assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
         table.record_unfiltered_num_rows(&exact_files, &[], Some(1), false);
-        assert_eq!(table.statistics().unwrap().num_rows, Precision::Exact(30));
+        assert_eq!(table.unfiltered_num_rows(), Precision::Exact(30));
 
         let unknown_files =
             FileGroup::new(vec![PartitionedFile::new("unknown.parquet", 1024)]);
         table.record_unfiltered_num_rows(&unknown_files, &[], None, false);
-        assert!(table.statistics().is_none());
+        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
 
         table.record_unfiltered_num_rows(&exact_files, &[], None, false);
         table.record_unfiltered_num_rows(&exact_files, &[], None, true);
-        assert!(table.statistics().is_none());
+        assert_eq!(table.unfiltered_num_rows(), Precision::Absent);
     }
 
     #[test]

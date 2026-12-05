@@ -59,13 +59,19 @@ impl RequestDictionaryStatistics {
                 let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
                     return false;
                 };
-                matches!(filter.input.as_ref(), LogicalPlan::TableScan(_))
-                    && filter
-                        .input
-                        .schema()
-                        .fields()
-                        .iter()
-                        .any(|field| field.data_type() == &DataType::Utf8View)
+                let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+                    return false;
+                };
+                filter
+                    .input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.data_type() == &DataType::Utf8View)
+                    && !matches!(
+                        scan.source.unfiltered_num_rows(),
+                        Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS
+                    )
             }
             _ => false,
         }
@@ -365,9 +371,10 @@ fn request_discarded_filter_columns(
     if columns.is_empty() {
         return (LogicalPlan::Filter(filter), false);
     }
-    if scan.source.statistics().is_some_and(|statistics| {
-        matches!(statistics.num_rows, Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS)
-    }) {
+    if matches!(
+        scan.source.unfiltered_num_rows(),
+        Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS
+    ) {
         return (LogicalPlan::Filter(filter), false);
     }
     let mut scan = scan.clone();
@@ -577,7 +584,6 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-    use datafusion_common::Statistics;
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_expr::expr_fn::cast;
@@ -616,8 +622,8 @@ mod tests {
             Arc::clone(&self.schema)
         }
 
-        fn statistics(&self) -> Option<Statistics> {
-            Some(Statistics::new_unknown(self.schema.as_ref()).with_num_rows(self.rows))
+        fn unfiltered_num_rows(&self) -> Precision<usize> {
+            self.rows
         }
     }
 
@@ -842,6 +848,10 @@ mod tests {
             plan(Precision::Exact(MIN_DICTIONARY_FILTER_ROWS - 1))?,
             true,
         )?;
+        assert!(requests(&optimized).is_empty());
+        let optimized = optimize_with_built_in_final_pass(plan(Precision::Exact(
+            MIN_DICTIONARY_FILTER_ROWS - 1,
+        ))?)?;
         assert!(requests(&optimized).is_empty());
 
         for rows in [
