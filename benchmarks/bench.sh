@@ -1056,11 +1056,7 @@ run_null_aware_join() {
 #             result files hold the counts for that value)
 run_projection_subquery() {
     echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
-    debug_run env BENCH_NAME=projection_subquery \
-      BENCH_RESULTS_FILE="$(sql_results_file projection_subquery)" \
-      PSQ_ROWS="${PSQ_ROWS:-30000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView
