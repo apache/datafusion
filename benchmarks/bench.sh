@@ -1357,108 +1357,31 @@ data_h2o_join() {
 
 # Runner for h2o groupby benchmark
 run_h2o() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"groupby"}
+    SIZE=$(echo "${1:-SMALL}" | tr '[:upper:]' '[:lower:]')
+    DATA_FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
+    RUN_TYPE=${3:-"groupby"}
 
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o.json"
+    # groupby keeps the dfbench file name so that `compare` matches results
+    # from older checkouts.
+    if [ "$RUN_TYPE" = "groupby" ]; then
+        RESULTS_NAME="h2o"
+    else
+        RESULTS_NAME="h2o_${RUN_TYPE}"
+    fi
 
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o groupby benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            FILE_NAME="G1_1e7_1e7_100_0.${DATA_FORMAT}"  # For small dataset
-            ;;
-        "MEDIUM")
-            FILE_NAME="G1_1e8_1e8_100_0.${DATA_FORMAT}"  # For medium dataset
-            ;;
-        "BIG")
-            FILE_NAME="G1_1e9_1e9_100_0.${DATA_FORMAT}"  # For big dataset
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-     # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    # Run the benchmark using the dynamically constructed file path and query file
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --path "${H2O_DIR}/${FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG} ${LATENCY_ARG}
+    echo "Running h2o ${RUN_TYPE} benchmark..."
+    # dfbench ran h2o 3 times. Keep that default so the port does not change the measurement.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "${RESULTS_NAME}" h2o --subgroup "${RUN_TYPE}" \
+      --size "${SIZE}" --format "${DATA_FORMAT}" --path "${DATA_DIR}"
 }
 
-# Utility function to run h2o join/window benchmark
-h2o_runner() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"join"}
-
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o_${RUN_Type}.json"
-
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o ${RUN_Type} benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            X_TABLE_FILE_NAME="J1_1e7_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e7_1e1_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e7_1e4_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e7_1e7_NA.${DATA_FORMAT}"
-            ;;
-        "MEDIUM")
-            X_TABLE_FILE_NAME="J1_1e8_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e8_1e2_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e8_1e5_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e8_1e8_NA.${DATA_FORMAT}"
-            ;;
-        "BIG")
-            X_TABLE_FILE_NAME="J1_1e9_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e9_1e3_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e9_1e6_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e9_1e9_NA.${DATA_FORMAT}"
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-    # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --join-paths "${H2O_DIR}/${X_TABLE_FILE_NAME},${H2O_DIR}/${SMALL_TABLE_FILE_NAME},${H2O_DIR}/${MEDIUM_TABLE_FILE_NAME},${H2O_DIR}/${LARGE_TABLE_FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG} ${LATENCY_ARG}
-}
-
-# Runners for h2o join benchmark
 run_h2o_join() {
-    h2o_runner "$1" "$2" "join"
+    run_h2o "$1" "$2" "join"
 }
 
-# Runners for h2o join benchmark
+# Runner for h2o window benchmark
 run_h2o_window() {
-    h2o_runner "$1" "$2" "window"
+    run_h2o "$1" "$2" "window"
 }
 
 # Runs the h2o window_sorted subgroup: window Top-N over an input that declares
