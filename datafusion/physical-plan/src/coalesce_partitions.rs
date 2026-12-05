@@ -350,45 +350,25 @@ impl ExecutionPlan for CoalescePartitionsExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // CoalescePartitionsExec merges multiple partitions into one, which loses
-        // global ordering. However, we can still push the sort requirement down
-        // to optimize individual partitions - the Sort operator above will handle
-        // the global ordering.
-        //
-        // Note: The result will always be at most Inexact (never Exact) when there
-        // are multiple partitions, because merging destroys global ordering.
         let result = self.input.try_pushdown_sort(order)?;
 
-        // If we have multiple partitions, we can't return Exact even if the
-        // underlying source claims Exact - merging destroys global ordering
-        let has_multiple_partitions =
-            self.input.output_partitioning().partition_count() > 1;
-
-        // The sort above stays, so an exact rewrite does not pay off: it may
-        // buffer a row group to read it back to front (see
-        // `FileScanConfig::try_pushdown_sort`). Keep the input as it was.
-        if has_multiple_partitions
+        // Merging several partitions loses their order, so the sort above
+        // stays. An exact rewrite then does not pay off: it may buffer a row
+        // group to read it back to front (see `FileScanConfig::try_pushdown_sort`).
+        // Keep the input as it was. TODO(#27908): turn the sort into a merge
+        // instead.
+        if self.input.output_partitioning().partition_count() > 1
             && matches!(result, SortOrderPushdownResult::Exact { .. })
         {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        result
-            .try_map(|new_input| {
-                Ok(
-                    Arc::new(
-                        CoalescePartitionsExec::new(new_input).with_fetch(self.fetch),
-                    ) as Arc<dyn ExecutionPlan>,
-                )
-            })
-            .map(|r| {
-                if has_multiple_partitions {
-                    // Downgrade Exact to Inexact when merging multiple partitions
-                    r.into_inexact()
-                } else {
-                    r
-                }
-            })
+        result.try_map(|new_input| {
+            Ok(
+                Arc::new(CoalescePartitionsExec::new(new_input).with_fetch(self.fetch))
+                    as Arc<dyn ExecutionPlan>,
+            )
+        })
     }
 
     #[cfg(feature = "proto")]
