@@ -781,7 +781,7 @@ Alternatively benchmark the specific query
 More help
 
 ```shell
-cargo run --release --bin dfbench -- tpcds --help
+cargo run --release --bin benchmark_runner -- tpcds --help
 ```
 
 ## External Aggregation

@@ -1103,11 +1103,8 @@ run_tpcds() {
         exit 1
     fi
 
-    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf1.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner tpcds_sf1 tpcds --scale-factor 1 --path "${DATA_DIR}"
 }
 
 # Runs the compile profile benchmark helper
