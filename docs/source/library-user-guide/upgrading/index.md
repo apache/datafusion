@@ -657,6 +657,27 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### `TypeCoercionRewriter` no longer implements `TreeNodeRewriter`
+
+`TypeCoercionRewriter` now coerces expressions via direct recursion to avoid
+repeated subtree walks ([#28114]), so it no longer implements
+`TreeNodeRewriter`. Call `TypeCoercionRewriter::coerce_expr` instead of
+`TreeNode::rewrite` or `TreeNodeRewriter::f_up`:
+
+```rust
+// Before
+let coerced = expr.rewrite(&mut TypeCoercionRewriter::new(&schema))?.data;
+
+// After
+let coerced = TypeCoercionRewriter::new(&schema).coerce_expr(expr)?;
+```
+
+Note that `coerce_expr` always coerces the entire expression subtree, whereas
+direct `TreeNodeRewriter::f_up` calls previously coerced only the outermost
+node.
+
+[#28114]: https://github.com/apache/datafusion/pull/28114
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
