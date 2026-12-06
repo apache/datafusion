@@ -10,7 +10,9 @@ use datafusion::{
     execution::{TaskContext, context::SessionState},
     logical_expr::LogicalPlan,
     prelude::SessionContext,
+    sql::parser::Statement,
 };
+use futures::future::LocalBoxFuture;
 use object_store::ObjectStore;
 
 use crate::object_storage::{AwsOptions, GcpOptions};
@@ -39,6 +41,33 @@ pub trait CliSessionContext {
         &self,
         plan: LogicalPlan,
     ) -> Result<DataFrame, DataFusionError>;
+
+    /// Called once for each statement, wrapping planning, execution, and
+    /// printing of the results.
+    ///
+    /// Returns a [`LocalBoxFuture`] rather than taking/returning `Send` futures
+    /// because statement execution and result printing hold non-`Send` state
+    /// across `.await` points. Implementations must drive `fut` to completion
+    /// in the returned future, otherwise the statement will not run.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// fn execute_statement<'a>(
+    ///     &'a self,
+    ///     statement: &'a Statement,
+    ///     fut: LocalBoxFuture<'a, Result<(), DataFusionError>>,
+    /// ) -> LocalBoxFuture<'a, Result<(), DataFusionError>> {
+    ///     fut.instrument(tracing::info_span!("query", sql = %statement)).boxed_local()
+    /// }
+    /// ```
+    fn execute_statement<'a>(
+        &'a self,
+        _statement: &'a Statement,
+        fut: LocalBoxFuture<'a, Result<(), DataFusionError>>,
+    ) -> LocalBoxFuture<'a, Result<(), DataFusionError>> {
+        fut
+    }
 }
 
 #[async_trait::async_trait]
