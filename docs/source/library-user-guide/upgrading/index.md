@@ -45,37 +45,14 @@ The setting is not part of the protobuf encoding, so a sink decoded with
 
 ### Range partitioning accepts equal split points
 
-`datafusion_common::validate_range_split_points` and the logical and physical
-`RangePartitioning` constructors now accept equal adjacent split points, which
-describe empty partitions ([#27384]). Split points must be non-decreasing
-under the supplied sort options, instead of strictly ordered.
+`datafusion_common::validate_range_split_points` and `RangePartitioning`
+constructors now accept non-decreasing split points instead of strictly ordered.
+Equal adjacent split points describe empty partitions ([#27384]).
 
 Callers that relied on duplicate rejection must additionally reject adjacent
 points that compare equal under those sort options.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
-
-### New field `dictionary_read_max_distinct_values` added to `ParquetOptions`
-
-`ParquetOptions` has a new field, `dictionary_read_max_distinct_values`, which
-caps the number of distinct values for which string and binary columns are read
-as dictionaries ([#27500]). See
-`datafusion.execution.parquet.dictionary_read_max_distinct_values` in the
-[configuration settings] for details.
-
-Exhaustive Rust and generated protobuf `ParquetOptions` literals must set the
-field to `None` or use `..Default::default()`. The wire format is compatible.
-
-```rust
-# use datafusion::common::config::ParquetOptions;
-let options = ParquetOptions {
-    dictionary_read_max_distinct_values: None,
-    ..Default::default()
-};
-```
-
-[#27500]: https://github.com/apache/datafusion/pull/27500
-[configuration settings]: ../../user-guide/configs.md
 
 ### Substrait consumers use explicit scope context
 
@@ -116,8 +93,6 @@ async fn consume_filter(
   `&SubstraitConsumerContext::default()`.
 - Store custom scoped values with `context.with_extension(Arc::new(value))` and
   read them with `context.get_extension::<MyScope>()`.
-- Update logical-plan snapshots if needed: generated lambda parameter names are
-  local to lexical scopes, so sibling lambdas may reuse names.
 
 [#26890]: https://github.com/apache/datafusion/pull/26890
 
