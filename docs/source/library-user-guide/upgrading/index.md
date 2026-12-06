@@ -33,9 +33,8 @@ SET datafusion.execution.enable_migration_aggregate = false;
 
 `COPY` and `INSERT` no longer keep the `ParquetMetaData` of the files they
 write, so that memory does not grow with the number of files written
-([#27027]).
-If you downcast the sink of such a plan to call `written()`, construct the
-`ParquetSink` yourself instead and don't call
+([#27027]). If you downcast the sink of such a plan to call `written()`,
+construct the `ParquetSink` yourself instead and don't call
 `ParquetSink::with_retain_written_metadata(false)`.
 
 The setting is not part of the protobuf encoding, so a sink decoded with
@@ -46,11 +45,12 @@ The setting is not part of the protobuf encoding, so a sink decoded with
 ### Range partitioning accepts equal split points
 
 `datafusion_common::validate_range_split_points` and `RangePartitioning`
-constructors now accept non-decreasing split points instead of strictly ordered.
-Equal adjacent split points describe empty partitions ([#27384]).
+constructors now accept non-decreasing split points instead of requiring
+strictly ordered ones. Equal adjacent split points describe empty partitions
+([#27384]).
 
 Callers that relied on duplicate rejection must additionally reject adjacent
-points that compare equal under those sort options.
+points that compare equal under the supplied sort options.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
@@ -123,16 +123,16 @@ SET datafusion.sql_parser.dialect = 'spark';
 ```
 
 `SparkOptions` and `MapKeyDedupPolicy` have also been removed from
-`datafusion_common::config`, along with `ConfigOptions::spark` field and
-`datafusion.spark.map_key_dedup_policy` key ([#27371]). 
-
-[apache/datafusion-spark]: https://github.com/apache/datafusion-spark
-[#27337]: https://github.com/apache/datafusion/pull/27337
+`datafusion_common::config`, along with the `ConfigOptions::spark` field and
+the `datafusion.spark.map_key_dedup_policy` key ([#27371]). Use the key defined
+by the [apache/datafusion-spark] extension instead:
 
 ```sql
 SET spark.map_key_dedup_policy = 'LAST_WIN';
 ```
 
+[apache/datafusion-spark]: https://github.com/apache/datafusion-spark
+[#27337]: https://github.com/apache/datafusion/pull/27337
 [#27371]: https://github.com/apache/datafusion/pull/27371
 
 ### `COPY TO` ordering
@@ -158,8 +158,8 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
-normalized the same way as other SQL identifiers ([#27808]). Only and quoted
-names keep their exact spelling.
+normalized the same way as other SQL identifiers ([#27808]). Only quoted names
+keep their exact spelling.
 
 Quote partition column names that contain uppercase letters:
 
@@ -240,7 +240,6 @@ let return_type: Option<DataType> = definition
 
 [#27102]: https://github.com/apache/datafusion/pull/27102
 
-
 ### `DataFrame`s built from arrays derive field nullability from the data
 
 `DataFrame::from_columns` and the `dataframe!` macro now mark a field as
@@ -319,13 +318,12 @@ errors across the FFI boundary instead of dropping them.
 
 This change affects you if you serialize physical plans with `datafusion-proto`
 and you have your own `DataSource`, `FileSource` or `DataSink` ([#26824]).
-See [issue #27941] for the  use case and the design.
+See [issue #27941] for the use case and the design.
 
 Replace each whole-plan hook with the hook for its level, and return only your
-own state. DataFusion writes the wrappers
-(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
-does not define uses the `extension` arm, which carries a name and an opaque
-payload.
+own state. DataFusion writes the wrappers (`DataSourceExec`, `FileScanConfig`,
+`DataSinkExec`). A type that DataFusion does not define uses the `extension`
+arm, which carries a name and an opaque payload.
 
 | Removed                                                    | Replacement                                                    |
 | ---------------------------------------------------------- | -------------------------------------------------------------- |
@@ -408,7 +406,6 @@ config.update_extension(MySink::register_proto)?;
 
 [#26824]: https://github.com/apache/datafusion/pull/26824
 [issue #27941]: https://github.com/apache/datafusion/issues/27941
-
 
 ## Past Upgrade Guides
 
