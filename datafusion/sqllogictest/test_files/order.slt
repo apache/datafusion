@@ -697,6 +697,32 @@ ORDER BY column1;
 2 10
 1 20
 
+# The sort expression reads the output price with either FROM spelling.
+query II
+SELECT DISTINCT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5)
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+query II
+SELECT DISTINCT price AS old_price, 10 - price AS price
+FROM (SELECT 1 AS price UNION ALL SELECT 5) AS s
+ORDER BY 10 - price;
+----
+1 9
+5 5
+
+# The unchanged output a can still participate in matching a + b.
+query II
+SELECT DISTINCT a, a + b AS v
+FROM (VALUES (2, 1), (1, 5), (2, 1)) AS input(a, b)
+ORDER BY a + b;
+----
+2 3
+1 6
+
 query II
 SELECT DISTINCT a + 1 AS v, b * 2 AS w
 FROM (VALUES (2, 1), (1, 1), (1, 3), (2, 2), (1, 3)) AS input(a, b)
