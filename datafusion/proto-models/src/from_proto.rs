@@ -350,6 +350,8 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
         };
         let to_usize =
             |value: u64, field: &str| usize_from_wire(value, "ParquetOptions", field);
+        // This proto3 field cannot distinguish omission from an explicit zero.
+        // Use the default capacity in both cases.
         let maximum_buffered_record_batches_per_stream =
             if proto.maximum_buffered_record_batches_per_stream == 0 {
                 ParquetOptions::default().maximum_buffered_record_batches_per_stream

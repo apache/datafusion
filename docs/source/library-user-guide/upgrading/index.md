@@ -76,6 +76,14 @@ the whole dictionary. Benchmark representative data before setting a high cap.
 Exhaustive Rust and generated protobuf `ParquetOptions` literals must add this
 field as `None` or use `..Default::default()`. The wire format is compatible.
 
+### Parquet write buffer capacity must be nonzero
+
+`ParquetOptions::maximum_buffered_record_batches_per_stream` now has type
+`ConfigNonZeroUsize` instead of `usize`. Even for nonzero capacities, Rust
+callers must replace direct assignments of `n` with
+`ConfigNonZeroUsize::try_new(n)?` and use `.get()` to read the value as a `usize`.
+The default remains `2`.
+
 ### Substrait consumers use explicit scope context
 
 Add a final `&SubstraitConsumerContext` argument to custom relation and expression
