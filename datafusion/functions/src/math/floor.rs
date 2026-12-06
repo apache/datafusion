@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray};
-use arrow::compute::{DecimalCast, rescale_decimal};
+use arrow::compute::DecimalCast;
 use arrow::datatypes::{
     ArrowNativeTypeOp, DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION,
     DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, Decimal32Type,
@@ -25,7 +25,7 @@ use num_traits::{CheckedAdd, Float, One};
 
 use super::decimal::{
     apply_decimal_op, decimal_floor_ceil_precision, decimal_floor_ceil_return_type,
-    floor_decimal_value,
+    decimal_preimage_base, floor_decimal_value,
 };
 
 #[user_doc(
@@ -390,7 +390,7 @@ fn int_preimage_bounds<I: CheckedAdd + One + Copy>(n: I) -> Option<(I, I)> {
     Some((n, upper))
 }
 
-/// Compute preimage bounds for floor/ceil functions on decimal types.
+/// Compute preimage bounds for floor functions on decimal types.
 /// Argument and literal have different precision and scales.
 ///
 /// For floor(x) = n, the preimage is [n, n+1) in the argument's own scale.
@@ -407,37 +407,13 @@ fn decimal_preimage_bounds<D: DecimalType>(
 where
     D::Native: DecimalCast + ArrowNativeTypeOp + std::ops::Rem<Output = D::Native>,
 {
-    if lit_scale > 0 {
-        let lit_factor: D::Native =
-            rescale_decimal::<D, D>(D::Native::ONE, 1, 0, lit_precision, lit_scale)?;
-        if lit_value % lit_factor != D::Native::ZERO {
-            // The literal has a fractional part at its own scale
-            return None;
-        }
-    }
-
-    // Rescale the literal's (integer) value into the argument's own scale.
-    let base: D::Native = rescale_decimal::<D, D>(
+    let (base, one_scaled) = decimal_preimage_base::<D>(
         lit_value,
         lit_precision,
         lit_scale,
         arg_precision,
         arg_scale,
     )?;
-
-    // Use rescale_decimal to compute "1" at the argument's scale (avoids manual pow)
-    let one_scaled: D::Native = rescale_decimal::<D, D>(
-        D::Native::ONE, // value = 1
-        1,              // input_precision = 1
-        0,              // input_scale = 0 (integer)
-        arg_precision,  // output_precision
-        arg_scale,      // output_scale
-    )?;
-
-    if one_scaled.is_zero() {
-        // Avoid building zero-scale empty interval
-        return None;
-    }
 
     // Compute upper bound using checked addition
     // Before preimage stage, the internal i128/i256(value) is validated based on the precision and scale.
