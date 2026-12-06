@@ -44,8 +44,8 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListViewArray, MapArray,
-    OffsetSizeTrait, StructArray, UInt64Array, new_empty_array,
+    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListArray, GenericListViewArray,
+    MapArray, OffsetSizeTrait, StructArray, UInt64Array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, concat, take};
@@ -297,7 +297,7 @@ impl Accumulator for MapAggAccumulator {
             self.batches.push(
                 [keys, vals]
                     .into_iter()
-                    .map(|array| compact_array(take(array.as_ref(), &indices, None)?))
+                    .map(|array| take_compact(array.as_ref(), &indices))
                     .collect::<Result<_>>()?,
             );
         }
@@ -441,10 +441,13 @@ impl OrderSensitiveMapAggAccumulator {
                 indices.push(i as u64);
             }
         }
+        if indices.iter().copied().eq(0..columns[0].len() as u64) {
+            return Ok(columns);
+        }
         let indices = UInt64Array::from(indices);
         columns
             .iter()
-            .map(|array| Ok(take(array.as_ref(), &indices, None)?))
+            .map(|array| take_compact(array.as_ref(), &indices))
             .collect()
     }
 
@@ -480,15 +483,12 @@ impl Accumulator for OrderSensitiveMapAggAccumulator {
             return exec_err!("map key cannot be null");
         }
         if !keys.is_empty() {
-            // Unlike copy_array_data, take preserves overlapping list-view ranges.
             let indices = UInt64Array::from_iter_values(0..keys.len() as u64);
-            let copy_and_compact =
-                |array: ArrayRef| compact_array(take(array.as_ref(), &indices, None)?);
             let mut batch = Vec::with_capacity(values.len());
-            batch.push(copy_and_compact(keys)?);
-            batch.push(copy_and_compact(vals)?);
+            batch.push(take_compact(keys.as_ref(), &indices)?);
+            batch.push(take_compact(vals.as_ref(), &indices)?);
             for (array, dtype) in values[2..].iter().zip(&self.ordering_dtypes) {
-                batch.push(copy_and_compact(cast(array, dtype)?)?);
+                batch.push(take_compact(cast(array, dtype)?.as_ref(), &indices)?);
             }
             self.batches.push(batch);
         }
@@ -593,22 +593,62 @@ fn map_row_to_arrays(map: &MapArray, row: usize) -> [ArrayRef; 2] {
     [Arc::clone(entries.column(0)), Arc::clone(entries.column(1))]
 }
 
-fn compact_array(array: ArrayRef) -> Result<ArrayRef> {
+fn contains_list_view(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::ListView(_) | DataType::LargeListView(_) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_list_view(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_list_view(field.data_type())),
+        _ => false,
+    }
+}
+
+fn take_compact(array: &dyn Array, indices: &UInt64Array) -> Result<ArrayRef> {
+    if !contains_list_view(array.data_type()) {
+        return compact_payload(take(array, indices, None)?);
+    }
+
+    // Arrow's List take copies each nested ListView range independently. Gather
+    // child rows together so overlapping views can still share their payload.
     match array.data_type() {
-        DataType::ListView(field) => {
-            compact_list_view(array.as_list_view::<i32>(), field)
-        }
-        DataType::LargeListView(field) => {
-            compact_list_view(array.as_list_view::<i64>(), field)
+        DataType::ListView(field) => take_list_view::<i32>(array, field, indices),
+        DataType::LargeListView(field) => take_list_view::<i64>(array, field, indices),
+        DataType::List(_) => take_list(array.as_list::<i32>(), indices),
+        DataType::LargeList(_) => take_list(array.as_list::<i64>(), indices),
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let (offsets, entries, nulls) = take_list_children(
+                array,
+                array.value_offsets(),
+                array.entries(),
+                indices,
+            )?;
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(field),
+                offsets,
+                entries.as_struct().clone(),
+                nulls,
+                *ordered,
+            )?))
         }
         DataType::FixedSizeList(field, size) => {
             let array = array.as_fixed_size_list();
+            let stride = *size as u64;
+            let child_indices =
+                UInt64Array::from_iter_values(indices.values().iter().flat_map(|&row| {
+                    let start = row * stride;
+                    start..start + stride
+                }));
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 *size,
-                compact_array(Arc::clone(array.values()))?,
-                array.nulls().cloned(),
-                array.len(),
+                take_compact(array.values().as_ref(), &child_indices)?,
+                take_nulls(array, indices),
+                indices.len(),
             )?))
         }
         DataType::Struct(fields) => {
@@ -616,25 +656,79 @@ fn compact_array(array: ArrayRef) -> Result<ArrayRef> {
             let columns = array
                 .columns()
                 .iter()
-                .cloned()
-                .map(compact_array)
+                .map(|child| take_compact(child.as_ref(), indices))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 columns,
-                array.nulls().cloned(),
-                array.len(),
+                take_nulls(array, indices),
+                indices.len(),
             )?))
         }
-        _ => compact_payload(array),
+        _ => unreachable!(),
     }
 }
 
-fn compact_list_view<O: OffsetSizeTrait>(
-    list: &GenericListViewArray<O>,
-    field: &FieldRef,
+fn take_nulls(array: &dyn Array, indices: &UInt64Array) -> Option<NullBuffer> {
+    let nulls = array.nulls()?;
+    Some(
+        indices
+            .values()
+            .iter()
+            .map(|&row| nulls.is_valid(row as usize))
+            .collect(),
+    )
+}
+
+fn take_list<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    indices: &UInt64Array,
 ) -> Result<ArrayRef> {
-    let (offsets, sizes, values) = match compact_list_view_values(list)? {
+    let (offsets, values, nulls) =
+        take_list_children(list, list.value_offsets(), list.values().as_ref(), indices)?;
+    Ok(Arc::new(GenericListArray::try_new(
+        Arc::clone(list.value_field()),
+        offsets,
+        values,
+        nulls,
+    )?))
+}
+
+fn take_list_children<O: OffsetSizeTrait>(
+    array: &dyn Array,
+    offsets: &[O],
+    child: &dyn Array,
+    indices: &UInt64Array,
+) -> Result<(OffsetBuffer<O>, ArrayRef, Option<NullBuffer>)> {
+    let mut child_indices = Vec::new();
+    let mut new_offsets = Vec::with_capacity(indices.len() + 1);
+    new_offsets.push(O::usize_as(0));
+    for &row in indices.values() {
+        let row = row as usize;
+        if array.is_valid(row) {
+            child_indices.extend(
+                offsets[row].as_usize() as u64..offsets[row + 1].as_usize() as u64,
+            );
+        }
+        new_offsets.push(O::from_usize(child_indices.len()).ok_or_else(|| {
+            arrow::error::ArrowError::OffsetOverflowError(child_indices.len())
+        })?);
+    }
+    Ok((
+        OffsetBuffer::new(new_offsets.into()),
+        take_compact(child, &UInt64Array::from(child_indices))?,
+        take_nulls(array, indices),
+    ))
+}
+
+fn take_list_view<O: OffsetSizeTrait>(
+    array: &dyn Array,
+    field: &FieldRef,
+    indices: &UInt64Array,
+) -> Result<ArrayRef> {
+    let taken = take(array, indices, None)?;
+    let list = taken.as_list_view::<O>();
+    let (offsets, sizes, values) = match compact_list_view_values(list, take_compact)? {
         Some(compacted) => compacted,
         None => {
             // Even a fully referenced child may be a slice of a larger allocation.
@@ -642,7 +736,7 @@ fn compact_list_view<O: OffsetSizeTrait>(
             (
                 list.offsets().clone(),
                 list.sizes().clone(),
-                take(list.values().as_ref(), &indices, None)?,
+                take_compact(list.values().as_ref(), &indices)?,
             )
         }
     };
@@ -650,7 +744,7 @@ fn compact_list_view<O: OffsetSizeTrait>(
         Arc::clone(field),
         offsets,
         sizes,
-        compact_array(values)?,
+        values,
         list.nulls().cloned(),
     )?))
 }
@@ -692,7 +786,8 @@ mod tests {
     use super::*;
 
     use arrow::array::{
-        Int32Array, LargeListViewArray, ListViewArray, RecordBatch, StringArray,
+        Int32Array, LargeListViewArray, ListArray, ListViewArray, RecordBatch,
+        StringArray,
     };
     use arrow::datatypes::Schema;
 
@@ -1360,6 +1455,84 @@ mod tests {
                 panic!("expected map scalar");
             };
             assert_eq!(map.values().as_list_view::<i64>(), &values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_map_agg_compacts_deduplicated_list_view_payload() -> Result<()> {
+        let values = ListViewArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            vec![0, 2].into(),
+            vec![2, 9_998].into(),
+            Arc::new(Int32Array::from_iter_values(0..10_000)),
+            None,
+        )?;
+        let mut acc = ordered_accumulator(false, false)?;
+        acc.value_type = values.data_type().clone();
+        acc.update_batch(&[
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(values),
+            Arc::new(Int32Array::from(vec![1, 2])),
+        ])?;
+
+        for output in [acc.evaluate()?, acc.state()?.remove(0)] {
+            let ScalarValue::Map(map) = output else {
+                panic!("expected map scalar");
+            };
+            let lists = map.values().as_list_view::<i32>();
+            assert_eq!(lists.len(), 1);
+            assert!(lists.get_buffer_memory_size() < 4_000);
+            assert_eq!(lists.values().as_primitive(), &Int32Array::from(vec![0, 1]));
+            assert_eq!(lists.value(0).as_primitive(), &Int32Array::from(vec![0, 1]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_shares_overlapping_list_views_inside_a_list() -> Result<()> {
+        let views = ListViewArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            vec![9_994, 9_994, 9_992].into(),
+            vec![4, 4, 4].into(),
+            Arc::new(Int32Array::from_iter_values(0..10_000)),
+            None,
+        )?;
+        let input: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(views.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([views.len(), 0]),
+            Arc::new(views.clone()),
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        let mut unordered =
+            MapAggAccumulator::try_new(DataType::Utf8, input.data_type().clone())?;
+        let mut ordered = ordered_accumulator(false, false)?;
+        ordered.value_type = input.data_type().clone();
+        let batch = [
+            Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            input,
+            Arc::new(Int32Array::from(vec![2, 1])),
+        ];
+        unordered.update_batch(&batch[..2])?;
+        ordered.update_batch(&batch)?;
+
+        for (acc, row) in [
+            (&mut unordered as &mut dyn Accumulator, 0),
+            (&mut ordered, 1),
+        ] {
+            for output in [acc.evaluate()?, acc.state()?.remove(0)] {
+                let ScalarValue::Map(map) = output else {
+                    panic!("expected map scalar");
+                };
+                let lists = map.values().as_list::<i32>();
+                assert_eq!(lists.len(), 2);
+                assert!(lists.is_null(1 - row));
+                assert!(lists.get_buffer_memory_size() < 4_000);
+                let inner = lists.value(row);
+                let inner = inner.as_list_view::<i32>();
+                assert_eq!(inner, &views);
+                assert_eq!(inner.values().len(), 6);
+            }
         }
         Ok(())
     }
