@@ -3601,4 +3601,135 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Partitions of 3 rows in batches of 10: most partitions start and end
+    /// inside a batch and are evaluated directly, the first and last of each
+    /// batch continue across batches and are buffered. `last_value(s)` over
+    /// `ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING` waits for the next row, so
+    /// string results and rows stay buffered at the batch boundaries.
+    #[tokio::test]
+    async fn direct_partitions_and_buffered_view_columns() -> Result<()> {
+        use arrow::array::{ArrayRef, StringViewArray, UInt64Array};
+        const ROWS_PER_PARTITION: u64 = 3;
+        const ROWS_PER_BATCH: u64 = 10;
+        const BATCHES: u64 = 30;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::UInt64, false),
+            Field::new("ts", DataType::UInt64, false),
+            Field::new("s", DataType::Utf8View, true),
+        ]));
+        let batches = (0..BATCHES)
+            .map(|b| {
+                let ts: Vec<u64> =
+                    (b * ROWS_PER_BATCH..(b + 1) * ROWS_PER_BATCH).collect();
+                let pk: UInt64Array = ts.iter().map(|t| t / ROWS_PER_PARTITION).collect();
+                let s: StringViewArray =
+                    ts.iter().map(|&t| Some(view_value(t))).collect();
+                let columns: Vec<ArrayRef> =
+                    vec![Arc::new(pk), Arc::new(UInt64Array::from(ts)), Arc::new(s)];
+                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let frames = [
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::CurrentRow,
+            ),
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(1))),
+            ),
+        ];
+        let udwf = last_value_udwf();
+        let window_exprs = frames
+            .into_iter()
+            .map(|frame| {
+                create_window_expr(
+                    &WindowFunctionDefinition::WindowUDF(Arc::clone(&udwf)),
+                    udwf.name().to_string(),
+                    &[col("s", &schema)?],
+                    &[col("pk", &schema)?],
+                    &[PhysicalSortExpr::new_default(col("ts", &schema)?)],
+                    Arc::new(frame),
+                    Arc::clone(&schema),
+                    false,
+                    false,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ordering: LexOrdering = [
+            PhysicalSortExpr::new_default(col("pk", &schema)?),
+            PhysicalSortExpr::new_default(col("ts", &schema)?),
+        ]
+        .into();
+        let input = TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering])?;
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+        let exec = BoundedWindowAggExec::try_new(
+            window_exprs,
+            input,
+            InputOrderMode::Sorted,
+            true,
+        )?;
+        assert_eq!(exec.input_order_mode, InputOrderMode::Sorted);
+
+        let context = Arc::new(TaskContext::default());
+        let batch_size = context.session_config().batch_size();
+        let mut stream = super::BoundedWindowAggStream::new(
+            Arc::clone(&exec.schema),
+            exec.window_expr.clone(),
+            exec.input.execute(0, context)?,
+            crate::metrics::BaselineMetrics::new(&exec.metrics, 0),
+            exec.get_search_algo(batch_size)?,
+            0,
+            None,
+        )?;
+        let (mut output, mut max) = (vec![], [0; 3]);
+        while let Some(batch) = stream.next().await {
+            output.push(batch?);
+            let kept = [
+                max_view_buffers(output.last().unwrap()),
+                max_view_buffers(&stream.input_buffer),
+                stream
+                    .partition_buffers
+                    .values()
+                    .map(|p| max_view_buffers(&p.record_batch))
+                    .max()
+                    .unwrap_or(0),
+            ];
+            max = std::array::from_fn(|i| max[i].max(kept[i]));
+            // Watermarks are kept only for partitions that are still buffered.
+            let watermarks = &stream.view_watermarks.partitions;
+            assert!(
+                watermarks
+                    .keys()
+                    .all(|key| stream.partition_buffers.contains_key(key)),
+                "{} watermarks, {} buffered partitions",
+                watermarks.len(),
+                stream.partition_buffers.len()
+            );
+            assert!(watermarks.len() <= 2, "{} watermarks", watermarks.len());
+        }
+        assert!(max.iter().all(|&n| n <= 4), "{max:?} buffers");
+
+        let output = concat_batches(&exec.schema, &output)?;
+        assert_eq!(output.num_rows() as u64, BATCHES * ROWS_PER_BATCH);
+        let pk = output.column(0).as_primitive::<UInt64Type>();
+        let ts = output.column(1).as_primitive::<UInt64Type>();
+        let running = output.column(3).as_string_view();
+        let next = output.column(4).as_string_view();
+        for i in 0..output.num_rows() {
+            let t = ts.value(i);
+            assert_eq!(running.value(i), view_value(t));
+            let last_in_partition =
+                i + 1 == output.num_rows() || pk.value(i + 1) != pk.value(i);
+            let expected = if last_in_partition { t } else { t + 1 };
+            assert_eq!(next.value(i), view_value(expected));
+        }
+        Ok(())
+    }
 }
