@@ -35,11 +35,12 @@ enum ImdbOpt {
 #[derive(Debug, Subcommand)]
 enum BenchmarkSubCommandOpt {
     #[command(name = "datafusion")]
-    DataFusionBenchmark(imdb::RunOpt),
+    DataFusionBenchmark(Box<imdb::RunOpt>),
 }
 
 #[tokio::main]
 pub async fn main() -> Result<()> {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     match Cli::parse().command {
         ImdbOpt::Benchmark(BenchmarkSubCommandOpt::DataFusionBenchmark(opt)) => {

@@ -919,17 +919,6 @@ config_namespace! {
         /// the new schema verification step.
         pub skip_physical_aggregate_schema_check: bool, default = false
 
-        /// Whether aggregation uses the implementation from the major refactor
-        /// completed in the 56.0.0 release. When set to `false`, aggregation
-        /// falls back to the implementation used before 55.0.0.
-        ///
-        /// The fallback exists only as a workaround for bugs in the new
-        /// implementation and will be removed, together with this option, after
-        /// the 56.0.0 release.
-        ///
-        /// See <https://github.com/apache/datafusion/issues/22710> for details.
-        pub enable_migration_aggregate: bool, default = true
-
         /// Whether inner, left outer, right outer, and full outer hash joins use
         /// the refactored probe implementation. When set to `false`, these joins
         /// use the previous probe implementation.
@@ -1063,6 +1052,20 @@ config_namespace! {
         /// partitions from Hive compliant directories. Defaults to true (partition columns are
         /// inferred and will be represented in the table schema).
         pub listing_table_factory_infer_partitions: bool, default = true
+
+        /// Should a `ListingTable` return an error, rather than skip the file, when a
+        /// listed file's directories do not match the table's partition columns.
+        /// When true, every file must be under one `key=value` directory per partition
+        /// column, in the declared order, with no further `key=value` directories below
+        /// them (this also applies to tables without partition columns). Defaults to
+        /// false (non-matching files are skipped). Only files listed for a query are
+        /// checked, so partition filters that narrow the listing prefix narrow the check,
+        /// and a `LIMIT` can stop the listing before it reaches a non-matching file.
+        /// When `listing_table_ignore_subdirectory` is true, a file inside a directory
+        /// whose name has no `=` is not listed, so it is not checked either.
+        /// `INSERT INTO` lists every file in the table, so it also fails when any file
+        /// does not match.
+        pub listing_table_strict_partitions: bool, default = false
 
         /// The directory name Hive compliant writers use in place of a null partition
         /// value, e.g. `/table/date=__HIVE_DEFAULT_PARTITION__/data.parquet`. Partition
@@ -1860,11 +1863,15 @@ config_namespace! {
         pub enable_piecewise_merge_join: bool, default = false
 
         /// The maximum estimated size in bytes for one input side of a HashJoin
-        /// will be collected into a single partition
+        /// will be collected into a single partition. Partitioned joins also use
+        /// it: an input below it is not used as the co-partitioning reference for
+        /// an input above it.
         pub hash_join_single_partition_threshold: usize, default = 4 * 1024 * 1024
 
         /// The maximum estimated size in rows for one input side of a HashJoin
-        /// will be collected into a single partition
+        /// will be collected into a single partition. Partitioned joins also use
+        /// it: an input below it is not used as the co-partitioning reference for
+        /// an input above it.
         pub hash_join_single_partition_threshold_rows: usize, default = 1024 * 128
 
         /// Maximum size in bytes for the build side of a hash join to be pushed down as an InList expression for dynamic filtering.

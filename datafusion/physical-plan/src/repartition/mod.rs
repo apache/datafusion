@@ -23,7 +23,9 @@ use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
+use crate::sorts::sort::sorted_copy_keeps_buffers;
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::gc_columns;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
 use crate::statistics::{ChildStats, StatisticsArgs};
@@ -34,7 +36,7 @@ use crate::{
 };
 
 use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
-use arrow::compute::take_arrays;
+use arrow::compute::{take_arrays, take_record_batch};
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
 use datafusion_common::ScalarValue;
@@ -49,7 +51,7 @@ use datafusion_common::{
 use datafusion_common::{Result, not_impl_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -358,15 +360,16 @@ struct ConsumingInputStreamsState {
     /// Key is the partition number.
     channels: HashMap<usize, PartitionChannels>,
 
-    /// Helper that ensures that background jobs are killed once they are no longer needed.
-    abort_helper: Arc<Vec<SpawnedTask<()>>>,
+    /// Last drop of this Arc will abort any running producer tasks.
+    /// Reset once all streams are started.
+    producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 }
 
 impl Debug for ConsumingInputStreamsState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsumingInputStreamsState")
             .field("num_channels", &self.channels.len())
-            .field("abort_helper", &self.abort_helper)
+            .field("producer_tasks", &self.producer_tasks)
             .finish()
     }
 }
@@ -465,6 +468,11 @@ impl RepartitionExecState {
         let num_input_partitions = streams_and_metrics.len();
         let num_output_partitions = partitioning.partition_count();
         let coalesce_batches = !preserve_order && !input.boundedness().is_unbounded();
+        // The merge keeps the batches it receives until it emits their rows,
+        // without a coalescer copying them first. Without a memory limit, what
+        // they are charged for cannot fail the query.
+        let unshared_output = preserve_order
+            && !matches!(context.memory_pool().memory_limit(), MemoryLimit::Infinite);
 
         let spill_manager = Arc::new(spill_manager);
 
@@ -613,6 +621,7 @@ impl RepartitionExecState {
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
+                unshared_output,
             ));
 
             // In a separate task, wait for each input to be done
@@ -623,7 +632,7 @@ impl RepartitionExecState {
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
             channels,
-            abort_helper: Arc::new(spawned_tasks),
+            producer_tasks: Arc::new(spawned_tasks),
         });
         match self {
             RepartitionExecState::ConsumingInputStreams(value) => Ok(value),
@@ -636,6 +645,10 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
+    /// The columns to compact, if [`Self::with_unshared_output`] is set
+    unshared_output: Option<Vec<usize>>,
+    /// See [`Self::close_output`]
+    closed_outputs: Vec<usize>,
 }
 
 enum BatchPartitionerState {
@@ -1039,6 +1052,8 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            unshared_output: None,
+            closed_outputs: vec![],
         })
     }
 
@@ -1065,6 +1080,8 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
+            unshared_output: None,
+            closed_outputs: vec![],
         }
     }
 
@@ -1153,6 +1170,8 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            unshared_output: None,
+            closed_outputs: vec![],
         }
     }
 
@@ -1197,6 +1216,35 @@ impl BatchPartitioner {
                 not_impl_err!("Unsupported repartitioning scheme {other:?}")
             }
         }
+    }
+
+    /// Give each output batch its own buffers, instead of a slice of one batch
+    /// shared by all outputs.
+    ///
+    /// A batch is charged for every buffer it references, so a shared slice
+    /// is charged for the whole input. That matters when the consumer holds on
+    /// to batches, like the merge of an order-preserving [`RepartitionExec`].
+    /// The cost is a `take` per output, and copying the strings of view arrays
+    /// and the values of dictionaries.
+    ///
+    /// A batch whose rows all go to one output is passed on as is, since no
+    /// other output shares it. List views keep all the values of the input.
+    fn with_unshared_output(mut self, schema: &Schema) -> Self {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| sorted_copy_keeps_buffers(field.data_type()))
+            .map(|(index, _)| index)
+            .collect();
+        self.unshared_output = Some(columns);
+        self
+    }
+
+    /// Stop producing batches for `partition`, whose receiver has hung up.
+    /// Round-robin partitioning still sends it whole batches.
+    fn close_output(&mut self, partition: usize) {
+        self.closed_outputs.push(partition);
     }
 
     /// Partition the provided [`RecordBatch`] into one or more partitioned [`RecordBatch`]
@@ -1276,8 +1324,13 @@ impl BatchPartitioner {
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    let partitioned_batches = Self::partition_take(
+                        &batch,
+                        indices,
+                        &self.timer,
+                        self.unshared_output.as_deref(),
+                        &self.closed_outputs,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -1306,8 +1359,13 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_take(
+                            &batch,
+                            indices,
+                            &self.timer,
+                            self.unshared_output.as_deref(),
+                            &self.closed_outputs,
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -1324,6 +1382,57 @@ impl BatchPartitioner {
             BatchPartitionerState::Hash { indices, .. }
             | BatchPartitionerState::Range { indices, .. } => indices.len(),
         }
+    }
+
+    fn partition_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        unshared_output: Option<&[usize]>,
+        closed_outputs: &[usize],
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        for &partition in closed_outputs {
+            indices[partition].clear();
+        }
+        match unshared_output {
+            Some(columns) => {
+                Self::partition_unshared_take(batch, indices, timer, columns)
+            }
+            None => Self::partition_grouped_take(batch, indices, timer),
+        }
+    }
+
+    /// Like [`Self::partition_grouped_take`], but takes each partition
+    /// separately and compacts `columns`. See [`Self::with_unshared_output`].
+    fn partition_unshared_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        columns: &[usize],
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        let _timer = timer.timer();
+        let mut batches = vec![];
+        for (partition, p_indices) in indices.iter_mut().enumerate() {
+            if p_indices.is_empty() {
+                continue;
+            }
+            if p_indices.len() == batch.num_rows() {
+                p_indices.clear();
+                batches.push(Ok((partition, batch.clone())));
+                continue;
+            }
+
+            let indices_array =
+                PrimitiveArray::<UInt32Type>::from_iter_values(p_indices.drain(..));
+            let taken = take_record_batch(batch, &indices_array)?;
+            let taken = if columns.is_empty() {
+                taken
+            } else {
+                gc_columns(&taken, columns)?
+            };
+            batches.push(Ok((partition, taken)));
+        }
+        Ok(batches)
     }
 
     /// Build repartitioned hash/range output batches using one `take` per input batch.
@@ -1786,7 +1895,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, reservation, spill_readers, abort_helper) = {
+            let (rx, reservation, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -1812,12 +1921,15 @@ impl ExecutionPlan for RepartitionExec {
                     .remove(&partition)
                     .expect("partition not used yet");
 
-                (
-                    rx,
-                    reservation,
-                    spill_readers,
-                    Arc::clone(&state.abort_helper),
-                )
+                // The last output partition takes the handle. Otherwise the plan node
+                // keeps the input tasks alive after every output stream drops.
+                let producer_tasks = if state.channels.is_empty() {
+                    std::mem::take(&mut state.producer_tasks)
+                } else {
+                    Arc::clone(&state.producer_tasks)
+                };
+
+                (rx, reservation, spill_readers, producer_tasks)
             };
 
             trace!(
@@ -1841,7 +1953,7 @@ impl ExecutionPlan for RepartitionExec {
                         Box::pin(PerPartitionStream::new(
                             Arc::clone(&schema_captured),
                             receiver,
-                            Arc::clone(&abort_helper),
+                            Arc::clone(&producer_tasks),
                             Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
@@ -1879,7 +1991,7 @@ impl ExecutionPlan for RepartitionExec {
                     rx.into_iter()
                         .next()
                         .expect("at least one receiver should exist"),
-                    abort_helper,
+                    producer_tasks,
                     reservation,
                     spill_stream,
                     num_input_partitions,
@@ -2280,6 +2392,7 @@ impl RepartitionExec {
     /// output partitions based on the desired partitioning
     ///
     /// `output_channels` holds the output sending channels for each output partition
+    #[expect(clippy::too_many_arguments)]
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
@@ -2288,6 +2401,7 @@ impl RepartitionExec {
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
+        unshared_output: bool,
     ) -> Result<()> {
         let mut partitioner = match (partitioning, range_router) {
             (Partitioning::Range(range_partitioning), Some(router)) => {
@@ -2307,6 +2421,9 @@ impl RepartitionExec {
                 num_input_partitions,
             )?,
         };
+        if unshared_output {
+            partitioner = partitioner.with_unshared_output(&stream.schema());
+        }
 
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
@@ -2328,6 +2445,7 @@ impl RepartitionExec {
                 continue;
             }
 
+            let mut closed = vec![];
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
 
@@ -2340,11 +2458,15 @@ impl RepartitionExec {
                             // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
                             // so ignore this channel from now on.
                             output_channels.remove(&partition);
+                            closed.push(partition);
                             break;
                         }
                     }
                 }
                 timer.done();
+            }
+            for partition in closed {
+                partitioner.close_output(partition);
             }
 
             // If the input stream is endless, we may spin forever and
@@ -2492,7 +2614,7 @@ struct PerPartitionStream {
     receiver: DistributionReceiver<MaybeBatch>,
 
     /// Handle to ensure background tasks are killed when no longer needed.
-    _drop_helper: Arc<Vec<SpawnedTask<()>>>,
+    _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
     /// Memory reservation.
     reservation: SharedMemoryReservation,
@@ -2516,7 +2638,7 @@ impl PerPartitionStream {
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
-        drop_helper: Arc<Vec<SpawnedTask<()>>>,
+        producer_tasks: Arc<Vec<SpawnedTask<()>>>,
         reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
@@ -2525,7 +2647,7 @@ impl PerPartitionStream {
         Self {
             schema,
             receiver,
-            _drop_helper: drop_helper,
+            _producer_tasks: producer_tasks,
             reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
@@ -2662,11 +2784,13 @@ mod tests {
         {collect, expressions::col},
     };
 
+    use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        Array, ArrayRef, Decimal128Array, Int64Array, StringArray,
-        TimestampNanosecondArray, UInt32Array,
+        Array, ArrayRef, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
+        ListArray, StringArray, StringViewArray, TimestampNanosecondArray, UInt32Array,
     };
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
     use datafusion_common::ScalarValue;
     use datafusion_common::cast::{as_string_array, as_uint32_array};
     use datafusion_common::config::SpillCompression;
@@ -2865,6 +2989,133 @@ mod tests {
             err.contains("Hash repartition requires at least one partition"),
             "actual: {err}"
         );
+    }
+
+    /// A batch whose columns keep the buffers of the input after a `take`:
+    /// views, dictionary values, and the views in a list
+    fn batch_with_shared_buffers(rows: i32) -> Result<RecordBatch> {
+        let strings = |prefix: &str, n: i32| -> StringViewArray {
+            StringViewArray::from_iter_values(
+                (0..n).map(|i| format!("{}{i}", prefix.repeat(100))),
+            )
+        };
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8View, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("l", DataType::List(Arc::clone(&item)), false),
+        ]));
+        // Fewer dictionary values than rows
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values((0..rows).map(|i| i / 8)),
+            Arc::new(StringArray::from_iter_values(
+                (0..(rows + 7) / 8).map(|i| format!("{}{i}", "y".repeat(100))),
+            )),
+        )?;
+        let list = ListArray::try_new(
+            item,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows as usize)),
+            Arc::new(strings("z", rows)),
+            None,
+        )?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..rows)),
+                Arc::new(strings("x", rows)),
+                Arc::new(dictionary),
+                Arc::new(list),
+            ],
+        )?)
+    }
+
+    /// Range-partitions on `k` into 8 outputs of 1024 values each
+    fn range_partitioner(schema: &SchemaRef, unshared: bool) -> Result<BatchPartitioner> {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let split_points = (1..8)
+            .map(|i| SplitPoint::new(vec![ScalarValue::Int32(Some(i * 1024))]))
+            .collect();
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &RangePartitioning::try_new(ordering, split_points)?,
+            schema,
+            metrics::Time::default(),
+        )?;
+        if unshared {
+            partitioner = partitioner.with_unshared_output(schema);
+        }
+        Ok(partitioner)
+    }
+
+    fn partition_into_ranges(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        range_partitioner(&batch.schema(), unshared)?
+            .partition_iter(batch.clone())?
+            .collect()
+    }
+
+    #[test]
+    fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 8);
+        assert_eq!(unshared, partition_into_ranges(&batch, false)?);
+
+        for column in 0..batch.num_columns() {
+            let size = |batch: &RecordBatch| -> Result<usize> {
+                Ok(get_record_batch_memory_size(&batch.project(&[column])?))
+            };
+            let input_size = size(&batch)?;
+            let output_size = unshared
+                .iter()
+                .map(|(_, batch)| size(batch))
+                .sum::<Result<usize>>()?;
+            assert!(
+                output_size < input_size + input_size / 4,
+                "column {column}: {output_size} vs input {input_size}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_outputs_are_skipped() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        for unshared in [false, true] {
+            let mut partitioner = range_partitioner(&batch.schema(), unshared)?;
+            partitioner.close_output(3);
+            let outputs = partitioner
+                .partition_iter(batch.clone())?
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut expected = partition_into_ranges(&batch, unshared)?;
+            expected.retain(|(partition, _)| *partition != 3);
+            assert_eq!(outputs, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unshared_output_passes_on_a_batch_whose_rows_go_to_one_partition() -> Result<()> {
+        let batch = batch_with_shared_buffers(1000)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 1);
+        let (partition, output) = &unshared[0];
+        assert_eq!(*partition, 0);
+        for (output, input) in output.columns().iter().zip(batch.columns()) {
+            assert!(Arc::ptr_eq(output, input));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -4488,6 +4739,38 @@ mod tests {
         assert_is_pending(&mut fut);
         drop(fut);
         assert_strong_count_converges_to_zero(refs).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_drop_all_outputs_cancel() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float32, true)]));
+
+        let blocking_exec = Arc::new(BlockingExec::new(Arc::clone(&schema), 2));
+        let refs = blocking_exec.refs();
+        let repartition_exec: Arc<RepartitionExec> = Arc::new(RepartitionExec::try_new(
+            blocking_exec,
+            Partitioning::RoundRobinBatch(2),
+        )?);
+
+        let mut stream0 = repartition_exec.execute(0, Arc::clone(&task_ctx))?;
+        let mut stream1 = repartition_exec.execute(1, Arc::clone(&task_ctx))?;
+        assert!(futures::poll!(stream0.next()).is_pending());
+        assert!(futures::poll!(stream1.next()).is_pending());
+        drop(stream0);
+        drop(stream1);
+
+        // Wait for for everything to get dropped
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::sync::Weak::strong_count(&refs) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("input streams must drop while the plan is alive");
 
         Ok(())
     }
