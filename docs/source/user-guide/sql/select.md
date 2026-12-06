@@ -920,6 +920,7 @@ DataFusion currently supports the following pipe operators:
 - [LIMIT](#pipe_limit)
 - [SELECT](#pipe_select)
 - [EXTEND](#pipe_extend)
+- [DROP](#pipe_drop)
 - [AS](#pipe_as)
 - [UNION](#pipe_union)
 - [INTERSECT](#pipe_intersect)
@@ -1003,6 +1004,20 @@ select * from range(0,3)
 | 1     | -1          |
 | 2     | -2          |
 +-------+-------------+
+```
+
+(pipe_drop)=
+
+### DROP
+
+```sql
+select * from (values (1, 'a', true)) as t(id, name, flag)
+|> drop flag;
++----+------+
+| id | name |
++----+------+
+| 1  | a    |
++----+------+
 ```
 
 (pipe_as)=

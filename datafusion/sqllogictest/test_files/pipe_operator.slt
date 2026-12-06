@@ -177,3 +177,73 @@ query TII
 ----
 apples 2 123
 bananas 5 NULL
+
+# DROP pipe
+query IRT
+SELECT *
+FROM test
+|> DROP n
+----
+1 1.1 a
+2 2.2 b
+3 3.3 c
+
+query IR
+SELECT *
+FROM test
+|> DROP c, n
+----
+1 1.1
+2 2.2
+3 3.3
+
+query IR
+SELECT *
+FROM test
+|> DROP c, n
+|> WHERE a > 1
+----
+2 2.2
+3 3.3
+
+statement error
+SELECT *
+FROM test
+|> DROP a
+|> SELECT a
+----
+DataFusion error: Schema error: No field named a.
+Valid fields are test.b, test.c, test.n.
+
+
+statement error
+SELECT *
+FROM test
+|> DROP nope
+----
+DataFusion error: Schema error: No field named nope.
+Valid fields are test.a, test.b, test.c, test.n.
+
+
+statement error
+SELECT *
+FROM test
+|> DROP c, c
+----
+DataFusion error: Error during planning: EXCLUDE or EXCEPT contains duplicate column names
+
+
+statement error
+SELECT *
+FROM test
+|> DROP a, b, c, n
+----
+DataFusion error: Error during planning: SELECT list is empty after resolving * expressions, the wildcard expanded to zero columns
+
+
+statement error
+SELECT *
+FROM test
+|> DROP
+----
+DataFusion error: Error during planning: `DROP` pipe operator requires at least one column
