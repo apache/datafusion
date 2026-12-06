@@ -1319,12 +1319,8 @@ data_imdb() {
 
 # Runs the imdb benchmark
 run_imdb() {
-    IMDB_DIR="${DATA_DIR}/imdb"
-
-    RESULTS_FILE="${RESULTS_DIR}/imdb.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running imdb benchmark..."
-    debug_run $CARGO_COMMAND --bin imdb -- benchmark datafusion --iterations 5 --path "${IMDB_DIR}" --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner imdb imdb --format parquet --path "${DATA_DIR}"
 }
 
 data_h2o() {
