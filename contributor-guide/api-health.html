@@ -577,7 +577,14 @@ semantics.</p>
 <section id="upgrade-guides">
 <h2>Upgrade Guides<a class="headerlink" href="#upgrade-guides" title="Link to this heading">#</a></h2>
 <p>When a change requires DataFusion users to modify their code as part of an
-upgrade, please consider documenting it in the version-specific <a class="reference internal" href="../library-user-guide/upgrading/index.html"><span class="std std-doc">Upgrade Guide</span></a>.</p>
+upgrade, please consider documenting it in the version-specific <a class="reference internal" href="../library-user-guide/upgrading/index.html"><span class="std std-doc">Upgrade Guide</span></a>.
+If an API’s deprecation message already tells users which API to use, there is
+no need for a separate upgrade guide entry.</p>
+<p>Each upgrade guide entry should explain what users need to change, give a
+simple example, and link to the PR or issue that made the change. Link to
+existing documentation for details it already covers. Keep any background to
+at most one sentence.</p>
+<p>For an example, see the DataFusion 57 entry on <a class="reference external" href="https://github.com/apache/datafusion/blob/75f218a73e522075c0f2c5580642fbe8a37fa4d2/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a>.</p>
 </section>
 <section id="deprecation-guidelines">
 <h2>Deprecation Guidelines<a class="headerlink" href="#deprecation-guidelines" title="Link to this heading">#</a></h2>

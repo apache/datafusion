@@ -618,17 +618,14 @@ returns the trait object to downcast.</p>
 </section>
 <section id="copy-to-ordering">
 <h3><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering<a class="headerlink" href="#copy-to-ordering" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> no longer guarantees preservation of its input’s ordering. Add an
-explicit <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> when output order matters.</p>
-<p>Previously, if <code class="docutils literal notranslate"><span class="pre">t</span></code> had an existing output ordering of <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span> <span class="pre">c1</span></code>, the <code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code>
-statement could infer and maintain that order in the written file.</p>
-<div class="highlight-txt notranslate"><div class="highlight"><pre><span></span>COPY (SELECT * FROM t) TO &#39;ordered.parquet&#39;;
-</pre></div>
-</div>
-<p>Now, an explicit <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span> <span class="pre">c1</span></code> clause is required to preserve this behavior. In
-this case, no extra sorting is needed during execution; this is a syntax change
-that aligns with the SQL specification.</p>
-<div class="highlight-txt notranslate"><div class="highlight"><pre><span></span>COPY (SELECT * FROM t ORDER BY c1) TO &#39;ordered.parquet&#39;;
+<p><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> no longer guarantees preservation of its input’s ordering, which
+aligns with the SQL specification (<a class="reference external" href="https://github.com/apache/datafusion/pull/27393">#27393</a>). Add an explicit <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> when
+output order matters. No extra sort runs if the input is already ordered that
+way.</p>
+<div class="highlight-txt notranslate"><div class="highlight"><pre><span></span>-- Before
+COPY (SELECT * FROM t) TO &#39;ordered.parquet&#39;;
+-- After
+COPY (SELECT * FROM t ORDER BY c1) TO &#39;ordered.parquet&#39;;
 </pre></div>
 </div>
 </section>
