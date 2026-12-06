@@ -1408,13 +1408,9 @@ run_h2o_window_sorted() {
     SIZE=${1:-"small"}
     FILE_TYPE=${2:-"csv"}
     echo "Running h2o window_sorted benchmark (size=${SIZE}, source format=${FILE_TYPE})..."
-    debug_run env BENCH_NAME=h2o \
-      BENCH_RESULTS_FILE="$(sql_results_file h2o_window_sorted_${SIZE}_${FILE_TYPE})" \
-      BENCH_SUBGROUP=window_sorted \
-      H2O_BENCH_SIZE="${SIZE}" \
-      H2O_FILE_TYPE="${FILE_TYPE}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    # Match the 3-iteration default of the other h2o runs.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "h2o_window_sorted_${SIZE}_${FILE_TYPE}" h2o \
+      --subgroup window_sorted --size "${SIZE}" --format "${FILE_TYPE}" --path "${DATA_DIR}"
 }
 
 # Runs the external aggregation benchmark
