@@ -1633,3 +1633,99 @@ fn test_sort_pushdown_through_filter_exec_with_projection() {
     "
     );
 }
+
+#[test]
+fn test_ensure_requirements_pushes_exact_sort_through_repartition_when_prefer_existing_sort()
+-> Result<()> {
+    use datafusion_physical_plan::displayable;
+
+    let schema = schema();
+    let a_asc = sort_expr("a", &schema);
+    let a_desc = a_asc.clone().reverse();
+    let source = Arc::new(
+        TestScan::new(
+            Arc::clone(&schema),
+            vec![LexOrdering::new(vec![a_asc]).unwrap()],
+        )
+        .with_partition_count(2)
+        .with_exact_pushdown(true),
+    );
+    let predicate = expressions::binary(
+        expressions::col("b", &schema)?,
+        datafusion_expr::Operator::Gt,
+        expressions::lit(0i64),
+        &schema,
+    )?;
+    let filter = filter_exec(Arc::clone(&predicate), Arc::clone(&source) as _);
+    let ordering = LexOrdering::new(vec![a_desc]).unwrap();
+    let plan = sort_exec_with_fetch(ordering.clone(), Some(10), filter);
+
+    // With prefer_existing_sort=true and target_partitions > scan_partitions,
+    // EnsureRequirements keeps RepartitionExec(preserve_order=true), pushes the
+    // exact descending sort into the scan, and eliminates SortExec.
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 4;
+    config.optimizer.prefer_existing_sort = true;
+    config.optimizer.enable_sort_pushdown = true;
+    let optimized = EnsureRequirements::new().optimize(Arc::clone(&plan), &config)?;
+    let shown = displayable(optimized.as_ref()).indent(true).to_string();
+    assert!(!shown.contains("SortExec"), "{shown}");
+    assert!(shown.contains("preserve_order=true"), "{shown}");
+    assert!(shown.contains("requested_ordering=[a@0 DESC"), "{shown}");
+    assert!(shown.contains("SortPreservingMergeExec"), "{shown}");
+    assert!(shown.contains("fetch=10"), "{shown}");
+
+    // Running EnsureRequirements a second time must be idempotent.
+    let again = EnsureRequirements::new().optimize(Arc::clone(&optimized), &config)?;
+    assert_eq!(displayable(again.as_ref()).indent(true).to_string(), shown);
+
+    // With prefer_existing_sort=false (default), EnsureRequirements keeps the
+    // order-breaking RepartitionExec and parallel SortExec.
+    let mut default_config = config.clone();
+    default_config.optimizer.prefer_existing_sort = false;
+    let default_opt =
+        EnsureRequirements::new().optimize(Arc::clone(&plan), &default_config)?;
+    let default_shown = displayable(default_opt.as_ref()).indent(true).to_string();
+    assert!(default_shown.contains("SortExec"), "{default_shown}");
+    assert!(
+        !default_shown.contains("preserve_order=true"),
+        "{default_shown}"
+    );
+    assert!(
+        !default_shown.contains("requested_ordering="),
+        "{default_shown}"
+    );
+
+    // With enable_sort_pushdown=false, do not push down.
+    let mut no_pushdown = config.clone();
+    no_pushdown.optimizer.enable_sort_pushdown = false;
+    let no_pushdown_opt =
+        EnsureRequirements::new().optimize(Arc::clone(&plan), &no_pushdown)?;
+    let no_pushdown_shown = displayable(no_pushdown_opt.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        no_pushdown_shown.contains("SortExec"),
+        "{no_pushdown_shown}"
+    );
+    assert!(
+        !no_pushdown_shown.contains("requested_ordering="),
+        "{no_pushdown_shown}"
+    );
+
+    // A fetch below SortExec (e.g. from an inner LIMIT) must block pushdown.
+    let fetched_filter =
+        datafusion_physical_plan::filter::FilterExec::try_new(predicate, source as _)?
+            .with_fetch(Some(5))
+            .unwrap();
+    let fetched_plan = sort_exec_with_fetch(ordering, Some(10), fetched_filter);
+    let fetched_opt = EnsureRequirements::new().optimize(fetched_plan, &config)?;
+    let fetched_shown = displayable(fetched_opt.as_ref()).indent(true).to_string();
+    assert!(fetched_shown.contains("SortExec"), "{fetched_shown}");
+    assert!(
+        !fetched_shown.contains("requested_ordering="),
+        "{fetched_shown}"
+    );
+
+    Ok(())
+}

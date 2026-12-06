@@ -16,13 +16,13 @@ use crate::utils::{
 
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::Transformed;
-use datafusion_physical_plan::ExecutionPlanProperties;
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::EmissionType;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::tree_node::PlanContext;
+use datafusion_physical_plan::{ExecutionPlanProperties, SortOrderPushdownResult};
 
 use itertools::izip;
 
@@ -265,11 +265,37 @@ pub fn replace_with_order_preserving_variants(
     if let Some(ordering) = requirements.plan.output_ordering() {
         let eqp = alternate_plan.plan.equivalence_properties();
         if !eqp.ordering_satisfy(ordering.clone())? {
-            // The alternate plan does not help, use faster order-breaking variants:
-            alternate_plan = plan_with_order_breaking_variants(alternate_plan)?;
-            alternate_plan.data = false;
-            requirements.children = vec![alternate_plan];
-            return Ok(Transformed::yes(requirements));
+            let pushed = if config.optimizer.enable_sort_pushdown
+                && !alternate_plan.plan.exists(|n| Ok(n.fetch().is_some()))?
+            {
+                match alternate_plan.plan.try_pushdown_sort(ordering.as_ref())? {
+                    SortOrderPushdownResult::Exact { inner }
+                        if inner.output_partitioning().partition_count()
+                            == alternate_plan
+                                .plan
+                                .output_partitioning()
+                                .partition_count()
+                            && inner
+                                .equivalence_properties()
+                                .ordering_satisfy(ordering.clone())? =>
+                    {
+                        Some(inner)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(inner) = pushed {
+                alternate_plan = OrderPreservationContext::new_default(inner);
+            } else {
+                // The alternate plan does not help, use faster order-breaking variants:
+                alternate_plan = plan_with_order_breaking_variants(alternate_plan)?;
+                alternate_plan.data = false;
+                requirements.children = vec![alternate_plan];
+                return Ok(Transformed::yes(requirements));
+            }
         }
     }
     for child in alternate_plan.children.iter_mut() {

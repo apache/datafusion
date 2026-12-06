@@ -528,7 +528,87 @@ SELECT i.s FROM issue_27194_b JOIN (SELECT s FROM issue_27194_t ORDER BY s LIMIT
 ON issue_27194_b.k = i.s;
 ----
 
+# Test 17: multi-partition exact reverse scan under a residual FilterExec when
+# target_partitions > scan partitions and prefer_existing_sort is enabled.
+statement ok
+SET datafusion.execution.parquet.enable_exact_reverse_scan = true;
+
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+SET datafusion.optimizer.repartition_file_scans = false;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+SET datafusion.optimizer.prefer_existing_sort = true;
+
+query TT
+EXPLAIN SELECT id, category FROM multi_file_two_partitions
+WHERE category = 'a'
+ORDER BY id DESC LIMIT 3;
+----
+logical_plan
+01)Sort: multi_file_two_partitions.id DESC NULLS FIRST, fetch=3
+02)--Filter: multi_file_two_partitions.category = Utf8View("a")
+03)----TableScan: multi_file_two_partitions projection=[id, category], partial_filters=[multi_file_two_partitions.category = Utf8View("a")]
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=3
+02)--FilterExec: category@1 = a, fetch=3
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2, preserve_order=true, sort_exprs=id@0 DESC
+04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], output_ordering=[id@0 DESC], file_type=parquet, predicate=category@1 = a, reverse_row_groups=true, reverse_rows=true, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+
+query IT
+SELECT id, category FROM multi_file_two_partitions
+WHERE category = 'a'
+ORDER BY id DESC LIMIT 3;
+----
+9 a
+7 a
+5 a
+
+# An inner LIMIT below the outer DESC sort must not be reversed under prefer_existing_sort.
+query IT
+SELECT id, category FROM (
+  SELECT id, category FROM multi_file_two_partitions
+  WHERE category = 'a'
+  ORDER BY id ASC LIMIT 3
+) ORDER BY id DESC;
+----
+5 a
+3 a
+1 a
+
+# With prefer_existing_sort = false (default), RepartitionExec stays order-breaking
+# and SortExec is kept.
+statement ok
+SET datafusion.optimizer.prefer_existing_sort = false;
+
+query TT
+EXPLAIN SELECT id, category FROM multi_file_two_partitions
+WHERE category = 'a'
+ORDER BY id DESC LIMIT 3;
+----
+logical_plan
+01)Sort: multi_file_two_partitions.id DESC NULLS FIRST, fetch=3
+02)--Filter: multi_file_two_partitions.category = Utf8View("a")
+03)----TableScan: multi_file_two_partitions projection=[id, category], partial_filters=[multi_file_two_partitions.category = Utf8View("a")]
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[id@0 DESC], preserve_partitioning=[true]
+03)----FilterExec: category@1 = a
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+05)--------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=category@1 = a AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+
 # Cleanup
+statement ok
+RESET datafusion.optimizer.prefer_existing_sort;
+
+statement ok
+RESET datafusion.optimizer.repartition_file_scans;
+
 statement ok
 RESET datafusion.execution.parquet.enable_exact_reverse_scan;
 
