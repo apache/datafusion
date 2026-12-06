@@ -101,12 +101,13 @@ async fn consume_filter(
 A UDAF that returns `SetMonotonicity::Increasing` or `Decreasing` must return a
 non-NULL result once it has seen a non-NULL input, and must not go back to NULL
 as more inputs are added, because window ordering inference now relies on this
-([#27439]). See `SetMonotonicity` for details.
+([#27439]). See [`SetMonotonicity`] for details.
 
 `AggregateFunctionExpr::get_result_ordering` now describes an ever-expanding
 frame with `NULLS FIRST`.
 
 [#27439]: https://github.com/apache/datafusion/pull/27439
+[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1757
 
 ### `GroupClusteringMode::Full` no longer implies sorted input
 
