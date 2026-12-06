@@ -196,6 +196,13 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
 /// Creates instances of [`PhysicalExprAdapter`] for given logical and physical schemas.
 ///
 /// See [`DefaultPhysicalExprAdapterFactory`] for the default implementation.
+///
+/// The Parquet scan calls [`Self::create`] once per file and rewrites the
+/// predicate and every projection expression with the returned adapter,
+/// even when the file schema matches the table schema.
+///
+/// Partition columns, and columns whose file statistics prove a single
+/// non-null value, are replaced with literals before the adapter runs.
 pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
     /// Create a new instance of the physical expression adapter.
     fn create(
@@ -289,8 +296,7 @@ impl DefaultPhysicalExprAdapter {
     /// This adapter rewrites expressions to match the physical schema of the file being scanned,
     /// handling type mismatches and missing columns by filling them with default values.
     pub fn new(logical_file_schema: SchemaRef, physical_file_schema: SchemaRef) -> Self {
-        let schemas_match = Arc::ptr_eq(&logical_file_schema, &physical_file_schema)
-            || logical_file_schema == physical_file_schema;
+        let schemas_match = logical_file_schema == physical_file_schema;
         Self {
             logical_file_schema,
             physical_file_schema,

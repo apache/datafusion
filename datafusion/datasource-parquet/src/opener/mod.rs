@@ -3296,10 +3296,6 @@ mod test {
         ) -> Result<Arc<dyn PhysicalExprAdapter>> {
             Ok(Arc::new(AddOneAdapter))
         }
-
-        fn is_equivalent_to_default(&self) -> bool {
-            false
-        }
     }
 
     impl PhysicalExprAdapter for AddOneAdapter {
