@@ -823,6 +823,29 @@ mod tests {
         Ok(())
     }
 
+    /// `register_csv` and `register_json` keep the plain `.csv` / `.json`
+    /// extension filter when compression is set, so inserted files must keep
+    /// the plain name to be read back.
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn test_insert_into_append_compressed_files_plain_extension() -> Result<()> {
+        helper_test_append_new_files_to_table(
+            "csv".into(),
+            FileCompressionType::GZIP,
+            None,
+            1,
+        )
+        .await?;
+        helper_test_append_new_files_to_table(
+            "json".into(),
+            FileCompressionType::ZSTD,
+            None,
+            1,
+        )
+        .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_insert_into_append_new_parquet_files_invalid_session_fails()
     -> Result<()> {
