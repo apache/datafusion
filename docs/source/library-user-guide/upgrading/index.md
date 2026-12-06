@@ -14,6 +14,20 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `CoalesceBatchesExec` has been removed
+
+`CoalesceBatchesExec`, deprecated since 52.0.0, and its protobuf message
+`CoalesceBatchesExecNode` have been removed. DataFusion has not added this
+operator to plans since the deprecation: operators such as `FilterExec`,
+`HashJoinExec` and `RepartitionExec` coalesce their own output.
+
+To coalesce batches in your own operator, use [`LimitedBatchCoalescer`] or
+arrow's [`BatchCoalescer`]. Serialized physical plans that contain a
+`CoalesceBatchesExecNode` no longer decode.
+
+[`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
+[`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary

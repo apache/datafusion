@@ -887,6 +887,9 @@ message PhysicalPlanNode {
   // Were the per-format scan and sink variants. `data_source` and `data_sink` replace them.
   reserved 1, 2, 17, 24, 28, 29, 31, 35, 38;
   reserved "parquet_scan", "csv_scan", "avro_scan", "json_sink", "csv_sink", "parquet_sink", "json_scan", "memory_scan", "arrow_scan";
+  // Was `CoalesceBatchesExecNode coalesce_batches`
+  reserved 11;
+  reserved "coalesce_batches";
   oneof PhysicalPlanType {
     EmptyExecNode empty = 3;
     ProjectionExecNode projection = 4;
@@ -895,7 +898,6 @@ message PhysicalPlanNode {
     AggregateExecNode aggregate = 8;
     HashJoinExecNode hash_join = 9;
     SortExecNode sort = 10;
-    CoalesceBatchesExecNode coalesce_batches = 11;
     FilterExecNode filter = 12;
     CoalescePartitionsExecNode merge = 13;
     RepartitionExecNode repartition = 14;
@@ -1589,12 +1591,6 @@ message NestedLoopJoinExecNode {
   datafusion_common.JoinType join_type = 3;
   JoinFilter filter = 4;
   repeated uint32 projection = 5;
-}
-
-message CoalesceBatchesExecNode {
-  PhysicalPlanNode input = 1;
-  uint32 target_batch_size = 2;
-  optional uint32 fetch = 3;
 }
 
 message CoalescePartitionsExecNode {

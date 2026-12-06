@@ -320,8 +320,8 @@ impl ExecutionPlan for BufferExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // CoalesceBatchesExec is transparent for sort ordering - it preserves order
-        // Delegate to the child and wrap with a new CoalesceBatchesExec
+        // BufferExec is transparent for sort ordering - it preserves order
+        // Delegate to the child and wrap with a new BufferExec
         self.input.try_pushdown_sort(order)?.try_map(|new_input| {
             Ok(Arc::new(Self::new(new_input, self.capacity)) as Arc<dyn ExecutionPlan>)
         })

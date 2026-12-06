@@ -935,7 +935,7 @@ fn test_sort_pushdown_projection_with_limit() {
 
 #[test]
 fn test_sort_pushdown_through_projection() {
-    // Sort pushes through both projection and coalesce batches
+    // Sort pushes through projection
     let schema = schema();
 
     // Source has [a ASC] ordering
