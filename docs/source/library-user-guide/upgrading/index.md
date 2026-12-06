@@ -107,7 +107,7 @@ as more inputs are added, because window ordering inference now relies on this
 frame with `NULLS FIRST`.
 
 [#27439]: https://github.com/apache/datafusion/pull/27439
-[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1757
+[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
 
 ### `GroupClusteringMode::Full` no longer implies sorted input
 
