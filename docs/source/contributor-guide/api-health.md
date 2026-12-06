@@ -130,9 +130,7 @@ at most one sentence.
 
 For an example, see the DataFusion 57 entry on [`COPY TO` ordering].
 
-<!-- XXX TODO: replace XXX in the link below with the SHA of the commit on main that merges https://github.com/apache/datafusion/pull/27967 -->
-
-[`COPY TO` ordering]: https://github.com/apache/datafusion/blob/XXX/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering
+[`COPY TO` ordering]: https://github.com/apache/datafusion/blob/95b8866d71d1755114cfebfe8c61ece01dcf9bf7/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering
 [upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
