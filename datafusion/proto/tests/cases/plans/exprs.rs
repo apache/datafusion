@@ -762,12 +762,11 @@ async fn roundtrip_cast_safe_option_execution() -> Result<()> {
             safe,
             ..DEFAULT_CAST_OPTIONS
         };
-        // A safe cast can turn a non-null input into NULL. Use an explicit
-        // nullable target: a type-only cast would inherit the literal's
-        // non-nullability, and the projection would reject the NULL.
-        let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
+        // A safe cast of the non-null literal can still produce NULL, so the
+        // projection must report it as nullable to accept the NULL.
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
             lit("9.1"),
-            Arc::new(Field::new("result", DataType::Int32, true)),
+            DataType::Int32,
             Some(cast_options),
         ));
         let original: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
