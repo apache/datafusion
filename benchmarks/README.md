@@ -133,12 +133,10 @@ To verify that datafusion picked up your configuration, run the benchmarks with 
 
 ### Control iterations and timing
 
-For benchmarks that run with `benchmark_runner`, which writes results that `bench.sh compare` reads, `bench.sh` forwards the query argument and the following environment variables to `benchmark_runner`.
-It passes each option only when its variable is set.
+For benchmarks that run with `benchmark_runner`, `bench.sh` respects the following environment variables.
 
 | Variable                       | `benchmark_runner` option         | Meaning                                                                        |
 | ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
-| `[query]` argument of `bench.sh run` | `--query` | Runs one query                                                                 |
 | `BENCH_SUBGROUP`               | `--subgroup`                      | Runs one subgroup of the suite                                                 |
 | `SIMULATE_LATENCY=true`        | `--simulate-latency`              | Serves local files as if they were remote object storage                       |
 | `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
