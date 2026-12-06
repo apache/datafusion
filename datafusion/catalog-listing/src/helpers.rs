@@ -479,7 +479,7 @@ fn check_partition_directories(
     let mut dirs = dirs.into_iter();
     for (col, _) in partition_cols {
         let reason = match dirs.next() {
-            Some(dir) if dir.split_once('=').is_some_and(|(name, _)| name == col) => {
+            Some(dir) if partition_dir_value(dir, col).is_some() => {
                 continue;
             }
             Some(dir) => {
@@ -514,6 +514,13 @@ fn strict_partitions_err<T>(
         "File '{file_path}' in table '{table_path}' does not match partition columns {cols:?}: {reason}. \
         Set datafusion.execution.listing_table_strict_partitions = false to skip such files"
     )
+}
+
+/// Returns the raw value of `dir` if it is the `col=value` directory for `col`.
+///
+/// `col` may itself contain `=`, so this must not split `dir` at its first `=`.
+pub(crate) fn partition_dir_value<'a>(dir: &'a str, col: &str) -> Option<&'a str> {
+    dir.strip_prefix(col)?.strip_prefix('=')
 }
 
 fn object_meta_to_partitioned_file(
@@ -567,10 +574,7 @@ where
             );
             return None;
         }
-        match part
-            .strip_prefix(expected_partition)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
+        match partition_dir_value(part, expected_partition) {
             Some(val) => {
                 // Preserve the original value if percent-decoding produces invalid UTF-8.
                 let decoded = percent_decode_str(val)
@@ -763,6 +767,22 @@ mod tests {
                 &ListingTableUrl::parse("file:///bucket/mytable/").unwrap(),
                 &Path::from("bucket/mytable/mypartition=v1/file.csv"),
                 vec!["mypartition"]
+            )
+        );
+        assert_eq!(
+            None,
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition2=v1/file.csv"),
+                vec!["mypartition"]
+            )
+        );
+        assert_eq!(
+            Some(vec![Cow::Borrowed("x=y")]),
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/a=b=x=y/file.csv"),
+                vec!["a=b"]
             )
         );
         // Only hive style partitioning supported for now:

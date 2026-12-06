@@ -198,6 +198,60 @@ SELECT payload, "a=b" FROM partitioned_equals;
 ----
 row1 x=y
 
+query TT
+SELECT payload, "a=b" FROM partitioned_equals WHERE "a=b" = 'x=y';
+----
+row1 x=y
+
+statement ok
+SET datafusion.execution.listing_table_strict_partitions = true;
+
+query TT
+SELECT payload, "a=b" FROM partitioned_equals;
+----
+row1 x=y
+
+statement ok
+RESET datafusion.execution.listing_table_strict_partitions;
+
+# Declaring the table over existing files validates the partition directories
+statement ok
+CREATE EXTERNAL TABLE partitioned_equals_existing (payload VARCHAR, "a=b" VARCHAR)
+STORED AS PARQUET LOCATION 'test_files/scratch/copy/partitioned_equals/'
+PARTITIONED BY ("a=b");
+
+query TT
+SELECT payload, "a=b" FROM partitioned_equals_existing;
+----
+row1 x=y
+
+# A partition column containing `=` below another partition column
+statement ok
+CREATE EXTERNAL TABLE partitioned_equals_nested (payload VARCHAR, p VARCHAR, "a=b" VARCHAR)
+STORED AS PARQUET LOCATION 'test_files/scratch/copy/partitioned_equals_nested/'
+PARTITIONED BY (p, "a=b");
+
+query I
+INSERT INTO partitioned_equals_nested VALUES ('row1', 'p1', 'x=y');
+----
+1
+
+statement ok
+CREATE EXTERNAL TABLE partitioned_equals_nested_existing (payload VARCHAR, p VARCHAR, "a=b" VARCHAR)
+STORED AS PARQUET LOCATION 'test_files/scratch/copy/partitioned_equals_nested/'
+PARTITIONED BY (p, "a=b");
+
+statement ok
+SET datafusion.execution.listing_table_strict_partitions = true;
+
+query TTT
+SELECT payload, p, "a=b" FROM partitioned_equals_nested_existing WHERE p = 'p1' AND "a=b" = 'x=y';
+----
+row1 p1 x=y
+
+statement ok
+RESET datafusion.execution.listing_table_strict_partitions;
+
 # Unquoted partition column names are normalized like other identifiers
 query I
 COPY source_table TO 'test_files/scratch/copy/partitioned_upper_ident/' STORED AS PARQUET PARTITIONED BY (COL2);
