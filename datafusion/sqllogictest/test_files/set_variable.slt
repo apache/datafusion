@@ -60,31 +60,31 @@ statement ok
 set datafusion.catalog.information_schema = true
 
 statement ok
-SET datafusion.execution.coalesce_batches to true
+SET datafusion.execution.collect_statistics to true
 
 query TT
-SHOW datafusion.execution.coalesce_batches
+SHOW datafusion.execution.collect_statistics
 ----
-datafusion.execution.coalesce_batches true
+datafusion.execution.collect_statistics true
 
 statement ok
-SET datafusion.execution.coalesce_batches to 'false'
+SET datafusion.execution.collect_statistics to 'false'
 
 query TT
-SHOW datafusion.execution.coalesce_batches
+SHOW datafusion.execution.collect_statistics
 ----
-datafusion.execution.coalesce_batches false
+datafusion.execution.collect_statistics false
 
 # set bool variable bad value
 
 statement ok
 set datafusion.catalog.information_schema = true
 
-statement error DataFusion error: Error setting config datafusion\.execution\.coalesce_batches\ncaused by\nError parsing '1' as bool
-SET datafusion.execution.coalesce_batches to 1
+statement error DataFusion error: Error setting config datafusion\.execution\.collect_statistics\ncaused by\nError parsing '1' as bool
+SET datafusion.execution.collect_statistics to 1
 
-statement error DataFusion error: Error setting config datafusion\.execution\.coalesce_batches\ncaused by\nError parsing 'abc' as bool
-SET datafusion.execution.coalesce_batches to abc
+statement error DataFusion error: Error setting config datafusion\.execution\.collect_statistics\ncaused by\nError parsing 'abc' as bool
+SET datafusion.execution.collect_statistics to abc
 
 # set u64 variable
 statement ok
@@ -1019,4 +1019,4 @@ statement ok
 RESET datafusion.catalog.information_schema
 
 statement ok
-RESET datafusion.execution.coalesce_batches
+RESET datafusion.execution.collect_statistics

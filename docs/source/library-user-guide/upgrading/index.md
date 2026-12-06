@@ -25,6 +25,11 @@ To coalesce batches in your own operator, use [`LimitedBatchCoalescer`] or
 arrow's [`BatchCoalescer`]. Serialized physical plans that contain a
 `CoalesceBatchesExecNode` no longer decode.
 
+The `datafusion.execution.coalesce_batches` configuration option, along with
+`SessionConfig::with_coalesce_batches` and `SessionConfig::coalesce_batches`,
+is now deprecated. The option has had no effect since the optimizer rule that
+read it was removed in 53.0.0. Remove any setting of it from your configuration.
+
 [`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
 [`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
 

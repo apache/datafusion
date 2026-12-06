@@ -528,8 +528,6 @@ impl SortFuzzerTestGenerator {
         let config = SessionConfig::new()
             .with_target_partitions(num_partitions)
             .with_batch_size(init_state.approx_batch_num_rows / 2)
-            // Keep small input batches separate when comparing the two sort paths.
-            .with_coalesce_batches(sort_in_place_threshold_override.is_none())
             .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes)
             .with_sort_in_place_threshold_bytes(sort_in_place_threshold_bytes);
 

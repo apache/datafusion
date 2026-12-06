@@ -1043,9 +1043,6 @@ impl ExecutionPlanVisitor for PgJsonExecutionPlanVisitor<'_> {
 /// The rendered output looks like this:
 /// ```text
 /// ┌───────────────────────────┐
-/// │    CoalesceBatchesExec    │
-/// └─────────────┬─────────────┘
-/// ┌─────────────┴─────────────┐
 /// │        HashJoinExec       ├──────────────┐
 /// └─────────────┬─────────────┘              │
 /// ┌─────────────┴─────────────┐┌─────────────┴─────────────┐

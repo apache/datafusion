@@ -459,6 +459,10 @@ impl SessionConfig {
     /// Set [`coalesce_batches`]
     ///
     /// [`coalesce_batches`]: datafusion_common::config::ExecutionOptions::coalesce_batches
+    #[deprecated(
+        since = "57.0.0",
+        note = "This option is ignored. Operators coalesce their own output"
+    )]
     pub fn with_coalesce_batches(mut self, enabled: bool) -> Self {
         self.options_mut().execution.coalesce_batches = enabled;
         self
@@ -467,6 +471,10 @@ impl SessionConfig {
     /// Get [`coalesce_batches`]
     ///
     /// [`coalesce_batches`]: datafusion_common::config::ExecutionOptions::coalesce_batches
+    #[deprecated(
+        since = "57.0.0",
+        note = "This option is ignored. Operators coalesce their own output"
+    )]
     pub fn coalesce_batches(&self) -> bool {
         self.options.execution.coalesce_batches
     }
