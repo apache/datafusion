@@ -188,9 +188,7 @@ impl ExprSimplifier {
         &self,
         mut expr: Expr,
     ) -> Result<(Transformed<Expr>, u32)> {
-        if self.guarantees.is_empty()
-            && matches!(expr, Expr::Column(_) | Expr::Literal(_, _))
-        {
+        if self.guarantees.is_empty() && is_trivially_simplified(&expr) {
             return Ok((Transformed::no(expr), 1));
         }
 

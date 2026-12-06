@@ -214,6 +214,17 @@ pub fn is_lit(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(_, _))
 }
 
+/// Returns true if `expr` is already simplified when no column guarantees
+/// apply.
+///
+/// Canonicalization, constant evaluation, algebraic simplification, and
+/// IN-list shortening never rewrite a bare [`Expr::Column`] or
+/// [`Expr::Literal`], so callers can skip schema building,
+/// [`super::ExprSimplifier`] setup, and tree rewrites for them.
+pub(super) fn is_trivially_simplified(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(_) | Expr::Literal(_, _))
+}
+
 /// Checks if `eq_expr` is `A = L1` and `ne_expr` is `A != L2` where L1 != L2.
 /// This pattern can be simplified to just `A = L1` since if A equals L1
 /// and L1 is different from L2, then A is automatically not equal to L2.

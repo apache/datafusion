@@ -16,6 +16,7 @@ use datafusion_expr::utils::{
 };
 
 use super::ExprSimplifier;
+use super::utils::is_trivially_simplified;
 use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::linear_aggregates::rewrite_multiple_linear_aggregates;
 use crate::utils::{NamePreserver, merge_into_schema};
@@ -62,7 +63,7 @@ impl SimplifyExpressions {
     ) -> Result<Transformed<LogicalPlan>> {
         let mut has_simplifiable_expr = false;
         plan.apply_expressions(|expr| {
-            if !matches!(expr, Expr::Column(_) | Expr::Literal(_, _)) {
+            if !is_trivially_simplified(expr) {
                 has_simplifiable_expr = true;
                 Ok(TreeNodeRecursion::Stop)
             } else {
@@ -125,7 +126,7 @@ impl SimplifyExpressions {
         // Preserve expression names to avoid changing the schema of the plan.
         let name_preserver = NamePreserver::new(&plan);
         let mut rewrite_expr = |expr: Expr| {
-            if matches!(expr, Expr::Column(_) | Expr::Literal(_, _)) {
+            if is_trivially_simplified(&expr) {
                 return Ok(Transformed::no(expr));
             }
             let name = name_preserver.save(&expr);
