@@ -833,8 +833,8 @@ sql_results_file() {
 #
 # The results go to ${RESULTS_DIR}/<results name>.json. Pass suite options as
 # flags, not environment variables, so that they show in the trace and do not
-# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP,
-# SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
+# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP
+# (unless the caller passes --subgroup), SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
 # ITERATIONS defaults to 5, the count dfbench used, unless MAX_TIME is set.
 run_benchmark_runner() {
     local results_file="${RESULTS_DIR}/$1.json"
@@ -843,7 +843,15 @@ run_benchmark_runner() {
     if [ -n "${QUERY}" ]; then
         args+=(--query "${QUERY}")
     fi
-    if [ -n "${BENCH_SUBGROUP}" ]; then
+    # A subgroup the caller passes wins over BENCH_SUBGROUP, because clap
+    # rejects a repeated --subgroup.
+    local arg caller_subgroup=false
+    for arg in "$@"; do
+        case "${arg}" in
+            --subgroup|--subgroup=*) caller_subgroup=true ;;
+        esac
+    done
+    if [ -n "${BENCH_SUBGROUP}" ] && [ "${caller_subgroup}" = false ]; then
         args+=(--subgroup "${BENCH_SUBGROUP}")
     fi
     if [ "${SIMULATE_LATENCY}" = "true" ]; then
