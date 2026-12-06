@@ -9100,7 +9100,8 @@ mod tests {
 
         let num_rows = 4000;
         let values = (0..num_rows).collect::<Vec<i32>>();
-        let batches = (0..4)
+        // Keep the inputs larger than the temporary index-build scratch.
+        let batches = (0..5)
             .map(|_| build_table_i32(("a1", &values), ("b1", &values), ("c1", &values)))
             .collect::<Vec<_>>();
         let inputs: usize = batches.iter().map(get_record_batch_memory_size).sum();
@@ -9144,7 +9145,14 @@ mod tests {
                         .with_session_config(config)
                         .with_runtime(runtime),
                 );
-                common::collect(join.execute(0, task_ctx)?).await
+                common::collect(join.execute(0, task_ctx)?).await?;
+                Result::<usize>::Ok(
+                    join.metrics()
+                        .unwrap()
+                        .sum_by_name("build_mem_used")
+                        .unwrap()
+                        .as_usize(),
+                )
             }
         };
 
@@ -9153,9 +9161,11 @@ mod tests {
         let recording = Arc::new(PeakRecordingPool::new(Arc::new(
             UnboundedMemoryPool::default(),
         )));
-        run(Arc::clone(&recording) as _).await?;
+        let build_mem_used = run(Arc::clone(&recording) as _).await?;
         let peak = recording.peak_reserved();
         assert!(peak >= inputs * 2);
+        // The input batches must be released before reserving the index.
+        assert!(peak < inputs + build_mem_used);
         assert_eq!(recording.reserved(), 0);
 
         for (limit, fits) in [(peak - 1, false), (peak, true)] {
