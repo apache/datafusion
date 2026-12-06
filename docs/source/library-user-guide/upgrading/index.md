@@ -14,7 +14,7 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
-### `CoalesceBatchesExec` has been removed
+### `CoalesceBatchesExec` and the `coalesce_batches` option have been removed
 
 `CoalesceBatchesExec`, deprecated since 52.0.0, and its protobuf message
 `CoalesceBatchesExecNode` have been removed. DataFusion has not added this
@@ -27,8 +27,9 @@ arrow's [`BatchCoalescer`]. Serialized physical plans that contain a
 
 The `datafusion.execution.coalesce_batches` configuration option, along with
 `SessionConfig::with_coalesce_batches` and `SessionConfig::coalesce_batches`,
-is now deprecated. The option has had no effect since the optimizer rule that
-read it was removed in 53.0.0. Remove any setting of it from your configuration.
+has also been removed. The option has had no effect since the optimizer rule
+that read it was removed in 53.0.0. Remove any setting of it from your
+configuration: setting it is now an error.
 
 [`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
 [`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html

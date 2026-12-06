@@ -875,10 +875,6 @@ config_namespace! {
         /// Support for build_side.num_rows() >= u32::MAX will be added in the future.
         pub perfect_hash_join_min_key_density: f64, default = 0.15
 
-        /// Deprecated: this option is ignored and will be removed in the future.
-        /// Operators coalesce their own output into batches of `batch_size` rows.
-        pub coalesce_batches: bool, warn = "`coalesce_batches` is deprecated and ignored", default = true
-
         /// Should DataFusion collect statistics when first creating a table.
         /// Has no effect after the table is created. Defaults to true.
         pub collect_statistics: bool, default = true
