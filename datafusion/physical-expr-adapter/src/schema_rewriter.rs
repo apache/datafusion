@@ -277,8 +277,9 @@ impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
 pub struct DefaultPhysicalExprAdapter {
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
-    /// When the schemas match, no column needs a cast or a null fill, so the
-    /// rewrite only remaps column indices.
+    /// Cached check of whether the logical and physical file schemas are
+    /// equal. When they are, no column needs a cast or a null fill, so
+    /// `rewrite` only remaps column indices.
     schemas_match: bool,
 }
 

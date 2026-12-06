@@ -1155,8 +1155,9 @@ impl MetadataLoadedParquetOpen {
             )?;
         }
 
-        // Adapt the projection & filter predicate to the physical file schema.
-        // This evaluates missing columns and inserts any necessary casts.
+        // Run the `PhysicalExprAdapter` on the projection & filter predicate.
+        // The default adapter evaluates missing columns and inserts any
+        // necessary casts. A custom adapter may rewrite expressions further.
         // After rewriting to the file schema, further simplifications may be possible.
         // For example, if `'a' = col_that_is_missing` becomes `'a' = NULL` that can then be simplified to `FALSE`
         // and we can avoid doing any more work on the file (bloom filters, loading the page index, etc.).
@@ -1184,9 +1185,8 @@ impl MetadataLoadedParquetOpen {
                     Arc::clone(&physical_file_schema),
                 )
             };
-        // The adapter always runs: a custom adapter may rewrite expressions
-        // even when the schemas match. The default adapter returns its input
-        // unchanged in that case, so the projection skips the simplifier.
+        // Always run the adapter, as a custom adapter may rewrite expressions
+        // even when the schemas match.
         let rewriter = prepared.expr_adapter_factory.create(
             Arc::clone(&logical_for_rewrite),
             Arc::clone(&physical_for_rewrite),
