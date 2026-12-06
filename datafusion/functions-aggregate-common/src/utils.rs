@@ -144,11 +144,10 @@ impl<T: DecimalType> DecimalAverager<T> {
     #[inline(always)]
     pub fn avg(&self, sum: T::Native, count: T::Native) -> Result<T::Native> {
         if let Ok(value) = sum.mul_checked(self.target_mul.div_wrapping(self.sum_mul)) {
-            // Round half away from zero, as MySQL and PostgreSQL do, rather
-            // than truncate. `count` is positive and the remainder is smaller
-            // in magnitude, so none of this can overflow.
-            let quotient = value.div_wrapping(count);
-            let remainder = value.mod_wrapping(count);
+            // The remainder is smaller in magnitude than `count`, so none of this
+            // can overflow.
+            debug_assert!(count.is_gt(T::Native::ZERO));
+            let (quotient, remainder) = value.div_rem_wrapping(count);
             let remainder = if remainder.is_lt(T::Native::ZERO) {
                 remainder.neg_wrapping()
             } else {
@@ -272,7 +271,7 @@ impl<T: ArrowPrimitiveType> GenericDistinctBuffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{Decimal128Type, Decimal256Type, i256};
+    use arrow::datatypes::{Decimal64Type, Decimal128Type, Decimal256Type, i256};
 
     #[test]
     fn decimal_averager_rounds_half_away_from_zero() -> Result<()> {
@@ -304,6 +303,10 @@ mod tests {
         let avg = |sum| averager.avg(i256::from_i128(sum), i256::from_i128(3));
         assert_eq!(avg(500)?, i256::from_i128(1_666_667));
         assert_eq!(avg(-500)?, i256::from_i128(-1_666_667));
+
+        let averager = DecimalAverager::<Decimal64Type>::try_new(2, 16, 6)?;
+        assert_eq!(averager.avg(500, 3)?, 1_666_667);
+        assert_eq!(averager.avg(-500, 3)?, -1_666_667);
 
         Ok(())
     }
