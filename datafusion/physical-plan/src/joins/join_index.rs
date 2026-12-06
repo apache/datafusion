@@ -176,7 +176,7 @@ mod tests {
     use arrow::compute::cast;
     use arrow::datatypes::DataType;
     use datafusion_execution::memory_pool::{
-        MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        MemoryConsumer, MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
     };
     use rstest::rstest;
 
@@ -354,6 +354,48 @@ mod tests {
 
         let result = index.lookup(case.probe_keys)?;
         case.check(result, null_equality);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::integer(DataType::Int32, None)]
+    #[case::general(DataType::Utf8, None)]
+    #[case::dense(DataType::Int32, Some((10, 13)))]
+    fn build_hash_scratch_is_reserved(
+        #[case] data_type: DataType,
+        #[case] dense_range: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let keys = [cast(&Int32Array::from(vec![10, 11, 12, 13]), &data_type)?];
+        let build = |hash_chunk_size| -> Result<(usize, usize)> {
+            let recording = Arc::new(PeakRecordingPool::new(Arc::new(
+                UnboundedMemoryPool::default(),
+            )));
+            let pool = Arc::clone(&recording) as Arc<dyn MemoryPool>;
+            let reservation = MemoryConsumer::new("join index test").register(&pool);
+            let index = JoinIndexMap::try_new(
+                &keys,
+                &RandomState::default(),
+                NullEquality::NullEqualsNothing,
+                dense_range,
+                hash_chunk_size,
+                &reservation,
+            )?;
+            let sizes = (recording.peak_reserved(), reservation.size());
+            drop(index);
+            drop(reservation);
+            assert_eq!(pool.reserved(), 0);
+            Ok(sizes)
+        };
+
+        let (peak, retained) = build(1)?;
+        for (chunk_size, extra_hashes) in [(0, 0), (2, 1), (4, 3), (8, 3)] {
+            let extra_bytes = if dense_range.is_some() {
+                0
+            } else {
+                extra_hashes * size_of::<u64>()
+            };
+            assert_eq!(build(chunk_size)?, (peak + extra_bytes, retained));
+        }
         Ok(())
     }
 

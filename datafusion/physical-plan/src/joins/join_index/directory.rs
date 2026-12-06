@@ -69,8 +69,15 @@ impl IndexWidth {
         };
         let num_rows = first.len();
         let scratch = reservation.new_empty();
-        // Build validity masks scale with the full build input.
-        scratch.try_grow(num_rows.div_ceil(8) * (keys.len() + 1))?;
+        let hash_rows = if dense_range.is_none() {
+            hash_chunk_size.max(1).min(num_rows)
+        } else {
+            0
+        };
+        // Shared dictionaries can make the hash chunk span the full build input.
+        scratch.try_grow(
+            num_rows.div_ceil(8) * (keys.len() + 1) + hash_rows * size_of::<u64>(),
+        )?;
         let before = reservation.size();
         let result = if !force_u64 && u32::try_from(num_rows).is_ok() {
             JoinHashIndex::<u32>::build(
