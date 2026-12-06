@@ -14,11 +14,14 @@ use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::decoder_projection::DecoderProjection;
-use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
+use crate::metrics::{
+    ByteProgress, ReadAheadMetrics, RowFilterSkippedFullyMatchedMetric,
+};
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
-    DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
-    RowFilterContext, RowGroupPruner, RowGroupReverser,
+    DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, ReadAhead,
+    ReadAheadMemory, ReaderFactory, RgPlanEntry, RowFilterContext, RowGroupPruner,
+    RowGroupReverser,
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
@@ -75,6 +78,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
+use parquet::arrow::push_decoder::RequestGranularity;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
 
@@ -295,12 +299,16 @@ pub(super) struct ParquetMorselizer {
     /// How row groups are assigned to the byte ranges of a split file. Sourced
     /// from `datafusion.execution.parquet.row_group_range_assignment`.
     pub row_group_range_assignment: RowGroupRangeAssignment,
+    /// Read-ahead window in bytes. If set, decode a batch at a time. Sourced
+    /// from `datafusion.execution.parquet.read_ahead_bytes`.
+    pub read_ahead_bytes: Option<u64>,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Whether to also reverse the rows of each row group, making a reversed
     /// scan exactly ordered. Buffers one decoded row group at a time.
     pub reverse_rows: bool,
-    /// Pool charged for the row group a `reverse_rows` scan buffers.
+    /// Pool charged for the row group a `reverse_rows` scan buffers, and for
+    /// read-ahead buffers.
     pub memory_pool: Option<Arc<dyn MemoryPool>>,
     /// Optional sort order used to reorder row groups by their min/max statistics.
     pub sort_order_for_reorder: Option<LexOrdering>,
@@ -491,6 +499,7 @@ struct PreparedParquetOpen {
     max_in_list_size: usize,
     enable_rle_to_dictionary: bool,
     row_group_range_assignment: RowGroupRangeAssignment,
+    read_ahead_bytes: Option<u64>,
     reverse_row_groups: bool,
     reverse_rows: bool,
     memory_pool: Option<Arc<dyn MemoryPool>>,
@@ -644,7 +653,24 @@ impl ParquetOpenState {
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
-                if prepared_row_groups.should_load_page_index()? {
+                // A batch-granular scan fetches pages when an offset index
+                // exists, so also load it when a row group is larger than the
+                // read-ahead window.
+                let loaded = &prepared_row_groups.prepared.loaded;
+                let fetches_pages = match loaded.prepared.read_ahead_bytes {
+                    Some(window)
+                        if loaded.prepared.enable_page_index
+                            && !loaded.prepared.reverse_rows =>
+                    {
+                        let metadata = loaded.reader_metadata.metadata();
+                        prepared_row_groups
+                            .row_groups
+                            .row_group_indexes()
+                            .any(|idx| row_group_bytes(metadata.row_group(idx)) > window)
+                    }
+                    _ => false,
+                };
+                if fetches_pages || prepared_row_groups.should_load_page_index()? {
                     Ok(ParquetOpenState::LoadPageIndex(
                         prepared_row_groups.load_page_index().boxed(),
                     ))
@@ -1000,6 +1026,7 @@ impl ParquetMorselizer {
             max_in_list_size: self.max_in_list_size,
             enable_rle_to_dictionary: self.enable_rle_to_dictionary,
             row_group_range_assignment: self.row_group_range_assignment,
+            read_ahead_bytes: self.read_ahead_bytes,
             reverse_row_groups: self.reverse_row_groups,
             reverse_rows: self.reverse_rows,
             memory_pool: self.memory_pool.clone(),
@@ -1734,6 +1761,8 @@ impl RowGroupsPrunedParquetOpen {
             None => DecoderReadPlans::try_new(&prepared, &reader_metadata)?,
         };
 
+        let read_ahead_bytes = prepared.read_ahead_bytes;
+
         // Lazily-registered suppression counter shared by the open-time first-RG
         // skip below and the stream's per-RG toggle (registered on first use so
         // scans that never suppress don't carry a zero-valued counter).
@@ -1743,6 +1772,12 @@ impl RowGroupsPrunedParquetOpen {
                 prepared.partition_index,
                 &prepared.file_name,
             );
+        // With read-ahead the decoder requests the pages of one batch at a
+        // time, so a batch of very large rows ends at a byte limit. A
+        // `reverse_rows` scan decodes a row group at a time.
+        let max_batch_page_bytes = read_ahead_bytes
+            .filter(|_| !prepared.reverse_rows)
+            .map(crate::read_ahead::max_batch_page_bytes);
         let InitialDecoderState {
             decoder,
             rg_plan,
@@ -1760,6 +1795,7 @@ impl RowGroupsPrunedParquetOpen {
             let decoder_config = DecoderBuilderConfig {
                 projection_mask: decoder_projection.projection_mask(),
                 batch_size: prepared.batch_size,
+                max_batch_page_bytes,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
                 decoder_limit: decode_order_limit,
@@ -1825,6 +1861,12 @@ impl RowGroupsPrunedParquetOpen {
                             .with_max_predicate_cache_size(max_predicate_cache_size);
                     }
                 }
+            }
+
+            // A `reverse_rows` scan buffers a full row group before it
+            // returns a row, so it decodes a row group at a time.
+            if read_ahead_bytes.is_some() && !prepared.reverse_rows {
+                builder = builder.with_request_granularity(RequestGranularity::Batch);
             }
 
             InitialDecoderState {
@@ -1897,11 +1939,59 @@ impl RowGroupsPrunedParquetOpen {
             .file_metrics
             .row_groups_pruned_dynamic_filter
             .clone();
+        // Read-ahead does all fetches of the scan with its own readers, so
+        // it takes the opener's reader. Each further reader comes from the
+        // factory, with the call the opener makes.
+        let (reader, read_ahead) = match read_ahead_bytes {
+            Some(window) => {
+                let factory = Arc::clone(&prepared.parquet_file_reader_factory);
+                let partition_index = prepared.partition_index;
+                let file = prepared.partitioned_file.clone();
+                let metadata_size_hint = prepared.metadata_size_hint;
+                let reader_metrics = prepared.metrics.clone();
+                let new_reader: ReaderFactory = Box::new(move || {
+                    let reader: Box<dyn AsyncFileReader> = factory.create_reader(
+                        partition_index,
+                        file.clone(),
+                        metadata_size_hint,
+                        &reader_metrics,
+                    )?;
+                    Ok(reader)
+                });
+                let metadata = reader_metadata.metadata();
+                let leaves = PushDecoderStreamState::read_ahead_leaves(
+                    decoder_projection.projection_mask(),
+                    metadata.file_metadata().schema_descr().num_columns(),
+                    prepared.reverse_rows,
+                    row_filter_context.as_ref().filter(|_| filter_installed),
+                );
+                let read_ahead = ReadAhead::new(
+                    window,
+                    decoder.scan_plan(),
+                    metadata,
+                    leaves,
+                    prepared.async_file_reader,
+                    new_reader,
+                    ReadAheadMemory::new(
+                        prepared.memory_pool.clone(),
+                        prepared.partition_index,
+                    ),
+                    ReadAheadMetrics::new(
+                        &prepared.metrics,
+                        prepared.partition_index,
+                        &prepared.file_name,
+                    ),
+                    prepared.batch_size,
+                );
+                (None, Some(read_ahead))
+            }
+            None => (Some(prepared.async_file_reader), None),
+        };
         let stream = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
             rg_plan,
-            reader: prepared.async_file_reader,
+            reader,
             decoder_projection,
             arrow_reader_metrics,
             predicate_cache_inner_records,
@@ -1923,6 +2013,7 @@ impl RowGroupsPrunedParquetOpen {
                 });
                 RowGroupReverser::new(prepared.limit, reservation)
             }),
+            read_ahead,
         }
         .into_stream();
 
@@ -2259,6 +2350,7 @@ mod test {
         max_in_list_size: usize,
         enable_rle_to_dictionary: bool,
         row_group_range_assignment: RowGroupRangeAssignment,
+        read_ahead_bytes: Option<u64>,
         reverse_row_groups: bool,
         reverse_rows: bool,
         memory_pool: Option<Arc<dyn MemoryPool>>,
@@ -2481,6 +2573,7 @@ mod test {
                 max_in_list_size: MAX_IN_LIST_SIZE,
                 enable_rle_to_dictionary: false,
                 row_group_range_assignment: RowGroupRangeAssignment::default(),
+                read_ahead_bytes: None,
                 reverse_row_groups: false,
                 reverse_rows: false,
                 memory_pool: None,
@@ -2578,6 +2671,12 @@ mod test {
             factory: Arc<dyn ParquetFileReaderFactory>,
         ) -> Self {
             self.parquet_file_reader_factory = Some(factory);
+            self
+        }
+
+        /// Set the read-ahead window (`read_ahead_bytes`).
+        fn with_read_ahead_bytes(mut self, bytes: u64) -> Self {
+            self.read_ahead_bytes = Some(bytes);
             self
         }
 
@@ -2707,6 +2806,7 @@ mod test {
                 max_in_list_size: self.max_in_list_size,
                 enable_rle_to_dictionary: self.enable_rle_to_dictionary,
                 row_group_range_assignment: self.row_group_range_assignment,
+                read_ahead_bytes: self.read_ahead_bytes,
                 reverse_row_groups: self.reverse_row_groups,
                 reverse_rows: self.reverse_rows,
                 memory_pool: self.memory_pool.clone(),
@@ -6443,5 +6543,579 @@ mod test {
             batches[0].schema().field(0).data_type(),
             &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary))
         );
+    }
+
+    /// Read-ahead (`read_ahead_bytes`) and its accounting in the memory pool.
+    mod read_ahead {
+        use super::*;
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+
+        use arrow::array::Int64Array;
+        use arrow::compute::concat_batches;
+        use datafusion_execution::memory_pool::{
+            GreedyMemoryPool, MemoryPool, PeakRecordingPool,
+        };
+        use futures::FutureExt;
+        use futures::future::BoxFuture;
+        use parquet::arrow::arrow_reader::ArrowReaderOptions;
+        use parquet::arrow::async_reader::AsyncFileReader;
+
+        const WINDOW: u64 = 1024 * 1024;
+        const ROWS: i64 = 400_000;
+
+        /// Records the range of every data fetch of the readers it creates.
+        #[derive(Debug)]
+        struct RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory,
+            fetches: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        struct RecordingReader {
+            inner: Box<dyn AsyncFileReader + Send>,
+            fetches: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        impl ParquetFileReaderFactory for RecordingReaderFactory {
+            fn create_reader(
+                &self,
+                partition_index: usize,
+                partitioned_file: PartitionedFile,
+                metadata_size_hint: Option<usize>,
+                metrics: &ExecutionPlanMetricsSet,
+            ) -> Result<Box<dyn AsyncFileReader + Send>> {
+                Ok(Box::new(RecordingReader {
+                    inner: self.inner.create_reader(
+                        partition_index,
+                        partitioned_file,
+                        metadata_size_hint,
+                        metrics,
+                    )?,
+                    fetches: Arc::clone(&self.fetches),
+                }))
+            }
+        }
+
+        impl AsyncFileReader for RecordingReader {
+            fn get_bytes(
+                &mut self,
+                range: Range<u64>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+                self.fetches.lock().unwrap().push(range.clone());
+                // An in-memory store returns slices of the file, which it
+                // holds too. A remote store returns data that the caller
+                // owns alone, and read-ahead releases the charge of such
+                // data when the decoder drops it.
+                let fetch = self.inner.get_bytes(range);
+                async move { Ok(Bytes::copy_from_slice(&fetch.await?)) }.boxed()
+            }
+
+            fn get_byte_ranges(
+                &mut self,
+                ranges: Vec<Range<u64>>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+                self.fetches.lock().unwrap().extend(ranges.iter().cloned());
+                self.inner.get_byte_ranges(ranges)
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                options: Option<&'a ArrowReaderOptions>,
+            ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>>
+            {
+                self.inner.get_metadata(options)
+            }
+        }
+
+        /// A file of several MB: `a` is `0..ROWS`, `b` does not compress.
+        /// Ten row groups of several pages each.
+        async fn write_file(store: &Arc<dyn ObjectStore>) -> (SchemaRef, usize) {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, false),
+            ]));
+            let a: Vec<i64> = (0..ROWS).collect();
+            let b: Vec<i64> = a
+                .iter()
+                .map(|v| v.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(a)), Arc::new(Int64Array::from(b))],
+            )
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_max_row_group_row_count(Some(ROWS as usize / 10))
+                .set_data_page_row_count_limit(4096)
+                .set_write_batch_size(4096)
+                .build();
+            let len = write_parquet_batches(
+                Arc::clone(store),
+                "read_ahead.parquet",
+                vec![batch],
+                Some(props),
+            )
+            .await;
+            (schema, len)
+        }
+
+        struct Scan {
+            /// The metrics of the scan.
+            metrics: ExecutionPlanMetricsSet,
+            batches: Vec<RecordBatch>,
+            /// The range of each data fetch.
+            fetches: Vec<Range<u64>>,
+            /// `pool.reserved()` after each batch.
+            reserved: Vec<usize>,
+        }
+
+        /// Scan the file, with read-ahead if `pool` is set.
+        async fn scan(
+            pool: Option<Arc<dyn MemoryPool>>,
+            predicate: Option<Arc<dyn PhysicalExpr>>,
+        ) -> Scan {
+            scan_rows(pool, predicate, false, WINDOW).await
+        }
+
+        /// [`scan`], with each row group's rows in reverse order if
+        /// `reverse_rows`, and a read-ahead window of `window` bytes.
+        async fn scan_rows(
+            pool: Option<Arc<dyn MemoryPool>>,
+            predicate: Option<Arc<dyn PhysicalExpr>>,
+            reverse_rows: bool,
+            window: u64,
+        ) -> Scan {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, len) = write_file(&store).await;
+            let fetches = Arc::new(Mutex::new(vec![]));
+            let factory = RecordingReaderFactory {
+                inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                fetches: Arc::clone(&fetches),
+            };
+            let metrics = ExecutionPlanMetricsSet::new();
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_metrics(metrics.clone())
+                .with_parquet_file_reader_factory(Arc::new(factory))
+                .with_reverse_rows(reverse_rows);
+            if let Some(predicate) = predicate {
+                builder = builder
+                    .with_predicate(predicate)
+                    .with_pushdown_filters(true);
+            }
+            if let Some(pool) = &pool {
+                builder = builder
+                    .with_read_ahead_bytes(window)
+                    .with_memory_pool(Arc::clone(pool));
+            }
+            let morselizer = builder.build();
+            let file = PartitionedFile::new("read_ahead.parquet".to_string(), len as u64);
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let mut batches = vec![];
+            let mut reserved = vec![];
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.unwrap());
+                reserved.extend(pool.as_ref().map(|p| p.reserved()));
+            }
+            drop(stream);
+            drop(morselizer);
+            if let Some(pool) = &pool {
+                assert_eq!(pool.reserved(), 0, "the stream returns all it reserved");
+            }
+            let fetches = fetches.lock().unwrap().clone();
+            Scan {
+                metrics,
+                batches,
+                fetches,
+                reserved,
+            }
+        }
+
+        /// The bytes of `fetches`.
+        fn total(fetches: &[Range<u64>]) -> u64 {
+            fetches.iter().map(|range| range.end - range.start).sum()
+        }
+
+        /// The column chunks of `b` in the file of [`write_file`].
+        async fn chunks_of_b() -> Vec<Range<u64>> {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            write_file(&store).await;
+            let path = Path::from("read_ahead.parquet");
+            let file = store.get(&path).await.unwrap().bytes().await.unwrap();
+            let metadata = ArrowReaderMetadata::load(&file, Default::default()).unwrap();
+            metadata
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|row_group| {
+                    let (start, len) = row_group.column(1).byte_range();
+                    start..start + len
+                })
+                .collect()
+        }
+
+        fn concat(batches: &[RecordBatch]) -> RecordBatch {
+            concat_batches(&batches[0].schema(), batches).unwrap()
+        }
+
+        fn a_lt(value: i64) -> Arc<dyn PhysicalExpr> {
+            let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+            logical2physical(&col("a").lt(lit(value)), &schema)
+        }
+
+        /// A pool far smaller than the file cannot stop the scan: the bytes
+        /// the decoder needs are always granted.
+        #[tokio::test]
+        async fn small_pool_scan_is_correct_and_releases_all() {
+            let expected = scan(None, None).await;
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+            let actual = scan(Some(pool), None).await;
+            assert_eq!(concat(&actual.batches), concat(&expected.batches));
+            assert_eq!(concat(&actual.batches).num_rows(), ROWS as usize);
+        }
+
+        /// With room in the pool, the reservation follows what read-ahead
+        /// holds and stays within the window.
+        #[tokio::test]
+        async fn reservation_is_bounded_by_window() {
+            let recorder = Arc::new(PeakRecordingPool::new(Arc::new(
+                GreedyMemoryPool::new(1 << 30),
+            )));
+            let pool: Arc<dyn MemoryPool> = Arc::clone(&recorder) as _;
+            let expected = scan(None, None).await;
+            let actual = scan(Some(pool), None).await;
+            assert_eq!(concat(&actual.batches), concat(&expected.batches));
+            let peak = recorder.max_reserved() as u64;
+            assert!(actual.reserved.iter().any(|&r| r > 0));
+            assert!(peak <= WINDOW, "peak {peak}");
+        }
+
+        /// A filter that rejects every row: without read-ahead the scan never
+        /// reads `b`. Read-ahead fetches less than one window more. With a
+        /// pool that has no room, it fetches nothing more.
+        #[tokio::test]
+        async fn pages_a_filter_makes_unnecessary_are_not_read_ahead() {
+            let bytes = |scan: &Scan| total(&scan.fetches);
+            let baseline = scan(None, Some(a_lt(-1))).await;
+            assert_eq!(
+                baseline.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                0
+            );
+
+            let unbounded: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let ahead = scan(Some(unbounded), Some(a_lt(-1))).await;
+            let full: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+            let required_only = scan(Some(full), Some(a_lt(-1))).await;
+            assert!(bytes(&ahead) <= bytes(&baseline) + WINDOW);
+            assert_eq!(bytes(&required_only), bytes(&baseline));
+
+            // A filter that passes every row: read-ahead fetches `b` too,
+            // and the decoder asks only for the first pages.
+            let unbounded: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let all = scan(Some(unbounded), Some(a_lt(ROWS))).await;
+            assert_eq!(concat(&all.batches).num_rows(), ROWS as usize);
+            let ahead = metric(&all, "read_ahead_bytes_fetched").unwrap() as u64;
+            assert!(ahead > 3 * WINDOW, "{ahead}");
+            assert!(bytes(&all) - ahead < WINDOW / 3, "{}", bytes(&all) - ahead);
+        }
+
+        /// A file of one Binary column `a` and one row group. Row `i` has
+        /// `len(i)` bytes that do not compress. A page ends after 1024 rows,
+        /// or after the row that makes it larger than 16 KiB.
+        async fn write_binary_file(
+            store: &Arc<dyn ObjectStore>,
+            rows: usize,
+            len: impl Fn(usize) -> usize,
+        ) -> (SchemaRef, RecordBatch, usize) {
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("a", DataType::Binary, false)]));
+            let mut state = 1u64;
+            let values: Vec<Vec<u8>> = (0..rows)
+                .map(|row| {
+                    (0..len(row))
+                        .map(|_| {
+                            state =
+                                state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            (state >> 56) as u8
+                        })
+                        .collect()
+                })
+                .collect();
+            let array = arrow::array::BinaryArray::from_iter_values(values.iter());
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_data_page_row_count_limit(1024)
+                .set_data_page_size_limit(16 * 1024)
+                .set_write_batch_size(1)
+                .build();
+            let len = write_parquet_batches(
+                Arc::clone(store),
+                "binary.parquet",
+                vec![batch.clone()],
+                Some(props),
+            )
+            .await;
+            (schema, batch, len)
+        }
+
+        /// Scan the file of [`write_binary_file`] with a read-ahead window
+        /// of [`WINDOW`] and batches of `batch_size` rows. Returns the
+        /// batches and the peak of the reservation.
+        async fn scan_binary_file(
+            store: &Arc<dyn ObjectStore>,
+            schema: &SchemaRef,
+            len: usize,
+            batch_size: usize,
+        ) -> (Vec<RecordBatch>, u64) {
+            let recorder = Arc::new(PeakRecordingPool::new(Arc::new(
+                GreedyMemoryPool::new(1 << 30),
+            )));
+            // This factory copies each fetch. An `InMemory` store returns
+            // slices of the file, which the scan cannot release.
+            let factory = RecordingReaderFactory {
+                inner: DefaultParquetFileReaderFactory::new(Arc::clone(store)),
+                fetches: Arc::new(Mutex::new(vec![])),
+            };
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(store))
+                .with_schema(Arc::clone(schema))
+                .with_projection_indices(&[0])
+                .with_parquet_file_reader_factory(Arc::new(factory))
+                .with_batch_size(batch_size)
+                .with_enable_page_index(true)
+                .with_read_ahead_bytes(WINDOW)
+                .with_memory_pool(Arc::clone(&recorder) as _)
+                .build();
+            let file = PartitionedFile::new("binary.parquet".to_string(), len as u64);
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let mut batches = vec![];
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.unwrap());
+            }
+            (batches, recorder.max_reserved() as u64)
+        }
+
+        /// The byte limit of a batch: half a part, and a part is a third of
+        /// the window.
+        const MAX_BATCH_PAGE_BYTES: u64 = WINDOW / 6;
+
+        /// The decoder needs the pages of a whole batch. If the rows are
+        /// large, a batch ends at the byte limit, so that the scan stays
+        /// within the window.
+        #[tokio::test]
+        async fn batch_has_fewer_rows_if_rows_are_large() {
+            assert_eq!(
+                crate::read_ahead::max_batch_page_bytes(WINDOW),
+                MAX_BATCH_PAGE_BYTES
+            );
+            assert_eq!(MAX_BATCH_PAGE_BYTES, 174_762);
+            const ROW: usize = 64 * 1024;
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            // 64 rows of 64 KiB, a page for each row
+            let (schema, batch, len) = write_binary_file(&store, 64, |_| ROW).await;
+            let (batches, peak) = scan_binary_file(&store, &schema, len, 1024).await;
+            assert_eq!(concat(&batches), batch);
+            // Two pages of 64 KiB fit in the limit of 170 KiB
+            let rows: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+            assert_eq!(rows, [2; 32]);
+            // The row group is 4 MiB, and the scan holds less than 1 MiB.
+            assert!(peak <= WINDOW, "peak {peak}");
+            assert!(peak > WINDOW / 2, "peak {peak}");
+        }
+
+        /// Only the batches that hold large rows have fewer rows. A limit
+        /// from the mean row size (4 KiB, so 42 rows for each batch) does
+        /// not keep the batch of the large rows within the limit, and makes
+        /// the other batches small.
+        #[tokio::test]
+        async fn only_batches_of_large_rows_have_fewer_rows() {
+            const LARGE: usize = 64 * 1024;
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            // 1024 rows of 100 bytes, but rows 500..532 have 64 KiB: 2 MiB
+            // of the 2.1 MiB of the file. 160 small rows fill a page.
+            let (schema, batch, len) = write_binary_file(&store, 1024, |row| match row {
+                500..532 => LARGE,
+                _ => 100,
+            })
+            .await;
+            let (batches, peak) = scan_binary_file(&store, &schema, len, 256).await;
+            assert_eq!(concat(&batches), batch);
+            let rows: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+            // | Batch | Rows | Ends because |
+            // |---|---|---|
+            // | 0 | 0..256 | 256 rows |
+            // | 1 | 256..502 | row 502 is the third large row |
+            // | 2 to 15 | 502..530, two rows each | two large rows |
+            // | 16 | 530..786 | 256 rows: two large rows and two small pages fit |
+            // | 17 | 786..1024 | end of the file |
+            let mut expected = vec![256, 246];
+            expected.extend([2; 14]);
+            expected.extend([256, 238]);
+            assert_eq!(rows, expected);
+            assert!(peak <= WINDOW, "peak {peak}");
+        }
+
+        /// The value of a metric of the scan, or `None` if the scan did not
+        /// register it.
+        fn metric(scan: &Scan, name: &str) -> Option<usize> {
+            scan.metrics
+                .clone_inner()
+                .sum_by_name(name)
+                .map(|value| value.as_usize())
+        }
+
+        /// `read_ahead_bytes_fetched` counts the bytes fetched before the
+        /// decoder asked for them. A scan without read-ahead registers
+        /// neither read-ahead metric.
+        #[tokio::test]
+        async fn metrics_report_the_bytes_fetched_ahead() {
+            let bytes = |scan: &Scan| total(&scan.fetches) as usize;
+            let baseline = scan(None, Some(a_lt(-1))).await;
+            assert_eq!(metric(&baseline, "read_ahead_bytes_fetched"), None);
+            assert_eq!(metric(&baseline, "read_ahead_wait_time"), None);
+
+            // The filter rejects every row, so the decoder never asks for
+            // `b`. All the bytes above the baseline were fetched ahead.
+            let unbounded: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let ahead = scan(Some(unbounded), Some(a_lt(-1))).await;
+            let fetched_ahead = metric(&ahead, "read_ahead_bytes_fetched").unwrap();
+            assert!(fetched_ahead >= bytes(&ahead) - bytes(&baseline));
+            assert!(fetched_ahead <= bytes(&ahead));
+            assert!(metric(&ahead, "read_ahead_wait_time").is_some());
+
+            // A pool with no room grants no speculative bytes.
+            let full: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+            let required_only = scan(Some(full), Some(a_lt(-1))).await;
+            assert_eq!(metric(&required_only, "read_ahead_bytes_fetched"), Some(0));
+        }
+
+        /// Before the filter has read a row, read-ahead cannot know whether
+        /// the scan reads `b`, which only the output reads. If the plan does
+        /// not fit in the window, read-ahead waits until the filter has read
+        /// its first window. A filter that rejects every row then fetches no
+        /// byte of `b`. If the plan fits, read-ahead fetches all of it with
+        /// the first request.
+        #[tokio::test]
+        async fn read_ahead_waits_for_the_first_filter_window() {
+            let b = chunks_of_b().await;
+            let overlaps = |scan: &Scan, chunk: &Range<u64>| {
+                scan.fetches
+                    .iter()
+                    .any(|fetch| fetch.start < chunk.end && chunk.start < fetch.end)
+            };
+            let pool = || Arc::new(GreedyMemoryPool::new(1 << 30)) as Arc<dyn MemoryPool>;
+
+            let scan = scan_rows(Some(pool()), Some(a_lt(-1)), false, WINDOW).await;
+            assert!(total(&scan.fetches) > 3 * WINDOW);
+            assert!(metric(&scan, "read_ahead_bytes_fetched").unwrap() as u64 > WINDOW);
+            assert!(!b.iter().any(|chunk| overlaps(&scan, chunk)));
+
+            let window = 64 * WINDOW;
+            let scan = scan_rows(Some(pool()), Some(a_lt(-1)), false, window).await;
+            assert!(b.iter().all(|chunk| {
+                scan.fetches
+                    .iter()
+                    .any(|fetch| fetch.start <= chunk.start && chunk.end <= fetch.end)
+            }));
+            assert_eq!(
+                metric(&scan, "read_ahead_bytes_fetched").unwrap() as u64,
+                total(&scan.fetches)
+            );
+        }
+
+        /// A `reverse_rows` scan decodes a row group at a time. Read-ahead
+        /// fetches the next row groups while it does, and the rows are the
+        /// same as without read-ahead.
+        #[tokio::test]
+        async fn reverse_rows_scan_reads_ahead() {
+            let expected = scan_rows(None, Some(a_lt(300_000)), true, WINDOW).await;
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let actual = scan_rows(Some(pool), Some(a_lt(300_000)), true, WINDOW).await;
+            let expected = concat(&expected.batches);
+            assert_eq!(expected.num_rows(), 300_000);
+            let first = expected
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0);
+            assert_eq!(first, 39_999, "row group 0, last row first");
+            assert_eq!(concat(&actual.batches), expected);
+            assert!(metric(&actual, "read_ahead_bytes_fetched").unwrap() > 0);
+        }
+
+        /// A filter toggled off for a fully matched row group and on again
+        /// for the next one: the rebuilt decoders release and then read the
+        /// filter column again. Read-ahead fetches it again, so the decoder
+        /// never fetches ranges on its own.
+        #[tokio::test]
+        async fn filter_toggle_refetches_released_ranges_ahead() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, false),
+            ]));
+            // `a >= 500` matches half of row groups 0 and 2, and all of 1.
+            let batches = [0, 10_000, 0].map(|base: i64| {
+                let a: Vec<i64> = (base..base + 1000).collect();
+                let b: Vec<i64> = a.iter().map(|v| v * 3).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(a)), Arc::new(Int64Array::from(b))],
+                )
+                .unwrap()
+            });
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1000))
+                .build();
+            let len = write_parquet_batches(
+                Arc::clone(&store),
+                "toggle.parquet",
+                batches.to_vec(),
+                Some(props),
+            )
+            .await;
+            let fetches = Arc::new(Mutex::new(vec![]));
+            let factory = RecordingReaderFactory {
+                inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                fetches: Arc::clone(&fetches),
+            };
+            let metrics = ExecutionPlanMetricsSet::new();
+            let predicate = logical2physical(&col("a").gt_eq(lit(500i64)), &schema);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[1])
+                .with_predicate(predicate)
+                .with_pushdown_filters(true)
+                .with_row_group_stats_pruning(true)
+                .with_metrics(metrics.clone())
+                .with_parquet_file_reader_factory(Arc::new(factory))
+                .with_read_ahead_bytes(64 * 1024 * 1024)
+                .build();
+            let file = PartitionedFile::new("toggle.parquet".to_string(), len as u64);
+            let (_, rows) =
+                count_batches_and_rows(open_file(&morselizer, file).await.unwrap()).await;
+            assert_eq!(rows, 2000);
+            assert_eq!(
+                counter_metric_value(&metrics, "row_filter_skipped_fully_matched"),
+                1
+            );
+            let fetches = fetches.lock().unwrap().clone();
+            let fetched = total(&fetches);
+            let ahead = metrics
+                .clone_inner()
+                .sum_by_name("read_ahead_bytes_fetched")
+                .unwrap()
+                .as_usize() as u64;
+            // Every fetch is a read-ahead part. The first one starts when
+            // the decoder asks for the filter column of row group 0.
+            assert_eq!(fetched, ahead, "fetches: {fetches:?}");
+        }
     }
 }

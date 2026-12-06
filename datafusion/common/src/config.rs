@@ -1396,28 +1396,26 @@ config_namespace! {
         pub max_predicate_cache_size: Option<usize>, default = None
 
         /// (reading) If set, fetch Parquet data ahead of the decoder, in the
-        /// order the decoder reads it, up to this many bytes for each file a
-        /// partition stream reads. If unset, the reader fetches one row group
-        /// at a time, when the decoder needs it.
+        /// order the decoder reads it, within a window of this many bytes for
+        /// each file a partition stream reads. If unset, the reader fetches one
+        /// row group at a time, when the decoder needs it.
         ///
-        /// The window bounds the bytes in flight plus the fetched bytes the
-        /// decoder still holds, including the gaps between ranges that one
-        /// request reads through. Bytes the decoder needs are fetched even if
-        /// the window is full. Read-ahead fetches small row groups whole and
-        /// large ones in parts, with several requests in flight.
+        /// The window bounds the memory of read-ahead: the bytes in flight plus
+        /// the fetched bytes that the decoder still holds. The scan exceeds it
+        /// only if the pages that one batch reads do not fit in it: one page of
+        /// each column that the scan reads, and the dictionary pages of the row
+        /// group. The decoder needs these, so they are fetched even if the
+        /// window is full. If the rows are very large, a batch has fewer rows
+        /// than `batch_size`, so that its pages fit. Read-ahead also takes only
+        /// the memory that the memory pool grants.
         ///
-        /// The throughput of a partition stream is at most about this window
-        /// divided by the storage latency. Thus, windows below a few MiB are
-        /// slow on object storage.
+        /// The throughput of a partition stream is at most about the window
+        /// divided by the storage latency. Thus, on object storage, a window that
+        /// holds a few row groups is much faster than no read-ahead, and a
+        /// window smaller than a row group is slower.
         ///
-        /// With read-ahead, the reader decodes a batch at a time. Scans that
-        /// return the rows of each row group in reverse order (`reverse_rows`)
-        /// decode a row group at a time, and read ahead the next row groups.
-        ///
-        /// Read-ahead also fetches ranges that a pushed-down filter can make
-        /// unnecessary. In addition to this window, read-ahead takes only the
-        /// memory that the memory pool grants. Bytes the decoder needs are
-        /// fetched even if the pool is full.
+        /// With a pushed-down filter that passes few rows, read-ahead leaves the
+        /// pages of the columns that only the output reads to the decoder.
         pub read_ahead_bytes: Option<usize>, default = None
 
         /// Maximum number of input values in an `IN (...)` list eligible for
