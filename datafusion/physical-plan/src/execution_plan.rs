@@ -76,6 +76,41 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// `ExecutionPlan`'s output from its input. See [`Partitioning`] for more
 /// details on partitioning.
 ///
+/// ## Batch size
+///
+/// The configured [`batch_size`] is the target number of rows per internal
+/// processing step and per output batch.
+///
+/// For example, a hash join with `batch_size` set to 100 should:
+///
+/// - Process matches in steps of 100 rows, even if one probe row has 1,000
+///   matches.
+/// - Coalesce output into batches of 100 rows.
+///
+/// All built-in operators should follow these rules. Any exceptions must be
+/// documented.
+///
+/// - Materialize temporary intermediate results in chunks of `batch_size` rows.
+/// - Coalesce small outputs and slice large outputs. Aim for batches close to
+///   `batch_size` rows.
+/// - Operators may assume input batches are near `batch_size`. They do not need
+///   to slice or coalesce input defensively, which keeps implementations
+///   simple.
+///
+/// ### Choosing a batch size
+///
+/// Larger batches support efficient vectorized processing. Smaller batches can
+/// improve cache locality and reduce temporary memory use.
+///
+/// The default `batch_size` of 8,192 rows aims to balance these tradeoffs.
+///
+/// ### Extension operators
+///
+/// Extension operators should follow the same convention for efficient
+/// execution.
+/// For example, if an extension emits many small batches, downstream built-in
+/// operators may process them as-is, increasing per-batch overhead.
+///
 /// # Properties
 ///
 /// Methods such as [`Self::schema`] and [`Self::properties`] communicate
@@ -116,6 +151,7 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// `ExecutionPlan` with memory tracking and spilling support.
 ///
 /// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
+/// [`batch_size`]: datafusion_common::config::ExecutionOptions::batch_size
 /// [`execute`]: ExecutionPlan::execute
 /// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
 /// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
