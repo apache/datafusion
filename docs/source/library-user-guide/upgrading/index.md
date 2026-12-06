@@ -109,18 +109,6 @@ frame with `NULLS FIRST`.
 [#27439]: https://github.com/apache/datafusion/pull/27439
 [`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
 
-### `GroupClusteringMode::Full` no longer implies sorted input
-
-`AggregateExec` can now select `GroupClusteringMode::Full` when the input is
-grouped by the complete `GROUP BY` tuple (contiguous within each partition) but
-not sorted ([#24497]).
-
-Code that used `group_clustering_mode() == GroupClusteringMode::Full` to infer
-sorted input or output should use `properties().output_ordering()` on the input
-or aggregate plan, respectively.
-
-[#24497]: https://github.com/apache/datafusion/pull/24497
-
 ### `datafusion-spark` moved to its own repository
 
 The `datafusion-spark` crate is now developed and released in
@@ -134,44 +122,18 @@ available without the Spark function library:
 SET datafusion.sql_parser.dialect = 'spark';
 ```
 
+`SparkOptions` and `MapKeyDedupPolicy` have also been removed from
+`datafusion_common::config`, along with `ConfigOptions::spark` field and
+`datafusion.spark.map_key_dedup_policy` key ([#27371]). 
+
 [apache/datafusion-spark]: https://github.com/apache/datafusion-spark
 [#27337]: https://github.com/apache/datafusion/pull/27337
-
-### `SparkOptions`, `MapKeyDedupPolicy`, and `ConfigOptions::spark` removed
-
-`SparkOptions` and `MapKeyDedupPolicy` have been removed from
-`datafusion_common::config`, along with the `ConfigOptions::spark` field and the
-built-in `datafusion.spark.map_key_dedup_policy` key ([#27371]). The
-[datafusion-spark] extension now defines `SparkOptions` as a `ConfigExtension`
-with the prefix `spark`.
-
-`SessionStateBuilder::with_spark_features()` registers the extension. To
-register it manually, use
-`SessionConfig::with_option_extension(SparkOptions::default())`. Once
-registered, use the new key:
 
 ```sql
 SET spark.map_key_dedup_policy = 'LAST_WIN';
 ```
 
 [#27371]: https://github.com/apache/datafusion/pull/27371
-[datafusion-spark]: https://github.com/apache/datafusion-spark
-
-### `ParquetFileReaderFactory` adds `Any` as a supertrait
-
-The `ParquetFileReaderFactory` trait now has `Any` as a supertrait, so that a
-`dyn ParquetFileReaderFactory` can be downcast to a concrete factory type
-([#26635]):
-
-```diff
-- pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static
-+ pub trait ParquetFileReaderFactory: Any + Debug + Send + Sync
-```
-
-The trait already required `'static`, which `Any` implies, so existing
-implementations need no changes.
-
-[#26635]: https://github.com/apache/datafusion/pull/26635
 
 ### `COPY TO` ordering
 
@@ -196,10 +158,8 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
-normalized the same way as other SQL identifiers ([#27808]): unquoted names
-are lowercased when `datafusion.sql_parser.enable_ident_normalization` is
-enabled (the default), and quoted names keep their exact spelling without the
-quotes.
+normalized the same way as other SQL identifiers ([#27808]). Only and quoted
+names keep their exact spelling.
 
 Quote partition column names that contain uppercase letters:
 
@@ -209,11 +169,6 @@ CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY (Year) LOCATION 'data/'
 -- After
 CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY ("Year") LOCATION 'data/';
 ```
-
-The Rust fields `CopyToStatement::partitioned_by` and
-`CreateExternalTable::table_partition_cols` in `datafusion_sql::parser` changed
-from `Vec<String>` to `Vec<Ident>`. Use `Ident::new("p")` to build an unquoted
-name, or `Ident::with_quote('"', "P")` to build a quoted one.
 
 [#27808]: https://github.com/apache/datafusion/pull/27808
 
@@ -251,68 +206,6 @@ let statistics = Statistics::new_unknown(&self.schema())
 
 [#25694]: https://github.com/apache/datafusion/pull/25694
 
-### Materialized CTE scans have a projection
-
-The fields of `MaterializedCte` and `MaterializedCteScan` are now private, and
-each scan has a `projection` that lists the columns of the CTE body it reads, so
-that `OptimizeProjections` can remove the body columns that no scan reads
-([#26274]). Replace the 56.0.0 API as follows:
-
-| 56.0.0                                                                            | 57.0.0                                                            |
-| --------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| Read a field of `MaterializedCte`                                                 | `id()`, `name()`, `body()`, `continuation()`                      |
-| Read a field of `MaterializedCteScan`                                             | `id()`, `name()`, `schema()`                                      |
-| `MaterializedCteId::next`, `MaterializedCteScan::new`, `MaterializedCte::try_new` | `MaterializedCteBuilder::new`, `scan`, `build`                    |
-| `MaterializedCte::with_new_inputs`, struct update                                 | `map_continuation`, `map_body`, `coerce_inputs`, `map_inputs_mut` |
-
-Build a node with `MaterializedCteBuilder`, which allocates the id that binds
-the scans to the node:
-
-```rust,ignore
-let builder = MaterializedCteBuilder::new("c", body);
-// One scan for each reference to the CTE.
-let continuation = LogicalPlan::from(builder.scan());
-let plan = LogicalPlan::from(builder.build(continuation)?);
-```
-
-A custom optimizer rule that changes the schema of the body of a
-`MaterializedCte` must also change the `projection` of every scan of that CTE,
-because a scan reads the columns of the body by position. Use
-`MaterializedCte::coerce_inputs` or `MaterializedCte::prune_body_columns`, which
-change the body and the scans together. See the documentation of the
-`datafusion_expr::logical_plan::materialized_cte` module for details.
-
-[#26274]: https://github.com/apache/datafusion/pull/26274
-
-### Null-aware sort-merge joins add a protobuf field
-
-The generated protobuf `SortMergeJoinExecNode` type has a new `null_aware`
-field, added to support null-aware (`NOT IN`) sort-merge joins ([#26090]).
-Exhaustive struct literals must initialize it; `false` preserves the previous
-behavior:
-
-<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
-
-```rust,ignore
-let node = SortMergeJoinExecNode {
-    left,
-    right,
-    on,
-    join_type,
-    filter,
-    sort_options,
-    null_equality,
-    projection,
-    null_aware: false,
-};
-```
-
-A 56.x reader ignores the field and executes a plain anti join, which can
-return incorrect results for a null-aware plan. Upgrade all plan readers before
-sending plans with `null_aware = true`.
-
-[#26090]: https://github.com/apache/datafusion/pull/26090
-
 ### `CreateFunction` argument and return types are `FieldRef`s
 
 `OperateFunctionArg::data_type` is replaced by `OperateFunctionArg::field`, and
@@ -347,31 +240,6 @@ let return_type: Option<DataType> = definition
 
 [#27102]: https://github.com/apache/datafusion/pull/27102
 
-### New `match_columns_by_header` field on CSV options
-
-`datafusion_common::config::CsvOptions` and `datafusion::prelude::CsvReadOptions`
-have a new public field, `match_columns_by_header`, which maps CSV file columns
-to the table schema by header name instead of by position ([#27021]). The
-protobuf messages `CsvOptions` and `CsvScanExecNode` gained the same field.
-
-Code that constructs these structs with an exhaustive struct literal must add
-the field or use `..Default::default()`. Builder methods are unaffected:
-
-```rust
-# use datafusion::prelude::CsvReadOptions;
-// 56.0.0
-let options = CsvReadOptions {
-    has_header: true,
-    ..Default::default()
-};
-
-// 57.0.0
-let options = CsvReadOptions::new()
-    .has_header(true)
-    .match_columns_by_header(true);
-```
-
-[#27021]: https://github.com/apache/datafusion/pull/27021
 
 ### `DataFrame`s built from arrays derive field nullability from the data
 
@@ -451,8 +319,7 @@ errors across the FFI boundary instead of dropping them.
 
 This change affects you if you serialize physical plans with `datafusion-proto`
 and you have your own `DataSource`, `FileSource` or `DataSink` ([#26824]).
-See [issue #27941] for the
-use case and the design.
+See [issue #27941] for the  use case and the design.
 
 Replace each whole-plan hook with the hook for its level, and return only your
 own state. DataFusion writes the wrappers
@@ -542,16 +409,6 @@ config.update_extension(MySink::register_proto)?;
 [#26824]: https://github.com/apache/datafusion/pull/26824
 [issue #27941]: https://github.com/apache/datafusion/issues/27941
 
-### Missing Parquet null counts from older parquet-rs writers mean zero again
-
-DataFusion reads an omitted Parquet `null_count` as zero again, instead of
-unknown as in 56.0.0, for files whose `created_by` names parquet-rs before
-53.1.0 (including DataFusion before 42.1.0), because those writers omitted only
-zero counts ([#27546]). No change is needed: optimizations that rely on null
-counts, such as `IS NULL` row-group pruning, work again for these files. Files
-from other writers keep the 56.0.0 behavior.
-
-[#27546]: https://github.com/apache/datafusion/pull/27546
 
 ## Past Upgrade Guides
 
