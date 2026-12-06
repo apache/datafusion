@@ -160,6 +160,18 @@ fn subtree_max_len(data: &ArrayData) -> usize {
         .fold(data.len(), usize::max)
 }
 
+/// Caps an [`ArrayMap`] at `u32::MAX` slots (16 GiB), the same bound as its
+/// build rows, or less where `usize` is 32 bits so `vec!` cannot overflow.
+/// Past it the join uses the regular hash map.
+const MAX_ARRAY_MAP_SLOTS: u64 = {
+    let max_allocatable = isize::MAX as u64 / size_of::<u32>() as u64;
+    if (u32::MAX as u64) < max_allocatable {
+        u32::MAX as u64
+    } else {
+        max_allocatable
+    }
+};
+
 /// Decides whether the build side should be joined with an [`ArrayMap`]
 /// (perfect hash join), returning the `(min, max)` key range to build it over.
 ///
@@ -220,17 +232,9 @@ fn array_map_key_range(
         return Ok(None);
     }
 
-    // When the key range spans the full integer domain (e.g. i64::MIN to i64::MAX),
-    // range is u64::MAX and `range + 1` below would overflow.
-    if range == usize::MAX as u64 {
-        return Ok(None);
-    }
-
-    // An `ArrayMap` over a range this large can never be allocated (#27727)
-    if (range + 1)
-        .checked_mul(size_of::<u32>() as u64)
-        .is_none_or(|bytes| bytes > isize::MAX as u64)
-    {
+    // A sparse key range would ask for a map that can never be allocated
+    // (#27727). This also keeps `range + 1` below from overflowing.
+    if range >= MAX_ARRAY_MAP_SLOTS {
         return Ok(None);
     }
 
@@ -3601,6 +3605,69 @@ fn build_in_memory(
 mod tests {
     use super::*;
     use crate::joins::hash_join::not_in::{NotInOutput, NotInScope};
+
+    /// A key range past `MAX_ARRAY_MAP_SLOTS` uses the hash map, even with the
+    /// density check disabled (<https://github.com/apache/datafusion/issues/27727>)
+    #[test]
+    fn test_array_map_key_range_caps_slots() -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let mut reservation = MemoryConsumer::new("test").register(&pool);
+        let max = MAX_ARRAY_MAP_SLOTS as i64;
+        let unsigned: ArrayRef = Arc::new(UInt64Array::from(vec![0, 1]));
+        let signed: ArrayRef = Arc::new(Int64Array::from(vec![0, 1]));
+        for (key, min, max, expected) in [
+            // `max - min` is the range, so `MAX_ARRAY_MAP_SLOTS` slots is allowed
+            (
+                &unsigned,
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(max as u64 - 1)),
+                true,
+            ),
+            (
+                &unsigned,
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(max as u64)),
+                false,
+            ),
+            (
+                &unsigned,
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(3 << 60)),
+                false,
+            ),
+            (
+                &signed,
+                ScalarValue::Int64(Some(-max / 2)),
+                ScalarValue::Int64(Some(max - max / 2 - 1)),
+                true,
+            ),
+            (
+                &signed,
+                ScalarValue::Int64(Some(-max / 2)),
+                ScalarValue::Int64(Some(max - max / 2)),
+                false,
+            ),
+            (
+                &signed,
+                ScalarValue::Int64(Some(i64::MIN)),
+                ScalarValue::Int64(Some(i64::MAX)),
+                false,
+            ),
+        ] {
+            let bounds =
+                PartitionBounds::new(vec![ColumnBounds::new(min.clone(), max.clone())]);
+            let range = array_map_key_range(
+                Some(&bounds),
+                std::slice::from_ref(key),
+                &mut reservation,
+                1024,
+                0.0,
+                NullEquality::NullEqualsNothing,
+            )?;
+            assert_eq!(range.is_some(), expected, "{min}..{max}");
+        }
+        Ok(())
+    }
 
     fn assert_phj_used(metrics: &MetricsSet, use_phj: bool) {
         if use_phj {
