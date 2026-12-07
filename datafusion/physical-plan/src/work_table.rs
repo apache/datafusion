@@ -89,8 +89,8 @@ impl WorkTable {
 pub struct WorkTableExec {
     /// Name of the relation handler
     name: String,
-    /// The schema of the stream
-    schema: SchemaRef,
+    /// The schema of the work table before projection
+    input_schema: SchemaRef,
     /// Projection to apply to build the output stream from the recursion state
     projection: Option<Vec<usize>>,
     /// The work table
@@ -105,16 +105,17 @@ impl WorkTableExec {
     /// Create a new execution plan for a worktable exec.
     pub fn new(
         name: String,
-        mut schema: SchemaRef,
+        input_schema: SchemaRef,
         projection: Option<Vec<usize>>,
     ) -> Result<Self> {
-        if let Some(projection) = &projection {
-            schema = Arc::new(schema.project(projection)?);
-        }
-        let cache = Self::compute_properties(Arc::clone(&schema));
+        let schema = match &projection {
+            Some(projection) => Arc::new(input_schema.project(projection)?),
+            None => Arc::clone(&input_schema),
+        };
+        let cache = Self::compute_properties(schema);
         Ok(Self {
             name: name.clone(),
-            schema,
+            input_schema,
             projection,
             work_table: Arc::new(WorkTable::new(name)),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -129,7 +130,7 @@ impl WorkTableExec {
 
     /// Arc clone of ref to schema
     pub fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+        Arc::clone(self.cache.schema())
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
@@ -172,6 +173,44 @@ impl ExecutionPlan for WorkTableExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_common::utils::usize_to_wire;
+        use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
+
+        let Self {
+            name,
+            input_schema,
+            projection,
+            work_table: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        let projection = projection
+            .as_ref()
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|&index| usize_to_wire(index, "WorkTableExec", "projection"))
+                    .collect::<Result<Vec<_>>>()
+                    .map(|columns| protobuf::WorkTableProjection { columns })
+            })
+            .transpose()?;
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::WorkTable(
+                protobuf::WorkTableExecNode {
+                    name: name.clone(),
+                    input_schema: Some(input_schema.as_ref().try_into()?),
+                    projection,
+                },
+            )),
+        }))
     }
 
     fn apply_expressions(
@@ -225,7 +264,7 @@ impl ExecutionPlan for WorkTableExec {
                 .collect::<Result<Vec<_>, _>>()?;
         }
 
-        let stream = MemoryStream::try_new(batches, Arc::clone(&self.schema), None)?
+        let stream = MemoryStream::try_new(batches, self.schema(), None)?
             .with_reservation(reservation);
         Ok(Box::pin(cooperative(stream)))
     }
@@ -262,12 +301,65 @@ impl ExecutionPlan for WorkTableExec {
 
         Some(Arc::new(Self {
             name: self.name.clone(),
-            schema: Arc::clone(&self.schema),
+            input_schema: Arc::clone(&self.input_schema),
             projection: self.projection.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
             work_table,
             cache: Arc::clone(&self.cache),
         }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl WorkTableExec {
+    /// Reconstruct a [`WorkTableExec`] from its protobuf representation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+        _ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use arrow::datatypes::Schema;
+        use datafusion_common::utils::usize_from_wire;
+        use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
+
+        let work_table = crate::expect_plan_variant!(
+            node,
+            PhysicalPlanType::WorkTable,
+            "WorkTableExec"
+        );
+        let protobuf::WorkTableExecNode {
+            name,
+            input_schema,
+            projection,
+        } = work_table;
+        let input_schema = input_schema.as_ref().ok_or_else(|| {
+            internal_datafusion_err!(
+                "WorkTableExec is missing required field 'input_schema'"
+            )
+        })?;
+        let projection = projection
+            .as_ref()
+            .map(|projection| {
+                projection
+                    .columns
+                    .iter()
+                    .map(|&index| usize_from_wire(index, "WorkTableExec", "projection"))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+
+        Ok(Arc::new(Self::new(
+            name.clone(),
+            Arc::new(Schema::try_from(input_schema)?),
+            projection,
+        )?))
     }
 }
 

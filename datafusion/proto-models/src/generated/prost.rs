@@ -1393,7 +1393,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1471,6 +1471,10 @@ pub mod physical_plan_node {
         DataSource(super::DataSourceExecNode),
         #[prost(message, tag = "43")]
         DataSink(::prost::alloc::boxed::Box<super::DataSinkExecNode>),
+        #[prost(message, tag = "44")]
+        RecursiveQuery(::prost::alloc::boxed::Box<super::RecursiveQueryExecNode>),
+        #[prost(message, tag = "45")]
+        WorkTable(super::WorkTableExecNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2159,6 +2163,38 @@ pub struct InterleaveExecNode {
 pub struct UnionExecNode {
     #[prost(message, repeated, tag = "1")]
     pub inputs: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecursiveQueryExecNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub static_term: ::core::option::Option<
+        ::prost::alloc::boxed::Box<PhysicalPlanNode>,
+    >,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub recursive_term: ::core::option::Option<
+        ::prost::alloc::boxed::Box<PhysicalPlanNode>,
+    >,
+    #[prost(message, optional, tag = "4")]
+    pub output_schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(bool, tag = "5")]
+    pub is_distinct: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkTableExecNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub input_schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// An absent projection reads all columns. A present, empty projection reads none.
+    #[prost(message, optional, tag = "3")]
+    pub projection: ::core::option::Option<WorkTableProjection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkTableProjection {
+    #[prost(uint64, repeated, tag = "1")]
+    pub columns: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExplainExecNode {

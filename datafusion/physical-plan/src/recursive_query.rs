@@ -142,6 +142,36 @@ impl ExecutionPlan for RecursiveQueryExec {
         vec![&self.static_term, &self.recursive_term]
     }
 
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
+
+        let Self {
+            name,
+            static_term,
+            recursive_term,
+            is_distinct,
+            work_table: _,
+            metrics: _,
+            cache,
+        } = self;
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::RecursiveQuery(Box::new(
+                protobuf::RecursiveQueryExecNode {
+                    name: name.clone(),
+                    static_term: Some(Box::new(ctx.encode_child(static_term)?)),
+                    recursive_term: Some(Box::new(ctx.encode_child(recursive_term)?)),
+                    output_schema: Some(cache.schema().as_ref().try_into()?),
+                    is_distinct: *is_distinct,
+                },
+            ))),
+        }))
+    }
+
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
@@ -371,6 +401,62 @@ impl RecursiveQueryStream {
         self.recursive_stream =
             Some(recursive_plan.execute(partition, Arc::clone(&self.task_context))?);
         self.poll_next(cx)
+    }
+}
+
+#[cfg(feature = "proto")]
+impl RecursiveQueryExec {
+    /// Reconstruct a [`RecursiveQueryExec`] from its protobuf representation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+        ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use arrow::datatypes::Schema;
+        use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
+
+        let query = crate::expect_plan_variant!(
+            node,
+            PhysicalPlanType::RecursiveQuery,
+            "RecursiveQueryExec",
+        );
+        let protobuf::RecursiveQueryExecNode {
+            name,
+            static_term,
+            recursive_term,
+            output_schema,
+            is_distinct,
+        } = &**query;
+        let static_term = ctx.decode_required_child(
+            static_term.as_deref(),
+            "RecursiveQueryExec",
+            "static_term",
+        )?;
+        let recursive_term = ctx.decode_required_child(
+            recursive_term.as_deref(),
+            "RecursiveQueryExec",
+            "recursive_term",
+        )?;
+        let output_schema = output_schema.as_ref().ok_or_else(|| {
+            internal_datafusion_err!(
+                "RecursiveQueryExec is missing required field 'output_schema'"
+            )
+        })?;
+
+        Ok(Arc::new(Self::try_new(
+            name.clone(),
+            Arc::new(Schema::try_from(output_schema)?),
+            static_term,
+            recursive_term,
+            *is_distinct,
+        )?))
     }
 }
 
