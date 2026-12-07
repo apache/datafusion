@@ -10641,18 +10641,24 @@ mod tests {
         #[case] is_expected_stream: fn(&StreamType) -> bool,
         #[values(8192, 100)] batch_size: usize,
     ) -> Result<()> {
-        // Sorted input emits per key range, so it needs many batches to get
-        // many emits; unordered input emits once, and is kept under the larger
-        // `batch_size` so that case stays unsliced.
-        let (batches, keys_per_batch) = if sorted { (200, 512) } else { (4, 500) };
+        // A key range larger than the default `batch_size`, so every mode
+        // slices its emits at production settings rather than only at the
+        // lowered `batch_size`, over enough ranges to give the sorted modes
+        // many independently allocated emits.
+        const BATCHES: i64 = 50;
+        const KEYS_PER_BATCH: i64 = 10240;
+        const GROUPS: i64 = BATCHES * KEYS_PER_BATCH;
+
+        // Sorted input emits one key range at a time; unordered input holds
+        // every group open and emits all of them at once.
         let (clustering, emit_rows) = if sorted {
-            (GroupClusteringMode::Full, keys_per_batch)
+            (GroupClusteringMode::Full, KEYS_PER_BATCH)
         } else {
-            (GroupClusteringMode::None, batches * keys_per_batch)
+            (GroupClusteringMode::None, GROUPS)
         };
 
         let fixture = OutputMetricsFixture::new(mode)?;
-        let input = fixture.input(batches, keys_per_batch, sorted)?;
+        let input = fixture.input(BATCHES, KEYS_PER_BATCH, sorted)?;
         let new_aggregate = || fixture.aggregate(mode, &input);
         assert_eq!(new_aggregate()?.group_clustering_mode(), &clustering);
 
@@ -10661,7 +10667,7 @@ mod tests {
             is_expected_stream,
             batch_size,
             batch_size < emit_rows as usize,
-            (batches * keys_per_batch) as usize,
+            GROUPS as usize,
             &format!("{mode:?}, sorted={sorted}, batch_size={batch_size}"),
         )
         .await?;
