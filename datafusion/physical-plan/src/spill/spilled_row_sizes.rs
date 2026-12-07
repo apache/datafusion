@@ -25,6 +25,7 @@ use super::VIEW_SIZE_BYTES;
 /// not counted. Each view counts the bytes of its value, and each key the
 /// value it references, so rows that share bytes are counted as if compaction
 /// copied them, although it can write shared bytes only once.
+#[derive(Debug)]
 pub(crate) struct SpilledRowSizes {
     /// Bytes that every row takes in the fixed-width columns
     fixed: usize,
@@ -95,6 +96,7 @@ impl SpilledRowSizes {
 }
 
 /// Size model of one column, see [`SpilledRowSizes`].
+#[derive(Debug)]
 enum ColumnSize {
     /// Every row takes the same number of bytes.
     Fixed(usize),
@@ -270,6 +272,7 @@ fn view_bytes(view: u128) -> usize {
 }
 
 /// The offsets of a variable-width or list column.
+#[derive(Debug)]
 enum Offsets {
     Small(ScalarBuffer<i32>),
     Large(ScalarBuffer<i64>),
