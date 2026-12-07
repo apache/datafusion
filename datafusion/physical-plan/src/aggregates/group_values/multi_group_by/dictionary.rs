@@ -298,26 +298,6 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
         Ok(slot)
     }
 
-    /// Appends a value from the scalar collision fallback while preserving the
-    /// direct dictionary-value-to-group mapping used by the single-column fast
-    /// path. Keeping this out of line avoids growing the common append path.
-    #[cold]
-    #[inline(never)]
-    fn append_group_unique_value(
-        &mut self,
-        dict_values: &ArrayRef,
-        val_idx: usize,
-    ) -> Result<usize> {
-        self.sync_value_cache(dict_values);
-        let slot = if dict_values.is_null(val_idx) {
-            self.find_or_insert_null()?
-        } else {
-            self.insert_value(dict_values, val_idx)?
-        };
-        self.val_to_inner[val_idx] = slot;
-        Ok(slot)
-    }
-
     /// Return one row for each referenced dictionary key, plus one null key.
     /// Interning this compact array initializes the value-to-group cache
     /// without allocating equality scratch for the full input batch.
@@ -418,9 +398,6 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         let dict = array.as_dictionary::<K>();
         let inner_slot = match dict.key(row) {
             None => self.find_or_insert_null()?,
-            Some(val_idx) if self.values_are_group_unique => {
-                self.append_group_unique_value(dict.values(), val_idx)?
-            }
             Some(val_idx) if dict.values().is_null(val_idx) => {
                 self.find_or_insert_null()?
             }
@@ -480,6 +457,21 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
     #[cfg(not(feature = "force_hash_collisions"))]
     fn compact_dictionary_bootstrap(&self, array: &ArrayRef) -> Result<Option<ArrayRef>> {
         self.compact_bootstrap_array(array)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cache_dictionary_bootstrap_groups(&mut self, array: &ArrayRef, groups: &[usize]) {
+        debug_assert_eq!(array.len(), groups.len());
+        let dictionary = array.as_dictionary::<K>();
+        if !self.values_are_group_unique || !self.is_cached(dictionary.values()) {
+            return;
+        }
+        for (row, &group) in groups.iter().enumerate() {
+            if let Some(key) = dictionary.key(row) {
+                self.val_to_inner[key] = group;
+            }
+        }
     }
 
     fn mark_dictionary_bootstrap_scratch_released(&mut self) -> bool {
@@ -965,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn group_unique_scalar_append_populates_direct_mapping() {
+    fn compact_bootstrap_caches_scalar_append_groups() {
         let mut col = utf8_col();
         let input = i32_dict(&[Some(0), Some(1), None], &[Some("value"), None]);
         assert!(
@@ -976,6 +968,8 @@ mod tests {
         col.append_val(&input, 1).unwrap();
 
         let mut groups = vec![];
+        assert!(!col.try_map_dictionary_groups(&input, &mut groups));
+        col.cache_dictionary_bootstrap_groups(&input, &[0, 1, 1]);
         assert!(col.try_map_dictionary_groups(&input, &mut groups));
         assert_eq!(groups, [0, 1, 1]);
     }

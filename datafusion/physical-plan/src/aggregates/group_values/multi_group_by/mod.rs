@@ -147,6 +147,14 @@ pub trait GroupColumn: Send + Sync {
         Ok(None)
     }
 
+    /// Completes dictionary-value-to-group mappings after compact bootstrap.
+    fn cache_dictionary_bootstrap_groups(
+        &mut self,
+        _array: &ArrayRef,
+        _groups: &[usize],
+    ) {
+    }
+
     /// Marks the one-time release of outer vectorized scratch after a compact
     /// dictionary bootstrap.
     fn mark_dictionary_bootstrap_scratch_released(&mut self) -> bool {
@@ -1181,7 +1189,8 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             && let Some(compact) =
                 self.group_values[0].compact_dictionary_bootstrap(column)?
         {
-            self.vectorized_intern::<true>(&[compact], groups)?;
+            self.vectorized_intern::<true>(std::slice::from_ref(&compact), groups)?;
+            self.group_values[0].cache_dictionary_bootstrap_groups(&compact, groups);
             if self.group_values[0].try_map_dictionary_groups(column, groups) {
                 if self.group_values[0].mark_dictionary_bootstrap_scratch_released() {
                     self.vectorized_operation_buffers.clear_shrink(0);
