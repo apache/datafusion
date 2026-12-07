@@ -72,6 +72,35 @@ SELECT concat_ws(NULL, 'hello', 'world');
 ----
 NULL
 
+# every argument after a non-literal separator is NULL
+query T rowsort
+SELECT concat_ws(sep, NULL, NULL) FROM (VALUES (','), (NULL)) AS t(sep);
+----
+(empty)
+NULL
+
+query I rowsort
+SELECT octet_length(concat_ws(arrow_cast(sep, 'Binary'), NULL)) FROM (VALUES (','), (NULL)) AS t(sep);
+----
+0
+NULL
+
+# simplification removes every argument
+query T
+SELECT concat(arrow_cast('', 'Utf8'), arrow_cast('', 'Utf8'));
+----
+(empty)
+
+query T
+SELECT concat_ws(arrow_cast('', 'Utf8'), arrow_cast('', 'Utf8'));
+----
+(empty)
+
+query T
+SELECT concat_ws(',', arrow_cast(CAST(NULL AS VARCHAR), 'Utf8View'));
+----
+(empty)
+
 # Test Binary + Binary scalar concat
 query ?T
 SELECT concat(arrow_cast('hello', 'Binary'), arrow_cast(' world', 'Binary')), arrow_typeof(concat(arrow_cast('hello', 'Binary'), arrow_cast(' world', 'Binary')));

@@ -363,7 +363,9 @@ pub(crate) fn simplify_concat(args: Vec<Expr>) -> Result<ExprSimplifyResult> {
         }
     }
 
-    if !contiguous_scalar.is_empty() {
+    // `concat` needs at least one argument, so keep an empty string if every
+    // argument was removed
+    if !contiguous_scalar.is_empty() || new_args.is_empty() {
         match return_type {
             DataType::Utf8 => new_args.push(lit(contiguous_scalar)),
             DataType::LargeUtf8 => {
