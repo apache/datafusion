@@ -13,11 +13,26 @@ if TYPE_CHECKING:
     from sphinx.util.typing import ExtensionMetadata
 
 
+def _is_markdown_document(app: Sphinx, doctree: nodes.document) -> bool:
+    source = doctree.get("source")
+    if not isinstance(source, str):
+        return False
+    for suffix, filetype in sorted(
+        app.config.source_suffix.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        if source.endswith(suffix):
+            return filetype == "markdown"
+    return False
+
+
 def _is_rust_language(language: str) -> bool:
     return "rust" in (token.strip() for token in language.split(","))
 
 
-def _trim_rustdoc_lines(code: str) -> tuple[str, dict[int, int], int]:
+def trim_rustdoc_code(code: str) -> tuple[str, dict[int, int]]:
+    """Strip hidden `#` lines and unescape `##` lines following rustdoc rules."""
     kept: list[tuple[int, str]] = []
     for lineno, raw_line in enumerate(code.split("\n"), start=1):
         line = raw_line.removesuffix("\r")
@@ -41,17 +56,12 @@ def _trim_rustdoc_lines(code: str) -> tuple[str, dict[int, int], int]:
         orig_lineno: new_lineno
         for new_lineno, (orig_lineno, _) in enumerate(visible, start=1)
     }
-    leading_removed = visible[0][0] - 1 if visible else 0
-    return "\n".join(text for _, text in visible), line_map, leading_removed
-
-
-def trim_rustdoc_code(code: str) -> str:
-    """Strip hidden `#` lines and unescape `##` lines following rustdoc rules."""
-    trimmed, _, _ = _trim_rustdoc_lines(code)
-    return trimmed
+    return "\n".join(text for _, text in visible), line_map
 
 
 def process_doctree(app: Sphinx, doctree: nodes.document) -> None:
+    if not _is_markdown_document(app, doctree):
+        return
     for node in doctree.findall(nodes.literal_block):
         # Verbatim file includes (e.g. literalinclude) set 'source' on the node;
         # parsed-literal blocks have rawsource != astext() with inline child nodes.
@@ -60,7 +70,7 @@ def process_doctree(app: Sphinx, doctree: nodes.document) -> None:
         if not _is_rust_language(node.get("language", "")):
             continue
         raw_text = node.astext()
-        trimmed, line_map, leading_removed = _trim_rustdoc_lines(raw_text)
+        trimmed, line_map = trim_rustdoc_code(raw_text)
         node["language"] = "rust"
         if trimmed == raw_text:
             continue
@@ -68,24 +78,16 @@ def process_doctree(app: Sphinx, doctree: nodes.document) -> None:
         node.rawsource = trimmed
         node[:] = [nodes.Text(trimmed)]
         highlight_args = node.get("highlight_args")
-        if isinstance(highlight_args, dict):
-            if "hl_lines" in highlight_args:
-                remapped = [
-                    line_map[line]
-                    for line in highlight_args["hl_lines"]
-                    if line in line_map
-                ]
-                if remapped:
-                    highlight_args["hl_lines"] = remapped
-                else:
-                    del highlight_args["hl_lines"]
-            linenostart = highlight_args.get("linenostart")
-            if (
-                leading_removed
-                and isinstance(linenostart, int)
-                and not isinstance(linenostart, bool)
-            ):
-                highlight_args["linenostart"] = linenostart + leading_removed
+        if isinstance(highlight_args, dict) and "hl_lines" in highlight_args:
+            remapped = [
+                line_map[line]
+                for line in highlight_args["hl_lines"]
+                if line in line_map
+            ]
+            if remapped:
+                highlight_args["hl_lines"] = remapped
+            else:
+                del highlight_args["hl_lines"]
 
 
 def setup(app: Sphinx) -> ExtensionMetadata:

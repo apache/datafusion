@@ -15,8 +15,7 @@ if str(DOCS_DIR) not in sys.path:
     sys.path.insert(0, str(DOCS_DIR))
 
 import rustdoc_trim  # noqa: E402
-from docutils import nodes  # noqa: E402
-from rustdoc_trim import process_doctree, trim_rustdoc_code  # noqa: E402
+from rustdoc_trim import trim_rustdoc_code  # noqa: E402
 from sphinx.cmd.build import build_main  # noqa: E402
 
 
@@ -44,99 +43,21 @@ class RustdocTrimTest(unittest.TestCase):
             "#\n"
             "let visible = 2;"
         )
-        self.assertEqual(trim_rustdoc_code(src), expected)
+        trimmed, line_map = trim_rustdoc_code(src)
+        self.assertEqual(trimmed, expected)
+        self.assertEqual(line_map, {7: 1, 8: 2, 9: 3, 10: 4, 12: 5})
 
     def test_handles_crlf_without_splitting_non_newline_separators(self):
         src = '# hidden\r\n## shown\r\nlet s = "a\x0bb\u2028c";\r\n'
-        self.assertEqual(
-            trim_rustdoc_code(src),
-            '# shown\nlet s = "a\x0bb\u2028c";',
-        )
+        trimmed, line_map = trim_rustdoc_code(src)
+        self.assertEqual(trimmed, '# shown\nlet s = "a\x0bb\u2028c";')
+        self.assertEqual(line_map, {2: 1, 3: 2})
 
     def test_preserves_leading_indentation_on_first_kept_line(self):
         src = "# fn wrapper() {\n    let indented = 42;\n# }\n"
-        self.assertEqual(trim_rustdoc_code(src), "    let indented = 42;")
-
-    def test_process_doctree_normalizes_rust_blocks_and_skips_non_doctest_nodes(self):
-        doc = nodes.document("", nodes.Element())
-        rust_ignore = nodes.literal_block(
-            "# hidden\nlet x = 1;\n",
-            "# hidden\nlet x = 1;\n",
-            language="ignore,rust",
-        )
-        unchanged_no_run = nodes.literal_block(
-            "let already_clean = 1;",
-            "let already_clean = 1;",
-            language="rust,no_run",
-        )
-        rustfmt = nodes.literal_block(
-            "# keep\nmax_width = 100\n",
-            "# keep\nmax_width = 100\n",
-            language="rustfmt",
-        )
-        included_rs = nodes.literal_block(
-            'const S: &str = r#"\n# Configuration\n"#;\n',
-            'const S: &str = r#"\n# Configuration\n"#;\n',
-            language="rust",
-            source="examples/example.rs",
-        )
-        parsed_literal = nodes.literal_block(
-            "# *emphasis*\nlet y = 2;",
-            "",
-            nodes.Text("# "),
-            nodes.emphasis("*emphasis*", "emphasis"),
-            nodes.Text("\nlet y = 2;"),
-            language="rust",
-        )
-        doc += rust_ignore
-        doc += unchanged_no_run
-        doc += rustfmt
-        doc += included_rs
-        doc += parsed_literal
-
-        process_doctree(None, doc)
-
-        self.assertEqual(rust_ignore["language"], "rust")
-        self.assertEqual(rust_ignore.astext(), "let x = 1;")
-        self.assertEqual(rust_ignore.rawsource, "let x = 1;")
-        self.assertEqual(unchanged_no_run["language"], "rust")
-        self.assertEqual(unchanged_no_run.astext(), "let already_clean = 1;")
-        self.assertEqual(rustfmt["language"], "rustfmt")
-        self.assertEqual(rustfmt.astext(), "# keep\nmax_width = 100\n")
-        self.assertEqual(
-            included_rs.astext(),
-            'const S: &str = r#"\n# Configuration\n"#;\n',
-        )
-        self.assertEqual(len(parsed_literal.children), 3)
-        self.assertIsInstance(parsed_literal.children[1], nodes.emphasis)
-
-    def test_process_doctree_remaps_emphasized_lines_and_linenostart(self):
-        doc = nodes.document("", nodes.Element())
-        remapped_block = nodes.literal_block(
-            "# hidden_top\n\nlet first = 1;\n# hidden_mid\nlet second = 2;\n",
-            "# hidden_top\n\nlet first = 1;\n# hidden_mid\nlet second = 2;\n",
-            language="rust",
-        )
-        remapped_block["highlight_args"] = {"hl_lines": [1, 5], "linenostart": 10}
-
-        all_hidden_hl = nodes.literal_block(
-            "# hidden_only_hl\nlet kept = 1;\n",
-            "# hidden_only_hl\nlet kept = 1;\n",
-            language="rust",
-        )
-        all_hidden_hl["highlight_args"] = {"hl_lines": [1]}
-
-        doc += remapped_block
-        doc += all_hidden_hl
-
-        process_doctree(None, doc)
-
-        self.assertEqual(remapped_block.astext(), "let first = 1;\nlet second = 2;")
-        self.assertEqual(
-            remapped_block["highlight_args"],
-            {"hl_lines": [2], "linenostart": 12},
-        )
-        self.assertEqual(all_hidden_hl["highlight_args"], {})
+        trimmed, line_map = trim_rustdoc_code(src)
+        self.assertEqual(trimmed, "    let indented = 42;")
+        self.assertEqual(line_map, {2: 1})
 
     def test_incremental_build_invalidates_cached_doctrees_via_env_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,8 +110,19 @@ class RustdocTrimTest(unittest.TestCase):
                 'const RAW: &str = r#"\n# Configuration\nenabled = true\n"#;\n',
                 encoding="utf-8",
             )
+            (src_dir / "rst_page.rst").write_text(
+                "RST Page\n========\n\n"
+                ".. code-block:: rust\n\n"
+                '   const RST_RAW: &str = r#"\n'
+                "   # Configuration in rst\n"
+                '   "#;\n',
+                encoding="utf-8",
+            )
             (src_dir / "index.md").write_text(
                 "# Test\n\n"
+                "```{toctree}\n"
+                "rst_page\n"
+                "```\n\n"
                 "````rust\n"
                 "/// ```\n"
                 "# let hidden_after_inner_fence = 1;\n"
@@ -201,8 +133,16 @@ class RustdocTrimTest(unittest.TestCase):
                 "```rust,no_run\n"
                 "# use std::sync::Arc;\n"
                 "let in_note = 1;\n"
+                "```\n\n"
+                "```ignore,rust\n"
+                "# let hidden_ignore_first = 0;\n"
+                "let ignore_first_kept = 2;\n"
                 "```\n"
                 "````\n\n"
+                "```toml\n"
+                "# keep_in_toml\n"
+                "max_width = 100\n"
+                "```\n\n"
                 "````markdown\n"
                 "```rust\n"
                 "# keep_inside_markdown_example\n"
@@ -211,12 +151,21 @@ class RustdocTrimTest(unittest.TestCase):
                 "```{literalinclude} included.rs\n"
                 ":language: rust\n"
                 "```\n\n"
+                "```{parsed-literal}\n"
+                "# *emphasis* in parsed literal\n"
+                "```\n\n"
                 "```{code-block} rust\n"
                 ":lineno-start: 10\n"
-                ":emphasize-lines: 3\n\n"
-                "# let setup = 0;\n"
+                ":emphasize-lines: 1, 5\n\n"
+                "# let setup_top = 0;\n\n"
                 "let unemphasized = 1;\n"
+                "# let setup_mid = 99;\n"
                 "let emphasized = 2;\n"
+                "```\n\n"
+                "```{code-block} rust\n"
+                ":emphasize-lines: 1\n\n"
+                "# let only_hl_hidden = 0;\n"
+                "let plain_kept = 1;\n"
                 "```\n\n"
                 "```rust\n"
                 "# hidden_in_unclosed_eof_fence\n"
@@ -228,21 +177,32 @@ class RustdocTrimTest(unittest.TestCase):
             raw_html = (out_dir / "index.html").read_text(encoding="utf-8")
             plain = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_html))
             self.assertIn("highlight-rust", raw_html)
+            self.assertNotIn("highlight-ignore", raw_html)
             self.assertIn("/// ```\n/// let value = 42;\n/// ```", plain)
             self.assertNotIn("hidden_after_inner_fence", plain)
             self.assertNotIn("use std::sync::Arc", plain)
             self.assertIn("let in_note = 1;", plain)
+            self.assertNotIn("hidden_ignore_first", plain)
+            self.assertIn("let ignore_first_kept = 2;", plain)
+            self.assertIn("# keep_in_toml\nmax_width = 100", plain)
             self.assertIn("```rust\n# keep_inside_markdown_example\n```", plain)
             self.assertIn("# Configuration\nenabled = true", plain)
+            self.assertIn("<em>emphasis</em> in parsed literal", raw_html)
             hll_lines = [
                 html_lib.unescape(re.sub(r"<[^>]+>", "", m))
                 for m in re.findall(r'<span class="hll">(.*)', raw_html)
             ]
-            self.assertEqual(hll_lines, ["12let emphasized = 2;"])
+            self.assertEqual(hll_lines, ["11let emphasized = 2;"])
+            self.assertIn(">10</span>", raw_html)
             self.assertIn(">11</span>", raw_html)
-            self.assertNotIn(">10</span>", raw_html)
+            self.assertIn("let plain_kept = 1;", plain)
+            self.assertNotIn("only_hl_hidden", plain)
             self.assertNotIn("hidden_in_unclosed_eof_fence", plain)
             self.assertIn("let unclosed = 3;", plain)
+
+            rst_html = (out_dir / "rst_page.html").read_text(encoding="utf-8")
+            rst_plain = html_lib.unescape(re.sub(r"<[^>]+>", "", rst_html))
+            self.assertIn("# Configuration in rst", rst_plain)
 
 
 if __name__ == "__main__":
