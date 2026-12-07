@@ -254,7 +254,7 @@ impl PartialReduceHashAggregateStream {
                 // Try resize without holding the state batch, if it fails there is nothing we can do
                 self.reservation.try_resize(hash_table_mem_size)?;
 
-                self.baseline_metrics.output_batches().add(1);
+                self.baseline_metrics.record_output_batch();
                 emitter.emit(remaining_groups).await;
 
                 return Ok(());
@@ -269,7 +269,7 @@ impl PartialReduceHashAggregateStream {
             let output = remaining_groups.slice(index, self.batch_size);
             index += self.batch_size;
 
-            self.baseline_metrics.output_batches().add(1);
+            self.baseline_metrics.record_output_batch();
             emitter.emit(output).await;
         }
 
@@ -286,7 +286,7 @@ impl PartialReduceHashAggregateStream {
         drop(remaining_groups);
         self.reservation.try_shrink(remaining_groups_memory)?;
 
-        self.baseline_metrics.output_batches().add(1);
+        self.baseline_metrics.record_output_batch();
         emitter.emit(last_batch).await;
 
         Ok(())

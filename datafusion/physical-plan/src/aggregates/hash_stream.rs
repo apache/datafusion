@@ -436,7 +436,7 @@ impl PartialHashAggregateStream {
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 self.reservation.try_resize(hash_table_mem_size)?;
                 self.reduction_factor.add_part(remaining_groups.num_rows());
-                self.baseline_metrics.output_batches().add(1);
+                self.baseline_metrics.record_output_batch();
                 emitter.emit(remaining_groups).await;
                 return Ok(());
             }
@@ -450,13 +450,13 @@ impl PartialHashAggregateStream {
                 remaining_groups.num_rows() - self.batch_size,
             );
             self.reduction_factor.add_part(output.num_rows());
-            self.baseline_metrics.output_batches().add(1);
+            self.baseline_metrics.record_output_batch();
             emitter.emit(output).await;
         }
 
         self.reduction_factor.add_part(remaining_groups.num_rows());
         self.reservation.try_shrink(remaining_groups_memory)?;
-        self.baseline_metrics.output_batches().add(1);
+        self.baseline_metrics.record_output_batch();
         emitter.emit(remaining_groups).await;
         Ok(())
     }

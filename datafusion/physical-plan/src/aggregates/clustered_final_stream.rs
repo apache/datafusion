@@ -465,7 +465,7 @@ impl Outputting {
                 // If we cannot hold the batch while slicing, hand it off whole.
                 reservation.try_resize(table_memory)?;
                 timer.done();
-                context.baseline_metrics.output_batches().add(1);
+                context.baseline_metrics.record_output_batch();
                 emitter.emit(batch).await;
                 return Ok(next_stage);
             }
@@ -477,7 +477,7 @@ impl Outputting {
             batch =
                 batch.slice(context.batch_size, batch.num_rows() - context.batch_size);
             timer.done();
-            context.baseline_metrics.output_batches().add(1);
+            context.baseline_metrics.record_output_batch();
             emitter.emit(output).await;
             timer = elapsed_compute.timer();
         }
@@ -485,7 +485,7 @@ impl Outputting {
         // The final slice transfers ownership of the buffers to the consumer.
         reservation.try_shrink(batch_memory)?;
         timer.done();
-        context.baseline_metrics.output_batches().add(1);
+        context.baseline_metrics.record_output_batch();
         emitter.emit(batch).await;
         Ok(next_stage)
     }

@@ -390,7 +390,7 @@ impl Outputting {
                 reservation.try_resize(table_memory)?;
                 context.reduction_factor.add_part(batch.num_rows());
                 timer.done();
-                context.baseline_metrics.output_batches().add(1);
+                context.baseline_metrics.record_output_batch();
                 emitter.emit(batch).await;
                 return Ok(next_stage);
             }
@@ -405,7 +405,7 @@ impl Outputting {
                 batch.slice(context.batch_size, batch.num_rows() - context.batch_size);
             context.reduction_factor.add_part(output.num_rows());
             timer.done();
-            context.baseline_metrics.output_batches().add(1);
+            context.baseline_metrics.record_output_batch();
             emitter.emit(output).await;
             timer = elapsed_compute.timer();
         }
@@ -414,7 +414,7 @@ impl Outputting {
         reservation.try_shrink(batch_memory)?;
         context.reduction_factor.add_part(batch.num_rows());
         timer.done();
-        context.baseline_metrics.output_batches().add(1);
+        context.baseline_metrics.record_output_batch();
         emitter.emit(batch).await;
         Ok(next_stage)
     }

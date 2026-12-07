@@ -264,7 +264,7 @@ impl ClusteredSingleAggregateStream {
                 if let Err(e) = self.reservation.try_resize(table_memory) {
                     return Self::break_with_err(e);
                 }
-                self.baseline_metrics.output_batches().add(1);
+                self.baseline_metrics.record_output_batch();
                 ControlFlow::Break((Poll::Ready(Some(Ok(batch))), next_state))
             }
             Err(e) => Self::break_with_err(e),
@@ -597,7 +597,7 @@ impl ClusteredSingleAggregateStream {
         if batch.num_rows() > self.batch_size {
             let output = batch.slice(0, self.batch_size);
             let batch = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
-            self.baseline_metrics.output_batches().add(1);
+            self.baseline_metrics.record_output_batch();
             return ControlFlow::Break((
                 Poll::Ready(Some(Ok(output))),
                 ClusteredSingleAggregateState::Outputting {
@@ -612,7 +612,7 @@ impl ClusteredSingleAggregateStream {
         if let Err(e) = self.reservation.try_shrink(batch_memory) {
             return Self::break_with_err(e);
         }
-        self.baseline_metrics.output_batches().add(1);
+        self.baseline_metrics.record_output_batch();
         ControlFlow::Break((Poll::Ready(Some(Ok(batch))), *next_state))
     }
 }

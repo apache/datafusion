@@ -336,7 +336,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
 
         let batch = output.next_batch(batch_size)?;
         if batch.is_some() {
-            baseline_metrics.output_batches().add(1);
+            baseline_metrics.record_output_batch();
         }
         if output.is_exhausted() {
             self.state = AggregateHashTableState::Done;
