@@ -190,11 +190,17 @@ pub fn new_group_values(
             DataType::BinaryView => {
                 return Ok(Box::new(GroupValuesBytesView::new(OutputType::BinaryView)));
             }
-            DataType::Dictionary(_, _) => {
-                return single_group_by::dictionary::new_group_values(
-                    &schema.fields[0],
-                    group_clustering,
+            DataType::Dictionary(_, value_type) => {
+                let cannot_take_null = matches!(
+                    value_type.as_ref(),
+                    DataType::RunEndEncoded(_, values) if !values.is_nullable()
                 );
+                if !cannot_take_null {
+                    return single_group_by::dictionary::new_group_values(
+                        &schema.fields[0],
+                        group_clustering,
+                    );
+                }
             }
             DataType::Boolean => {
                 return Ok(Box::new(GroupValuesBoolean::new()));

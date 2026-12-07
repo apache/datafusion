@@ -277,6 +277,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
                     return Err(error.into());
                 }
             };
+            let pending_nulls = pending_values.logical_nulls();
             let mut pending_groups = Vec::with_capacity(pending.len());
             if let Err(error) = self.values.intern(&[pending_values], &mut pending_groups)
             {
@@ -285,11 +286,16 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             }
             debug_assert_eq!(pending_groups.len(), pending.len());
 
-            for (pending, group_index) in pending.into_iter().zip(pending_groups) {
+            for (pending_index, (pending, group_index)) in
+                pending.into_iter().zip(pending_groups).enumerate()
+            {
                 match pending {
                     PendingValue::Value(value_index) => {
                         self.value_to_group.insert(value_index, group_index);
-                        if values.is_null(value_index) {
+                        if pending_nulls
+                            .as_ref()
+                            .is_some_and(|nulls| nulls.is_null(pending_index))
+                        {
                             self.null_group = Some(group_index);
                         }
                     }
@@ -433,7 +439,9 @@ pub(in crate::aggregates::group_values) fn new_group_values(
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, DictionaryArray, Int8Array, Int32Array, StringArray};
+    use arrow::array::{
+        ArrayRef, DictionaryArray, Int8Array, Int32Array, RunArray, StringArray,
+    };
     use arrow::compute::cast;
     use arrow::datatypes::{Int8Type, Int32Type};
 
@@ -662,5 +670,84 @@ mod tests {
             ValueToGroup::Dense(_)
         ));
         assert_eq!(groups, (1..250).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn outer_null_key_with_non_nullable_run_values() {
+        let run_ends = Int32Array::from(vec![1]);
+        let run_values = StringArray::from(vec!["value"]);
+        let run_array = RunArray::<Int32Type>::try_new(&run_ends, &run_values).unwrap();
+        let (_, run_ends, run_values) = run_array.into_parts();
+        let run_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Utf8, false)),
+        );
+        // SAFETY: these parts came from a valid run array, and its values contain no nulls.
+        let run_array = unsafe {
+            RunArray::<Int32Type>::new_unchecked(run_type, run_ends, run_values)
+        };
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None]),
+            Arc::new(run_array),
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let mut group_values = crate::aggregates::group_values::new_group_values(
+            schema,
+            &GroupClustering::None,
+        )
+        .unwrap();
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        assert_eq!(groups, vec![0, 1]);
+    }
+
+    #[test]
+    fn nested_dictionary_value_null_does_not_consume_outer_key_capacity() {
+        let field = Field::new(
+            "group",
+            DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Utf8),
+                )),
+            ),
+            true,
+        );
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
+        let inner_values = (0..i8::MAX)
+            .map(|value| Some(format!("v{value}")))
+            .chain(std::iter::once(None))
+            .collect::<Vec<_>>();
+        let inner: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from_iter_values(0..=i8::MAX as i32),
+            Arc::new(StringArray::from(inner_values)),
+        ));
+        let first_batch: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from_iter_values(0..=i8::MAX),
+            inner,
+        ));
+        let mut groups = vec![];
+        group_values.intern(&[first_batch], &mut groups).unwrap();
+
+        let inner: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0]),
+            Arc::new(StringArray::from(vec!["v127"])),
+        ));
+        let second_batch: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![0]),
+            inner,
+        ));
+        group_values.intern(&[second_batch], &mut groups).unwrap();
+
+        assert_eq!(group_values.len(), i8::MAX as usize + 2);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].logical_null_count(), 1);
     }
 }
