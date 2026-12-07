@@ -1989,7 +1989,7 @@ impl GroupsAccumulator for ApproxTopKGroupsAccumulator {
             .iter()
             .map(|group| match group {
                 GroupSummary::Empty => 0,
-                GroupSummary::Singleton(_) => usize::from(self.k != 0),
+                GroupSummary::Singleton(_) => 1,
                 GroupSummary::Full(summary) => min(summary.counters.len(), self.k),
             })
             .sum();
@@ -1999,12 +1999,11 @@ impl GroupsAccumulator for ApproxTopKGroupsAccumulator {
         for group in groups {
             match group {
                 GroupSummary::Empty => lengths.push(0),
-                GroupSummary::Singleton(counter) if self.k != 0 => {
+                GroupSummary::Singleton(counter) => {
                     lengths.push(1);
                     items.push(&counter.item);
                     counts.push(counter.count);
                 }
-                GroupSummary::Singleton(_) => lengths.push(0),
                 GroupSummary::Full(summary) => {
                     let ranked = summary.into_ranked_counters(self.k);
                     lengths.push(ranked.len());
