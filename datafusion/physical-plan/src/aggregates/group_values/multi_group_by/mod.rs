@@ -135,6 +135,23 @@ pub trait GroupColumn: Send + Sync {
     /// Builds a new array from the first `n` stored rows, shifting the
     /// remaining rows to the start of the builder
     fn take_n(&mut self, n: usize) -> ArrayRef;
+
+    /// Returns a compact input containing every referenced dictionary key.
+    ///
+    /// The default implementation is used by non-dictionary columns. Keeping
+    /// dictionary-only hooks last preserves existing vtable slots.
+    fn compact_dictionary_bootstrap(
+        &self,
+        _array: &ArrayRef,
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
+    /// Marks the one-time release of outer vectorized scratch after a compact
+    /// dictionary bootstrap.
+    fn mark_dictionary_bootstrap_scratch_released(&mut self) -> bool {
+        false
+    }
 }
 
 /// Determines if the nullability of the existing and new input array can be used
@@ -1150,6 +1167,33 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
 }
 
 impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
+    #[cold]
+    #[inline(never)]
+    fn probe_single_dictionary<const INSERT: bool>(
+        &mut self,
+        column: &ArrayRef,
+        groups: &mut Vec<usize>,
+    ) -> Result<bool> {
+        if self.group_values[0].try_map_dictionary_groups(column, groups) {
+            return Ok(true);
+        }
+        if INSERT
+            && let Some(compact) =
+                self.group_values[0].compact_dictionary_bootstrap(column)?
+        {
+            self.vectorized_intern::<true>(&[compact], groups)?;
+            if self.group_values[0].try_map_dictionary_groups(column, groups) {
+                if self.group_values[0].mark_dictionary_bootstrap_scratch_released() {
+                    self.vectorized_operation_buffers.clear_shrink(0);
+                    self.hashes_buffer.clear();
+                    self.hashes_buffer.shrink_to_fit();
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// [`GroupValues::intern`] if `INSERT`, else [`GroupValues::lookup`].
     fn probe<const INSERT: bool>(
         &mut self,
@@ -1171,7 +1215,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         // so no lazy initialization is needed here.
         if self.has_dictionary
             && self.group_values.len() == 1
-            && self.group_values[0].try_map_dictionary_groups(&cols[0], groups)
+            && self.probe_single_dictionary::<INSERT>(&cols[0], groups)?
         {
             return Ok(());
         }
@@ -2320,6 +2364,91 @@ mod tests {
         ];
         group_values.intern(&nulls, &mut groups).unwrap();
         assert_eq!(groups, [4, 4]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn single_dictionary_compact_bootstrap_avoids_full_batch_scratch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let values: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("same"), Some("same"), None]));
+        let dictionary = |values| -> ArrayRef {
+            let keys = (0..8192)
+                .map(|row| match row % 4 {
+                    0 => Some(0),
+                    1 => Some(1),
+                    2 => Some(2),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            Arc::new(DictionaryArray::<Int8Type>::new(
+                Int8Array::from(keys),
+                values,
+            ))
+        };
+
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let mut groups = vec![];
+        group_values
+            .intern(&[dictionary(values)], &mut groups)
+            .unwrap();
+
+        let expected = (0..8192)
+            .map(|row| if row % 4 < 2 { 0 } else { 1 })
+            .collect::<Vec<_>>();
+        assert_eq!(groups, expected);
+        assert_eq!(group_values.len(), 2);
+        assert_eq!(group_values.hashes_buffer.capacity(), 0);
+        let buffers = &group_values.vectorized_operation_buffers;
+        assert_eq!(buffers.append_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_row_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_group_indices.capacity(), 0);
+        assert_eq!(buffers.equal_to_results.capacity(), 0);
+        assert_eq!(buffers.remaining_row_indices.capacity(), 0);
+
+        let fresh_values: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("next"), Some("next"), None]));
+        group_values
+            .intern(&[dictionary(fresh_values)], &mut groups)
+            .unwrap();
+        let buffers = &group_values.vectorized_operation_buffers;
+        let compact_capacities = (
+            group_values.hashes_buffer.capacity(),
+            buffers.append_row_indices.capacity(),
+            buffers.equal_to_row_indices.capacity(),
+            buffers.equal_to_group_indices.capacity(),
+            buffers.equal_to_results.capacity(),
+            buffers.remaining_row_indices.capacity(),
+        );
+        assert!(compact_capacities.0 > 0);
+        assert!(compact_capacities.0 < 8192);
+        assert!(compact_capacities.1 < 8192);
+        assert!(compact_capacities.2 < 8192);
+        assert!(compact_capacities.3 < 8192);
+        assert!(compact_capacities.4 < 8192);
+        assert!(compact_capacities.5 < 8192);
+
+        let third_values: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("third"), Some("third"), None]));
+        group_values
+            .intern(&[dictionary(third_values)], &mut groups)
+            .unwrap();
+        let buffers = &group_values.vectorized_operation_buffers;
+        assert_eq!(
+            compact_capacities,
+            (
+                group_values.hashes_buffer.capacity(),
+                buffers.append_row_indices.capacity(),
+                buffers.equal_to_row_indices.capacity(),
+                buffers.equal_to_group_indices.capacity(),
+                buffers.equal_to_results.capacity(),
+                buffers.remaining_row_indices.capacity(),
+            )
+        );
     }
 
     #[test]

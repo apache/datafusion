@@ -3,6 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::aggregates::group_values::multi_group_by::GroupColumn;
+#[cfg(not(feature = "force_hash_collisions"))]
+use arrow::array::UInt64Array;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, Int64Array,
     PrimitiveArray,
@@ -11,6 +13,8 @@ use arrow::compute::take;
 use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType, Field};
 use arrow::error::ArrowError;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
+#[cfg(not(feature = "force_hash_collisions"))]
+use datafusion_common::utils::MAX_DICTIONARY_VALUES_PER_ROW;
 use datafusion_common::{DataFusionError, Result, exec_err};
 use datafusion_execution::memory_pool::proxy::HashTableAllocExt;
 use datafusion_expr::GroupSelection;
@@ -57,6 +61,8 @@ pub struct DictionaryGroupValuesColumn<K: ArrowDictionaryKeyType + Send + Sync> 
     /// Whether the outer table guarantees each append creates a new group, so
     /// inner slots and group indices are identical.
     values_are_group_unique: bool,
+    /// Whether vectorized scratch has been released after compact bootstrap.
+    bootstrap_scratch_released: bool,
     #[cfg(test)]
     hash_builds: usize,
     _phantom: PhantomData<K>,
@@ -77,6 +83,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
             val_hashes: Vec::default(),
             cached_values: None,
             values_are_group_unique: false,
+            bootstrap_scratch_released: false,
             #[cfg(test)]
             hash_builds: 0,
             _phantom: PhantomData,
@@ -291,6 +298,68 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> DictionaryGroupValuesColumn<K> {
         Ok(slot)
     }
 
+    /// Appends a value from the scalar collision fallback while preserving the
+    /// direct dictionary-value-to-group mapping used by the single-column fast
+    /// path. Keeping this out of line avoids growing the common append path.
+    #[cold]
+    #[inline(never)]
+    fn append_group_unique_value(
+        &mut self,
+        dict_values: &ArrayRef,
+        val_idx: usize,
+    ) -> Result<usize> {
+        self.sync_value_cache(dict_values);
+        let slot = if dict_values.is_null(val_idx) {
+            self.find_or_insert_null()?
+        } else {
+            self.insert_value(dict_values, val_idx)?
+        };
+        self.val_to_inner[val_idx] = slot;
+        Ok(slot)
+    }
+
+    /// Return one row for each referenced dictionary key, plus one null key.
+    /// Interning this compact array initializes the value-to-group cache
+    /// without allocating equality scratch for the full input batch.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[cold]
+    #[inline(never)]
+    fn compact_bootstrap_array(&self, array: &ArrayRef) -> Result<Option<ArrayRef>> {
+        let dictionary = array.as_dictionary::<K>();
+        let values_len = dictionary.values().len();
+        let max_compact_rows = values_len.saturating_add(1);
+        if array.is_empty() || max_compact_rows.saturating_mul(2) >= array.len() {
+            return Ok(None);
+        }
+
+        let mut seen = vec![false; values_len];
+        let mut saw_null = false;
+        let mut rows = Vec::new();
+        for row in 0..array.len() {
+            match dictionary.key(row) {
+                Some(key) if !seen[key] => {
+                    seen[key] = true;
+                    rows.push(row as u64);
+                }
+                None if !saw_null => {
+                    saw_null = true;
+                    rows.push(row as u64);
+                }
+                _ => {}
+            }
+        }
+
+        // Keep dictionary hash creation within its values-to-rows bound while
+        // retaining a compact batch.
+        let min_rows = values_len.div_ceil(MAX_DICTIONARY_VALUES_PER_ROW);
+        if rows.len() < min_rows {
+            debug_assert!(!rows.is_empty());
+            rows.resize(min_rows, rows[0]);
+        }
+        let rows = UInt64Array::from(rows);
+        Ok(Some(take(array.as_ref(), &rows, None)?))
+    }
+
     /// Per-row fallback for `vectorized_equal_to` used when the values array is
     /// not cached and the number of rows to check is smaller than the
     /// dictionary cardinality, making the O(D) hashing in `sync_value_cache`
@@ -349,6 +418,9 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         let dict = array.as_dictionary::<K>();
         let inner_slot = match dict.key(row) {
             None => self.find_or_insert_null()?,
+            Some(val_idx) if self.values_are_group_unique => {
+                self.append_group_unique_value(dict.values(), val_idx)?
+            }
             Some(val_idx) if dict.values().is_null(val_idx) => {
                 self.find_or_insert_null()?
             }
@@ -403,6 +475,20 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
             groups.push(group);
         }
         true
+    }
+
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn compact_dictionary_bootstrap(&self, array: &ArrayRef) -> Result<Option<ArrayRef>> {
+        self.compact_bootstrap_array(array)
+    }
+
+    fn mark_dictionary_bootstrap_scratch_released(&mut self) -> bool {
+        if self.bootstrap_scratch_released {
+            false
+        } else {
+            self.bootstrap_scratch_released = true;
+            true
+        }
     }
 
     #[cfg(test)]
@@ -679,6 +765,9 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupColumn
         }
 
         self.group_to_inner = remaining.iter().map(|&old| old_to_new[old]).collect();
+        if self.group_to_inner.is_empty() {
+            self.bootstrap_scratch_released = false;
+        }
         self.check_key_overflow().expect("key overflow in take_n");
 
         emitted
@@ -873,6 +962,47 @@ mod tests {
         let out = Box::new(col).build();
         assert_eq!(out.as_dictionary::<Int32Type>().values().len(), 1);
         assert_eq!(str_values(&out), vec![None, None, Some("b".into())]);
+    }
+
+    #[test]
+    fn group_unique_scalar_append_populates_direct_mapping() {
+        let mut col = utf8_col();
+        let input = i32_dict(&[Some(0), Some(1), None], &[Some("value"), None]);
+        assert!(
+            col.dictionary_hashes(input.as_dictionary::<Int32Type>().values(), true)
+                .is_some()
+        );
+        col.append_val(&input, 0).unwrap();
+        col.append_val(&input, 1).unwrap();
+
+        let mut groups = vec![];
+        assert!(col.try_map_dictionary_groups(&input, &mut groups));
+        assert_eq!(groups, [0, 1, 1]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn compact_bootstrap_skips_non_compact_input() {
+        let col = utf8_col();
+        let input = i32_dict(
+            &[Some(0), Some(1), Some(0), Some(1)],
+            &[Some("a"), Some("b")],
+        );
+        assert!(col.compact_bootstrap_array(&input).unwrap().is_none());
+    }
+
+    #[test]
+    fn bootstrap_release_state_resets_only_when_empty() {
+        let mut col = utf8_col();
+        let input = i32_dict(&[Some(0), Some(1)], &[Some("a"), Some("b")]);
+        col.append_val(&input, 0).unwrap();
+        col.append_val(&input, 1).unwrap();
+        col.bootstrap_scratch_released = true;
+
+        col.take_n(1);
+        assert!(col.bootstrap_scratch_released);
+        col.take_n(1);
+        assert!(!col.bootstrap_scratch_released);
     }
 
     #[test]
