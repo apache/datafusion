@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, Result, TableReference,
+    Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
     assert_contains,
 };
 use datafusion_expr::expr::{Alias, WindowFunction, WindowFunctionParams};
@@ -597,6 +597,42 @@ fn unparse_preserves_derived_aggregate_output_name() -> Result<()> {
         sql,
         @r#"SELECT `sum_40j1_46j1_id_41` FROM (SELECT sum(`j1`.`j1_id`) AS `visible`, sum(`j1`.`j1_id`) AS `sum_40j1_46j1_id_41` FROM `j1`)"#
     );
+    Ok(())
+}
+
+#[test]
+fn unparse_null_list_literal() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("j1_id", DataType::Int32, false)]);
+    let list_type =
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+    let plan = table_scan(Some("j1"), &schema, None)?
+        .project(vec![
+            col("j1.j1_id"),
+            Expr::Literal(ScalarValue::try_new_null(&list_type)?, None).alias("l"),
+        ])?
+        .build()?;
+
+    let unparsed = plan_to_sql(&plan)?.to_string();
+    assert_snapshot!(
+        unparsed,
+        @"SELECT j1.j1_id, CAST(NULL AS INTEGER[]) AS l FROM j1"
+    );
+
+    // Replanning the unparsed SQL must recover the list type. A bare `NULL`
+    // replans as the `Null` type, and `array_dims(l)` then fails at execution.
+    let statement = Parser::new(&GenericDialect {})
+        .try_with_sql(&unparsed)?
+        .parse_statement()?;
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let replanned = SqlToRel::new(&context).sql_statement_to_plan(statement)?;
+    let field = replanned.schema().field_with_unqualified_name("l")?;
+    match field.data_type() {
+        DataType::List(item) => assert_eq!(item.data_type(), &DataType::Int32),
+        other => panic!("expected List<Int32>, got {other}"),
+    }
+
     Ok(())
 }
 

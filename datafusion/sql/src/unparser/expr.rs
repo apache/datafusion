@@ -28,7 +28,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{
     DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
-    FieldRef,
+    FieldRef, TimeUnit,
 };
 use arrow::util::display::array_value_to_string;
 use datafusion_common::{
@@ -1321,6 +1321,27 @@ impl Unparser<'_> {
     fn scalar_to_sql(&self, v: &ScalarValue) -> Result<ast::Expr> {
         match v {
             ScalarValue::Null => Ok(ast::Expr::value(ast::Value::Null)),
+            // The list arms below render the child values without checking whether
+            // the list itself is null, and the struct/map/union arms reject every
+            // value. Catch nulls of these types first. A null list keeps its element
+            // type as `CAST(NULL AS <element>[])`, so expressions such as
+            // `array_dims` can be planned again after unparsing.
+            ScalarValue::List(_)
+            | ScalarValue::LargeList(_)
+            | ScalarValue::FixedSizeList(_)
+            | ScalarValue::ListView(_)
+            | ScalarValue::LargeListView(_)
+                if v.is_null() =>
+            {
+                self.null_list_to_sql(v)
+            }
+            // Struct, map and union have no SQL cast type in the unparser, so a
+            // null of those types still renders as a bare `NULL`.
+            ScalarValue::Struct(_) | ScalarValue::Map(_) | ScalarValue::Union(..)
+                if v.is_null() =>
+            {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
             ScalarValue::Boolean(Some(b)) => {
                 Ok(ast::Expr::value(ast::Value::Boolean(b.to_owned())))
             }
@@ -1581,6 +1602,68 @@ impl Unparser<'_> {
             ScalarValue::Union(..) => not_impl_err!("Unsupported scalar: {v:?}"),
             ScalarValue::Dictionary(_k, v) => self.scalar_to_sql(v),
             ScalarValue::RunEndEncoded(_, _, v) => self.scalar_to_sql(v),
+        }
+    }
+
+    /// Renders a null list as `CAST(NULL AS <element>[])` so the list element
+    /// type survives the round trip instead of collapsing to the `Null` type.
+    ///
+    /// The cast is only emitted when the SQL type parses back to the same Arrow
+    /// type. Types without a lossless SQL mapping (for example `Date64` or a
+    /// millisecond timestamp, which would replan as a nanosecond timestamp)
+    /// fall back to a bare `NULL`: a lossy cast would coerce the surrounding
+    /// expression and can overflow its inputs.
+    fn null_list_to_sql(&self, v: &ScalarValue) -> Result<ast::Expr> {
+        let data_type = v.data_type();
+        if !Self::null_cast_preserves_type(&data_type) {
+            return Ok(ast::Expr::value(ast::Value::Null));
+        }
+
+        let Ok(data_type) =
+            self.arrow_dtype_to_ast_dtype(&data_type.clone().into_nullable_field_ref())
+        else {
+            return Ok(ast::Expr::value(ast::Value::Null));
+        };
+
+        Ok(ast::Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(ast::Expr::value(ast::Value::Null)),
+            data_type,
+            format: None,
+        })
+    }
+
+    /// Returns true when `CAST(NULL AS <sql type>)` for `data_type` replans to
+    /// the same Arrow type.
+    fn null_cast_preserves_type(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
+            | DataType::Date32
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _) => true,
+            // The SQL type has no precision, so only nanosecond timestamps
+            // parse back unchanged. A timezone would also be replaced by the
+            // session's timezone.
+            DataType::Timestamp(TimeUnit::Nanosecond, None) => true,
+            DataType::List(inner)
+            | DataType::LargeList(inner)
+            | DataType::ListView(inner)
+            | DataType::LargeListView(inner)
+            | DataType::FixedSizeList(inner, _) => {
+                Self::null_cast_preserves_type(inner.data_type())
+            }
+            _ => false,
         }
     }
 
@@ -1991,10 +2074,13 @@ mod tests {
 
     use crate::unparser::dialect::{MySqlDialect, SnowflakeDialect, SqliteDialect};
     use arrow::array::{LargeListArray, LargeListViewArray, ListArray, ListViewArray};
-    use arrow::datatypes::{DataType::Int8, Field, Int32Type, Schema, TimeUnit};
+    use arrow::datatypes::{
+        DataType::Int8, Field, Int32Type, Schema, TimeUnit, UnionFields, UnionMode,
+    };
     use ast::ObjectName;
     use datafusion_common::datatype::DataTypeExt;
-    use datafusion_common::{Spans, TableReference};
+    use datafusion_common::scalar::ScalarStructBuilder;
+    use datafusion_common::{DataFusionError, Spans, TableReference};
     use datafusion_expr::utils::COUNT_STAR_EXPANSION;
     use datafusion_expr::{
         ColumnarValue, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
@@ -3558,6 +3644,140 @@ mod tests {
 
         let ast = unparser.expr_to_sql(&expr)?;
         assert_eq!(ast.to_string(), "ARRAY[ARRAY[1, 2], ARRAY[3, 4]]");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_nested_scalar_value_to_sql() -> Result<()> {
+        let item = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let map_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let data_types = [
+            (DataType::List(Arc::clone(&item)), "CAST(NULL AS INTEGER[])"),
+            (
+                DataType::LargeList(Arc::clone(&item)),
+                "CAST(NULL AS INTEGER[])",
+            ),
+            (
+                DataType::FixedSizeList(Arc::clone(&item), 2),
+                "CAST(NULL AS INTEGER[2])",
+            ),
+            (
+                DataType::ListView(Arc::clone(&item)),
+                "CAST(NULL AS INTEGER[])",
+            ),
+            (
+                DataType::LargeListView(Arc::clone(&item)),
+                "CAST(NULL AS INTEGER[])",
+            ),
+            (
+                DataType::List(Arc::new(Field::new_list_field(DataType::Date64, true))),
+                // `DATETIME[]` would replan as `List<Timestamp(ns)>`.
+                "NULL",
+            ),
+            (
+                DataType::List(Arc::new(Field::new_list_field(
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    true,
+                ))),
+                // `TIMESTAMP[]` would replan as `List<Timestamp(ns)>`.
+                "NULL",
+            ),
+            (
+                DataType::List(Arc::new(Field::new_list_field(
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    true,
+                ))),
+                "CAST(NULL AS TIMESTAMP[])",
+            ),
+            (
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                "NULL",
+            ),
+            (DataType::Map(map_entries, false), "NULL"),
+            (
+                DataType::Union(
+                    UnionFields::try_new(
+                        vec![0],
+                        vec![Field::new("a", DataType::Int32, true)],
+                    )?,
+                    UnionMode::Sparse,
+                ),
+                "NULL",
+            ),
+        ];
+
+        for (data_type, expected) in data_types {
+            let expr = Expr::Literal(ScalarValue::try_new_null(&data_type)?, None);
+            let sql = expr_to_sql(&expr)
+                .map_err(|e| e.context(format!("data type: {data_type}")))?;
+            assert_eq!(sql.to_string(), expected, "data type: {data_type}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_null_nested_scalar_value_to_sql() -> Result<()> {
+        let list_type =
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+        let list_with_null_element = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[
+                ScalarValue::try_new_null(&list_type)?,
+                ScalarValue::List(ScalarValue::new_list_nullable(
+                    &[ScalarValue::Int32(Some(1))],
+                    &DataType::Int32,
+                )),
+            ],
+            &list_type,
+        ));
+        assert_eq!(
+            expr_to_sql(&Expr::Literal(list_with_null_element, None))?.to_string(),
+            "[CAST(NULL AS INTEGER[]), [1]]"
+        );
+
+        let empty_list =
+            ScalarValue::List(ScalarValue::new_list_nullable(&[], &DataType::Int32));
+        assert_eq!(
+            expr_to_sql(&Expr::Literal(empty_list, None))?.to_string(),
+            "[]"
+        );
+
+        let non_null_struct = ScalarStructBuilder::new()
+            .with_scalar(
+                Field::new("a", DataType::Int32, true),
+                ScalarValue::Int32(Some(1)),
+            )
+            .build()?;
+        let err = expr_to_sql(&Expr::Literal(non_null_struct, None)).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::NotImplemented(_)),
+            "unexpected error: {err}"
+        );
+
+        // A struct with a null child is still a non-null struct: child nullness
+        // must not make it render as `NULL`.
+        let struct_with_null_child = ScalarStructBuilder::new()
+            .with_scalar(
+                Field::new("a", DataType::Int32, true),
+                ScalarValue::Int32(None),
+            )
+            .build()?;
+        let err = expr_to_sql(&Expr::Literal(struct_with_null_child, None)).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::NotImplemented(_)),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }
