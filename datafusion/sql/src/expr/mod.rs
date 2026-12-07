@@ -496,11 +496,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 )))
             }
 
-            SQLExpr::IsNull(expr) => Ok(Expr::IsNull(Box::new(
+            SQLExpr::IsNull { expr, syntax: _ } => Ok(Expr::IsNull(Box::new(
                 self.sql_expr_to_logical_expr(*expr, schema, planner_context)?,
             ))),
 
-            SQLExpr::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(
+            SQLExpr::IsNotNull { expr, syntax: _ } => Ok(Expr::IsNotNull(Box::new(
                 self.sql_expr_to_logical_expr(*expr, schema, planner_context)?,
             ))),
 

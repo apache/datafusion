@@ -301,6 +301,7 @@ impl Unparser<'_> {
                         units,
                         start_bound,
                         end_bound: Some(end_bound),
+                        exclusion: None,
                     })
                 } else {
                     None
@@ -335,6 +336,7 @@ impl Unparser<'_> {
                     null_treatment: null_treatment.map(null_treatment_to_sql),
                     over,
                     within_group: vec![],
+                    keep: None,
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                 }))
@@ -449,6 +451,7 @@ impl Unparser<'_> {
                     null_treatment: null_treatment.map(null_treatment_to_sql),
                     over: None,
                     within_group,
+                    keep: None,
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                 }))
@@ -514,12 +517,14 @@ impl Unparser<'_> {
                     negated: *negated,
                 })
             }
-            Expr::IsNull(expr) => {
-                Ok(ast::Expr::IsNull(Box::new(self.expr_to_sql_inner(expr)?)))
-            }
-            Expr::IsNotNull(expr) => Ok(ast::Expr::IsNotNull(Box::new(
-                self.expr_to_sql_inner(expr)?,
-            ))),
+            Expr::IsNull(expr) => Ok(ast::Expr::IsNull {
+                expr: Box::new(self.expr_to_sql_inner(expr)?),
+                syntax: ast::IsNullSyntax::IsNull,
+            }),
+            Expr::IsNotNull(expr) => Ok(ast::Expr::IsNotNull {
+                expr: Box::new(self.expr_to_sql_inner(expr)?),
+                syntax: ast::IsNotNullSyntax::IsNotNull,
+            }),
             Expr::IsTrue(expr) => {
                 Ok(ast::Expr::IsTrue(Box::new(self.expr_to_sql_inner(expr)?)))
             }
@@ -685,6 +690,7 @@ impl Unparser<'_> {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            keep: None,
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
         }))
@@ -1044,12 +1050,14 @@ impl Unparser<'_> {
             ast::Expr::IsNotFalse(expr) => ast::Expr::IsNotFalse(Box::new(
                 self.remove_unnecessary_nesting(*expr, left_op, IS),
             )),
-            ast::Expr::IsNull(expr) => ast::Expr::IsNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
-            )),
-            ast::Expr::IsNotNull(expr) => ast::Expr::IsNotNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
-            )),
+            ast::Expr::IsNull { expr, syntax } => ast::Expr::IsNull {
+                expr: Box::new(self.remove_unnecessary_nesting(*expr, left_op, IS)),
+                syntax,
+            },
+            ast::Expr::IsNotNull { expr, syntax } => ast::Expr::IsNotNull {
+                expr: Box::new(self.remove_unnecessary_nesting(*expr, left_op, IS)),
+                syntax,
+            },
             ast::Expr::IsUnknown(expr) => ast::Expr::IsUnknown(Box::new(
                 self.remove_unnecessary_nesting(*expr, left_op, IS),
             )),
@@ -1851,6 +1859,7 @@ impl Unparser<'_> {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            keep: None,
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
         }))

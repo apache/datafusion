@@ -186,7 +186,7 @@ rstest = "0.28.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "^0.11.0"
-sqlparser = { version = "0.64.0", git = "https://github.com/apache/datafusion-sqlparser-rs", rev = "ba850faff0d7bde0193e4c8635fdf5155a801d97", default-features = false, features = [
+sqlparser = { version = "0.64.0", git = "https://github.com/blaginin/datafusion-sqlparser-rs", rev = "dad25c80fbaaa086352455a0164f170157b8d8b8", default-features = false, features = [
     "std",
     "visitor",
 ] }

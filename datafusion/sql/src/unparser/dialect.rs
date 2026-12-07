@@ -542,6 +542,7 @@ impl PostgreSqlDialect {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            keep: None,
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
         }))

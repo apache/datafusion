@@ -79,6 +79,7 @@ impl QueryBuilder {
             .map(|order_by_kind| ast::OrderBy {
                 kind: order_by_kind.clone(),
                 interpolate: None,
+                siblings: false,
             });
 
         Ok(ast::Query {

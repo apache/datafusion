@@ -14,7 +14,7 @@ use crate::{expr::Sort, lit};
 use std::fmt::{self, Formatter};
 use std::hash::Hash;
 
-use datafusion_common::{Result, ScalarValue, plan_err};
+use datafusion_common::{Result, ScalarValue, not_impl_err, plan_err};
 #[cfg(feature = "sql")]
 use sqlparser::ast::{self, ValueWithSpan};
 
@@ -106,6 +106,12 @@ impl TryFrom<ast::WindowFrame> for WindowFrame {
     type Error = datafusion_common::error::DataFusionError;
 
     fn try_from(value: ast::WindowFrame) -> Result<Self> {
+        match value.exclusion {
+            None | Some(ast::WindowFrameExclusion::NoOthers) => {}
+            Some(exclusion) => {
+                return not_impl_err!("Window frame {exclusion} is not supported");
+            }
+        }
         let start_bound = WindowFrameBound::try_parse(value.start_bound, &value.units)?;
         let end_bound = match value.end_bound {
             Some(bound) => WindowFrameBound::try_parse(bound, &value.units)?,
@@ -503,6 +509,7 @@ mod tests {
             units: ast::WindowFrameUnits::Range,
             start_bound: ast::WindowFrameBound::Following(None),
             end_bound: None,
+            exclusion: None,
         };
         let err = WindowFrame::try_from(window_frame).unwrap_err();
         assert_eq!(
@@ -514,6 +521,7 @@ mod tests {
             units: ast::WindowFrameUnits::Range,
             start_bound: ast::WindowFrameBound::Preceding(None),
             end_bound: Some(ast::WindowFrameBound::Preceding(None)),
+            exclusion: None,
         };
         let err = WindowFrame::try_from(window_frame).unwrap_err();
         assert_eq!(
@@ -529,6 +537,7 @@ mod tests {
             end_bound: Some(ast::WindowFrameBound::Preceding(Some(Box::new(
                 ast::Expr::value(ast::Value::Number("1".to_string(), false)),
             )))),
+            exclusion: None,
         };
 
         let window_frame = WindowFrame::try_from(window_frame)?;
