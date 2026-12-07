@@ -1579,8 +1579,20 @@ impl MaterializingSortMergeJoinStream {
                 //     batch of pairs accumulates — then advance streamed.
                 //     The group stays for the next streamed row.
                 Ordering::Equal => {
+                    let mut straddled = false;
                     while !self.pair_streamed_row_with_group() {
                         self.freeze_and_emit(emitter).await?;
+                        straddled = true;
+                    }
+                    // The deferred filter needs a row's pairs back to back, and a
+                    // Full join's next `freeze_all` stages null-joined buffered
+                    // rows ahead of the rest of a row that straddled a freeze.
+                    if straddled
+                        && self.deferred_filtering
+                        && self.join_type == JoinType::Full
+                    {
+                        self.restore_spilled_batches_for_freeze().await?;
+                        self.freeze_streamed()?;
                     }
                     if !self.try_advance_streamed_row() {
                         self.load_next_streamed_batch().await?;

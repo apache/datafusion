@@ -5820,6 +5820,65 @@ async fn join_left_keeps_nulls_of_passing_null_joined_pair() -> Result<()> {
     Ok(())
 }
 
+/// A Full join row whose pairs straddle a freeze, and of which only the first
+/// passes the filter, keeps just that pair when a buffered group that matches
+/// nothing comes before the rest of its pairs reach the deferred filter.
+#[tokio::test]
+async fn join_full_filtered_row_straddling_a_freeze() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![5, 7, 8, 9]),
+        ("b1", &vec![0, 0, 0, 0]),
+        ("c1", &vec![1, 2, 3, 4]),
+    );
+    let right = build_table(
+        ("a2", &vec![5, 5, 5, 5, 5, 6, 10]),
+        ("b2", &vec![0, 1, 1, 1, 1, 0, 0]),
+        ("c2", &vec![10, 11, 12, 13, 14, 15, 16]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    // `b2 < 1`
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("b2", 0)),
+        Operator::Lt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+    ));
+    let filter = early_filter(expression, &["b2"], &left.schema(), &right.schema());
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        Full,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(4)),
+    );
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+    assert_snapshot!(batches_to_sort_string(&batches), @r"
+    +----+----+----+----+----+----+
+    | a1 | b1 | c1 | a2 | b2 | c2 |
+    +----+----+----+----+----+----+
+    |    |    |    | 10 | 0  | 16 |
+    |    |    |    | 5  | 1  | 11 |
+    |    |    |    | 5  | 1  | 12 |
+    |    |    |    | 5  | 1  | 13 |
+    |    |    |    | 5  | 1  | 14 |
+    |    |    |    | 6  | 0  | 15 |
+    | 5  | 0  | 1  | 5  | 0  | 10 |
+    | 7  | 0  | 2  |    |    |    |
+    | 8  | 0  | 3  |    |    |    |
+    | 9  | 0  | 4  |    |    |    |
+    +----+----+----+----+----+----+
+    ");
+    Ok(())
+}
+
 /// A wrapped multi-source freeze that also carries a null buffered index.
 ///
 /// `buffered_rows` has two independent offsets in play on the
