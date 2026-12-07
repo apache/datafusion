@@ -2335,6 +2335,11 @@ pub struct AggregateExecNode {
     /// Output schema preserved by physical optimizer rewrites.
     #[prost(message, optional, tag = "14")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// Number of entries in `groups` (one per grouping set). Needed because
+    /// `groups` is empty when there are no group expressions, as in
+    /// `GROUPING SETS (())`.
+    #[prost(uint32, tag = "15")]
+    pub num_groups: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GlobalLimitExecNode {
