@@ -857,6 +857,23 @@ datafusion public abc_multi_order CREATE EXTERNAL TABLE abc_multi_order STORED A
 statement ok
 DROP TABLE abc_multi_order;
 
+# show_external_create_table_with_multiple_orders
+statement ok
+CREATE EXTERNAL TABLE abc_multiple_orders
+STORED AS CSV
+WITH ORDER (c1, c2 DESC)
+WITH ORDER (c3)
+LOCATION '../../testing/data/csv/aggregate_test_100.csv'
+OPTIONS ('format.has_header' 'true');
+
+query TTTT
+SHOW CREATE TABLE abc_multiple_orders;
+----
+datafusion public abc_multiple_orders CREATE EXTERNAL TABLE abc_multiple_orders STORED AS CSV WITH ORDER (c1, c2 DESC) WITH ORDER (c3) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
+
+statement ok
+DROP TABLE abc_multiple_orders;
+
 # show_external_create_table_with_order_nulls
 statement ok
 CREATE EXTERNAL TABLE abc_order_nulls
