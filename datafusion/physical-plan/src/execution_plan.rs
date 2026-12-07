@@ -78,8 +78,8 @@ use futures::stream::{StreamExt, TryStreamExt};
 ///
 /// ## Batch size
 ///
-/// The configured [`batch_size`] is the target number of rows per internal
-/// processing step and per output batch.
+/// The configured [`batch_size`] is the target number of rows for each output batch
+/// AND the target number of rows for internal processing steps.
 ///
 /// For example, a hash join with `batch_size` set to 100 should:
 ///
