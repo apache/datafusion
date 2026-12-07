@@ -37,7 +37,8 @@ use crate::physical_optimizer::test_utils::{
     projection_exec, projection_exec_with_alias, repartition_exec, schema,
     simple_projection_exec, sort_exec, sort_exec_with_fetch,
     sort_exec_with_fetch_and_preserve_partitioning, sort_expr, sort_expr_named,
-    sort_preserving_merge_exec_with_fetch, test_scan_with_ordering, union_exec,
+    sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch,
+    test_scan_with_ordering, union_exec,
 };
 
 #[test]
@@ -1949,6 +1950,97 @@ fn test_sort_pushdown_exact_more_partitions_under_merge() {
           -   BufferExec: capacity=357913941
           -     LocalLimitExec: fetch=10
           -       TestScan: requested_ordering=[a@0 ASC]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_under_larger_merge_fetch_unchanged() {
+    // The sort keeps 10 rows per partition and the merge 20. Over the one
+    // original partition that is 10 rows; over three it would be up to 20, so
+    // the plan is left alone.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        splitting_scan(true, 3),
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 20);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC], fetch=20
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC], fetch=20
+          -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+          -     TestScan
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_more_partitions_under_merge_without_fetch_unchanged() {
+    // The merge keeps every row, so splitting would return 10 rows per new
+    // partition instead of 10 in total. The plan is left alone.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        splitting_scan(true, 3),
+    );
+    let plan = sort_preserving_merge_exec(ordering, sort);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC]
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC]
+          -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+          -     TestScan
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_inexact_more_partitions_under_merge_unchanged() {
+    // `Inexact` must keep the partitioning, so an answer that changes it is
+    // ignored under a merge too.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        splitting_scan(false, 3),
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+          -     TestScan
     "
     );
 }

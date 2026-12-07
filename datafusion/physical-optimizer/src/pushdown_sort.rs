@@ -132,6 +132,16 @@ fn pushdown_sorts(
             let required_ordering = sort_child.expr();
             let input_partitions = sort_input.output_partitioning().partition_count();
             match sort_input.try_pushdown_sort(required_ordering)? {
+                // The sort's fetch applies to each partition. With more
+                // partitions it would keep more rows in total, which the merge
+                // only trims back when its own fetch is no larger.
+                SortOrderPushdownResult::Exact { inner }
+                    if inner.output_partitioning().partition_count()
+                        != input_partitions
+                        && !merge_fetch_covers(sort_child.fetch(), spm.fetch()) =>
+                {
+                    return Ok(Transformed::no(plan));
+                }
                 SortOrderPushdownResult::Exact { inner } => {
                     // Preserve fetch (LIMIT) from the eliminated SortExec.
                     // Use LocalLimitExec (not Global) since input is multi-partition.
@@ -157,6 +167,13 @@ fn pushdown_sorts(
                         SortPreservingMergeExec::new(spm.expr().clone(), buffered)
                             .with_fetch(spm.fetch());
                     return Ok(Transformed::yes(Arc::new(new_spm)));
+                }
+                SortOrderPushdownResult::Inexact { inner }
+                    if inner.output_partitioning().partition_count()
+                        != input_partitions =>
+                {
+                    // `Inexact` must keep the partitioning; the sort relies on it.
+                    return Ok(Transformed::no(plan));
                 }
                 SortOrderPushdownResult::Inexact { inner } => {
                     let new_sort = SortExec::new(required_ordering.clone(), inner)
@@ -290,6 +307,18 @@ fn pushdown_sorts(
         }
     })
     .data()
+}
+
+/// Whether a merge with `merge_fetch` returns the same rows when the
+/// per-partition `sort_fetch` below it applies to more partitions: true when
+/// the sort keeps every row, or the merge keeps no more rows than one partition.
+fn merge_fetch_covers(sort_fetch: Option<usize>, merge_fetch: Option<usize>) -> bool {
+    match sort_fetch {
+        None => true,
+        Some(sort_fetch) => {
+            merge_fetch.is_some_and(|merge_fetch| merge_fetch <= sort_fetch)
+        }
+    }
 }
 
 /// Per-partition capacity of the `BufferExec` that replaces a removed sort.
