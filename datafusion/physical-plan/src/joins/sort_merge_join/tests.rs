@@ -9017,16 +9017,18 @@ fn assert_streamed_order(batches: &[RecordBatch]) {
     );
 }
 
-/// An Inner join with a filter filters the pairs of each freeze before it
-/// materializes them. It must keep the same pairs as a hash join whatever the
-/// batch size, which decides where a freeze cuts a group, and whatever the order
-/// of the filter's columns. The pseudo-random values pass `c2 > c1` for about
-/// half of the pairs, and their NULLs pass for none. Freezes that materialize
-/// whole batches are covered by the high-pass filter and by the single pairs of
+/// A join with a filter filters the pairs of each freeze before it materializes
+/// them. It must keep the same rows as a hash join whatever the batch size, which
+/// decides where a freeze cuts a group, and whatever the order of the filter's
+/// columns. The pseudo-random values pass `c2 > c1` for about half of the pairs,
+/// and their NULLs pass for none. Freezes that materialize whole batches are
+/// covered by the high-pass filter of an Inner join and by the single pairs of
 /// `batch_size` 1, whose indices form ranges. A filter that reads no columns must
-/// still run for every pair.
+/// still run for every pair. An outer join null-joins a streamed row whose pairs
+/// all fail, also a row with one pair, and a Full join a buffered row only when it
+/// fails with every streamed row.
 #[tokio::test]
-async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
+async fn join_early_filtering_matches_hash_join() -> Result<()> {
     let ((left_batches, left_schema), (right_batches, right_schema)) =
         early_filtering_inputs();
     let on = early_filtering_on(&left_schema, &right_schema)?;
@@ -9037,27 +9039,31 @@ async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
         (column_free_early_filter(true), true),
         (column_free_early_filter(false), false),
     ];
-    for (filter, keeps_pairs) in filters {
-        for batch_size in [1, 7, 300, 8192] {
-            let (stream, expected) = join_get_stream_and_get_expected(
-                build_table_from_batches(left_batches.clone()),
-                build_table_from_batches(right_batches.clone()),
-                build_table_from_batches(left_batches.clone()),
-                build_table_from_batches(right_batches.clone()),
-                on.clone(),
-                Inner,
-                Some(filter.clone()),
-                batch_size,
-            )
-            .await?;
-            let output = common::collect(stream).await?;
-            assert_eq!(expected.num_rows() > 0, keeps_pairs, "filter {filter}");
-            assert_streamed_order(&output);
-            assert_eq!(
-                prepare_record_batches_for_cmp(&expected.schema(), output),
-                expected,
-                "filter {filter} with batch_size {batch_size}"
-            );
+    for join_type in [Inner, Left, Right, Full] {
+        for (filter, keeps_pairs) in &filters {
+            for batch_size in [1, 7, 300, 8192] {
+                let (stream, expected) = join_get_stream_and_get_expected(
+                    build_table_from_batches(left_batches.clone()),
+                    build_table_from_batches(right_batches.clone()),
+                    build_table_from_batches(left_batches.clone()),
+                    build_table_from_batches(right_batches.clone()),
+                    on.clone(),
+                    join_type,
+                    Some(filter.clone()),
+                    batch_size,
+                )
+                .await?;
+                let output = common::collect(stream).await?;
+                if join_type == Inner {
+                    assert_eq!(expected.num_rows() > 0, *keeps_pairs, "filter {filter}");
+                    assert_streamed_order(&output);
+                }
+                assert_eq!(
+                    prepare_record_batches_for_cmp(&expected.schema(), output),
+                    expected,
+                    "{join_type} join, filter {filter} with batch_size {batch_size}"
+                );
+            }
         }
     }
     Ok(())
