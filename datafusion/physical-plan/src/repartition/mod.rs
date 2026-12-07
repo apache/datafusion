@@ -9,7 +9,6 @@
 use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::task::{Context, Poll};
 use std::vec;
@@ -419,13 +418,8 @@ impl RepartitionExecState {
 
         let num_input_partitions = input.output_partitioning().partition_count();
         let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
-        let send_time_labels = (0..output_partitions)
-            .map(|_| OnceLock::new())
-            .collect::<Arc<[_]>>();
-
         for i in 0..num_input_partitions {
-            let metrics =
-                RepartitionMetrics::new(i, Arc::clone(&send_time_labels), metrics);
+            let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
 
             let timer = metrics.fetch_time.timer();
             let stream = input.execute(i, Arc::clone(ctx))?;
@@ -1668,7 +1662,6 @@ struct RepartitionMetrics {
     /// registration avoids creating metrics for every input/output partition
     /// pair, which is significant for operators with many partitions.
     send_time: Vec<Option<metrics::Time>>,
-    send_time_labels: Arc<[OnceLock<metrics::Label>]>,
     metrics: ExecutionPlanMetricsSet,
     input_partition: usize,
 }
@@ -1676,7 +1669,7 @@ struct RepartitionMetrics {
 impl RepartitionMetrics {
     pub fn new(
         input_partition: usize,
-        send_time_labels: Arc<[OnceLock<metrics::Label>]>,
+        output_partitions: usize,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
         // Time in nanos to execute child operator and fetch batches
@@ -1687,27 +1680,23 @@ impl RepartitionMetrics {
         let repartition_time =
             MetricBuilder::new(metrics).subset_time("repartition_time", input_partition);
 
-        let send_time = vec![None; send_time_labels.len()];
+        let send_time = vec![None; output_partitions];
 
         Self {
             fetch_time,
             repartition_time,
             send_time,
-            send_time_labels,
             metrics: metrics.clone(),
             input_partition,
         }
     }
 
     fn send_time(&mut self, output_partition: usize) -> &metrics::Time {
-        let send_time_labels = &self.send_time_labels;
         let metrics = &self.metrics;
         let input_partition = self.input_partition;
         self.send_time[output_partition].get_or_insert_with(|| {
-            let label = send_time_labels[output_partition]
-                .get_or_init(|| metrics::Label::new("outputPartition", output_partition));
             MetricBuilder::new(metrics)
-                .with_label(label.clone())
+                .with_label(metrics::Label::new("outputPartition", output_partition))
                 .subset_time("send_time", input_partition)
         })
     }
@@ -2824,10 +2813,7 @@ mod tests {
     #[test]
     fn send_time_metrics_are_registered_on_first_use() {
         let metrics = ExecutionPlanMetricsSet::new();
-        let labels = (0..3).map(|_| OnceLock::new()).collect::<Arc<[_]>>();
-        let mut repartition_metrics = RepartitionMetrics::new(1, labels, &metrics);
-        assert!(repartition_metrics.send_time_labels[0].get().is_none());
-        assert!(repartition_metrics.send_time_labels[2].get().is_none());
+        let mut repartition_metrics = RepartitionMetrics::new(1, 3, &metrics);
 
         let stale_metrics = metrics.clone_inner();
         assert!(
@@ -2842,8 +2828,6 @@ mod tests {
         repartition_metrics
             .send_time(2)
             .add_duration(std::time::Duration::from_nanos(5));
-        assert!(repartition_metrics.send_time_labels[0].get().is_none());
-        assert!(repartition_metrics.send_time_labels[2].get().is_some());
 
         assert!(
             stale_metrics
