@@ -52,7 +52,16 @@ impl RequestDictionaryStatistics {
     fn has_untransformed_candidate(plan: &LogicalPlan) -> bool {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
+                let input_schema = aggregate.input.schema();
                 !aggregate.group_expr.is_empty()
+                    && aggregate.group_expr.iter().all(|expr| {
+                        let Expr::Column(column) = expr else {
+                            return false;
+                        };
+                        unique_column_index(input_schema, column).is_some_and(|index| {
+                            input_schema.field(index).data_type() == &DataType::Utf8View
+                        })
+                    })
                     && group_request_reaches_scan(aggregate.input.as_ref())
             }
             LogicalPlan::Projection(projection) => {
@@ -62,16 +71,18 @@ impl RequestDictionaryStatistics {
                 let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
                     return false;
                 };
+                if matches!(
+                    scan.source.unfiltered_num_rows(),
+                    Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS
+                ) {
+                    return false;
+                }
                 filter
                     .input
                     .schema()
                     .fields()
                     .iter()
                     .any(|field| field.data_type() == &DataType::Utf8View)
-                    && !matches!(
-                        scan.source.unfiltered_num_rows(),
-                        Precision::Exact(rows) if rows < MIN_DICTIONARY_FILTER_ROWS
-                    )
             }
             _ => false,
         }
@@ -844,10 +855,11 @@ mod tests {
                 .build()
         };
 
-        let optimized = optimize(
-            plan(Precision::Exact(MIN_DICTIONARY_FILTER_ROWS - 1))?,
-            true,
-        )?;
+        let small_plan = plan(Precision::Exact(MIN_DICTIONARY_FILTER_ROWS - 1))?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &small_plan
+        ));
+        let optimized = optimize(small_plan, true)?;
         assert!(requests(&optimized).is_empty());
         let optimized = optimize_with_built_in_final_pass(plan(Precision::Exact(
             MIN_DICTIONARY_FILTER_ROWS - 1,
@@ -961,6 +973,27 @@ mod tests {
             .rewrite(plan, &context)?;
         assert!(!rewritten.transformed);
         assert!(requests(&rewritten.data).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_final_pass_skips_non_string_aggregate_candidate() -> Result<()> {
+        for group_expr in [vec![col("value")], vec![col("key"), col("value")]] {
+            let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+                .aggregate(group_expr, Vec::<Expr>::new())?
+                .build()?;
+            assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+                &plan
+            ));
+
+            let mut options = ConfigOptions::default();
+            options.optimizer.enable_dictionary_preservation = true;
+            let context = OptimizerContext::new_with_config_options(Arc::new(options));
+            let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
+                .rewrite(plan, &context)?;
+            assert!(!rewritten.transformed);
+            assert!(requests(&rewritten.data).is_empty());
+        }
         Ok(())
     }
 

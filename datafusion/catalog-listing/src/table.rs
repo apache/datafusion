@@ -229,7 +229,7 @@ pub struct ListingTable {
     definition: Option<String>,
     /// Cache for collected file statistics
     collected_statistics: Option<Arc<FileStatisticsCache>>,
-    /// Exact full-table row count from the latest unfiltered file listing.
+    /// Exact full-table row count cached from a complete unfiltered file listing.
     unfiltered_num_rows: Arc<AtomicUsize>,
     /// Constraints applied to this table
     constraints: Constraints,
