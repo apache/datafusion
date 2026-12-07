@@ -10413,117 +10413,6 @@ mod tests {
         };
     }
 
-    /// A count-over-`key` aggregate, shared by the `output_bytes` test below.
-    ///
-    /// Stages that consume partial state read `count`'s state schema, which
-    /// for `count` is a non-null `Int64` like the raw input column.
-    struct OutputMetricsFixture {
-        output_schema: SchemaRef,
-        input_schema: SchemaRef,
-        group_by: PhysicalGroupBy,
-        aggr_expr: Vec<Arc<AggregateFunctionExpr>>,
-    }
-
-    impl OutputMetricsFixture {
-        fn new(mode: AggregateMode) -> Result<Self> {
-            let output_schema = Arc::new(Schema::new(vec![
-                Field::new("key", DataType::Int64, false),
-                Field::new("value", DataType::Int64, false),
-            ]));
-            let group_by = PhysicalGroupBy::new_single(vec![(
-                col("key", &output_schema)?,
-                "key".to_string(),
-            )]);
-            let aggr_expr = vec![Arc::new(
-                AggregateExprBuilder::new(
-                    count_udaf(),
-                    vec![col("value", &output_schema)?],
-                )
-                .schema(Arc::clone(&output_schema))
-                .alias("COUNT(value)")
-                .build()?,
-            )];
-            let input_schema = if mode.input_mode() == AggregateInputMode::Partial {
-                Arc::new(create_schema(
-                    &output_schema,
-                    &group_by,
-                    &aggr_expr,
-                    AggregateMode::Partial,
-                )?)
-            } else {
-                Arc::clone(&output_schema)
-            };
-            Ok(Self {
-                output_schema,
-                input_schema,
-                group_by,
-                aggr_expr,
-            })
-        }
-
-        /// `batches` runs of `keys_per_batch` strictly increasing keys, each
-        /// counted once.
-        fn input(
-            &self,
-            batches: i64,
-            keys_per_batch: i64,
-            sorted: bool,
-        ) -> Result<Arc<dyn ExecutionPlan>> {
-            let input_batches = (0..batches)
-                .map(|batch| {
-                    let start = batch * keys_per_batch;
-                    RecordBatch::try_new(
-                        Arc::clone(&self.input_schema),
-                        vec![
-                            Arc::new(Int64Array::from_iter_values(
-                                start..start + keys_per_batch,
-                            )),
-                            Arc::new(Int64Array::from(vec![
-                                1i64;
-                                keys_per_batch as usize
-                            ])),
-                        ],
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
-            if !sorted {
-                return Ok(TestMemoryExec::try_new_exec(
-                    &[input_batches],
-                    Arc::clone(&self.input_schema),
-                    None,
-                )?);
-            }
-
-            let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
-                Column::new("key", 0),
-            ))])
-            .unwrap();
-            let input = TestMemoryExec::try_new(
-                &[input_batches],
-                Arc::clone(&self.input_schema),
-                None,
-            )?
-            .try_with_sort_information(vec![ordering])?;
-            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(input))))
-        }
-
-        fn aggregate(
-            &self,
-            mode: AggregateMode,
-            input: &Arc<dyn ExecutionPlan>,
-        ) -> Result<Arc<AggregateExec>> {
-            Ok(Arc::new(AggregateExec::try_new(
-                mode,
-                self.group_by.clone(),
-                self.aggr_expr.clone(),
-                vec![None],
-                Arc::clone(input),
-                Arc::clone(&self.output_schema),
-            )?))
-        }
-    }
-
     /// Asserts the aggregate's output metrics match what its consumer received,
     /// for a consumer that retains batches and one that drops them.
     ///
@@ -10657,9 +10546,77 @@ mod tests {
             (GroupClusteringMode::None, GROUPS)
         };
 
-        let fixture = OutputMetricsFixture::new(mode)?;
-        let input = fixture.input(BATCHES, KEYS_PER_BATCH, sorted)?;
-        let new_aggregate = || fixture.aggregate(mode, &input);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("key", &output_schema)?,
+            "key".to_string(),
+        )]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value", &output_schema)?])
+                .schema(Arc::clone(&output_schema))
+                .alias("COUNT(value)")
+                .build()?,
+        )];
+        // Stages that consume partial state read `count`'s state schema, which
+        // for `count` is a non-null `Int64` like the raw input column.
+        let input_schema = if mode.input_mode() == AggregateInputMode::Partial {
+            Arc::new(create_schema(
+                &output_schema,
+                &group_by,
+                &aggr_expr,
+                AggregateMode::Partial,
+            )?)
+        } else {
+            Arc::clone(&output_schema)
+        };
+
+        let input_batches = (0..BATCHES)
+            .map(|batch| {
+                let start = batch * KEYS_PER_BATCH;
+                RecordBatch::try_new(
+                    Arc::clone(&input_schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            start..start + KEYS_PER_BATCH,
+                        )),
+                        Arc::new(Int64Array::from(vec![1i64; KEYS_PER_BATCH as usize])),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input: Arc<dyn ExecutionPlan> = if sorted {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+                Column::new("key", 0),
+            ))])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input)))
+        } else {
+            TestMemoryExec::try_new_exec(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+        };
+
+        let new_aggregate = || -> Result<Arc<AggregateExec>> {
+            Ok(Arc::new(AggregateExec::try_new(
+                mode,
+                group_by.clone(),
+                aggr_expr.clone(),
+                vec![None],
+                Arc::clone(&input),
+                Arc::clone(&output_schema),
+            )?))
+        };
         assert_eq!(new_aggregate()?.group_clustering_mode(), &clustering);
 
         let output_batches = assert_exact_output_metrics(
