@@ -350,54 +350,32 @@ impl ExecutionPlan for CoalescePartitionsExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        // CoalescePartitionsExec merges multiple partitions into one, which loses
-        // global ordering. However, we can still push the sort requirement down
-        // to optimize individual partitions - the Sort operator above will handle
-        // the global ordering.
-        //
-        // Note: The result will always be at most Inexact (never Exact) when there
-        // are multiple partitions, because merging destroys global ordering.
         let result = self.input.try_pushdown_sort(order)?;
 
-        // If we have multiple partitions, we can't return Exact even if the
-        // underlying source claims Exact - merging destroys global ordering.
-        // Count them on the answer: an `Exact` input may have split into more
-        // partitions than it had.
-        let has_multiple_partitions = match &result {
-            SortOrderPushdownResult::Exact { inner }
-            | SortOrderPushdownResult::Inexact { inner } => {
-                inner.output_partitioning().partition_count() > 1
-            }
-            SortOrderPushdownResult::Unsupported => false,
-        };
-
-        // Every partition of an `Exact` input is in order, so a merge can replace
-        // this coalesce: return the input itself, with more partitions than this
-        // node, and let the caller merge them (see `PushdownSort`). A fetch here
-        // would be lost, so keep the coalesce then.
-        if has_multiple_partitions
-            && self.fetch.is_none()
-            && let SortOrderPushdownResult::Exact { inner } = result
+        // Count partitions on the answer: an `Exact` input may have split into
+        // more partitions than it had.
+        if let SortOrderPushdownResult::Exact { inner } = &result
+            && inner.output_partitioning().partition_count() > 1
         {
-            return Ok(SortOrderPushdownResult::Exact { inner });
+            // Every partition is in order, so a merge can replace this coalesce:
+            // return the input itself, with more partitions than this node, and
+            // let the caller merge them (see `PushdownSort`).
+            if self.fetch.is_none() {
+                return Ok(result);
+            }
+            // A fetch here would be lost, so the coalesce and the sort above
+            // stay. An exact rewrite then does not pay off: it may buffer a row
+            // group to read it back to front (see
+            // `FileScanConfig::try_pushdown_sort`). Keep the input as it was.
+            return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        result
-            .try_map(|new_input| {
-                Ok(
-                    Arc::new(
-                        CoalescePartitionsExec::new(new_input).with_fetch(self.fetch),
-                    ) as Arc<dyn ExecutionPlan>,
-                )
-            })
-            .map(|r| {
-                if has_multiple_partitions {
-                    // Downgrade Exact to Inexact when merging multiple partitions
-                    r.into_inexact()
-                } else {
-                    r
-                }
-            })
+        result.try_map(|new_input| {
+            Ok(
+                Arc::new(CoalescePartitionsExec::new(new_input).with_fetch(self.fetch))
+                    as Arc<dyn ExecutionPlan>,
+            )
+        })
     }
 
     #[cfg(feature = "proto")]
