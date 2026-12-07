@@ -78,6 +78,8 @@ use futures::stream::{StreamExt, TryStreamExt};
 ///
 /// ## Batch size
 ///
+/// See the [streaming execution overview] for how operators process batches.
+///
 /// The configured [`batch_size`] is the target number of rows for each output batch
 /// AND the target number of rows for internal processing steps.
 ///
@@ -87,29 +89,17 @@ use futures::stream::{StreamExt, TryStreamExt};
 ///   matches.
 /// - Coalesce output into batches of 100 rows.
 ///
-/// All built-in operators should follow these rules. Any exceptions must be
-/// documented.
+/// All operators, including extension operators, should follow these rules.
+/// Document the rationale for any exceptions.
 ///
 /// - Materialize temporary intermediate results in chunks of `batch_size` rows.
 /// - Coalesce small outputs and slice large outputs. Aim for batches close to
 ///   `batch_size` rows.
-/// - Operators may assume input batches are near `batch_size`. They do not need
+/// - Operators should assume input batches are near `batch_size`. They do not need
 ///   to slice or coalesce input defensively, which keeps implementations
 ///   simple.
 ///
-/// ### Choosing a batch size
-///
-/// Larger batches support efficient vectorized processing. Smaller batches can
-/// improve cache locality and reduce temporary memory use.
-///
-/// The default `batch_size` of 8,192 rows aims to balance these tradeoffs.
-///
-/// ### Extension operators
-///
-/// Extension operators should follow the same convention for efficient
-/// execution.
-/// For example, if an extension emits many small batches, downstream built-in
-/// operators may process them as-is, increasing per-batch overhead.
+/// See the [tuning guide] for advice on choosing a batch size.
 ///
 /// # Properties
 ///
@@ -151,6 +141,8 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// `ExecutionPlan` with memory tracking and spilling support.
 ///
 /// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
+/// [streaming execution overview]: https://docs.rs/datafusion/latest/datafusion/#streaming-execution
+/// [tuning guide]: https://datafusion.apache.org/user-guide/configs.html#batch-size
 /// [`batch_size`]: datafusion_common::config::ExecutionOptions::batch_size
 /// [`execute`]: ExecutionPlan::execute
 /// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
