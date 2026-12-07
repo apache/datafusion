@@ -28,7 +28,9 @@ use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::coop::CooperativeExec;
 use datafusion_physical_plan::limit::GlobalLimitExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::{ExecutionPlan, SortOrderPushdownResult, collect};
+use datafusion_physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, SortOrderPushdownResult, collect,
+};
 use std::sync::Arc;
 
 use crate::physical_optimizer::test_utils::{
@@ -38,7 +40,7 @@ use crate::physical_optimizer::test_utils::{
     simple_projection_exec, sort_exec, sort_exec_with_fetch,
     sort_exec_with_fetch_and_preserve_partitioning, sort_expr, sort_expr_named,
     sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch,
-    test_scan_with_ordering, union_exec,
+    splitting_exact_memory_exec, test_scan_with_ordering, union_exec,
 };
 
 #[test]
@@ -2045,6 +2047,55 @@ fn test_sort_pushdown_inexact_more_partitions_under_merge_unchanged() {
     );
 }
 
+/// Runs `PushdownSort` over a merge of a per-partition sort with fetch 1 over
+/// one partition holding `[1]` and `[2]`, which the source splits on `Exact`.
+async fn split_under_merge_rows(
+    merge_fetch: Option<usize>,
+) -> Result<(bool, Vec<RecordBatch>)> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let source = splitting_exact_memory_exec(
+        &[vec![
+            batch_of(&schema, vec![1])?,
+            batch_of(&schema, vec![2])?,
+        ]],
+        Arc::clone(&schema),
+    )?;
+    let ordering = LexOrdering::new(vec![sort_expr("a", &schema)]).unwrap();
+    let sort =
+        sort_exec_with_fetch_and_preserve_partitioning(ordering.clone(), Some(1), source);
+    let plan = match merge_fetch {
+        Some(fetch) => sort_preserving_merge_exec_with_fetch(ordering, sort, fetch),
+        None => sort_preserving_merge_exec(ordering, sort),
+    };
+    let mut config = ConfigOptions::new();
+    config.optimizer.enable_sort_pushdown = true;
+    let optimized = PushdownSort::new().optimize(plan, &config)?;
+    let split = optimized.output_partitioning().partition_count() == 1
+        && optimized.children()[0]
+            .output_partitioning()
+            .partition_count()
+            == 2;
+    let ctx = SessionContext::new();
+    Ok((split, collect(optimized, ctx.task_ctx()).await?))
+}
+
+#[tokio::test]
+async fn test_sort_pushdown_split_under_merge_returns_the_same_rows() -> Result<()> {
+    let expected = ["+---+", "| a |", "+---+", "| 1 |", "+---+"];
+
+    // The merge keeps every row: splitting would apply the fetch of 1 to each
+    // new partition and return both rows, so the plan is left alone.
+    let (split, batches) = split_under_merge_rows(None).await?;
+    assert!(!split);
+    assert_batches_eq!(expected, &batches);
+
+    // The merge keeps no more rows than the sort, so the split is used.
+    let (split, batches) = split_under_merge_rows(Some(1)).await?;
+    assert!(split);
+    assert_batches_eq!(expected, &batches);
+    Ok(())
+}
+
 #[test]
 fn test_sort_pushdown_exact_more_partitions_keeps_partition_local_sort() {
     // A per-partition sort without a merge above: its parent relies on the
@@ -2168,6 +2219,47 @@ fn test_sort_pushdown_exact_split_under_repartition_preserves_order() {
           -     LocalLimitExec: fetch=10
           -       RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=3, preserve_order=true, sort_exprs=a@0 DESC NULLS LAST
           -         TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_split_under_repartition_losing_order_unchanged() {
+    // The source satisfies `[a, b]` in each partition by holding `a` constant
+    // there, and reports only `[b]` as its output ordering. A repartition merges
+    // on that ordering, which does not keep `[a, b]` across partitions, so the
+    // plan is left alone.
+    let schema = schema();
+    let ordering =
+        LexOrdering::new(vec![sort_expr("a", &schema), sort_expr("b", &schema)]).unwrap();
+    let scan = Arc::new(
+        TestScan::new(schema.clone(), vec![])
+            .with_exact_pushdown(true)
+            .with_pushdown_partition_count(3)
+            .with_leading_key_constant_per_partition(),
+    );
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        repartition_exec(scan),
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC, b@1 ASC], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
+        -     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+        -       TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC, b@1 ASC], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[true]
+          -     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+          -       TestScan
     "
     );
 }
