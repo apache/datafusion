@@ -618,26 +618,14 @@ enum LabelValueInner {
 
 impl LabelValue {
     fn from_u64(value: u64) -> Self {
+        use std::io::Write;
+
         let mut buf = [0; 22];
-        let mut len = 0;
-        let mut value = value;
-
-        if value == 0 {
-            buf[0] = b'0';
-            len = 1;
-        } else {
-            while value != 0 {
-                buf[len] = b'0' + (value % 10) as u8;
-                value /= 10;
-                len += 1;
-            }
-            buf[..len].reverse();
-        }
-
-        Self(LabelValueInner::Inline {
-            len: len as u8,
-            buf,
-        })
+        let mut unused = &mut buf[..];
+        // u64::MAX has 20 digits, so the write always fits
+        write!(unused, "{value}").expect("integer label fits inline");
+        let len = (22 - unused.len()) as u8;
+        Self(LabelValueInner::Inline { len, buf })
     }
 
     /// Return this label value as a string slice.
@@ -668,18 +656,6 @@ impl From<String> for LabelValue {
 impl From<Arc<str>> for LabelValue {
     fn from(value: Arc<str>) -> Self {
         Self(LabelValueInner::Shared(value))
-    }
-}
-
-impl From<u32> for LabelValue {
-    fn from(value: u32) -> Self {
-        Self::from_u64(value.into())
-    }
-}
-
-impl From<u64> for LabelValue {
-    fn from(value: u64) -> Self {
-        Self::from_u64(value)
     }
 }
 
@@ -798,6 +774,7 @@ mod tests {
         let max = Label::new("partition", usize::MAX);
         let string = Label::new("partition", usize::MAX.to_string());
 
+        assert!(matches!(max.value.0, LabelValueInner::Inline { .. }));
         assert_eq!(zero.value(), "0");
         assert_eq!(max.value(), usize::MAX.to_string());
         assert_eq!(max, string);
