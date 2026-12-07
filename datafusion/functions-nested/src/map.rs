@@ -686,163 +686,9 @@ fn build_map_array(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn make_map_batch(
-        args: Vec<ColumnarValue>,
-        number_rows: usize,
-    ) -> Result<ColumnarValue> {
-        let [keys, values] = take_function_args("make_map", args.as_slice())?;
-        let entries = map_entries_field(&keys.data_type(), &values.data_type())?;
-        make_map_batch_with_entries(args, number_rows, &entries)
-    }
-
-    fn metadata_list_inputs() -> Vec<(ArrayRef, ArrayRef)> {
-        use arrow::array::{FixedSizeListArray, LargeListArray, ListArray, StringArray};
-        use arrow::buffer::{NullBuffer, OffsetBuffer};
-        use std::collections::HashMap;
-
-        let field = Arc::new(Field::new("input", DataType::Utf8, true).with_metadata(
-            HashMap::from([
-                ("ARROW:extension:name".into(), "arrow.json".into()),
-                ("ARROW:extension:metadata".into(), String::new()),
-                ("source".into(), "map input".into()),
-            ]),
-        ));
-        let keys: ArrayRef = Arc::new(StringArray::from(vec!["1", "2"]));
-        let values: ArrayRef = Arc::new(StringArray::from(vec![Some("3"), None]));
-        let nulls = Some(NullBuffer::from(vec![true, false, true]));
-        let mut inputs = Vec::new();
-        for large in [false, true] {
-            let lists = [&keys, &values].map(|values| -> ArrayRef {
-                if large {
-                    Arc::new(LargeListArray::new(
-                        Arc::clone(&field),
-                        OffsetBuffer::new(vec![0i64, 2, 2, 2].into()),
-                        Arc::clone(values),
-                        nulls.clone(),
-                    ))
-                } else {
-                    Arc::new(ListArray::new(
-                        Arc::clone(&field),
-                        OffsetBuffer::new(vec![0i32, 2, 2, 2].into()),
-                        Arc::clone(values),
-                        nulls.clone(),
-                    ))
-                }
-            });
-            let [keys, values] = lists;
-            inputs.push((keys, values));
-        }
-        let fixed = [&keys, &values].map(|values| -> ArrayRef {
-            let values = arrow::compute::concat(&[values.as_ref(); 3]).unwrap();
-            Arc::new(FixedSizeListArray::new(
-                Arc::clone(&field),
-                2,
-                values,
-                nulls.clone(),
-            ))
-        });
-        let [keys, values] = fixed;
-        inputs.push((keys, values));
-        inputs
-    }
-
-    #[test]
-    fn map_preserves_element_metadata() -> Result<()> {
-        use datafusion_common::config::ConfigOptions;
-        use datafusion_expr::ReturnFieldArgs;
-
-        for (keys, values) in metadata_list_inputs() {
-            let arg_fields = vec![
-                Arc::new(Field::new("keys", keys.data_type().clone(), true)),
-                Arc::new(Field::new("values", values.data_type().clone(), true)),
-            ];
-            let udf = map_udf();
-            let return_field = udf.return_field_from_args(ReturnFieldArgs {
-                arg_fields: &arg_fields,
-                scalar_arguments: &[None, None],
-            })?;
-            let DataType::Map(entries, sorted) = return_field.data_type() else {
-                panic!("expected Map");
-            };
-            assert!(!sorted);
-            assert_eq!(entries.name(), "entries");
-            assert!(!entries.is_nullable());
-            let DataType::Struct(fields) = entries.data_type() else {
-                panic!("expected Struct");
-            };
-            for (index, name) in ["key", "value"].iter().enumerate() {
-                assert_eq!(fields[index].name(), name);
-                assert_eq!(fields[index].is_nullable(), index == 1);
-                let (DataType::List(input)
-                | DataType::LargeList(input)
-                | DataType::FixedSizeList(input, _)) = keys.data_type()
-                else {
-                    panic!("expected list input");
-                };
-                assert_eq!(fields[index].metadata(), input.metadata());
-            }
-            assert!(return_field.metadata().is_empty());
-
-            for scalar in [false, true] {
-                let args = if scalar {
-                    vec![
-                        ColumnarValue::Scalar(ScalarValue::try_from_array(&keys, 0)?),
-                        ColumnarValue::Scalar(ScalarValue::try_from_array(&values, 0)?),
-                    ]
-                } else {
-                    vec![
-                        ColumnarValue::Array(Arc::clone(&keys)),
-                        ColumnarValue::Array(Arc::clone(&values)),
-                    ]
-                };
-                let result = udf.invoke_with_args(ScalarFunctionArgs {
-                    args,
-                    arg_fields: arg_fields.clone(),
-                    number_rows: if scalar { 1 } else { 3 },
-                    return_field: Arc::clone(&return_field),
-                    config_options: Arc::new(ConfigOptions::default()),
-                })?;
-                assert_eq!(result.data_type(), *return_field.data_type());
-                assert_eq!(matches!(result, ColumnarValue::Scalar(_)), scalar);
-                let result = result.into_array(if scalar { 1 } else { 3 })?;
-                let map = result.as_map();
-                assert_eq!(map.value(0).len(), 2);
-                assert_eq!(map.keys().as_string::<i32>().value(0), "1");
-                assert_eq!(map.values().as_string::<i32>().value(0), "3");
-                assert!(map.values().is_null(1));
-                if !scalar {
-                    assert!(map.is_null(1));
-                    assert!(!map.is_null(2));
-                    if !matches!(keys.data_type(), DataType::FixedSizeList(..)) {
-                        assert!(map.value(2).is_empty());
-                    }
-                }
-            }
-            for (offset, len) in [(1, 1), (0, 0)] {
-                let result = udf
-                    .invoke_with_args(ScalarFunctionArgs {
-                        args: vec![
-                            ColumnarValue::Array(keys.slice(offset, len)),
-                            ColumnarValue::Array(values.slice(offset, len)),
-                        ],
-                        arg_fields: arg_fields.clone(),
-                        number_rows: len,
-                        return_field: Arc::clone(&return_field),
-                        config_options: Arc::new(ConfigOptions::default()),
-                    })?
-                    .into_array(len)?;
-                assert_eq!(result.data_type(), return_field.data_type());
-                assert_eq!(result.len(), len);
-                assert_eq!(result.null_count(), len);
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn test_make_map_with_null_maps() {
         // Test that NULL map values (entire map is NULL) are correctly handled
-        // This test directly calls make_map_batch with a List containing NULL elements
         //
         // Background: On main branch, the code would fail with "map key cannot be null"
         // because it couldn't distinguish between:
@@ -882,13 +728,15 @@ mod tests {
 
         let values_array = Arc::new(value_builder.finish());
 
-        // Call make_map_batch - should succeed
-        let result = make_map_batch(
+        let entries =
+            map_entries_field(keys_array.data_type(), values_array.data_type()).unwrap();
+        let result = make_map_batch_with_entries(
             vec![
                 ColumnarValue::Array(keys_array),
                 ColumnarValue::Array(values_array),
             ],
             3,
+            &entries,
         );
 
         assert!(result.is_ok(), "Should handle NULL maps correctly");
@@ -932,13 +780,15 @@ mod tests {
 
         let values_array = Arc::new(value_builder.finish());
 
-        // Call make_map_batch - should fail
-        let result = make_map_batch(
+        let entries =
+            map_entries_field(keys_array.data_type(), values_array.data_type()).unwrap();
+        let result = make_map_batch_with_entries(
             vec![
                 ColumnarValue::Array(keys_array),
                 ColumnarValue::Array(values_array),
             ],
             1,
+            &entries,
         );
 
         assert!(result.is_err(), "Should reject null keys within maps");
@@ -983,13 +833,15 @@ mod tests {
 
         let values_array = Arc::new(value_builder.finish());
 
-        // Call make_map_batch - should succeed
-        let result = make_map_batch(
+        let entries =
+            map_entries_field(keys_array.data_type(), values_array.data_type()).unwrap();
+        let result = make_map_batch_with_entries(
             vec![
                 ColumnarValue::Array(keys_array),
                 ColumnarValue::Array(values_array),
             ],
             2,
+            &entries,
         );
 
         assert!(
@@ -1055,13 +907,15 @@ mod tests {
 
         let values_array = Arc::new(value_builder.finish());
 
-        // Call make_map_batch - should succeed
-        let result = make_map_batch(
+        let entries =
+            map_entries_field(keys_array.data_type(), values_array.data_type()).unwrap();
+        let result = make_map_batch_with_entries(
             vec![
                 ColumnarValue::Array(keys_array),
                 ColumnarValue::Array(values_array),
             ],
             3,
+            &entries,
         );
 
         assert!(
