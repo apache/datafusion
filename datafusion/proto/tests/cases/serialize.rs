@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -195,6 +182,28 @@ fn exact_roundtrip_linearized_binary_expr() {
 fn roundtrip_qualified_alias() {
     let qual_alias = col("c1").alias_qualified(Some("my_table"), "my_column");
     assert_eq!(qual_alias, roundtrip_expr(&qual_alias));
+}
+
+#[test]
+fn roundtrip_alias_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(
+        Metadata::new()
+            .with("ARROW:extension:name", "arrow.uuid")
+            .with("ARROW:extension:metadata", "{}")
+            .with("description", "identifier"),
+    );
+
+    let unqualified = col("c1").alias_with_metadata("my_column", Some(metadata.clone()));
+    assert_eq!(unqualified, roundtrip_expr(&unqualified));
+
+    let qualified = col("c1").alias_qualified_with_metadata(
+        Some("my_table"),
+        "my_column",
+        Some(metadata),
+    );
+    assert_eq!(qualified, roundtrip_expr(&qualified));
 }
 
 #[test]

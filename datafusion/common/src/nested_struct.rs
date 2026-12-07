@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::error::{_plan_err, Result};
 use arrow::{
@@ -344,12 +331,13 @@ fn cast_list_column<O: arrow::array::OffsetSizeTrait>(
         cast_options,
     )?;
 
-    let result = GenericListArray::<O>::new(
+    let result = GenericListArray::<O>::try_new(
         Arc::clone(target_inner_field),
         source_list.offsets().clone(),
         cast_values,
         source_list.nulls().cloned(),
-    );
+    )?;
+
     Ok(Arc::new(result))
 }
 
@@ -732,8 +720,30 @@ fn map_struct_fields(
     target_fields: &[FieldRef],
     mut mapped_source_fields: Option<&mut Vec<Option<usize>>>,
 ) -> Result<()> {
+    const LINEAR_SEARCH_MAX_FIELDS: usize = 32;
+
+    // A single target cannot amortize indexing; bound repeated linear searches.
+    let source_indices = (target_fields.len() > 1
+        && (source_fields.len() > LINEAR_SEARCH_MAX_FIELDS
+            || target_fields.len() > LINEAR_SEARCH_MAX_FIELDS))
+        .then(|| {
+            let mut indices = HashMap::with_capacity(source_fields.len());
+            for (idx, field) in source_fields.iter().enumerate() {
+                indices.entry(field.name().as_str()).or_insert(idx);
+            }
+            indices
+        });
+    let find_source = |target: &FieldRef| match &source_indices {
+        Some(indices) => indices.get(target.name().as_str()).copied(),
+        None => source_fields
+            .iter()
+            .position(|field| field.name() == target.name()),
+    };
+
     if !source_fields.is_empty() {
-        let has_overlap = has_one_of_more_common_fields(source_fields, target_fields);
+        let has_overlap = target_fields
+            .iter()
+            .any(|field| find_source(field).is_some());
         if !has_overlap {
             return _plan_err!(
                 "Cannot cast struct with {} fields to {} fields because there is no field name overlap",
@@ -745,15 +755,8 @@ fn map_struct_fields(
 
     // Check compatibility for each target field
     for target_field in target_fields {
-        // Look for matching field in source by name
-        let source_field_opt = source_fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.name() == target_field.name());
-        let source_field_idx = if let Some((source_field_idx, source_field)) =
-            source_field_opt
-        {
-            validate_field_compatibility(source_field, target_field)?;
+        let source_field_idx = if let Some(source_field_idx) = find_source(target_field) {
+            validate_field_compatibility(&source_fields[source_field_idx], target_field)?;
 
             Some(source_field_idx)
         } else {
@@ -903,7 +906,7 @@ fn validate_map_key_data_type(
             }
             Ok(())
         }
-        _ if is_injective_map_key_cast(source_type, target_type) => Ok(()),
+        _ if is_injective_cast(source_type, target_type) => Ok(()),
         _ => _plan_err!(
             "Cannot safely evolve Map key type from {} to {}",
             source_type,
@@ -912,15 +915,15 @@ fn validate_map_key_data_type(
     }
 }
 
-/// Returns true when casting a Map key from `source_type` to `target_type` is
-/// known to preserve key identity.
+/// Returns true when casting from `source_type` to `target_type` is known to
+/// preserve value identity, so distinct source values stay distinct.
 ///
-/// Keep this list conservative. Map keys define equality/lookup identity, so
-/// only representation widenings that cannot merge distinct source keys belong
-/// here. Other Arrow-supported casts, including decimal/timestamp widening and
-/// dictionaries, should stay rejected until their identity semantics are
-/// deliberately reviewed.
-fn is_injective_map_key_cast(source_type: &DataType, target_type: &DataType) -> bool {
+/// Keep this list conservative. Map keys and decorrelated equality keys depend
+/// on identity, so only representation widenings that cannot merge distinct
+/// source values belong here. Other Arrow-supported casts, including
+/// decimal/timestamp widening and dictionaries, should stay rejected until
+/// their identity semantics are deliberately reviewed.
+pub fn is_injective_cast(source_type: &DataType, target_type: &DataType) -> bool {
     matches!(
         (source_type, target_type),
         (
@@ -1232,6 +1235,39 @@ mod tests {
 
     fn struct_field(name: &str, fields: Vec<Field>) -> Field {
         field(name, struct_type(fields))
+    }
+
+    #[test]
+    fn test_map_struct_fields_maps_by_name_to_first_match() {
+        let source = vec![
+            arc_field("b", DataType::Int32),
+            arc_field("a", DataType::Int32),
+            arc_field("b", DataType::Utf8),
+        ];
+        let target = vec![
+            arc_field("a", DataType::Int64),
+            arc_field("missing", DataType::Int32),
+            arc_field("b", DataType::Int64),
+        ];
+
+        let mut mapped = Vec::new();
+        map_struct_fields(&source, &target, Some(&mut mapped)).unwrap();
+
+        assert_eq!(mapped, vec![Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn test_map_struct_fields_wide_struct_in_reverse_order() {
+        let source: Vec<FieldRef> = (0..2_000)
+            .map(|i| arc_field(&format!("f{i}"), DataType::Int32))
+            .collect();
+        let target: Vec<FieldRef> = source.iter().rev().cloned().collect();
+
+        let mut mapped = Vec::new();
+        map_struct_fields(&source, &target, Some(&mut mapped)).unwrap();
+
+        let expected: Vec<Option<usize>> = (0..2_000).rev().map(Some).collect();
+        assert_eq!(mapped, expected);
     }
 
     fn arc_struct_field(name: &str, fields: Vec<Field>) -> FieldRef {
@@ -2283,14 +2319,14 @@ mod tests {
             (DataType::UInt16, DataType::Int64),
             (DataType::UInt32, DataType::Int64),
         ] {
-            assert!(is_injective_map_key_cast(&source_type, &target_type));
+            assert!(is_injective_cast(&source_type, &target_type));
         }
         for (source_type, target_type) in [
             (DataType::UInt8, DataType::Int8),
             (DataType::UInt16, DataType::Int16),
             (DataType::UInt32, DataType::Int32),
         ] {
-            assert!(!is_injective_map_key_cast(&source_type, &target_type));
+            assert!(!is_injective_cast(&source_type, &target_type));
         }
     }
 
@@ -3362,6 +3398,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_contains!(error, "Found unmasked nulls for non-nullable");
+    }
+
+    #[test]
+    fn test_cast_list_struct_null_item_to_non_nullable_returns_error() {
+        let fields = Fields::from(vec![field("a", DataType::Int64)]);
+        let source_field = arc_field("item", Struct(fields.clone()));
+        let target_field = Arc::new(non_null_field("item", Struct(fields.clone())));
+        // [{a: 1}, NULL]
+        let items: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(Int64Array::from(vec![1, 0])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        ));
+
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::clone(&source_field),
+            OffsetBuffer::from_lengths([2]),
+            Arc::clone(&items),
+            None,
+        ));
+        let target_type = DataType::List(Arc::clone(&target_field));
+        let error = cast_column(&list, &target_type, &DEFAULT_CAST_OPTIONS)
+            .unwrap_err()
+            .to_string();
+        assert_contains!(error, "Non-nullable field of ListArray");
+
+        let large_list: ArrayRef = Arc::new(GenericListArray::<i64>::new(
+            source_field,
+            OffsetBuffer::from_lengths([2]),
+            items,
+            None,
+        ));
+        let target_type = DataType::LargeList(target_field);
+        let error = cast_column(&large_list, &target_type, &DEFAULT_CAST_OPTIONS)
+            .unwrap_err()
+            .to_string();
+        assert_contains!(error, "Non-nullable field of LargeListArray");
     }
 
     #[test]

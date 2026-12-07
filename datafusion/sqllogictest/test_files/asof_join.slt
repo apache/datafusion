@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 statement ok
 CREATE TABLE asof_left(id INT PRIMARY KEY, grp TEXT, ts TIMESTAMP) AS VALUES
@@ -891,3 +878,39 @@ DROP TABLE asof_corr_l;
 
 statement ok
 DROP TABLE asof_corr_r;
+
+# An ASOF key or match condition of two numeric types takes the same common
+# type as a comparison: a `Decimal32` key against an `Int64` one used to be
+# compared as integers, which made 1.50 and 1 the same key.
+
+statement ok
+CREATE TABLE asof_dec_left AS SELECT * FROM (VALUES
+  (arrow_cast(CAST(1.5 AS DECIMAL(9, 2)), 'Decimal32(9, 2)'), 1),
+  (arrow_cast(CAST(2.0 AS DECIMAL(9, 2)), 'Decimal32(9, 2)'), 2)
+) t(k, g);
+
+statement ok
+CREATE TABLE asof_dec_right AS SELECT * FROM (VALUES (1, 1), (2, 2)) t(k, g);
+
+query TT
+SELECT arrow_typeof(l.k), arrow_typeof(r.k) FROM asof_dec_left l, asof_dec_right r LIMIT 1;
+----
+Decimal32(9, 2) Int64
+
+query RI
+SELECT l.k, r.k FROM asof_dec_left l ASOF JOIN asof_dec_right r MATCH_CONDITION (l.g >= r.g) ON l.k = r.k ORDER BY l.k;
+----
+1.50 NULL
+2.00 2
+
+query RI
+SELECT l.k, r.k FROM asof_dec_left l ASOF JOIN asof_dec_right r MATCH_CONDITION (l.k > r.k) ON l.g = r.g ORDER BY l.k;
+----
+1.50 1
+2.00 NULL
+
+statement ok
+DROP TABLE asof_dec_left;
+
+statement ok
+DROP TABLE asof_dec_right;

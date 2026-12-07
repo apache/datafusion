@@ -1,31 +1,20 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Benchmarks for `with_hashes` function
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, DictionaryArray, FixedSizeListArray,
-    GenericStringArray, Int32Array, Int64Array, ListArray, ListViewArray, MapArray,
-    NullArray, NullBufferBuilder, OffsetSizeTrait, PrimitiveArray, RunArray,
-    StringViewArray, StructArray, UnionArray, make_array,
+    Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, DictionaryArray,
+    FixedSizeListArray, GenericStringArray, Int32Array, Int64Array, ListArray,
+    ListViewArray, MapArray, NullArray, NullBufferBuilder, OffsetSizeTrait,
+    PrimitiveArray, RunArray, StringArray, StringViewArray, StructArray, UnionArray,
+    make_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, DataType, Field, Fields, Int32Type, Int64Type, UnionFields,
+    ArrowDictionaryKeyType, DECIMAL128_MAX_PRECISION, DataType, Decimal128Type,
+    DecimalType, Field, Fields, Int32Type, Int64Type, UnionFields,
 };
 use criterion::{Bencher, Criterion, criterion_group, criterion_main};
 use datafusion_common::hash_utils::RandomState;
@@ -34,6 +23,7 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::distr::{Alphanumeric, Distribution, StandardUniform};
 use rand::prelude::StdRng;
+use rand::seq::SliceRandom;
 use std::sync::Arc;
 
 const BATCH_SIZE: usize = 8192;
@@ -41,8 +31,29 @@ const BATCH_SIZE: usize = 8192;
 struct BenchData {
     name: &'static str,
     array: ArrayRef,
-    /// Union arrays can't have null bitmasks added
-    supports_nulls: bool,
+    /// Null percentages to benchmark, besides the no-null case. Empty for
+    /// arrays that can't have null bitmasks (e.g. unions)
+    null_densities: &'static [u8],
+}
+
+impl BenchData {
+    /// An array benchmarked with no nulls and with the default null density
+    fn new(name: &'static str, array: ArrayRef) -> Self {
+        Self {
+            name,
+            array,
+            null_densities: &[DEFAULT_NULL_PERCENT],
+        }
+    }
+
+    /// An array that can't have null bitmasks added, such as a union
+    fn no_nulls(name: &'static str, array: ArrayRef) -> Self {
+        Self {
+            name,
+            array,
+            null_densities: &[],
+        }
+    }
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
@@ -51,129 +62,124 @@ fn criterion_benchmark(c: &mut Criterion) {
     let small_pool = StringPool::new(100, 5);
     let cases = [
         BenchData {
-            name: "int64",
-            array: primitive_array::<Int64Type>(BATCH_SIZE),
-            supports_nulls: true,
+            // Dense from 10% to 50%, around the density at which a random 64-row
+            // chunk drops below `MIN_VALID_FOR_DENSE` valid rows (in
+            // `hash_utils.rs`) and `hash_array_primitive` switches from hashing
+            // every row of the chunk to hashing only its valid rows one at a time.
+            // 90 and 99 show the cost of the chunk loop on mostly null arrays, and
+            // 100 is the all-null column that ROLLUP and GROUPING SETS hash.
+            null_densities: &[
+                1,
+                DEFAULT_NULL_PERCENT,
+                10,
+                15,
+                20,
+                25,
+                30,
+                35,
+                40,
+                45,
+                50,
+                75,
+                90,
+                99,
+                100,
+            ],
+            ..BenchData::new("int64", primitive_array::<Int64Type>(BATCH_SIZE))
         },
         BenchData {
-            name: "utf8",
-            array: pool.string_array::<i32>(BATCH_SIZE),
-            supports_nulls: true,
+            // Surrogate keys, such as TPC-DS's, are often `Int32`
+            null_densities: &[DEFAULT_NULL_PERCENT, 25, 40, 50, 99, 100],
+            ..BenchData::new("int32", primitive_array::<Int32Type>(BATCH_SIZE))
         },
         BenchData {
-            name: "large_utf8",
-            array: pool.string_array::<i64>(BATCH_SIZE),
-            supports_nulls: true,
+            null_densities: &[DEFAULT_NULL_PERCENT, 25, 40, 50, 75, 99],
+            ..BenchData::new("decimal128", decimal128_array(BATCH_SIZE))
         },
+        BenchData::new("utf8", pool.string_array::<i32>(BATCH_SIZE)),
+        BenchData::new("large_utf8", pool.string_array::<i64>(BATCH_SIZE)),
+        BenchData::new("utf8_view", pool.string_view_array(BATCH_SIZE)),
+        BenchData::new(
+            "utf8_view (small)",
+            small_pool.string_view_array(BATCH_SIZE),
+        ),
         BenchData {
-            name: "utf8_view",
-            array: pool.string_view_array(BATCH_SIZE),
-            supports_nulls: true,
+            null_densities: &[DEFAULT_NULL_PERCENT, 50, 97],
+            ..BenchData::new(
+                "dictionary_utf8_int32",
+                pool.dictionary_array::<Int32Type>(BATCH_SIZE),
+            )
         },
-        BenchData {
-            name: "utf8_view (small)",
-            array: small_pool.string_view_array(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "dictionary_utf8_int32",
-            array: pool.dictionary_array::<Int32Type>(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "list_array",
-            array: list_array(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "map_array",
-            array: map_array(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "sparse_union",
-            array: sparse_union_array(BATCH_SIZE),
-            supports_nulls: false,
-        },
-        BenchData {
-            name: "sparse_union (2 types)",
-            array: sparse_union_of(
+        BenchData::new("list_array", list_array(BATCH_SIZE)),
+        BenchData::new("map_array", map_array(BATCH_SIZE)),
+        BenchData::no_nulls("sparse_union", sparse_union_array(BATCH_SIZE)),
+        BenchData::no_nulls(
+            "sparse_union (2 types)",
+            sparse_union_of(
                 (0..2)
                     .map(|_| primitive_array::<Int64Type>(BATCH_SIZE))
                     .collect(),
             ),
-            supports_nulls: false,
-        },
-        BenchData {
-            name: "sparse_union (utf8)",
-            array: sparse_union_of(
+        ),
+        BenchData::no_nulls(
+            "sparse_union (utf8)",
+            sparse_union_of(
                 (0..5)
                     .map(|_| pool.string_array::<i32>(BATCH_SIZE))
                     .collect(),
             ),
-            supports_nulls: false,
-        },
-        BenchData {
-            name: "dense_union",
-            array: dense_union_array(BATCH_SIZE),
-            supports_nulls: false,
-        },
-        BenchData {
-            name: "struct_array",
-            array: create_struct_array(&pool, BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "run_array_int32",
-            array: create_run_array::<Int32Type>(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "null",
-            array: Arc::new(NullArray::new(BATCH_SIZE)),
-            supports_nulls: false,
-        },
-        BenchData {
-            name: "list_view_array",
-            array: list_view_array(BATCH_SIZE),
-            supports_nulls: true,
-        },
-        BenchData {
-            name: "fixed_size_list_array",
-            array: fixed_size_list_array(BATCH_SIZE),
-            supports_nulls: true,
-        },
+        ),
+        BenchData::no_nulls("dense_union", dense_union_array(BATCH_SIZE)),
+        BenchData::new("struct_array", create_struct_array(&pool, BATCH_SIZE)),
+        BenchData::new("run_array_int32", create_run_array::<Int32Type>(BATCH_SIZE)),
+        BenchData::no_nulls("null", Arc::new(NullArray::new(BATCH_SIZE))),
+        BenchData::new("list_view_array", list_view_array(BATCH_SIZE)),
+        BenchData::new("fixed_size_list_array", fixed_size_list_array(BATCH_SIZE)),
     ];
 
     for BenchData {
         name,
         array,
-        supports_nulls,
+        null_densities,
     } in cases
     {
-        c.bench_function(&format!("{name}: single, no nulls"), |b| {
-            do_hash_test(b, std::slice::from_ref(&array));
-        });
-        c.bench_function(&format!("{name}: multiple, no nulls"), |b| {
-            let arrays = vec![array.clone(), array.clone(), array.clone()];
-            do_hash_test(b, &arrays);
-        });
-        // Union arrays can't have null bitmasks
-        if supports_nulls {
-            let nullable_array = add_nulls(&array);
-            c.bench_function(&format!("{name}: single, nulls"), |b| {
-                do_hash_test(b, std::slice::from_ref(&nullable_array));
-            });
-            c.bench_function(&format!("{name}: multiple, nulls"), |b| {
-                let arrays = vec![
-                    nullable_array.clone(),
-                    nullable_array.clone(),
-                    nullable_array.clone(),
-                ];
-                do_hash_test(b, &arrays);
-            });
+        let columns = vec![array.clone(), array.clone(), array.clone()];
+        bench_single_and_multiple(c, name, "no nulls", &columns);
+        for &null_percent in null_densities {
+            let columns = null_columns(&array, null_percent);
+            bench_single_and_multiple(c, name, &null_label(null_percent), &columns);
         }
     }
+
+    // Nulls that fill whole 64-row blocks, as after a sort or an outer join, so
+    // each block of the validity mask is all null or all valid
+    let int64 = primitive_array::<Int64Type>(BATCH_SIZE);
+    for null_percent in [50, 90] {
+        let columns = (0..MULTIPLE_COLUMNS as u64)
+            .map(|column| {
+                let nulls = block_null_mask(BATCH_SIZE, null_percent, NULL_SEED + column);
+                with_nulls(&int64, nulls)
+            })
+            .collect::<Vec<_>>();
+        let label = format!("{null_percent}% nulls in 64-row blocks");
+        bench_single_and_multiple(c, "int64", &label, &columns);
+    }
+}
+
+/// Registers hashing of the first of `columns` ("single") and of all of them
+/// ("multiple")
+fn bench_single_and_multiple(
+    c: &mut Criterion,
+    name: &str,
+    label: &str,
+    columns: &[ArrayRef],
+) {
+    c.bench_function(&format!("{name}: single, {label}"), |b| {
+        do_hash_test(b, &columns[..1]);
+    });
+    c.bench_function(&format!("{name}: multiple, {label}"), |b| {
+        do_hash_test(b, columns);
+    });
 }
 
 fn do_hash_test(b: &mut Bencher, arrays: &[ArrayRef]) {
@@ -187,12 +193,52 @@ fn do_hash_test(b: &mut Bencher, arrays: &[ArrayRef]) {
     });
 }
 
-fn create_null_mask(len: usize) -> NullBuffer
-where
-    StandardUniform: Distribution<bool>,
-{
-    let mut rng = make_rng();
-    let null_density = 0.03;
+/// Percentage of nulls in the default "nulls" benchmark cases
+const DEFAULT_NULL_PERCENT: u8 = 3;
+
+/// Seed of the default "nulls" masks, the same stream as `make_rng()`. It must
+/// not change: it keeps those inputs identical to earlier benchmark runs.
+const DEFAULT_NULL_SEED: u64 = 42;
+
+/// Seed of the first column of the other "N% nulls" masks. Not `make_rng()`'s
+/// stream, which would tie null positions to the random draws that generated
+/// the data (e.g. which pool string a dictionary key picked).
+const NULL_SEED: u64 = 43;
+
+/// Number of columns in the "multiple" cases
+const MULTIPLE_COLUMNS: usize = 3;
+
+/// Benchmark label for arrays with `null_percent` nulls
+fn null_label(null_percent: u8) -> String {
+    if null_percent == DEFAULT_NULL_PERCENT {
+        "nulls".to_string()
+    } else {
+        format!("{null_percent}% nulls")
+    }
+}
+
+/// Returns the columns of a "multiple" case, each `array` with `null_percent`
+/// nulls. The default case has the same nulls in every column. In the others
+/// the column masks come from different seeds, so rows have nulls in only some
+/// columns. For one seed, a mask is a subset of the mask for any higher percentage.
+fn null_columns(array: &ArrayRef, null_percent: u8) -> Vec<ArrayRef> {
+    let null_density = null_percent as f32 / 100.0;
+    (0..MULTIPLE_COLUMNS as u64)
+        .map(|column| {
+            let seed = if null_percent == DEFAULT_NULL_PERCENT {
+                DEFAULT_NULL_SEED
+            } else {
+                NULL_SEED + column
+            };
+            add_nulls(array, null_density, seed)
+        })
+        .collect()
+}
+
+/// Returns a random null mask where each slot is null with probability
+/// `null_density`, drawn from the stream of `seed`
+fn create_null_mask(len: usize, null_density: f32, seed: u64) -> NullBuffer {
+    let mut rng = StdRng::seed_from_u64(seed);
     let mut builder = NullBufferBuilder::new(len);
     for _ in 0..len {
         if rng.random::<f32>() < null_density {
@@ -204,9 +250,10 @@ where
     builder.finish().expect("should be nulls in buffer")
 }
 
-// Returns a new array that is the same as array, but with nulls
+// Returns a new array that is the same as array, but with nulls: each slot is
+// null with probability `null_density`, using the mask stream of `seed`
 // Handles the special case of RunArray where nulls must be in the values array
-fn add_nulls(array: &ArrayRef) -> ArrayRef {
+fn add_nulls(array: &ArrayRef, null_density: f32, seed: u64) -> ArrayRef {
     use arrow::datatypes::DataType;
 
     match array.data_type() {
@@ -227,7 +274,7 @@ fn add_nulls(array: &ArrayRef) -> ArrayRef {
                     .clone()
                     .into_data()
                     .into_builder()
-                    .nulls(Some(create_null_mask(values.len())))
+                    .nulls(Some(create_null_mask(values.len(), null_density, seed)))
                     .build()
                     .unwrap();
                 make_array(array_data)
@@ -238,17 +285,33 @@ fn add_nulls(array: &ArrayRef) -> ArrayRef {
                     .expect("Failed to create RunArray with null values"),
             )
         }
-        _ => {
-            let array_data = array
-                .clone()
-                .into_data()
-                .into_builder()
-                .nulls(Some(create_null_mask(array.len())))
-                .build()
-                .unwrap();
-            make_array(array_data)
-        }
+        _ => with_nulls(array, create_null_mask(array.len(), null_density, seed)),
     }
+}
+
+/// Returns `array` with its null buffer replaced by `nulls`
+fn with_nulls(array: &ArrayRef, nulls: NullBuffer) -> ArrayRef {
+    let array_data = array
+        .to_data()
+        .into_builder()
+        .nulls(Some(nulls))
+        .build()
+        .unwrap();
+    make_array(array_data)
+}
+
+/// Returns a null mask where `null_percent` of the 64-row blocks are all null
+/// and the rest are all valid. The stream of `seed` picks the null blocks.
+fn block_null_mask(len: usize, null_percent: usize, seed: u64) -> NullBuffer {
+    let mut blocks: Vec<usize> = (0..len.div_ceil(64)).collect();
+    blocks.shuffle(&mut StdRng::seed_from_u64(seed));
+    let null_blocks = &blocks[..blocks.len() * null_percent / 100];
+    let mut valid = vec![true; len];
+    for &block in null_blocks {
+        let end = (block * 64 + 64).min(len);
+        valid[block * 64..end].fill(false);
+    }
+    NullBuffer::from(valid)
 }
 
 pub fn make_rng() -> StdRng {
@@ -320,6 +383,16 @@ where
         .map(|_| Some(rng.random::<T::Native>()))
         .collect();
     Arc::new(array)
+}
+
+/// Returns a `Decimal128` array of random values within its precision. An
+/// `i128` value costs more to hash than an `i64`.
+fn decimal128_array(array_len: usize) -> ArrayRef {
+    let max = Decimal128Type::MAX_FOR_EACH_PRECISION[DECIMAL128_MAX_PRECISION as usize];
+    let mut rng = make_rng();
+    Arc::new(Decimal128Array::from_iter_values(
+        (0..array_len).map(|_| rng.random_range(-max..=max)),
+    ))
 }
 
 /// Benchmark sliced arrays to demonstrate the optimization for when an array is
@@ -407,6 +480,22 @@ fn sliced_array_benchmark(c: &mut Criterion) {
             );
         }
     }
+
+    // Sliced DictionaryArray with one value per row of the full array, like the
+    // group keys an aggregation emits in `batch_size` slices. Hashing reduces
+    // it to the referenced values only above 64 values per row, so 1/8 keeps
+    // the full dictionary and 1/128 doesn't.
+    for ratio in [8, 128] {
+        let total_rows = BATCH_SIZE * ratio;
+        let full_array = distinct_dictionary_array(total_rows);
+        let sliced = full_array.slice(BATCH_SIZE * (ratio / 2), BATCH_SIZE);
+        c.bench_function(
+            &format!("dictionary_sliced: 1/{ratio} of {total_rows} values"),
+            |b| {
+                do_hash_test_with_len(b, std::slice::from_ref(&sliced), BATCH_SIZE);
+            },
+        );
+    }
 }
 
 fn do_hash_test_with_len(b: &mut Bencher, arrays: &[ArrayRef], expected_len: usize) {
@@ -418,6 +507,14 @@ fn do_hash_test_with_len(b: &mut Bencher, arrays: &[ArrayRef], expected_len: usi
         })
         .unwrap();
     });
+}
+
+/// A `Dictionary(Int32, Utf8)` with a distinct value for every row
+fn distinct_dictionary_array(num_rows: usize) -> ArrayRef {
+    let values =
+        StringArray::from_iter_values((0..num_rows).map(|i| format!("group_{i}")));
+    let keys = Int32Array::from_iter_values(0..num_rows as i32);
+    Arc::new(DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap())
 }
 
 fn list_array(num_rows: usize) -> ArrayRef {

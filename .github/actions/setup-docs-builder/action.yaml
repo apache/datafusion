@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+name: Prepare Docs Builder
+description: 'Install the tools needed to build the documentation in docs'
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Rust toolchain
+      uses: ./.github/actions/setup-rustup
+    - name: Setup uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+    - name: Install Python dependencies
+      shell: bash
+      run: uv sync --package datafusion-docs
+    - name: Install Graphviz
+      shell: bash
+      run: |
+        set -x
+        sudo apt-get update
+        sudo apt-get install -y graphviz
+    - name: Install cargo-depgraph
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+      with:
+        tool: cargo-depgraph@1.6

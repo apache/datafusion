@@ -1,28 +1,19 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::NonZeroI64;
 use std::ops::{Add, Sub};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::datetime::common::parse_tz;
+use crate::datetime::utc_offsets::{UtcOffsetSpan, UtcOffsetSpans};
 use arrow::array::temporal_conversions::{
     MICROSECONDS, MILLISECONDS, NANOSECONDS, as_datetime_with_timezone,
+    timestamp_ns_to_datetime,
 };
 use arrow::array::timezone::Tz;
 use arrow::array::types::{
@@ -32,24 +23,28 @@ use arrow::array::types::{
 };
 use arrow::array::{Array, ArrayRef, PrimitiveArray};
 use arrow::compute::DatePart;
-use arrow::datatypes::DataType::{self, Time32, Time64, Timestamp};
+use arrow::datatypes::DataType::{self, Date32, Date64, Time32, Time64, Timestamp};
 use arrow::datatypes::TimeUnit::{self, Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{Field, FieldRef};
 use datafusion_common::cast::as_primitive_array;
 use datafusion_common::types::{NativeType, logical_date, logical_string};
+use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
 };
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
-    Signature, TypeSignature, Volatility,
+    Cast, ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility, interval_arithmetic::Interval,
 };
 use datafusion_expr_common::signature::{Coercion, TypeSignatureClass};
 use datafusion_macros::user_doc;
 
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDateTime, Offset, TimeDelta, Timelike,
+    DateTime, Datelike, Duration, LocalResult, Months, NaiveDate, NaiveDateTime, Offset,
+    TimeDelta, Timelike, Weekday,
 };
 
 fn parse_granularity(value: &str) -> Result<DatePart> {
@@ -85,6 +80,7 @@ trait DateTruncGranularityExt {
     fn is_fine_granularity(&self) -> bool;
     fn is_fine_granularity_utc(&self) -> bool;
     fn valid_for_time(&self) -> bool;
+    fn has_variable_width_in_tz(&self) -> bool;
 }
 
 impl DateTruncGranularityExt for DatePart {
@@ -116,6 +112,21 @@ impl DateTruncGranularityExt for DatePart {
                 | DatePart::Second
                 | DatePart::Millisecond
                 | DatePart::Microsecond
+        )
+    }
+
+    /// Returns true if `preimage` can not compute the bucket boundaries for
+    /// this granularity in a non-UTC timezone.
+    ///
+    /// * `Day` and `Week`: the bucket is normally a fixed number of hours, but
+    ///   can be 23 or 25 hours long on a DST transition day.
+    /// * `Month`, `Quarter` and `Year`: the bucket boundary is local midnight on
+    ///   for the first instance, but [`next_calendar_boundary_utc`] computes the
+    ///   boundary in UTC, which varies across timezones.
+    fn has_variable_width_in_tz(&self) -> bool {
+        matches!(
+            self,
+            Self::Day | Self::Week | Self::Month | Self::Quarter | Self::Year
         )
     }
 }
@@ -282,6 +293,14 @@ impl ScalarUDFImpl for DateTruncFunc {
                 return Ok(ColumnarValue::Array(result));
             }
 
+            if let (Some(tz_name), Some(tz)) = (tz_opt, parsed_tz)
+                && let Some(spans) = UtcOffsetSpans::for_timezone(tz_name)
+            {
+                let array = date_trunc_coarse_with_spans(array, granularity, tz, &spans)?
+                    .with_timezone_opt(tz_opt.cloned());
+                return Ok(ColumnarValue::Array(Arc::new(array)));
+            }
+
             let array: PrimitiveArray<T> = array
                 .try_unary(|x| general_date_trunc(T::UNIT, x, parsed_tz, granularity))?
                 .with_timezone_opt(tz_opt.cloned());
@@ -436,14 +455,131 @@ impl ScalarUDFImpl for DateTruncFunc {
         &self.aliases
     }
 
+    /// Compute the preimage for `date_trunc(granularity, col) = literal`.
+    ///
+    /// `date_trunc` floors a timestamp to the start of the given period, so
+    /// for any aligned literal `L` the preimage is the half-open interval
+    /// `[L, L + 1 granularity)`.
+    ///
+    /// The simplifier turns that interval into a range predicate on `col`,
+    /// for example:
+    ///
+    /// ```text
+    /// date_trunc('month', ts) = '2024-05-01'
+    ///   --> ts >= '2024-05-01' AND ts < '2024-06-01'
+    ///
+    /// date_trunc('hour', ts) = '2024-05-01T10:00:00'
+    ///   --> ts >= '2024-05-01T10:00:00' AND ts < '2024-05-01T11:00:00'
+    ///
+    /// date_trunc('day', ts) > '2024-05-01'
+    ///   --> ts >= '2024-05-02'
+    ///
+    /// date_trunc('year', ts) != '2024-01-01'
+    ///   --> ts < '2024-01-01' OR ts >= '2025-01-01'
+    /// ```
+    ///
+    /// Returns [`PreimageResult::None`], leaving the predicate unchanged, when
+    /// no exact interval exists. See `timestamp_preimage_bounds` for the
+    /// conditions.
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        let [precision, col_expr] = take_function_args(self.name(), args)?;
+
+        // Granularity literal (e.g. "month").
+        let Some(granularity) = precision
+            .as_literal()
+            .and_then(|sv| sv.try_as_str().flatten())
+            .and_then(|s| parse_granularity(s).ok())
+        else {
+            return Ok(PreimageResult::None);
+        };
+
+        // Try to extract bounds for date columns
+        if let Some(result) = date_column_preimage(col_expr, lit_expr, granularity, info)
+        {
+            return Ok(result);
+        }
+
+        // Try to extract bounds for time columns
+        if let Some(result) = time_column_preimage(col_expr, lit_expr, granularity, info)
+        {
+            return Ok(result);
+        }
+
+        // The bounds must match the column's type
+        let target_type = info.get_data_type(col_expr)?;
+        let (unit, tz_opt) = match &target_type {
+            Timestamp(unit, tz) => (*unit, tz.clone()),
+            _ => return Ok(PreimageResult::None),
+        };
+
+        // Some buckets in a timezone can not be computed with a fixed step
+        // (e.g. DST makes some days 23 or 25 hours long) or with UTC calendar
+        // arithmetic (local month boundaries are not UTC month boundaries).
+        //
+        // Stay conservative for those, unless the timezone is explicitly UTC,
+        // where the buckets are the same as without a timezone.
+        if tz_opt.as_ref().is_some_and(|tz| !is_utc(tz))
+            && granularity.has_variable_width_in_tz()
+        {
+            return Ok(PreimageResult::None);
+        }
+
+        // Extract the literal value and verify it matches the column's type.
+        let Some((value, lit_unit, lit_tz)) =
+            lit_expr.as_literal().and_then(|lit| lit.try_as_timestamp())
+        else {
+            return Ok(PreimageResult::None);
+        };
+        if lit_unit != unit || lit_tz != tz_opt.as_ref() {
+            return Ok(PreimageResult::None);
+        }
+
+        let Some((lower, upper)) =
+            timestamp_preimage_bounds(unit, value, tz_opt.as_ref(), granularity)
+        else {
+            return Ok(PreimageResult::None);
+        };
+
+        Ok(PreimageResult::Range {
+            expr: col_expr.clone(),
+            interval: Box::new(Interval::try_new(
+                timestamp_to_scalar(unit, lower, tz_opt.as_ref()),
+                timestamp_to_scalar(unit, upper, tz_opt.as_ref()),
+            )?),
+        })
+    }
+
     fn output_ordering(&self, input: &[ExprProperties]) -> Result<SortProperties> {
         let precision = &input[0];
         let date_value = &input[1];
 
-        let order_safe_input = matches!(
-            date_value.range.data_type(),
-            Timestamp(_, None) | Time32(_) | Time64(_)
-        );
+        let order_safe_input = match date_value.range.data_type() {
+            Timestamp(_, None) | Time32(_) | Time64(_) => true,
+            // A timezone transition can reverse the order of timestamps
+            // truncated in local time, but not of those truncated on the
+            // epoch value.
+            Timestamp(_, Some(tz_name)) => {
+                match (constant_granularity(precision), parse_tz(Some(&tz_name))) {
+                    (Some(granularity), Ok(tz)) => {
+                        truncates_in_input_unit(granularity, tz.as_ref())
+                            || tz.is_some_and(|tz| {
+                                local_truncation_preserves_order(
+                                    &tz_name,
+                                    tz,
+                                    granularity,
+                                )
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
 
         if precision.sort_properties == SortProperties::Singleton && order_safe_input {
             Ok(date_value.sort_properties)
@@ -451,6 +587,22 @@ impl ScalarUDFImpl for DateTruncFunc {
             Ok(SortProperties::Unordered)
         }
     }
+
+    fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        _literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        // Across an America/Goose_Bay transition, ascending epoch seconds
+        // 562129259 < 562129260 truncate to 562129200 > 562125600.
+        // Keep the audited domain to timezone-less timestamp columns.
+        let [precision, timestamp] = argument_types else {
+            return false;
+        };
+
+        precision.is_string() && matches!(timestamp, Timestamp(_, None))
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -587,6 +739,328 @@ where
     1 + 3 * ((date.month() - 1) / 3)
 }
 
+/// The granularity `precision` always evaluates to, if that is known.
+fn constant_granularity(precision: &ExprProperties) -> Option<DatePart> {
+    let range = &precision.range;
+    if range.lower() != range.upper() {
+        return None;
+    }
+    let granularity = range.lower().try_as_str().flatten()?;
+    parse_granularity(granularity).ok()
+}
+
+/// Returns true if `tz` explicitly names UTC (`"UTC"` or `"+00:00"`)
+fn is_utc(tz: &str) -> bool {
+    tz.eq_ignore_ascii_case("utc") || tz == "+00:00"
+}
+
+/// Extract an `i64` timestamp value from a date literal wrapped in a CAST
+/// (e.g. `Cast(date_col, Timestamp(ns))`)
+///
+/// Needed because `unwrap_cast_in_comparison` doesn't currently support Date
+/// targets, see <https://github.com/apache/datafusion/issues/26289>. Without this
+/// case, the plan contains a cast which blocks pruning on Date columns.
+///
+/// Returns `None` if the column isn't a Date wrapped in the expected cast, or
+/// if the literal isn't a midnight-UTC value aligned to the granularity
+/// boundary.
+fn date_column_preimage(
+    col_expr: &Expr,
+    lit_expr: &Expr,
+    granularity: DatePart,
+    info: &SimplifyContext,
+) -> Option<PreimageResult> {
+    // The signature wraps Date columns as exactly Cast(_, Timestamp(Nanosecond, None)).
+    let Expr::Cast(Cast { expr: inner, field }) = col_expr else {
+        return None;
+    };
+    if !matches!(field.data_type(), Timestamp(Nanosecond, None)) {
+        return None;
+    }
+    let inner_type = info.get_data_type(inner).ok()?;
+    if !matches!(inner_type, Date32 | Date64) {
+        return None;
+    }
+
+    // The post-coercion literal is Timestamp(ns) with no tz. Anything not at
+    // midnight UTC can never equal date_trunc(g, date_col); bail so the
+    // unsimplified predicate runs and returns its (empty) result.
+    let (ts_ns, Nanosecond, None) = lit_expr.as_literal()?.try_as_timestamp()? else {
+        return None;
+    };
+    let dt = timestamp_ns_to_datetime(ts_ns)?;
+    if dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)? {
+        return None;
+    }
+    let lower = dt.date();
+
+    let upper = date_preimage_upper(lower, granularity)?;
+
+    Some(PreimageResult::Range {
+        expr: inner.as_ref().clone(),
+        interval: Box::new(
+            Interval::try_new(
+                ScalarValue::try_from_date(lower, &inner_type)?,
+                ScalarValue::try_from_date(upper, &inner_type)?,
+            )
+            .ok()?,
+        ),
+    })
+}
+
+/// Upper bound (exclusive) of the date bucket starting at `lower` for the
+/// given granularity. Returns `None` if `lower` isn't aligned to the bucket
+/// boundary (e.g. month-granularity with day != 1).
+///
+/// Date columns have day-level precision, so every value casts to midnight
+/// UTC. Since `date_trunc(any_g, midnight)` is still midnight, sub-day
+/// granularities collapse to a 1-day interval (same as `Day`).
+fn date_preimage_upper(lower: NaiveDate, granularity: DatePart) -> Option<NaiveDate> {
+    match granularity {
+        DatePart::Microsecond
+        | DatePart::Millisecond
+        | DatePart::Second
+        | DatePart::Minute
+        | DatePart::Hour
+        | DatePart::Day => lower.succ_opt(),
+        DatePart::Week => {
+            if lower.weekday() != Weekday::Mon {
+                return None;
+            }
+            lower.checked_add_signed(Duration::days(7))
+        }
+        DatePart::Month => {
+            if lower.day() != 1 {
+                return None;
+            }
+            lower.checked_add_months(Months::new(1))
+        }
+        DatePart::Quarter => {
+            if lower.day() != 1 || !matches!(lower.month(), 1 | 4 | 7 | 10) {
+                return None;
+            }
+            lower.checked_add_months(Months::new(3))
+        }
+        DatePart::Year => {
+            if lower.day() != 1 || lower.month() != 1 {
+                return None;
+            }
+            lower.checked_add_months(Months::new(12))
+        }
+        // `parse_granularity` rejects every other `DatePart`.
+        _ => None,
+    }
+}
+
+/// Emit constant-step preimage bounds for `date_trunc(g, time_col) = lit` on
+/// `Time32`/`Time64` columns. Time has no timezone and no calendar arithmetic,
+/// so every supported granularity (Hour and finer) is a fixed-width bucket.
+fn time_column_preimage(
+    col_expr: &Expr,
+    lit_expr: &Expr,
+    granularity: DatePart,
+    info: &SimplifyContext,
+) -> Option<PreimageResult> {
+    let target_type = info.get_data_type(col_expr).ok()?;
+    let unit = match &target_type {
+        Time32(unit) | Time64(unit) => *unit,
+        _ => return None,
+    };
+    if !granularity.valid_for_time() {
+        return None;
+    }
+
+    let value = lit_expr
+        .as_literal()
+        .and_then(|lit| time_value(lit, unit))?;
+    let step = constant_granularity_step(unit, granularity)?;
+    let step = if step == 0 { 1 } else { step };
+    // Alignment: literal must already be on a bucket boundary, else the
+    // original predicate is unsatisfiable.
+    if value % step != 0 {
+        return None;
+    }
+    let upper = value.checked_add(step)?;
+
+    Some(PreimageResult::Range {
+        expr: col_expr.clone(),
+        interval: Box::new(
+            Interval::try_new(time_to_scalar(unit, value), time_to_scalar(unit, upper))
+                .ok()?,
+        ),
+    })
+}
+
+/// Extract the underlying i64 representation from a Time scalar of the given
+/// unit. Time32 values are sign-extended; valid times fit comfortably.
+fn time_value(literal: &ScalarValue, unit: TimeUnit) -> Option<i64> {
+    match (unit, literal) {
+        (Second, ScalarValue::Time32Second(Some(v))) => Some(*v as i64),
+        (Millisecond, ScalarValue::Time32Millisecond(Some(v))) => Some(*v as i64),
+        (Microsecond, ScalarValue::Time64Microsecond(Some(v))) => Some(*v),
+        (Nanosecond, ScalarValue::Time64Nanosecond(Some(v))) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Wrap an i64 value back into the matching Time scalar. The unit uniquely
+/// determines whether the result is `Time32` or `Time64`.
+fn time_to_scalar(unit: TimeUnit, value: i64) -> ScalarValue {
+    match unit {
+        Second => ScalarValue::Time32Second(Some(value as i32)),
+        Millisecond => ScalarValue::Time32Millisecond(Some(value as i32)),
+        Microsecond => ScalarValue::Time64Microsecond(Some(value)),
+        Nanosecond => ScalarValue::Time64Nanosecond(Some(value)),
+    }
+}
+
+/// Wrap a raw `i64` timestamp value back into the matching `ScalarValue` for
+/// the given `(unit, tz)`. Mirrors [`ScalarValue::try_from_date`].
+fn timestamp_to_scalar(
+    unit: TimeUnit,
+    value: i64,
+    tz_opt: Option<&Arc<str>>,
+) -> ScalarValue {
+    match unit {
+        Second => ScalarValue::TimestampSecond(Some(value), tz_opt.cloned()),
+        Millisecond => ScalarValue::TimestampMillisecond(Some(value), tz_opt.cloned()),
+        Microsecond => ScalarValue::TimestampMicrosecond(Some(value), tz_opt.cloned()),
+        Nanosecond => ScalarValue::TimestampNanosecond(Some(value), tz_opt.cloned()),
+    }
+}
+
+/// Returns timestamp preimage bounds `[lower, upper)` for
+/// `date_trunc(granularity, expr) = lower`.
+///
+/// See [`DateTruncFunc::preimage`] for examples of the rewrites these bounds
+/// enable.
+///
+/// Returns `None` when:
+///
+/// * the literal is not aligned to the granularity. For example
+///   `date_trunc('month', ts) = '2024-05-15'` can never be true, since
+///   `date_trunc('month', ..)` always returns the first of a month.
+/// * the upper bound would overflow the timestamp range.
+/// * the bucket starting at `lower` is not the expected width.
+///
+///
+/// As an example of the last condition, the `Australia/Lord_Howe` timezone,
+/// moves its clocks by 30 minutes for daylight saving, so `date_trunc('hour',
+/// ts)` has a 30 minute bucket starting at `2024-10-05T15:30:00Z`
+fn timestamp_preimage_bounds(
+    unit: TimeUnit,
+    lower: i64,
+    tz_opt: Option<&Arc<str>>,
+    granularity: DatePart,
+) -> Option<(i64, i64)> {
+    // Verify the literal is already truncated to this granularity. If it
+    // isn't, the original predicate is unsatisfiable; returning None defers to
+    // the unsimplified plan rather than producing a bogus interval.
+    let tz = parse_tz(tz_opt).ok().flatten();
+    if general_date_trunc(unit, lower, tz, granularity).ok()? != lower {
+        return None;
+    }
+
+    let upper = if let Some(step) = constant_granularity_step(unit, granularity) {
+        // step == 0 happens when the granularity is finer than the unit's
+        // resolution (e.g. truncating a TimestampSecond to microseconds is a
+        // no-op); the preimage is then the singleton `[lower, lower + 1 unit)`.
+        let step = if step == 0 { 1 } else { step };
+        lower.checked_add(step)?
+    } else {
+        next_calendar_boundary_utc(unit, lower, granularity)?
+    };
+
+    // Verify that `[lower, upper)` is the same bucket starting at `lower` to
+    // catch timezones whose buckets are not a fixed number of `unit`s wide,
+    // such as an hour bucket that straddles a 30 minute DST shift
+    // (Australia/Lord_Howe), or a minute bucket that straddles a historical
+    // sub-minute offset change.
+    if general_date_trunc(unit, upper.checked_sub(1)?, tz, granularity).ok()? != lower
+        || general_date_trunc(unit, upper, tz, granularity).ok()? != upper
+    {
+        return None;
+    }
+
+    Some((lower, upper))
+}
+
+/// Width of one bucket for `(unit, granularity)` measured in `unit`s, when
+/// that width is constant. Returns `None` for calendar-variable buckets
+/// (month/quarter/year), which are handled by `next_calendar_boundary_utc`.
+fn constant_granularity_step(unit: TimeUnit, granularity: DatePart) -> Option<i64> {
+    match (unit, granularity) {
+        (Second, DatePart::Microsecond) => Some(0),
+        (Second, DatePart::Millisecond) => Some(0),
+        (Second, DatePart::Second) => Some(1),
+        (Second, DatePart::Minute) => Some(60),
+        (Second, DatePart::Hour) => Some(3_600),
+        (Second, DatePart::Day) => Some(86_400),
+        (Second, DatePart::Week) => Some(604_800),
+
+        (Millisecond, DatePart::Microsecond) => Some(0),
+        (Millisecond, DatePart::Millisecond) => Some(1),
+        (Millisecond, DatePart::Second) => Some(1_000),
+        (Millisecond, DatePart::Minute) => Some(60_000),
+        (Millisecond, DatePart::Hour) => Some(3_600_000),
+        (Millisecond, DatePart::Day) => Some(86_400_000),
+        (Millisecond, DatePart::Week) => Some(604_800_000),
+
+        (Microsecond, DatePart::Microsecond) => Some(1),
+        (Microsecond, DatePart::Millisecond) => Some(1_000),
+        (Microsecond, DatePart::Second) => Some(1_000_000),
+        (Microsecond, DatePart::Minute) => Some(60_000_000),
+        (Microsecond, DatePart::Hour) => Some(3_600_000_000),
+        (Microsecond, DatePart::Day) => Some(86_400_000_000),
+        (Microsecond, DatePart::Week) => Some(604_800_000_000),
+
+        (Nanosecond, DatePart::Microsecond) => Some(1_000),
+        (Nanosecond, DatePart::Millisecond) => Some(1_000_000),
+        (Nanosecond, DatePart::Second) => Some(1_000_000_000),
+        (Nanosecond, DatePart::Minute) => Some(60_000_000_000),
+        (Nanosecond, DatePart::Hour) => Some(3_600_000_000_000),
+        (Nanosecond, DatePart::Day) => Some(86_400_000_000_000),
+        (Nanosecond, DatePart::Week) => Some(604_800_000_000_000),
+        _ => None,
+    }
+}
+
+/// Compute the next month/quarter/year boundary in UTC and convert it back
+/// to the timestamp's `unit`. Uses `chrono::Months` for calendar arithmetic,
+/// matching the chrono-first style used in `date_part::preimage`.
+fn next_calendar_boundary_utc(
+    unit: TimeUnit,
+    lower: i64,
+    granularity: DatePart,
+) -> Option<i64> {
+    let scale = timestamp_unit_scale(unit);
+    let lower_ns = lower.checked_mul(scale)?;
+    let lower_dt = timestamp_ns_to_datetime(lower_ns)?;
+
+    let months = match granularity {
+        DatePart::Month => 1,
+        DatePart::Quarter => 3,
+        DatePart::Year => 12,
+        _ => return None,
+    };
+    let next_dt = lower_dt.checked_add_months(Months::new(months))?;
+
+    let upper_ns = next_dt.and_utc().timestamp_nanos_opt()?;
+    if upper_ns % scale != 0 {
+        return None;
+    }
+    Some(upper_ns / scale)
+}
+
+fn timestamp_unit_scale(unit: TimeUnit) -> i64 {
+    match unit {
+        Second => 1_000_000_000,
+        Millisecond => 1_000_000,
+        Microsecond => 1_000,
+        Nanosecond => 1,
+    }
+}
+
 fn _date_trunc_coarse_with_tz(
     granularity: DatePart,
     value: DateTime<Tz>,
@@ -689,6 +1163,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// Returns `None` when the truncated timestamp is no longer representable as
 /// nanoseconds since the epoch, which the caller reports as an out of range
 /// error.
+#[inline]
 fn _date_trunc_coarse_without_tz(granularity: DatePart, value: i64) -> Option<i64> {
     let truncate_to = |unit: i64| value.checked_sub(value.rem_euclid(unit));
     let days = || value.div_euclid(NANOS_PER_DAY);
@@ -798,9 +1273,158 @@ fn general_date_trunc_array_fine_granularity<T: ArrowTimestampType>(
 /// Both datafusion and arrow are ignoring historical timezone's non-minute granularity
 /// bias (e.g., Asia/Kathmandu before 1919 is UTC+05:41:16).
 /// In UTC, "hour" and "day" have uniform durations and can be truncated with simple arithmetic
+///
+/// Rounding down never reorders values, whatever the timezone, which
+/// [`DateTruncFunc::output_ordering`] relies on.
 fn truncates_in_input_unit(granularity: DatePart, tz: Option<&Tz>) -> bool {
     granularity.is_fine_granularity()
         || (tz.is_none() && granularity.is_fine_granularity_utc())
+}
+
+/// Truncates `array` to a granularity coarser than minute in the local time of
+/// `tz`, with integer arithmetic between the UTC offset transitions of `tz`.
+///
+/// Like [`general_date_trunc`], it returns the instant that has the truncated
+/// local time and the input's UTC offset, when one exists. If the instant
+/// `truncated local time - offset` lies in the input's offset span, it has that
+/// local time and offset, so it is the result. Otherwise a transition falls
+/// between the bucket start and the input, and the value takes the chrono path.
+/// That result depends only on the offset and the truncated local time, so the
+/// last one is reused, which sorted input hits for the rest of the bucket.
+fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
+    array: &PrimitiveArray<T>,
+    granularity: DatePart,
+    tz: Tz,
+    spans: &UtcOffsetSpans,
+) -> Result<PrimitiveArray<T>> {
+    let scale = match T::UNIT {
+        Second => NANOS_PER_SECOND,
+        Millisecond => NANOS_PER_MILLISECOND,
+        Microsecond => NANOS_PER_MICROSECOND,
+        Nanosecond => 1,
+    };
+    // Sorted input stays in one span for long runs, so look it up only on a
+    // change. The initial span contains no instant.
+    let span = Cell::new(UtcOffsetSpan {
+        start: i64::MAX,
+        end: i64::MIN,
+        offset: 0,
+    });
+    let last_chrono_result = Cell::new(None::<(i32, i64, i64)>);
+    array.try_unary(|value| {
+        let Some(nanos) = value.checked_mul(scale) else {
+            return general_date_trunc(T::UNIT, value, Some(tz), granularity);
+        };
+        let seconds = nanos.div_euclid(NANOS_PER_SECOND);
+        let mut current = span.get();
+        if !current.contains(seconds) {
+            current = spans.span(seconds);
+            span.set(current);
+        }
+        let offset = i64::from(current.offset) * NANOS_PER_SECOND;
+        let Some(local) = nanos
+            .checked_add(offset)
+            .and_then(|local| _date_trunc_coarse_without_tz(granularity, local))
+        else {
+            return general_date_trunc(T::UNIT, value, Some(tz), granularity);
+        };
+        if let Some(truncated) = local.checked_sub(offset)
+            && current.start <= truncated.div_euclid(NANOS_PER_SECOND)
+        {
+            // `truncated` is a whole number of seconds, so dividing is exact.
+            return Ok(truncated / scale);
+        }
+        match last_chrono_result.get() {
+            Some((offset, truncated_local, result))
+                if offset == current.offset && truncated_local == local =>
+            {
+                Ok(result)
+            }
+            _ => {
+                let result = general_date_trunc(T::UNIT, value, Some(tz), granularity)?;
+                last_chrono_result.set(Some((current.offset, local, result)));
+                Ok(result)
+            }
+        }
+    })
+}
+
+/// Whether truncating to `granularity` in the local time of `tz` never reverses
+/// two instants. Computed once per timezone name that has transitions.
+fn local_truncation_preserves_order(
+    tz_name: &str,
+    tz: Tz,
+    granularity: DatePart,
+) -> bool {
+    static CACHE: LazyLock<Mutex<HashMap<String, LocalTruncationOrder>>> =
+        LazyLock::new(Default::default);
+    let lock = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(order) = lock().get(tz_name) {
+        return order.preserves(granularity);
+    }
+    let Some(spans) = UtcOffsetSpans::for_timezone(tz_name) else {
+        return false;
+    };
+    // Without transitions, as in `UTC` and fixed offsets, local time is the
+    // epoch value plus a constant, so truncating it is monotone.
+    if spans.transitions().is_empty() {
+        return true;
+    }
+    let order = LocalTruncationOrder::new(spans.transitions(), tz);
+    lock().insert(tz_name.to_owned(), order);
+    order.preserves(granularity)
+}
+
+/// Granularities of a day or longer whose local-time truncation keeps the order
+/// in one zone with transitions. Such buckets outlast any offset change, so only
+/// the instants around each transition can go backwards. `hour` is never kept,
+/// since an hour bucket is no longer than an offset change.
+#[derive(Clone, Copy)]
+struct LocalTruncationOrder {
+    day: bool,
+    week: bool,
+    month: bool,
+    quarter: bool,
+    year: bool,
+}
+
+impl LocalTruncationOrder {
+    /// `transitions` are the UTC offset transitions of `tz`, in epoch seconds.
+    fn new(transitions: &[i64], tz: Tz) -> Self {
+        Self::from_fn(|granularity| {
+            transitions.iter().all(|&transition| {
+                let at = transition * NANOS_PER_SECOND;
+                matches!(
+                    (
+                        date_trunc_coarse(granularity, at - 1, Some(tz)),
+                        date_trunc_coarse(granularity, at, Some(tz)),
+                    ),
+                    (Ok(before), Ok(after)) if before <= after
+                )
+            })
+        })
+    }
+
+    fn from_fn(preserves: impl Fn(DatePart) -> bool) -> Self {
+        Self {
+            day: preserves(DatePart::Day),
+            week: preserves(DatePart::Week),
+            month: preserves(DatePart::Month),
+            quarter: preserves(DatePart::Quarter),
+            year: preserves(DatePart::Year),
+        }
+    }
+
+    fn preserves(&self, granularity: DatePart) -> bool {
+        match granularity {
+            DatePart::Day => self.day,
+            DatePart::Week => self.week,
+            DatePart::Month => self.month,
+            DatePart::Quarter => self.quarter,
+            DatePart::Year => self.year,
+            _ => false,
+        }
+    }
 }
 
 /// The length of `granularity` in `tu`, or `None` when `granularity` is no
@@ -902,12 +1526,18 @@ mod tests {
     use std::sync::Arc;
 
     use crate::datetime::date_trunc::{
-        DateTruncFunc, NANOS_PER_MICROSECOND, date_trunc_coarse, general_date_trunc,
+        DateTruncFunc, NANOS_PER_MICROSECOND, NANOS_PER_SECOND, date_trunc_coarse,
+        date_trunc_coarse_with_spans, general_date_trunc,
         general_date_trunc_array_fine_granularity, parse_granularity,
     };
+    use crate::datetime::utc_offsets::UtcOffsetSpans;
 
     use arrow::array::cast::as_primitive_array;
-    use arrow::array::types::{ArrowTimestampType, TimestampNanosecondType};
+    use arrow::array::timezone::Tz;
+    use arrow::array::types::{
+        ArrowTimestampType, TimestampMicrosecondType, TimestampMillisecondType,
+        TimestampNanosecondType, TimestampSecondType,
+    };
     use arrow::array::{
         Array, PrimitiveArray, TimestampMicrosecondArray, TimestampMillisecondArray,
         TimestampNanosecondArray, TimestampSecondArray,
@@ -921,6 +1551,167 @@ mod tests {
     use datafusion_expr::interval_arithmetic::Interval;
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
+
+    /// The arithmetic kernel agrees with the chrono path around every transition,
+    /// for input in ascending and descending order. The zones cover transitions at
+    /// and near midnight, a skipped day, sub-hour and sub-minute offsets and
+    /// closely spaced transitions; scanning every zone takes too long unoptimized.
+    #[test]
+    fn date_trunc_with_spans_matches_chrono_path() {
+        fn check<T: ArrowTimestampType>(
+            zone: &str,
+            tz: Tz,
+            spans: &UtcOffsetSpans,
+            values: &[i64],
+        ) {
+            for granularity in [
+                DatePart::Hour,
+                DatePart::Day,
+                DatePart::Week,
+                DatePart::Month,
+                DatePart::Quarter,
+                DatePart::Year,
+            ] {
+                let expected = values
+                    .iter()
+                    .map(|&value| {
+                        general_date_trunc(T::UNIT, value, Some(tz), granularity).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                for descending in [false, true] {
+                    let mut values = values.to_vec();
+                    let mut expected = expected.clone();
+                    if descending {
+                        values.reverse();
+                        expected.reverse();
+                    }
+                    let array = PrimitiveArray::<T>::from_iter_values(values.clone());
+                    let actual =
+                        date_trunc_coarse_with_spans(&array, granularity, tz, spans)
+                            .unwrap();
+                    if let Some(i) =
+                        (0..values.len()).find(|&i| actual.value(i) != expected[i])
+                    {
+                        panic!(
+                            "{zone} {granularity} {:?} descending={descending}: {} truncated to {} instead of {}",
+                            T::UNIT,
+                            values[i],
+                            actual.value(i),
+                            expected[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        for zone in [
+            "UTC",
+            "+05:30",
+            "-09:30",
+            "+14:00",
+            "Africa/Cairo",
+            "Africa/Casablanca",
+            "America/Asuncion",
+            "America/Caracas",
+            "America/Goose_Bay",
+            "America/Havana",
+            "America/New_York",
+            "America/Santiago",
+            "America/Sao_Paulo",
+            "America/St_Johns",
+            "Antarctica/Troll",
+            "Asia/Gaza",
+            "Asia/Kathmandu",
+            "Asia/Pyongyang",
+            "Asia/Tehran",
+            "Australia/Lord_Howe",
+            "Europe/Dublin",
+            "Europe/London",
+            "Europe/Moscow",
+            "Pacific/Apia",
+            "Pacific/Chatham",
+            "Pacific/Kiritimati",
+        ] {
+            let tz: Tz = zone.parse().unwrap();
+            let spans = UtcOffsetSpans::for_timezone(zone).unwrap();
+            let mut seconds = spans
+                .transitions()
+                .iter()
+                .flat_map(|&transition| {
+                    [-86_400, -3600, -1, 0, 1, 3600, 86_400]
+                        .map(|delta| transition + delta)
+                })
+                .chain([-1, 0, 1_700_000_000])
+                .collect::<Vec<_>>();
+            seconds.sort_unstable();
+            seconds.dedup();
+            check::<TimestampSecondType>(zone, tz, &spans, &seconds);
+            let nanos = seconds
+                .iter()
+                .map(|&seconds| seconds * NANOS_PER_SECOND + 123_456_789)
+                .collect::<Vec<_>>();
+            check::<TimestampNanosecondType>(zone, tz, &spans, &nanos);
+        }
+    }
+
+    #[test]
+    fn date_trunc_with_spans_reports_out_of_range_like_chrono_path() {
+        // Near `i64::MIN`, adding New York's offset overflows, while Tokyo's
+        // offset is added and the truncation overflows.
+        for (zone, granularity) in ["America/New_York", "Asia/Tokyo"]
+            .into_iter()
+            .flat_map(|zone| {
+                [DatePart::Hour, DatePart::Day, DatePart::Year].map(|g| (zone, g))
+            })
+        {
+            let tz: Tz = zone.parse().unwrap();
+            let spans = UtcOffsetSpans::for_timezone(zone).unwrap();
+            // Beyond the nanosecond range, and truncated below it.
+            for value in [i64::MAX / 2, i64::MIN / 1_000_000_000] {
+                let array = PrimitiveArray::<TimestampSecondType>::from(vec![value]);
+                assert_eq!(
+                    date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
+                        .unwrap_err()
+                        .strip_backtrace(),
+                    general_date_trunc(TimeUnit::Second, value, Some(tz), granularity)
+                        .unwrap_err()
+                        .strip_backtrace(),
+                );
+            }
+            let array = PrimitiveArray::<TimestampNanosecondType>::from(vec![
+                Some(i64::MIN + 1),
+                None,
+            ]);
+            assert_eq!(
+                date_trunc_coarse_with_spans(&array, granularity, tz, &spans)
+                    .map_err(|e| e.strip_backtrace()),
+                general_date_trunc(
+                    TimeUnit::Nanosecond,
+                    i64::MIN + 1,
+                    Some(tz),
+                    granularity
+                )
+                .map(|_| array.clone())
+                .map_err(|e| e.strip_backtrace()),
+            );
+        }
+    }
+
+    /// America/Creston fell back at 1944-01-01 00:01, so midnight that day is
+    /// ambiguous. August (UTC-6) and November (UTC-7) both truncate to it on the
+    /// chrono path, which picks the instant with the input's offset.
+    #[test]
+    fn date_trunc_with_spans_reuses_chrono_result_only_for_same_offset() {
+        let tz: Tz = "America/Creston".parse().unwrap();
+        let spans = UtcOffsetSpans::for_timezone("America/Creston").unwrap();
+        // 1944-08-18T19:39:14Z and 1944-11-08T00:10:20Z
+        let array =
+            PrimitiveArray::<TimestampSecondType>::from(vec![-800_598_046, -793_583_380]);
+        let actual =
+            date_trunc_coarse_with_spans(&array, DatePart::Year, tz, &spans).unwrap();
+        // 1944-01-01T00:00-06:00 and 1944-01-01T00:00-07:00
+        assert_eq!(actual.values(), &[-820_519_200, -820_515_600]);
+    }
 
     #[test]
     fn output_ordering_respects_timestamp_timezone() {
@@ -960,6 +1751,208 @@ mod tests {
             function.output_ordering(&[precision, unknown]).unwrap(),
             SortProperties::Unordered
         );
+    }
+
+    #[test]
+    fn output_ordering_with_timezone_depends_on_granularity() {
+        let constant = |value: ScalarValue| {
+            ExprProperties::new_unknown()
+                .with_order(SortProperties::Singleton)
+                .with_range(Interval::try_new(value.clone(), value).unwrap())
+        };
+        let ordered = SortProperties::Ordered(SortOptions::default());
+        let function = DateTruncFunc::new();
+        let output_ordering_in = |tz: &str, precision: ExprProperties, unit| {
+            let data_type = DataType::Timestamp(unit, Some(tz.into()));
+            let timestamp = ExprProperties::new_unknown()
+                .with_order(ordered)
+                .with_range(Interval::make_unbounded(&data_type).unwrap());
+            function.output_ordering(&[precision, timestamp]).unwrap()
+        };
+        let output_ordering = |precision: ExprProperties, unit| {
+            output_ordering_in("America/Goose_Bay", precision, unit)
+        };
+
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            for granularity in ["microsecond", "millisecond", "second", "minute"] {
+                assert_eq!(
+                    output_ordering(constant(ScalarValue::from(granularity)), unit),
+                    ordered,
+                    "{granularity} {unit:?}"
+                );
+            }
+            // Goose_Bay fell back from 00:01 to 23:01 the previous day.
+            for granularity in ["hour", "day"] {
+                assert_eq!(
+                    output_ordering(constant(ScalarValue::from(granularity)), unit),
+                    SortProperties::Unordered,
+                    "{granularity} {unit:?}"
+                );
+            }
+            // New York changes its offset at 02:00, away from midnight.
+            for granularity in ["day", "week", "month", "quarter", "year"] {
+                assert_eq!(
+                    output_ordering_in(
+                        "America/New_York",
+                        constant(ScalarValue::from(granularity)),
+                        unit
+                    ),
+                    ordered,
+                    "{granularity} {unit:?}"
+                );
+            }
+            assert_eq!(
+                output_ordering_in(
+                    "America/New_York",
+                    constant(ScalarValue::from("hour")),
+                    unit
+                ),
+                SortProperties::Unordered,
+                "{unit:?}"
+            );
+            for tz in ["UTC", "+05:30"] {
+                for granularity in ["hour", "day", "year"] {
+                    assert_eq!(
+                        output_ordering_in(
+                            tz,
+                            constant(ScalarValue::from(granularity)),
+                            unit
+                        ),
+                        ordered,
+                        "{tz} {granularity} {unit:?}"
+                    );
+                }
+            }
+        }
+
+        for precision in [
+            ScalarValue::Utf8(Some("MINUTE".into())),
+            ScalarValue::Utf8View(Some("minute".into())),
+            ScalarValue::LargeUtf8(Some("minute".into())),
+        ] {
+            assert_eq!(
+                output_ordering(constant(precision), TimeUnit::Nanosecond),
+                ordered
+            );
+        }
+
+        // A constant whose value is not known, such as a column that holds a
+        // single value, may name any granularity.
+        let unknown_constant = ExprProperties::new_unknown()
+            .with_order(SortProperties::Singleton)
+            .with_range(Interval::make_unbounded(&DataType::Utf8).unwrap());
+        assert_eq!(
+            output_ordering(unknown_constant, TimeUnit::Nanosecond),
+            SortProperties::Unordered
+        );
+        assert_eq!(
+            output_ordering(
+                constant(ScalarValue::from("not a granularity")),
+                TimeUnit::Nanosecond
+            ),
+            SortProperties::Unordered
+        );
+    }
+
+    #[test]
+    fn range_key_locality_analysis_requires_timezone_less_timestamp() {
+        let date_trunc = DateTruncFunc::new();
+
+        assert!(date_trunc.supports_range_key_locality_analysis(
+            &[
+                DataType::Utf8,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+            ],
+            &[None, None],
+        ));
+        assert!(!date_trunc.supports_range_key_locality_analysis(
+            &[
+                DataType::Utf8,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            ],
+            &[None, None],
+        ));
+        assert!(!date_trunc.supports_range_key_locality_analysis(
+            &[
+                DataType::Int64,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+            ],
+            &[None, None],
+        ));
+        assert!(
+            !date_trunc.supports_range_key_locality_analysis(&[DataType::Utf8], &[None])
+        );
+    }
+
+    fn invoke_date_trunc(
+        granularity: &str,
+        timestamp: ColumnarValue,
+        timestamp_type: DataType,
+        number_rows: usize,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        DateTruncFunc::new().invoke_with_args(ScalarFunctionArgs {
+            args: vec![ScalarValue::from(granularity).into(), timestamp],
+            arg_fields: vec![
+                Field::new("granularity", DataType::Utf8, false).into(),
+                Field::new("timestamp", timestamp_type.clone(), true).into(),
+            ],
+            number_rows,
+            return_field: Field::new("date_trunc", timestamp_type, true).into(),
+            config_options: Arc::new(ConfigOptions::default()),
+        })
+    }
+
+    fn assert_timezone_less_date_trunc_preserves_nullness<T: ArrowTimestampType>() {
+        let input = PrimitiveArray::<T>::from_iter([Some(0), None]);
+        let timestamp_type = DataType::Timestamp(T::UNIT, None);
+
+        for granularity in [
+            "microsecond",
+            "millisecond",
+            "second",
+            "minute",
+            "hour",
+            "day",
+            "week",
+            "month",
+            "quarter",
+            "year",
+        ] {
+            let output = invoke_date_trunc(
+                granularity,
+                ColumnarValue::Array(Arc::new(input.clone())),
+                timestamp_type.clone(),
+                input.len(),
+            )
+            .unwrap();
+            let ColumnarValue::Array(output) = output else {
+                panic!("expected array output")
+            };
+
+            assert_eq!(
+                input.nulls(),
+                output.nulls(),
+                "{granularity} must preserve nullness for {:?}",
+                T::UNIT
+            );
+        }
+    }
+
+    /// Verifies the exact null contract required by
+    /// [`ScalarUDFImpl::supports_range_key_locality_analysis`] across every
+    /// supported granularity and timezone-less timestamp unit. Ordering metadata
+    /// and concrete range-split separation are tested separately.
+    #[test]
+    fn timezone_less_date_trunc_preserves_nullness() {
+        assert_timezone_less_date_trunc_preserves_nullness::<TimestampSecondType>();
+        assert_timezone_less_date_trunc_preserves_nullness::<TimestampMillisecondType>();
+        assert_timezone_less_date_trunc_preserves_nullness::<TimestampMicrosecondType>();
+        assert_timezone_less_date_trunc_preserves_nullness::<TimestampNanosecondType>();
     }
 
     #[test]

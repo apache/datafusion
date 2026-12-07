@@ -1,19 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! Physical query plans and execution properties.
+//!
+//! - [`ExecutionPlan`] core physical operator trait.
+//! - [`PlanProperties`] / [`ExecutionPlanProperties`] caches properties such as output partitioning, ordering,
+//!   and boundedness.
 
 pub use crate::display::{DefaultDisplay, DisplayAs, DisplayFormatType, VerboseDisplay};
 use crate::distribution_requirements::InputDistributionRequirements;
@@ -73,23 +66,48 @@ use futures::stream::{StreamExt, TryStreamExt};
 
 /// Represent nodes in the DataFusion Physical Plan.
 ///
+/// # Execution
+///
+/// See the [execution overview] for a high-level description of
+/// physical plan execution.
+///
 /// Calling [`execute`] produces an `async` [`SendableRecordBatchStream`] of
 /// [`RecordBatch`] that incrementally computes a partition of the
 /// `ExecutionPlan`'s output from its input. See [`Partitioning`] for more
 /// details on partitioning.
+///
+/// # Properties
 ///
 /// Methods such as [`Self::schema`] and [`Self::properties`] communicate
 /// properties of the output to the DataFusion optimizer, and methods such as
 /// [`required_input_distribution`] and [`required_input_ordering`] express
 /// requirements of the `ExecutionPlan` from its input.
 ///
-/// [`ExecutionPlan`] can be displayed in a simplified form using the
+/// # Displaying `ExecutionPlan`s
+///
+/// `ExecutionPlan`s can be displayed in a simplified form using the
 /// return value from [`displayable`] in addition to the (normally
 /// quite verbose) `Debug` output.
 ///
-/// [`execute`]: ExecutionPlan::execute
-/// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
-/// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
+/// # Concurrent execution and plan reuse
+///
+/// You can execute different output partitions concurrently for the same
+/// `ExecutionPlan`. Some `ExecutionPlan`s share state across partitions or
+/// other `ExecutionPlan`s, such as a hash join's hash table, or [dynamic
+/// filters].
+///
+/// Concurrent execution of the same output partition is unsupported. To reuse
+/// an `ExecutionPlan` sequentially:
+///
+/// 1. Wait for the current execution to finish. When consuming the full output,
+///    this means polling each partition stream until it returns `None`.
+/// 2. Call [`reset_plan_states`] and execute the returned plan. See its
+///    [limitations] for dynamic filters and recursive queries.
+///
+/// Independent concurrent executions of the same physical plan are currently
+/// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
+/// example, a scan could discard matching rows if another execution updates
+/// its dynamic filter. [#19351] tracks support for independent execution.
 ///
 /// # Examples
 ///
@@ -97,6 +115,13 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// [`memory_pool_execution_plan.rs`] which shows how to implement a custom
 /// `ExecutionPlan` with memory tracking and spilling support.
 ///
+/// [execution overview]: https://docs.rs/datafusion/latest/datafusion/#execution
+/// [`execute`]: ExecutionPlan::execute
+/// [`required_input_distribution`]: ExecutionPlan::required_input_distribution
+/// [`required_input_ordering`]: ExecutionPlan::required_input_ordering
+/// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
+/// [limitations]: reset_plan_states#limitations
+/// [#19351]: https://github.com/apache/datafusion/issues/19351
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
@@ -218,6 +243,11 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// NOTE that checking `!is_empty()` does **not** check for a
     /// required input ordering. Instead, the correct check is that at
     /// least one entry must be `Some`
+    ///
+    /// See [Required orderings] for how the planner checks these requirements
+    /// against the orderings a child provides.
+    ///
+    /// [Required orderings]: EquivalenceProperties#required-orderings
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
         vec![None; self.children().len()]
     }
@@ -450,7 +480,10 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         self.with_new_children(children)
     }
 
-    /// Reset any internal state within this [`ExecutionPlan`].
+    /// Reset this node's internal state for sequential reuse.
+    ///
+    /// To reset an entire plan after execution, call [`reset_plan_states`]. See
+    /// [Concurrent execution and plan reuse] for more details.
     ///
     /// This method is called when an [`ExecutionPlan`] needs to be re-executed,
     /// such as in recursive queries. Unlike [`ExecutionPlan::replace_children`], this method
@@ -462,13 +495,14 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// necessarily resetting any internal state. Implementations that require resetting of some
     /// internal state should override this method to provide the necessary logic.
     ///
-    /// This method should *not* reset state recursively for children, as it is expected that
-    /// it will be called from within a walk of the execution plan tree so that it will be called on each child later
-    /// or was already called on each child.
+    /// Reset only this node's state. [`reset_plan_states`] visits each child
+    /// separately. Implementations should work regardless of whether a child
+    /// has already been reset.
     ///
     /// Note to implementers: unlike [`ExecutionPlan::replace_children`] this method does not accept new children as an argument,
     /// thus it is expected that any cached plan properties will remain valid after the reset.
     ///
+    /// [Concurrent execution and plan reuse]: ExecutionPlan#concurrent-execution-and-plan-reuse
     /// [`DynamicFilterPhysicalExpr`]: datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let children = self.children().into_iter().cloned().collect();
@@ -505,6 +539,8 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
 
     /// Begin execution of `partition`, returning a [`Stream`] of
     /// [`RecordBatch`]es.
+    /// See [plan reuse](ExecutionPlan#concurrent-execution-and-plan-reuse) before starting another
+    /// execution of the same plan.
     ///
     /// # Notes
     ///
@@ -740,6 +776,8 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// (the default), not an error.
     /// If `args.partition()` is `None`, it returns statistics for all partitions.
     ///
+    /// The result must hold one [`ColumnStatistics`] per field of [`Self::schema`].
+    ///
     /// Implementations should not call [`StatisticsContext::compute`] from within
     /// this method; child statistics are provided via `input_stats`.
     ///
@@ -777,11 +815,35 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// Returns `true` if a limit can be safely pushed down through this
     /// `ExecutionPlan` node.
     ///
-    /// If this method returns `true`, and the query plan contains a limit at
-    /// the output of this node, DataFusion will push the limit to the input
-    /// of this node.
+    /// DataFusion's own operators still return the same values as before, so
+    /// a wrapper that forwards this to its input keeps working.
+    #[deprecated(
+        since = "56.0.0",
+        note = "implement `limit_behavior` instead; the default `limit_behavior` reads this"
+    )]
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+
+    /// What a row limit (`LIMIT` / `OFFSET`) on this node's output means for
+    /// its input. The optimizer rules that move limits read only this; see
+    /// [`LimitBehavior`].
+    ///
+    /// The default keeps the behavior of nodes that still implement the
+    /// deprecated [`Self::supports_limit_pushdown`]: [`LimitBehavior::Stops`]
+    /// if it returns `false`, otherwise [`LimitBehavior::MoveToInput`] when
+    /// [`Self::cardinality_effect`] is [`CardinalityEffect::Equal`] and
+    /// [`LimitBehavior::CopyToChildren`] when it is not.
+    fn limit_behavior(&self) -> LimitBehavior {
+        #[expect(deprecated)]
+        let supports_limit_pushdown = self.supports_limit_pushdown();
+        if !supports_limit_pushdown {
+            return LimitBehavior::Stops;
+        }
+        match self.cardinality_effect() {
+            CardinalityEffect::Equal => LimitBehavior::MoveToInput,
+            _ => LimitBehavior::CopyToChildren,
+        }
     }
 
     /// Returns a fetching variant of this `ExecutionPlan` node, if it supports
@@ -996,10 +1058,12 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
 
     /// Returns a variant of this `ExecutionPlan` that is aware of order-sensitivity.
     ///
-    /// This is used to signal to data sources that the output ordering must be
-    /// preserved, even if it might be more efficient to ignore it (e.g. by
-    /// skipping some row groups in Parquet).
-    ///
+    /// No longer called by DataFusion: a data source that advertises an output
+    /// ordering always preserves it, so no optimizer rule needs to request it.
+    #[deprecated(
+        since = "56.0.0",
+        note = "no longer called: a scan that advertises an output ordering always preserves it"
+    )]
     fn with_preserve_order(
         &self,
         _preserve_order: bool,
@@ -1983,22 +2047,36 @@ pub fn check_not_null_constraints(
     Ok(batch)
 }
 
-/// Make plan ready to be re-executed returning its clone with state reset for all nodes.
+/// Prepare a plan for its next execution.
 ///
-/// Some plans will change their internal states after execution, making them unable to be executed again.
-/// This function uses [`ExecutionPlan::reset_state`] to reset any internal state within the plan.
+/// Call this after the previous execution finishes and use the
+/// returned plan for the next run.
 ///
-/// An example is `CrossJoinExec`, which loads the left table into memory and stores it in the plan.
-/// However, if the data of the left table is derived from the work table, it will become outdated
-/// as the work table changes. When the next iteration executes this plan again, we must clear the left table.
+/// Even though this function may return a new `Arc`, the returned plan may
+/// share state with the original plan. Thus, the returned plan may not be used
+/// concurrently with the original plan or other plans derived from it. See
+/// [Concurrent execution and plan reuse] for more details.
+///
+/// For example, `CrossJoinExec` caches its left input. If that input comes
+/// from a recursive query's work table, resetting the join lets the next
+/// iteration read the updated rows.
+///
+/// See [`ExecutionPlan::reset_state`] for more details.
+///
+/// # Serializing an executed plan
+///
+/// Serialization (for example with `datafusion-proto`) keeps runtime state that is
+/// stored in the plan, such as dynamic filters. To run a decoded plan from the start,
+/// call this function before you serialize a plan that already executed.
 ///
 /// # Limitations
 ///
-/// While this function enables plan reuse, it does not allow the same plan to be executed if it (OR):
+/// Resetting an entire recursive query is currently unsupported. Resetting its
+/// recursive term between iterations is a supported use of this function.
+/// [#19905](https://github.com/apache/datafusion/issues/19905) tracks known
+/// issues with recursive work tables and dynamic filters during plan reuse.
 ///
-/// * uses dynamic filters,
-/// * represents a recursive query.
-///
+/// [Concurrent execution and plan reuse]: ExecutionPlan#concurrent-execution-and-plan-reuse
 pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|plan| {
         let new_plan = Arc::clone(&plan).reset_state()?;
@@ -2071,6 +2149,53 @@ pub fn get_plan_string(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
     let formatted = displayable(plan.as_ref()).indent(true).to_string();
     let actual: Vec<&str> = formatted.trim().lines().collect();
     actual.iter().map(|elem| (*elem).to_string()).collect()
+}
+
+/// What a row limit on an operator's output means for the operator's input.
+/// Returned by [`ExecutionPlan::limit_behavior`].
+///
+/// A limit can be *copied* below a node as an early-stop hint while it also
+/// stays above the node, or *moved* below a node, leaving nothing above it.
+/// Copying is safe whenever the first `n` output rows need at most the first
+/// `n` rows of each child. Moving also needs the node to output exactly the
+/// rows of its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitBehavior {
+    /// A limit above this node must stay above it. The default.
+    Stops,
+    /// This node applies `OFFSET skip LIMIT fetch` to its single input
+    /// (`GlobalLimitExec`, `LocalLimitExec`).
+    Limit { skip: usize, fetch: Option<usize> },
+    /// A limit may be copied to each child, but may not move: this node can
+    /// output more rows than any one child (`UnionExec`).
+    CopyToChildren,
+    /// This node outputs exactly the rows of its input: a limit may move to
+    /// its input (`ProjectionExec`).
+    MoveToInput,
+    /// This node merges its input partitions, so it sees every row and can
+    /// enforce a limit with its own fetch (`CoalescePartitionsExec`,
+    /// `SortPreservingMergeExec`). Without a fetch of its own
+    /// ([`ExecutionPlan::fetch`]) it outputs exactly the rows of its input,
+    /// like [`Self::MoveToInput`]. With one, it already selects rows, so a
+    /// limit above it may not move below it.
+    Merge,
+    /// A window function node, with how far it reads ahead of each output
+    /// row; `None` if that is not known before execution. Only
+    /// `LimitPushPastWindows` copies a limit below a window.
+    Window(Option<WindowLookahead>),
+}
+
+/// How many input rows a window needs for its first `n` output rows. See
+/// [`LimitBehavior::Window`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowLookahead {
+    /// At least this many input rows, whatever `n` is.
+    pub min_rows: Option<usize>,
+    /// Output row `i` reads input rows up to `i + frame_end` (`ROWS` frames).
+    pub frame_end: usize,
+    /// The window functions read this many rows past the frame
+    /// (e.g. `LEAD(x, 2)`).
+    pub relative: usize,
 }
 
 /// Indicates the effect an execution plan operator will have on the cardinality

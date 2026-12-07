@@ -1,37 +1,36 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`OptimizeProjections`] identifies and eliminates unused columns
+//!
+//! # Precedence over `PushDownLeafProjections`
+//!
+//! `OptimizeProjections` merges adjacent projections, including a recovery
+//! projection over an extraction projection that
+//! [`PushDownLeafProjections`] creates. To keep the two rules from undoing each
+//! other, `PushDownLeafProjections` only creates that pair when the extraction
+//! projection moves below the input. See the module documentation of
+//! [`extract_leaf_expressions`](crate::extract_leaf_expressions).
+//!
+//! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
 
 mod required_indices;
 
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
+use datafusion_expr::logical_plan::MaterializedCtePlan;
 use std::sync::Arc;
 
 use datafusion_common::{
-    Column, DFSchema, HashMap, JoinType, Result, assert_eq_or_internal_err,
+    Column, DFSchema, DFSchemaRef, HashMap, JoinType, Result, assert_eq_or_internal_err,
     get_required_group_by_exprs_indices, internal_datafusion_err, internal_err,
 };
 use datafusion_expr::expr::Alias;
 use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{
-    Aggregate, Distinct, EmptyRelation, Expr, Projection, TableScanBuilder, Unnest,
-    Window, logical_plan::LogicalPlan,
+    Aggregate, Distinct, EmptyRelation, Expr, MaterializedCte, Projection,
+    TableScanBuilder, Unnest, Window, logical_plan::LogicalPlan,
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
@@ -279,6 +278,17 @@ fn optimize_projections(
             return Transformed::yes(LogicalPlan::TableScan(new_scan))
                 .transform_data(|plan| optimize_subqueries(plan, config));
         }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+            // Read only the necessary columns of the CTE body. The node that
+            // owns the CTE then removes from the body the columns that no
+            // scan reads.
+            let new_scan = scan.with_projection(indices.indices())?;
+            let transformed = new_scan.projection() != scan.projection();
+            return Ok(Transformed::new_transformed(new_scan.into(), transformed));
+        }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            return optimize_materialized_cte(cte, config, indices);
+        }
         // Other node types are handled below
         _ => {}
     }
@@ -364,9 +374,7 @@ fn optimize_projections(
                     .collect()
             }
         }
-        LogicalPlan::EmptyRelation(_)
-        | LogicalPlan::Values(_)
-        | LogicalPlan::DescribeTable(_) => {
+        LogicalPlan::EmptyRelation(_) | LogicalPlan::Values(_) | LogicalPlan::Show(_) => {
             // These operators have no inputs, so stop the optimization process.
             return Ok(Transformed::no(plan));
         }
@@ -430,7 +438,8 @@ fn optimize_projections(
         LogicalPlan::Projection(_)
         | LogicalPlan::Aggregate(_)
         | LogicalPlan::Window(_)
-        | LogicalPlan::TableScan(_) => {
+        | LogicalPlan::TableScan(_)
+        | LogicalPlan::MaterializedCte(_) => {
             return internal_err!(
                 "OptimizeProjection: should have handled in the match statement above"
             );
@@ -496,6 +505,39 @@ fn optimize_projections(
     } else {
         Ok(transformed_plan)
     }
+}
+
+/// Removes unnecessary columns from a [`MaterializedCte`]: from its
+/// continuation, and then from its body.
+///
+/// The columns that the body must keep are not known from the parent of the
+/// node. They are the columns that the scans of the CTE read, and the scans
+/// are leaves of the continuation, of a subquery expression in it, or of the
+/// body of another CTE in it. Thus the continuation is optimized first, which
+/// narrows each scan to the columns that its parent needs. The body is then
+/// projected to the union of the columns of all the scans, and each scan gets
+/// the new positions of its columns. The output schema of a scan does not
+/// change in this second step.
+fn optimize_materialized_cte(
+    cte: MaterializedCte,
+    config: &dyn OptimizerConfig,
+    indices: RequiredIndices,
+) -> Result<Transformed<LogicalPlan>> {
+    // The output is the output of the continuation, so the continuation
+    // needs what the parent needs.
+    let continuation = cte.map_continuation(|continuation| {
+        optimize_projections(continuation, config, indices)
+    })?;
+    let pruned = continuation.data.prune_body_columns()?;
+    // All the columns that the body has now are necessary.
+    let body = pruned.data.map_body(|body| {
+        let indices = RequiredIndices::new_for_all_exprs(&body);
+        optimize_projections(body, config, indices)
+    })?;
+    Ok(Transformed::new_transformed(
+        body.data.into(),
+        continuation.transformed || pruned.transformed || body.transformed,
+    ))
 }
 
 /// Optimizes uncorrelated subquery plans embedded in expressions of the given
@@ -852,12 +894,19 @@ fn rewrite_projection_given_requirements(
     config: &dyn OptimizerConfig,
     indices: &RequiredIndices,
 ) -> Result<Transformed<LogicalPlan>> {
-    let Projection { expr, input, .. } = proj;
+    let Projection {
+        expr,
+        input,
+        schema,
+        ..
+    } = proj;
 
     let exprs_used = indices.get_at_indices(&expr);
 
     let required_indices =
         RequiredIndices::new().with_exprs(input.schema(), exprs_used.iter());
+    let old_input_schema = Arc::clone(input.schema());
+    let read_indices = required_indices.indices().to_vec();
 
     // rewrite the children projection, and if they are changed rewrite the
     // projection down
@@ -865,12 +914,109 @@ fn rewrite_projection_given_requirements(
         .transform_data(|input| {
             if is_projection_unnecessary(&input, &exprs_used)? {
                 Ok(Transformed::yes(input))
-            } else {
+            } else if exprs_used.iter().any(contains_subquery)
+                || !read_fields_unchanged(
+                    &old_input_schema,
+                    input.schema(),
+                    &read_indices,
+                )
+            {
+                // A subquery is optimized on its own, and rewriting the input
+                // can change the fields this projection reads, so the stored
+                // schema may be stale. Recompute it rather than reuse it.
                 Projection::try_new(exprs_used, Arc::new(input))
                     .map(LogicalPlan::Projection)
                     .map(Transformed::yes)
+            } else {
+                // The retained expressions are a subset of the original ones and
+                // read unchanged input fields, so their output fields are
+                // unchanged too. Select them from the existing schema instead of
+                // recomputing each one via `Expr::to_field` (see
+                // `projection_schema`), which costs O(exprs * schema_width).
+                // `merge_consecutive_projections` reuses the schema the same way.
+                let projected_schema =
+                    project_schema_by_indices(&schema, indices.indices())?;
+                Projection::try_new_with_schema(
+                    exprs_used,
+                    Arc::new(input),
+                    projected_schema,
+                )
+                .map(LogicalPlan::Projection)
+                .map(Transformed::yes)
             }
         })
+}
+
+/// Returns true if the input fields at `read_indices` of `old` are unchanged in
+/// `new`, the input after it was rewritten for those indices.
+///
+/// The rewritten input either keeps every field of `old` or only the fields at
+/// `read_indices`, in order. Any other shape is treated as changed.
+fn read_fields_unchanged(old: &DFSchema, new: &DFSchema, read_indices: &[usize]) -> bool {
+    if new.fields().len() == old.fields().len() {
+        read_indices.iter().all(|&i| old.field(i) == new.field(i))
+    } else if new.fields().len() == read_indices.len() {
+        read_indices
+            .iter()
+            .enumerate()
+            .all(|(j, &i)| old.field(i) == new.field(j))
+    } else {
+        false
+    }
+}
+
+/// Returns true if `expr` contains a subquery expression.
+fn contains_subquery(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(matches!(
+            e,
+            Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_)
+        ))
+    })
+    .expect("exists closure is infallible")
+}
+
+/// Builds the output schema of a projection that keeps only the fields at
+/// `indices` (a sorted, deduplicated subset produced by [`RequiredIndices`]) of
+/// `schema`, reusing the already-computed fields instead of recomputing each
+/// field's type/nullability from the expressions.
+///
+/// Pruning unreferenced sibling columns cannot change the retained fields, so
+/// as long as `schema` is current for the projection's expressions and input,
+/// the sliced fields are identical to the ones [`projection_schema`] would
+/// recompute, at O(k) instead of O(exprs * schema_width). Functional
+/// dependencies can be weaker than recomputed ones, never stronger.
+///
+/// [`projection_schema`]: datafusion_expr::logical_plan::projection_schema
+fn project_schema_by_indices(
+    schema: &DFSchemaRef,
+    indices: &[usize],
+) -> Result<DFSchemaRef> {
+    // Nothing pruned: the output schema is unchanged, reuse it as-is.
+    if indices.len() == schema.fields().len() {
+        return Ok(Arc::clone(schema));
+    }
+
+    let qualified_fields = indices
+        .iter()
+        .map(|&i| {
+            let (qualifier, field) = schema.qualified_field(i);
+            (qualifier.cloned(), Arc::clone(field))
+        })
+        .collect::<Vec<_>>();
+
+    let func_deps = schema
+        .functional_dependencies()
+        .project_functional_dependencies(indices, indices.len());
+
+    let projected =
+        DFSchema::new_with_metadata(qualified_fields, schema.metadata().clone())?
+            .with_functional_dependencies(func_deps)?;
+
+    Ok(Arc::new(projected))
 }
 
 /// Projection is unnecessary, when
@@ -906,24 +1052,26 @@ mod tests {
     use std::vec;
 
     use crate::optimize_projections::OptimizeProjections;
-    use crate::optimizer::Optimizer;
+    use crate::optimizer::{ApplyOrder, Optimizer};
     use crate::test::{
         assert_fields_eq, scan_empty, test_table_scan, test_table_scan_fields,
         test_table_scan_with_name,
     };
-    use crate::{OptimizerContext, OptimizerRule};
+    use crate::{OptimizerConfig, OptimizerContext, OptimizerRule};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use datafusion_common::{
-        Column, DFSchema, DFSchemaRef, JoinType, Result, TableReference,
+        Column, DFSchema, DFSchemaRef, JoinType, Result, ScalarValue, TableReference,
     };
     use datafusion_expr::ExprFunctionExt;
+    use datafusion_expr::logical_plan::InvariantLevel;
     use datafusion_expr::{
-        BinaryExpr, Expr, Extension, Like, LogicalPlan, Operator, Projection,
-        UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
+        BinaryExpr, Expr, Extension, Like, LogicalPlan, MaterializedCteBuilder, Operator,
+        Projection, UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
         build_join_schema,
         builder::table_scan_with_filters,
         col,
-        expr::{self, Cast},
+        expr::{self, Alias, Cast},
         lit,
         logical_plan::{builder::LogicalPlanBuilder, table_scan},
         not, try_cast, when,
@@ -1182,6 +1330,107 @@ mod tests {
         fn fmt_for_explain(&self, f: &mut Formatter) -> std::fmt::Result {
             write!(f, "OpaqueRequirementsUserDefined")
         }
+    }
+
+    /// `project_schema_by_indices` must produce exactly the schema that
+    /// recomputing it from scratch (`projection_schema`) would, for every subset
+    /// of a projection's expressions. This is the correctness invariant that lets
+    /// `rewrite_projection_given_requirements` reuse the parent schema instead of
+    /// re-deriving each field's type via `Expr::to_field`.
+    #[test]
+    fn project_schema_by_indices_matches_recompute() -> Result<()> {
+        use super::project_schema_by_indices;
+        use datafusion_expr::logical_plan::projection_schema;
+
+        let input = Arc::new(test_table_scan()?); // columns: a, b, c (UInt32, NOT NULL)
+
+        // A deliberately mixed expression list: plain column, computed binary
+        // expr, alias, nullable literal, and a qualified column. Every input
+        // column is NOT NULL, so the NULL literal is what makes nullability
+        // actually vary across the schema.
+        let exprs = vec![
+            col("a"),
+            binary_expr(col("b"), Operator::Plus, col("c")),
+            col("c").alias("c_alias"),
+            lit(ScalarValue::Int64(None)).alias("null_one"),
+            Expr::Column(Column::new(Some(TableReference::bare("test")), "b")),
+        ];
+
+        let full_schema =
+            Arc::clone(&Projection::try_new(exprs.clone(), Arc::clone(&input))?.schema);
+
+        // Guard the premise above: if this ever stops holding, the subsets below
+        // would no longer exercise nullability propagation at all.
+        assert!(
+            full_schema.field(3).is_nullable(),
+            "the literal must be nullable for this test to cover nullability"
+        );
+        assert!(
+            !full_schema.field(0).is_nullable(),
+            "input columns are expected to be NOT NULL"
+        );
+
+        // A sample of the sorted, deduplicated subsets RequiredIndices can
+        // produce, including the "nothing pruned" identity case.
+        let subsets: Vec<Vec<usize>> = vec![
+            vec![0, 1, 2, 3, 4], // identity (SELECT * fast path)
+            vec![0],
+            vec![1], // computed expr only
+            vec![2], // alias only
+            vec![3], // literal only
+            vec![0, 2],
+            vec![1, 3],
+            vec![0, 1, 4],
+            vec![2, 3, 4],
+        ];
+
+        for indices in subsets {
+            let exprs_used: Vec<Expr> =
+                indices.iter().map(|&i| exprs[i].clone()).collect();
+
+            let reused = project_schema_by_indices(&full_schema, &indices)?;
+            let recomputed = projection_schema(input.as_ref(), &exprs_used)?;
+
+            // Output fields (name, data type, nullability, field metadata) must
+            // match the from-scratch computation exactly.
+            assert_eq!(
+                reused.fields(),
+                recomputed.fields(),
+                "fields differ for indices {indices:?}"
+            );
+
+            // Column qualifiers (table references) must be preserved too.
+            let reused_quals: Vec<_> = reused.iter().map(|(q, _)| q.cloned()).collect();
+            let recomputed_quals: Vec<_> =
+                recomputed.iter().map(|(q, _)| q.cloned()).collect();
+            assert_eq!(
+                reused_quals, recomputed_quals,
+                "qualifiers differ for indices {indices:?}"
+            );
+
+            // `project_schema_by_indices` also carries over schema-level
+            // metadata and projects functional dependencies through the kept
+            // indices, so both must match the from-scratch computation as well.
+            assert_eq!(
+                reused.metadata(),
+                recomputed.metadata(),
+                "schema metadata differs for indices {indices:?}"
+            );
+            assert_eq!(
+                reused.functional_dependencies(),
+                recomputed.functional_dependencies(),
+                "functional dependencies differ for indices {indices:?}"
+            );
+        }
+
+        // The identity subset must reuse the very same Arc, not rebuild it.
+        let identity = project_schema_by_indices(&full_schema, &[0, 1, 2, 3, 4])?;
+        assert!(
+            Arc::ptr_eq(&identity, &full_schema),
+            "identity projection should reuse the existing schema Arc"
+        );
+
+        Ok(())
     }
 
     #[test]
@@ -2523,6 +2772,299 @@ mod tests {
                   TableScan: s2 projection=[a]
               SubqueryAlias: __correlated_sq_3
                 TableScan: s3 projection=[a]
+        "
+        )
+    }
+
+    /// Returns `schema` with the field called `name` marked nullable.
+    fn with_nullable_field(schema: &DFSchema, name: &str) -> Result<DFSchemaRef> {
+        let fields = schema
+            .iter()
+            .map(|(qualifier, field)| {
+                let field = if field.name() == name {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    Arc::clone(field)
+                };
+                (qualifier.cloned(), field)
+            })
+            .collect();
+        Ok(Arc::new(DFSchema::new_with_metadata(
+            fields,
+            HashMap::new(),
+        )?))
+    }
+
+    /// Asserts that `plan` is a projection whose schema is the one its
+    /// expressions derive.
+    fn assert_projection_schema_derived(plan: &LogicalPlan) -> Result<()> {
+        use datafusion_expr::logical_plan::projection_schema;
+
+        let LogicalPlan::Projection(projection) = plan else {
+            panic!("expected a projection, got {plan}");
+        };
+        let derived = projection_schema(&projection.input, &projection.expr)?;
+        assert_eq!(projection.schema.as_ref(), derived.as_ref());
+        Ok(())
+    }
+
+    /// When rewriting the input changes a field the projection reads, the
+    /// projection's schema is derived again instead of reused.
+    #[test]
+    fn projection_schema_follows_rewritten_input() -> Result<()> {
+        use datafusion_expr::Aggregate;
+
+        let table_scan = Arc::new(test_table_scan()?);
+        let group_expr = vec![lit(1u32).alias("g")];
+        let aggr_expr = vec![count(col("b")).alias("cnt")];
+        let aggregate = Aggregate::try_new(
+            Arc::clone(&table_scan),
+            group_expr.clone(),
+            aggr_expr.clone(),
+        )?;
+        // A non-null group column stored as nullable, as a rule that keeps a
+        // node's schema while folding its expressions can leave it.
+        let stale = with_nullable_field(&aggregate.schema, "g")?;
+        let aggregate =
+            Aggregate::try_new_with_schema(table_scan, group_expr, aggr_expr, stale)?;
+        let plan = LogicalPlanBuilder::from(LogicalPlan::Aggregate(aggregate))
+            .project(vec![col("g").alias("x")])?
+            .build()?;
+        assert!(plan.schema().field(0).is_nullable());
+
+        // Pruning `cnt` rebuilds the aggregate, which derives `g` as non-null.
+        let optimized = optimize(plan)?;
+        assert!(!optimized.schema().field(0).is_nullable());
+        assert_projection_schema_derived(&optimized)
+    }
+
+    /// A projection over a subquery derives its schema again instead of
+    /// reusing one that may be stale.
+    #[test]
+    fn projection_schema_follows_subquery() -> Result<()> {
+        let subquery = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a")])?
+            .limit(0, Some(1))?
+            .build()?;
+        let input = Arc::new(test_table_scan()?);
+        let exprs = vec![
+            col("b"),
+            datafusion_expr::scalar_subquery(Arc::new(subquery)).alias("s"),
+        ];
+        let derived = Projection::try_new(exprs.clone(), Arc::clone(&input))?;
+        // Mark `b` nullable so a reused schema would differ from the derived one.
+        let stale = with_nullable_field(&derived.schema, "b")?;
+        let plan = LogicalPlan::Projection(Projection::try_new_with_schema(
+            exprs, input, stale,
+        )?);
+
+        let optimized = optimize(plan)?;
+        assert_projection_schema_derived(&optimized)
+    }
+
+    /// A downstream rule that rewrites `a AS x` into
+    /// `CASE WHEN a > 0 THEN a END AS x` via `map_expressions`, so `x` becomes
+    /// nullable. With `transform` false it rewrites nothing.
+    #[derive(Debug)]
+    struct RewriteToCase {
+        transform: bool,
+    }
+
+    impl OptimizerRule for RewriteToCase {
+        fn name(&self) -> &str {
+            "rewrite_to_case"
+        }
+
+        fn apply_order(&self) -> Option<ApplyOrder> {
+            Some(ApplyOrder::BottomUp)
+        }
+
+        fn rewrite(
+            &self,
+            plan: LogicalPlan,
+            _config: &dyn OptimizerConfig,
+        ) -> Result<Transformed<LogicalPlan>> {
+            if !self.transform || !matches!(plan, LogicalPlan::Projection(_)) {
+                return Ok(Transformed::no(plan));
+            }
+            plan.map_expressions(|e| match e {
+                Expr::Alias(Alias {
+                    expr,
+                    relation,
+                    name,
+                    metadata,
+                }) if name == "x" && matches!(*expr, Expr::Column(_)) => {
+                    let new = when(expr.as_ref().clone().gt(lit(0u32)), *expr).end()?;
+                    Ok(Transformed::yes(Expr::Alias(Alias {
+                        expr: Box::new(new),
+                        relation,
+                        name,
+                        metadata,
+                    })))
+                }
+                e => Ok(Transformed::no(e)),
+            })
+        }
+    }
+
+    /// `SELECT DISTINCT x FROM (SELECT a AS x, b + 1 AS y FROM test)`
+    fn distinct_over_x_and_y() -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a").alias("x"), (col("b") + lit(1u32)).alias("y")])?
+            .distinct()?
+            .project(vec![col("x")])?
+            .build()
+    }
+
+    /// A projection whose expressions a downstream rule rewrote carries the
+    /// schema the new expressions derive, even after `OptimizeProjections`
+    /// prunes it and reuses its schema.
+    #[test]
+    fn projection_schema_follows_rule_rewrite() -> Result<()> {
+        let plan = distinct_over_x_and_y()?;
+        assert!(!plan.schema().field(0).is_nullable());
+
+        let optimizer = Optimizer::with_rules(vec![
+            Arc::new(RewriteToCase { transform: true }),
+            Arc::new(OptimizeProjections::new()),
+        ]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+
+        let mut projections = 0;
+        optimized.apply(|plan| {
+            if let LogicalPlan::Projection(_) = plan {
+                assert_projection_schema_derived(plan)?;
+                projections += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(projections > 0, "expected a projection in {optimized}");
+        assert!(optimized.schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    /// A rule that rewrites nothing keeps the projection's schema as is.
+    #[test]
+    fn projection_schema_kept_without_rule_rewrite() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a").alias("x"), (col("b") + lit(1u32)).alias("y")])?
+            .build()?;
+        let schema = Arc::clone(plan.schema());
+
+        let rewritten =
+            RewriteToCase { transform: false }.rewrite(plan, &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert!(Arc::ptr_eq(&schema, rewritten.data.schema()));
+
+        // Expressions visited but left unchanged also keep the schema.
+        let rewritten = rewritten.data.map_expressions(|e| Ok(Transformed::no(e)))?;
+        assert!(!rewritten.transformed);
+        assert!(Arc::ptr_eq(&schema, rewritten.data.schema()));
+        Ok(())
+    }
+
+    /// `WITH w AS MATERIALIZED (test), x AS MATERIALIZED (SELECT a, b FROM w)
+    /// SELECT a FROM x UNION ALL SELECT c FROM w`
+    fn nested_materialized_ctes() -> Result<LogicalPlan> {
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let body_x = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let x = MaterializedCteBuilder::new("x", body_x);
+        let continuation = LogicalPlanBuilder::from(LogicalPlan::from(x.scan()))
+            .project(vec![col("a")])?
+            .union(
+                LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+                    .project(vec![col("c")])?
+                    .build()?,
+            )?
+            .build()?;
+        let inner = LogicalPlan::from(x.build(continuation)?);
+        Ok(w.build(inner)?.into())
+    }
+
+    /// The body of `w` keeps the columns that its scan in the body of `x` and
+    /// its scan in the main query read. The body of `x` keeps `a` only, so
+    /// `w` does not keep `b`.
+    #[test]
+    fn materialized_cte_body_keeps_the_columns_that_the_scans_read() -> Result<()> {
+        let plan = nested_materialized_ctes()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[a, c]
+          MaterializedCte: name=x
+            MaterializedCteScan: name=w projection=[a]
+            Union
+              MaterializedCteScan: name=x
+              MaterializedCteScan: name=w projection=[c]
+        "
+        )
+    }
+
+    #[test]
+    fn materialized_cte_pruning_is_idempotent() -> Result<()> {
+        let once = optimize(nested_materialized_ctes()?)?;
+        let twice = optimize(once.clone())?;
+        assert_eq!(once, twice);
+        // The scans of the pruned plan match the bodies.
+        twice.check_invariants(InvariantLevel::Executable)?;
+        Ok(())
+    }
+
+    /// A scan that needs no column keeps the row count: the body keeps its
+    /// first column.
+    #[test]
+    fn materialized_cte_scan_without_columns() -> Result<()> {
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let continuation = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+            .build()?;
+        let plan = LogicalPlan::from(w.build(continuation)?);
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[a]
+          Aggregate: groupBy=[[]], aggr=[[count(Int32(1))]]
+            MaterializedCteScan: name=w projection=[]
+        "
+        )
+    }
+
+    /// `WITH w AS MATERIALIZED (test) SELECT c FROM w UNION ALL (WITH w AS
+    /// MATERIALIZED (test) SELECT b FROM w)`, where both occurrences have the
+    /// same id, as a plan that is cloned has. Each occurrence prunes its own
+    /// body from its own scans.
+    #[test]
+    fn materialized_cte_nested_occurrence_with_the_same_id() -> Result<()> {
+        // The inner occurrence is a clone of a plan that declares `w`. The
+        // outer occurrence rewrites the continuation of another clone.
+        let w = MaterializedCteBuilder::new("w", test_table_scan()?);
+        let outer_scan = LogicalPlan::from(w.scan());
+        let inner_continuation = LogicalPlanBuilder::from(LogicalPlan::from(w.scan()))
+            .project(vec![col("b")])?
+            .build()?;
+        let inner = w.build(inner_continuation)?;
+        let outer = inner.clone().map_continuation(|_| {
+            LogicalPlanBuilder::from(outer_scan)
+                .project(vec![col("c")])?
+                .union(LogicalPlan::from(inner))?
+                .build()
+                .map(Transformed::yes)
+        })?;
+        let plan = LogicalPlan::from(outer.data);
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        MaterializedCte: name=w
+          TableScan: test projection=[c]
+          Union
+            MaterializedCteScan: name=w
+            MaterializedCte: name=w
+              TableScan: test projection=[b]
+              MaterializedCteScan: name=w
         "
         )
     }

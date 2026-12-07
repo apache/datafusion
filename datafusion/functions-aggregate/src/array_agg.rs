@@ -1,23 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! `ARRAY_AGG` aggregate implementation: [`ArrayAgg`]
 
 use std::collections::VecDeque;
+use std::hash::BuildHasher;
 use std::mem::{size_of, size_of_val, take};
 use std::ops::Range;
 use std::sync::Arc;
@@ -27,18 +15,23 @@ use arrow::array::{
     UInt32Array, make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::compute::{SortOptions, cast, filter};
+use arrow::compute::{SortOptions, cast, cast_with_options, filter, take as take_array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use arrow::row::{OwnedRow, Row, RowConverter, Rows, SortField};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use datafusion_common::cast::as_list_array;
+use datafusion_common::datatype::FieldExt;
+use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::scalar::copy_array_data;
+use datafusion_common::utils::map_dictionary_values;
+use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::utils::proxy::HashTableAllocExt;
 use datafusion_common::utils::{SingleRowListArrayBuilder, offset_span};
 use datafusion_common::{
-    Result, ScalarValue, assert_eq_or_internal_err, exec_err, internal_err,
+    HashMap, HashSet, Result, ScalarValue, assert_eq_or_internal_err, exec_err,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
@@ -117,13 +110,30 @@ impl AggregateUDFImpl for ArrayAgg {
         ))))
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Field::new_list(
+            self.name(),
+            arg_fields[0]
+                .as_ref()
+                .clone()
+                .into_list_item()
+                .with_nullable(true),
+            true,
+        )
+        .into())
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         if args.is_distinct {
             return Ok(vec![
                 Field::new_list(
                     format_state_name(args.name, "distinct_array_agg"),
                     // See COMMENTS.md to understand why nullable is set to true
-                    Field::new_list_field(args.input_fields[0].data_type().clone(), true),
+                    args.input_fields[0]
+                        .as_ref()
+                        .clone()
+                        .into_list_item()
+                        .with_nullable(true),
                     true,
                 )
                 .into(),
@@ -134,7 +144,11 @@ impl AggregateUDFImpl for ArrayAgg {
             Field::new_list(
                 format_state_name(args.name, "array_agg"),
                 // See COMMENTS.md to understand why nullable is set to true
-                Field::new_list_field(args.input_fields[0].data_type().clone(), true),
+                args.input_fields[0]
+                    .as_ref()
+                    .clone()
+                    .into_list_item()
+                    .with_nullable(true),
                 true,
             )
             .into(),
@@ -172,44 +186,23 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let DataType::List(value_field) = acc_args.return_field.data_type() else {
+            return internal_err!("array_agg requires a List return type");
+        };
         let field = &acc_args.expr_fields[0];
-        let data_type = field.data_type();
         let ignore_nulls = acc_args.ignore_nulls && field.is_nullable();
 
         if acc_args.is_distinct {
-            // Limitation similar to Postgres. The aggregation function can only mix
-            // DISTINCT and ORDER BY if all the expressions in the ORDER BY appear
-            // also in the arguments of the function. This implies that if the
-            // aggregation function only accepts one argument, only one argument
-            // can be used in the ORDER BY, For example:
-            //
-            // ARRAY_AGG(DISTINCT col)
-            //
-            // can only be mixed with an ORDER BY if the order expression is "col".
-            //
-            // ARRAY_AGG(DISTINCT col ORDER BY col)                         <- Valid
-            // ARRAY_AGG(DISTINCT concat(col, '') ORDER BY concat(col, '')) <- Valid
-            // ARRAY_AGG(DISTINCT col ORDER BY other_col)                   <- Invalid
-            // ARRAY_AGG(DISTINCT col ORDER BY concat(col, ''))             <- Invalid
-            let sort_option = match acc_args.order_bys {
-                [single] if single.expr.eq(&acc_args.exprs[0]) => Some(single.options),
-                [] => None,
-                _ => {
-                    return exec_err!(
-                        "In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"
-                    );
-                }
-            };
-            return Ok(Box::new(DistinctArrayAggAccumulator::try_new(
-                data_type,
-                sort_option,
+            return Ok(Box::new(DistinctArrayAggAccumulator::new_with_field(
+                Arc::clone(value_field),
+                distinct_sort_options(&acc_args)?,
                 ignore_nulls,
             )?));
         }
 
         let Some(ordering) = LexOrdering::new(acc_args.order_bys.to_vec()) else {
-            return Ok(Box::new(ArrayAggAccumulator::try_new(
-                data_type,
+            return Ok(Box::new(ArrayAggAccumulator::new_with_field(
+                Arc::clone(value_field),
                 ignore_nulls,
             )?));
         };
@@ -220,7 +213,7 @@ impl AggregateUDFImpl for ArrayAgg {
             .collect::<Result<Vec<_>>>()?;
 
         OrderSensitiveArrayAggAccumulator::try_new(
-            data_type,
+            Arc::clone(value_field),
             &ordering_dtypes,
             &ordering,
             self.is_input_pre_ordered,
@@ -235,18 +228,31 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        !args.is_distinct && args.order_bys.is_empty()
+        if args.is_distinct {
+            distinct_sort_options(&args).is_ok()
+        } else {
+            args.order_bys.is_empty()
+        }
     }
 
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
+        let DataType::List(value_field) = args.return_field.data_type() else {
+            return internal_err!("array_agg requires a List return type");
+        };
         let field = &args.expr_fields[0];
-        let data_type = field.data_type().clone();
         let ignore_nulls = args.ignore_nulls && field.is_nullable();
+        if args.is_distinct {
+            return Ok(Box::new(DistinctArrayAggGroupsAccumulator::new(
+                Arc::clone(value_field),
+                distinct_sort_options(&args)?,
+                ignore_nulls,
+            )));
+        }
         Ok(Box::new(ArrayAggGroupsAccumulator::new(
-            data_type,
+            Arc::clone(value_field),
             ignore_nulls,
         )))
     }
@@ -263,7 +269,7 @@ impl AggregateUDFImpl for ArrayAgg {
 #[derive(Debug)]
 pub struct ArrayAggAccumulator {
     values: VecDeque<ArrayRef>,
-    datatype: DataType,
+    value_field: FieldRef,
     ignore_nulls: bool,
     /// Number of elements already consumed (retracted) from the front array.
     /// Used by sliding window frames to avoid copying on partial retract.
@@ -273,9 +279,16 @@ pub struct ArrayAggAccumulator {
 impl ArrayAggAccumulator {
     /// new array_agg accumulator based on given item data type
     pub fn try_new(datatype: &DataType, ignore_nulls: bool) -> Result<Self> {
+        Self::new_with_field(
+            Arc::new(Field::new_list_field(datatype.clone(), true)),
+            ignore_nulls,
+        )
+    }
+
+    fn new_with_field(value_field: FieldRef, ignore_nulls: bool) -> Result<Self> {
         Ok(Self {
             values: VecDeque::new(),
-            datatype: datatype.clone(),
+            value_field,
             ignore_nulls,
             front_offset: 0,
         })
@@ -336,6 +349,42 @@ impl ArrayAggAccumulator {
         );
 
         Some(consecutive_valid_values)
+    }
+}
+
+/// Returns the sort options for `ARRAY_AGG(DISTINCT ...)`, or an error if the
+/// ORDER BY cannot be combined with DISTINCT.
+///
+/// Limitation similar to Postgres. The aggregation function can only mix
+/// DISTINCT and ORDER BY if all the expressions in the ORDER BY appear
+/// also in the arguments of the function. This implies that if the
+/// aggregation function only accepts one argument, only one argument
+/// can be used in the ORDER BY, For example:
+///
+/// ARRAY_AGG(DISTINCT col)
+///
+/// can only be mixed with an ORDER BY if the order expression is "col".
+///
+/// ARRAY_AGG(DISTINCT col ORDER BY col)                         <- Valid
+/// ARRAY_AGG(DISTINCT concat(col, '') ORDER BY concat(col, '')) <- Valid
+/// ARRAY_AGG(DISTINCT col ORDER BY other_col)                   <- Invalid
+/// ARRAY_AGG(DISTINCT col ORDER BY concat(col, ''))             <- Invalid
+///
+/// The DISTINCT accumulators sort the values themselves, so a reversed
+/// aggregate must still sort them in the requested order.
+fn distinct_sort_options(acc_args: &AccumulatorArgs) -> Result<Option<SortOptions>> {
+    match acc_args.order_bys {
+        [single] if single.expr.eq(&acc_args.exprs[0]) => {
+            Ok(Some(if acc_args.is_reversed {
+                !single.options
+            } else {
+                single.options
+            }))
+        }
+        [] => Ok(None),
+        _ => exec_err!(
+            "In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"
+        ),
     }
 }
 
@@ -415,7 +464,10 @@ impl Accumulator for ArrayAggAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if self.values.is_empty() {
-            return Ok(ScalarValue::new_null_list(self.datatype.clone(), true, 1));
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                1,
+            ))));
         }
 
         let element_arrays: Vec<ArrayRef> = self
@@ -435,12 +487,17 @@ impl Accumulator for ArrayAggAccumulator {
             element_arrays.iter().map(|a| a.as_ref()).collect();
 
         if element_refs.iter().all(|a| a.is_empty()) {
-            return Ok(ScalarValue::new_null_list(self.datatype.clone(), true, 1));
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                1,
+            ))));
         }
 
         let concated_array = arrow::compute::concat(&element_refs)?;
 
-        Ok(SingleRowListArrayBuilder::new(concated_array).build_list_scalar())
+        Ok(SingleRowListArrayBuilder::new(concated_array)
+            .with_field(&self.value_field)
+            .build_list_scalar())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -498,14 +555,13 @@ impl Accumulator for ArrayAggAccumulator {
                 // accumulator might not own any data.
                 .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
                 .sum::<usize>()
-            + self.datatype.size()
-            - size_of_val(&self.datatype)
+            + self.value_field.size()
     }
 }
 
 #[derive(Debug)]
 struct ArrayAggGroupsAccumulator {
-    datatype: DataType,
+    value_field: FieldRef,
     ignore_nulls: bool,
     /// Source arrays — input arrays (from update_batch) or list backing
     /// arrays (from merge_batch).
@@ -517,9 +573,9 @@ struct ArrayAggGroupsAccumulator {
 }
 
 impl ArrayAggGroupsAccumulator {
-    fn new(datatype: DataType, ignore_nulls: bool) -> Self {
+    fn new(value_field: FieldRef, ignore_nulls: bool) -> Self {
         Self {
-            datatype,
+            value_field,
             ignore_nulls,
             batches: Vec::new(),
             batch_entries: Vec::new(),
@@ -711,7 +767,7 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
         // Step 3: Scatter entries into group order using the counting sort. The
         // batch index is implicit from the outer loop position.
         let flat_values = if total_rows == 0 {
-            new_empty_array(&self.datatype)
+            new_empty_array(self.value_field.data_type())
         } else {
             let mut interleave_indices = vec![(0usize, 0usize); total_rows];
             for (batch_idx, entries) in self.batch_entries.iter().enumerate() {
@@ -737,7 +793,7 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
         }
 
         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-        let field = Arc::new(Field::new_list_field(self.datatype.clone(), true));
+        let field = Arc::clone(&self.value_field);
         let result = ListArray::new(field, offsets, flat_values, nulls_builder.finish());
 
         Ok(Arc::new(result))
@@ -795,33 +851,20 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
     ) -> Result<Vec<ArrayRef>> {
         assert_eq!(values.len(), 1, "one argument to convert_to_state");
 
-        let input = &values[0];
-
-        // Each row becomes a 1-element list: offsets are [0, 1, 2, ..., n].
-        let offsets = OffsetBuffer::from_repeated_length(1, input.len());
-
-        // Filtered rows become null list entries, which merge_batch will skip.
-        let filter_nulls = opt_filter.map(filter_to_nulls);
-
-        // With ignore_nulls, null values also become null list entries. Without
-        // ignore_nulls, null values stay as [NULL] so merge_batch retains them.
-        let nulls = if self.ignore_nulls {
-            let logical = input.logical_nulls();
-            NullBuffer::union(filter_nulls.as_ref(), logical.as_ref())
-        } else {
-            filter_nulls
-        };
-
-        let field = Arc::new(Field::new_list_field(self.datatype.clone(), true));
-        let list_array = ListArray::new(field, offsets, Arc::clone(input), nulls);
-
-        Ok(vec![Arc::new(list_array)])
+        Ok(vec![single_value_lists(
+            &values[0],
+            opt_filter,
+            self.ignore_nulls,
+            &self.value_field,
+        )])
     }
     fn size(&self) -> usize {
-        self.batches
-            .iter()
-            .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
-            .sum::<usize>()
+        self.value_field.size()
+            + self
+                .batches
+                .iter()
+                .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
+                .sum::<usize>()
             + self.batches.capacity() * size_of::<ArrayRef>()
             + self
                 .batch_entries
@@ -829,6 +872,424 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
                 .map(|e| e.capacity() * size_of::<(u32, u32)>())
                 .sum::<usize>()
             + self.batch_entries.capacity() * size_of::<Vec<(u32, u32)>>()
+    }
+}
+
+/// Converts each input row into a one-element list, the state shape of
+/// `ARRAY_AGG`.
+///
+/// Filtered rows become null list entries, which `merge_batch` skips. With
+/// `ignore_nulls`, null values also become null list entries; without it they
+/// stay as `[NULL]` so `merge_batch` retains them.
+fn single_value_lists(
+    input: &ArrayRef,
+    opt_filter: Option<&BooleanArray>,
+    ignore_nulls: bool,
+    field: &FieldRef,
+) -> ArrayRef {
+    // Offsets are [0, 1, 2, ..., n].
+    let offsets = OffsetBuffer::from_repeated_length(1, input.len());
+    let filter_nulls = opt_filter.map(filter_to_nulls);
+    let nulls = if ignore_nulls {
+        let logical = input.logical_nulls();
+        NullBuffer::union(filter_nulls.as_ref(), logical.as_ref())
+    } else {
+        filter_nulls
+    };
+    Arc::new(ListArray::new(
+        Arc::clone(field),
+        offsets,
+        Arc::clone(input),
+        nulls,
+    ))
+}
+
+/// [`GroupsAccumulator`] for `ARRAY_AGG(DISTINCT x)`, optionally with
+/// `ORDER BY x`.
+///
+/// Distinct values are encoded once with a [`RowConverter`] and stored in a
+/// single [`Rows`] buffer shared by all groups, so a value that appears in many
+/// groups is held once. Each group records the values it has seen as
+/// `(group_index, value_index)` pairs, deduplicated in one hash set rather than
+/// one set per group.
+#[derive(Debug)]
+struct DistinctArrayAggGroupsAccumulator {
+    value_field: FieldRef,
+    sort_options: Option<SortOptions>,
+    ignore_nulls: bool,
+    /// Encodes values to rows. Created on the first non-empty input, once the
+    /// runtime type is known.
+    converter: Option<RowConverter>,
+    /// Every distinct value seen so far, indexed by value index.
+    values: Option<Rows>,
+    /// `(hash, value_index)` for every row in `values`.
+    value_map: HashTable<(u64, u32)>,
+    /// Heap size of `value_map` in bytes.
+    value_map_size: usize,
+    /// Distinct `(group_index, value_index)` pairs, in first-seen order.
+    pairs: Vec<(u32, u32)>,
+    /// Deduplicates `pairs`.
+    pair_set: HashSet<(u32, u32), RandomState>,
+    /// Total number of groups tracked.
+    num_groups: usize,
+    random_state: RandomState,
+    /// Time spent deduplicating values, reported as the DISTINCT submetric.
+    distinct_metric: Option<Arc<dyn AggregateMetric>>,
+}
+
+impl DistinctArrayAggGroupsAccumulator {
+    fn new(
+        value_field: FieldRef,
+        sort_options: Option<SortOptions>,
+        ignore_nulls: bool,
+    ) -> Self {
+        Self {
+            value_field,
+            sort_options,
+            ignore_nulls,
+            converter: None,
+            values: None,
+            value_map: HashTable::new(),
+            value_map_size: 0,
+            pairs: Vec::new(),
+            pair_set: HashSet::default(),
+            num_groups: 0,
+            random_state: RandomState::default(),
+            distinct_metric: None,
+        }
+    }
+
+    fn converter(&mut self, data_type: &DataType) -> Result<&RowConverter> {
+        if self.converter.is_none() {
+            let sort_field = match self.sort_options {
+                Some(opts) => SortField::new_with_options(data_type.clone(), opts),
+                None => SortField::new(data_type.clone()),
+            };
+            let converter = RowConverter::new(vec![sort_field])?;
+            self.values = Some(converter.empty_rows(0, 0));
+            self.converter = Some(converter);
+        }
+        self.converter
+            .as_ref()
+            .ok_or_else(|| internal_datafusion_err!("row converter must be set"))
+    }
+
+    /// Like [`Self::insert`], but first gathers the selected rows when they
+    /// are only part of `input`, so rejected values are never encoded.
+    fn insert_selected(
+        &mut self,
+        input: &ArrayRef,
+        rows: Vec<(usize, usize)>,
+    ) -> Result<()> {
+        if rows.len() == input.len() {
+            return self.insert(input, rows);
+        }
+        let indices = UInt32Array::from_iter_values(
+            rows.iter().map(|&(_, row_index)| row_index as u32),
+        );
+        let selected = take_array(input.as_ref(), &indices, None)?;
+        self.insert(
+            &selected,
+            rows.into_iter()
+                .enumerate()
+                .map(|(position, (group_index, _))| (group_index, position)),
+        )
+    }
+
+    /// Records that `group_index` contains each value of `input` selected by
+    /// `rows`, given as `(group_index, row_in_input)` pairs.
+    fn insert(
+        &mut self,
+        input: &ArrayRef,
+        rows: impl IntoIterator<Item = (usize, usize)>,
+    ) -> Result<()> {
+        let encoded = self
+            .converter(input.data_type())?
+            .convert_columns(std::slice::from_ref(input))?;
+        let Self {
+            values,
+            value_map,
+            value_map_size,
+            pairs,
+            pair_set,
+            random_state,
+            ..
+        } = self;
+        let values = values
+            .as_mut()
+            .ok_or_else(|| internal_datafusion_err!("value rows must be set"))?;
+
+        for (group_index, row_index) in rows {
+            let row = encoded.row(row_index);
+            let hash = random_state.hash_one(row.as_ref());
+            let value_index = match value_map.find(hash, |&(h, index)| {
+                h == hash && values.row(index as usize) == row
+            }) {
+                Some(&(_, index)) => index,
+                None => {
+                    let index = values.num_rows() as u32;
+                    values.push(row);
+                    value_map.insert_accounted(
+                        (hash, index),
+                        |&(h, _)| h,
+                        value_map_size,
+                    );
+                    index
+                }
+            };
+            let pair = (group_index as u32, value_index);
+            if pair_set.insert(pair) {
+                pairs.push(pair);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the state of the first `emit_groups` groups and renumbers the
+    /// rest so they start from 0. Values only referenced by emitted groups are
+    /// dropped too.
+    fn retain_after(&mut self, emit_groups: usize) {
+        let emit_groups = emit_groups as u32;
+        let old_pairs = take(&mut self.pairs);
+        let old_values = self.values.take();
+        self.value_map = HashTable::new();
+        self.value_map_size = 0;
+        self.pair_set = HashSet::default();
+        self.num_groups -= emit_groups as usize;
+
+        let (Some(converter), Some(old_values)) = (&self.converter, old_values) else {
+            return;
+        };
+        let mut values = converter.empty_rows(0, 0);
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut pairs = Vec::new();
+        for (group_index, value_index) in old_pairs {
+            if group_index < emit_groups {
+                continue;
+            }
+            let new_index = *remap.entry(value_index).or_insert_with(|| {
+                let row = old_values.row(value_index as usize);
+                let index = values.num_rows() as u32;
+                values.push(row);
+                let hash = self.random_state.hash_one(row.as_ref());
+                self.value_map.insert_accounted(
+                    (hash, index),
+                    |&(h, _)| h,
+                    &mut self.value_map_size,
+                );
+                index
+            });
+            let pair = (group_index - emit_groups, new_index);
+            self.pair_set.insert(pair);
+            pairs.push(pair);
+        }
+        self.pairs = pairs;
+        self.values = Some(values);
+    }
+}
+
+impl GroupsAccumulator for DistinctArrayAggGroupsAccumulator {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        // With `ORDER BY x` the ordering column is passed too. It is the
+        // argument itself, so only the first column is needed.
+        let Some(input) = values.first() else {
+            return internal_err!("array_agg(DISTINCT) expects an argument");
+        };
+        self.num_groups = self.num_groups.max(total_num_groups);
+
+        let nulls = if self.ignore_nulls {
+            input.logical_nulls()
+        } else {
+            None
+        };
+        let rows = group_indices
+            .iter()
+            .enumerate()
+            .filter(|&(row_index, _)| {
+                let filtered_out = opt_filter.is_some_and(|filter| {
+                    filter.is_null(row_index) || !filter.value(row_index)
+                });
+                let skipped_null =
+                    nulls.as_ref().is_some_and(|nulls| nulls.is_null(row_index));
+                !filtered_out && !skipped_null
+            })
+            .map(|(row_index, &group_index)| (group_index, row_index))
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut metric_recorder =
+            AggregateMetricRecorder::new(self.distinct_metric.clone());
+        let _timer = metric_recorder.timer();
+        self.insert_selected(input, rows)
+    }
+
+    /// Produces a `ListArray` ordered by group index. Groups without values
+    /// are null, matching [`DistinctArrayAggAccumulator`].
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let emit_groups = match emit_to {
+            EmitTo::All => self.num_groups,
+            EmitTo::First(n) => n,
+        };
+
+        // Counting sort of the pairs into group order.
+        let mut counts = vec![0u32; emit_groups];
+        for &(group_index, _) in &self.pairs {
+            if let Some(count) = counts.get_mut(group_index as usize) {
+                *count += 1;
+            }
+        }
+        let mut offsets = Vec::<i32>::with_capacity(emit_groups + 1);
+        offsets.push(0);
+        let mut nulls = NullBufferBuilder::new(emit_groups);
+        let mut write_positions = Vec::with_capacity(emit_groups);
+        let mut total = 0u32;
+        for &count in &counts {
+            if count == 0 {
+                nulls.append_null();
+            } else {
+                nulls.append_non_null();
+            }
+            write_positions.push(total);
+            total += count;
+            offsets.push(total as i32);
+        }
+        let mut ordered = vec![0u32; total as usize];
+        for &(group_index, value_index) in &self.pairs {
+            if let Some(position) = write_positions.get_mut(group_index as usize) {
+                ordered[*position as usize] = value_index;
+                *position += 1;
+            }
+        }
+
+        let flat_values = match (&self.converter, &self.values) {
+            (Some(converter), Some(values)) if total > 0 => {
+                if self.sort_options.is_some() {
+                    // The sort direction is encoded in the row bytes, so
+                    // comparing rows gives the requested order.
+                    for window in offsets.windows(2) {
+                        ordered[window[0] as usize..window[1] as usize].sort_unstable_by(
+                            |&a, &b| values.row(a as usize).cmp(&values.row(b as usize)),
+                        );
+                    }
+                }
+                let decoded = converter
+                    .convert_rows(ordered.iter().map(|&i| values.row(i as usize)))?
+                    .swap_remove(0);
+                // `convert_rows` always returns the physical (non-dictionary)
+                // type, so cast back when the declared type has a dictionary.
+                if decoded.data_type() != self.value_field.data_type()
+                    && datatype_contains_dictionary(self.value_field.data_type())
+                {
+                    cast(decoded.as_ref(), self.value_field.data_type())?
+                } else {
+                    decoded
+                }
+            }
+            _ => new_empty_array(self.value_field.data_type()),
+        };
+
+        match emit_to {
+            EmitTo::All => {
+                let converter = self.converter.take();
+                let distinct_metric = self.distinct_metric.take();
+                *self = Self::new(
+                    Arc::clone(&self.value_field),
+                    self.sort_options,
+                    self.ignore_nulls,
+                );
+                self.distinct_metric = distinct_metric;
+                // Keep the converter: the runtime type does not change.
+                if let Some(converter) = converter {
+                    self.values = Some(converter.empty_rows(0, 0));
+                    self.converter = Some(converter);
+                }
+            }
+            EmitTo::First(_) => self.retain_after(emit_groups),
+        }
+
+        let field = Arc::clone(&self.value_field);
+        Ok(Arc::new(ListArray::new(
+            field,
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            flat_values,
+            nulls.finish(),
+        )))
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        Ok(vec![self.evaluate(emit_to)?])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        assert_eq_or_internal_err!(values.len(), 1, "one argument to merge_batch");
+        let lists = values[0].as_list::<i32>();
+        self.num_groups = self.num_groups.max(total_num_groups);
+
+        // A sliced list keeps its whole child array, so encode only the span
+        // its offsets cover.
+        let offsets = lists.offsets();
+        let (span_start, span_len) = offset_span(offsets);
+        let child = lists.values().slice(span_start, span_len);
+        let rows = group_indices
+            .iter()
+            .enumerate()
+            .filter(|&(list_index, _)| lists.is_valid(list_index))
+            .flat_map(|(list_index, &group_index)| {
+                let start = offsets[list_index] as usize - span_start;
+                let end = offsets[list_index + 1] as usize - span_start;
+                (start..end).map(move |position| (group_index, position))
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut metric_recorder =
+            AggregateMetricRecorder::new(self.distinct_metric.clone());
+        let _timer = metric_recorder.timer();
+        self.insert_selected(&child, rows)
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let Some(input) = values.first() else {
+            return internal_err!("array_agg(DISTINCT) expects an argument");
+        };
+        Ok(vec![single_value_lists(
+            input,
+            opt_filter,
+            self.ignore_nulls,
+            &self.value_field,
+        )])
+    }
+
+    fn set_metrics(&mut self, metrics: Arc<dyn AggregateMetrics>) {
+        self.distinct_metric = Some(metrics.metric("distinct"));
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self.value_field.size()
+            + self.converter.as_ref().map_or(0, RowConverter::size)
+            + self.values.as_ref().map_or(0, Rows::size)
+            + self.value_map_size
+            + self.pairs.capacity() * size_of::<(u32, u32)>()
+            + estimate_memory_size::<(u32, u32)>(self.pair_set.capacity(), 0)
+                .unwrap_or_default()
     }
 }
 
@@ -870,7 +1331,7 @@ pub struct DistinctArrayAggAccumulator {
     hashes_buffer: Vec<u64>,
     /// Random state used by `create_hashes`.
     random_state: RandomState,
-    datatype: DataType,
+    value_field: FieldRef,
     sort_options: Option<SortOptions>,
     ignore_nulls: bool,
     distinct_metric: Option<Arc<dyn AggregateMetric>>,
@@ -900,13 +1361,25 @@ impl DistinctArrayAggAccumulator {
         sort_options: Option<SortOptions>,
         ignore_nulls: bool,
     ) -> Result<Self> {
+        Self::new_with_field(
+            Arc::new(Field::new_list_field(datatype.clone(), true)),
+            sort_options,
+            ignore_nulls,
+        )
+    }
+
+    fn new_with_field(
+        value_field: FieldRef,
+        sort_options: Option<SortOptions>,
+        ignore_nulls: bool,
+    ) -> Result<Self> {
         Ok(Self {
             state: None,
             map: HashTable::new(),
             map_size: 0,
             hashes_buffer: Vec::new(),
             random_state: RandomState::default(),
-            datatype: datatype.clone(),
+            value_field,
             sort_options,
             ignore_nulls,
             distinct_metric: None,
@@ -1077,7 +1550,10 @@ impl Accumulator for DistinctArrayAggAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if self.map.is_empty() {
-            return Ok(ScalarValue::new_null_list(self.datatype.clone(), true, 1));
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                1,
+            ))));
         }
 
         let DistinctState {
@@ -1110,10 +1586,10 @@ impl Accumulator for DistinctArrayAggAccumulator {
         // declared type contains a Dictionary somewhere (directly or nested
         // inside a Struct, List, etc.) — that is the only case where
         // RowConverter strips the logical type.
-        let decoded = if arrays[0].data_type() != &self.datatype
-            && datatype_contains_dictionary(&self.datatype)
+        let decoded = if arrays[0].data_type() != self.value_field.data_type()
+            && datatype_contains_dictionary(self.value_field.data_type())
         {
-            cast(arrays[0].as_ref(), &self.datatype)?
+            cast(arrays[0].as_ref(), self.value_field.data_type())?
         } else {
             Arc::clone(&arrays[0])
         };
@@ -1122,8 +1598,15 @@ impl Accumulator for DistinctArrayAggAccumulator {
             .map(|i| ScalarValue::try_from_array(decoded.as_ref(), i))
             .collect::<Result<_>>()?;
 
-        let arr = ScalarValue::new_list(&values, &self.datatype, true);
-        Ok(ScalarValue::List(arr))
+        let values = ScalarValue::iter_to_array(values)?;
+        let values = cast_with_options(
+            values.as_ref(),
+            self.value_field.data_type(),
+            &DEFAULT_CAST_OPTIONS,
+        )?;
+        Ok(SingleRowListArrayBuilder::new(values)
+            .with_field(&self.value_field)
+            .build_list_scalar())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -1240,8 +1723,7 @@ impl Accumulator for DistinctArrayAggAccumulator {
                 .unwrap_or(0)
             + self.map_size
             + self.hashes_buffer.capacity() * size_of::<u64>()
-            + self.datatype.size()
-            - size_of_val(&self.datatype)
+            + self.value_field.size()
     }
 }
 
@@ -1277,7 +1759,7 @@ pub(crate) struct OrderSensitiveArrayAggAccumulator {
     /// Lazily computed sorted permutation shared by state/evaluate.
     sorted_entry_indices: Option<Vec<usize>>,
     ordering_converter: RowConverter,
-    value_type: DataType,
+    value_field: FieldRef,
     ordering_fields: Fields,
     /// Whether the input is known to be pre-ordered
     is_input_pre_ordered: bool,
@@ -1292,9 +1774,9 @@ pub(crate) struct OrderSensitiveArrayAggAccumulator {
 
 impl OrderSensitiveArrayAggAccumulator {
     /// Create a new order-sensitive ARRAY_AGG accumulator based on the given
-    /// item data type.
+    /// list item field.
     pub fn try_new(
-        datatype: &DataType,
+        value_field: FieldRef,
         ordering_dtypes: &[DataType],
         ordering_req: &LexOrdering,
         is_input_pre_ordered: bool,
@@ -1324,7 +1806,7 @@ impl OrderSensitiveArrayAggAccumulator {
             sorted_runs: vec![],
             sorted_entry_indices: None,
             ordering_converter,
-            value_type: datatype.clone(),
+            value_field,
             ordering_fields,
             is_input_pre_ordered,
             reverse,
@@ -1420,7 +1902,7 @@ impl OrderSensitiveArrayAggAccumulator {
 
     fn select_values(&self, sorted_indices: &[usize], reverse: bool) -> Result<ArrayRef> {
         if sorted_indices.is_empty() {
-            return Ok(new_empty_array(&self.value_type));
+            return Ok(new_empty_array(self.value_field.data_type()));
         }
 
         // A common preordered case is a consecutive range in one input batch.
@@ -1497,15 +1979,15 @@ impl OrderSensitiveArrayAggAccumulator {
         ordering_values: &[ArrayRef],
         ignore_nulls: bool,
     ) -> Result<Option<Range<usize>>> {
-        let values = if values.data_type() == &self.value_type {
+        let values = if values.data_type() == self.value_field.data_type() {
             Arc::clone(values)
-        } else if self.value_type.contains(values.data_type()) {
-            cast(values.as_ref(), &self.value_type)?
+        } else if self.value_field.data_type().contains(values.data_type()) {
+            cast(values.as_ref(), self.value_field.data_type())?
         } else {
             return exec_err!(
                 "ordered array_agg payload has type {}, expected {}",
                 values.data_type(),
-                self.value_type
+                self.value_field.data_type()
             );
         };
         if let Some(column) = ordering_values.first() {
@@ -1636,11 +2118,11 @@ fn compact_payload(array: ArrayRef) -> Result<ArrayRef> {
         DataType::BinaryView => Ok(Arc::new(array.as_binary_view().gc())),
         DataType::Dictionary(_, _) => {
             let array = garbage_collect_any_dictionary(array.as_any_dictionary())?;
-            let dictionary = array.as_any_dictionary();
             // GC can return the original values if every entry is referenced.
             // Detach offset slices as well as any nested view/dictionary buffers.
-            let values = make_array(copy_array_data(&dictionary.values().to_data()));
-            Ok(dictionary.with_values(compact_payload(values)?))
+            map_dictionary_values(&array, |values| {
+                compact_payload(make_array(copy_array_data(&values.to_data())))
+            })
         }
         data_type if data_type.is_nested() => {
             let data = array.to_data();
@@ -1731,11 +2213,15 @@ impl Accumulator for OrderSensitiveArrayAggAccumulator {
         self.ensure_sorted_indices();
         let sorted_indices = self.sorted_entry_indices.as_deref().unwrap();
         let payload = if sorted_indices.is_empty() {
-            ScalarValue::new_null_list(self.value_type.clone(), true, 1)
+            ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                1,
+            )))
         } else {
             SingleRowListArrayBuilder::new(
                 self.select_values(sorted_indices, self.reverse)?,
             )
+            .with_field(&self.value_field)
             .build_list_scalar()
         };
         let orderings = self.evaluate_orderings(sorted_indices, self.reverse)?;
@@ -1746,12 +2232,16 @@ impl Accumulator for OrderSensitiveArrayAggAccumulator {
         self.ensure_sorted_indices();
         let sorted_indices = self.sorted_entry_indices.as_deref().unwrap();
         if sorted_indices.is_empty() {
-            return Ok(ScalarValue::new_null_list(self.value_type.clone(), true, 1));
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                1,
+            ))));
         }
 
         Ok(SingleRowListArrayBuilder::new(
             self.select_values(sorted_indices, self.reverse)?,
         )
+        .with_field(&self.value_field)
         .build_list_scalar())
     }
 
@@ -1775,7 +2265,7 @@ impl Accumulator for OrderSensitiveArrayAggAccumulator {
                 .map(|indices| indices.capacity() * size_of::<usize>())
                 .unwrap_or_default();
 
-        total += self.value_type.size() - size_of_val(&self.value_type);
+        total += self.value_field.size();
         total + self.ordering_fields.size()
     }
 }
@@ -1783,14 +2273,113 @@ impl Accumulator for OrderSensitiveArrayAggAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Int32Builder, ListBuilder, StringBuilder};
-    use arrow::datatypes::Schema;
+    use arrow::array::{DictionaryArray, Int32Builder, ListBuilder, StringBuilder};
+    use arrow::datatypes::{Int32Type, Schema};
     use datafusion_common::cast::as_generic_string_array;
     use datafusion_common::internal_err;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn array_agg_metadata_in_results_and_states() -> Result<()> {
+        use arrow::datatypes::Metadata;
+
+        let metadata = Metadata::new().with("source", "input");
+        let input_field: FieldRef = Field::new("value", DataType::Utf8, true)
+            .with_metadata(metadata.clone())
+            .into();
+        let expected = DataType::List(Arc::new(
+            Field::new_list_field(DataType::Utf8, true).with_metadata(metadata),
+        ));
+        let schema = Schema::new(vec![Arc::clone(&input_field)]);
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("value", 0));
+        let order_by = PhysicalSortExpr::new(Arc::clone(&expr), SortOptions::default());
+        let values = data([None, Some("a"), Some("a"), Some("b")]);
+        let udf = ArrayAgg::default();
+        let return_field = udf.return_field(std::slice::from_ref(&input_field))?;
+        assert_eq!(return_field.data_type(), &expected);
+        assert!(return_field.metadata().is_empty());
+
+        for distinct in [false, true] {
+            for ordered in [false, true] {
+                for ignore_nulls in [false, true] {
+                    let order_bys = if ordered {
+                        std::slice::from_ref(&order_by)
+                    } else {
+                        &[]
+                    };
+                    let args = AccumulatorArgs {
+                        return_field: Arc::clone(&return_field),
+                        schema: &schema,
+                        expr_fields: std::slice::from_ref(&input_field),
+                        ignore_nulls,
+                        order_bys,
+                        is_reversed: false,
+                        name: "array_agg",
+                        is_distinct: distinct,
+                        exprs: std::slice::from_ref(&expr),
+                    };
+                    let state_fields = udf.state_fields(StateFieldsArgs {
+                        name: "array_agg",
+                        input_fields: std::slice::from_ref(&input_field),
+                        return_field: Arc::clone(&return_field),
+                        ordering_fields: if ordered {
+                            std::slice::from_ref(&input_field)
+                        } else {
+                            &[]
+                        },
+                        is_distinct: distinct,
+                    })?;
+                    assert_eq!(state_fields[0].data_type(), &expected);
+                    let mut acc = udf.accumulator(args.clone())?;
+                    let empty = acc.evaluate()?;
+                    assert!(empty.is_null());
+                    assert_eq!(empty.data_type(), expected);
+                    let inputs = if ordered && !distinct {
+                        vec![Arc::clone(&values), Arc::clone(&values)]
+                    } else {
+                        vec![Arc::clone(&values)]
+                    };
+                    acc.update_batch(&inputs)?;
+                    let result = acc.evaluate()?;
+                    assert_eq!(result.data_type(), expected);
+                    let state = acc.state()?;
+                    assert_eq!(state[0].data_type(), expected);
+                    let state = state
+                        .iter()
+                        .map(|s| s.to_array())
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut merged = udf.accumulator(args.clone())?;
+                    merged.merge_batch(&state)?;
+                    assert_eq!(merged.evaluate()?.data_type(), expected);
+
+                    if udf.groups_accumulator_supported(args.clone()) {
+                        let mut groups = udf.create_groups_accumulator(args.clone())?;
+                        let state = groups
+                            .convert_to_state(std::slice::from_ref(&values), None)?;
+                        assert_eq!(state[0].data_type(), &expected);
+                        groups.merge_batch(&state, &[0, 1, 1, 1], 2)?;
+                        let first = groups.state(EmitTo::First(1))?;
+                        assert_eq!(first[0].data_type(), &expected);
+                        assert_eq!(first[0].is_null(0), ignore_nulls);
+                        let rest = groups.evaluate(EmitTo::All)?;
+                        assert_eq!(rest.data_type(), &expected);
+                        assert!(!rest.is_null(0));
+                        groups.update_batch(
+                            std::slice::from_ref(&values),
+                            &[0, 1, 1, 1],
+                            None,
+                            2,
+                        )?;
+                        assert_eq!(groups.evaluate(EmitTo::All)?.data_type(), &expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct CountingMetric(Arc<AtomicUsize>);
@@ -1887,7 +2476,10 @@ mod tests {
         let accumulator =
             DistinctArrayAggAccumulator::try_new(&DataType::Int32, None, false)?;
 
-        assert_eq!(accumulator.size(), size_of_val(&accumulator));
+        assert_eq!(
+            accumulator.size(),
+            size_of_val(&accumulator) + accumulator.value_field.size()
+        );
         Ok(())
     }
 
@@ -2158,7 +2750,7 @@ mod tests {
         acc2.update_batch(&[data(["b", "c", "a"])])?;
         acc1 = merge(acc1, acc2)?;
 
-        assert_eq!(acc1.size(), 174);
+        assert_eq!(acc1.size(), 234);
 
         Ok(())
     }
@@ -2177,7 +2769,7 @@ mod tests {
         acc2.update_batch(&[string_list_data([vec!["e", "f", "g"]])])?;
         acc1 = merge(acc1, acc2)?;
 
-        assert_eq!(acc1.size(), 2210);
+        assert_eq!(acc1.size(), 2270);
 
         Ok(())
     }
@@ -2197,7 +2789,7 @@ mod tests {
         ]);
         acc.update_batch(&[Arc::clone(&input), input])?;
 
-        assert_eq!(acc.size(), 2135);
+        assert_eq!(acc.size(), 2195);
 
         Ok(())
     }
@@ -2325,7 +2917,7 @@ mod tests {
         .unwrap();
 
         let mut acc = OrderSensitiveArrayAggAccumulator::try_new(
-            &requested_element_type,
+            Arc::new(Field::new_list_field(requested_element_type.clone(), true)),
             std::slice::from_ref(&ordering_dtype),
             &asc_ordering,
             /*is_input_pre_ordered=*/ true,
@@ -2480,7 +3072,7 @@ mod tests {
                 .unwrap();
 
         OrderSensitiveArrayAggAccumulator::try_new(
-            &payload_type,
+            Arc::new(Field::new_list_field(payload_type, true)),
             &[ordering_type],
             &ordering,
             is_input_pre_ordered,
@@ -3409,16 +4001,304 @@ mod tests {
     }
 
     fn eval_i32_lists(
-        acc: &mut ArrayAggGroupsAccumulator,
+        acc: &mut dyn GroupsAccumulator,
         emit_to: EmitTo,
     ) -> Result<Vec<Option<Vec<Option<i32>>>>> {
         let result = acc.evaluate(emit_to)?;
         Ok(list_array_to_i32_vecs(result.as_list::<i32>()))
     }
 
+    fn distinct_groups_accumulator(
+        ignore_nulls: bool,
+    ) -> DistinctArrayAggGroupsAccumulator {
+        DistinctArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            None,
+            ignore_nulls,
+        )
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_dedups_per_group() -> Result<()> {
+        let mut acc = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2, 1, 2, 3]));
+        acc.update_batch(&[values], &[0, 0, 0, 1, 1, 1], None, 2)?;
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![2, 3, 3]));
+        acc.update_batch(&[values], &[0, 1, 1], None, 2)?;
+
+        // Values shared by both groups are stored once.
+        assert_eq!(acc.values.as_ref().map(Rows::num_rows), Some(3));
+
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(1), Some(2)]));
+        assert_eq!(vals[1], Some(vec![Some(1), Some(2), Some(3)]));
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_nulls() -> Result<()> {
+        let values: ArrayRef =
+            Arc::new(Int32Array::from(vec![None, Some(1), None, None]));
+        let groups = [0, 0, 0, 1];
+
+        // Without IGNORE NULLS a null is one more distinct value.
+        let mut acc = distinct_groups_accumulator(false);
+        acc.update_batch(&[Arc::clone(&values)], &groups, None, 3)?;
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![None, Some(1)]));
+        assert_eq!(vals[1], Some(vec![None]));
+        // A group with no rows is null.
+        assert_eq!(vals[2], None);
+
+        // With IGNORE NULLS a group of only nulls is null.
+        let mut acc = distinct_groups_accumulator(true);
+        acc.update_batch(&[values], &groups, None, 2)?;
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(1)]));
+        assert_eq!(vals[1], None);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_opt_filter() -> Result<()> {
+        let mut acc = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 2, 3]));
+        let filter = BooleanArray::from(vec![Some(true), Some(false), Some(true), None]);
+        acc.update_batch(&[values], &[0, 0, 0, 1], Some(&filter), 2)?;
+
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(1), Some(2)]));
+        assert_eq!(vals[1], None);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_sparse_filter() -> Result<()> {
+        // Only the selected rows are gathered and encoded, so their positions
+        // move; check each value still lands in its own group.
+        let mut acc = distinct_groups_accumulator(true);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(5),
+            Some(6),
+            Some(7),
+            None,
+            Some(8),
+        ]));
+        let filter = BooleanArray::from(vec![false, true, false, true, true]);
+        acc.update_batch(&[values], &[0, 1, 0, 2, 2], Some(&filter), 3)?;
+
+        assert_eq!(acc.values.as_ref().map(Rows::num_rows), Some(2));
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals, vec![None, Some(vec![Some(6)]), Some(vec![Some(8)])]);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_merges_sliced_state() -> Result<()> {
+        let mut partial = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4, 4]));
+        partial.update_batch(&[values], &[0, 1, 2, 3, 3], None, 4)?;
+        let state = partial.state(EmitTo::All)?;
+
+        // Partial aggregation emits slices of one state array.
+        let mut acc = distinct_groups_accumulator(false);
+        acc.merge_batch(&[state[0].slice(2, 2)], &[0, 1], 2)?;
+        acc.merge_batch(&[state[0].slice(0, 2)], &[1, 0], 2)?;
+
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(3), Some(2)]));
+        assert_eq!(vals[1], Some(vec![Some(4), Some(1)]));
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_records_metric() -> Result<()> {
+        let metric_updates = Arc::new(AtomicUsize::new(0));
+        let mut acc = distinct_groups_accumulator(false);
+        acc.set_metrics(Arc::new(CountingMetrics(Arc::clone(&metric_updates))));
+
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        acc.update_batch(&[Arc::clone(&values)], &[0, 1], None, 2)?;
+        let state = acc.state(EmitTo::All)?;
+        acc.merge_batch(&state, &[0, 1], 2)?;
+        assert_eq!(metric_updates.load(Ordering::Relaxed), 2);
+
+        // Emitting everything resets the state but keeps the metric.
+        acc.evaluate(EmitTo::All)?;
+        acc.update_batch(&[values], &[0, 1], None, 2)?;
+        assert_eq!(metric_updates.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_order_by() -> Result<()> {
+        let descending = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let mut acc = DistinctArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            Some(descending),
+            false,
+        );
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(2),
+            None,
+            Some(5),
+            Some(2),
+            Some(1),
+        ]));
+        acc.update_batch(&[values], &[0, 0, 0, 0, 1], None, 2)?;
+
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(5), Some(2), None]));
+        assert_eq!(vals[1], Some(vec![Some(1)]));
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_emit_first() -> Result<()> {
+        let mut acc = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 10, 20, 30, 20]));
+        acc.update_batch(&[values], &[0, 0, 1, 2, 2], None, 3)?;
+
+        let vals = eval_i32_lists(&mut acc, EmitTo::First(2))?;
+        assert_eq!(vals, vec![Some(vec![Some(10)]), Some(vec![Some(20)])]);
+
+        // 10 was only referenced by an emitted group, so it is dropped.
+        assert_eq!(acc.values.as_ref().map(Rows::num_rows), Some(2));
+
+        // The remaining group is renumbered to 0 and keeps deduplicating.
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![20, 40]));
+        acc.update_batch(&[values], &[0, 0], None, 1)?;
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals, vec![Some(vec![Some(30), Some(20), Some(40)])]);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_state_merge_roundtrip() -> Result<()> {
+        let mut acc1 = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        acc1.update_batch(&[values], &[0, 1], None, 2)?;
+
+        let mut acc2 = distinct_groups_accumulator(false);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 3, 2]));
+        acc2.update_batch(&[values], &[0, 0, 1], None, 2)?;
+
+        let state = acc2.state(EmitTo::All)?;
+        acc1.merge_batch(&state, &[0, 1], 2)?;
+
+        let vals = eval_i32_lists(&mut acc1, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(1), Some(3)]));
+        assert_eq!(vals[1], Some(vec![Some(2)]));
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_convert_to_state_merge() -> Result<()> {
+        let partial = distinct_groups_accumulator(true);
+        let values: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(7), None, Some(7), Some(8)]));
+        let filter = BooleanArray::from(vec![true, true, true, false]);
+        let state = partial.convert_to_state(&[values], Some(&filter))?;
+
+        let mut acc = distinct_groups_accumulator(true);
+        acc.merge_batch(&state, &[0, 0, 0, 1], 2)?;
+        let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
+        assert_eq!(vals[0], Some(vec![Some(7)]));
+        assert_eq!(vals[1], None);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_accumulator_keeps_dictionary_type() -> Result<()> {
+        let datatype =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let mut acc = DistinctArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(datatype.clone(), true)),
+            None,
+            false,
+        );
+        let values: ArrayRef = Arc::new(
+            vec!["a", "b", "a", "a"]
+                .into_iter()
+                .collect::<DictionaryArray<Int32Type>>(),
+        );
+        acc.update_batch(&[values], &[0, 0, 0, 1], None, 2)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        let lists = result.as_list::<i32>();
+        assert_eq!(lists.values().data_type(), &datatype);
+        let flat = cast(lists.values().as_ref(), &DataType::Utf8)?;
+        let flat = flat.as_string::<i32>().iter().collect::<Vec<_>>();
+        assert_eq!(flat, vec![Some("a"), Some("b"), Some("a")]);
+        assert_eq!(lists.value_offsets(), &[0, 2, 3]);
+        Ok(())
+    }
+
+    /// Compares the groups accumulator with one [`DistinctArrayAggAccumulator`]
+    /// per group over batches with repeated values, nulls and a filter.
+    #[test]
+    fn distinct_groups_accumulator_matches_row_accumulator() -> Result<()> {
+        let num_groups = 7;
+        let mut acc = distinct_groups_accumulator(false);
+        let mut expected = (0..num_groups)
+            .map(|_| DistinctArrayAggAccumulator::try_new(&DataType::Int32, None, false))
+            .collect::<Result<Vec<_>>>()?;
+
+        for batch in 0..5 {
+            let len = 50;
+            let values = (0..len)
+                .map(|i| ((i * 7 + batch * 3) % 11 != 0).then_some((i * 13 + batch) % 9))
+                .collect::<Vec<Option<i32>>>();
+            let groups = (0..len)
+                .map(|i| ((i * 5 + batch) % num_groups as i32) as usize)
+                .collect::<Vec<_>>();
+            let filter = (0..len).map(|i| (i + batch) % 4 != 0).collect::<Vec<_>>();
+
+            let array: ArrayRef = Arc::new(Int32Array::from(values.clone()));
+            acc.update_batch(
+                &[array],
+                &groups,
+                Some(&BooleanArray::from(filter.clone())),
+                num_groups,
+            )?;
+            for ((value, group), keep) in values.into_iter().zip(groups).zip(filter) {
+                if keep {
+                    let value: ArrayRef = Arc::new(Int32Array::from(vec![value]));
+                    expected[group].update_batch(&[value])?;
+                }
+            }
+        }
+
+        let sorted = |list: Option<Vec<Option<i32>>>| {
+            list.map(|mut values| {
+                values.sort();
+                values
+            })
+        };
+        let actual = eval_i32_lists(&mut acc, EmitTo::All)?;
+        for (group, acc) in expected.iter_mut().enumerate() {
+            let ScalarValue::List(list) = acc.evaluate()? else {
+                return internal_err!("expected a list");
+            };
+            let expected_values = list_array_to_i32_vecs(&list).swap_remove(0);
+            assert_eq!(
+                sorted(actual[group].clone()),
+                sorted(expected_values),
+                "group {group}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn groups_accumulator_multiple_batches() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         // First batch
         let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
@@ -3437,7 +4317,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_emit_first() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
         acc.update_batch(&[values], &[0, 1, 2], None, 3)?;
@@ -3462,7 +4345,10 @@ mod tests {
         // both groups. After emitting group 0, batch 0 should be
         // dropped entirely and batch 1 should be compacted to the
         // retained row(s).
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let batch0: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
         acc.update_batch(&[batch0], &[0, 0], None, 2)?;
@@ -3493,14 +4379,17 @@ mod tests {
         assert_eq!(vals[0], Some(vec![Some(40)]));
 
         assert!(acc.batches.is_empty());
-        assert_eq!(acc.size(), 0);
+        assert_eq!(acc.size(), acc.value_field.size());
 
         Ok(())
     }
 
     #[test]
     fn groups_accumulator_emit_first_compacts_mixed_batches() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let batch: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40]));
         acc.update_batch(&[batch], &[0, 1, 0, 1], None, 2)?;
@@ -3521,14 +4410,17 @@ mod tests {
 
         let vals = eval_i32_lists(&mut acc, EmitTo::All)?;
         assert_eq!(vals[0], Some(vec![Some(20), Some(40)]));
-        assert_eq!(acc.size(), 0);
+        assert_eq!(acc.size(), acc.value_field.size());
 
         Ok(())
     }
 
     #[test]
     fn groups_accumulator_emit_all_releases_capacity() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let batch: ArrayRef = Arc::new(Int32Array::from_iter_values(0..64));
         acc.update_batch(
@@ -3541,7 +4433,7 @@ mod tests {
         assert!(acc.size() > 0);
         let _ = eval_i32_lists(&mut acc, EmitTo::All)?;
 
-        assert_eq!(acc.size(), 0);
+        assert_eq!(acc.size(), acc.value_field.size());
         assert_eq!(acc.batches.capacity(), 0);
         assert_eq!(acc.batch_entries.capacity(), 0);
 
@@ -3551,7 +4443,10 @@ mod tests {
     #[test]
     fn groups_accumulator_null_groups() -> Result<()> {
         // Groups that never receive values should produce null
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![1]));
         // Only group 0 gets a value, groups 1 and 2 are empty
@@ -3565,7 +4460,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_ignore_nulls() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, true);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            true,
+        );
 
         let values: ArrayRef =
             Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None]));
@@ -3582,7 +4480,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_opt_filter() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
         // Use a mix of false and null to filter out rows — both should
@@ -3601,12 +4502,18 @@ mod tests {
     fn groups_accumulator_state_merge_roundtrip() -> Result<()> {
         // Accumulator 1: update_batch, then merge, then update_batch again.
         // Verifies that values appear in chronological insertion order.
-        let mut acc1 = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc1 = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
         let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
         acc1.update_batch(&[values], &[0, 1], None, 2)?;
 
         // Accumulator 2
-        let mut acc2 = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc2 = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
         let values: ArrayRef = Arc::new(Int32Array::from(vec![3, 4]));
         acc2.update_batch(&[values], &[0, 1], None, 2)?;
 
@@ -3630,7 +4537,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_convert_to_state() -> Result<()> {
-        let acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(30)]));
         let state = acc.convert_to_state(&[values], None)?;
@@ -3651,7 +4561,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_convert_to_state_with_filter() -> Result<()> {
-        let acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
         let filter = BooleanArray::from(vec![true, false, true]);
@@ -3674,13 +4587,19 @@ mod tests {
     fn groups_accumulator_convert_to_state_merge_preserves_nulls() -> Result<()> {
         // Verifies that null values survive the convert_to_state -> merge_batch
         // round-trip when ignore_nulls is false (default null handling).
-        let acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
         let state = acc.convert_to_state(&[values], None)?;
 
         // Feed state into a new accumulator via merge_batch
-        let mut acc2 = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc2 = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
         acc2.merge_batch(&state, &[0, 0, 1], 2)?;
 
         // Group 0 received rows 0 ([1]) and 1 ([NULL]) → [1, NULL]
@@ -3696,7 +4615,10 @@ mod tests {
     fn groups_accumulator_convert_to_state_merge_ignore_nulls() -> Result<()> {
         // Verifies that null values are dropped in the convert_to_state ->
         // merge_batch round-trip when ignore_nulls is true.
-        let acc = ArrayAggGroupsAccumulator::new(DataType::Int32, true);
+        let acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            true,
+        );
 
         let values: ArrayRef =
             Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None]));
@@ -3710,7 +4632,10 @@ mod tests {
         assert!(list.is_null(3));
 
         // Feed state into a new accumulator via merge_batch
-        let mut acc2 = ArrayAggGroupsAccumulator::new(DataType::Int32, true);
+        let mut acc2 = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            true,
+        );
         acc2.merge_batch(&state, &[0, 0, 1, 1], 2)?;
 
         // Group 0: received [1] and null (skipped) → [1]
@@ -3724,7 +4649,10 @@ mod tests {
 
     #[test]
     fn groups_accumulator_all_groups_empty() -> Result<()> {
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            false,
+        );
 
         // Create groups but don't add any values (all filtered out)
         let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
@@ -3741,7 +4669,10 @@ mod tests {
     fn groups_accumulator_ignore_nulls_all_null_group() -> Result<()> {
         // When ignore_nulls is true and a group receives only nulls,
         // it should produce a null output
-        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, true);
+        let mut acc = ArrayAggGroupsAccumulator::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            true,
+        );
 
         let values: ArrayRef = Arc::new(Int32Array::from(vec![None, Some(1), None]));
         acc.update_batch(&[values], &[0, 1, 0], None, 2)?;

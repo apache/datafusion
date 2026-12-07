@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::any::Any;
 use std::fmt::Debug;
@@ -23,15 +10,15 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 
 use arrow::array::BooleanArray;
-use arrow::array::{Array, ArrayRef, new_empty_array};
+use arrow::array::{Array, ArrayRef, UInt32Array, make_comparator, new_empty_array};
 use arrow::compute::SortOptions;
 use arrow::compute::filter as arrow_filter;
 use arrow::compute::kernels::sort::SortColumn;
-use arrow::datatypes::FieldRef;
+use arrow::compute::take;
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::compare_rows;
 use datafusion_common::{
     Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err,
     internal_err,
@@ -39,7 +26,9 @@ use datafusion_common::{
 use datafusion_expr::window_state::{
     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
 };
-use datafusion_expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
+use datafusion_expr::{
+    Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound, WindowFrameUnits,
+};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -97,6 +86,19 @@ pub trait WindowExpr: Send + Sync + Debug {
 
     /// Evaluate the window function values against the batch
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef>;
+
+    /// Evaluates the window function on `partitions`, consecutive ranges of
+    /// whole partitions in `batch`, in one call, and returns one result per
+    /// row of `partitions`. Returns `None` to have [`Self::evaluate`] called for
+    /// each of these partitions instead, for example if this expression does not
+    /// support it.
+    fn evaluate_partitions(
+        &self,
+        _batch: &RecordBatch,
+        _partitions: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
 
     /// Evaluate the window function against the batch. This function facilitates
     /// stateful, bounded-memory implementations.
@@ -223,6 +225,82 @@ pub trait AggregateWindowExpr: WindowExpr {
             0,
             false,
         )
+    }
+
+    /// Evaluates the window function on `partitions` in one call, or returns
+    /// `None` to have them evaluated one at a time (see
+    /// [`WindowExpr::evaluate_partitions`]). The arguments, FILTER and ORDER BY
+    /// are evaluated once for all partitions.
+    fn aggregate_evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        // `iter_to_array` gives each value of a dictionary its own key, so the
+        // keys of one array for many partitions can overflow, see
+        // https://github.com/apache/datafusion/issues/16550
+        if matches!(self.field()?.data_type(), DataType::Dictionary(_, _)) {
+            return Ok(None);
+        }
+        let span = partition_span(partitions);
+        // The gather below costs more than evaluating partitions one at a time
+        // once they average 32 rows
+        let is_constant = self.is_constant_in_partition();
+        if is_constant && span.len() >= 32 * partitions.len() {
+            return Ok(None);
+        }
+        let offset = span.start;
+        let batch = batch.slice(offset, span.len());
+        let values = self.evaluate_args(&batch)?;
+        let filter_mask_arr =
+            evaluate_expressions_to_arrays(self.filter_expr(), &batch)?.pop();
+        let filter_mask = filter_mask_arr
+            .as_deref()
+            .map(as_boolean_array)
+            .transpose()?;
+        // A constant result is evaluated once, on the whole partition
+        let frames = if is_constant {
+            partitions
+                .iter()
+                .map(|p| p.start - offset..p.end - offset)
+                .collect()
+        } else {
+            let order_bys = get_orderby_values(self.order_by_columns(&batch)?);
+            calculate_frames(
+                self.get_window_frame(),
+                self.order_by(),
+                &order_bys,
+                partitions,
+            )?
+        };
+        let mut results = Vec::with_capacity(frames.len());
+        let mut frames = frames.into_iter();
+        for partition in partitions {
+            let start = partition.start - offset;
+            let mut accumulator = self.get_accumulator()?;
+            let mut last_range = start..start;
+            let n_frames = if is_constant { 1 } else { partition.len() };
+            for frame in frames.by_ref().take(n_frames) {
+                results.push(self.get_aggregate_result_inside_range(
+                    &last_range,
+                    &frame,
+                    &values,
+                    &mut accumulator,
+                    filter_mask,
+                )?);
+                last_range = frame;
+            }
+        }
+        let results = ScalarValue::iter_to_array(results)?;
+        if !is_constant || batch.num_rows() == partitions.len() {
+            return Ok(Some(results));
+        }
+        // Repeat the result of each partition for its rows
+        let mut indices = Vec::with_capacity(batch.num_rows());
+        for (idx, partition) in partitions.iter().enumerate() {
+            indices.resize(indices.len() + partition.len(), idx as u32);
+        }
+        Ok(Some(take(&results, &UInt32Array::from(indices), None)?))
     }
 
     /// Statefully evaluates the window function against the batch. Maintains
@@ -353,6 +431,10 @@ pub trait AggregateWindowExpr: WindowExpr {
         let mut row_wise_results: Vec<ScalarValue> =
             Vec::with_capacity(length.saturating_sub(idx));
         let is_causal = self.get_window_frame().is_causal();
+        // These ordering arrays do not change during this evaluation. Compare
+        // their last/most-recent rows lazily once, since comparator setup can
+        // scan entire dictionary arrays to compute logical nulls.
+        let mut row_ahead = None;
         while idx < length {
             // Start search from the last_range. This squeezes searched range.
             let cur_range =
@@ -367,6 +449,7 @@ pub trait AggregateWindowExpr: WindowExpr {
                     most_recent_row_order_bys,
                     self.order_by(),
                     idx,
+                    &mut row_ahead,
                 )?
             {
                 break;
@@ -422,6 +505,7 @@ pub(crate) fn filter_arrays(
 ///   columns.
 /// * `sort_exprs`: Defines the lexicographical ordering in question.
 /// * `idx`: The current index in the window frame.
+/// * `row_ahead`: The last/most-recent row comparison, reused within one evaluation.
 ///
 /// # Returns
 ///
@@ -432,6 +516,7 @@ pub(crate) fn is_end_bound_safe(
     most_recent_order_bys: Option<&[ArrayRef]>,
     sort_exprs: &[PhysicalSortExpr],
     idx: usize,
+    row_ahead: &mut Option<bool>,
 ) -> Result<bool> {
     if sort_exprs.is_empty() {
         // Early return if no sort expressions are present:
@@ -448,6 +533,7 @@ pub(crate) fn is_end_bound_safe(
             most_recent_order_bys.map(|items| &items[0]),
             &sort_exprs[0].options,
             idx,
+            row_ahead,
         ),
         WindowFrameContext::Groups {
             window_frame,
@@ -458,6 +544,7 @@ pub(crate) fn is_end_bound_safe(
             &order_bys[0],
             most_recent_order_bys.map(|items| &items[0]),
             &sort_exprs[0].options,
+            row_ahead,
         ),
     }
 }
@@ -505,18 +592,14 @@ fn is_end_bound_safe_for_range(
     most_recent_ob_col: Option<&ArrayRef>,
     sort_options: &SortOptions,
     idx: usize,
+    row_ahead: &mut Option<bool>,
 ) -> Result<bool> {
     match end_bound {
-        WindowFrameBound::Preceding(value) => {
-            let zero = ScalarValue::new_zero(&value.data_type())?;
-            if value.eq(&zero) {
-                is_row_ahead(orderby_col, most_recent_ob_col, sort_options)
-            } else {
-                Ok(true)
-            }
-        }
-        WindowFrameBound::CurrentRow => {
-            is_row_ahead(orderby_col, most_recent_ob_col, sort_options)
+        // A frame ending in `N PRECEDING` can only reach the end of the buffer
+        // when the current row's frame ends at its last peer, as for a NULL or
+        // NaN ORDER BY value, so it is safe once a row past its peers arrives.
+        WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow => {
+            is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
         }
         WindowFrameBound::Following(delta) => {
             let Some(most_recent_ob_col) = most_recent_ob_col else {
@@ -561,23 +644,24 @@ fn is_end_bound_safe_for_groups(
     orderby_col: &ArrayRef,
     most_recent_ob_col: Option<&ArrayRef>,
     sort_options: &SortOptions,
+    row_ahead: &mut Option<bool>,
 ) -> Result<bool> {
     match end_bound {
         WindowFrameBound::Preceding(value) => {
             let zero = ScalarValue::new_zero(&value.data_type())?;
             if value.eq(&zero) {
-                is_row_ahead(orderby_col, most_recent_ob_col, sort_options)
+                is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
             } else {
                 Ok(true)
             }
         }
         WindowFrameBound::CurrentRow => {
-            is_row_ahead(orderby_col, most_recent_ob_col, sort_options)
+            is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
         }
         WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))) => {
             let delta = state.group_end_indices.len() - state.current_group_idx;
             if delta == (*offset as usize) + 1 {
-                is_row_ahead(orderby_col, most_recent_ob_col, sort_options)
+                is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
             } else {
                 Ok(false)
             }
@@ -586,23 +670,76 @@ fn is_end_bound_safe_for_groups(
     }
 }
 
-/// This utility function checks whether `current_cols` is ahead of the `old_cols`
-/// in terms of `sort_options`.
+/// Checks whether the most recent input row is ahead of the partition's last row.
+/// Both arrays stay unchanged during one evaluation, so reuse the comparison.
 fn is_row_ahead(
     old_col: &ArrayRef,
     current_col: Option<&ArrayRef>,
     sort_options: &SortOptions,
+    row_ahead: &mut Option<bool>,
 ) -> Result<bool> {
+    if let Some(ahead) = *row_ahead {
+        return Ok(ahead);
+    }
     let Some(current_col) = current_col else {
         return Ok(false);
     };
     if old_col.is_empty() || current_col.is_empty() {
         return Ok(false);
     }
-    let last_value = ScalarValue::try_from_array(old_col, old_col.len() - 1)?;
-    let current_value = ScalarValue::try_from_array(current_col, 0)?;
-    let cmp = compare_rows(&[current_value], &[last_value], &[*sort_options])?;
-    Ok(cmp.is_gt())
+    let cmp = make_comparator(old_col.as_ref(), current_col.as_ref(), *sort_options)?;
+    let ahead = cmp(old_col.len() - 1, 0).is_lt();
+    *row_ahead = Some(ahead);
+    Ok(ahead)
+}
+
+/// The rows from the start of the first of `partitions` to the end of the last
+pub(crate) fn partition_span(partitions: &[Range<usize>]) -> Range<usize> {
+    partitions.first().map_or(0, |p| p.start)..partitions.last().map_or(0, |p| p.end)
+}
+
+/// Calculates the frame of every row of `partitions` (see
+/// [`WindowExpr::evaluate_partitions`]), relative to the start of the first
+/// partition, where `order_bys` also start.
+pub(crate) fn calculate_frames(
+    window_frame: &Arc<WindowFrame>,
+    order_by: &[PhysicalSortExpr],
+    order_bys: &[ArrayRef],
+    partitions: &[Range<usize>],
+) -> Result<Vec<Range<usize>>> {
+    let span = partition_span(partitions);
+    let offset = span.start;
+    // ROWS frames do not read the ORDER BY values
+    let order_bys = match window_frame.units {
+        WindowFrameUnits::Rows => &[],
+        _ => order_bys,
+    };
+    let sort_options = order_by.iter().map(|o| o.options).collect();
+    let mut window_frame_ctx =
+        WindowFrameContext::new(Arc::clone(window_frame), sort_options);
+    let mut partition_order_bys = Vec::with_capacity(order_bys.len());
+    let mut frames = Vec::with_capacity(span.len());
+    for partition in partitions {
+        let start = partition.start - offset;
+        partition_order_bys.clear();
+        partition_order_bys.extend(
+            order_bys
+                .iter()
+                .map(|column| column.slice(start, partition.len())),
+        );
+        window_frame_ctx.reset();
+        let mut range = 0..0;
+        for idx in 0..partition.len() {
+            range = window_frame_ctx.calculate_range(
+                &partition_order_bys,
+                &range,
+                partition.len(),
+                idx,
+            )?;
+            frames.push(start + range.start..start + range.end);
+        }
+    }
+    Ok(frames)
 }
 
 /// Get order by expression results inside `order_by_columns`.
@@ -788,7 +925,8 @@ mod tests {
             &SortOptions {
                 descending: false,
                 nulls_first: false
-            }
+            },
+            &mut None,
         )?);
         assert!(!is_row_ahead(
             &old_values,
@@ -796,7 +934,8 @@ mod tests {
             &SortOptions {
                 descending: false,
                 nulls_first: false
-            }
+            },
+            &mut None,
         )?);
 
         Ok(())

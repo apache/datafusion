@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Shared serialization of the format-agnostic [`FileScanConfig`] spine.
 //!
@@ -23,12 +10,12 @@
 //! [`ExecutionPlanEncodeCtx`](datafusion_physical_plan::proto::ExecutionPlanEncodeCtx) /
 //! [`ExecutionPlanDecodeCtx`](datafusion_physical_plan::proto::ExecutionPlanDecodeCtx)
 //! instead of the raw `PhysicalExtensionCodec` +
-//! `PhysicalProtoConverterExtension`. Every
-//! `FileSource::try_to_proto` hook (CSV, JSON, Arrow, Parquet, Avro) builds its
-//! `*ScanExecNode` around [`FileScanConfig::try_to_proto`] and decodes with
-//! [`FileScanConfig::try_from_proto`], keeping a single copy of the shared
-//! wire logic. Existing fields remain wire-compatible with the old central
-//! serializer; new options use optional fields with legacy defaults.
+//! `PhysicalProtoConverterExtension`. Every file scan (CSV, JSON, Arrow,
+//! Parquet, Avro) encodes its shared part with [`FileScanConfig::try_to_proto`]
+//! and decodes it with [`FileScanConfig::try_from_proto`], keeping a single
+//! copy of the shared wire logic. Existing fields remain wire-compatible with
+//! the old central serializer; new options use optional fields with legacy
+//! defaults.
 //!
 //! Child physical expressions (sort orderings, hash/range partitioning, and
 //! projection expressions) are (de)serialized through `ctx.encode_expr` /
@@ -62,8 +49,8 @@ impl FileScanConfig {
     /// Serialize the shared, format-agnostic part of a file scan into a
     /// [`protobuf::FileScanExecConf`].
     ///
-    /// Each concrete [`FileSource::try_to_proto`]
-    /// wraps the returned value in its own `*ScanExecNode`. Existing fields are
+    /// The value becomes the `base` of a `FileScanNode`, next to the
+    /// [`FileSource`]'s own `FileSourceNode`. Existing fields are
     /// byte-compatible with the former `serialize_file_scan_config` in
     /// `datafusion-proto`.
     pub fn try_to_proto(

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! SortMergeJoin Testing Module
 //!
@@ -37,19 +24,19 @@ use crate::projection::{ProjectionExec, ProjectionExpr};
 use crate::sorts::sort::SortExec;
 use crate::spill::spill_manager::SpillManager;
 use crate::test::TestMemoryExec;
+use crate::test::build_table_i32;
 use crate::test::exec::{BarrierExec, PanicExec};
-use crate::test::{build_table_i32, build_table_i32_two_cols};
 use crate::{ExecutionPlan, RecordBatchStream, common};
 use crate::{
     expressions::Column, joins::sort_merge_join::filter::get_corrected_filter_mask,
     joins::sort_merge_join::materializing_stream::JoinedRecordBatches,
 };
 use arrow::array::{
-    BinaryArray, BooleanArray, Date32Array, Date64Array, FixedSizeBinaryArray,
-    Int32Array, RecordBatch, UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
+    FixedSizeBinaryArray, Int32Array, RecordBatch, UInt64Array,
 };
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use arrow_ord::sort::SortColumn;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
@@ -222,11 +209,47 @@ pub fn build_table_i32_nullable(
     TestMemoryExec::try_new_exec(&[vec![batch]], schema, None).unwrap()
 }
 
-pub fn build_table_two_cols(
-    a: (&str, &Vec<i32>),
-    b: (&str, &Vec<i32>),
+/// Builds a record batch with two nullable columns.
+fn build_batch_two_cols(a: (&str, ArrayRef), b: (&str, ArrayRef)) -> Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(a.0, a.1.data_type().clone(), true),
+        Field::new(b.0, b.1.data_type().clone(), true),
+    ]));
+    Ok(RecordBatch::try_new(schema, vec![a.1, b.1])?)
+}
+
+/// Builds a two-column batch whose join key is a dictionary.
+///
+/// All dictionary indices are physically valid. NULL dictionary values
+/// exercise logical NULL handling.
+fn build_batch_dict_key(
+    key_name: &str,
+    dict_values: Vec<Option<i32>>,
+    keys: Vec<i32>,
+    row_id_name: &str,
+    row_ids: Vec<i32>,
+) -> Result<RecordBatch> {
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(keys),
+        Arc::new(Int32Array::from(dict_values)),
+    )?;
+
+    build_batch_two_cols(
+        (key_name, Arc::new(dict)),
+        (row_id_name, Arc::new(Int32Array::from(row_ids))),
+    )
+}
+
+/// Builds a single-batch table with two nullable Int32 columns.
+fn build_table_two_cols(
+    a: (&str, &[Option<i32>]),
+    b: (&str, &[Option<i32>]),
 ) -> Arc<dyn ExecutionPlan> {
-    let batch = build_table_i32_two_cols(a, b);
+    let batch = build_batch_two_cols(
+        (a.0, Arc::new(Int32Array::from(a.1.to_vec()))),
+        (b.0, Arc::new(Int32Array::from(b.1.to_vec()))),
+    )
+    .unwrap();
     let schema = batch.schema();
     TestMemoryExec::try_new_exec(&[vec![batch]], schema, None).unwrap()
 }
@@ -1259,8 +1282,8 @@ async fn join_right_different_columns_count_with_filter() -> Result<()> {
     );
 
     let right = build_table_two_cols(
-        ("a2", &vec![10, 20, 30]),
-        ("b1", &vec![4, 5, 6]), // 6 does not exist on the left
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]), // 6 does not exist on the left
     );
 
     let on = vec![(
@@ -1311,8 +1334,8 @@ async fn join_left_different_columns_count_with_filter() -> Result<()> {
     // left join t1 on t2.b1 = t1.b1 and t2.a2 > t1.a1
 
     let left = build_table_two_cols(
-        ("a2", &vec![10, 20, 30]),
-        ("b1", &vec![4, 5, 6]), // 6 does not exist on the right
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]), // 6 does not exist on the right
     );
 
     let right = build_table(
@@ -1371,8 +1394,8 @@ async fn join_left_with_filter_columns_right_before_left() -> Result<()> {
     // left join t1 on t2.b1 = t1.b1 and t2.a2 > t1.a1
 
     let left = build_table_two_cols(
-        ("a2", &vec![10, 20, 30]),
-        ("b1", &vec![4, 5, 6]), // 6 does not exist on the right
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]), // 6 does not exist on the right
     );
 
     let right = build_table(
@@ -1431,7 +1454,10 @@ async fn join_right_with_filter_columns_right_before_left() -> Result<()> {
     // from t2
     // right join t1 on t2.b1 = t1.b1 and t2.a2 > t1.a1
 
-    let left = build_table_two_cols(("a2", &vec![10, 20, 30]), ("b1", &vec![4, 5, 6]));
+    let left = build_table_two_cols(
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]),
+    );
 
     let right = build_table(
         ("a1", &vec![1, 21, 3]), // 20(t2.a2) > 21(t1.a1) is false
@@ -1563,8 +1589,8 @@ async fn join_left_mark_different_columns_count_with_filter() -> Result<()> {
     // left mark join t1 on t2.b1 = t1.b1 and t2.a2 > t1.a1
 
     let left = build_table_two_cols(
-        ("a2", &vec![10, 20, 30]),
-        ("b1", &vec![4, 5, 6]), // 6 does not exist on the right
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]), // 6 does not exist on the right
     );
 
     let right = build_table(
@@ -1616,6 +1642,43 @@ async fn join_left_mark_different_columns_count_with_filter() -> Result<()> {
 }
 
 #[tokio::test]
+async fn join_semi_anti_mark_column_free_filter() -> Result<()> {
+    for join_type in [
+        LeftSemi, LeftAnti, LeftMark, RightSemi, RightAnti, RightMark,
+    ] {
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![4, 5, 7]),
+            ("c1", &vec![7, 8, 9]),
+        );
+        let right = build_table(
+            ("a2", &vec![10, 20, 30]),
+            ("b1", &vec![4, 5, 6]),
+            ("c2", &vec![70, 80, 90]),
+        );
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        // A filter that reads no columns and rejects every pair.
+        let filter = JoinFilter::new(
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+            vec![],
+            Arc::new(Schema::empty()),
+        );
+        let (_, batches) =
+            join_collect_with_filter(left, right, on, filter, join_type).await?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let expected = match join_type {
+            LeftSemi | RightSemi => 0,
+            _ => 3,
+        };
+        assert_eq!(rows, expected, "{join_type:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_right_mark_different_columns_count_with_filter() -> Result<()> {
     // select *
     // from t1
@@ -1628,8 +1691,8 @@ async fn join_right_mark_different_columns_count_with_filter() -> Result<()> {
     );
 
     let right = build_table_two_cols(
-        ("a2", &vec![10, 20, 30]),
-        ("b1", &vec![4, 5, 6]), // 6 does not exist on the left
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]), // 6 does not exist on the left
     );
 
     let on = vec![(
@@ -1737,6 +1800,313 @@ async fn join_left_anti() -> Result<()> {
     Ok(())
 }
 
+mod null_aware_tests {
+    use super::*;
+    use arrow::array::Array;
+
+    /// Runs a null-aware LeftAnti join and collects the surviving left-side row IDs.
+    /// Expects `key` as the first column and `row_id` as the second column.
+    async fn collect_left_anti_ids(
+        left_batches: Vec<RecordBatch>,
+        right_batches: Vec<RecordBatch>,
+        batch_size: usize,
+    ) -> Result<Vec<i32>> {
+        let left = build_table_from_batches(left_batches);
+        // Unlike build_table_from_batches, this must also accept zero batches.
+        let right = TestMemoryExec::try_new_exec(&[right_batches], left.schema(), None)?;
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("key", 0)),
+            Arc::new(Column::new("key", 0)),
+        )];
+        // Direct execution does not insert sorts. Fixtures are globally sorted
+        // ASC NULLS FIRST, including across batch boundaries.
+        let join = SortMergeJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            LeftAnti,
+            vec![SortOptions::new(false, true)],
+            NullEquality::NullEqualsNothing,
+        )?
+        .with_null_aware(true)?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(batch_size)),
+        );
+        let batches = common::collect(join.execute(0, context)?).await?;
+        let mut row_ids = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("Int32 row IDs");
+            row_ids.extend(ids.values().iter().copied());
+        }
+        Ok(row_ids)
+    }
+
+    #[tokio::test]
+    async fn empty_rhs_keeps_nulls_and_duplicates() -> Result<()> {
+        let left = vec![
+            build_batch_two_cols(
+                (
+                    "key",
+                    Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+                ),
+                ("row_id", Arc::new(Int32Array::from(vec![0, 1, 2]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(3), Some(3)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![3, 4]))),
+            )?,
+        ];
+        // EOF without any batch and EOF after empty batches are both empty RHS.
+        for right in [
+            vec![],
+            vec![
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+            ],
+        ] {
+            let actual = collect_left_anti_ids(left.clone(), right, 2).await?;
+            assert_eq!(actual, vec![0, 1, 2, 3, 4]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rhs_null_after_empty_batch_with_null_lhs_returns_no_rows() -> Result<()> {
+        let left = vec![build_batch_two_cols(
+            (
+                "key",
+                Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+            ),
+            ("row_id", Arc::new(Int32Array::from(vec![0, 1, 2]))),
+        )?];
+        // Cover an all-NULL RHS and a NULL followed by a non-NULL batch.
+        for right in [
+            vec![
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![None]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![10]))),
+                )?,
+            ],
+            vec![
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![None]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![10]))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![Some(2)]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![11]))),
+                )?,
+            ],
+        ] {
+            let actual = collect_left_anti_ids(left.clone(), right, 2).await?;
+            assert!(actual.is_empty(), "unexpected rows: {actual:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rhs_null_after_empty_batch_without_null_lhs_returns_no_rows() -> Result<()> {
+        let left = vec![build_batch_two_cols(
+            ("key", Arc::new(Int32Array::from(vec![Some(1), Some(2)]))),
+            ("row_id", Arc::new(Int32Array::from(vec![0, 1]))),
+        )?];
+        // Cover an all-NULL RHS and a NULL followed by a non-NULL batch.
+        for right in [
+            vec![
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![None]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![10]))),
+                )?,
+            ],
+            vec![
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                    ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![None]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![10]))),
+                )?,
+                build_batch_two_cols(
+                    ("key", Arc::new(Int32Array::from(vec![Some(2)]))),
+                    ("row_id", Arc::new(Int32Array::from(vec![11]))),
+                )?,
+            ],
+        ] {
+            let actual = collect_left_anti_ids(left.clone(), right, 2).await?;
+            assert!(actual.is_empty(), "unexpected rows: {actual:?}");
+        }
+        Ok(())
+    }
+
+    // Initialization reads the first nonempty RHS batch to check for NULL keys.
+    // The merge scan must reuse that batch: skipping its sole key (2) would
+    // incorrectly retain both left rows with key 2.
+    //
+    // Left key 2 and right key 4 span batch boundaries, with empty batches
+    // interspersed to exercise skipping them without treating them as EOF.
+    // Both left rows with key 3 must survive. Run with batch sizes 1 and 2 to
+    // verify the same result when output is emitted in small batches.
+    //
+    // Also covers a nonempty RHS without NULL keys: retain only unmatched,
+    // non-NULL left keys, preserving duplicate rows.
+    #[tokio::test]
+    async fn startup_preserves_first_rhs_batch_across_key_groups() -> Result<()> {
+        let left = vec![
+            build_batch_two_cols(
+                (
+                    "key",
+                    Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+                ),
+                ("row_id", Arc::new(Int32Array::from(vec![0, 1, 2]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+            )?,
+            build_batch_two_cols(
+                (
+                    "key",
+                    Arc::new(Int32Array::from(vec![Some(2), Some(3), Some(3)])),
+                ),
+                ("row_id", Arc::new(Int32Array::from(vec![3, 4, 5]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(4), Some(5)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![6, 7]))),
+            )?,
+        ];
+        let right = vec![
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(2)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![10]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(Vec::<Option<i32>>::new()))),
+                ("row_id", Arc::new(Int32Array::from(Vec::<i32>::new()))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(4)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![11]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(4)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![12]))),
+            )?,
+        ];
+        for batch_size in [1, 2] {
+            let actual =
+                collect_left_anti_ids(left.clone(), right.clone(), batch_size).await?;
+            // Keep 1, 3, 3, 5; both occurrences of 2 must match the first RHS batch.
+            assert_eq!(actual, vec![1, 4, 5, 7], "batch size {batch_size}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_rhs_drains_remaining_left_batches() -> Result<()> {
+        let left = vec![
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![None, Some(1)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![0, 1]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(2)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![2]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(3), Some(3)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![3, 4]))),
+            )?,
+            build_batch_two_cols(
+                ("key", Arc::new(Int32Array::from(vec![Some(4), Some(5)]))),
+                ("row_id", Arc::new(Int32Array::from(vec![5, 6]))),
+            )?,
+        ];
+        let right = vec![build_batch_two_cols(
+            ("key", Arc::new(Int32Array::from(vec![Some(2)]))),
+            ("row_id", Arc::new(Int32Array::from(vec![10]))),
+        )?];
+        let actual = collect_left_anti_ids(left, right, 2).await?;
+        // Exclude the initial NULL and retain unmatched rows after RHS EOF,
+        // including duplicates and the final partial output batch.
+        assert_eq!(actual, vec![1, 3, 4, 5, 6]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dictionary_value_nulls_follow_not_in_semantics() -> Result<()> {
+        let left = build_batch_dict_key(
+            "key",
+            vec![None, Some(1), Some(2), Some(3)],
+            vec![0, 1, 2, 3, 3],
+            "row_id",
+            vec![0, 1, 2, 3, 4],
+        )?;
+        assert_eq!(left.column(0).null_count(), 0);
+        assert_eq!(left.column(0).logical_null_count(), 1);
+
+        // The same logical key (2) has a different dictionary index on each side.
+        let rhs_with_null = build_batch_dict_key(
+            "key",
+            vec![None, Some(2)],
+            vec![0, 1],
+            "row_id",
+            vec![10, 11],
+        )?;
+        assert_eq!(rhs_with_null.column(0).null_count(), 0);
+        assert_eq!(rhs_with_null.column(0).logical_null_count(), 1);
+
+        let cases = [
+            (vec![], vec![0, 1, 2, 3, 4]),
+            (
+                vec![build_batch_dict_key(
+                    "key",
+                    vec![Some(2)],
+                    vec![0],
+                    "row_id",
+                    vec![10],
+                )?],
+                vec![1, 3, 4],
+            ),
+            (vec![rhs_with_null], vec![]),
+        ];
+        for (right, expected) in cases {
+            let actual = collect_left_anti_ids(vec![left.clone()], right, 2).await?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn join_right_anti_one_one() -> Result<()> {
     let left = build_table(
@@ -1744,7 +2114,10 @@ async fn join_right_anti_one_one() -> Result<()> {
         ("b1", &vec![4, 5, 5]),
         ("c1", &vec![7, 8, 8]),
     );
-    let right = build_table_two_cols(("a2", &vec![10, 20, 30]), ("b1", &vec![4, 5, 6]));
+    let right = build_table_two_cols(
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]),
+    );
     let on = vec![(
         Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
         Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
@@ -1796,7 +2169,10 @@ async fn join_right_anti_two_two() -> Result<()> {
         ("b1", &vec![4, 5, 5]),
         ("c1", &vec![7, 8, 8]),
     );
-    let right = build_table_two_cols(("a2", &vec![10, 20, 30]), ("b1", &vec![4, 5, 6]));
+    let right = build_table_two_cols(
+        ("a2", &[Some(10), Some(20), Some(30)]),
+        ("b1", &[Some(4), Some(5), Some(6)]),
+    );
     let on = vec![
         (
             Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
@@ -1907,7 +2283,10 @@ async fn join_right_anti_two_with_filter() -> Result<()> {
 
 #[tokio::test]
 async fn join_right_anti_filtered_with_mismatched_columns() -> Result<()> {
-    let left = build_table_two_cols(("a1", &vec![31, 31]), ("b1", &vec![32, 33]));
+    let left = build_table_two_cols(
+        ("a1", &[Some(31), Some(31)]),
+        ("b1", &[Some(32), Some(33)]),
+    );
     let right = build_table(
         ("a2", &vec![31, 31]),
         ("b2", &vec![32, 35]),
@@ -2843,8 +3222,14 @@ async fn join_full_multiple_batches() -> Result<()> {
 async fn join_full_null_filter_result() -> Result<()> {
     // Left: (a, b) all non-null, sorted on a
     let left = build_table_two_cols(
-        ("a1", &vec![1, 1, 2, 2, 3, 3]),
-        ("b1", &vec![1, 2, 1, 2, 1, 2]),
+        (
+            "a1",
+            &[Some(1), Some(1), Some(2), Some(2), Some(3), Some(3)],
+        ),
+        (
+            "b1",
+            &[Some(1), Some(2), Some(1), Some(2), Some(1), Some(2)],
+        ),
     );
 
     // Right: (a, b) with b nullable, sorted on a
@@ -3864,7 +4249,7 @@ async fn spill_with_filter_multi_batch() -> Result<()> {
 
     let filter = build_c1_lt_c2_filter(&left.schema(), &right.schema());
 
-    let join_types = [Left, Right, Full];
+    let join_types = [Inner, Left, Right, Full];
 
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_limit(500, 1.0)
@@ -4496,8 +4881,11 @@ fn build_batched_finish_barrier_table(
 }
 
 /// Concat and sort batches by all the columns to make sure we can compare them with different join
-fn prepare_record_batches_for_cmp(output: Vec<RecordBatch>) -> RecordBatch {
-    let output_batch = arrow::compute::concat_batches(output[0].schema_ref(), &output)
+fn prepare_record_batches_for_cmp(
+    schema: &SchemaRef,
+    output: Vec<RecordBatch>,
+) -> RecordBatch {
+    let output_batch = arrow::compute::concat_batches(schema, &output)
         .expect("failed to concat batches");
 
     // Sort on all columns to make sure we have a deterministic order for the assertion
@@ -4552,7 +4940,7 @@ async fn join_get_stream_and_get_expected(
 
         let batches = common::collect(stream).await?;
 
-        prepare_record_batches_for_cmp(batches)
+        prepare_record_batches_for_cmp(&oracle.schema(), batches)
     };
 
     let join = SortMergeJoinExec::try_new(
@@ -4765,7 +5153,8 @@ async fn test_should_emit_early_when_have_enough_data_to_emit() -> Result<()> {
                 // Just sanity test to make sure we are still producing valid output
                 {
                     let output = [output_batched, output_batches_after_finish].concat();
-                    let actual_prepared = prepare_record_batches_for_cmp(output);
+                    let actual_prepared =
+                        prepare_record_batches_for_cmp(&expected.schema(), output);
 
                     assert_eq!(actual_prepared.columns(), expected.columns());
                 }
@@ -4852,7 +5241,7 @@ async fn consume_stream_until_finish_barrier_reached(
     Ok((output_batched, after_finish_barrier_reached))
 }
 
-/// Exercises the multi-source interleave path in `materialize_right_columns`.
+/// Exercises the multi-source interleave path in `buffered_rows`.
 ///
 /// When the right (buffered) side is split into many small batches with unique
 /// keys, a single `freeze_streamed()` call references multiple `BufferedBatch`es.
@@ -5008,7 +5397,7 @@ async fn join_filtered_with_multiple_buffered_batches() -> Result<()> {
 /// pairs have accumulated -- which happens mid-scan when `batch_size` is not a
 /// multiple of the group size. So one `freeze_streamed()` can see chunks whose
 /// `buffered_batch_idx` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
-/// rather than a single ascending run. `materialize_right_columns` maps those
+/// rather than a single ascending run. `buffered_rows` maps those
 /// indices to `interleave` source slots, so it must not assume either.
 ///
 /// 6 one-row buffered batches x 2 streamed rows at `batch_size` 5 produces
@@ -5084,9 +5473,73 @@ async fn join_with_group_spanning_batches_rescanned_per_streamed_row() -> Result
     Ok(())
 }
 
+/// A streamed row is paired with its buffered key group in runs, each ending where its
+/// buffered batch ends or where the output batch fills. The test above uses one-row buffered
+/// batches, so its runs have one row. Here the group of key 1 spans buffered batches of 3, 2
+/// and 1 rows and the batch size is 4, so runs of several rows are cut both ways. Every pair
+/// must come out once, in the order of the buffered rows.
+#[tokio::test]
+async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 1, 2]),
+        ("b1", &vec![0, 0, 0]),
+        ("c1", &vec![10, 11, 20]),
+    );
+    let right = build_table_from_batches(vec![
+        build_table_i32(
+            ("a2", &vec![1, 1, 1]),
+            ("b2", &vec![0, 0, 0]),
+            ("c2", &vec![100, 101, 102]),
+        ),
+        build_table_i32(
+            ("a2", &vec![1, 1]),
+            ("b2", &vec![0, 0]),
+            ("c2", &vec![103, 104]),
+        ),
+        build_table_i32(
+            ("a2", &vec![1, 2]),
+            ("b2", &vec![0, 0]),
+            ("c2", &vec![105, 200]),
+        ),
+    ]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(4)),
+    );
+    let stream = join(left, right, on, Inner)?.execute(0, task_ctx)?;
+    let batches = common::collect(stream).await?;
+
+    assert!(batches.iter().all(|batch| batch.num_rows() <= 4));
+    // The output order is important as SMJ preserves sortedness
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +----+----+----+----+----+-----+
+    | a1 | b1 | c1 | a2 | b2 | c2  |
+    +----+----+----+----+----+-----+
+    | 1  | 0  | 10 | 1  | 0  | 100 |
+    | 1  | 0  | 10 | 1  | 0  | 101 |
+    | 1  | 0  | 10 | 1  | 0  | 102 |
+    | 1  | 0  | 10 | 1  | 0  | 103 |
+    | 1  | 0  | 10 | 1  | 0  | 104 |
+    | 1  | 0  | 10 | 1  | 0  | 105 |
+    | 1  | 0  | 11 | 1  | 0  | 100 |
+    | 1  | 0  | 11 | 1  | 0  | 101 |
+    | 1  | 0  | 11 | 1  | 0  | 102 |
+    | 1  | 0  | 11 | 1  | 0  | 103 |
+    | 1  | 0  | 11 | 1  | 0  | 104 |
+    | 1  | 0  | 11 | 1  | 0  | 105 |
+    | 2  | 0  | 20 | 2  | 0  | 200 |
+    +----+----+----+----+----+-----+
+    ");
+    Ok(())
+}
+
 /// A wrapped multi-source freeze that also carries a null buffered index.
 ///
-/// `materialize_right_columns` has two independent offsets in play on the
+/// `buffered_rows` has two independent offsets in play on the
 /// interleave path: `batch_idx - min_batch_idx` addresses the source table,
 /// and `+ source_offset` shifts past the null sentinel that occupies
 /// `interleave` slot 0. Only their combination is interesting, and the two
@@ -5180,32 +5633,111 @@ async fn join_float_key_batch_boundaries(
     #[values(false, true)] descending: bool,
     #[values(1, 2)] input_batch_size: usize,
 ) -> Result<()> {
-    let input = |unmatched_key| -> Result<Arc<dyn ExecutionPlan>> {
-        let mut keys = vec![
+    let keys = |unmatched_key| {
+        arrow::compute::cast(
+            &arrow::array::Float64Array::from(vec![
+                None,
+                Some(f64::NEG_INFINITY),
+                Some(-0.0),
+                Some(0.0),
+                Some(unmatched_key),
+                Some(f64::INFINITY),
+                Some(f64::NAN),
+                Some(f64::NAN),
+                Some(f64::NAN),
+            ]),
+            &key_type,
+        )
+    };
+    assert_key_batch_boundaries(
+        keys(1.0)?,
+        keys(2.0)?,
+        join_type,
+        null_equality,
+        descending,
+        input_batch_size,
+    )
+    .await
+}
+
+// Key types `compare_join_arrays` did not support (#26003) must also compare
+// across batches.
+#[rstest::rstest]
+#[tokio::test]
+async fn join_key_type_batch_boundaries(
+    #[values(
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        DataType::Decimal256(40, 2),
+        DataType::Time32(arrow::datatypes::TimeUnit::Second),
+        DataType::Time64(arrow::datatypes::TimeUnit::Nanosecond)
+    )]
+    key_type: DataType,
+    #[values(LeftMark, RightMark, LeftSemi, RightSemi, LeftAnti, RightAnti)]
+    join_type: JoinType,
+    #[values(NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull)]
+    null_equality: NullEquality,
+    #[values(false, true)] descending: bool,
+    #[values(1, 2)] input_batch_size: usize,
+) -> Result<()> {
+    // Single-digit keys so Utf8 dictionary values sort like the integers.
+    let keys = |unmatched_key| -> Result<ArrayRef> {
+        let keys = arrow::array::Int64Array::from(vec![
             None,
-            Some(f64::NEG_INFINITY),
-            Some(-0.0),
-            Some(0.0),
+            Some(1),
+            Some(2),
+            Some(3),
             Some(unmatched_key),
-            Some(f64::INFINITY),
-            Some(f64::NAN),
-            Some(f64::NAN),
-            Some(f64::NAN),
-        ];
+            Some(6),
+            Some(7),
+            Some(7),
+            Some(7),
+        ]);
+        // Int64 cannot be cast to Time32 directly.
+        let keys = match key_type {
+            DataType::Time32(_) => arrow::compute::cast(&keys, &DataType::Int32)?,
+            _ => Arc::new(keys),
+        };
+        Ok(arrow::compute::cast(&keys, &key_type)?)
+    };
+    assert_key_batch_boundaries(
+        keys(4)?,
+        keys(5)?,
+        join_type,
+        null_equality,
+        descending,
+        input_batch_size,
+    )
+    .await
+}
+
+/// Joins two inputs of nine ascending keys split into `input_batch_size`-row
+/// batches. Row 0 must be null, row 4 must differ between the sides, and all
+/// remaining rows must match.
+async fn assert_key_batch_boundaries(
+    left_keys: ArrayRef,
+    right_keys: ArrayRef,
+    join_type: JoinType,
+    null_equality: NullEquality,
+    descending: bool,
+    input_batch_size: usize,
+) -> Result<()> {
+    let key_type = left_keys.data_type().clone();
+    let input = |mut keys: ArrayRef| -> Result<Arc<dyn ExecutionPlan>> {
         let mut ids: Vec<i32> = (0..keys.len() as i32).collect();
         if descending {
-            keys.reverse();
             ids.reverse();
+            keys = arrow::compute::take(
+                &keys,
+                &arrow::array::UInt32Array::from_iter_values(
+                    (0..keys.len() as u32).rev(),
+                ),
+                None,
+            )?;
         }
         let batch = RecordBatch::try_from_iter(vec![
-            (
-                "id",
-                Arc::new(Int32Array::from(ids)) as arrow::array::ArrayRef,
-            ),
-            (
-                "key",
-                arrow::compute::cast(&arrow::array::Float64Array::from(keys), &key_type)?,
-            ),
+            ("id", Arc::new(Int32Array::from(ids)) as ArrayRef),
+            ("key", keys),
         ])?;
         Ok(build_table_from_batches(
             (0..batch.num_rows())
@@ -5221,8 +5753,8 @@ async fn join_float_key_batch_boundaries(
         Arc::new(Column::new("key", 1)),
     )];
     let (_, output) = join_collect_with_options(
-        input(1.0)?,
-        input(2.0)?,
+        input(left_keys)?,
+        input(right_keys)?,
         on,
         join_type,
         vec![SortOptions {
@@ -5431,6 +5963,7 @@ async fn bitwise_emits_completed_batches_before_pending_outer(
         Arc::clone(&schema),
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
+        None,
         outer,
         inner,
         vec![Arc::new(Column::new("key", 1))],
@@ -5530,6 +6063,7 @@ fn join_time_test_join(
         outer_schema,
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
+        None,
         outer,
         inner,
         vec![Arc::new(Column::new("b1", 1)) as PhysicalExprRef],
@@ -5716,6 +6250,8 @@ fn materializing_join_time_test_join(
         test_stream_resources(buffered.schema(), &metrics);
     let stream = MaterializingSortMergeJoinStream::try_new(
         out_schema,
+        (0..streamed.schema().fields().len()).collect(),
+        (0..buffered.schema().fields().len()).collect(),
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
         streamed,
@@ -5915,6 +6451,7 @@ async fn filter_buffer_pending_loses_inner_rows() -> Result<()> {
         left_schema, // output schema = outer schema for semi
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
+        None,
         outer,
         inner,
         on_outer,
@@ -6009,6 +6546,7 @@ async fn no_filter_boundary_pending_loses_outer_rows() -> Result<()> {
         left_schema,
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
+        None,
         outer,
         inner,
         on_outer,
@@ -6100,6 +6638,7 @@ async fn no_filter_boundary_pending_with_unmatched_prefix() -> Result<()> {
             Arc::clone(&left_schema),
             vec![SortOptions::default()],
             NullEquality::NullEqualsNothing,
+            None,
             outer,
             inner,
             on_outer.clone(),
@@ -6220,6 +6759,7 @@ async fn filtered_boundary_pending_outer_rows() -> Result<()> {
         left_schema,
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
+        None,
         outer,
         inner,
         on_outer,
@@ -6965,6 +7505,7 @@ async fn spill_filtered_boundary_loses_outer_rows() -> Result<()> {
             Arc::clone(&left_schema),
             vec![SortOptions::default()],
             NullEquality::NullEqualsNothing,
+            None,
             outer,
             inner,
             on_outer.clone(),
@@ -7121,7 +7662,7 @@ async fn spill_read_back_memory_accounting() -> Result<()> {
 /// Verifies spill read-back memory tracking for the single-source path.
 ///
 /// When only ONE buffered batch exists for a key group and it's spilled,
-/// `fetch_right_columns_by_idxs` reads it back. A scoped `MemoryReservation`
+/// `buffered_rows` reads it back. A scoped `MemoryReservation`
 /// (via `new_empty()`) tracks the transient memory and releases it on drop.
 #[tokio::test]
 async fn spill_read_back_single_source() -> Result<()> {
@@ -7858,5 +8399,317 @@ async fn left_join_with_partial_filter_preserves_streamed_order() -> Result<()> 
         "LEFT JOIN output must stay ordered on the streamed side, \
          with every surviving match present exactly once"
     );
+    Ok(())
+}
+
+// ============================================================================
+// Early filtering of Inner joins
+// ============================================================================
+
+/// Rows for the early-filtering tests, sorted by the key column `names[0]`: key
+/// `k` of `0..keys` has `rows_per_key(k)` rows. `names[1]` is the row number and
+/// `names[2]` a pseudo-random value in `0..1000` that is NULL in every 37th row.
+/// The rows are split into batches of `rows_per_batch`.
+fn early_filtering_batches(
+    names: [&str; 3],
+    keys: i32,
+    rows_per_key: impl Fn(i32) -> usize,
+    seed: u64,
+    rows_per_batch: usize,
+) -> (Vec<RecordBatch>, SchemaRef) {
+    let mut key_values = vec![];
+    let mut row_numbers = vec![];
+    let mut values = vec![];
+    let mut state = seed;
+    for key in 0..keys {
+        for _ in 0..rows_per_key(key) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let row = key_values.len() as i32;
+            key_values.push(key);
+            row_numbers.push(row);
+            values.push((row % 37 != 0).then_some(((state >> 33) % 1000) as i32));
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(names[0], DataType::Int32, false),
+        Field::new(names[1], DataType::Int32, false),
+        Field::new(names[2], DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(key_values)),
+            Arc::new(Int32Array::from(row_numbers)),
+            Arc::new(Int32Array::from(values)),
+        ],
+    )
+    .unwrap();
+    let batches = (0..batch.num_rows())
+        .step_by(rows_per_batch)
+        .map(|offset| batch.slice(offset, rows_per_batch.min(batch.num_rows() - offset)))
+        .collect();
+    (batches, schema)
+}
+
+/// Inputs for the early-filtering tests. Every third key has a group of 600
+/// buffered rows, which the 250-row buffered batches split, so that a freeze
+/// gathers its pairs from several buffered batches. The other keys have groups of
+/// one or two buffered rows. Keys repeat up to four times on the streamed side.
+/// Only the left side has keys 40 to 43, which follow the right side's last key,
+/// and only the right side has every seventh key from 3, so that outer joins also
+/// emit rows without a match.
+fn early_filtering_inputs()
+-> ((Vec<RecordBatch>, SchemaRef), (Vec<RecordBatch>, SchemaRef)) {
+    let left = early_filtering_batches(
+        ["a1", "b1", "c1"],
+        44,
+        |k| if k % 7 == 3 { 0 } else { 1 + (k % 4) as usize },
+        1,
+        7,
+    );
+    let right = early_filtering_batches(
+        ["a2", "b2", "c2"],
+        40,
+        |k| if k % 3 == 0 { 600 } else { (k % 3) as usize },
+        2,
+        250,
+    );
+    (left, right)
+}
+
+/// A join with an embedded projection materializes only the columns that the
+/// projection keeps. It must return the same rows, in the same order, as the
+/// join without it followed by the projection, for every join type that
+/// materializes pairs, with and without a filter, and for projections that
+/// reorder the columns, repeat one, drop the filter's columns, or keep none.
+#[tokio::test]
+async fn join_with_projection_matches_projected_join() -> Result<()> {
+    let ((left_batches, left_schema), (right_batches, right_schema)) =
+        early_filtering_inputs();
+    let on = early_filtering_on(&left_schema, &right_schema)?;
+    let filters = [
+        None,
+        Some(interleaved_early_filter(&left_schema, &right_schema)),
+    ];
+    // Columns of the join schema `a1, b1, c1, a2, b2, c2`
+    let projections: [&[usize]; 4] = [&[5, 1], &[2, 2, 4], &[0, 3], &[]];
+    for join_type in [Inner, Left, Right, Full] {
+        for filter in &filters {
+            let join = SortMergeJoinExec::try_new(
+                build_table_from_batches(left_batches.clone()),
+                build_table_from_batches(right_batches.clone()),
+                on.clone(),
+                filter.clone(),
+                join_type,
+                vec![SortOptions::default()],
+                NullEquality::NullEqualsNothing,
+            )?;
+            for batch_size in [7, 8192] {
+                let task_ctx = Arc::new(TaskContext::default().with_session_config(
+                    SessionConfig::new().with_batch_size(batch_size),
+                ));
+                let unprojected =
+                    common::collect(join.execute(0, Arc::clone(&task_ctx))?).await?;
+                let unprojected =
+                    arrow::compute::concat_batches(&join.schema(), &unprojected)?;
+                assert_eq!(
+                    [0, 3].map(|c| unprojected.column(c).null_count() > 0),
+                    [
+                        matches!(join_type, Right | Full),
+                        matches!(join_type, Left | Full)
+                    ],
+                    "which sides of the {join_type} join emit rows without a match"
+                );
+                for projection in projections {
+                    let projected = join.with_projection(Some(projection.to_vec()))?;
+                    let output =
+                        common::collect(projected.execute(0, Arc::clone(&task_ctx))?)
+                            .await?;
+                    assert_eq!(
+                        arrow::compute::concat_batches(&projected.schema(), &output)?,
+                        unprojected.project(projection)?,
+                        "{join_type} join, filter {filter:?}, projection {projection:?}, \
+                         batch_size {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A filter whose intermediate columns are the named columns of the two inputs,
+/// in order. Each name belongs to one of the schemas.
+fn early_filter(
+    expression: PhysicalExprRef,
+    names: &[&str],
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> JoinFilter {
+    let (column_indices, fields): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|&name| {
+            let (side, (index, field)) = match left_schema.column_with_name(name) {
+                Some(column) => (JoinSide::Left, column),
+                None => (
+                    JoinSide::Right,
+                    right_schema.column_with_name(name).unwrap(),
+                ),
+            };
+            (ColumnIndex { index, side }, field.clone())
+        })
+        .unzip();
+    JoinFilter::new(expression, column_indices, Arc::new(Schema::new(fields)))
+}
+
+/// The filter `c2 > c1 AND b1 % 2 = b2 % 2`, whose intermediate columns are in
+/// the order `c2, c1, b1, b2`, so that they alternate between the join sides.
+fn interleaved_early_filter(left_schema: &Schema, right_schema: &Schema) -> JoinFilter {
+    let parity = |name: &str, index: usize| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new(name, index)),
+            Operator::Modulo,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+        ))
+    };
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c2", 0)),
+            Operator::Gt,
+            Arc::new(Column::new("c1", 1)),
+        )),
+        Operator::And,
+        Arc::new(BinaryExpr::new(
+            parity("b1", 2),
+            Operator::Eq,
+            parity("b2", 3),
+        )),
+    ));
+    early_filter(
+        expression,
+        &["c2", "c1", "b1", "b2"],
+        left_schema,
+        right_schema,
+    )
+}
+
+/// The filter `a2 = a1 AND (c2 <> c1 OR b2 < b1)`, with its intermediate columns
+/// in the order `b2, b1, c2, c1, a2, a1`. The join keys are always equal, so it
+/// rejects only the few pairs with a NULL or equal `c` and keeps most pairs. It
+/// reads all six output columns, so the join materializes whole batches and
+/// filters them (see `filter_first`).
+fn high_pass_early_filter(left_schema: &Schema, right_schema: &Schema) -> JoinFilter {
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a2", 4)),
+            Operator::Eq,
+            Arc::new(Column::new("a1", 5)),
+        )),
+        Operator::And,
+        Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c2", 2)),
+                Operator::NotEq,
+                Arc::new(Column::new("c1", 3)),
+            )),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b2", 0)),
+                Operator::Lt,
+                Arc::new(Column::new("b1", 1)),
+            )),
+        )),
+    ));
+    early_filter(
+        expression,
+        &["b2", "b1", "c2", "c1", "a2", "a1"],
+        left_schema,
+        right_schema,
+    )
+}
+
+/// A filter that reads no columns and always evaluates to `value`.
+fn column_free_early_filter(value: bool) -> JoinFilter {
+    JoinFilter::new(
+        Arc::new(Literal::new(ScalarValue::Boolean(Some(value)))),
+        vec![],
+        Arc::new(Schema::empty()),
+    )
+}
+
+fn early_filtering_on(left_schema: &Schema, right_schema: &Schema) -> Result<JoinOn> {
+    Ok(vec![(
+        Arc::new(Column::new_with_schema("a1", left_schema)?) as _,
+        Arc::new(Column::new_with_schema("a2", right_schema)?) as _,
+    )])
+}
+
+/// Asserts that the pairs of `batches` ascend on `(b1, b2)`, the row numbers of
+/// the two inputs: an Inner join keeps the streamed order, and the buffered order
+/// within each streamed row.
+fn assert_streamed_order(batches: &[RecordBatch]) {
+    let column = |b: &RecordBatch, i: usize| {
+        b.column(i)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    };
+    let pairs: Vec<(i32, i32)> = batches
+        .iter()
+        .flat_map(|b| column(b, 1).into_iter().zip(column(b, 4)))
+        .collect();
+    assert!(
+        pairs.is_sorted(),
+        "Inner join output must keep the order of both inputs"
+    );
+}
+
+/// An Inner join with a filter filters the pairs of each freeze before it
+/// materializes them. It must keep the same pairs as a hash join whatever the
+/// batch size, which decides where a freeze cuts a group, and whatever the order
+/// of the filter's columns. The pseudo-random values pass `c2 > c1` for about
+/// half of the pairs, and their NULLs pass for none. Freezes that materialize
+/// whole batches are covered by the high-pass filter and by the single pairs of
+/// `batch_size` 1, whose indices form ranges. A filter that reads no columns must
+/// still run for every pair.
+#[tokio::test]
+async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
+    let ((left_batches, left_schema), (right_batches, right_schema)) =
+        early_filtering_inputs();
+    let on = early_filtering_on(&left_schema, &right_schema)?;
+    // Each filter with whether it keeps any pair of these inputs.
+    let filters = [
+        (interleaved_early_filter(&left_schema, &right_schema), true),
+        (high_pass_early_filter(&left_schema, &right_schema), true),
+        (column_free_early_filter(true), true),
+        (column_free_early_filter(false), false),
+    ];
+    for (filter, keeps_pairs) in filters {
+        for batch_size in [1, 7, 300, 8192] {
+            let (stream, expected) = join_get_stream_and_get_expected(
+                build_table_from_batches(left_batches.clone()),
+                build_table_from_batches(right_batches.clone()),
+                build_table_from_batches(left_batches.clone()),
+                build_table_from_batches(right_batches.clone()),
+                on.clone(),
+                Inner,
+                Some(filter.clone()),
+                batch_size,
+            )
+            .await?;
+            let output = common::collect(stream).await?;
+            assert_eq!(expected.num_rows() > 0, keeps_pairs, "filter {filter}");
+            assert_streamed_order(&output);
+            assert_eq!(
+                prepare_record_batches_for_cmp(&expected.schema(), output),
+                expected,
+                "filter {filter} with batch_size {batch_size}"
+            );
+        }
+    }
     Ok(())
 }

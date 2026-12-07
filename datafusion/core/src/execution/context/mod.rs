@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SessionContext`] API for registering data sources and executing queries
 
@@ -319,9 +306,9 @@ impl SessionContext {
             let cat = self
                 .catalog(cat_name.as_str())
                 .ok_or_else(|| internal_datafusion_err!("Catalog not found!"))?;
-            for schema_name in cat.schema_names() {
+            for schema_name in cat.schema_names()? {
                 let schema = cat
-                    .schema(schema_name.as_str())
+                    .schema(schema_name.as_str())?
                     .ok_or_else(|| internal_datafusion_err!("Schema not found!"))?;
                 let lister = schema.downcast_ref::<ListingSchemaProvider>();
                 if let Some(lister) = lister {
@@ -1028,7 +1015,7 @@ impl SessionContext {
             }
             _ => return exec_err!("Unable to parse catalog from {schema_name}"),
         };
-        let schema = catalog.schema(schema_name);
+        let schema = catalog.schema(schema_name)?;
 
         match (if_not_exists, schema) {
             (true, Some(_)) => self.return_empty_dataframe(),
@@ -1110,13 +1097,13 @@ impl SessionContext {
         let DropTable {
             name, if_exists, ..
         } = cmd;
-        let result = self
+        let dropped = self
             .find_and_deregister(name.clone(), TableType::Base)
-            .await;
-        match (result, if_exists) {
-            (Ok(true), _) => self.return_empty_dataframe(),
-            (_, true) => self.return_empty_dataframe(),
-            (_, _) => exec_err!("Table '{name}' doesn't exist."),
+            .await?;
+        if dropped || if_exists {
+            self.return_empty_dataframe()
+        } else {
+            exec_err!("Table '{name}' doesn't exist.")
         }
     }
 
@@ -1124,13 +1111,13 @@ impl SessionContext {
         let DropView {
             name, if_exists, ..
         } = cmd;
-        let result = self
+        let dropped = self
             .find_and_deregister(name.clone(), TableType::View)
-            .await;
-        match (result, if_exists) {
-            (Ok(true), _) => self.return_empty_dataframe(),
-            (_, true) => self.return_empty_dataframe(),
-            (_, _) => exec_err!("View '{name}' doesn't exist."),
+            .await?;
+        if dropped || if_exists {
+            self.return_empty_dataframe()
+        } else {
+            exec_err!("View '{name}' doesn't exist.")
         }
     }
 
@@ -1536,10 +1523,10 @@ impl SessionContext {
         let maybe_schema = {
             let state = self.state.read();
             let resolved = state.resolve_table_ref(table_ref.clone());
-            state
-                .catalog_list()
-                .catalog(&resolved.catalog)
-                .and_then(|c| c.schema(&resolved.schema))
+            match state.catalog_list().catalog(&resolved.catalog) {
+                Some(catalog) => catalog.schema(&resolved.schema)?,
+                None => None,
+            }
         };
 
         if let Some(schema) = maybe_schema
@@ -2056,11 +2043,10 @@ impl SessionContext {
         let table_ref: TableReference = table_ref.into();
         let table = table_ref.table();
         let table_ref = table_ref.clone();
-        Ok(self
-            .state
+        self.state
             .read()
             .schema_for_ref(table_ref)?
-            .table_exist(table))
+            .table_exist(table)
     }
 
     /// Retrieves a [`DataFrame`] representing a table previously
@@ -2358,6 +2344,8 @@ pub struct SQLOptions {
     allow_ddl: bool,
     /// See [`Self::with_allow_dml`]
     allow_dml: bool,
+    /// See [`Self::with_allow_copy`]
+    allow_copy: bool,
     /// See [`Self::with_allow_statements`]
     allow_statements: bool,
 }
@@ -2367,6 +2355,7 @@ impl Default for SQLOptions {
         Self {
             allow_ddl: true,
             allow_dml: true,
+            allow_copy: true,
             allow_statements: true,
         }
     }
@@ -2387,6 +2376,15 @@ impl SQLOptions {
     /// Should DML data modification commands (e.g. `INSERT` and `COPY`) be run? Defaults to `true`
     pub fn with_allow_dml(mut self, allow: bool) -> Self {
         self.allow_dml = allow;
+        self
+    }
+
+    /// Should `COPY` commands be run? Defaults to `true`.
+    ///
+    /// `COPY` commands are also disabled when DML is disabled with
+    /// [`Self::with_allow_dml`].
+    pub fn with_allow_copy(mut self, allow: bool) -> Self {
+        self.allow_copy = allow;
         self
     }
 
@@ -2423,6 +2421,9 @@ impl<'n> TreeNodeVisitor<'n> for BadPlanVisitor<'_> {
             }
             LogicalPlan::Dml(dml) if !self.options.allow_dml => {
                 plan_err!("DML not supported: {}", dml.op)
+            }
+            LogicalPlan::Copy(_) if !self.options.allow_copy => {
+                plan_err!("COPY not supported")
             }
             LogicalPlan::Copy(_) if !self.options.allow_dml => {
                 plan_err!("DML not supported: COPY")
@@ -2844,7 +2845,9 @@ mod tests {
     async fn sql_create_catalog() -> Result<()> {
         // the information schema used to introduce cyclic Arcs
         let ctx = SessionContext::new_with_config(
-            SessionConfig::new().with_information_schema(true),
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_partition_information_schema(true),
         );
 
         // Create catalog
@@ -2860,7 +2863,7 @@ mod tests {
             .await?;
 
         // Check table exists in schema
-        let results = ctx.sql("SELECT * FROM information_schema.tables WHERE table_catalog='test' AND table_schema='abc' AND table_name = 'y'").await.unwrap().collect().await.unwrap();
+        let results = ctx.sql("SELECT * FROM test.information_schema.tables WHERE table_catalog='test' AND table_schema='abc' AND table_name = 'y'").await.unwrap().collect().await.unwrap();
 
         assert_eq!(results[0].num_rows(), 1);
         Ok(())

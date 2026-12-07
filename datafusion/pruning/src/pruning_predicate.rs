@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`PruningPredicate`] to apply filter [`Expr`] to prune "containers"
 //! based on statistics (e.g. Parquet Row Groups)
@@ -546,12 +533,15 @@ impl<'a> PruningPredicateBuilder<'a> {
         // build predicate expression once
         let mut required_columns = RequiredColumns::new();
         let mut properties = PruningExpressionProperties::default();
+        let ctx = PredicateBuildContext {
+            schema: &file_schema,
+            unhandled_hook: &unhandled_hook,
+            max_in_list_size: self.max_in_list_size,
+        };
         let predicate_expr = build_predicate_expression(
             &predicate,
-            &file_schema,
+            &ctx,
             &mut required_columns,
-            &unhandled_hook,
-            self.max_in_list_size,
             &mut properties,
         );
         let predicate_schema = required_columns.schema();
@@ -569,6 +559,49 @@ impl<'a> PruningPredicateBuilder<'a> {
             max_in_list_size: self.max_in_list_size,
             can_be_inverted_for_full_match: !properties.has_filter_semantics_only,
         })
+    }
+
+    /// Builds the predicate that proves that every row of a container passes
+    /// `predicate`. If the result prunes a container, every row of the
+    /// container passes `predicate`.
+    ///
+    /// Returns `Ok(None)` if no inverse can prove a full match, see
+    /// [`PruningPredicate::can_be_inverted_for_full_match`].
+    ///
+    /// A row passes a filter only if the filter is TRUE. So the result must
+    /// keep a container that can hold a row for which `predicate` is FALSE
+    /// or NULL:
+    ///
+    /// ```text
+    /// rewrite(NOT predicate) OR x_null_count > 0 OR y_null_count > 0 ...
+    ///  \___________________/    \________________________________/
+    ///   a row can be FALSE         a row can be NULL: one term for each
+    ///                              nullable column `x`, `y` that
+    ///                              `rewrite(NOT predicate)` reads
+    /// ```
+    ///
+    /// A column that the rewrite does not read needs no term. The rewrite
+    /// replaces a comparison that it cannot use with `true`. So it prunes a
+    /// container only if the comparisons that it reads are FALSE on their own,
+    /// and `FALSE AND x` is FALSE for every `x`, also for NULL.
+    pub fn try_build_inverse(
+        self,
+        predicate: Arc<dyn PhysicalExpr>,
+    ) -> Result<Option<PruningPredicate>> {
+        let file_schema = self.file_schema.clone().ok_or_else(|| {
+            _internal_datafusion_err!(
+                "PruningPredicateBuilder requires a file schema (call `with_file_schema`)"
+            )
+        })?;
+        let inverted: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::NotExpr::new(predicate));
+        let inverted = PhysicalExprSimplifier::new(&file_schema).simplify(inverted)?;
+        let mut inverse = self.try_build(inverted)?;
+        if !inverse.can_be_inverted_for_full_match {
+            return Ok(None);
+        }
+        inverse.keep_containers_with_nulls()?;
+        Ok(Some(inverse))
     }
 }
 
@@ -751,6 +784,46 @@ impl PruningPredicate {
         self.can_be_inverted_for_full_match
     }
 
+    /// Changes this predicate to keep every container that can hold a NULL in
+    /// a column that the predicate reads.
+    fn keep_containers_with_nulls(&mut self) -> Result<()> {
+        let mut columns: Vec<phys_expr::Column> = vec![];
+        for (column, _, _) in self.required_columns.iter() {
+            if !columns.contains(column) {
+                columns.push(column.clone());
+            }
+        }
+        for column in columns {
+            let field = self.schema.field_with_name(column.name())?;
+            if !field.is_nullable() {
+                continue;
+            }
+            let null_count_field = Field::new(field.name(), DataType::UInt64, true);
+            let column_expr = Arc::new(column.clone()) as _;
+            let null_count = self.required_columns.null_count_column_expr(
+                &column,
+                &column_expr,
+                &null_count_field,
+            )?;
+            // A missing null count makes this term NULL, which keeps the
+            // container.
+            let has_nulls = Arc::new(phys_expr::BinaryExpr::new(
+                null_count,
+                Operator::Gt,
+                Arc::new(phys_expr::Literal::new(ScalarValue::UInt64(Some(0)))),
+            ));
+            self.predicate_expr = Arc::new(phys_expr::BinaryExpr::new(
+                Arc::clone(&self.predicate_expr),
+                Operator::Or,
+                has_nulls,
+            ));
+        }
+        // A literal guarantee prunes a container on its own, before the
+        // null count terms can keep it.
+        self.literal_guarantees.clear();
+        Ok(())
+    }
+
     pub fn required_columns(&self) -> &RequiredColumns {
         &self.required_columns
     }
@@ -877,6 +950,14 @@ impl RequiredColumns {
         Self::default()
     }
 
+    /// Returns the column of each statistic that the predicate requires, in order.
+    ///
+    /// A column appears once for each of its statistics. For example, if the
+    /// predicate requires the min and the max of `a`, `a` appears twice.
+    pub fn columns(&self) -> impl Iterator<Item = &phys_expr::Column> {
+        self.columns.iter().map(|(column, _, _)| column)
+    }
+
     /// Returns Some(column) if this is a single column predicate.
     ///
     /// Returns None if this is a multi-column predicate.
@@ -885,6 +966,10 @@ impl RequiredColumns {
     /// * `a > 5 OR a < 10` returns `Some(a)`
     /// * `a > 5 OR b < 10` returns `None`
     /// * `true` returns None
+    #[deprecated(
+        since = "57.0.0",
+        note = "use `RequiredColumns::columns` and compare the columns instead"
+    )]
     pub fn single_column(&self) -> Option<&phys_expr::Column> {
         if self.columns.windows(2).all(|w| {
             // check if all columns are the same (ignoring statistics and field)
@@ -1344,10 +1429,10 @@ fn is_compare_op(op: Operator) -> bool {
     )
 }
 
-// The pruning logic is based on the comparing the min/max bounds.
-// Must make sure the two type has order.
-// For example, casts from string to numbers is not correct.
-// Because the "13" is less than "3" with UTF8 comparison order.
+// Pruning casts the container's min/max statistics and compares them with the
+// literal, which is only sound when the cast keeps the order of the values,
+// e.g. not for strings to numbers ("13" < "3") or timestamps to time of day
+// (wraps at midnight). Ask the same rule that sort elimination uses.
 fn verify_support_type_for_prune(from_type: &DataType, to_type: &DataType) -> Result<()> {
     // Dictionary casts are always supported as long as the value types are supported
     let from_type = match from_type {
@@ -1362,10 +1447,7 @@ fn verify_support_type_for_prune(from_type: &DataType, to_type: &DataType) -> Re
         }
         _ => to_type,
     };
-    // If both types are strings or both are not strings (number, timestamp, etc)
-    // then we can compare them.
-    // PruningPredicate does not support casting of strings to numbers and such.
-    if from_type.is_string() == to_type.is_string() {
+    if phys_expr::is_order_preserving_cast(from_type, to_type) {
         Ok(())
     } else {
         plan_err!(
@@ -1754,15 +1836,26 @@ impl PredicateRewriter {
     ) -> Arc<dyn PhysicalExpr> {
         let mut required_columns = RequiredColumns::new();
         let mut properties = PruningExpressionProperties::default();
-        build_predicate_expression(
-            expr,
-            &Arc::new(schema.clone()),
-            &mut required_columns,
-            &self.unhandled_hook,
-            self.max_in_list_size,
-            &mut properties,
-        )
+        let schema = Arc::new(schema.clone());
+        let ctx = PredicateBuildContext {
+            schema: &schema,
+            unhandled_hook: &self.unhandled_hook,
+            max_in_list_size: self.max_in_list_size,
+        };
+        build_predicate_expression(expr, &ctx, &mut required_columns, &mut properties)
     }
+}
+
+/// The settings that do not change while [`build_predicate_expression`]
+/// rewrites one predicate.
+#[derive(Clone, Copy)]
+struct PredicateBuildContext<'a> {
+    /// The schema of the predicate
+    schema: &'a SchemaRef,
+    /// Rewrites the predicates that pruning cannot use
+    unhandled_hook: &'a Arc<dyn UnhandledPredicateHook>,
+    /// The largest `IN (...)` list that pruning uses
+    max_in_list_size: usize,
 }
 
 /// Translate logical filter expression into pruning predicate
@@ -1779,12 +1872,15 @@ impl PredicateRewriter {
 /// checks. Longer lists fall back to `unhandled_hook`.
 fn build_predicate_expression(
     expr: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
+    ctx: &PredicateBuildContext,
     required_columns: &mut RequiredColumns,
-    unhandled_hook: &Arc<dyn UnhandledPredicateHook>,
-    max_in_list_size: usize,
     properties: &mut PruningExpressionProperties,
 ) -> Arc<dyn PhysicalExpr> {
+    let PredicateBuildContext {
+        schema,
+        unhandled_hook,
+        max_in_list_size,
+    } = *ctx;
     if is_always_false(expr) {
         // Shouldn't return `unhandled_hook.handle(expr)`
         // Because it will transfer false to true.
@@ -1854,10 +1950,8 @@ fn build_predicate_expression(
                 .unwrap();
             return build_predicate_expression(
                 &change_expr,
-                schema,
+                ctx,
                 required_columns,
-                unhandled_hook,
-                max_in_list_size,
                 properties,
             );
         } else {
@@ -1889,14 +1983,7 @@ fn build_predicate_expression(
             .map(|(_, then)| then)
             .chain(case.else_expr())
             .map(|branch| {
-                build_predicate_expression(
-                    branch,
-                    schema,
-                    required_columns,
-                    unhandled_hook,
-                    max_in_list_size,
-                    properties,
-                )
+                build_predicate_expression(branch, ctx, required_columns, properties)
             })
             .reduce(|acc, branch| {
                 Arc::new(phys_expr::BinaryExpr::new(acc, Operator::Or, branch)) as _
@@ -1932,22 +2019,10 @@ fn build_predicate_expression(
     };
 
     if op == Operator::And || op == Operator::Or {
-        let left_expr = build_predicate_expression(
-            &left,
-            schema,
-            required_columns,
-            unhandled_hook,
-            max_in_list_size,
-            properties,
-        );
-        let right_expr = build_predicate_expression(
-            &right,
-            schema,
-            required_columns,
-            unhandled_hook,
-            max_in_list_size,
-            properties,
-        );
+        let left_expr =
+            build_predicate_expression(&left, ctx, required_columns, properties);
+        let right_expr =
+            build_predicate_expression(&right, ctx, required_columns, properties);
         // simplify boolean expression if applicable
         let expr = match (&left_expr, op, &right_expr) {
             (left, Operator::And, right)
@@ -2909,6 +2984,91 @@ mod tests {
                 "Duplicate field in required schema: {field:?}. Previous fields:\n{fields:#?}"
             )
         }
+    }
+
+    /// Returns the inverse of the predicate of `expr`, see
+    /// [`PruningPredicateBuilder::try_build_inverse`].
+    fn full_match_inverse(expr: Expr, schema: &SchemaRef) -> PruningPredicate {
+        PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(schema))
+            .try_build_inverse(logical2physical(&expr, schema))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn full_match_inverse_keeps_containers_with_nulls() {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, true)]));
+        let inverse = full_match_inverse(col("i").gt(lit(5)), &schema);
+        assert_eq!(
+            inverse.predicate_expr().to_string(),
+            "i_null_count@1 != row_count@2 AND i_min@0 <= 5 OR i_null_count@1 > 0"
+        );
+        // `false` means that every row of the container passes `i > 5`.
+        let statistics = TestStatistics::new().with(
+            "i",
+            ContainerStats::new_i32(
+                vec![Some(6), Some(6), Some(6), Some(1)], // min
+                vec![Some(9), Some(9), Some(9), Some(9)], // max
+            )
+            // Container 1 has a NULL row. Container 2 has no null count.
+            .with_null_counts(vec![Some(0), Some(1), None, Some(0)])
+            .with_row_counts(vec![Some(4); 4]),
+        );
+        assert_eq!(
+            inverse.prune(&statistics).unwrap(),
+            [false, true, true, true]
+        );
+    }
+
+    #[test]
+    fn full_match_inverse_has_no_null_term_for_a_non_nullable_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let inverse = full_match_inverse(col("i").gt(lit(5)), &schema);
+        assert_eq!(
+            inverse.predicate_expr().to_string(),
+            "i_null_count@1 != row_count@2 AND i_min@0 <= 5"
+        );
+    }
+
+    #[test]
+    fn full_match_inverse_ignores_columns_that_it_does_not_read() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, true),
+            Field::new("j", DataType::Int32, true),
+        ]));
+        // The rewrite cannot use `j + 1 > 3`.
+        let expr = col("i").gt(lit(5)).or((col("j") + lit(1)).gt(lit(3)));
+        let inverse = full_match_inverse(expr, &schema);
+        assert_eq!(
+            inverse.predicate_expr().to_string(),
+            "i_null_count@1 != row_count@2 AND i_min@0 <= 5 OR i_null_count@1 > 0"
+        );
+        // Every `i` is greater than 5, so every row passes the predicate:
+        // `TRUE OR x` is TRUE, also if `j` is NULL.
+        let statistics = TestStatistics::new()
+            .with(
+                "i",
+                ContainerStats::new_i32(vec![Some(6)], vec![Some(9)])
+                    .with_null_counts(vec![Some(0)])
+                    .with_row_counts(vec![Some(4)]),
+            )
+            .with(
+                "j",
+                ContainerStats::new_i32(vec![Some(0)], vec![Some(0)])
+                    .with_null_counts(vec![Some(2)])
+                    .with_row_counts(vec![Some(4)]),
+            );
+        assert_eq!(inverse.prune(&statistics).unwrap(), [false]);
+    }
+
+    #[test]
+    fn full_match_inverse_has_no_literal_guarantees() {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, true)]));
+        // The inverse is `i = 1`. Its guarantee `i IN (1)` would prune a
+        // container that holds a NULL and no 1, where `i != 1` is NULL.
+        let inverse = full_match_inverse(col("i").not_eq(lit(1)), &schema);
+        assert!(inverse.literal_guarantees().is_empty());
     }
 
     #[test]
@@ -3873,6 +4033,16 @@ mod tests {
             .try_build(expr)
     }
 
+    fn large_in_list_inverse(
+        expr: PhysicalExprRef,
+        schema: SchemaRef,
+    ) -> Result<Option<PruningPredicate>> {
+        PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .with_max_in_list_size(10_000)
+            .try_build_inverse(expr)
+    }
+
     fn assert_per_value_fallback(
         predicate: &PruningPredicate,
         expected_literals: &[ScalarValue],
@@ -4256,6 +4426,26 @@ mod tests {
     }
 
     #[test]
+    fn required_columns_lists_each_statistic_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let expr = col("a").gt(lit(1)).and(col("b").lt(lit(2)));
+        let expr = logical2physical(&expr, &schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(expr)
+            .unwrap();
+        let names: Vec<_> = predicate
+            .required_columns()
+            .columns()
+            .map(|c| c.name())
+            .collect();
+        assert_eq!(names, ["a", "a", "a", "b", "b"]);
+    }
+
+    #[test]
     fn large_string_in_list_prunes_exact_intervals() -> Result<()> {
         let types = [
             DataType::Utf8,
@@ -4334,10 +4524,12 @@ mod tests {
                 assert!(Arc::ptr_eq(predicate.orig_expr(), &expr));
                 assert_eq!(predicate.literal_guarantees().len(), 1);
                 assert_eq!(predicate.literal_guarantees()[0].literals.len(), count);
-                assert_eq!(
-                    predicate.required_columns().single_column().unwrap().name(),
-                    "c1"
-                );
+                let names: HashSet<_> = predicate
+                    .required_columns()
+                    .columns()
+                    .map(|c| c.name())
+                    .collect();
+                assert_eq!(names, HashSet::from(["c1"]));
                 if count > MAX_IN_LIST_SIZE {
                     // The expression and statistics schema do not grow with the domain.
                     assert_eq!(predicate.required_columns.columns.len(), 4);
@@ -4503,6 +4695,14 @@ mod tests {
                     "negated={negated}, limit={limit}"
                 );
                 assert!(predicate.can_be_inverted_for_full_match());
+                assert!(
+                    PruningPredicateBuilder::new()
+                        .with_file_schema(Arc::clone(&schema))
+                        .with_max_in_list_size(limit)
+                        .try_build_inverse(Arc::clone(&expr))?
+                        .is_some(),
+                    "negated={negated}, limit={limit}"
+                );
                 assert_eq!(predicate.max_in_list_size(), limit);
             }
 
@@ -4546,12 +4746,14 @@ mod tests {
         let positive_or = col("c1")
             .in_list(with_null.clone(), false)
             .or(col("c1").eq(lit("middle")));
+        let positive_or = logical2physical(&positive_or, &schema);
         let predicate = large_in_list_pruning_predicate(
-            logical2physical(&positive_or, &schema),
+            Arc::clone(&positive_or),
             Arc::clone(&schema),
         )?;
         assert_eq!(predicate.prune(&or_stats)?, [true, false]);
         assert!(!predicate.can_be_inverted_for_full_match());
+        assert!(large_in_list_inverse(positive_or, Arc::clone(&schema))?.is_none());
 
         for negated in [false, true] {
             let expr = col("c1").in_list(with_null.clone(), negated);
@@ -4562,9 +4764,23 @@ mod tests {
             assert!(is_always_true(default.predicate_expr()), "{expr}");
             assert_eq!(default.prune(&stats)?, [true, true]);
             assert!(default.can_be_inverted_for_full_match());
+            assert!(
+                PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(&schema))
+                    .try_build_inverse(Arc::clone(&physical))?
+                    .is_some(),
+                "{expr}"
+            );
 
-            let raised = large_in_list_pruning_predicate(physical, Arc::clone(&schema))?;
+            let raised = large_in_list_pruning_predicate(
+                Arc::clone(&physical),
+                Arc::clone(&schema),
+            )?;
             assert!(!raised.can_be_inverted_for_full_match());
+            assert!(
+                large_in_list_inverse(physical, Arc::clone(&schema))?.is_none(),
+                "{expr}"
+            );
             if negated {
                 assert!(is_always_false(raised.predicate_expr()), "{expr}");
                 assert_eq!(raised.prune(&stats)?, [false, false]);
@@ -4584,22 +4800,29 @@ mod tests {
             std::iter::repeat_n(lit(ScalarValue::Utf8(None)), 21).collect::<Vec<_>>();
         for negated in [false, true] {
             let expr = col("c1").in_list(all_null.clone(), negated);
+            let physical = logical2physical(&expr, &schema);
             let predicate = large_in_list_pruning_predicate(
-                logical2physical(&expr, &schema),
+                Arc::clone(&physical),
                 Arc::clone(&schema),
             )?;
             assert!(is_always_false(predicate.predicate_expr()), "{expr}");
             assert_eq!(predicate.prune(&stats)?, [false, false]);
             assert!(!predicate.can_be_inverted_for_full_match());
+            assert!(
+                large_in_list_inverse(physical, Arc::clone(&schema))?.is_none(),
+                "{expr}"
+            );
         }
 
         let integer_schema =
             Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, true)]));
         let mut integer_values = (0..21).map(lit).collect::<Vec<_>>();
         integer_values.push(lit(ScalarValue::Int32(None)));
+        let integer_expr =
+            logical2physical(&col("c1").in_list(integer_values, false), &integer_schema);
         let integer_predicate = large_in_list_pruning_predicate(
-            logical2physical(&col("c1").in_list(integer_values, false), &integer_schema),
-            integer_schema,
+            Arc::clone(&integer_expr),
+            Arc::clone(&integer_schema),
         )?;
         assert!(
             integer_predicate
@@ -4608,6 +4831,7 @@ mod tests {
                 .contains("IN_SET_INTERSECTS")
         );
         assert!(!integer_predicate.can_be_inverted_for_full_match());
+        assert!(large_in_list_inverse(integer_expr, integer_schema)?.is_none());
 
         // The compact false predicate has the same filter result as the original
         // NOT IN expression, which returns UNKNOWN for values outside the list.
@@ -4657,9 +4881,13 @@ mod tests {
                 &true,
                 &schema,
             )?;
-            let predicate = large_in_list_pruning_predicate(not_in, Arc::clone(&schema))?;
+            let predicate = large_in_list_pruning_predicate(
+                Arc::clone(&not_in),
+                Arc::clone(&schema),
+            )?;
             assert!(is_always_false(predicate.predicate_expr()));
             assert!(!predicate.can_be_inverted_for_full_match());
+            assert!(large_in_list_inverse(not_in, Arc::clone(&schema))?.is_none());
             assert!(predicate.required_columns.columns.is_empty());
 
             let all_null = phys_expr::in_list(
@@ -4672,9 +4900,13 @@ mod tests {
                 &false,
                 &schema,
             )?;
-            let predicate = large_in_list_pruning_predicate(all_null, schema)?;
+            let predicate = large_in_list_pruning_predicate(
+                Arc::clone(&all_null),
+                Arc::clone(&schema),
+            )?;
             assert!(is_always_false(predicate.predicate_expr()));
             assert!(!predicate.can_be_inverted_for_full_match());
+            assert!(large_in_list_inverse(all_null, schema)?.is_none());
             assert!(predicate.required_columns.columns.is_empty());
         }
         Ok(())
@@ -4949,7 +5181,7 @@ mod tests {
     #[test]
     fn row_group_predicate_cast_int_int() -> Result<()> {
         let schema = Schema::new(vec![Field::new("c1", DataType::Int32, false)]);
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64) <= 1 AND 1 <= CAST(c1_max@1 AS Int64)";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64;N) <= 1 AND 1 <= CAST(c1_max@1 AS Int64;N)";
 
         // test cast(c1 as int64) = 1
         // test column on the left
@@ -4985,9 +5217,59 @@ mod tests {
     }
 
     #[test]
+    fn row_group_predicate_cast_timestamp_to_time() {
+        // A timezone shifts where the day boundary falls but does not remove
+        // it, so a timezone-aware timestamp is just as unsafe to prune on.
+        for timestamp_type in [
+            DataType::Timestamp(TimeUnit::Second, None),
+            DataType::Timestamp(TimeUnit::Second, Some("+05:00".into())),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        ] {
+            assert_timestamp_to_time_cast_is_not_prunable(timestamp_type);
+        }
+    }
+
+    /// Asserts that no comparison of `CAST`/`TRY_CAST` from `timestamp_type` to
+    /// a time-of-day produces a pruning expression.
+    fn assert_timestamp_to_time_cast_is_not_prunable(timestamp_type: DataType) {
+        let schema = Schema::new(vec![Field::new("ts", timestamp_type, false)]);
+
+        for (time_type, literal) in [
+            (
+                DataType::Time32(TimeUnit::Second),
+                ScalarValue::Time32Second(Some(0)),
+            ),
+            (
+                DataType::Time32(TimeUnit::Millisecond),
+                ScalarValue::Time32Millisecond(Some(0)),
+            ),
+            (
+                DataType::Time64(TimeUnit::Microsecond),
+                ScalarValue::Time64Microsecond(Some(0)),
+            ),
+            (
+                DataType::Time64(TimeUnit::Nanosecond),
+                ScalarValue::Time64Nanosecond(Some(0)),
+            ),
+        ] {
+            for expr in [
+                cast(col("ts"), time_type.clone()).eq(lit(literal.clone())),
+                try_cast(col("ts"), time_type).eq(lit(literal)),
+            ] {
+                let predicate_expr = test_build_predicate_expression(
+                    &expr,
+                    &schema,
+                    &mut RequiredColumns::new(),
+                );
+                assert_eq!(predicate_expr.to_string(), "true");
+            }
+        }
+    }
+
+    #[test]
     fn row_group_predicate_cast_string_string() -> Result<()> {
         let schema = Schema::new(vec![Field::new("c1", DataType::Utf8View, false)]);
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Utf8) <= 1 AND 1 <= CAST(c1_max@1 AS Utf8)";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Utf8;N) <= 1 AND 1 <= CAST(c1_max@1 AS Utf8;N)";
 
         // test column on the left
         let expr = cast(col("c1"), DataType::Utf8)
@@ -5048,10 +5330,103 @@ mod tests {
         Ok(())
     }
 
+    /// Pruning casts the min/max statistics, so it may only use casts that
+    /// keep the order of the values.
+    #[test]
+    fn row_group_predicate_cast_must_preserve_order() {
+        use TimeUnit::*;
+
+        let new_york = Some(Arc::from("America/New_York"));
+        let dictionary = |value: DataType| {
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(value))
+        };
+        let cases = [
+            // 0 is false while -1 and 1 are true
+            (DataType::Int32, ScalarValue::Boolean(Some(false)), false),
+            (DataType::Float64, ScalarValue::Boolean(Some(false)), false),
+            (
+                dictionary(DataType::Int64),
+                ScalarValue::Boolean(Some(false)),
+                false,
+            ),
+            // little-endian bytes: 256 is [0, 1, ..] and 255 is [255, 0, ..]
+            (DataType::Int64, ScalarValue::Binary(Some(vec![5])), false),
+            // a named timezone can move the local date backwards
+            (
+                DataType::Timestamp(Nanosecond, new_york.clone()),
+                ScalarValue::Date32(Some(0)),
+                false,
+            ),
+            (
+                DataType::Timestamp(Nanosecond, new_york.clone()),
+                ScalarValue::Date64(Some(0)),
+                false,
+            ),
+            // a local time that a transition skips moves past later ones
+            (
+                DataType::Timestamp(Nanosecond, None),
+                ScalarValue::TimestampNanosecond(Some(0), new_york.clone()),
+                false,
+            ),
+            (
+                DataType::Int64,
+                ScalarValue::TimestampNanosecond(Some(0), None),
+                true,
+            ),
+            (DataType::Int32, ScalarValue::Date32(Some(0)), true),
+            // Parquet TIME(MICROS) read as a TIME column
+            (
+                DataType::Time64(Microsecond),
+                ScalarValue::Time64Nanosecond(Some(0)),
+                true,
+            ),
+            (
+                DataType::Utf8,
+                ScalarValue::Utf8View(Some("a".into())),
+                true,
+            ),
+            (dictionary(DataType::Utf8), ScalarValue::from("a"), true),
+            (
+                DataType::FixedSizeBinary(1),
+                ScalarValue::Binary(Some(vec![5])),
+                true,
+            ),
+            (
+                DataType::Timestamp(Nanosecond, None),
+                ScalarValue::TimestampNanosecond(Some(0), Some(Arc::from("-05:00"))),
+                true,
+            ),
+            (
+                DataType::Date32,
+                ScalarValue::TimestampSecond(Some(0), new_york),
+                true,
+            ),
+        ];
+        for (source, literal, prunable) in cases {
+            let target = literal.data_type();
+            let schema = Schema::new(vec![Field::new("c1", source.clone(), false)]);
+            for expr in [
+                cast(col("c1"), target.clone()).eq(lit(literal.clone())),
+                try_cast(col("c1"), target.clone()).eq(lit(literal.clone())),
+            ] {
+                let predicate_expr = test_build_predicate_expression(
+                    &expr,
+                    &schema,
+                    &mut RequiredColumns::new(),
+                );
+                assert_eq!(
+                    predicate_expr.to_string() != "true",
+                    prunable,
+                    "{source} -> {target}: {predicate_expr}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn row_group_predicate_date_date() -> Result<()> {
         let schema = Schema::new(vec![Field::new("c1", DataType::Date32, false)]);
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Date64) <= 1970-01-01 AND 1970-01-01 <= CAST(c1_max@1 AS Date64)";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Date64;N) <= 1970-01-01 AND 1970-01-01 <= CAST(c1_max@1 AS Date64;N)";
 
         // test column on the left
         let expr =
@@ -5150,7 +5525,7 @@ mod tests {
         .eq(lit(ScalarValue::Utf8(Some("test".to_string()))));
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut RequiredColumns::new());
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Dictionary(UInt16, Utf8)) <= test AND test <= CAST(c1_max@1 AS Dictionary(UInt16, Utf8))";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Dictionary(UInt16, Utf8);N) <= test AND test <= CAST(c1_max@1 AS Dictionary(UInt16, Utf8);N)";
         assert_eq!(predicate_expr.to_string(), expected_expr);
 
         Ok(())
@@ -5164,7 +5539,7 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Int32)),
             false,
         )]);
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64) <= 123 AND 123 <= CAST(c1_max@1 AS Int64)";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64;N) <= 123 AND 123 <= CAST(c1_max@1 AS Int64;N)";
 
         // Test with literal of a different type
         let expr =
@@ -5210,7 +5585,7 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Date32)),
             false,
         )]);
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Dictionary(UInt16, Date64)) <= 1970-01-01 AND 1970-01-01 <= CAST(c1_max@1 AS Dictionary(UInt16, Date64))";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Dictionary(UInt16, Date64);N) <= 1970-01-01 AND 1970-01-01 <= CAST(c1_max@1 AS Dictionary(UInt16, Date64);N)";
 
         // Test with a cast to a different date type
         let expr = cast(
@@ -5282,7 +5657,7 @@ mod tests {
             ],
             false,
         ));
-        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64) <= 1 AND 1 <= CAST(c1_max@1 AS Int64) OR c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64) <= 2 AND 2 <= CAST(c1_max@1 AS Int64) OR c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64) <= 3 AND 3 <= CAST(c1_max@1 AS Int64)";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64;N) <= 1 AND 1 <= CAST(c1_max@1 AS Int64;N) OR c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64;N) <= 2 AND 2 <= CAST(c1_max@1 AS Int64;N) OR c1_null_count@2 != row_count@3 AND CAST(c1_min@0 AS Int64;N) <= 3 AND 3 <= CAST(c1_max@1 AS Int64;N)";
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut RequiredColumns::new());
         assert_eq!(predicate_expr.to_string(), expected_expr);
@@ -5296,7 +5671,7 @@ mod tests {
             ],
             true,
         ));
-        let expected_expr = "c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64) != 1 OR 1 != CAST(c1_max@1 AS Int64)) AND c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64) != 2 OR 2 != CAST(c1_max@1 AS Int64)) AND c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64) != 3 OR 3 != CAST(c1_max@1 AS Int64))";
+        let expected_expr = "c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64;N) != 1 OR 1 != CAST(c1_max@1 AS Int64;N)) AND c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64;N) != 2 OR 2 != CAST(c1_max@1 AS Int64;N)) AND c1_null_count@2 != row_count@3 AND (CAST(c1_min@0 AS Int64;N) != 3 OR 3 != CAST(c1_max@1 AS Int64;N))";
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut RequiredColumns::new());
         assert_eq!(predicate_expr.to_string(), expected_expr);
@@ -6763,7 +7138,8 @@ mod tests {
         let (result_left, _, result_right) =
             rewrite_expr_to_prunable(&left_input, Operator::Gt, &right_input, &schema)
                 .unwrap();
-        assert_eq!(result_left.to_string(), left_input.to_string());
+        // The rewrite rebuilds the cast with its nullable target field
+        assert_eq!(result_left.to_string(), "CAST(a@0 AS Decimal128(20, 3);N)");
         assert_eq!(result_right.to_string(), right_input.to_string());
 
         // try_cast op lit
@@ -7370,14 +7746,13 @@ mod tests {
         let expr = logical2physical(expr, schema);
         let unhandled_hook = Arc::new(ConstantUnhandledPredicateHook::default()) as _;
         let mut properties = PruningExpressionProperties::default();
-        build_predicate_expression(
-            &expr,
-            &Arc::new(schema.clone()),
-            required_columns,
-            &unhandled_hook,
-            MAX_IN_LIST_SIZE,
-            &mut properties,
-        )
+        let schema = Arc::new(schema.clone());
+        let ctx = PredicateBuildContext {
+            schema: &schema,
+            unhandled_hook: &unhandled_hook,
+            max_in_list_size: MAX_IN_LIST_SIZE,
+        };
+        build_predicate_expression(&expr, &ctx, required_columns, &mut properties)
     }
 
     #[test]
@@ -7422,7 +7797,7 @@ mod tests {
     fn hash_lookup(
         column: &Arc<dyn PhysicalExpr>,
         keys: &[i64],
-    ) -> Arc<dyn PhysicalExpr> {
+    ) -> Result<Arc<dyn PhysicalExpr>> {
         let array: ArrayRef = Arc::new(Int64Array::from(keys.to_vec()));
         let bitmap = KeyRangeBitmap::try_new(
             &array,
@@ -7430,26 +7805,28 @@ mod tests {
             &ScalarValue::Int64(Some(*keys.iter().max().unwrap())),
             keys.len(),
         );
-        Arc::new(HashTableLookupExpr::new(
+        Ok(Arc::new(HashTableLookupExpr::new(
             vec![Arc::clone(column)],
             SeededRandomState::with_seed(1),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(1)))),
+            None,
+            vec![Some(Arc::new(Map::HashMap(Box::new(
+                JoinHashMapU32::with_capacity(1),
+            ))))],
             "hash_lookup".to_string(),
             bitmap.map(Arc::new),
-        ))
+        )?))
     }
 
     #[test]
-    fn test_hash_lookup_pruning_via_min_max() {
+    fn test_hash_lookup_pruning_via_min_max() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
         let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
         // Gapped keys: 10,20,30 then a far-away 100000, so the bitmap is sparse.
-        let lookup = hash_lookup(&column, &[10, 20, 30, 100_000]);
+        let lookup = hash_lookup(&column, &[10, 20, 30, 100_000])?;
 
         let predicate = PruningPredicateBuilder::new()
             .with_file_schema(Arc::clone(&schema))
-            .try_build(lookup)
-            .unwrap();
+            .try_build(lookup)?;
 
         // An opaque lookup yields no literal guarantees, so `contained()` is never
         // consulted and every exclusion below comes from the min/max rewrite.
@@ -7463,10 +7840,11 @@ mod tests {
             ),
         );
 
-        let result = predicate.prune(&statistics).unwrap();
+        let result = predicate.prune(&statistics)?;
         // Containers 0 and 2 sit in the gap between 30 and 100000; container 1
         // holds 20. The bitmap excludes the first and third.
         assert_eq!(result, vec![false, true, false]);
+        Ok(())
     }
 
     #[rstest]
@@ -7480,18 +7858,17 @@ mod tests {
         #[case] file_type: DataType,
         #[case] cast_type: DataType,
         #[case] pruned: bool,
-    ) {
+    ) -> Result<()> {
         let schema =
             Arc::new(Schema::new(vec![Field::new("b", file_type.clone(), true)]));
         let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
         let cast_column: Arc<dyn PhysicalExpr> =
             Arc::new(phys_expr::CastExpr::new(column, cast_type, None));
-        let lookup = hash_lookup(&cast_column, &[10, 20, 30, 100_000]);
+        let lookup = hash_lookup(&cast_column, &[10, 20, 30, 100_000])?;
 
         let predicate = PruningPredicateBuilder::new()
             .with_file_schema(Arc::clone(&schema))
-            .try_build(lookup)
-            .unwrap();
+            .try_build(lookup)?;
 
         let to_file_type = |values: Vec<Option<i64>>| -> ArrayRef {
             let values: ArrayRef = Arc::new(values.into_iter().collect::<Int64Array>());
@@ -7504,7 +7881,7 @@ mod tests {
                 .with_max(to_file_type(vec![Some(8000), Some(25), Some(60000)])),
         );
 
-        let result = predicate.prune(&statistics).unwrap();
+        let result = predicate.prune(&statistics)?;
         // Containers 0 and 2 sit in the gap between 30 and 100000; container 1
         // holds 20. A working cast excludes the first and third; a declined one
         // falls back to keeping every container.
@@ -7514,10 +7891,11 @@ mod tests {
             vec![true, true, true]
         };
         assert_eq!(result, expected);
+        Ok(())
     }
 
     #[test]
-    fn test_partition_routed_hash_lookup_pruning() {
+    fn test_partition_routed_hash_lookup_pruning() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, true)]));
         let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
         let literal = |value: ScalarValue| -> Arc<dyn PhysicalExpr> {
@@ -7525,29 +7903,25 @@ mod tests {
         };
         // One branch per build partition, each holding its own slice of the build
         // side, as `build_partitioned_filter` produces them.
-        let case: Arc<dyn PhysicalExpr> = Arc::new(
-            phys_expr::CaseExpr::try_new(
-                Some(literal(ScalarValue::UInt64(Some(0)))),
-                vec![
-                    (
-                        literal(ScalarValue::UInt64(Some(0))),
-                        hash_lookup(&column, &[10, 20, 30]),
-                    ),
-                    (
-                        literal(ScalarValue::UInt64(Some(1))),
-                        hash_lookup(&column, &[40, 50, 60]),
-                    ),
-                ],
-                // Partitions with no build rows reject everything routed to them.
-                Some(literal(ScalarValue::Boolean(Some(false)))),
-            )
-            .unwrap(),
-        );
+        let case: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::CaseExpr::try_new(
+            Some(literal(ScalarValue::UInt64(Some(0)))),
+            vec![
+                (
+                    literal(ScalarValue::UInt64(Some(0))),
+                    hash_lookup(&column, &[10, 20, 30])?,
+                ),
+                (
+                    literal(ScalarValue::UInt64(Some(1))),
+                    hash_lookup(&column, &[40, 50, 60])?,
+                ),
+            ],
+            // Partitions with no build rows reject everything routed to them.
+            Some(literal(ScalarValue::Boolean(Some(false)))),
+        )?);
 
         let predicate = PruningPredicateBuilder::new()
             .with_file_schema(Arc::clone(&schema))
-            .try_build(case)
-            .unwrap();
+            .try_build(case)?;
 
         let statistics = TestStatistics::new().with(
             "b",
@@ -7557,10 +7931,11 @@ mod tests {
             ),
         );
 
-        let result = predicate.prune(&statistics).unwrap();
+        let result = predicate.prune(&statistics)?;
         // Container 1 ([15,25]) holds 20 from the first branch and container 2
         // ([45,55]) holds 50 from the second, so a branch may match in each. The
         // other two intersect neither branch, nor the `ELSE`.
         assert_eq!(result, vec![false, true, true, false]);
+        Ok(())
     }
 }

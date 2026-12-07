@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Partial Sort deals with input data that partially
 //! satisfies the required sort order. Such an input data can be
@@ -78,6 +65,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 
 use futures::{Stream, StreamExt, ready};
 use log::trace;
@@ -369,6 +357,11 @@ impl ExecutionPlan for PartialSortExec {
         } else {
             vec![Distribution::SinglePartition]
         })
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        let prefix = self.expr[..self.common_prefix_length].to_vec();
+        vec![LexOrdering::new(prefix).map(OrderingRequirements::from)]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -1199,6 +1192,21 @@ mod tests {
             None,
         )
         .unwrap() as Arc<dyn ExecutionPlan>
+    }
+
+    #[test]
+    fn requires_common_prefix_ordering() {
+        let expr = [("a", 0), ("b", 1)].map(|(name, i)| {
+            PhysicalSortExpr::new_default(Arc::new(crate::expressions::Column::new(
+                name, i,
+            )) as _)
+        });
+        let first = LexOrdering::from([expr[0].clone()]);
+        let plan = PartialSortExec::new(expr.into(), prepare_partitioned_input(), 1);
+        assert_eq!(
+            plan.required_input_ordering(),
+            vec![Some(OrderingRequirements::from(first))]
+        );
     }
 
     #[tokio::test]

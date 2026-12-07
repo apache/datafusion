@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::fs;
 use std::sync::Arc;
@@ -97,7 +84,7 @@ async fn int96_format_statistics_use_configured_resolution() {
     let state = SessionContext::new().state();
     let mut options = TableParquetOptions::default();
     options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
-    options.global.coerce_int96_tz = Some("UTC".into());
+    options.global.coerce_int96_tz = Some("UTC".parse().unwrap());
     let configured = ParquetFormat::default().with_options(options);
     let schema = configured
         .infer_schema(&state, &store, std::slice::from_ref(&object))

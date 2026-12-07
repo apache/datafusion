@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Data sinks and their file sink configurations.
 
@@ -83,34 +70,17 @@ impl DataSink for ProtoHookSink {
         unreachable!("serialization test does not execute the sink")
     }
 
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        exec: &DataSinkExec,
-        ctx: &ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<PhysicalPlanNode>> {
-        let input = ctx.encode_child(exec.input())?;
-        let sort_order = exec.encode_sort_order(ctx)?;
-        assert!(matches!(
-            input.physical_plan_type,
-            Some(protobuf::physical_plan_node::PhysicalPlanType::PlaceholderRow(_))
-        ));
-        assert_eq!(
-            sort_order
-                .as_ref()
-                .map(|ordering| ordering.physical_sort_expr_nodes.len()),
-            Some(1)
-        );
-        assert_eq!(exec.schema().fields().len(), 1);
-
-        Ok(Some(PhysicalPlanNode {
-            physical_plan_type: Some(
-                protobuf::physical_plan_node::PhysicalPlanType::Empty(
-                    protobuf::EmptyExecNode {
-                        schema: Some(exec.schema().as_ref().try_into()?),
-                        partitions: 1,
-                    },
-                ),
-            ),
+        _ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<protobuf::DataSinkNode>> {
+        Ok(Some(protobuf::DataSinkNode {
+            sink_type: Some(protobuf::data_sink_node::SinkType::Extension(
+                protobuf::ExtensionDataSinkNode {
+                    name: "proto_hook_sink".to_string(),
+                    payload: vec![7],
+                },
+            )),
         }))
     }
 }
@@ -138,10 +108,25 @@ fn data_sink_exec_delegates_to_sink_proto_hook() -> Result<()> {
         &DefaultPhysicalExtensionCodec {},
     )?;
 
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSink(node)) =
+        node.physical_plan_type
+    else {
+        panic!("expected a DataSink node");
+    };
     assert!(matches!(
-        node.physical_plan_type,
-        Some(protobuf::physical_plan_node::PhysicalPlanType::Empty(_))
+        node.input.unwrap().physical_plan_type,
+        Some(protobuf::physical_plan_node::PhysicalPlanType::PlaceholderRow(_))
     ));
+    assert_eq!(node.sort_order.unwrap().physical_sort_expr_nodes.len(), 1);
+    assert_eq!(
+        node.sink.unwrap().sink_type,
+        Some(protobuf::data_sink_node::SinkType::Extension(
+            protobuf::ExtensionDataSinkNode {
+                name: "proto_hook_sink".to_string(),
+                payload: vec![7],
+            }
+        ))
+    );
     Ok(())
 }
 
@@ -487,26 +472,28 @@ fn roundtrip_parquet_sink() -> Result<()> {
         #[cfg(feature = "json")]
         let roundtripped = super::roundtrip_test_json_and_return(roundtripped, &ctx)?;
         let node = PhysicalPlanNode::try_from_physical_plan(roundtripped, &codec)?;
-        let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetSink(node)) =
+        let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSink(node)) =
             node.physical_plan_type
         else {
-            panic!("expected ParquetSink node");
+            panic!("expected DataSink node");
         };
-        let actual = node
-            .sink
-            .expect("ParquetSinkExecNode should contain a sink")
-            .sorting_columns
-            .map(|columns| {
-                columns
-                    .columns
-                    .into_iter()
-                    .map(|column| SortingColumn {
-                        column_idx: column.column_idx,
-                        descending: column.descending,
-                        nulls_first: column.nulls_first,
-                    })
-                    .collect::<Vec<_>>()
-            });
+        let Some(protobuf::DataSinkNode {
+            sink_type: Some(protobuf::data_sink_node::SinkType::Parquet(sink)),
+        }) = node.sink
+        else {
+            panic!("expected ParquetSink");
+        };
+        let actual = sink.sorting_columns.map(|columns| {
+            columns
+                .columns
+                .into_iter()
+                .map(|column| SortingColumn {
+                    column_idx: column.column_idx,
+                    descending: column.descending,
+                    nulls_first: column.nulls_first,
+                })
+                .collect::<Vec<_>>()
+        });
         assert_eq!(actual, sorting_columns);
     }
     Ok(())

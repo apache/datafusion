@@ -1,20 +1,7 @@
-<!---
-  Licensed to the Apache Software Foundation (ASF) under one
-  or more contributor license agreements.  See the NOTICE file
-  distributed with this work for additional information
-  regarding copyright ownership.  The ASF licenses this file
-  to you under the Apache License, Version 2.0 (the
-  "License"); you may not use this file except in compliance
-  with the License.  You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-  Unless required by applicable law or agreed to in writing,
-  software distributed under the License is distributed on an
-  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-  KIND, either express or implied.  See the License for the
-  specific language governing permissions and limitations
-  under the License.
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
 # API health policy
@@ -133,8 +120,18 @@ semantics.
 
 When a change requires DataFusion users to modify their code as part of an
 upgrade, please consider documenting it in the version-specific [Upgrade Guide].
+If an API's deprecation message already tells users which API to use, there is
+no need for a separate upgrade guide entry.
 
-[upgrade guide]: ../library-user-guide/upgrading/index.rst
+Each upgrade guide entry should explain what users need to change, give a
+simple example, and link to the PR or issue that made the change. Link to
+existing documentation for details it already covers. Keep any background to
+at most one sentence.
+
+For an example, see the DataFusion 57 entry on [`COPY TO` ordering].
+
+[`COPY TO` ordering]: https://github.com/apache/datafusion/blob/75f218a73e522075c0f2c5580642fbe8a37fa4d2/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering
+[upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
 

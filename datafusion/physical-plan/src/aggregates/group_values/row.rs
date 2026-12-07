@@ -1,21 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::aggregates::group_values::GroupValues;
+use crate::aggregates::group_values::{GroupValues, MISSING_GROUP};
 use arrow::array::{
     Array, ArrayRef, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
     ListViewArray, MapArray, PrimitiveArray, RunArray, StructArray,
@@ -25,9 +12,9 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::Result;
+use datafusion_common::float_semantics;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::utils::normalize_float_zero;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use hashbrown::hash_table::HashTable;
@@ -118,15 +105,20 @@ impl GroupValuesRows {
         let starting_data_capacity = 64 * starting_rows_capacity;
         row_converter.empty_rows(starting_rows_capacity, starting_data_capacity)
     }
-}
 
-impl GroupValues for GroupValuesRows {
-    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+    /// [`GroupValues::intern`] if `INSERT`, else [`GroupValues::lookup`].
+    fn probe<const INSERT: bool>(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
         // Normalize -0.0 → +0.0 so RowConverter (IEEE 754 totalOrder) and
         // primitive hashing both group ±0 together. No-op for non-float
         // columns.
-        let normalized_cols: Vec<ArrayRef> =
-            cols.iter().map(normalize_float_zero).collect();
+        let normalized_cols: Vec<ArrayRef> = cols
+            .iter()
+            .map(|col| float_semantics::normalize(Arc::clone(col)))
+            .collect();
         let cols = normalized_cols.as_slice();
 
         // Convert the group keys into the row format
@@ -165,6 +157,7 @@ impl GroupValues for GroupValuesRows {
             let group_idx = match entry {
                 // Existing group_index for this group value
                 Some((_hash, group_idx)) => *group_idx,
+                None if !INSERT => MISSING_GROUP,
                 //  1.2 Need to create new entry for the group
                 None => {
                     // Add new entry to aggr_state and save newly created index
@@ -186,6 +179,20 @@ impl GroupValues for GroupValuesRows {
         self.group_values = Some(group_values);
 
         Ok(())
+    }
+}
+
+impl GroupValues for GroupValuesRows {
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        self.probe::<true>(cols, groups)
+    }
+
+    fn lookup(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        self.probe::<false>(cols, groups)
+    }
+
+    fn supports_lookup(&self) -> bool {
+        true
     }
 
     fn size(&self) -> usize {
@@ -291,6 +298,16 @@ impl GroupValues for GroupValuesRows {
 
     fn supports_values_preserving(&self) -> bool {
         true
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit(|(hash, _)| *hash);
+        // Scratch for one `intern` call.
+        self.hashes_buffer.clear();
+        self.hashes_buffer.shrink_to_fit();
+        if self.rows_buffer.size() > self.initial_rows_buffer_size {
+            self.rows_buffer = Self::new_rows_buffer(&self.row_converter);
+        }
     }
 
     fn clear_shrink(&mut self, num_rows: usize) {
@@ -547,6 +564,15 @@ mod tests {
         let mut groups = vec![];
         group_values.intern(&[input], &mut groups)?;
         assert_eq!(groups, vec![0, 1, 2, 0]);
+        let probe = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(3)]),
+            Some(vec![Some(9)]),
+            None,
+        ])) as ArrayRef;
+        assert!(group_values.supports_lookup());
+        group_values.lookup(&[probe], &mut groups)?;
+        assert_eq!(groups, vec![2, MISSING_GROUP, 1]);
+        assert_eq!(group_values.len(), 3);
 
         let selection = GroupSelection::try_from_indices(&[2, 0, 1, 2], 3)?;
         let expected = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![

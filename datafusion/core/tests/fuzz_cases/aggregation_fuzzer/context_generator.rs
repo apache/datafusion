@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::{cmp, sync::Arc};
 
@@ -41,7 +28,6 @@ use crate::fuzz_cases::aggregation_fuzzer::data_generator::Dataset;
 ///   - `batch_size`
 ///   - `target_partitions`
 ///   - `skip_partial parameters`
-///   - `enable_migration_aggregate`
 ///   - hint `sorted` or not
 ///   - `spilling` or not (TODO, I think a special `MemoryPool` may be needed
 ///     to support this)
@@ -92,18 +78,16 @@ impl SessionContextGenerator {
         let batches = self.dataset.batches.clone();
         let provider = MemTable::try_new(schema, vec![batches])?;
 
-        // The baseline context should try best to disable all optimizations,
-        // and pursuing the rightness.
+        // Use one partition without partial-aggregation skipping or sort hints
+        // as the reference for the randomized execution settings.
         let batch_size = self.max_batch_size;
         let target_partitions = 1;
         let skip_partial_params = SkipPartialParams::ensure_not_trigger();
-        let enable_migration_aggregate = false;
 
         let builder = GeneratedSessionContextBuilder {
             batch_size,
             target_partitions,
             skip_partial_params,
-            enable_migration_aggregate,
             sort_hint: false,
             table_name: self.table_name.clone(),
             table_provider: Arc::new(provider),
@@ -123,7 +107,6 @@ impl SessionContextGenerator {
         //   - `batch_size`, from range: [1, `total_rows_num`]
         //   - `target_partitions`, from range: [1, cpu_num]
         //   - `skip_partial`, trigger or not trigger currently for simplicity
-        //   - `enable_migration_aggregate`, true or false
         //   - `sorted`, if found a sorted dataset, will or will not push down this information
         //   - `spilling`(TODO)
         let batch_size = rng.random_range(1..=self.max_batch_size);
@@ -134,8 +117,6 @@ impl SessionContextGenerator {
             rng.random_range(0..self.candidate_skip_partial_params.len());
         let skip_partial_params =
             self.candidate_skip_partial_params[skip_partial_params_idx];
-
-        let enable_migration_aggregate = rng.random_bool(0.5);
 
         let (provider, sort_hint) =
             if rng.random_bool(0.5) && !self.dataset.sort_keys.is_empty() {
@@ -156,7 +137,6 @@ impl SessionContextGenerator {
             target_partitions,
             sort_hint,
             skip_partial_params,
-            enable_migration_aggregate,
             table_name: self.table_name.clone(),
             table_provider: Arc::new(provider),
         };
@@ -180,7 +160,6 @@ struct GeneratedSessionContextBuilder {
     target_partitions: usize,
     sort_hint: bool,
     skip_partial_params: SkipPartialParams,
-    enable_migration_aggregate: bool,
     table_name: String,
     table_provider: Arc<dyn TableProvider>,
 }
@@ -205,10 +184,6 @@ impl GeneratedSessionContextBuilder {
             "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
             &ScalarValue::Float64(Some(self.skip_partial_params.ratio_threshold)),
         );
-        session_config = session_config.set_bool(
-            "datafusion.execution.enable_migration_aggregate",
-            self.enable_migration_aggregate,
-        );
 
         let ctx = SessionContext::new_with_config(session_config);
         ctx.register_table(self.table_name, self.table_provider)?;
@@ -218,7 +193,6 @@ impl GeneratedSessionContextBuilder {
             target_partitions: self.target_partitions,
             sort_hint: self.sort_hint,
             skip_partial_params: self.skip_partial_params,
-            enable_migration_aggregate: self.enable_migration_aggregate,
         };
 
         Ok(SessionContextWithParams { ctx, params })
@@ -233,7 +207,6 @@ pub struct SessionContextParams {
     target_partitions: usize,
     sort_hint: bool,
     skip_partial_params: SkipPartialParams,
-    enable_migration_aggregate: bool,
 }
 
 /// Partial skipping parameters

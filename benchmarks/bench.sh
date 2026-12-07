@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 # This script is meant for developers of DataFusion -- it is runnable
 # from the standard DataFusion development environment and uses cargo,
@@ -42,7 +29,6 @@ DATAFUSION_DIR=${DATAFUSION_DIR:-$SCRIPT_DIR/..}
 DATA_DIR=${DATA_DIR:-$SCRIPT_DIR/data}
 CARGO_COMMAND=${CARGO_COMMAND:-"cargo run --release"}
 SQL_CARGO_COMMAND=${SQL_CARGO_COMMAND:-"cargo bench --bench sql"}
-PREFER_HASH_JOIN=${PREFER_HASH_JOIN:-true}
 SIMULATE_LATENCY=${SIMULATE_LATENCY:-false}
 
 # Build latency arg based on SIMULATE_LATENCY setting
@@ -177,6 +163,7 @@ hj:                     Benchmark for simple hash joins, testing various join sc
 smj:                    Benchmark for simple sort merge joins, testing various join scenarios
 dict:                   Benchmark for dictionary-encoded group-by scenarios
 array_agg_distinct:     1000K-group, two-row-per-group array_agg(DISTINCT) benchmark
+grouped_count_distinct: Grouped count(DISTINCT) by key type, group count and distinct cardinality
 compile_profile:        Compile and execute TPC-H across selected Cargo profiles, reporting timing and binary size
 
 
@@ -187,9 +174,12 @@ DATA_DIR            directory to store datasets
 CARGO_COMMAND       command that runs the benchmark binary
 DATAFUSION_DIR      directory to use (default $DATAFUSION_DIR)
 RESULTS_NAME        folder where the benchmark files are stored
-PREFER_HASH_JOIN    Prefer hash join algorithm (default true)
 SIMULATE_LATENCY    Serve local files as if they were remote object storage: per-request
                     latency, per-connection bandwidth and paginated LIST (default false)
+ITERATIONS          Recorded iterations per query (benchmark_runner benchmarks only)
+MAX_TIME            Seconds to run each query adaptively (benchmark_runner benchmarks only)
+LOCKSTEP_IN         Lockstep control FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_OUT)
+LOCKSTEP_OUT        Lockstep report FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_IN)
 DATAFUSION_*        Set the given datafusion configuration
 "
     exit 1
@@ -237,7 +227,6 @@ main() {
             echo "BENCHMARK: ${BENCHMARK}"
             echo "DATA_DIR: ${DATA_DIR}"
             echo "CARGO_COMMAND: ${CARGO_COMMAND}"
-            echo "PREFER_HASH_JOIN: ${PREFER_HASH_JOIN}"
             echo "***************************"
             case "$BENCHMARK" in
                 all)
@@ -295,6 +284,9 @@ main() {
                 projection_subquery)
                     # Data is generated inline by the suite's load SQL.
                     echo "projection_subquery: no external data to generate"
+                    ;;
+                grouped_count_distinct)
+                    echo "grouped_count_distinct: no external data to generate"
                     ;;
                 asof_join)
                     data_asof_join
@@ -480,7 +472,6 @@ main() {
             echo "DATA_DIR: ${DATA_DIR}"
             echo "RESULTS_DIR: ${RESULTS_DIR}"
             echo "CARGO_COMMAND: ${CARGO_COMMAND}"
-            echo "PREFER_HASH_JOIN: ${PREFER_HASH_JOIN}"
             echo "SIMULATE_LATENCY: ${SIMULATE_LATENCY}"
             echo "***************************"
 
@@ -698,6 +689,9 @@ main() {
                 array_agg_distinct)
                     run_array_agg_distinct
                     ;;
+                grouped_count_distinct)
+                    run_grouped_count_distinct
+                    ;;
                 compile_profile)
                     run_compile_profile "${PROFILE_ARGS[@]}"
                     ;;
@@ -759,7 +753,7 @@ data_tpch() {
     # check if tpchgen-cli is installed
     if ! command -v tpchgen-cli &> /dev/null
     then
-        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli'"
+        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli --version ^4 --locked'"
         exit 1
     fi
 
@@ -780,7 +774,7 @@ data_tpch() {
           echo " parquet files exist ($FILE exists)."
       else
           echo " creating parquet files using tpchgen-cli ..."
-          tpchgen-cli --scale-factor "${SCALE_FACTOR}" --format parquet --parquet-compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
+          tpchgen-cli parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
       fi
       return
     fi
@@ -792,7 +786,7 @@ data_tpch() {
           echo " csv files exist ($FILE exists)."
       else
           echo " creating csv files using tpchgen-cli binary ..."
-          tpchgen-cli --scale-factor "${SCALE_FACTOR}" --format csv --parts=1 --output-dir "${TPCH_DIR}/csv"
+          tpchgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
       fi
       return
     fi
@@ -801,22 +795,22 @@ data_tpch() {
     exit 1
 }
 
-# Downloads TPC-DS data
+# Generates TPC-DS SF1 data, one parquet file per table
 data_tpcds() {
     TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
 
     # Check if `web_site.parquet` exists in the TPCDS data directory to verify data presence
     echo "Checking TPC-DS data directory: ${TPCDS_DIR}"
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
-        mkdir -p "${TPCDS_DIR}"
-        # Download the DataFusion benchmarks repository zip if it is not already downloaded
-        if [ ! -f "${DATA_DIR}/datafusion-benchmarks.zip" ]; then
-          echo "Downloading DataFusion benchmarks repository zip to: ${DATA_DIR}/datafusion-benchmarks.zip"
-          wget --timeout=30 --tries=3 -O "${DATA_DIR}/datafusion-benchmarks.zip" https://github.com/apache/datafusion-benchmarks/archive/refs/heads/main.zip
+        if ! command -v tpcgen-cli &> /dev/null
+        then
+            echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
+            exit 1
         fi
-        echo "Extracting TPC-DS parquet data to ${TPCDS_DIR}..."
-        unzip -o -j -d "${TPCDS_DIR}" "${DATA_DIR}/datafusion-benchmarks.zip" datafusion-benchmarks-main/tpcds/data/sf1/*
-        echo "TPC-DS data extracted."
+        mkdir -p "${TPCDS_DIR}"
+        echo "Creating TPC-DS parquet data in ${TPCDS_DIR} using tpcgen-cli..."
+        # Omitting --parts writes <table>.parquet directly under the output directory
+        tpcgen-cli tpcds parquet -s 1 --compression='ZSTD(1)' --output-dir "${TPCDS_DIR}"
     fi
     echo "Done."
 }
@@ -832,6 +826,47 @@ sql_results_file() {
     echo "${RESULTS_DIR}/criterion/$1.json"
 }
 
+# Runs a SQL benchmark suite with benchmark_runner in its plain (non-Criterion)
+# mode, which writes dfbench-format JSON that `compare` reads.
+#
+# Usage: run_benchmark_runner <results name> <suite> [suite options...]
+#
+# The results go to ${RESULTS_DIR}/<results name>.json. Pass suite options as
+# flags, not environment variables, so that they show in the trace and do not
+# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP,
+# SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
+# ITERATIONS defaults to 5, the count dfbench used, unless MAX_TIME is set.
+run_benchmark_runner() {
+    local results_file="${RESULTS_DIR}/$1.json"
+    shift
+    local args=("$@" -o "${results_file}")
+    if [ -n "${QUERY}" ]; then
+        args+=(--query "${QUERY}")
+    fi
+    if [ -n "${BENCH_SUBGROUP}" ]; then
+        args+=(--subgroup "${BENCH_SUBGROUP}")
+    fi
+    if [ "${SIMULATE_LATENCY}" = "true" ]; then
+        args+=(--simulate-latency)
+    fi
+    if [ -n "${ITERATIONS}" ]; then
+        args+=(--iterations "${ITERATIONS}")
+    elif [ -z "${MAX_TIME}" ]; then
+        args+=(--iterations 5)
+    fi
+    if [ -n "${MAX_TIME}" ]; then
+        args+=(--max-time "${MAX_TIME}")
+    fi
+    if [ -n "${LOCKSTEP_IN}" ]; then
+        args+=(--lockstep-in "${LOCKSTEP_IN}")
+    fi
+    if [ -n "${LOCKSTEP_OUT}" ]; then
+        args+=(--lockstep-out "${LOCKSTEP_OUT}")
+    fi
+    echo "RESULTS_FILE: ${results_file}"
+    debug_run $CARGO_COMMAND --bin benchmark_runner -- "${args[@]}"
+}
+
 # Runs the tpch benchmark
 run_tpch() {
     SCALE_FACTOR=$1
@@ -840,17 +875,16 @@ run_tpch() {
         exit 1
     fi
     FORMAT=$2
+    # The parquet run keeps the dfbench file name so that `compare` matches
+    # results from older checkouts.
+    if [ "$FORMAT" = "parquet" ]; then
+        RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
+    else
+        RESULTS_NAME="tpch_${FORMAT}_sf${SCALE_FACTOR}"
+    fi
     echo "Running tpch benchmark..."
-
-    debug_run env BENCH_NAME=tpch \
-      BENCH_RESULTS_FILE="$(sql_results_file tpch_sf${SCALE_FACTOR}_${FORMAT})" \
-      BENCH_SIZE="${SCALE_FACTOR}" \
-      DATA_DIR="${DATA_DIR}" \
-      PREFER_HASH_JOIN="${PREFER_HASH_JOIN}" \
-      TPCH_FILE_TYPE="${FORMAT}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner "${RESULTS_NAME}" tpch --format "${FORMAT}" --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Synthesizes two parquet datasets used to measure per-file metadata
@@ -1052,16 +1086,8 @@ run_tpch_mem() {
         exit 1
     fi
     echo "Running tpch_mem benchmark..."
-
-    debug_run env BENCH_NAME=tpch \
-      BENCH_RESULTS_FILE="$(sql_results_file tpch_mem_sf${SCALE_FACTOR})" \
-      BENCH_SIZE="${SCALE_FACTOR}" \
-      DATA_DIR="${DATA_DIR}" \
-      TPCH_FILE_TYPE="mem" \
-      PREFER_HASH_JOIN="${PREFER_HASH_JOIN}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner "tpch_mem_sf${SCALE_FACTOR}" tpch --format mem --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Runs the tpcds benchmark
@@ -1081,7 +1107,7 @@ run_tpcds() {
     echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
 
-    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" --prefer_hash_join "${PREFER_HASH_JOIN}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
 }
 
 # Runs the compile profile benchmark helper
@@ -1298,7 +1324,7 @@ run_imdb() {
     RESULTS_FILE="${RESULTS_DIR}/imdb.json"
     echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running imdb benchmark..."
-    debug_run $CARGO_COMMAND --bin imdb -- benchmark datafusion --iterations 5 --path "${IMDB_DIR}" --prefer_hash_join "${PREFER_HASH_JOIN}" --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    debug_run $CARGO_COMMAND --bin imdb -- benchmark datafusion --iterations 5 --path "${IMDB_DIR}" --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
 }
 
 data_h2o() {
@@ -1510,7 +1536,7 @@ data_sort_pushdown() {
     TEMP_DIR="${DATA_DIR}/sort_pushdown_temp"
     mkdir -p "${TEMP_DIR}" "${SORT_PUSHDOWN_DIR}"
 
-    tpchgen-cli --scale-factor 1 --format parquet --parquet-compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
+    tpchgen-cli parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
 
     # Rename: reverse alphabetical order vs key order
     mv "${TEMP_DIR}/lineitem/lineitem.3.parquet" "${SORT_PUSHDOWN_DIR}/a_part3.parquet"
@@ -1615,9 +1641,13 @@ for file_id in range(n_files):
     if not rgs:
         continue
     tables = [pf.read_row_group(rg) for rg in rgs]
+    # Write the page index with small pages (several per RG) so that
+    # queries with a WHERE clause get a page-level row selection.
     writer = pq.ParquetWriter(
         '${INEXACT_DIR}/part_%03d.parquet' % file_id,
-        pf.schema_arrow)
+        pf.schema_arrow,
+        write_page_index=True,
+        data_page_size=64 * 1024)
     for t in tables:
         writer.write_table(t)
     writer.close()
@@ -1830,6 +1860,15 @@ run_dict() {
     echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running dict benchmark..."
     debug_run $CARGO_COMMAND --bin dfbench -- dict --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+}
+
+# Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.
+run_grouped_count_distinct() {
+    debug_run env BENCH_NAME=grouped_count_distinct \
+      BENCH_RESULTS_FILE="$(sql_results_file grouped_count_distinct)" \
+      GROUPED_DISTINCT_ROWS="${GROUPED_DISTINCT_ROWS:-4000000}" \
+      ${QUERY:+BENCH_QUERY="${QUERY}"} \
+      bash -c "$SQL_CARGO_COMMAND"
 }
 
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.

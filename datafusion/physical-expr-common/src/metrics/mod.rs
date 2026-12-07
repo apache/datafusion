@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Metrics for recording information about execution
 
@@ -102,28 +89,17 @@ impl Display for Metric {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.value.name())?;
 
-        let mut iter = self
-            .partition
-            .iter()
-            .map(|partition| Label::new("partition", partition.to_string()))
-            .chain(self.labels().iter().cloned())
-            .peekable();
-
-        // print out the labels specially
-        if iter.peek().is_some() {
-            write!(f, "{{")?;
-
-            let mut is_first = true;
-            for i in iter {
-                if !is_first {
-                    write!(f, ", ")?;
-                } else {
-                    is_first = false;
-                }
-
-                write!(f, "{i}")?;
-            }
-
+        let mut is_first = true;
+        if let Some(partition) = self.partition {
+            write!(f, "{{partition={partition}")?;
+            is_first = false;
+        }
+        for label in &self.labels {
+            f.write_str(if is_first { "{" } else { ", " })?;
+            is_first = false;
+            write!(f, "{label}")?;
+        }
+        if !is_first {
             write!(f, "}}")?;
         }
 

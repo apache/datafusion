@@ -1,23 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Deprecated: [`SchemaAdapter`] and [`SchemaAdapterFactory`] have been removed.
 //!
-//! Use [`PhysicalExprAdapterFactory`] instead. See `upgrading.md` for more details.
+//! Use [`PhysicalExprAdapterFactory`] instead. See the [52.0.0 upgrade guide] for more details.
+//!
+//! [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 //!
 //! [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 
@@ -33,12 +22,14 @@ use std::sync::Arc;
 /// Deprecated: Function type for casting columns.
 ///
 /// This type has been removed. Use [`PhysicalExprAdapterFactory`] instead.
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 #[deprecated(
     since = "52.0.0",
-    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 pub type CastColumnFn = dyn Fn(&ArrayRef, &Field, &arrow::compute::CastOptions) -> Result<ArrayRef>
     + Send
@@ -47,12 +38,14 @@ pub type CastColumnFn = dyn Fn(&ArrayRef, &Field, &arrow::compute::CastOptions) 
 /// Deprecated: Factory for creating [`SchemaAdapter`].
 ///
 /// This trait has been removed. Use [`PhysicalExprAdapterFactory`] instead.
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 #[deprecated(
     since = "52.0.0",
-    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 pub trait SchemaAdapterFactory: Debug + Send + Sync + 'static {
     /// Create a [`SchemaAdapter`]
@@ -74,12 +67,14 @@ pub trait SchemaAdapterFactory: Debug + Send + Sync + 'static {
 /// Deprecated: Creates [`SchemaMapper`]s to map file-level [`RecordBatch`]es to a table schema.
 ///
 /// This trait has been removed. Use [`PhysicalExprAdapterFactory`] instead.
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 #[deprecated(
     since = "52.0.0",
-    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 pub trait SchemaAdapter: Send + Sync {
     /// Map a column index in the table schema to a column index in a particular file schema.
@@ -95,12 +90,14 @@ pub trait SchemaAdapter: Send + Sync {
 /// Deprecated: Maps columns from a specific file schema to the table schema.
 ///
 /// This trait has been removed. Use [`PhysicalExprAdapterFactory`] instead.
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 #[deprecated(
     since = "52.0.0",
-    note = "SchemaMapper has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "SchemaMapper has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 pub trait SchemaMapper: Debug + Send + Sync {
     /// Adapts a `RecordBatch` to match the `table_schema`.
@@ -123,7 +120,9 @@ pub trait SchemaMapper: Debug + Send + Sync {
 /// Use [`BatchAdapter`] if you want to map a stream of [`RecordBatch`]es
 /// between one schema and another, i.e. if you were calling [`SchemaMapper::map_batch`] manually.
 ///
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 /// [`FileScanConfigBuilder`]: crate::file_scan_config::FileScanConfigBuilder
@@ -131,7 +130,7 @@ pub trait SchemaMapper: Debug + Send + Sync {
 /// [`BatchAdapter`]: datafusion_physical_expr_adapter::BatchAdapter
 #[deprecated(
     since = "52.0.0",
-    note = "DefaultSchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "DefaultSchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 #[derive(Clone, Debug, Default)]
 pub struct DefaultSchemaAdapterFactory;
@@ -152,12 +151,12 @@ impl DefaultSchemaAdapterFactory {
     /// Deprecated: Create a new factory for mapping batches from a file schema to a table schema.
     #[deprecated(
         since = "52.0.0",
-        note = "DefaultSchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "DefaultSchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     pub fn from_schema(table_schema: SchemaRef) -> Box<dyn SchemaAdapter> {
         // Note: this method did not return an error thus the errors are raised from the returned adapter
         warn!(
-            "DefaultSchemaAdapterFactory::from_schema is deprecated. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+            "DefaultSchemaAdapterFactory::from_schema is deprecated. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         );
         Box::new(DeprecatedSchemaAdapter {
             _projected_table_schema: table_schema,
@@ -181,7 +180,7 @@ impl SchemaAdapter for DeprecatedSchemaAdapter {
     ) -> Result<(Arc<dyn SchemaMapper>, Vec<usize>)> {
         not_impl_err!(
             "SchemaAdapter has been removed. Use PhysicalExprAdapterFactory instead. \
-            See upgrading.md for more details."
+            See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         )
     }
 }
@@ -196,7 +195,9 @@ impl SchemaAdapter for DeprecatedSchemaAdapter {
 /// Use [`BatchAdapter`] if you want to map a stream of [`RecordBatch`]es
 /// between one schema and another, i.e. if you were calling [`SchemaMapper::map_batch`] manually.
 ///
-/// See `upgrading.md` for more details.
+/// See the [52.0.0 upgrade guide] for more details.
+///
+/// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
 ///
 /// [`PhysicalExprAdapterFactory`]: datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
 /// [`FileScanConfigBuilder`]: crate::file_scan_config::FileScanConfigBuilder
@@ -204,7 +205,7 @@ impl SchemaAdapter for DeprecatedSchemaAdapter {
 /// [`BatchAdapter`]: datafusion_physical_expr_adapter::BatchAdapter
 #[deprecated(
     since = "52.0.0",
-    note = "SchemaMapping has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+    note = "SchemaMapping has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
 )]
 #[derive(Debug)]
 pub struct SchemaMapping {
@@ -216,7 +217,7 @@ impl SchemaMapper for SchemaMapping {
     fn map_batch(&self, _batch: RecordBatch) -> Result<RecordBatch> {
         not_impl_err!(
             "SchemaMapping has been removed. Use PhysicalExprAdapterFactory instead. \
-            See upgrading.md for more details."
+            See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         )
     }
 
@@ -226,7 +227,7 @@ impl SchemaMapper for SchemaMapping {
     ) -> Result<Vec<ColumnStatistics>> {
         not_impl_err!(
             "SchemaMapping has been removed. Use PhysicalExprAdapterFactory instead. \
-            See upgrading.md for more details."
+            See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         )
     }
 }

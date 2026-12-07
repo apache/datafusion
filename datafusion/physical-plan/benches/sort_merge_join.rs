@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Criterion benchmarks for Sort Merge Join
 //!
@@ -27,11 +14,13 @@ use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use datafusion_common::NullEquality;
+use datafusion_common::{JoinSide, NullEquality};
 use datafusion_execution::TaskContext;
-use datafusion_physical_expr::expressions::col;
+use datafusion_expr::Operator;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, col};
 use datafusion_physical_plan::collect;
-use datafusion_physical_plan::joins::{SortMergeJoinExec, utils::JoinOn};
+use datafusion_physical_plan::joins::SortMergeJoinExec;
+use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter, JoinOn};
 use datafusion_physical_plan::test::TestMemoryExec;
 use tokio::runtime::Runtime;
 
@@ -53,7 +42,7 @@ fn build_sorted_batches(
 /// `SortMergeJoinExec` takes arbitrary children, so the buffered side is not
 /// guaranteed to arrive in `batch_size`-sized batches. Small `batch_size`
 /// values make a single key group span many buffered batches, which is what
-/// drives `materialize_right_columns` onto its multi-source `interleave` path.
+/// drives `buffered_rows` onto its multi-source `interleave` path.
 fn build_sorted_batches_with_size(
     num_rows: usize,
     key_mod: usize,
@@ -104,10 +93,49 @@ fn schema() -> SchemaRef {
     ]))
 }
 
+/// The join filter `left.data < right.data`.
+fn data_lt_filter() -> JoinFilter {
+    data_filter(Operator::Lt)
+}
+
+/// The join filter `left.data <op> right.data`.
+fn data_filter(op: Operator) -> JoinFilter {
+    let column_indices = vec![
+        ColumnIndex {
+            index: 1,
+            side: JoinSide::Left,
+        },
+        ColumnIndex {
+            index: 1,
+            side: JoinSide::Right,
+        },
+    ];
+    let intermediate_schema = Schema::new(vec![
+        Field::new("left_data", DataType::Int64, false),
+        Field::new("right_data", DataType::Int64, false),
+    ]);
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("left_data", 0)),
+        op,
+        Arc::new(Column::new("right_data", 1)),
+    ));
+    JoinFilter::new(expression, column_indices, Arc::new(intermediate_schema))
+}
+
 fn do_join(
     left: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
     right: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
     join_type: datafusion_common::JoinType,
+    rt: &Runtime,
+) -> usize {
+    do_join_with_filter(left, right, join_type, None, rt)
+}
+
+fn do_join_with_filter(
+    left: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    right: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    join_type: datafusion_common::JoinType,
+    filter: Option<JoinFilter>,
     rt: &Runtime,
 ) -> usize {
     let on: JoinOn = vec![(
@@ -118,7 +146,7 @@ fn do_join(
         left,
         right,
         on,
-        None,
+        filter,
         join_type,
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
@@ -151,6 +179,21 @@ fn bench_smj(c: &mut Criterion) {
                 do_join(left, right, datafusion_common::JoinType::Inner, &rt)
             })
         });
+        // `left.data <= right.data` keeps every pair, and the indices of each
+        // freeze still form ranges, so the columns materialize as slices.
+        group.bench_function(BenchmarkId::new("inner_1to1_filtered", n), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_join_with_filter(
+                    left,
+                    right,
+                    datafusion_common::JoinType::Inner,
+                    Some(data_filter(Operator::LtEq)),
+                    &rt,
+                )
+            })
+        });
     }
 
     // 1:10 Inner Join — 100K left, 100K right, 10K distinct keys
@@ -166,6 +209,150 @@ fn bench_smj(c: &mut Criterion) {
                 do_join(left, right, datafusion_common::JoinType::Inner, &rt)
             })
         });
+    }
+
+    // 1:100 Inner Join — 20K left, 20K right, 200 distinct keys
+    // Every streamed row matches 100 buffered rows, so the join emits 2M rows.
+    {
+        let n = 20_000;
+        let key_mod = 200;
+        let left_batches = build_sorted_batches(n, key_mod, &s);
+        let right_batches = build_sorted_batches(n, key_mod, &s);
+        group.bench_function(BenchmarkId::new("inner_1to100", n), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_join(left, right, datafusion_common::JoinType::Inner, &rt)
+            })
+        });
+    }
+
+    // 1:100 Left Join with a filter — 20K left, 20K right, 200 distinct keys
+    // As in `inner_1to100`, every streamed row matches 100 buffered rows on the key,
+    // but here the pairs go through deferred filtering. `left.data < right.data`
+    // keeps about half of them, and none of the last streamed row of each key, which
+    // is null-joined.
+    {
+        let n = 20_000;
+        let key_mod = 200;
+        let left_batches = build_sorted_batches(n, key_mod, &s);
+        let right_batches = build_sorted_batches(n, key_mod, &s);
+        group.bench_function(BenchmarkId::new("left_1to100_filtered", n), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_join_with_filter(
+                    left,
+                    right,
+                    datafusion_common::JoinType::Left,
+                    Some(data_lt_filter()),
+                    &rt,
+                )
+            })
+        });
+    }
+
+    // 1:10 and 1:100 Inner Joins with a filter. `left.data < right.data` keeps
+    // about half of the pairs. A streamed row meets a run of 10 or 100 buffered
+    // rows.
+    for (n, key_mod, name) in [
+        (100_000, 10_000, "inner_1to10_filtered"),
+        (20_000, 200, "inner_1to100_filtered"),
+    ] {
+        let left_batches = build_sorted_batches(n, key_mod, &s);
+        let right_batches = build_sorted_batches(n, key_mod, &s);
+        group.bench_function(BenchmarkId::new(name, n), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_join_with_filter(
+                    left,
+                    right,
+                    datafusion_common::JoinType::Inner,
+                    Some(data_lt_filter()),
+                    &rt,
+                )
+            })
+        });
+    }
+
+    // 1:10 Inner Joins with a filter that keeps most pairs — 100K left, 100K right,
+    // 10K distinct keys. `left.data <> right.data` drops only the pair of a row with
+    // itself, keeping 90% of the pairs. The narrow case joins just `key` and `data`,
+    // so the filter reads half of the output columns.
+    {
+        let n = 100_000;
+        let key_mod = 10_000;
+        let left_batches = build_sorted_batches(n, key_mod, &s);
+        let right_batches = build_sorted_batches(n, key_mod, &s);
+        group.bench_function(
+            BenchmarkId::new("inner_1to10_high_pass_filtered", n),
+            |b| {
+                b.iter(|| {
+                    let left = make_exec(&left_batches, &s);
+                    let right = make_exec(&right_batches, &s);
+                    do_join_with_filter(
+                        left,
+                        right,
+                        datafusion_common::JoinType::Inner,
+                        Some(data_filter(Operator::NotEq)),
+                        &rt,
+                    )
+                })
+            },
+        );
+        let key_and_data = |batches: &[RecordBatch]| -> Vec<RecordBatch> {
+            batches
+                .iter()
+                .map(|b| b.project(&[0, 1]).unwrap())
+                .collect()
+        };
+        let left_batches = key_and_data(&left_batches);
+        let right_batches = key_and_data(&right_batches);
+        let narrow = left_batches[0].schema();
+        group.bench_function(
+            BenchmarkId::new("inner_1to10_high_pass_filtered_narrow", n),
+            |b| {
+                b.iter(|| {
+                    let left = make_exec(&left_batches, &narrow);
+                    let right = make_exec(&right_batches, &narrow);
+                    do_join_with_filter(
+                        left,
+                        right,
+                        datafusion_common::JoinType::Inner,
+                        Some(data_filter(Operator::NotEq)),
+                        &rt,
+                    )
+                })
+            },
+        );
+    }
+
+    // 1:1000 Inner Join with a selective filter — 2K left, 20K right, 20 keys
+    // Every streamed row meets a run of 1000 buffered rows, the shape of TPC-DS
+    // q72's `catalog_sales` to `inventory` join. Each key's 100 streamed rows take
+    // the smallest of its `data` values, so `left.data > right.data` keeps about
+    // 5% of the 2M pairs.
+    {
+        let keys = 20;
+        let left_batches = build_sorted_batches(keys * 100, keys, &s);
+        let right_batches = build_sorted_batches(keys * 1000, keys, &s);
+        group.bench_function(
+            BenchmarkId::new("inner_1to1000_selective_filtered", keys * 1000),
+            |b| {
+                b.iter(|| {
+                    let left = make_exec(&left_batches, &s);
+                    let right = make_exec(&right_batches, &s);
+                    do_join_with_filter(
+                        left,
+                        right,
+                        datafusion_common::JoinType::Inner,
+                        Some(data_filter(Operator::Gt)),
+                        &rt,
+                    )
+                })
+            },
+        );
     }
 
     // Left Join — 100K each, ~5% unmatched on left
@@ -215,7 +402,7 @@ fn bench_smj(c: &mut Criterion) {
     // small buffered batches.
     //
     // Every other case here keeps a key group inside a single buffered batch,
-    // so `materialize_right_columns` takes its single-source `take` fast path
+    // so `buffered_rows` takes its single-source `take` fast path
     // and never reaches `interleave`. Shrinking the buffered batch size makes
     // a group span `group_rows / rows_per_batch` batches, which is what the
     // source-index mapping is actually paid for. Four streamed rows share each

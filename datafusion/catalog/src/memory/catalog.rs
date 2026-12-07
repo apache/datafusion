@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`MemoryCatalogProvider`], [`MemoryCatalogProviderList`]: In-memory
 //! implementations of [`CatalogProviderList`] and [`CatalogProvider`].
@@ -103,12 +90,12 @@ impl Default for MemoryCatalogProvider {
 }
 
 impl CatalogProvider for MemoryCatalogProvider {
-    fn schema_names(&self) -> Vec<String> {
-        self.schemas.iter().map(|s| s.key().clone()).collect()
+    fn schema_names(&self) -> Result<Vec<String>> {
+        Ok(self.schemas.iter().map(|s| s.key().clone()).collect())
     }
 
-    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        self.schemas.get(name).map(|s| Arc::clone(s.value()))
+    fn schema(&self, name: &str) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        Ok(self.schemas.get(name).map(|s| Arc::clone(s.value())))
     }
 
     fn register_schema(
@@ -124,29 +111,27 @@ impl CatalogProvider for MemoryCatalogProvider {
         name: &str,
         cascade: bool,
     ) -> Result<Option<Arc<dyn SchemaProvider>>> {
-        if let Some(schema) = self.schema(name) {
-            let table_names = schema.table_names();
-            match (table_names.is_empty(), cascade) {
-                (true, _) | (false, true) => {
-                    let (_, removed) = self.schemas.remove(name).unwrap();
-                    Ok(Some(removed))
-                }
-                (false, false) => exec_err!(
+        let Some(schema) = self.schema(name)? else {
+            return Ok(None);
+        };
+        if !cascade {
+            let table_names = schema.table_names()?;
+            if !table_names.is_empty() {
+                return exec_err!(
                     "Cannot drop schema {} containing tables: {}",
                     name,
                     itertools::join(table_names.iter(), ", ")
-                ),
+                );
             }
-        } else {
-            Ok(None)
         }
+        Ok(self.schemas.remove(name).map(|(_, removed)| removed))
     }
 
     fn prepare_deregister_catalog(&self, cascade: bool) -> Result<()> {
         if !cascade && !self.schemas.is_empty() {
             return exec_err!(
                 "Cannot drop catalog containing schemas: {}",
-                itertools::join(self.schema_names().iter(), ", ")
+                itertools::join(self.schema_names()?.iter(), ", ")
             );
         }
 

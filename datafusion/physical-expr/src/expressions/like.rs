@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::PhysicalExpr;
 use arrow::datatypes::{DataType, Schema};
@@ -212,10 +199,17 @@ impl LikeExpr {
     }
 }
 
-/// used for optimize Dictionary like
-fn can_like_type(from_type: &DataType) -> bool {
+/// Whether LIKE can use the encoded value without a cast.
+fn can_like_type(from_type: &DataType, pattern_type: &DataType) -> bool {
     match from_type {
         DataType::Dictionary(_, inner_type_from) => **inner_type_from == DataType::Utf8,
+        DataType::RunEndEncoded(_, values) if *pattern_type == DataType::Utf8 => {
+            match values.data_type() {
+                DataType::Utf8 => true,
+                DataType::Dictionary(_, inner) => **inner == DataType::Utf8,
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -231,7 +225,7 @@ pub fn like(
     let expr_type = &expr.data_type(input_schema)?;
     let pattern_type = &pattern.data_type(input_schema)?;
     assert_or_internal_err!(
-        expr_type.eq(pattern_type) || can_like_type(expr_type),
+        expr_type.eq(pattern_type) || can_like_type(expr_type, pattern_type),
         "The type of {expr_type} AND {pattern_type} of like physical should be same"
     );
     Ok(Arc::new(LikeExpr::new(
