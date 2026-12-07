@@ -1375,12 +1375,12 @@ fn local_truncation_preserves_order(
     order.preserves(granularity)
 }
 
-/// Granularities coarser than minute whose local-time truncation keeps the order
-/// in one zone. Day and longer buckets outlast any offset change, so only the
-/// instants around each transition can go backwards; `hour` needs no transitions.
+/// Granularities of a day or longer whose local-time truncation keeps the order
+/// in one zone with transitions. Such buckets outlast any offset change, so only
+/// the instants around each transition can go backwards. `hour` is never kept,
+/// since an hour bucket is no longer than an offset change.
 #[derive(Clone, Copy)]
 struct LocalTruncationOrder {
-    hour: bool,
     day: bool,
     week: bool,
     month: bool,
@@ -1391,9 +1391,8 @@ struct LocalTruncationOrder {
 impl LocalTruncationOrder {
     /// `transitions` are the UTC offset transitions of `tz`, in epoch seconds.
     fn new(transitions: &[i64], tz: Tz) -> Self {
-        Self::from_fn(|granularity| match granularity {
-            DatePart::Hour => transitions.is_empty(),
-            _ => transitions.iter().all(|&transition| {
+        Self::from_fn(|granularity| {
+            transitions.iter().all(|&transition| {
                 let at = transition * NANOS_PER_SECOND;
                 matches!(
                     (
@@ -1402,13 +1401,12 @@ impl LocalTruncationOrder {
                     ),
                     (Ok(before), Ok(after)) if before <= after
                 )
-            }),
+            })
         })
     }
 
     fn from_fn(preserves: impl Fn(DatePart) -> bool) -> Self {
         Self {
-            hour: preserves(DatePart::Hour),
             day: preserves(DatePart::Day),
             week: preserves(DatePart::Week),
             month: preserves(DatePart::Month),
@@ -1419,7 +1417,6 @@ impl LocalTruncationOrder {
 
     fn preserves(&self, granularity: DatePart) -> bool {
         match granularity {
-            DatePart::Hour => self.hour,
             DatePart::Day => self.day,
             DatePart::Week => self.week,
             DatePart::Month => self.month,
