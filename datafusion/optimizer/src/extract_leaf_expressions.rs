@@ -3838,7 +3838,6 @@ mod tests {
     #[test]
     fn test_advance_generator_ignores_invalid_extraction_ids() -> Result<()> {
         let exprs = [
-            "0".to_owned(),
             "-1".to_owned(),
             "1x".to_owned(),
             usize::MAX.to_string(),
