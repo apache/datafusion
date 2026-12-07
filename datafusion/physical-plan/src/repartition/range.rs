@@ -68,6 +68,7 @@ impl RangeRouter {
     ) -> Result<Self> {
         validate_range_split_points(split_points, sort_options)?;
 
+        let mut did_coerce = false;
         let (data_types, split_points) = if let Some(target_dts) = data_types {
             if target_dts.len() != sort_options.len() {
                 return plan_err!(
@@ -76,7 +77,6 @@ impl RangeRouter {
                     target_dts.len()
                 );
             }
-            let mut did_coerce = false;
             let coerced_split_points = split_points
                 .iter()
                 .map(|sp| {
@@ -96,9 +96,6 @@ impl RangeRouter {
                     Ok(SplitPoint::new(vals))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if did_coerce {
-                validate_range_split_points(&coerced_split_points, sort_options)?;
-            }
             (target_dts.to_vec(), coerced_split_points)
         } else if !split_points.is_empty() {
             let dts: Vec<DataType> = (0..sort_options.len())
@@ -115,6 +112,9 @@ impl RangeRouter {
             && let Some(primitive_router) =
                 PrimitiveRangeRouter::try_new(&split_points, sort_options[0])
         {
+            if did_coerce {
+                validate_range_split_points(&split_points, sort_options)?;
+            }
             return Ok(Self {
                 data_types,
                 split_points,
@@ -124,8 +124,12 @@ impl RangeRouter {
         }
 
         // Try RowConverter path
-        let row_router =
-            RowConverterRangeRouter::try_new(&data_types, sort_options, &split_points)?;
+        let row_router = RowConverterRangeRouter::try_new(
+            &data_types,
+            sort_options,
+            &split_points,
+            did_coerce,
+        )?;
         Ok(Self {
             data_types,
             split_points,
@@ -516,6 +520,7 @@ impl RowConverterRangeRouter {
         data_types: &[DataType],
         sort_options: &[SortOptions],
         split_points: &[SplitPoint],
+        validate_order: bool,
     ) -> Result<Self> {
         let sort_fields = data_types
             .iter()
@@ -544,7 +549,21 @@ impl RowConverterRangeRouter {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            Some(row_converter.convert_columns(&split_point_arrays)?)
+            let rows = row_converter.convert_columns(&split_point_arrays)?;
+            if validate_order
+                && let Some(idx) = rows
+                    .iter()
+                    .zip(rows.iter().skip(1))
+                    .position(|(left, right)| left > right)
+            {
+                return plan_err!(
+                    "Range partitioning split points must be ordered: split point {idx} ({}) must be less than or equal to split point {} ({})",
+                    split_points[idx],
+                    idx + 1,
+                    split_points[idx + 1]
+                );
+            }
+            Some(rows)
         };
 
         Ok(Self {

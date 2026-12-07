@@ -2805,7 +2805,8 @@ mod tests {
     use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
         Array, ArrayRef, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
-        ListArray, StringArray, StringViewArray, TimestampNanosecondArray, UInt32Array,
+        ListArray, StringArray, StringViewArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray, UInt32Array,
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
@@ -3965,6 +3966,74 @@ mod tests {
                 && message.contains("must be less than or equal to split point 1")),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::ordered([None, Some(1)], true)]
+    #[case::unordered([Some(1), None], false)]
+    fn batch_partitioner_checks_list_splits_after_coercion(
+        #[case] values: [Option<i64>; 2],
+        #[case] ordered: bool,
+    ) -> Result<()> {
+        let lists = values.map(|value| {
+            ScalarValue::List(ScalarValue::new_list_nullable(
+                &[ScalarValue::Int64(value)],
+                &DataType::Int64,
+            ))
+        });
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("t", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+            Field::new("l", lists[0].data_type(), false),
+        ]));
+        let options = SortOptions::new(false, true);
+        let ordering = LexOrdering::new([
+            PhysicalSortExpr::new(col("t", &schema)?, options),
+            PhysicalSortExpr::new(col("l", &schema)?, options),
+        ])
+        .unwrap();
+        let split_points = [100, 200]
+            .into_iter()
+            .zip(lists.iter().cloned())
+            .map(|(ns, list)| {
+                SplitPoint::new(vec![
+                    ScalarValue::TimestampNanosecond(Some(ns), None),
+                    list,
+                ])
+            })
+            .collect();
+        let range_partitioning = RangePartitioning::try_new(ordering, split_points)?;
+        let partitioner = BatchPartitioner::try_new_range_partitioner(
+            &range_partitioning,
+            &schema,
+            metrics::Time::default(),
+        );
+
+        if ordered {
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![0, 0])),
+                    ScalarValue::iter_to_array(lists)?,
+                ],
+            )?;
+            let partitioned_batches = partitioner?
+                .partition_iter(batch.clone())?
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(
+                partitioned_batches,
+                vec![(1, batch.slice(0, 1)), (2, batch.slice(1, 1))]
+            );
+        } else {
+            let Err(err) = partitioner else {
+                panic!("split points must remain ordered after coercion");
+            };
+            assert!(
+                matches!(err, DataFusionError::Plan(ref message)
+                    if message.contains("Range partitioning split points must be ordered")),
+                "{err}"
+            );
+        }
         Ok(())
     }
 
