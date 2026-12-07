@@ -2998,8 +2998,12 @@ impl LazyBatchGenerator for ValuesBatchGenerator {
             return Ok(None);
         }
 
-        let end_row = (self.next_row + self.batch_size).min(self.rows.len());
-        let row_count = end_row - self.next_row;
+        let start_row = self.next_row;
+        let end_row = (start_row + self.batch_size).min(self.rows.len());
+        let row_count = end_row - start_row;
+        // Mark exhausted before fallible evaluation so a failed batch is not
+        // re-evaluated on subsequent polls.
+        self.next_row = self.rows.len();
 
         let placeholder_schema = Arc::new(Schema::empty());
         let placeholder_batch = RecordBatch::try_new_with_options(
@@ -3011,7 +3015,7 @@ impl LazyBatchGenerator for ValuesBatchGenerator {
         let n_col = self.schema.fields().len();
         let arrays = (0..n_col)
             .map(|j| {
-                (self.next_row..end_row)
+                (start_row..end_row)
                     .map(|i| {
                         let expr = &self.rows[i][j];
                         match expr.evaluate(&placeholder_batch)? {
@@ -4697,6 +4701,29 @@ mod tests {
                 row_idx += 1;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn values_batch_generator_exhausted_on_error() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let failing_expr: Arc<dyn PhysicalExpr> = Arc::new(expressions::BinaryExpr::new(
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+            Operator::Divide,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+        ));
+        let trailing_expr: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Int64(Some(42))));
+
+        let mut generator = ValuesBatchGenerator {
+            schema,
+            rows: Arc::new(vec![vec![failing_expr], vec![trailing_expr]]),
+            batch_size: 1,
+            next_row: 0,
+        };
+
+        assert!(generator.generate_next_batch().is_err());
+        assert!(generator.generate_next_batch()?.is_none());
         Ok(())
     }
 
