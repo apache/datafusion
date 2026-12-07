@@ -82,3 +82,7 @@ harness = false
 [[bench]]
 name = "eliminate_cross_join"
 harness = false
+
+[[bench]]
+name = "type_coercion"
+harness = false
