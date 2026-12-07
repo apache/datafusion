@@ -123,6 +123,10 @@ upgrade, please consider documenting it in the version-specific [Upgrade Guide].
 If an API's deprecation message already tells users which API to use, there is
 no need for a separate upgrade guide entry.
 
+The upgrade guide is for existing users who need to change their code to
+upgrade. It is not the place to highlight new features. In general, a change
+that does not require existing users to do anything does not need an entry.
+
 Each upgrade guide entry should explain what users need to change, give a
 simple example, and link to the PR or issue that made the change. Link to
 existing documentation for details it already covers. Keep any background to
