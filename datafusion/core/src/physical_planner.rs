@@ -2709,7 +2709,6 @@ fn resolves_to_target_scan(mut plan: &LogicalPlan, target: &TableReference) -> b
             LogicalPlan::Projection(p) => p.input.as_ref(),
             LogicalPlan::Filter(f) => f.input.as_ref(),
             LogicalPlan::Sort(s) => s.input.as_ref(),
-            LogicalPlan::Limit(l) => l.input.as_ref(),
             LogicalPlan::SubqueryAlias(a) => a.input.as_ref(),
             _ => return false,
         };
@@ -3045,6 +3044,24 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
     Ok(assignments)
 }
 
+fn replace_columns_bottom_up(
+    expr: Expr,
+    replacements: &HashMap<Column, Expr>,
+) -> Result<Expr> {
+    // Use `transform_up` explicitly so newly inserted replacement
+    // expressions are not revisited in this pass: their column
+    // references belong to the child plan rather than the current
+    // node's output schema, and will be resolved when descending.
+    expr.transform_up(|e| match &e {
+        Expr::Column(col) => match replacements.get(col) {
+            Some(replacement) => Ok(Transformed::yes(replacement.clone())),
+            None => Ok(Transformed::no(e)),
+        },
+        _ => Ok(Transformed::no(e)),
+    })
+    .map(|t| t.data)
+}
+
 /// Replace references to columns computed by projections in the DML input
 /// (such as the `__common_expr` columns added by common subexpression
 /// elimination) with the expressions that compute them, so that an assignment
@@ -3059,27 +3076,43 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
                     .into_iter()
                     .zip(projection.expr.iter().map(|e| e.clone().unalias()))
                     .collect();
-                // Use `transform_up` explicitly so newly inserted replacement
-                // expressions are not revisited in this pass: their column
-                // references belong to `projection.input` rather than its
-                // output, and will be resolved when the loop advances below.
-                expr = expr
-                    .transform_up(|e| match &e {
-                        Expr::Column(col) => match replacements.get(col) {
-                            Some(replacement) => {
-                                Ok(Transformed::yes(replacement.clone()))
-                            }
-                            None => Ok(Transformed::no(e)),
-                        },
-                        _ => Ok(Transformed::no(e)),
-                    })
-                    .map(|t| t.data)?;
+                expr = replace_columns_bottom_up(expr, &replacements)?;
                 projection.input.as_ref()
             }
             LogicalPlan::Filter(filter) => filter.input.as_ref(),
             LogicalPlan::Sort(sort) => sort.input.as_ref(),
             LogicalPlan::Limit(limit) => limit.input.as_ref(),
-            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            LogicalPlan::SubqueryAlias(alias) => {
+                let input_cols = alias.input.schema().columns();
+                if alias.schema.fields().len() != input_cols.len() {
+                    return internal_err!(
+                        "SubqueryAlias '{}' schema length ({}) does not match input schema length ({})",
+                        alias.alias,
+                        alias.schema.fields().len(),
+                        input_cols.len()
+                    );
+                }
+                let mut replacements = HashMap::with_capacity(input_cols.len() * 2);
+                let mut unqualified_counts: HashMap<&str, usize> =
+                    HashMap::with_capacity(input_cols.len());
+                for field in alias.schema.fields() {
+                    *unqualified_counts.entry(field.name().as_str()).or_insert(0) += 1;
+                }
+                for (alias_col, input_col) in
+                    alias.schema.columns().into_iter().zip(input_cols)
+                {
+                    let replacement = Expr::Column(input_col);
+                    if unqualified_counts.get(alias_col.name.as_str()) == Some(&1) {
+                        replacements.insert(
+                            Column::new_unqualified(alias_col.name.clone()),
+                            replacement.clone(),
+                        );
+                    }
+                    replacements.insert(alias_col, replacement);
+                }
+                expr = replace_columns_bottom_up(expr, &replacements)?;
+                alias.input.as_ref()
+            }
             _ => return Ok(expr),
         };
     }

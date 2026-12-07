@@ -1149,3 +1149,87 @@ async fn test_delete_rejects_projected_foreign_restriction_before_provider() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_delete_rebinds_alias_columns_positionally() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )?;
+    let mem_table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])?);
+    let target = provider_as_source(mem_table.clone());
+
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![col("original").alias("id")])?
+        .alias("t")?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+
+    let ctx = SessionContext::new();
+    let exec_plan = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec_plan, ctx.task_ctx()).await?;
+
+    let remaining = ctx.read_table(mem_table)?.collect().await?;
+    let remaining_ids: Vec<i32> = remaining
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(remaining_ids, vec![2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_update_rebinds_alias_columns_positionally() -> Result<()> {
+    let provider = Arc::new(CaptureUpdateProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![col("original").alias("id")])?
+        .alias("t")?
+        .project(vec![
+            col("t.id").alias("id"),
+            (col("t.id") * lit(10)).alias("value"),
+        ])?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Update,
+        Arc::new(input),
+    ));
+
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await?;
+
+    assert_eq!(
+        provider.captured_assignments(),
+        Some(vec![("value".to_string(), col("id") * lit(10))]),
+        "UPDATE assignment must resolve through alias to original id"
+    );
+    Ok(())
+}
