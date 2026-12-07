@@ -1142,7 +1142,8 @@ pub(super) struct MaterializingSortMergeJoinStream {
     // BUFFERED FIELDS:
     // These fields manage the properties and state of the buffered input.
     // ========================================================================
-    /// Input schema of buffered
+    /// Schema of the buffered batches, which keep the input's columns in
+    /// `buffered_projection`, if any
     pub buffered_schema: SchemaRef,
     /// Buffered data stream
     pub buffered: SendableRecordBatchStream,
@@ -1153,7 +1154,8 @@ pub(super) struct MaterializingSortMergeJoinStream {
     pub buffered_group_matched: bool,
     /// True once the buffered input has no more rows and no group remains
     pub buffered_exhausted: bool,
-    /// Join key columns of buffered
+    /// Join key columns of buffered, which address the input's columns and are
+    /// evaluated before a batch drops any
     pub on_buffered: Vec<PhysicalExprRef>,
 
     // ========================================================================
