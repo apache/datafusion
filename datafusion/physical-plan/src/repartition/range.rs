@@ -76,6 +76,7 @@ impl RangeRouter {
                     target_dts.len()
                 );
             }
+            let mut did_coerce = false;
             let coerced_split_points = split_points
                 .iter()
                 .map(|sp| {
@@ -87,6 +88,7 @@ impl RangeRouter {
                             if val.data_type() == *target_dt {
                                 Ok(val.clone())
                             } else {
+                                did_coerce = true;
                                 val.cast_to(target_dt)
                             }
                         })
@@ -94,6 +96,9 @@ impl RangeRouter {
                     Ok(SplitPoint::new(vals))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if did_coerce {
+                validate_range_split_points(&coerced_split_points, sort_options)?;
+            }
             (target_dts.to_vec(), coerced_split_points)
         } else if !split_points.is_empty() {
             let dts: Vec<DataType> = (0..sort_options.len())
@@ -900,6 +905,72 @@ mod tests {
         let col2 = Arc::new(Int64Array::from(vec![Some(1i64), Some(2i64)])) as ArrayRef;
 
         assert_routing(&router, &[col1, col2], &[0, 1], Some(&[vec![0], vec![1]]))
+    }
+
+    #[test]
+    fn test_router_rejects_descending_split_points_out_of_order_after_coercion() {
+        let split_points =
+            make_split_points_1d(vec![ScalarValue::from("2"), ScalarValue::from("10")]);
+        let err = RangeRouter::try_new_with_data_types(
+            &[SortOptions::new(true, false)],
+            &split_points,
+            &[DataType::Int64],
+        )
+        .expect_err("split points must remain in descending order after coercion");
+        assert!(
+            matches!(err, DataFusionError::Plan(ref message)
+            if message.contains("Range partitioning split points must be ordered")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_router_rejects_composite_split_points_out_of_order_after_coercion() {
+        let split_points = vec![
+            SplitPoint::new(vec![
+                ScalarValue::TimestampNanosecond(Some(100), None),
+                ScalarValue::Int64(Some(10)),
+            ]),
+            SplitPoint::new(vec![
+                ScalarValue::TimestampNanosecond(Some(200), None),
+                ScalarValue::Int64(Some(2)),
+            ]),
+        ];
+        let err = RangeRouter::try_new_with_data_types(
+            &[SortOptions::default(); 2],
+            &split_points,
+            &[
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                DataType::Int64,
+            ],
+        )
+        .expect_err("the second key must break ties after coercion");
+        assert!(
+            matches!(err, DataFusionError::Plan(ref message)
+            if message.contains("Range partitioning split points must be ordered")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_router_allows_equal_split_points_after_coercion() -> Result<()> {
+        let split_points = make_split_points_1d(vec![
+            ScalarValue::from("02"),
+            ScalarValue::from("2"),
+            ScalarValue::from("9"),
+        ]);
+        let router = RangeRouter::try_new_with_data_types(
+            &[SortOptions::default()],
+            &split_points,
+            &[DataType::Int64],
+        )?;
+        let input = Arc::new(Int64Array::from(vec![1, 2, 8, 9])) as ArrayRef;
+        assert_routing(
+            &router,
+            &[input],
+            &[0, 2, 2, 3],
+            Some(&[vec![0], vec![], vec![1, 2], vec![3]]),
+        )
     }
 
     #[test]

@@ -3942,6 +3942,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_partitioner_rejects_unordered_splits_after_coercion() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k", &schema)?)])
+                .unwrap();
+        let split_points = ["10", "2"]
+            .into_iter()
+            .map(|key| SplitPoint::new(vec![ScalarValue::from(key)]))
+            .collect();
+        let range_partitioning = RangePartitioning::try_new(ordering, split_points)?;
+        let Err(err) = BatchPartitioner::try_new_range_partitioner(
+            &range_partitioning,
+            &schema,
+            metrics::Time::default(),
+        ) else {
+            panic!("split points must remain ordered after coercion");
+        };
+        assert!(
+            matches!(err, DataFusionError::Plan(ref message)
+            if message.contains("Range partitioning split points must be ordered: split point 0")
+                && message.contains("must be less than or equal to split point 1")),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batch_partitioner_routes_decimal_with_wider_column_precision() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "k",
