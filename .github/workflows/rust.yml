@@ -48,9 +48,15 @@
 name: Rust
 
 env:
-  ASF_RUNNER_2_CPU_MERGE_QUEUE: &ASF_RUNNER_2_CPU_MERGE_QUEUE ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
-  ASF_RUNNER_4_CPU_MERGE_QUEUE: &ASF_RUNNER_4_CPU_MERGE_QUEUE ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 2 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-slim'.
+  ASF_RUNNER_2_CPU: &ASF_RUNNER_2_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+  # Use ASF 4 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-latest'.
+  ASF_RUNNER_4_CPU: &ASF_RUNNER_4_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 8 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
   ASF_RUNNER_8_CPU: &ASF_RUNNER_8_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
   ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
 
 concurrency:
@@ -136,7 +142,7 @@ jobs:
     name: cargo check datafusion-common features
     needs: linux-build-lib
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_4_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 15
     container:
       image: amd64/rust
@@ -360,7 +366,7 @@ jobs:
     name: cargo check datafusion-functions features
     needs: linux-build-lib
     if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_4_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -738,7 +744,7 @@ jobs:
   vendor:
     name: Verify Vendored Code
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -757,7 +763,7 @@ jobs:
   check-fmt:
     name: Check cargo fmt
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -770,7 +776,7 @@ jobs:
   check-workflow-tool-installs:
     name: Check GitHub Actions install tooling
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -814,7 +820,7 @@ jobs:
     name: check Cargo.toml formatting
     needs: linux-build-lib
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -864,7 +870,7 @@ jobs:
     name: check example README is up-to-date
     needs: linux-build-lib
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_4_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -895,7 +901,7 @@ jobs:
   # See: https://github.com/apache/datafusion/pull/14305
   examples-check-datafusion-crates:
     name: Check datafusion crates used in datafusion-examples
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -909,7 +915,7 @@ jobs:
   msrv:
     name: Verify MSRV (Min Supported Rust Version)
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_4_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -962,7 +968,7 @@ jobs:
   depcheck:
     name: Circular Dependency Check
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
-    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
