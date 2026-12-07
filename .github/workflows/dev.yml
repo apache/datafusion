@@ -3,6 +3,10 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 name: Dev
+
+env:
+  ASF_RUNNER_2_CPU_MERGE_QUEUE: &ASF_RUNNER_2_CPU_MERGE_QUEUE ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+
 on:
   push:
     branches-ignore:
@@ -24,7 +28,7 @@ concurrency:
 
 jobs:
   license-header-check:
-    runs-on: &small-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
     timeout-minutes: 10
     name: Check License Header
     steps:
@@ -38,7 +42,7 @@ jobs:
 
   prettier:
     name: Use prettier to check formatting of documents
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -51,7 +55,7 @@ jobs:
 
   markdown-link-check:
     name: Check Markdown Links
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -68,7 +72,7 @@ jobs:
 
   asf-yaml-check:
     name: Validate required_status_checks in .asf.yaml
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -83,7 +87,7 @@ jobs:
 
   typos:
     name: Spell Check with Typos
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU_MERGE_QUEUE
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
