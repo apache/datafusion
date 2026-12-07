@@ -103,10 +103,14 @@ impl RunOpt {
             println!("Q{query_id}: {sql}");
 
             let mut millis = Vec::with_capacity(iterations);
-            for i in 1..=iterations {
+            let mut sampler = self.common.sampler();
+            while let Some(i) = sampler.next_iteration().map(|i| i + 1) {
                 let start = Instant::now();
                 let results = ctx.sql(sql).await?.collect().await?;
                 let elapsed = start.elapsed();
+                if !sampler.record(elapsed) {
+                    continue;
+                }
                 let ms = elapsed.as_secs_f64() * 1000.0;
                 millis.push(ms);
                 let row_count: usize = results.iter().map(|b| b.num_rows()).sum();

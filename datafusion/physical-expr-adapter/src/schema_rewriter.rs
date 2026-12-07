@@ -196,6 +196,13 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
 /// Creates instances of [`PhysicalExprAdapter`] for given logical and physical schemas.
 ///
 /// See [`DefaultPhysicalExprAdapterFactory`] for the default implementation.
+///
+/// The Parquet scan calls [`Self::create`] once per file and rewrites the
+/// predicate and every projection expression with the returned adapter,
+/// even when the file schema matches the table schema.
+///
+/// Partition columns, and columns whose file statistics prove a single
+/// non-null value, are replaced with literals before the adapter runs.
 pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
     /// Create a new instance of the physical expression adapter.
     fn create(
@@ -221,10 +228,10 @@ impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        Ok(Arc::new(DefaultPhysicalExprAdapter {
+        Ok(Arc::new(DefaultPhysicalExprAdapter::new(
             logical_file_schema,
             physical_file_schema,
-        }))
+        )))
     }
 
     fn is_equivalent_to_default(&self) -> bool {
@@ -277,6 +284,10 @@ impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
 pub struct DefaultPhysicalExprAdapter {
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
+    /// Cached check of whether the logical and physical file schemas are
+    /// equal. When they are, no column needs a cast or a null fill, so
+    /// `rewrite` only remaps column indices.
+    schemas_match: bool,
 }
 
 impl DefaultPhysicalExprAdapter {
@@ -285,15 +296,41 @@ impl DefaultPhysicalExprAdapter {
     /// This adapter rewrites expressions to match the physical schema of the file being scanned,
     /// handling type mismatches and missing columns by filling them with default values.
     pub fn new(logical_file_schema: SchemaRef, physical_file_schema: SchemaRef) -> Self {
+        let schemas_match = logical_file_schema == physical_file_schema;
         Self {
             logical_file_schema,
             physical_file_schema,
+            schemas_match,
         }
     }
 }
 
 impl PhysicalExprAdapter for DefaultPhysicalExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        if self.schemas_match {
+            // No casts or missing columns, but a `Column` may still carry its
+            // index in the table schema (for example after partition columns),
+            // so remap it by name. The positional check keeps the common case
+            // O(1) per column. An unchanged tree keeps its `Arc`.
+            let fields = self.physical_file_schema.fields();
+            return expr
+                .transform(|e| {
+                    let Some(column) = e.downcast_ref::<Column>() else {
+                        return Ok(Transformed::no(e));
+                    };
+                    if fields
+                        .get(column.index())
+                        .is_some_and(|f| f.name() == column.name())
+                    {
+                        return Ok(Transformed::no(e));
+                    }
+                    let index = self.physical_file_schema.index_of(column.name())?;
+                    Ok(Transformed::yes(
+                        Arc::new(Column::new(column.name(), index)) as _,
+                    ))
+                })
+                .data();
+        }
         let mut rewriter = DefaultPhysicalExprAdapterRewriter {
             logical_file_schema: Arc::clone(&self.logical_file_schema),
             physical_file_schema: Arc::clone(&self.physical_file_schema),
@@ -957,11 +994,34 @@ mod tests {
         Array, BooleanArray, GenericListArray, Int32Array, Int64Array, RecordBatch,
         RecordBatchOptions, StringArray, StringViewArray, StructArray, record_batch,
     };
-    use arrow::datatypes as arrow_schema;
     use arrow::datatypes::{Field, Fields, Schema};
     use datafusion_common::assert_contains;
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{self, Column, Literal, col};
+
+    #[test]
+    fn test_matching_schemas_remap_index_and_reject_unknown_name() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let adapter =
+            DefaultPhysicalExprAdapter::new(Arc::clone(&schema), Arc::clone(&schema));
+
+        let correct: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let rewritten = adapter.rewrite(Arc::clone(&correct)).unwrap();
+        assert!(Arc::ptr_eq(&rewritten, &correct));
+
+        let stale: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 0));
+        let rewritten = adapter.rewrite(stale).unwrap();
+        let column = rewritten.downcast_ref::<Column>().unwrap();
+        assert_eq!((column.name(), column.index()), ("b", 1));
+
+        let err = adapter
+            .rewrite(Arc::new(Column::new("typo", 0)))
+            .unwrap_err();
+        assert_contains!(err.to_string(), "typo");
+    }
 
     fn assert_cast_expr(expr: &Arc<dyn PhysicalExpr>) -> &CastExpr {
         expr.downcast_ref::<CastExpr>().expect("Expected CastExpr")
