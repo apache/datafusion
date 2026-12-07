@@ -503,7 +503,7 @@ main() {
                     run_asof_join
                     run_nlj
                     run_hj
-                    run_tpcds
+                    run_tpcds "1"
                     run_smj
                     run_dict 
                     run_null_aware_join
@@ -548,7 +548,7 @@ main() {
                     run_asof_join
                     ;;
                 tpcds)
-                    run_tpcds
+                    run_tpcds "1"
                     ;;
                 cancellation)
                     run_cancellation
@@ -1091,20 +1091,26 @@ run_tpch_mem() {
 }
 
 # Runs the tpcds benchmark
+# Scale factor should be passed as the first argument
 run_tpcds() {
-    TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
+    SCALE_FACTOR=$1
+    if [ -z "$SCALE_FACTOR" ] ; then
+        echo "Internal error: Scale factor not specified"
+        exit 1
+    fi
+    TPCDS_DIR="${DATA_DIR}/tpcds_sf$SCALE_FACTOR"
 
     # Check if TPCDS data directory and representative file exists
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
         echo "" >&2
         echo "Please prepare TPC-DS data first by following instructions:" >&2
-        echo "  ./bench.sh data tpcds" >&2
+        echo "  ./bench.sh data tpcds$SCALE_FACTOR" >&2
         echo "" >&2
         exit 1
     fi
 
     echo "Running tpcds benchmark..."
-    run_benchmark_runner tpcds_sf1 tpcds --scale-factor 1 --path "${DATA_DIR}"
+    run_benchmark_runner "tpcds_sf${SCALE_FACTOR}" tpcds --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the compile profile benchmark helper
