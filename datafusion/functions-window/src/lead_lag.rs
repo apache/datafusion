@@ -159,7 +159,7 @@ static LAG_DOCUMENTATION: LazyLock<Documentation> = LazyLock::new(|| {
         .with_argument("offset", "Integer. Specifies how many rows back \
         the value of expression should be retrieved. Defaults to 1.")
         .with_argument("default", "The default value if the offset is \
-        not within the partition. Must be of the same type as expression.")
+        not within the partition. Must be of the same type as expression. Defaults to NULL.")
         .with_sql_example(r#"
 ```sql
 -- Example usage of the lag window function:
@@ -195,7 +195,7 @@ static LEAD_DOCUMENTATION: LazyLock<Documentation> = LazyLock::new(|| {
         .with_argument("offset", "Integer. Specifies how many rows \
         forward the value of expression should be retrieved. Defaults to 1.")
         .with_argument("default", "The default value if the offset is \
-        not within the partition. Must be of the same type as expression.")
+        not within the partition. Must be of the same type as expression. Defaults to NULL.")
         .with_sql_example(r#"
 ```sql
 -- Example usage of lead window function:
