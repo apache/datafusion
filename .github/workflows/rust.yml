@@ -59,6 +59,13 @@ env:
   # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
   ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
 
+  # Skip fork PRs to main; CI runs on the fork and again in the merge queue.
+  RUN_UNLESS_FORK_PR_TO_MAIN: &RUN_UNLESS_FORK_PR_TO_MAIN ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+  # Skip upstream main pushes; the merge queue checks them first.
+  RUN_UNLESS_POST_MERGE_PUSH: &RUN_UNLESS_POST_MERGE_PUSH ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
+  # Run when neither skip condition above applies.
+  RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH: &RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+
 concurrency:
   # Fork pushes cancel superseded runs on the same branch. Upstream main and
   # merge queue runs keep separate groups for each SHA.
@@ -89,7 +96,7 @@ jobs:
   # Check crate compiles and base cargo check passes
   linux-build-lib:
     name: linux build test
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_8_CPU
     timeout-minutes: 45
     container:
@@ -141,7 +148,7 @@ jobs:
   linux-datafusion-common-features:
     name: cargo check datafusion-common features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 15
     container:
@@ -173,7 +180,7 @@ jobs:
   linux-datafusion-substrait-features:
     name: cargo check datafusion-substrait features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     env:
       CARGO_INCREMENTAL: "0"
     runs-on: *ASF_RUNNER_16_CPU
@@ -222,7 +229,7 @@ jobs:
   linux-datafusion-proto-features:
     name: cargo check datafusion-proto features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -260,7 +267,7 @@ jobs:
   linux-datafusion-ffi-features:
     name: cargo check datafusion-ffi features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -288,7 +295,7 @@ jobs:
   linux-cargo-check-datafusion:
     name: cargo check datafusion features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     env:
       CARGO_INCREMENTAL: "0"
     runs-on: *ASF_RUNNER_16_CPU
@@ -365,7 +372,7 @@ jobs:
   linux-cargo-check-datafusion-functions:
     name: cargo check datafusion-functions features
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
@@ -408,7 +415,7 @@ jobs:
   linux-test:
     name: cargo test (amd64)
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 90
     container:
@@ -475,7 +482,7 @@ jobs:
   linux-test-datafusion-cli:
     name: cargo test datafusion-cli (amd64)
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     steps:
@@ -515,7 +522,7 @@ jobs:
   linux-test-example:
     name: cargo examples (amd64)
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
@@ -548,7 +555,7 @@ jobs:
   linux-test-doc:
     name: cargo test doc (amd64)
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -572,7 +579,7 @@ jobs:
   linux-rustdoc:
     name: cargo doc
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -589,7 +596,7 @@ jobs:
 
   linux-wasm-pack:
     name: build and run with wasm-pack
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -622,7 +629,7 @@ jobs:
   verify-benchmark-results:
     name: verify benchmark results (amd64)
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 45
     container:
@@ -656,7 +663,7 @@ jobs:
   sqllogictest-postgres:
     name: "Run sqllogictest with Postgres runner"
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -695,7 +702,7 @@ jobs:
   sqllogictest-substrait:
     name: "Run sqllogictest in Substrait round-trip mode"
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -743,7 +750,7 @@ jobs:
 
   vendor:
     name: Verify Vendored Code
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
@@ -762,7 +769,7 @@ jobs:
 
   check-fmt:
     name: Check cargo fmt
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
+    if: *RUN_UNLESS_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
@@ -775,7 +782,7 @@ jobs:
 
   check-workflow-tool-installs:
     name: Check GitHub Actions install tooling
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
+    if: *RUN_UNLESS_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
@@ -787,7 +794,7 @@ jobs:
   clippy:
     name: clippy
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
@@ -819,7 +826,7 @@ jobs:
   cargo-toml-formatting-checks:
     name: check Cargo.toml formatting
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
@@ -838,7 +845,7 @@ jobs:
   config-docs-check:
     name: check configs.md and ***_functions.md is up-to-date
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -869,7 +876,7 @@ jobs:
   examples-docs-check:
     name: check example README is up-to-date
     needs: linux-build-lib
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
@@ -914,7 +921,7 @@ jobs:
   # - datafusion-cli
   msrv:
     name: Verify MSRV (Min Supported Rust Version)
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
@@ -967,7 +974,7 @@ jobs:
   # publishing them to crates.io, with a publishing dry run.
   depcheck:
     name: Circular Dependency Check
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
+    if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
