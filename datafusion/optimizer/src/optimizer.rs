@@ -250,10 +250,10 @@ impl OptimizerConfig for OptimizerContext {
 /// | `unions_to_filter`                        | [`UnionsToFilter`]               | Merges `UNION DISTINCT` branches over the same source into one filtered branch.                                                  |
 /// | `simplify_expressions`                    | [`SimplifyExpressions`]          | Constant-folds and simplifies expressions.                                                                                       |
 /// | `replace_distinct_aggregate`              | [`ReplaceDistinctWithAggregate`] | Rewrites `DISTINCT` and `DISTINCT ON` into aggregates.                                                                           |
-/// | `eliminate_join`                          | [`EliminateJoin`]                | Rewrites inner joins to semi joins, drops unused outer join sides, and replaces always-false inner joins with an empty relation. |
 /// | `decorrelate_predicate_subquery`          | [`DecorrelatePredicateSubquery`] | Rewrites `IN` and `EXISTS` subqueries into semi or anti joins.                                                                   |
 /// | `scalar_subquery_to_join`                 | [`ScalarSubqueryToJoin`]         | Rewrites scalar subqueries into joins.                                                                                           |
 /// | `decorrelate_lateral_join`                | [`DecorrelateLateralJoin`]       | Rewrites lateral joins into regular joins.                                                                                       |
+/// | `eliminate_join`                          | [`EliminateJoin`]                | Simplifies joins, pushes eligible semi joins below inner joins, drops unused outer join sides, and removes always-false joins.   |
 /// | `extract_equijoin_predicate`              | [`ExtractEquijoinPredicate`]     | Splits join filters into equijoin keys and residual predicates.                                                                  |
 /// | `eliminate_duplicated_expr`               | [`EliminateDuplicatedExpr`]      | Removes duplicate expressions from projections, aggregates, and similar operators.                                               |
 /// | `eliminate_filter`                        | [`EliminateFilter`]              | Drops always-true filters and replaces always-false or NULL filters with an empty relation.                                      |
@@ -314,10 +314,12 @@ impl Optimizer {
             Arc::new(UnionsToFilter::new()),
             Arc::new(SimplifyExpressions::new()),
             Arc::new(ReplaceDistinctWithAggregate::new()),
-            Arc::new(EliminateJoin::new()),
             Arc::new(DecorrelatePredicateSubquery::new()),
             Arc::new(ScalarSubqueryToJoin::new()),
             Arc::new(DecorrelateLateralJoin::new()),
+            // Run after decorrelation so join simplifications can also see
+            // the semi joins and inner joins introduced by those rules.
+            Arc::new(EliminateJoin::new()),
             Arc::new(ExtractEquijoinPredicate::new()),
             Arc::new(EliminateDuplicatedExpr::new()),
             Arc::new(EliminateFilter::new()),

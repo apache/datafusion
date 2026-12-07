@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`EliminateJoin`] rewrites joins to simpler forms to make them cheaper
-//! to evaluate. We implement three distinct rewrites:
+//! to evaluate. We implement four distinct rewrites:
 //!
 //! * An inner join can be rewritten to an empty relation if the join condition
 //!   is trivially false.
@@ -31,6 +31,12 @@
 //!   either way the row is emitted. Symmetrically, a right outer join `L ⟖ R`
 //!   can be replaced by `R` when L's columns are unused and L cannot multiply
 //!   R's rows.
+//!
+//! * A semi join over an inner join can be pushed into one inner input when all
+//!   of its output-side keys reference that input. For example,
+//!   `(L ⋈ M) ⋉ R` becomes `(L ⋉ R) ⋈ M` when the semi-join keys reference
+//!   only L. This applies the existence filter before the inner join can
+//!   multiply rows.
 //!
 //! # Overview
 //!
@@ -60,15 +66,16 @@
 //! `rewrite_single_input`; nodes that alter column requirements or
 //! duplicate-sensitivity (projection, aggregate, sort, ...) adjust it first.
 use crate::utils::{
-    for_each_referenced_index, is_duplicate_insensitive_aggregate, is_repeatable,
+    for_each_referenced_index, has_all_column_refs, is_duplicate_insensitive_aggregate,
+    is_repeatable, schema_columns,
 };
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    DFSchema, Dependency, HashSet, NullEquality, Result, ScalarValue,
+    Column, DFSchema, Dependency, HashMap, HashSet, NullEquality, Result, ScalarValue,
 };
 use datafusion_expr::{
-    Expr, JoinType,
+    Expr, JoinConstraint, JoinType,
     logical_plan::{
         Aggregate, Distinct, DistinctOn, EmptyRelation, Filter, Join, Limit, LogicalPlan,
         Partitioning, Projection, Repartition, Sort, SubqueryAlias,
@@ -147,10 +154,7 @@ impl LiveColumns {
     }
 }
 
-/// Rewrites an inner join to a semi join when one input only filters the
-/// other, removes an outer join whose non-preserved side is unused and cannot
-/// multiply the preserved side's rows, and replaces an always-false inner join
-/// with an empty relation.
+/// Rewrites joins to cheaper equivalent forms.
 #[derive(Default, Debug)]
 pub struct EliminateJoin;
 
@@ -422,6 +426,10 @@ fn rewrite_join(
         )));
     }
 
+    if let Some(plan) = push_semi_join_below_inner(&join)? {
+        return Ok(Transformed::yes(plan));
+    }
+
     let (visible_left, visible_right) = split_join_output_columns(&join, live);
 
     // A semi join may stop evaluating conditions after finding a match.
@@ -525,6 +533,183 @@ fn rewrite_join(
             null_aware: join.null_aware,
             null_aware_value_keys: join.null_aware_value_keys,
         })))
+    }
+}
+
+/// Pushes a semi join into the one input of an inner join that contains all of
+/// its output-side keys.
+///
+/// For example, `(L ⋈ M) ⋉ R` becomes `(L ⋉ R) ⋈ M` when the semi-join
+/// keys reference only `L`. Applying the selective existence check before the
+/// inner join avoids joining rows that the semi join will later discard.
+fn push_semi_join_below_inner(join: &Join) -> Result<Option<LogicalPlan>> {
+    if join.on.is_empty()
+        || join.filter.is_some()
+        || join.join_constraint != JoinConstraint::On
+        || join.null_aware
+        || join.null_aware_value_keys != 0
+        || !join
+            .on
+            .iter()
+            .all(|(left, right)| is_repeatable(left) && is_repeatable(right))
+    {
+        return Ok(None);
+    }
+
+    let (survivor, mut survivor_exprs) = match join.join_type {
+        JoinType::LeftSemi => (
+            &join.left,
+            join.on
+                .iter()
+                .map(|(left, _)| left.clone())
+                .collect::<Vec<_>>(),
+        ),
+        JoinType::RightSemi => (
+            &join.right,
+            join.on
+                .iter()
+                .map(|(_, right)| right.clone())
+                .collect::<Vec<_>>(),
+        ),
+        _ => return Ok(None),
+    };
+
+    // Decorrelated subqueries commonly put a projection between the semi join
+    // and the inner join. Pierce a repeatable projection and translate the
+    // semi-join keys to the expressions computed by its input. The projection
+    // is rebuilt above the rewritten join below.
+    let (inner_plan, projection) = match survivor.as_ref() {
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(is_repeatable) =>
+        {
+            let replacements: HashMap<_, _> = projection
+                .schema
+                .columns()
+                .into_iter()
+                .zip(projection.expr.iter().map(unalias_expr))
+                .collect();
+            survivor_exprs = survivor_exprs
+                .into_iter()
+                .map(|expr| replace_projection_columns(expr, &replacements))
+                .collect::<Result<_>>()?;
+            (projection.input.as_ref(), Some(projection))
+        }
+        plan => (plan, None),
+    };
+
+    let LogicalPlan::Join(inner) = inner_plan else {
+        return Ok(None);
+    };
+    if inner.join_type != JoinType::Inner {
+        return Ok(None);
+    }
+    if !inner
+        .on
+        .iter()
+        .all(|(left, right)| is_repeatable(left) && is_repeatable(right))
+        || !inner.filter.iter().all(is_repeatable)
+    {
+        return Ok(None);
+    }
+
+    let left_columns = schema_columns(inner.left.schema());
+    let right_columns = schema_columns(inner.right.schema());
+    let references_left = survivor_exprs
+        .iter()
+        .all(|expr| has_all_column_refs(expr, &left_columns));
+    let references_right = survivor_exprs
+        .iter()
+        .all(|expr| has_all_column_refs(expr, &right_columns));
+
+    // Skip ambiguous expressions, including constants. There is no useful
+    // reason to choose one side, and doing so would make plan shape depend on
+    // input order.
+    let push_left = match (references_left, references_right) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => return Ok(None),
+    };
+
+    let target = if push_left {
+        Arc::clone(&inner.left)
+    } else {
+        Arc::clone(&inner.right)
+    };
+    let pushed = match join.join_type {
+        JoinType::LeftSemi => Join::try_new(
+            target,
+            Arc::clone(&join.right),
+            join.on.clone(),
+            None,
+            JoinType::LeftSemi,
+            join.join_constraint,
+            join.null_equality,
+            false,
+        )?,
+        JoinType::RightSemi => Join::try_new(
+            Arc::clone(&join.left),
+            target,
+            join.on.clone(),
+            None,
+            JoinType::RightSemi,
+            join.join_constraint,
+            join.null_equality,
+            false,
+        )?,
+        _ => unreachable!(),
+    };
+
+    let (left, right) = if push_left {
+        (
+            Arc::new(LogicalPlan::Join(pushed)),
+            Arc::clone(&inner.right),
+        )
+    } else {
+        (Arc::clone(&inner.left), Arc::new(LogicalPlan::Join(pushed)))
+    };
+    let inner = Join::try_new(
+        left,
+        right,
+        inner.on.clone(),
+        inner.filter.clone(),
+        JoinType::Inner,
+        inner.join_constraint,
+        inner.null_equality,
+        inner.null_aware,
+    )?
+    .with_null_aware_value_keys(inner.null_aware_value_keys);
+
+    let inner = LogicalPlan::Join(inner);
+    if let Some(projection) = projection {
+        let mut projection = projection.clone();
+        projection.input = Arc::new(inner);
+        Ok(Some(LogicalPlan::Projection(projection)))
+    } else {
+        Ok(Some(inner))
+    }
+}
+
+fn replace_projection_columns(
+    expr: Expr,
+    replacements: &HashMap<Column, &Expr>,
+) -> Result<Expr> {
+    expr.transform_up(|expr| {
+        if let Expr::Column(column) = &expr
+            && let Some(replacement) = replacements.get(column)
+        {
+            Ok(Transformed::yes((*replacement).clone()))
+        } else {
+            Ok(Transformed::no(expr))
+        }
+    })
+    .data()
+}
+
+fn unalias_expr(expr: &Expr) -> &Expr {
+    if let Expr::Alias(alias) = expr {
+        unalias_expr(&alias.expr)
+    } else {
+        expr
     }
 }
 
@@ -1636,27 +1821,134 @@ mod tests {
     }
 
     #[test]
-    fn existing_semi_join_passes_through_unchanged() -> Result<()> {
-        // A join that is already a semi join is threaded through unchanged: the rule
-        // only rewrites inner joins. This exercises the context-propagation paths for
-        // a non-inner join type, whose existence side contributes no live columns.
+    fn left_semi_join_is_pushed_below_inner_join() -> Result<()> {
         let left = scan("l", &test_schema(), Constraints::default())?;
+        let middle = scan("m", &test_schema(), Constraints::default())?;
         let right = scan("r", &test_schema(), Constraints::default())?;
-        let plan = LogicalPlanBuilder::from(left)
+        let inner = LogicalPlanBuilder::from(left)
+            .join(middle, Inner, (vec!["l.id"], vec!["m.id"]), None)?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
             .join(
                 right,
                 JoinType::LeftSemi,
                 (vec!["l.id"], vec!["r.id"]),
                 None,
             )?
-            .project(vec![col("l.x")])?
             .build()?;
 
         assert_optimized_plan_equal!(plan, @r"
-        Projection: l.x
+        Inner Join: l.id = m.id
           LeftSemi Join: l.id = r.id
             TableScan: l
             TableScan: r
+          TableScan: m
+        ")
+    }
+
+    #[test]
+    fn semi_join_is_pushed_through_projection() -> Result<()> {
+        let left = scan("l", &test_schema(), Constraints::default())?;
+        let middle = scan("m", &test_schema(), Constraints::default())?;
+        let right = scan("r", &test_schema(), Constraints::default())?;
+        let inner = LogicalPlanBuilder::from(left)
+            .join(middle, Inner, (vec!["l.id"], vec!["m.id"]), None)?
+            .project(vec![col("l.id"), col("l.x"), col("m.x")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(
+                right,
+                JoinType::LeftSemi,
+                (vec!["l.id"], vec!["r.id"]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: l.id, l.x, m.x
+          Inner Join: l.id = m.id
+            LeftSemi Join: l.id = r.id
+              TableScan: l
+              TableScan: r
+            TableScan: m
+        ")
+    }
+
+    #[test]
+    fn right_semi_join_is_pushed_below_inner_join() -> Result<()> {
+        let left = scan("l", &test_schema(), Constraints::default())?;
+        let middle = scan("m", &test_schema(), Constraints::default())?;
+        let right = scan("r", &test_schema(), Constraints::default())?;
+        let inner = LogicalPlanBuilder::from(middle)
+            .join(right, Inner, (vec!["m.id"], vec!["r.id"]), None)?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                inner,
+                JoinType::RightSemi,
+                (vec!["l.id"], vec!["r.id"]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: m.id = r.id
+          TableScan: m
+          RightSemi Join: l.id = r.id
+            TableScan: l
+            TableScan: r
+        ")
+    }
+
+    #[test]
+    fn semi_join_is_not_pushed_when_keys_reference_both_inner_inputs() -> Result<()> {
+        let left = scan("l", &test_schema(), Constraints::default())?;
+        let middle = scan("m", &test_schema(), Constraints::default())?;
+        let right = scan("r", &test_schema(), Constraints::default())?;
+        let inner = LogicalPlanBuilder::from(left)
+            .join(middle, Inner, (vec!["l.id"], vec!["m.id"]), None)?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(
+                right,
+                JoinType::LeftSemi,
+                (vec!["l.id", "m.x"], vec!["r.id", "r.x"]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        LeftSemi Join: l.id = r.id, m.x = r.x
+          Inner Join: l.id = m.id
+            TableScan: l
+            TableScan: m
+          TableScan: r
+        ")
+    }
+
+    #[test]
+    fn semi_join_with_residual_filter_is_not_pushed() -> Result<()> {
+        let left = scan("l", &test_schema(), Constraints::default())?;
+        let middle = scan("m", &test_schema(), Constraints::default())?;
+        let right = scan("r", &test_schema(), Constraints::default())?;
+        let inner = LogicalPlanBuilder::from(left)
+            .join(middle, Inner, (vec!["l.id"], vec!["m.id"]), None)?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(
+                right,
+                JoinType::LeftSemi,
+                (vec!["l.id"], vec!["r.id"]),
+                Some(col("l.x").gt(col("r.x"))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        LeftSemi Join: l.id = r.id Filter: l.x > r.x
+          Inner Join: l.id = m.id
+            TableScan: l
+            TableScan: m
+          TableScan: r
         ")
     }
 
