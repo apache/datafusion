@@ -48,6 +48,17 @@
 name: Rust
 
 env:
+  # Use ASF 2 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-slim'.
+  ASF_RUNNER_2_CPU: &ASF_RUNNER_2_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+  # Use ASF 4 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-latest'.
+  ASF_RUNNER_4_CPU: &ASF_RUNNER_4_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 8 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_8_CPU: &ASF_RUNNER_8_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+
   # Skip fork PRs to main; CI runs on the fork and again in the merge queue.
   RUN_UNLESS_FORK_PR_TO_MAIN: &RUN_UNLESS_FORK_PR_TO_MAIN ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
   # Skip upstream main pushes; the merge queue checks them first.
@@ -86,7 +97,7 @@ jobs:
   linux-build-lib:
     name: linux build test
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_8_CPU
     timeout-minutes: 45
     container:
       image: amd64/rust
@@ -138,7 +149,7 @@ jobs:
     name: cargo check datafusion-common features
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: &xlarge-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 15
     container:
       image: amd64/rust
@@ -172,7 +183,7 @@ jobs:
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     env:
       CARGO_INCREMENTAL: "0"
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -219,7 +230,7 @@ jobs:
     name: cargo check datafusion-proto features
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -257,7 +268,7 @@ jobs:
     name: cargo check datafusion-ffi features
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -287,7 +298,7 @@ jobs:
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     env:
       CARGO_INCREMENTAL: "0"
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -362,7 +373,7 @@ jobs:
     name: cargo check datafusion-functions features
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: *xlarge-runner
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -405,7 +416,7 @@ jobs:
     name: cargo test (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 90
     container:
       image: amd64/rust
@@ -472,7 +483,7 @@ jobs:
     name: cargo test datafusion-cli (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
@@ -512,7 +523,7 @@ jobs:
     name: cargo examples (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
       image: amd64/rust
@@ -545,7 +556,7 @@ jobs:
     name: cargo test doc (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -569,7 +580,7 @@ jobs:
     name: cargo doc
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -619,7 +630,7 @@ jobs:
     name: verify benchmark results (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 45
     container:
       image: amd64/rust
@@ -653,7 +664,7 @@ jobs:
     name: "Run sqllogictest with Postgres runner"
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -692,7 +703,7 @@ jobs:
     name: "Run sqllogictest in Substrait round-trip mode"
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -740,7 +751,7 @@ jobs:
   vendor:
     name: Verify Vendored Code
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: &small-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -759,7 +770,7 @@ jobs:
   check-fmt:
     name: Check cargo fmt
     if: *RUN_UNLESS_POST_MERGE_PUSH
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -772,7 +783,7 @@ jobs:
   check-workflow-tool-installs:
     name: Check GitHub Actions install tooling
     if: *RUN_UNLESS_POST_MERGE_PUSH
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -784,7 +795,7 @@ jobs:
     name: clippy
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
       image: amd64/rust
@@ -816,7 +827,7 @@ jobs:
     name: check Cargo.toml formatting
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -835,7 +846,7 @@ jobs:
     name: check configs.md and ***_functions.md is up-to-date
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+    runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -866,7 +877,7 @@ jobs:
     name: check example README is up-to-date
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: *xlarge-runner
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -897,7 +908,7 @@ jobs:
   # See: https://github.com/apache/datafusion/pull/14305
   examples-check-datafusion-crates:
     name: Check datafusion crates used in datafusion-examples
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -911,7 +922,7 @@ jobs:
   msrv:
     name: Verify MSRV (Min Supported Rust Version)
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: *xlarge-runner
+    runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
       image: amd64/rust
@@ -964,7 +975,7 @@ jobs:
   depcheck:
     name: Circular Dependency Check
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
