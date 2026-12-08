@@ -1738,22 +1738,16 @@ run_sort_tpch() {
 
 # Runs the sort tpch integration benchmark with limit 100 (topk)
 run_topk_tpch() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/run_topk_tpch.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running topk tpch benchmark..."
-
-    $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" --limit 100 ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner run_topk_tpch sort_tpch --scale-factor 1 --limit true \
+      --path "${DATA_DIR}"
 }
 
 # Runs the sorted sort tpch integration benchmark with limit 100 (topk)
 run_topk_sorted_tpch() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/run_topk_sorted_tpch.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sorted topk tpch benchmark..."
-
-    $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" --sorted --limit 100 ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner run_topk_sorted_tpch sort_tpch --scale-factor 1 --sorted true --limit true \
+      --path "${DATA_DIR}"
 }
 
 # Generates the pre-sorted Parquet inputs for the ASOF join benchmark.
