@@ -1042,12 +1042,8 @@ run_parquet_row_filter_skip() {
 #   NAJ_LARGE_ROWS   rows per table for the uncorrelated queries (default 1_000_000)
 run_null_aware_join() {
     echo "Running null_aware_join benchmark (rows=${NAJ_ROWS:-10000}, large_rows=${NAJ_LARGE_ROWS:-1000000})..."
-    debug_run env BENCH_NAME=null_aware_join \
-      BENCH_RESULTS_FILE="$(sql_results_file null_aware_join)" \
-      NAJ_ROWS="${NAJ_ROWS:-10000}" \
-      NAJ_LARGE_ROWS="${NAJ_LARGE_ROWS:-1000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner null_aware_join null_aware_join \
+      --rows "${NAJ_ROWS:-10000}" --large-rows "${NAJ_LARGE_ROWS:-1000000}"
 }
 
 # Runs the projection_subquery suite: IN / NOT IN / EXISTS subqueries that sit
