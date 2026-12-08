@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::{
@@ -29,13 +29,17 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::cache::cache_manager::FileStatisticsCacheRef;
 use datafusion_expr::Operator;
+use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CastExpr, Column, InListExpr, Literal,
+    BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, Literal, cast,
 };
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, aggregate_expressions,
 };
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion_physical_plan::projection::{
@@ -68,12 +72,30 @@ const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE: usize = 8;
 // Avoid changing representation when too little string data reaches the
 // aggregate for cheaper key hashing to repay the scan and output conversions.
 const MIN_AGGREGATE_VALUE_BYTES: usize = MIN_DICTIONARY_AGGREGATE_VALUE_BYTES;
+// TPC-DS Q57 has about 5.3 MiB of repeated, 16-byte-wide joined dictionary
+// values at the aggregate and benefits from grouping by their integer keys.
+// Keep this relaxation specific to joined payloads; direct scans retain the
+// more conservative 8 MiB gate above.
+const MIN_JOINED_AGGREGATE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 // The canonical dictionary aggregation benchmark wins at 10M rows / 1K
 // distinct values for strings at least 16 bytes wide, but loses by 10K
 // distinct values. Keep the NDV signal independent from the byte/work gate so
 // this conservative boundary can be calibrated by end-to-end benchmarks.
 const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize =
     MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE;
+// The historical joined aggregation wins include a 712-value dictionary.
+// Bound the new inexact-join path at the canonical winning 1K dictionary,
+// while exact and non-join cardinalities retain the rows-per-value gate.
+const MAX_INEXACT_JOIN_DICTIONARY_DISTINCT_VALUES: usize = 1_000;
+// Join cardinalities are estimates rather than bounds. Still require enough
+// estimated repetition to keep dictionary setup work small relative to the
+// rows that consume it. The historical 712-value joined win has more than 400
+// rows per value, leaving margin above this floor.
+const MIN_INEXACT_JOIN_ROWS_PER_DISTINCT_VALUE: usize = 256;
+// Joined CASE aggregates and grouping sets may credit a synthetic 16-byte slot
+// for short values. Require their inexact row estimate to clear the byte-work
+// gate with a 2x safety margin; ordinary joined grouping uses measured width.
+const INEXACT_JOIN_SYNTHETIC_WORK_SAFETY_FACTOR: usize = 2;
 // For filter-only rewrites, credit only the logical value bytes beyond a
 // 4-byte dictionary key, capped by a 16-byte Utf8View slot. This conservative
 // work proxy avoids changing representation for short inline strings whose
@@ -81,6 +103,9 @@ const MIN_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize =
 #[derive(Debug, Clone, Copy)]
 enum DictionaryUse {
     Aggregate,
+    JoinedAggregate,
+    JoinedCaseAggregate,
+    JoinedGroupingSet,
     Filter,
 }
 
@@ -109,7 +134,10 @@ impl FilterCandidateUse {
 impl DictionaryUse {
     fn min_value_bytes_per_parquet_byte(self) -> usize {
         match self {
-            Self::Aggregate => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+            Self::Aggregate
+            | Self::JoinedAggregate
+            | Self::JoinedCaseAggregate
+            | Self::JoinedGroupingSet => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
             Self::Filter => MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
         }
     }
@@ -117,6 +145,9 @@ impl DictionaryUse {
     fn min_work_bytes(self) -> usize {
         match self {
             Self::Aggregate => MIN_AGGREGATE_VALUE_BYTES,
+            Self::JoinedAggregate
+            | Self::JoinedCaseAggregate
+            | Self::JoinedGroupingSet => MIN_JOINED_AGGREGATE_VALUE_BYTES,
             Self::Filter => MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES,
         }
     }
@@ -124,9 +155,24 @@ impl DictionaryUse {
     fn work_bytes_per_row(self, value_bytes_per_row: usize) -> usize {
         match self {
             Self::Aggregate => value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES),
+            Self::JoinedAggregate => (value_bytes_per_row >= UTF8_VIEW_SLOT_BYTES)
+                .then_some(value_bytes_per_row)
+                .unwrap_or_default(),
+            Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
+                value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES)
+            }
             Self::Filter => value_bytes_per_row
                 .min(UTF8_VIEW_SLOT_BYTES)
                 .saturating_sub(size_of::<i32>()),
+        }
+    }
+
+    fn inexact_join_work_safety_factor(self) -> usize {
+        match self {
+            Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
+                INEXACT_JOIN_SYNTHETIC_WORK_SAFETY_FACTOR
+            }
+            Self::Aggregate | Self::JoinedAggregate | Self::Filter => 1,
         }
     }
 }
@@ -165,7 +211,7 @@ enum DictionaryPhase {
 
 #[derive(Debug, Clone)]
 struct GroupColumn {
-    group_index: usize,
+    group_indices: Vec<usize>,
     aggregate_input_index: usize,
     scan: Arc<dyn ExecutionPlan>,
     table_index: usize,
@@ -185,6 +231,21 @@ struct ScanTarget {
     has_filter_exec: bool,
     /// Whether the traced path contains a `HashJoinExec`.
     has_join_exec: bool,
+}
+
+#[derive(Debug, Clone)]
+enum GroupColumnLineage {
+    Payload(ScanTarget),
+    JoinKey,
+}
+
+impl GroupColumnLineage {
+    fn prepend_child(self, child_index: usize) -> Self {
+        match self {
+            Self::Payload(target) => Self::Payload(target.prepend_child(child_index)),
+            Self::JoinKey => Self::JoinKey,
+        }
+    }
 }
 
 impl ScanTarget {
@@ -487,20 +548,25 @@ impl DictionaryPreservation {
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let raw_agg = partial_agg.unwrap_or(final_agg);
-        let group_expr_count = raw_agg.group_expr().expr().len();
         if raw_agg.group_expr().is_empty()
-            || raw_agg.group_expr().has_grouping_set()
-            || !raw_agg.group_expr().null_expr().is_empty()
+            || (raw_agg.group_expr().has_grouping_set()
+                && raw_agg.group_expr().null_expr().len()
+                    != raw_agg.group_expr().expr().len())
+            || (!raw_agg.group_expr().has_grouping_set()
+                && !raw_agg.group_expr().null_expr().is_empty())
             || raw_agg.limit_options().is_some()
             || final_agg.limit_options().is_some()
         {
             return Ok(None);
         }
 
-        let group_columns = Self::group_columns(raw_agg)?;
-        // The all-keys policy cannot recover a grouping expression that is
-        // already ineligible, so reject before walking file metadata.
-        if group_columns.len() != group_expr_count {
+        let group_expr_count = raw_agg.group_expr().expr().len();
+        let (group_columns, has_skipped_join_key) = Self::group_columns(raw_agg)?;
+        if !Self::group_columns_cover_supported_shape(
+            &group_columns,
+            group_expr_count,
+            has_skipped_join_key,
+        ) {
             return Ok(None);
         }
 
@@ -535,16 +601,30 @@ impl DictionaryPreservation {
                 Self::first_file_may_be_profitable(
                     config,
                     column.table_index,
-                    DictionaryUse::Aggregate,
+                    if column.has_join_exec {
+                        if column.group_indices.is_empty() {
+                            DictionaryUse::JoinedCaseAggregate
+                        } else if raw_agg.group_expr().has_grouping_set() {
+                            DictionaryUse::JoinedGroupingSet
+                        } else {
+                            DictionaryUse::JoinedAggregate
+                        }
+                    } else {
+                        DictionaryUse::Aggregate
+                    },
                     exact_scan_rows,
                 )
             })
             .collect();
-        if group_columns.len() != group_expr_count {
+        if !Self::group_columns_cover_supported_shape(
+            &group_columns,
+            group_expr_count,
+            has_skipped_join_key,
+        ) {
             return Ok(None);
         }
 
-        // Joined group keys must eventually prove the exact number of rows
+        // Joined group keys must eventually prove a positive number of rows
         // reaching the aggregate. Check that mandatory gate before retracing
         // lineage and validating every file when the join is already empty or
         // its cardinality is unknown.
@@ -552,7 +632,10 @@ impl DictionaryPreservation {
         {
             let statistics =
                 context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?;
-            if !matches!(statistics.num_rows, Precision::Exact(rows) if rows > 0) {
+            if !matches!(
+                statistics.num_rows,
+                Precision::Exact(rows) | Precision::Inexact(rows) if rows > 0
+            ) {
                 return Ok(None);
             }
             Some(statistics)
@@ -564,7 +647,7 @@ impl DictionaryPreservation {
         // filter before validating and deduplicating every file range.
         let mut validated_group_columns = Vec::with_capacity(group_columns.len());
         for column in group_columns {
-            let Some(target) = Self::trace_group_column(
+            let Some(GroupColumnLineage::Payload(target)) = Self::trace_group_column(
                 raw_agg.input(),
                 column.aggregate_input_index,
                 true,
@@ -596,7 +679,11 @@ impl DictionaryPreservation {
             validated_group_columns.push(column);
         }
         let group_columns = validated_group_columns;
-        if group_columns.len() != group_expr_count {
+        if !Self::group_columns_cover_supported_shape(
+            &group_columns,
+            group_expr_count,
+            has_skipped_join_key,
+        ) {
             return Ok(None);
         }
 
@@ -626,7 +713,11 @@ impl DictionaryPreservation {
                 })
             })
             .collect();
-        if group_columns.len() != group_expr_count {
+        if !Self::group_columns_cover_supported_shape(
+            &group_columns,
+            group_expr_count,
+            has_skipped_join_key,
+        ) {
             return Ok(None);
         }
 
@@ -639,7 +730,10 @@ impl DictionaryPreservation {
                 context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?
             }
         };
-        if !matches!(statistics.num_rows, Precision::Exact(_)) {
+        if !matches!(
+            statistics.num_rows,
+            Precision::Exact(_) | Precision::Inexact(_)
+        ) {
             return Ok(None);
         }
 
@@ -665,6 +759,7 @@ impl DictionaryPreservation {
                     statistics.num_rows,
                     has_source_filter,
                     column.has_filter_exec,
+                    column.has_join_exec,
                 ) else {
                     return false;
                 };
@@ -674,136 +769,504 @@ impl DictionaryPreservation {
                     .is_none_or(|column| {
                         !matches!(column.null_count, Precision::Exact(0))
                     });
+                let dictionary_use = if column.has_join_exec {
+                    if column.group_indices.is_empty() {
+                        DictionaryUse::JoinedCaseAggregate
+                    } else if raw_agg.group_expr().has_grouping_set() {
+                        DictionaryUse::JoinedGroupingSet
+                    } else {
+                        DictionaryUse::JoinedAggregate
+                    }
+                } else {
+                    DictionaryUse::Aggregate
+                };
+                let has_inexact_join_rows = column.has_join_exec
+                    && matches!(statistics.num_rows, Precision::Inexact(_));
+                let cost_input_rows = Self::aggregate_cost_input_rows(
+                    input_rows,
+                    has_inexact_join_rows,
+                    dictionary_use,
+                );
                 Self::has_sufficient_aggregate_evidence(
                     physical_files,
                     column.table_index,
                     input_rows,
                     may_have_null,
+                    has_inexact_join_rows,
                 ) && Self::is_profitable_with_physical_files(
                     physical_files,
                     column.table_index,
-                    Some(input_rows),
-                    DictionaryUse::Aggregate,
+                    Some(cost_input_rows),
+                    dictionary_use,
                 )
             })
             .collect();
-        // Rewriting only some keys in a multi-key aggregate can lose even
-        // when each rewritten key is cheap at the scan: the other keys may
-        // keep the aggregate cardinality high, and restoring strings for a
-        // large result can outweigh the input-side hashing savings. Require
-        // every grouping expression to use the proven dictionary path.
-        if group_columns.len() != group_expr_count {
+        if !Self::group_columns_cover_supported_shape(
+            &group_columns,
+            group_expr_count,
+            has_skipped_join_key,
+        ) {
             return Ok(None);
         }
 
-        let encoded_input_indices: HashSet<_> = group_columns
-            .iter()
-            .map(|column| column.aggregate_input_index)
-            .collect();
-        let raw_references_candidate =
-            Self::aggregate_references_columns(raw_agg, &encoded_input_indices)?;
-        if raw_references_candidate {
-            return Ok(None);
-        }
-
-        if let Some(partial_agg) = partial_agg {
-            if final_agg.group_expr().expr().len() != raw_agg.group_expr().expr().len()
-                || !final_agg.group_expr().expr().iter().enumerate().all(
-                    |(index, (expr, _))| {
-                        expr.downcast_ref::<Column>()
-                            .is_some_and(|column| column.index() == index)
-                    },
-                )
+        if partial_agg.is_some() {
+            let aggregates_are_shared = final_agg.aggr_expr().len()
+                == raw_agg.aggr_expr().len()
+                && final_agg
+                    .aggr_expr()
+                    .iter()
+                    .zip(raw_agg.aggr_expr())
+                    .all(|(final_expr, raw_expr)| Arc::ptr_eq(final_expr, raw_expr));
+            if final_agg.group_expr() != &raw_agg.group_expr().as_final()
+                || !aggregates_are_shared
             {
                 return Ok(None);
             }
             let final_group_indices: HashSet<_> = group_columns
                 .iter()
-                .map(|column| column.group_index)
+                .flat_map(|column| column.group_indices.iter().copied())
                 .collect();
             let final_references_candidate =
                 Self::aggregate_references_columns(final_agg, &final_group_indices)?;
-            if final_references_candidate
-                || partial_agg.group_expr().expr().len()
-                    != final_agg.group_expr().expr().len()
-            {
+            if final_references_candidate {
                 return Ok(None);
             }
         }
 
-        let scan_rewrites = Self::scan_rewrites(&group_columns);
-        let Some(new_raw_input) =
-            Self::rewrite_scans(raw_agg.input(), &scan_rewrites, &mut vec![])?
-        else {
-            return Ok(None);
-        };
-        let raw_input_schema = new_raw_input.schema();
+        let rewrite = (|| -> Result<Option<Arc<dyn ExecutionPlan>>> {
+            let scan_rewrites = Self::scan_rewrites(&group_columns);
+            let Some(new_raw_input) =
+                Self::rewrite_scans(raw_agg.input(), &scan_rewrites, &mut vec![])?
+            else {
+                return Ok(None);
+            };
+            let raw_input_schema = new_raw_input.schema();
+            let Some(new_raw_group) = Self::retype_group_by(
+                raw_agg.group_expr(),
+                raw_input_schema.as_ref(),
+                &group_columns,
+            )?
+            else {
+                return Ok(None);
+            };
+            let changed_input_indices = group_columns
+                .iter()
+                .map(|column| column.aggregate_input_index)
+                .collect::<HashSet<_>>();
+            let mut new_aggregate_expr = Vec::with_capacity(raw_agg.aggr_expr().len());
+            for old in raw_agg.aggr_expr() {
+                let Some(new) = Self::replan_aggregate_expr(
+                    old,
+                    Arc::clone(&raw_input_schema),
+                    &changed_input_indices,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !Self::aggregate_fields_compatible(old, &new)? {
+                    return Ok(None);
+                }
+                new_aggregate_expr.push(Arc::new(new));
+            }
 
-        let new_raw_agg = Arc::new(AggregateExec::try_new(
-            *raw_agg.mode(),
-            raw_agg.group_expr().clone(),
-            raw_agg.aggr_expr().to_vec(),
-            raw_agg.filter_expr().to_vec(),
-            new_raw_input,
-            Arc::clone(&raw_input_schema),
-        )?);
+            let new_raw_agg = AggregateExec::try_new(
+                *raw_agg.mode(),
+                new_raw_group.clone(),
+                new_aggregate_expr,
+                raw_agg.filter_expr().to_vec(),
+                new_raw_input,
+                Arc::clone(&raw_input_schema),
+            )?
+            .try_optimize_compact_int32_dictionary_group_values()?
+            .data;
+            let new_raw_agg = Arc::new(new_raw_agg);
 
-        let new_final_agg: Arc<dyn ExecutionPlan> = if partial_agg.is_some() {
-            Arc::new(AggregateExec::try_new(
-                *final_agg.mode(),
-                final_agg.group_expr().clone(),
-                final_agg.aggr_expr().to_vec(),
-                final_agg.filter_expr().to_vec(),
-                new_raw_agg,
-                raw_input_schema,
-            )?)
-        } else {
-            new_raw_agg
-        };
+            let new_final_agg: Arc<dyn ExecutionPlan> = if partial_agg.is_some() {
+                Arc::new(AggregateExec::try_new(
+                    *final_agg.mode(),
+                    new_raw_group.as_final(),
+                    new_raw_agg.aggr_expr().to_vec(),
+                    final_agg.filter_expr().to_vec(),
+                    new_raw_agg,
+                    raw_input_schema,
+                )?)
+            } else {
+                new_raw_agg
+            };
 
-        Self::restore_output_schema(&final_agg.schema(), new_final_agg, &group_columns)
+            Self::restore_output_schema(
+                &final_agg.schema(),
+                new_final_agg,
+                &group_columns,
+            )
             .map(Some)
+        })();
+        match rewrite {
+            Ok(plan) => Ok(plan),
+            Err(_) => Ok(None),
+        }
     }
 
-    fn group_columns(aggregate: &AggregateExec) -> Result<Vec<GroupColumn>> {
+    fn group_columns_cover_supported_shape(
+        group_columns: &[GroupColumn],
+        group_expr_count: usize,
+        has_skipped_join_key: bool,
+    ) -> bool {
+        // Direct scans can emit millions of groups, making per-row dictionary
+        // restoration more expensive than the subset's cheaper grouping. Keep
+        // that path all-or-nothing. Joined payloads are restored after a much
+        // smaller aggregate and retain measured wins with mixed group keys.
+        let covered_group_indices = group_columns
+            .iter()
+            .flat_map(|column| column.group_indices.iter().copied())
+            .collect::<HashSet<_>>();
+        !group_columns.is_empty()
+            && (covered_group_indices.len() == group_expr_count
+                || (!has_skipped_join_key
+                    && group_columns.iter().all(|column| column.has_join_exec)))
+    }
+
+    fn group_columns(aggregate: &AggregateExec) -> Result<(Vec<GroupColumn>, bool)> {
         let input_schema = aggregate.input().schema();
-        let mut input_columns = Vec::with_capacity(aggregate.group_expr().expr().len());
+        let transformed_group_inputs: HashSet<_> = aggregate
+            .group_expr()
+            .expr()
+            .iter()
+            .filter(|(expr, _)| expr.downcast_ref::<Column>().is_none())
+            .flat_map(|(expr, _)| collect_columns(expr))
+            .map(|column| column.index())
+            .collect();
+        let mut group_indices_by_input: HashMap<usize, Vec<usize>> = HashMap::new();
         for (group_index, (expr, _)) in aggregate.group_expr().expr().iter().enumerate() {
-            let Some(column) = expr.downcast_ref::<Column>() else {
-                // A grouping expression could itself depend on a candidate
-                // column and therefore cannot safely retain its old input type.
-                return Ok(vec![]);
+            if let Some(column) = expr.downcast_ref::<Column>() {
+                group_indices_by_input
+                    .entry(column.index())
+                    .or_default()
+                    .push(group_index);
+            }
+        }
+        let mut aggregate_indices_by_input: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut unsupported_aggregate_inputs = HashSet::new();
+        for (aggregate_index, aggregate_expr) in aggregate.aggr_expr().iter().enumerate()
+        {
+            for expr in aggregate_expr.expressions() {
+                for column in collect_columns(&expr) {
+                    aggregate_indices_by_input
+                        .entry(column.index())
+                        .or_default()
+                        .push(aggregate_index);
+                }
+            }
+            for order_by in aggregate_expr.order_bys() {
+                unsupported_aggregate_inputs.extend(
+                    collect_columns(&order_by.expr)
+                        .into_iter()
+                        .map(|column| column.index()),
+                );
+            }
+            if let Some(filter) = &aggregate.filter_expr()[aggregate_index] {
+                unsupported_aggregate_inputs.extend(
+                    collect_columns(filter)
+                        .into_iter()
+                        .map(|column| column.index()),
+                );
+            }
+        }
+
+        let candidate_inputs: HashSet<_> = group_indices_by_input
+            .keys()
+            .chain(aggregate_indices_by_input.keys())
+            .copied()
+            .collect();
+        let mut columns = Vec::with_capacity(candidate_inputs.len());
+        let mut has_skipped_join_key = false;
+        for &input_index in &transformed_group_inputs {
+            has_skipped_join_key |= matches!(
+                Self::trace_group_column(aggregate.input(), input_index, false)?,
+                Some(GroupColumnLineage::JoinKey)
+            );
+        }
+        for input_index in candidate_inputs {
+            let mut group_indices = group_indices_by_input
+                .remove(&input_index)
+                .unwrap_or_default();
+            group_indices.sort_unstable();
+            group_indices.dedup();
+            let mut aggregate_indices = aggregate_indices_by_input
+                .remove(&input_index)
+                .unwrap_or_default();
+            aggregate_indices.sort_unstable();
+            aggregate_indices.dedup();
+            // Re-typing below a transformed group expression would invalidate
+            // the expression's cached input type. Those expressions are not
+            // replanned by this narrow joined-CASE path.
+            if transformed_group_inputs.contains(&input_index) {
+                continue;
+            }
+
+            let Some(lineage) =
+                Self::trace_group_column(aggregate.input(), input_index, false)?
+            else {
+                continue;
+            };
+            let GroupColumnLineage::Payload(target) = lineage else {
+                has_skipped_join_key |= !group_indices.is_empty();
+                continue;
             };
             if input_schema
                 .fields()
-                .get(column.index())
+                .get(input_index)
                 .is_none_or(|field| field.data_type() != &DataType::Utf8View)
+                || (group_indices.is_empty() && aggregate_indices.is_empty())
             {
-                // The rewrite is all-or-none. Validate all group expressions
-                // before tracing any lineage so ordinary mixed-type groups
-                // pay no scan or projection walk.
-                return Ok(vec![]);
+                continue;
             }
-            input_columns.push((group_index, column.index()));
+            if unsupported_aggregate_inputs.contains(&input_index) {
+                continue;
+            }
+            if !aggregate_indices.is_empty() {
+                if !target.has_join_exec
+                    || !aggregate_indices.iter().all(|&index| {
+                        aggregate.aggr_expr()[index]
+                            .expressions()
+                            .iter()
+                            .all(|expr| {
+                                Self::is_supported_case_aggregate_argument(
+                                    expr,
+                                    input_index,
+                                )
+                            })
+                    })
+                {
+                    continue;
+                }
+                let hypothetical_schema =
+                    Self::dictionary_input_schema(input_schema.as_ref(), input_index);
+                let changed_input_indices = HashSet::from([input_index]);
+                let aggregates_replan = aggregate_indices.iter().all(|&index| {
+                    let old = &aggregate.aggr_expr()[index];
+                    Self::replan_aggregate_expr(
+                        old,
+                        Arc::clone(&hypothetical_schema),
+                        &changed_input_indices,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|new| {
+                        Self::aggregate_fields_compatible(old, &new).unwrap_or(false)
+                    })
+                });
+                if !aggregates_replan {
+                    continue;
+                }
+            }
+            columns.push(GroupColumn {
+                group_indices,
+                aggregate_input_index: input_index,
+                scan: target.scan,
+                table_index: target.table_index,
+                scan_path: target.scan_path,
+                has_filter_exec: target.has_filter_exec,
+                has_join_exec: target.has_join_exec,
+            });
+        }
+        Ok((columns, has_skipped_join_key))
+    }
+
+    fn dictionary_input_schema(schema: &Schema, input_index: usize) -> SchemaRef {
+        let fields: Vec<FieldRef> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                if index == input_index {
+                    Arc::new(field.as_ref().clone().with_data_type(DataType::Dictionary(
+                        Box::new(DataType::Int32),
+                        Box::new(DataType::Utf8),
+                    ))) as FieldRef
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    }
+
+    /// Return whether `expr` either does not use `candidate_index`, or uses it
+    /// only in searched `CASE WHEN` predicates whose result type is independent
+    /// of the candidate.
+    fn is_supported_case_aggregate_argument(
+        expr: &Arc<dyn PhysicalExpr>,
+        candidate_index: usize,
+    ) -> bool {
+        let references_candidate = |expr: &Arc<dyn PhysicalExpr>| {
+            Self::expression_references_column(expr, candidate_index)
+        };
+        if !references_candidate(expr) {
+            return true;
         }
 
-        let mut columns = Vec::with_capacity(input_columns.len());
-        for (group_index, input_index) in input_columns {
-            if let Some(target) =
-                Self::trace_group_column(aggregate.input(), input_index, false)?
-            {
-                columns.push(GroupColumn {
-                    group_index,
-                    aggregate_input_index: input_index,
-                    scan: target.scan,
-                    table_index: target.table_index,
-                    scan_path: target.scan_path,
-                    has_filter_exec: target.has_filter_exec,
-                    has_join_exec: target.has_join_exec,
-                });
-            }
+        let Some(case) = expr.downcast_ref::<CaseExpr>() else {
+            return false;
+        };
+        if case.expr().is_some() || case.else_expr().is_some_and(references_candidate) {
+            return false;
         }
-        Ok(columns)
+        case.when_then_expr().iter().all(|(when, then)| {
+            Self::candidate_filter_use(when, candidate_index)
+                == FilterCandidateUse::Supported
+                && !references_candidate(then)
+        })
+    }
+
+    fn replan_dictionary_expr(
+        expr: &Arc<dyn PhysicalExpr>,
+        input_schema: &Schema,
+        changed_input_indices: &HashSet<usize>,
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let references_candidate = collect_columns(expr)
+            .iter()
+            .any(|column| changed_input_indices.contains(&column.index()));
+        if !references_candidate {
+            return Ok(Some(Arc::clone(expr)));
+        }
+        if let Some(column) = expr.downcast_ref::<Column>() {
+            return Ok(changed_input_indices
+                .contains(&column.index())
+                .then(|| Arc::clone(expr)));
+        }
+        if expr.downcast_ref::<CastExpr>().is_some() {
+            let Some(child) = expr.children().into_iter().next() else {
+                return Ok(None);
+            };
+            let Some(child) =
+                Self::replan_dictionary_expr(child, input_schema, changed_input_indices)?
+            else {
+                return Ok(None);
+            };
+            return Arc::clone(expr).with_new_children(vec![child]).map(Some);
+        }
+        if expr.downcast_ref::<BinaryExpr>().is_some()
+            || expr.downcast_ref::<InListExpr>().is_some()
+        {
+            return try_rewrite_dictionary_filter_predicate(
+                expr,
+                input_schema,
+                &changed_input_indices.iter().copied().collect::<Vec<_>>(),
+            );
+        }
+        if expr.downcast_ref::<CaseExpr>().is_some() {
+            let mut children = Vec::with_capacity(expr.children().len());
+            for child in expr.children() {
+                let Some(child) = Self::replan_dictionary_expr(
+                    child,
+                    input_schema,
+                    changed_input_indices,
+                )?
+                else {
+                    return Ok(None);
+                };
+                children.push(child);
+            }
+            return Arc::clone(expr).with_new_children(children).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn replan_aggregate_expr(
+        aggregate: &AggregateFunctionExpr,
+        input_schema: SchemaRef,
+        changed_input_indices: &HashSet<usize>,
+    ) -> Result<Option<AggregateFunctionExpr>> {
+        let mut args = Vec::with_capacity(aggregate.expressions().len());
+        for arg in aggregate.expressions() {
+            let Some(arg) = Self::replan_dictionary_expr(
+                &arg,
+                input_schema.as_ref(),
+                changed_input_indices,
+            )?
+            else {
+                return Ok(None);
+            };
+            args.push(arg);
+        }
+        let current_fields = args
+            .iter()
+            .map(|arg| arg.return_field(input_schema.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        let coerced_fields = fields_with_udf(&current_fields, aggregate.fun())?;
+        let args = args
+            .into_iter()
+            .zip(coerced_fields)
+            .map(|(arg, field)| {
+                cast(arg, input_schema.as_ref(), field.data_type().clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let order_by_exprs = aggregate
+            .order_bys()
+            .iter()
+            .map(|order_by| Arc::clone(&order_by.expr))
+            .collect();
+        aggregate.with_new_expressions_and_schema(args, order_by_exprs, input_schema)
+    }
+
+    fn aggregate_fields_compatible(
+        old: &AggregateFunctionExpr,
+        new: &AggregateFunctionExpr,
+    ) -> Result<bool> {
+        let old_fields = std::iter::once(old.field())
+            .chain(old.state_fields()?)
+            .collect::<Vec<_>>();
+        let new_fields = std::iter::once(new.field())
+            .chain(new.state_fields()?)
+            .collect::<Vec<_>>();
+        Ok(old_fields == new_fields)
+    }
+
+    fn retype_group_by(
+        group_by: &datafusion_physical_plan::aggregates::PhysicalGroupBy,
+        input_schema: &Schema,
+        group_columns: &[GroupColumn],
+    ) -> Result<Option<datafusion_physical_plan::aggregates::PhysicalGroupBy>> {
+        let encoded_groups: HashSet<_> = group_columns
+            .iter()
+            .flat_map(|column| column.group_indices.iter().copied())
+            .collect();
+        if group_by.has_grouping_set()
+            && group_by.null_expr().len() != group_by.expr().len()
+        {
+            return Ok(None);
+        }
+
+        let mut null_expr = Vec::with_capacity(group_by.null_expr().len());
+        for (index, (expr, alias)) in group_by.null_expr().iter().enumerate() {
+            if !encoded_groups.contains(&index) {
+                null_expr.push((Arc::clone(expr), alias.clone()));
+                continue;
+            }
+            let Some(literal) = expr.downcast_ref::<Literal>() else {
+                return Ok(None);
+            };
+            if !literal.value().is_null() {
+                return Ok(None);
+            }
+            let data_type = group_by.expr()[index].0.data_type(input_schema)?;
+            null_expr.push((
+                Arc::new(Literal::new(datafusion_common::ScalarValue::try_new_null(
+                    &data_type,
+                )?)) as Arc<dyn PhysicalExpr>,
+                alias.clone(),
+            ));
+        }
+
+        Ok(Some(
+            datafusion_physical_plan::aggregates::PhysicalGroupBy::new(
+                group_by.expr().to_vec(),
+                null_expr,
+                group_by.groups().to_vec(),
+                group_by.has_grouping_set(),
+            ),
+        ))
     }
 
     /// Trace a direct grouping column to one file scan while proving every
@@ -812,7 +1275,7 @@ impl DictionaryPreservation {
         plan: &Arc<dyn ExecutionPlan>,
         output_index: usize,
         validate_filter_use: bool,
-    ) -> Result<Option<ScanTarget>> {
+    ) -> Result<Option<GroupColumnLineage>> {
         if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
             let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
                 return Ok(None);
@@ -845,13 +1308,13 @@ impl DictionaryPreservation {
                 }
                 None => output_index,
             };
-            return Ok(Some(ScanTarget {
+            return Ok(Some(GroupColumnLineage::Payload(ScanTarget {
                 scan: Arc::clone(plan),
                 table_index,
                 scan_path: vec![],
                 has_filter_exec: false,
                 has_join_exec: false,
-            }));
+            })));
         }
 
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
@@ -859,6 +1322,18 @@ impl DictionaryPreservation {
                 return Ok(None);
             };
             let Some(column) = target.expr.downcast_ref::<Column>() else {
+                for column in collect_columns(&target.expr) {
+                    if matches!(
+                        Self::trace_group_column(
+                            projection.input(),
+                            column.index(),
+                            validate_filter_use,
+                        )?,
+                        Some(GroupColumnLineage::JoinKey)
+                    ) {
+                        return Ok(Some(GroupColumnLineage::JoinKey));
+                    }
+                }
                 return Ok(None);
             };
             let input_index = column.index();
@@ -876,6 +1351,19 @@ impl DictionaryPreservation {
                 input_index,
                 validate_filter_use,
             )?;
+            return Ok(target.map(|target| target.prepend_child(0)));
+        }
+
+        // Coalescing preserves the schema and column order without evaluating
+        // the candidate. Repartitioning remains unsupported because rebuilding
+        // it generically can discard its per-node batch-size override.
+        if plan.downcast_ref::<CoalescePartitionsExec>().is_some() {
+            let children = plan.children();
+            let Some(input) = children.first() else {
+                return Ok(None);
+            };
+            let target =
+                Self::trace_group_column(input, output_index, validate_filter_use)?;
             return Ok(target.map(|target| target.prepend_child(0)));
         }
 
@@ -910,9 +1398,12 @@ impl DictionaryPreservation {
                 input_index,
                 validate_filter_use,
             )?;
-            return Ok(target.map(|mut target| {
-                target.has_filter_exec = true;
-                target.prepend_child(0)
+            return Ok(target.map(|target| match target {
+                GroupColumnLineage::Payload(mut target) => {
+                    target.has_filter_exec = true;
+                    GroupColumnLineage::Payload(target.prepend_child(0))
+                }
+                GroupColumnLineage::JoinKey => GroupColumnLineage::JoinKey,
             }));
         }
 
@@ -969,13 +1460,16 @@ impl DictionaryPreservation {
                     )
                 };
             if is_join_key {
-                return Ok(None);
+                return Ok(Some(GroupColumnLineage::JoinKey));
             }
             let target =
                 Self::trace_group_column(input, input_index, validate_filter_use)?;
-            return Ok(target.map(|mut target| {
-                target.has_join_exec = true;
-                target.prepend_child(child_index)
+            return Ok(target.map(|target| match target {
+                GroupColumnLineage::Payload(mut target) => {
+                    target.has_join_exec = true;
+                    GroupColumnLineage::Payload(target.prepend_child(child_index))
+                }
+                GroupColumnLineage::JoinKey => GroupColumnLineage::JoinKey,
             }));
         }
 
@@ -1278,17 +1772,35 @@ impl DictionaryPreservation {
             .is_none_or(Self::filter_rows_can_meet_minimum_work)
     }
 
-    fn aggregate_has_dictionary_group_candidate(aggregate: &AggregateExec) -> bool {
-        let input_schema = aggregate.input().schema();
-        !aggregate.group_expr().is_empty()
-            && aggregate.group_expr().expr().iter().all(|(expr, _)| {
-                expr.downcast_ref::<Column>().is_some_and(|column| {
-                    input_schema
-                        .fields()
-                        .get(column.index())
-                        .is_some_and(|field| field.data_type() == &DataType::Utf8View)
+    fn aggregate_has_dictionary_candidate(aggregate: &AggregateExec) -> bool {
+        let group_input_schema = aggregate.input().schema();
+        let aggregate_input_schema = aggregate.input_schema();
+        let group_is_utf8_view = |index: usize| {
+            group_input_schema
+                .fields()
+                .get(index)
+                .is_some_and(|field| field.data_type() == &DataType::Utf8View)
+        };
+        let aggregate_is_utf8_view = |index: usize| {
+            aggregate_input_schema
+                .fields()
+                .get(index)
+                .is_some_and(|field| field.data_type() == &DataType::Utf8View)
+        };
+        aggregate.group_expr().expr().iter().any(|(expr, _)| {
+            expr.downcast_ref::<Column>()
+                .is_some_and(|column| group_is_utf8_view(column.index()))
+        }) || aggregate.aggr_expr().iter().any(|aggregate_expr| {
+            aggregate_expr.expressions().iter().any(|expr| {
+                collect_columns(expr).iter().any(|column| {
+                    aggregate_is_utf8_view(column.index())
+                        && Self::is_supported_case_aggregate_argument(
+                            expr,
+                            column.index(),
+                        )
                 })
             })
+        })
     }
 
     /// Cheap reject-only gate before validating and deduplicating every file
@@ -1396,11 +1908,34 @@ impl DictionaryPreservation {
         num_rows: Precision<usize>,
         has_source_filter: bool,
         has_filter_exec: bool,
+        has_join_exec: bool,
     ) -> Option<usize> {
         match num_rows {
             Precision::Exact(rows) if !has_source_filter || has_filter_exec => Some(rows),
+            Precision::Inexact(rows)
+                if rows > 0
+                    && rows != usize::MAX
+                    && has_join_exec
+                    && !has_source_filter
+                    && !has_filter_exec =>
+            {
+                Some(rows)
+            }
             Precision::Exact(_) | Precision::Inexact(_) | Precision::Absent => None,
         }
+    }
+
+    fn aggregate_cost_input_rows(
+        input_rows: usize,
+        has_inexact_join_rows: bool,
+        dictionary_use: DictionaryUse,
+    ) -> usize {
+        input_rows
+            / if has_inexact_join_rows {
+                dictionary_use.inexact_join_work_safety_factor()
+            } else {
+                1
+            }
     }
 
     fn aggregate_candidate_can_meet_cost_with_scan_rows(
@@ -1426,6 +1961,7 @@ impl DictionaryPreservation {
             table_index,
             rows,
             may_have_null,
+            false,
         ) && Self::is_profitable_with_physical_files(
             physical_files,
             table_index,
@@ -1438,9 +1974,17 @@ impl DictionaryPreservation {
         rows: usize,
         distinct_count: usize,
         may_have_null: bool,
+        has_inexact_join_rows: bool,
     ) -> bool {
         if rows == 0 {
             return false;
+        }
+        if has_inexact_join_rows {
+            return distinct_count > 0
+                && distinct_count <= MAX_INEXACT_JOIN_DICTIONARY_DISTINCT_VALUES
+                && distinct_count
+                    .checked_mul(MIN_INEXACT_JOIN_ROWS_PER_DISTINCT_VALUE)
+                    .is_some_and(|minimum_rows| rows >= minimum_rows);
         }
         // Distinct-count statistics exclude nulls. Account for a possible null
         // group unless statistics prove there are none.
@@ -1458,6 +2002,7 @@ impl DictionaryPreservation {
         table_index: usize,
         rows: usize,
         may_have_null: bool,
+        has_inexact_join_rows: bool,
     ) -> bool {
         match Self::aggregate_cardinality_evidence(physical_files, table_index) {
             Some(AggregateCardinalityEvidence::ProvenNdv { upper_bound }) => {
@@ -1465,6 +2010,7 @@ impl DictionaryPreservation {
                     rows,
                     upper_bound,
                     may_have_null,
+                    has_inexact_join_rows,
                 )
             }
             None => false,
@@ -1496,7 +2042,10 @@ impl DictionaryPreservation {
         dictionary_use: DictionaryUse,
     ) -> bool {
         let input_rows = match dictionary_use {
-            DictionaryUse::Aggregate => {
+            DictionaryUse::Aggregate
+            | DictionaryUse::JoinedAggregate
+            | DictionaryUse::JoinedCaseAggregate
+            | DictionaryUse::JoinedGroupingSet => {
                 let Some(input_rows) = input_rows else {
                     return false;
                 };
@@ -1562,7 +2111,7 @@ impl DictionaryPreservation {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let encoded_groups: HashSet<_> = group_columns
             .iter()
-            .map(|column| column.group_index)
+            .flat_map(|column| column.group_indices.iter().copied())
             .collect();
         let expressions =
             output_schema
@@ -1661,9 +2210,7 @@ impl PhysicalOptimizerRule for LimitedDistinctAggregationWithDictionaryPreservat
             let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
                 return Ok(Transformed::no(plan));
             };
-            if !DictionaryPreservation::aggregate_has_dictionary_group_candidate(
-                aggregate,
-            ) {
+            if !DictionaryPreservation::aggregate_has_dictionary_candidate(aggregate) {
                 return Ok(Transformed::no(plan));
             }
             rewrite_dictionary_aggregate_candidate(plan, context)
@@ -1799,7 +2346,10 @@ impl PhysicalOptimizerRule for DictionaryPreservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, BooleanArray, DictionaryArray, Int64Array};
+    use arrow::array::{
+        ArrayRef, BooleanArray, DictionaryArray, Int32Array, Int64Array, StringArray,
+        StringViewArray,
+    };
     use arrow::datatypes::{Field, Int32Type, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion_common::{
@@ -1813,7 +2363,10 @@ mod tests {
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::ColumnarValue;
     use datafusion_expr::test::function_stub::count_udaf;
-    use datafusion_functions_aggregate::count::count_udaf as real_count_udaf;
+    use datafusion_functions_aggregate::{
+        count::count_udaf as real_count_udaf, first_last::first_value_udaf, sum::sum_udaf,
+    };
+    use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::{IsNotNullExpr, LikeExpr};
     use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
@@ -1937,6 +2490,15 @@ mod tests {
         let mut config = ConfigOptions::new();
         config.optimizer.enable_dictionary_preservation = true;
         DictionaryPreservation::new().optimize(plan, &config)
+    }
+
+    fn optimize_limited_aggregation(
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+        LimitedDistinctAggregationWithDictionaryPreservation::new()
+            .optimize(plan, &config)
     }
 
     struct FixedStatisticsContext {
@@ -2343,6 +2905,12 @@ mod tests {
         FetchedJoin,
         LeftJoin,
         DuplicateJoinProjection,
+        MixedTypePayloadGroup,
+        MixedTypeGroup,
+        TransformedJoinKeyGroup,
+        ProjectedJoinKeyGroup,
+        ProjectedJoinKeyGroupingSet,
+        GroupingSet,
     }
 
     fn join_aggregate_plan(shape: JoinPlanShape) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2354,10 +2922,25 @@ mod tests {
         dictionary_distinct_count_upper_bound: usize,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let candidate_is_join_key = matches!(shape, JoinPlanShape::CandidateIsJoinKey);
-        let left_schema = Arc::new(Schema::new(vec![
+        let mut left_fields = vec![
             Field::new("join_key", DataType::Int64, false),
             Field::new("group_key", DataType::Utf8View, false),
-        ]));
+        ];
+        if matches!(
+            shape,
+            JoinPlanShape::MixedTypePayloadGroup
+                | JoinPlanShape::MixedTypeGroup
+                | JoinPlanShape::TransformedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroupingSet
+        ) {
+            left_fields.push(Field::new(
+                "unprofitable_group_key",
+                DataType::Utf8View,
+                false,
+            ));
+        }
+        let left_schema = Arc::new(Schema::new(left_fields));
         let mut left = profitable_scan_with_bound(
             left_schema,
             dictionary_distinct_count_upper_bound,
@@ -2405,10 +2988,14 @@ mod tests {
         } else {
             JoinType::Inner
         };
-        let join_projection = if matches!(shape, JoinPlanShape::DuplicateJoinProjection) {
-            vec![1, 1]
-        } else {
-            vec![1]
+        let join_projection = match shape {
+            JoinPlanShape::DuplicateJoinProjection => vec![1, 1],
+            JoinPlanShape::MixedTypePayloadGroup => vec![1, 2],
+            JoinPlanShape::MixedTypeGroup
+            | JoinPlanShape::TransformedJoinKeyGroup
+            | JoinPlanShape::ProjectedJoinKeyGroup
+            | JoinPlanShape::ProjectedJoinKeyGroupingSet => vec![1, 2, 0],
+            _ => vec![1],
         };
         let join = HashJoinExec::try_new(
             left,
@@ -2447,14 +3034,140 @@ mod tests {
                 Arc::new(Column::new("group_key", 0)) as Arc<dyn PhysicalExpr>,
                 "duplicate_group_key".to_string(),
             ));
+        } else if matches!(
+            shape,
+            JoinPlanShape::MixedTypePayloadGroup
+                | JoinPlanShape::MixedTypeGroup
+                | JoinPlanShape::TransformedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroupingSet
+        ) {
+            projection_expr.push((
+                Arc::new(Column::new("unprofitable_group_key", 1))
+                    as Arc<dyn PhysicalExpr>,
+                "unprofitable_group_key".to_string(),
+            ));
+            if matches!(
+                shape,
+                JoinPlanShape::MixedTypeGroup
+                    | JoinPlanShape::TransformedJoinKeyGroup
+                    | JoinPlanShape::ProjectedJoinKeyGroup
+                    | JoinPlanShape::ProjectedJoinKeyGroupingSet
+            ) {
+                let group_id =
+                    Arc::new(Column::new("join_key", 2)) as Arc<dyn PhysicalExpr>;
+                let group_id = if matches!(
+                    shape,
+                    JoinPlanShape::ProjectedJoinKeyGroup
+                        | JoinPlanShape::ProjectedJoinKeyGroupingSet
+                ) {
+                    Arc::new(BinaryExpr::new(
+                        group_id,
+                        Operator::Plus,
+                        Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+                    )) as Arc<dyn PhysicalExpr>
+                } else {
+                    group_id
+                };
+                projection_expr.push((group_id, "group_id".to_string()));
+            }
         }
         let projection = Arc::new(ProjectionExec::try_new(projection_expr, join)?)
             as Arc<dyn ExecutionPlan>;
         let input_schema = projection.schema();
-        let group_by = PhysicalGroupBy::new_single(vec![(
+        let mut group_expr = vec![(
             Arc::new(Column::new("group_key", 0)) as Arc<dyn PhysicalExpr>,
             "group_key".to_string(),
-        )]);
+        )];
+        if matches!(
+            shape,
+            JoinPlanShape::MixedTypePayloadGroup
+                | JoinPlanShape::MixedTypeGroup
+                | JoinPlanShape::TransformedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroupingSet
+        ) {
+            group_expr.push((
+                Arc::new(Column::new("unprofitable_group_key", 1))
+                    as Arc<dyn PhysicalExpr>,
+                "unprofitable_group_key".to_string(),
+            ));
+            if matches!(
+                shape,
+                JoinPlanShape::MixedTypeGroup
+                    | JoinPlanShape::TransformedJoinKeyGroup
+                    | JoinPlanShape::ProjectedJoinKeyGroup
+                    | JoinPlanShape::ProjectedJoinKeyGroupingSet
+            ) {
+                let group_id =
+                    Arc::new(Column::new("group_id", 2)) as Arc<dyn PhysicalExpr>;
+                let group_id = if matches!(shape, JoinPlanShape::TransformedJoinKeyGroup)
+                {
+                    Arc::new(BinaryExpr::new(
+                        group_id,
+                        Operator::Plus,
+                        Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+                    )) as Arc<dyn PhysicalExpr>
+                } else {
+                    group_id
+                };
+                group_expr.push((group_id, "group_id".to_string()));
+            }
+        }
+        let group_by = if matches!(
+            shape,
+            JoinPlanShape::GroupingSet | JoinPlanShape::ProjectedJoinKeyGroupingSet
+        ) {
+            let null_expr = group_expr
+                .iter()
+                .map(|(expr, alias)| {
+                    let data_type = expr.data_type(input_schema.as_ref())?;
+                    Ok((
+                        Arc::new(Literal::new(ScalarValue::try_new_null(&data_type)?))
+                            as Arc<dyn PhysicalExpr>,
+                        alias.clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let all_values = vec![false; group_expr.len()];
+            let mut candidate_null = all_values.clone();
+            candidate_null[0] = true;
+            PhysicalGroupBy::new(
+                group_expr,
+                null_expr,
+                vec![all_values, candidate_null],
+                true,
+            )
+        } else {
+            PhysicalGroupBy::new_single(group_expr)
+        };
+        if matches!(
+            shape,
+            JoinPlanShape::MixedTypePayloadGroup
+                | JoinPlanShape::MixedTypeGroup
+                | JoinPlanShape::TransformedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroup
+                | JoinPlanShape::ProjectedJoinKeyGroupingSet
+                | JoinPlanShape::GroupingSet
+        ) {
+            let final_group_by = group_by.as_final();
+            let partial = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![],
+                vec![],
+                projection,
+                Arc::clone(&input_schema),
+            )?);
+            return Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_group_by,
+                vec![],
+                vec![],
+                partial,
+                input_schema,
+            )?));
+        }
         Ok(Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             group_by,
@@ -2463,6 +3176,124 @@ mod tests {
             projection,
             input_schema,
         )?))
+    }
+
+    fn case_aggregate_plan(
+        input: Arc<dyn ExecutionPlan>,
+        transformed_candidate_group: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let input_schema = input.schema();
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("day_name", 1)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                "Sunday".to_string(),
+            )))),
+        )) as Arc<dyn PhysicalExpr>;
+        let case = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                predicate,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(1))))
+                    as Arc<dyn PhysicalExpr>,
+            )],
+            Some(Arc::new(Literal::new(ScalarValue::Int64(Some(0))))),
+        )?) as Arc<dyn PhysicalExpr>;
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![case])
+                .schema(Arc::clone(&input_schema))
+                .alias("sunday_count")
+                .build()?,
+        );
+        let group_by = if transformed_candidate_group {
+            PhysicalGroupBy::new_single(vec![(
+                Arc::new(CastExpr::new(
+                    Arc::new(Column::new("day_name", 1)),
+                    DataType::Utf8,
+                    None,
+                )) as Arc<dyn PhysicalExpr>,
+                "day_name".to_string(),
+            )])
+        } else {
+            PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("group_id", 0)) as Arc<dyn PhysicalExpr>,
+                "group_id".to_string(),
+            )])
+        };
+        let final_group_by = group_by.as_final();
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            input,
+            Arc::clone(&input_schema),
+        )?);
+        Ok(Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            vec![aggregate],
+            vec![None],
+            partial,
+            input_schema,
+        )?))
+    }
+
+    fn joined_case_input_with_bound(
+        dictionary_distinct_count_upper_bound: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("join_key", DataType::Int64, false),
+            Field::new("day_name", DataType::Utf8View, false),
+            Field::new("group_id", DataType::Int64, false),
+        ]));
+        let left = profitable_scan_with_bound(
+            left_schema,
+            dictionary_distinct_count_upper_bound,
+        );
+        let right_schema = Arc::new(Schema::new(vec![Field::new(
+            "right_key",
+            DataType::Int64,
+            false,
+        )]));
+        let right = scan_plan(
+            right_schema,
+            vec![PartitionedFile::new("right.parquet", 1024)],
+            None,
+            None,
+            None,
+        )?;
+        Ok(Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                Arc::new(Column::new("join_key", 0)),
+                Arc::new(Column::new("right_key", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            Some(vec![2, 1]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>)
+    }
+
+    fn joined_case_input() -> Result<Arc<dyn ExecutionPlan>> {
+        joined_case_input_with_bound(100)
+    }
+
+    fn joined_case_aggregate_plan_with_bound(
+        dictionary_distinct_count_upper_bound: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        case_aggregate_plan(
+            joined_case_input_with_bound(dictionary_distinct_count_upper_bound)?,
+            false,
+        )
+    }
+
+    fn joined_case_aggregate_plan() -> Result<Arc<dyn ExecutionPlan>> {
+        joined_case_aggregate_plan_with_bound(100)
     }
 
     fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> {
@@ -2474,7 +3305,18 @@ mod tests {
             .find_map(|child| find_scan(child))
     }
 
-    fn rewritten_scan(plan: &Arc<dyn ExecutionPlan>) -> &FileScanConfig {
+    fn find_hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+        if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+            return Some(join);
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| find_hash_join(child))
+    }
+
+    fn rewritten_aggregate_chain(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> (&AggregateExec, &AggregateExec) {
         let projection = plan
             .downcast_ref::<ProjectionExec>()
             .expect("eligible aggregation should have a schema-restoring projection");
@@ -2486,6 +3328,11 @@ mod tests {
             .input()
             .downcast_ref::<AggregateExec>()
             .expect("final aggregate input should be partial aggregate");
+        (final_agg, partial_agg)
+    }
+
+    fn rewritten_scan(plan: &Arc<dyn ExecutionPlan>) -> &FileScanConfig {
+        let (_, partial_agg) = rewritten_aggregate_chain(plan);
         let scan = partial_agg
             .input()
             .downcast_ref::<DataSourceExec>()
@@ -2502,6 +3349,9 @@ mod tests {
         let optimized = optimize(plan)?;
 
         assert_eq!(optimized.schema(), original_schema);
+        let (final_agg, partial_agg) = rewritten_aggregate_chain(&optimized);
+        assert!(!final_agg.uses_compact_int32_dictionary_group_values());
+        assert!(partial_agg.uses_compact_int32_dictionary_group_values());
         let scan = rewritten_scan(&optimized);
         assert_eq!(
             scan.file_schema().field(0).data_type(),
@@ -2569,7 +3419,8 @@ mod tests {
     }
 
     #[test]
-    fn skips_partial_multi_key_rewrite_at_scan_preflight() -> Result<()> {
+    fn skips_partial_multi_key_rewrite_when_scan_preflight_rejects_one_key() -> Result<()>
+    {
         let plan = aggregate_plan(
             &[240_000_000, 80_000_000],
             &[Some(12_000_000), Some(40_000_000)],
@@ -2577,23 +3428,19 @@ mod tests {
             true,
         )?;
         let original_schema = plan.schema();
-        let original_plan = Arc::clone(&plan);
-        let optimized = optimize(plan)?;
+        let optimized = optimize(Arc::clone(&plan))?;
 
         assert_eq!(optimized.schema(), original_schema);
-        assert!(Arc::ptr_eq(&optimized, &original_plan));
-        let scan = find_scan(&optimized).expect("plan should retain its scan");
-        for index in 0..2 {
-            assert_eq!(
-                scan.file_schema().field(index).data_type(),
-                &DataType::Utf8View
-            );
-        }
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(0).data_type(), &DataType::Utf8View);
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
         Ok(())
     }
 
     #[test]
-    fn skips_partial_multi_key_rewrite_after_final_cost_gate() -> Result<()> {
+    fn skips_partial_multi_key_rewrite_when_final_cost_gate_rejects_one_key() -> Result<()>
+    {
         let final_plan = aggregate_plan(
             &[240_000_000, 80_000_000],
             &[Some(12_000_000), Some(12_000_000)],
@@ -2650,16 +3497,12 @@ mod tests {
             ],
         };
         for plan in [final_plan, single_plan] {
-            let original = Arc::clone(&plan);
-            let optimized = optimize_with_statistics(plan, statistics())?;
-            assert!(Arc::ptr_eq(&optimized, &original));
-            let scan = find_scan(&optimized).expect("plan should retain its scan");
-            for index in 0..2 {
-                assert_eq!(
-                    scan.file_schema().field(index).data_type(),
-                    &DataType::Utf8View
-                );
-            }
+            let optimized = optimize_with_statistics(Arc::clone(&plan), statistics())?;
+            assert!(Arc::ptr_eq(&optimized, &plan));
+            let scan =
+                find_scan(&optimized).expect("unchanged plan should retain its scan");
+            assert_eq!(scan.file_schema().field(0).data_type(), &DataType::Utf8View);
+            assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
         }
         Ok(())
     }
@@ -2673,6 +3516,9 @@ mod tests {
             true,
         )?;
         let optimized = optimize(plan)?;
+        let (final_agg, partial_agg) = rewritten_aggregate_chain(&optimized);
+        assert!(!final_agg.uses_compact_int32_dictionary_group_values());
+        assert!(!partial_agg.uses_compact_int32_dictionary_group_values());
         let scan = rewritten_scan(&optimized);
         for index in 0..2 {
             assert!(matches!(
@@ -2680,6 +3526,62 @@ mod tests {
                 DataType::Dictionary(_, _)
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn skips_partial_direct_scan_mixed_type_group() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Utf8View, false),
+            Field::new("group_id", DataType::Int32, false),
+        ]));
+        let file = candidate_file("data.parquet", 2, 0, DataType::Utf8, 24, 6);
+        let scan = scan_plan(Arc::clone(&schema), vec![file], None, None, None)?;
+        let raw_input_schema = scan.schema();
+        let raw_group_by = PhysicalGroupBy::new_single(vec![
+            (
+                Arc::new(Column::new("group_key", 0)) as Arc<dyn PhysicalExpr>,
+                "group_key".to_string(),
+            ),
+            (
+                Arc::new(Column::new("group_id", 1)) as Arc<dyn PhysicalExpr>,
+                "group_id".to_string(),
+            ),
+        ]);
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            raw_group_by,
+            vec![],
+            vec![],
+            scan,
+            Arc::clone(&raw_input_schema),
+        )?);
+        let final_group_by = PhysicalGroupBy::new_single(vec![
+            (
+                Arc::new(Column::new("group_key", 0)) as Arc<dyn PhysicalExpr>,
+                "group_key".to_string(),
+            ),
+            (
+                Arc::new(Column::new("group_id", 1)) as Arc<dyn PhysicalExpr>,
+                "group_id".to_string(),
+            ),
+        ]);
+        let plan = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            vec![],
+            vec![],
+            partial,
+            raw_input_schema,
+        )?) as Arc<dyn ExecutionPlan>;
+        let output_schema = plan.schema();
+
+        let optimized = optimize(Arc::clone(&plan))?;
+        assert_eq!(optimized.schema(), output_schema);
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(0).data_type(), &DataType::Utf8View);
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Int32);
         Ok(())
     }
 
@@ -2912,6 +3814,8 @@ mod tests {
         let scan = scan_plan(Arc::clone(&schema), vec![file], None, None, None)?;
         let config = find_scan(&scan).expect("test scan should use FileScanConfig");
         let rows_at_threshold = MIN_AGGREGATE_VALUE_BYTES / UTF8_VIEW_SLOT_BYTES;
+        let joined_rows_at_threshold =
+            MIN_JOINED_AGGREGATE_VALUE_BYTES / UTF8_VIEW_SLOT_BYTES;
 
         assert!(!DictionaryPreservation::is_profitable(
             config,
@@ -2930,6 +3834,18 @@ mod tests {
             0,
             Some(usize::MAX),
             DictionaryUse::Aggregate,
+        ));
+        assert!(!DictionaryPreservation::is_profitable(
+            config,
+            0,
+            Some(joined_rows_at_threshold - 1),
+            DictionaryUse::JoinedAggregate,
+        ));
+        assert!(DictionaryPreservation::is_profitable(
+            config,
+            0,
+            Some(joined_rows_at_threshold),
+            DictionaryUse::JoinedAggregate,
         ));
 
         let narrow = candidate_file(
@@ -2953,6 +3869,24 @@ mod tests {
             0,
             Some(rows_at_threshold),
             DictionaryUse::Aggregate,
+        ));
+        assert!(!DictionaryPreservation::is_profitable(
+            config,
+            0,
+            Some(usize::MAX),
+            DictionaryUse::JoinedAggregate,
+        ));
+        assert!(!DictionaryPreservation::is_profitable(
+            config,
+            0,
+            Some(joined_rows_at_threshold - 1),
+            DictionaryUse::JoinedGroupingSet,
+        ));
+        assert!(DictionaryPreservation::is_profitable(
+            config,
+            0,
+            Some(joined_rows_at_threshold),
+            DictionaryUse::JoinedGroupingSet,
         ));
         Ok(())
     }
@@ -3356,6 +4290,7 @@ mod tests {
                 Precision::Exact(10),
                 false,
                 false,
+                false,
             ),
             Some(10)
         );
@@ -3364,6 +4299,7 @@ mod tests {
                 Precision::Exact(10),
                 true,
                 true,
+                false,
             ),
             Some(10)
         );
@@ -3371,6 +4307,7 @@ mod tests {
             DictionaryPreservation::aggregate_input_rows(
                 Precision::Exact(10),
                 true,
+                false,
                 false,
             ),
             None
@@ -3380,13 +4317,163 @@ mod tests {
                 Precision::Inexact(95),
                 true,
                 true,
+                true,
             ),
             None
         );
         assert_eq!(
-            DictionaryPreservation::aggregate_input_rows(Precision::Absent, false, true,),
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Inexact(95),
+                false,
+                false,
+                true,
+            ),
+            Some(95)
+        );
+        assert_eq!(
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Inexact(95),
+                false,
+                true,
+                true,
+            ),
             None
         );
+        assert_eq!(
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Inexact(95),
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Inexact(0),
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Inexact(95),
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            DictionaryPreservation::aggregate_input_rows(
+                Precision::Absent,
+                false,
+                true,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn inexact_join_cost_requires_repetition_and_confidence_margin() {
+        let rows_at_repetition_threshold =
+            1_000 * MIN_INEXACT_JOIN_ROWS_PER_DISTINCT_VALUE;
+        assert!(
+            !DictionaryPreservation::has_sufficient_aggregation_heaviness(
+                rows_at_repetition_threshold - 1,
+                1_000,
+                false,
+                true,
+            )
+        );
+        assert!(
+            DictionaryPreservation::has_sufficient_aggregation_heaviness(
+                rows_at_repetition_threshold,
+                1_000,
+                false,
+                true,
+            )
+        );
+        assert!(
+            !DictionaryPreservation::has_sufficient_aggregation_heaviness(
+                rows_at_repetition_threshold * 2,
+                1_001,
+                false,
+                true,
+            )
+        );
+
+        assert_eq!(
+            DictionaryPreservation::aggregate_cost_input_rows(
+                1_000,
+                true,
+                DictionaryUse::JoinedAggregate,
+            ),
+            1_000
+        );
+        for dictionary_use in [
+            DictionaryUse::JoinedCaseAggregate,
+            DictionaryUse::JoinedGroupingSet,
+        ] {
+            assert_eq!(
+                DictionaryPreservation::aggregate_cost_input_rows(
+                    1_000,
+                    true,
+                    dictionary_use,
+                ),
+                500
+            );
+            assert_eq!(
+                DictionaryPreservation::aggregate_cost_input_rows(
+                    1_000,
+                    false,
+                    dictionary_use,
+                ),
+                1_000
+            );
+        }
+    }
+
+    #[test]
+    fn inexact_join_work_safety_margin_is_wired_into_rewrites() -> Result<()> {
+        let exact_rows_at_work_threshold = MIN_JOINED_AGGREGATE_VALUE_BYTES
+            .div_ceil(DictionaryUse::JoinedCaseAggregate.work_bytes_per_row(24));
+        let inexact_rows_at_work_threshold =
+            exact_rows_at_work_threshold * INEXACT_JOIN_SYNTHETIC_WORK_SAFETY_FACTOR;
+
+        for (label, plan) in [
+            (
+                "joined CASE aggregate",
+                joined_case_aggregate_plan_with_bound(1)?,
+            ),
+            (
+                "joined grouping set",
+                join_aggregate_plan_with_bound(JoinPlanShape::GroupingSet, 1)?,
+            ),
+        ] {
+            for (num_rows, expected_rewrite) in [
+                (
+                    Precision::Inexact(inexact_rows_at_work_threshold - 1),
+                    false,
+                ),
+                (Precision::Inexact(inexact_rows_at_work_threshold), true),
+                (Precision::Inexact(usize::MAX), false),
+                (Precision::Exact(exact_rows_at_work_threshold), true),
+            ] {
+                let statistics = Statistics::new_unknown(plan.schema().as_ref())
+                    .with_num_rows(num_rows);
+                let optimized = optimize_with_statistics(Arc::clone(&plan), statistics)?;
+                assert_eq!(
+                    !Arc::ptr_eq(&optimized, &plan),
+                    expected_rewrite,
+                    "unexpected {label} rewrite at {num_rows:?} rows"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -4378,6 +5465,76 @@ mod tests {
     }
 
     #[test]
+    fn skips_group_key_used_by_aggregate_filter_or_order_by() -> Result<()> {
+        let make_plan = |candidate_in_filter: bool| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("value", DataType::Int64, false),
+                Field::new("group_key", DataType::Utf8View, false),
+            ]));
+            let scan = profitable_scan(schema);
+            let input_schema = scan.schema();
+            let group_by = PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("group_key", 1)) as Arc<dyn PhysicalExpr>,
+                "group_key".to_string(),
+            )]);
+            let mut builder = AggregateExprBuilder::new(
+                if candidate_in_filter {
+                    sum_udaf()
+                } else {
+                    first_value_udaf()
+                },
+                vec![Arc::new(Column::new("value", 0))],
+            )
+            .schema(Arc::clone(&input_schema))
+            .alias("aggregate_value");
+            if !candidate_in_filter {
+                builder = builder.order_by(vec![PhysicalSortExpr::new_default(
+                    Arc::new(Column::new("group_key", 1)),
+                )]);
+            }
+            let aggregate = Arc::new(builder.build()?);
+            let filter = candidate_in_filter.then(|| {
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("group_key", 1)),
+                    Operator::Eq,
+                    Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+                        "target".to_string(),
+                    )))),
+                )) as Arc<dyn PhysicalExpr>
+            });
+            Ok::<_, datafusion_common::DataFusionError>(Arc::new(AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                vec![aggregate],
+                vec![filter],
+                scan,
+                input_schema,
+            )?)
+                as Arc<dyn ExecutionPlan>)
+        };
+
+        for (label, plan) in [
+            ("FILTER", make_plan(true)?),
+            ("ORDER BY", make_plan(false)?),
+        ] {
+            let aggregate = plan
+                .downcast_ref::<AggregateExec>()
+                .expect("test plan should be an aggregate");
+            let (group_columns, _) = DictionaryPreservation::group_columns(aggregate)?;
+            assert!(
+                group_columns.is_empty(),
+                "aggregate {label} should make its group key ineligible"
+            );
+
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert!(Arc::ptr_eq(&optimized, &plan));
+            let scan = find_scan(&optimized).expect("unchanged plan should retain scan");
+            assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rewrites_reordered_scan_projection() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("unused", DataType::Int64, false),
@@ -4407,6 +5564,25 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_group_key_through_coalesce_partitions() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("unused", DataType::Int64, false),
+            Field::new("group_key", DataType::Utf8View, false),
+        ]));
+        let scan = profitable_scan(schema);
+        let coalesce = Arc::new(CoalescePartitionsExec::new(scan));
+        let plan = single_group_aggregate(coalesce, 1)?;
+
+        let optimized = optimize(plan)?;
+        let scan = find_scan(&optimized).expect("rewritten plan should contain scan");
+        assert!(matches!(
+            scan.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn skips_duplicated_scan_projection() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("unused", DataType::Int64, false),
@@ -4422,10 +5598,267 @@ mod tests {
     }
 
     #[test]
-    fn skips_unfiltered_inexact_join_payload_through_projection() -> Result<()> {
+    fn rewrites_unfiltered_inexact_join_payload_through_projection() -> Result<()> {
         let plan = join_aggregate_plan(JoinPlanShape::Safe)?;
         let optimized = optimize(Arc::clone(&plan))?;
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        let join = find_hash_join(&optimized).expect("rewritten plan should retain join");
+        let left = find_scan(join.left()).expect("left input should retain scan");
+        let right = find_scan(join.right()).expect("right input should retain scan");
+        assert!(matches!(
+            left.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert!(
+            right
+                .file_schema()
+                .fields()
+                .iter()
+                .all(|field| !matches!(field.data_type(), DataType::Dictionary(_, _)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_joined_searched_case_aggregate() -> Result<()> {
+        let plan = joined_case_aggregate_plan()?;
+        let output_schema = plan.schema();
+        let original_partial = plan
+            .downcast_ref::<AggregateExec>()
+            .expect("test plan should end in a final aggregate")
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .expect("final aggregate input should be partial aggregate");
+        let original_argument = original_partial.aggr_expr()[0].expressions()[0].clone();
+
+        let optimized = optimize_limited_aggregation(Arc::clone(&plan))?;
+
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        assert_eq!(optimized.schema(), output_schema);
+        let (_, rewritten_partial) = rewritten_aggregate_chain(&optimized);
+        let rewritten_argument =
+            rewritten_partial.aggr_expr()[0].expressions()[0].clone();
+        let join = find_hash_join(rewritten_partial.input())
+            .expect("rewritten partial aggregate should retain join");
+        let left = find_scan(join.left()).expect("left join input should retain scan");
+        assert_eq!(
+            left.file_schema().field(1).data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        );
+
+        let group_ids = Arc::new(Int64Array::from(vec![1, 1, 2, 2])) as ArrayRef;
+        let original_batch = RecordBatch::try_new(
+            original_partial.input().schema(),
+            vec![
+                Arc::clone(&group_ids),
+                Arc::new(StringViewArray::from(vec![
+                    Some("Sunday"),
+                    Some("Monday"),
+                    Some("Sunday"),
+                    Some("Friday"),
+                ])),
+            ],
+        )?;
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1), Some(0), Some(2)]),
+            Arc::new(StringArray::from(vec!["Sunday", "Monday", "Friday"])),
+        )?;
+        let rewritten_batch = RecordBatch::try_new(
+            rewritten_partial.input().schema(),
+            vec![group_ids, Arc::new(dictionary)],
+        )?;
+        let original_result = original_argument
+            .evaluate(&original_batch)?
+            .into_array(original_batch.num_rows())?;
+        let rewritten_result = rewritten_argument
+            .evaluate(&rewritten_batch)?
+            .into_array(rewritten_batch.num_rows())?;
+        assert_eq!(original_result.to_data(), rewritten_result.to_data());
+        Ok(())
+    }
+
+    #[test]
+    fn skips_direct_scan_searched_case_aggregate() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_id", DataType::Int64, false),
+            Field::new("day_name", DataType::Utf8View, false),
+        ]));
+        let plan = case_aggregate_plan(profitable_scan(schema), false)?;
+
+        let optimized = optimize_limited_aggregation(Arc::clone(&plan))?;
+
         assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_case_candidate_used_by_transformed_group() -> Result<()> {
+        let plan = case_aggregate_plan(joined_case_input()?, true)?;
+
+        let optimized = optimize_limited_aggregation(Arc::clone(&plan))?;
+
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
+    fn searched_case_candidate_must_only_appear_in_when_predicate() -> Result<()> {
+        let candidate = Arc::new(Column::new("day_name", 0)) as Arc<dyn PhysicalExpr>;
+        let literal = Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+            "Sunday".to_string(),
+        )))) as Arc<dyn PhysicalExpr>;
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::clone(&candidate),
+            Operator::Eq,
+            Arc::clone(&literal),
+        )) as Arc<dyn PhysicalExpr>;
+        let one =
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))) as Arc<dyn PhysicalExpr>;
+
+        let supported = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(Arc::clone(&predicate), Arc::clone(&one))],
+            None,
+        )?) as Arc<dyn PhysicalExpr>;
+        assert!(
+            DictionaryPreservation::is_supported_case_aggregate_argument(&supported, 0)
+        );
+
+        let simple = Arc::new(CaseExpr::try_new(
+            Some(Arc::clone(&candidate)),
+            vec![(Arc::clone(&literal), Arc::clone(&one))],
+            None,
+        )?) as Arc<dyn PhysicalExpr>;
+        let in_then = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(Arc::clone(&predicate), Arc::clone(&candidate))],
+            None,
+        )?) as Arc<dyn PhysicalExpr>;
+        let in_else = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(predicate, one)],
+            Some(candidate),
+        )?) as Arc<dyn PhysicalExpr>;
+        for unsupported in [simple, in_then, in_else] {
+            assert!(
+                !DictionaryPreservation::is_supported_case_aggregate_argument(
+                    &unsupported,
+                    0,
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_join_payload_in_partial_mixed_type_group() -> Result<()> {
+        let plan = join_aggregate_plan(JoinPlanShape::MixedTypePayloadGroup)?;
+        let output_schema = plan.schema();
+        let optimized = optimize(Arc::clone(&plan))?;
+
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        assert_eq!(optimized.schema(), output_schema);
+        let join = find_hash_join(&optimized).expect("rewritten plan should retain join");
+        let left = find_scan(join.left()).expect("left input should retain scan");
+        let right = find_scan(join.right()).expect("right input should retain scan");
+        assert!(matches!(
+            left.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert_eq!(left.file_schema().field(2).data_type(), &DataType::Utf8View);
+        assert!(
+            right
+                .file_schema()
+                .fields()
+                .iter()
+                .all(|field| !matches!(field.data_type(), DataType::Dictionary(_, _)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_partial_join_payload_when_grouping_uses_join_key() -> Result<()> {
+        let plan = join_aggregate_plan(JoinPlanShape::MixedTypeGroup)?;
+        let optimized = optimize(Arc::clone(&plan))?;
+
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_partial_join_payload_when_transformed_group_uses_join_key() -> Result<()> {
+        let plan = join_aggregate_plan(JoinPlanShape::TransformedJoinKeyGroup)?;
+        let optimized = optimize(Arc::clone(&plan))?;
+
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        let scan = find_scan(&optimized).expect("unchanged plan should retain its scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_partial_join_payload_when_projected_group_uses_join_key() -> Result<()> {
+        for shape in [
+            JoinPlanShape::ProjectedJoinKeyGroup,
+            JoinPlanShape::ProjectedJoinKeyGroupingSet,
+        ] {
+            let plan = join_aggregate_plan(shape)?;
+            let optimized = optimize(Arc::clone(&plan))?;
+
+            assert!(Arc::ptr_eq(&optimized, &plan));
+            let scan = find_scan(&optimized).expect("unchanged plan should retain scan");
+            assert_eq!(scan.file_schema().field(1).data_type(), &DataType::Utf8View);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_join_payload_grouping_set_with_typed_null() -> Result<()> {
+        let plan = join_aggregate_plan(JoinPlanShape::GroupingSet)?;
+        let output_schema = plan.schema();
+        let optimized = optimize(Arc::clone(&plan))?;
+
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        assert_eq!(optimized.schema(), output_schema);
+        let (final_agg, partial_agg) = rewritten_aggregate_chain(&optimized);
+        assert!(!final_agg.group_expr().has_grouping_set());
+        assert!(partial_agg.group_expr().has_grouping_set());
+        let null = partial_agg.group_expr().null_expr()[0]
+            .0
+            .downcast_ref::<Literal>()
+            .expect("rewritten grouping-set null should remain a literal");
+        assert!(matches!(
+            null.value().data_type(),
+            DataType::Dictionary(key, value)
+                if key.as_ref() == &DataType::Int32
+                    && value.as_ref() == &DataType::Utf8
+        ));
+        let scan = find_scan(partial_agg.input())
+            .expect("rewritten grouping set should retain its source scan");
+        assert!(matches!(
+            scan.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn inexact_join_payload_uses_bounded_dictionary_cardinality() -> Result<()> {
+        for (upper_bound, expected_rewrite) in [(1_000, true), (1_001, false)] {
+            let plan = join_aggregate_plan_with_bound(JoinPlanShape::Safe, upper_bound)?;
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert_eq!(
+                !Arc::ptr_eq(&optimized, &plan),
+                expected_rewrite,
+                "unexpected inexact joined-payload rewrite for NDV bound {upper_bound}"
+            );
+        }
         Ok(())
     }
 
@@ -4442,7 +5875,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_unfiltered_inexact_right_join_payload() -> Result<()> {
+    fn rewrites_unfiltered_inexact_right_join_payload() -> Result<()> {
         let left_schema = Arc::new(Schema::new(vec![Field::new(
             "join_key",
             DataType::Int64,
@@ -4474,15 +5907,32 @@ mod tests {
             NullEquality::NullEqualsNothing,
             false,
         )?) as Arc<dyn ExecutionPlan>;
-        let target = DictionaryPreservation::trace_group_column(&join, 0, false)?
-            .expect("projected right payload should trace to its scan");
+        let GroupColumnLineage::Payload(target) =
+            DictionaryPreservation::trace_group_column(&join, 0, false)?
+                .expect("projected right payload should trace to its scan")
+        else {
+            panic!("projected right payload should not trace as a join key");
+        };
         assert!(Arc::ptr_eq(&target.scan, &right));
         assert_eq!(target.table_index, 1);
         assert_eq!(target.scan_path, vec![1]);
         assert!(target.has_join_exec);
         let plan = single_group_aggregate(join, 0)?;
         let optimized = optimize(Arc::clone(&plan))?;
-        assert!(Arc::ptr_eq(&optimized, &plan));
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        let join = find_hash_join(&optimized).expect("rewritten plan should retain join");
+        let left = find_scan(join.left()).expect("left input should retain scan");
+        let right = find_scan(join.right()).expect("right input should retain scan");
+        assert!(
+            left.file_schema()
+                .fields()
+                .iter()
+                .all(|field| !matches!(field.data_type(), DataType::Dictionary(_, _)))
+        );
+        assert!(matches!(
+            right.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
         Ok(())
     }
 
@@ -4543,7 +5993,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_unfiltered_inexact_shared_scan() -> Result<()> {
+    fn rewrites_unfiltered_inexact_shared_scan() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("join_key", DataType::Int64, false),
             Field::new("group_key", DataType::Utf8View, false),
@@ -4578,7 +6028,18 @@ mod tests {
         )?) as Arc<dyn ExecutionPlan>;
 
         let optimized = optimize(Arc::clone(&plan))?;
-        assert!(Arc::ptr_eq(&optimized, &plan));
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        let join = find_hash_join(&optimized).expect("rewritten plan should retain join");
+        let left = find_scan(join.left()).expect("left input should retain scan");
+        let right = find_scan(join.right()).expect("right input should retain scan");
+        assert!(matches!(
+            left.file_schema().field(1).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert_eq!(
+            right.file_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
         Ok(())
     }
 }

@@ -871,6 +871,15 @@ enum AggregateKind {
         limit: usize,
         descending: bool,
     },
+    /// Partial aggregation over one rewritten Int32 dictionary key.
+    ///
+    /// This specialization is installed by the dictionary-preservation optimizer,
+    /// after it has validated and rewritten the complete scan-to-aggregate path.
+    CompactInt32Dictionary {
+        group_by: Arc<PhysicalGroupBy>,
+        aggr_expr: Arc<[Arc<AggregateFunctionExpr>]>,
+        filter_expr: Arc<[Option<Arc<dyn PhysicalExpr>>]>,
+    },
 }
 
 /// Hash aggregate execution plan
@@ -1178,7 +1187,8 @@ impl AggregateExec {
     /// Get the limit options (if set)
     pub fn limit_options(&self) -> Option<LimitOptions> {
         match &self.kind {
-            AggregateKind::General { .. } => None,
+            AggregateKind::General { .. }
+            | AggregateKind::CompactInt32Dictionary { .. } => None,
             AggregateKind::DistinctLimit { limit, .. } => Some(LimitOptions::new(*limit)),
             AggregateKind::TopKMinMax {
                 limit, descending, ..
@@ -1200,7 +1210,8 @@ impl AggregateExec {
             AggregateKind::General { group_by, .. }
             | AggregateKind::DistinctLimit { group_by, .. }
             | AggregateKind::TopKMinMax { group_by, .. }
-            | AggregateKind::TopKDistinct { group_by, .. } => group_by,
+            | AggregateKind::TopKDistinct { group_by, .. }
+            | AggregateKind::CompactInt32Dictionary { group_by, .. } => group_by,
         }
     }
 
@@ -1210,7 +1221,8 @@ impl AggregateExec {
             AggregateKind::General { group_by, .. }
             | AggregateKind::DistinctLimit { group_by, .. }
             | AggregateKind::TopKMinMax { group_by, .. }
-            | AggregateKind::TopKDistinct { group_by, .. } => group_by,
+            | AggregateKind::TopKDistinct { group_by, .. }
+            | AggregateKind::CompactInt32Dictionary { group_by, .. } => group_by,
         }
     }
 
@@ -1222,7 +1234,8 @@ impl AggregateExec {
     /// Aggregate expressions
     pub fn aggr_expr(&self) -> &[Arc<AggregateFunctionExpr>] {
         match &self.kind {
-            AggregateKind::General { aggr_expr, .. } => aggr_expr,
+            AggregateKind::General { aggr_expr, .. }
+            | AggregateKind::CompactInt32Dictionary { aggr_expr, .. } => aggr_expr,
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 &[]
             }
@@ -1235,7 +1248,8 @@ impl AggregateExec {
     /// FILTER (WHERE clause) expression for each aggregate expression
     pub fn filter_expr(&self) -> &[Option<Arc<dyn PhysicalExpr>>] {
         match &self.kind {
-            AggregateKind::General { filter_expr, .. } => filter_expr,
+            AggregateKind::General { filter_expr, .. }
+            | AggregateKind::CompactInt32Dictionary { filter_expr, .. } => filter_expr,
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 &[]
             }
@@ -1245,7 +1259,10 @@ impl AggregateExec {
 
     fn clone_aggr_exprs(&self) -> Arc<[Arc<AggregateFunctionExpr>]> {
         match &self.kind {
-            AggregateKind::General { aggr_expr, .. } => Arc::clone(aggr_expr),
+            AggregateKind::General { aggr_expr, .. }
+            | AggregateKind::CompactInt32Dictionary { aggr_expr, .. } => {
+                Arc::clone(aggr_expr)
+            }
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 Arc::from([])
             }
@@ -1257,7 +1274,10 @@ impl AggregateExec {
 
     fn clone_filter_exprs(&self) -> Arc<[Option<Arc<dyn PhysicalExpr>>]> {
         match &self.kind {
-            AggregateKind::General { filter_expr, .. } => Arc::clone(filter_expr),
+            AggregateKind::General { filter_expr, .. }
+            | AggregateKind::CompactInt32Dictionary { filter_expr, .. } => {
+                Arc::clone(filter_expr)
+            }
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. } => {
                 Arc::from([])
             }
@@ -1383,9 +1403,22 @@ impl AggregateExec {
         // are known to be complete.
         use AggregateMode::*;
         let stream = match (self.mode, &self.group_clustering_mode) {
-            (Partial, GroupClusteringMode::None) => StreamType::PartialHash(
-                PartialHashAggregateStream::new(self, context, partition)?,
-            ),
+            (Partial, GroupClusteringMode::None) => {
+                let stream = match &self.kind {
+                    AggregateKind::CompactInt32Dictionary { .. } => {
+                        let group_schema =
+                            self.group_by().group_schema(&self.input.schema())?;
+                        PartialHashAggregateStream::new_with_compact_int32_dictionary_group_values(
+                            self,
+                            context,
+                            partition,
+                            group_schema,
+                        )?
+                    }
+                    _ => PartialHashAggregateStream::new(self, context, partition)?,
+                };
+                StreamType::PartialHash(stream)
+            }
             (Partial, GroupClusteringMode::Partial(_) | GroupClusteringMode::Full) => {
                 StreamType::ClusteredPartialAggregate(
                     ClusteredPartialAggregateStream::new(self, context, partition)?,
@@ -2273,6 +2306,12 @@ impl ExecutionPlan for AggregateExec {
                 // Reapply a limit only if the new input remains eligible.
                 let optimized = match &self.kind {
                     AggregateKind::General { .. } => None,
+                    AggregateKind::CompactInt32Dictionary { .. } => {
+                        me = me
+                            .try_optimize_compact_int32_dictionary_group_values()?
+                            .data;
+                        None
+                    }
                     AggregateKind::DistinctLimit { limit, .. } => {
                         me.clone().try_optimize_distinct_soft_limit(*limit)
                     }
@@ -2532,7 +2571,7 @@ impl ExecutionPlan for AggregateExec {
         // round-trip gap.
         let Self {
             mode,
-            kind: _,
+            kind,
             input,
             // Derived at construction by `create_schema` from `input_schema`,
             // `group_by`, `aggr_expr` and `mode`.
@@ -2599,6 +2638,8 @@ impl ExecutionPlan for AggregateExec {
             limit: options.limit() as u64,
             descending: options.descending(),
         });
+        let compact_int32_dictionary_group_values =
+            matches!(kind, AggregateKind::CompactInt32Dictionary { .. });
         // Only the shared `filter` expr is on the wire; the accumulator bounds
         // in `AggrDynFilter` are runtime state repopulated during execution.
         let dynamic_filter = match dynamic_filter {
@@ -2628,6 +2669,7 @@ impl ExecutionPlan for AggregateExec {
                         has_grouping_set: group_by.has_grouping_set(),
                         dynamic_filter,
                         schema: Some(self.schema.as_ref().try_into()?),
+                        compact_int32_dictionary_group_values,
                     },
                 )),
             ),
@@ -2749,6 +2791,7 @@ impl AggregateExec {
             has_grouping_set,
             dynamic_filter,
             schema,
+            compact_int32_dictionary_group_values,
         } = hash_agg.as_ref();
 
         let input =
@@ -2908,6 +2951,18 @@ impl AggregateExec {
                         "Invalid DISTINCT or TopK aggregate limit configuration"
                     )
                 })?
+        } else {
+            aggregate
+        };
+        let aggregate = if *compact_int32_dictionary_group_values {
+            let specialized =
+                aggregate.try_optimize_compact_int32_dictionary_group_values()?;
+            if !specialized.transformed {
+                return internal_err!(
+                    "Invalid compact Int32 dictionary aggregate configuration"
+                );
+            }
+            specialized.data
         } else {
             aggregate
         };
@@ -3561,6 +3616,269 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![a, b, c, d, e]));
 
         Ok(schema)
+    }
+
+    #[test]
+    fn compact_dictionary_group_values_dispatch_is_narrow() -> Result<()> {
+        fn assert_ineligible(aggregate: AggregateExec) -> Result<()> {
+            let result =
+                aggregate.try_optimize_compact_int32_dictionary_group_values()?;
+            assert!(!result.transformed);
+            assert!(!result.data.uses_compact_int32_dictionary_group_values());
+            Ok(())
+        }
+
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            dictionary_type.clone(),
+            true,
+        )]));
+        let make_aggregate = |mode: AggregateMode,
+                              schema: SchemaRef,
+                              group_by: PhysicalGroupBy|
+         -> Result<AggregateExec> {
+            AggregateExec::try_new(
+                mode,
+                group_by,
+                vec![],
+                vec![],
+                Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                schema,
+            )
+        };
+
+        let eligible_group_by =
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
+        let eligible = make_aggregate(
+            AggregateMode::Partial,
+            Arc::clone(&schema),
+            eligible_group_by.clone(),
+        )?;
+        assert!(!eligible.uses_compact_int32_dictionary_group_values());
+        let specialized = eligible
+            .clone()
+            .try_optimize_compact_int32_dictionary_group_values()?;
+        assert!(specialized.transformed);
+        assert!(
+            specialized
+                .data
+                .uses_compact_int32_dictionary_group_values()
+        );
+        let repeated = specialized
+            .data
+            .clone()
+            .try_optimize_compact_int32_dictionary_group_values()?;
+        assert!(!repeated.transformed);
+        assert!(repeated.data.uses_compact_int32_dictionary_group_values());
+        assert!(
+            !specialized
+                .data
+                .clone()
+                .without_optimization()
+                .uses_compact_int32_dictionary_group_values()
+        );
+
+        let mut specialized_kind = eligible.clone();
+        specialized_kind.kind = AggregateKind::DistinctLimit {
+            group_by: Arc::clone(specialized_kind.group_by()),
+            limit: 1,
+        };
+        assert_ineligible(specialized_kind)?;
+
+        let mut wrong_mode = eligible.clone();
+        wrong_mode.mode = AggregateMode::Final;
+        assert_ineligible(wrong_mode)?;
+
+        let mut clustered = eligible.clone();
+        clustered.group_clustering_mode = GroupClusteringMode::Full;
+        assert_ineligible(clustered)?;
+
+        let multi_schema = Arc::new(Schema::new(vec![
+            Field::new("key", dictionary_type, true),
+            Field::new("other", DataType::Int32, true),
+        ]));
+        let multiple_keys = make_aggregate(
+            AggregateMode::Partial,
+            Arc::clone(&multi_schema),
+            PhysicalGroupBy::new_single(vec![
+                (col("key", &multi_schema)?, "key".to_string()),
+                (col("other", &multi_schema)?, "other".to_string()),
+            ]),
+        )?;
+        assert_ineligible(multiple_keys)?;
+
+        let literal_group = make_aggregate(
+            AggregateMode::Partial,
+            Arc::clone(&schema),
+            PhysicalGroupBy::new_single(vec![(lit("key"), "key".to_string())]),
+        )?;
+        assert_ineligible(literal_group)?;
+
+        let int8_schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let wrong_key_type = make_aggregate(
+            AggregateMode::Partial,
+            Arc::clone(&int8_schema),
+            PhysicalGroupBy::new_single(vec![(
+                col("key", &int8_schema)?,
+                "key".to_string(),
+            )]),
+        )?;
+        assert_ineligible(wrong_key_type)?;
+
+        let grouping_set = make_aggregate(
+            AggregateMode::Partial,
+            Arc::clone(&schema),
+            PhysicalGroupBy::new(
+                eligible_group_by.expr().to_vec(),
+                vec![(lit(ScalarValue::Null), "key".to_string())],
+                vec![vec![false]],
+                true,
+            ),
+        )?;
+        assert_ineligible(grouping_set)?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_dictionary_group_values_execute_partial_aggregate() -> Result<()> {
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]),
+            Arc::new(StringArray::from(vec!["a", "b", "unused"])),
+        ));
+        let batch = RecordBatch::try_from_iter(vec![("key", dictionary)])?;
+        let schema = batch.schema();
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]),
+            vec![],
+            vec![],
+            input,
+            schema,
+        )?;
+
+        assert!(!aggregate.uses_compact_int32_dictionary_group_values());
+        let aggregate = Arc::new(
+            aggregate
+                .try_optimize_compact_int32_dictionary_group_values()?
+                .data,
+        );
+        assert!(aggregate.uses_compact_int32_dictionary_group_values());
+        let output =
+            collect(aggregate.execute(0, Arc::new(TaskContext::default()))?).await?;
+        assert_eq!(
+            batches_to_sort_string(&output),
+            "+-----+\n| key |\n+-----+\n| a   |\n| b   |\n+-----+"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_dictionary_group_values_marker_follows_plan_rewrites() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]);
+        let aggregate = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                vec![],
+                vec![],
+                Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                Arc::clone(&schema),
+            )?
+            .try_optimize_compact_int32_dictionary_group_values()?
+            .data,
+        );
+        assert!(aggregate.uses_compact_int32_dictionary_group_values());
+
+        let replacement: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let kept = Arc::clone(&aggregate).replace_children(
+            vec![Arc::clone(&replacement)],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )?;
+        assert!(
+            kept.downcast_ref::<AggregateExec>()
+                .unwrap()
+                .uses_compact_int32_dictionary_group_values()
+        );
+
+        let recomputed = Arc::clone(&aggregate).replace_children(
+            vec![replacement],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        assert!(
+            recomputed
+                .downcast_ref::<AggregateExec>()
+                .unwrap()
+                .uses_compact_int32_dictionary_group_values()
+        );
+
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("key", &schema)?)])
+                .unwrap();
+        let sorted_input = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering])?;
+        let sorted_input =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(sorted_input)));
+        let clustered = Arc::clone(&aggregate).replace_children(
+            vec![sorted_input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let clustered = clustered.downcast_ref::<AggregateExec>().unwrap();
+        assert_eq!(
+            clustered.group_clustering_mode(),
+            &GroupClusteringMode::Full
+        );
+        assert!(!clustered.uses_compact_int32_dictionary_group_values());
+
+        let reset = Arc::clone(&aggregate).reset_state()?;
+        assert!(
+            reset
+                .downcast_ref::<AggregateExec>()
+                .unwrap()
+                .uses_compact_int32_dictionary_group_values()
+        );
+        let limited = aggregate
+            .as_ref()
+            .clone()
+            .try_optimize_distinct_soft_limit(1)
+            .expect("group-only aggregate should accept a distinct soft limit")
+            .data;
+        assert!(!limited.uses_compact_int32_dictionary_group_values());
+
+        let partial: Arc<dyn ExecutionPlan> = aggregate;
+        let partial_schema = partial.schema();
+        let final_aggregate: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            PhysicalGroupBy::new_single(vec![(
+                col("key", &partial_schema)?,
+                "key".to_string(),
+            )]),
+            vec![],
+            vec![],
+            partial,
+            schema,
+        )?);
+        let combined = AggregateExec::try_combine_partial_final(final_aggregate)?;
+        assert!(combined.transformed);
+        let combined = combined.data.downcast_ref::<AggregateExec>().unwrap();
+        assert_eq!(combined.mode(), &AggregateMode::Single);
+        assert!(!combined.uses_compact_int32_dictionary_group_values());
+        Ok(())
     }
 
     /// If both group_by and aggr is empty, return error since it's not a valid aggregate

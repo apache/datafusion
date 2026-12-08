@@ -12,8 +12,9 @@ use arrow::datatypes::DataType;
 use datafusion_common::stats::{MIN_DICTIONARY_FILTER_ROWS, Precision};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result};
+use datafusion_expr::expr::AggregateFunction;
 use datafusion_expr::statistics::StatisticsRequest;
-use datafusion_expr::{Expr, LogicalPlan, Operator};
+use datafusion_expr::{Expr, JoinType, LogicalPlan, Operator};
 
 use crate::replace_filter_top1::ReplaceFilterTop1;
 use crate::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -22,7 +23,11 @@ use crate::{ApplyOrder, OptimizerConfig, OptimizerRule};
 /// dictionary-preserving execution.
 ///
 /// The rule requests `DistinctCount` for bare aggregate group keys that have
-/// direct column lineage through projections, filters, and subquery aliases.
+/// direct column lineage through projections, filters, subquery aliases, and
+/// supported joins. Direct-scan aggregates require every group key to remain
+/// eligible; joined aggregates may request only the eligible payload keys.
+/// Joined aggregates may also request predicate columns used only by supported
+/// searched `CASE` aggregate arguments.
 /// It requests `ByteSize` for supported equality and `IN` predicates when the
 /// filtered string is discarded by the scan. It deliberately ignores ordinary
 /// projected columns so plain scans do not pay the cost of collecting
@@ -52,16 +57,46 @@ impl RequestDictionaryStatistics {
     fn has_untransformed_candidate(plan: &LogicalPlan) -> bool {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
+                let Some(group_exprs) = distinct_group_exprs(&aggregate.group_expr)
+                else {
+                    return false;
+                };
                 let input_schema = aggregate.input.schema();
-                !aggregate.group_expr.is_empty()
-                    && aggregate.group_expr.iter().all(|expr| {
-                        let Expr::Column(column) = expr else {
+                let transformed_group_inputs =
+                    transformed_group_input_indices(&group_exprs, input_schema);
+                let eligible_count = group_exprs
+                    .iter()
+                    .filter(|expr| {
+                        let Expr::Column(column) = *expr else {
                             return false;
                         };
                         unique_column_index(input_schema, column).is_some_and(|index| {
                             input_schema.field(index).data_type() == &DataType::Utf8View
+                                && !transformed_group_inputs.contains(&index)
+                                && !aggregate.aggr_expr.iter().any(|expr| {
+                                    expression_references_column(
+                                        expr,
+                                        input_schema,
+                                        index,
+                                    )
+                                })
                         })
                     })
+                    .count();
+                let reaches_join = group_request_reaches_join(aggregate.input.as_ref());
+                let has_case_candidate = reaches_join
+                    && aggregate_case_candidate_columns(
+                        &aggregate.aggr_expr,
+                        input_schema,
+                    )
+                    .iter()
+                    .any(|column| {
+                        unique_column_index(input_schema, column).is_some_and(|index| {
+                            !transformed_group_inputs.contains(&index)
+                        })
+                    });
+                (eligible_count > 0 || has_case_candidate)
+                    && (eligible_count == group_exprs.len() || reaches_join)
                     && group_request_reaches_scan(aggregate.input.as_ref())
             }
             LogicalPlan::Projection(projection) => {
@@ -95,37 +130,68 @@ impl RequestDictionaryStatistics {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Aggregate(mut aggregate) => {
-                let Some(columns): Option<Vec<_>> = aggregate
-                    .group_expr
-                    .iter()
-                    .map(|expr| match expr {
-                        Expr::Column(column) => Some(column.clone()),
-                        _ => None,
-                    })
-                    .collect()
+                let Some(group_exprs) = distinct_group_exprs(&aggregate.group_expr)
                 else {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 };
-                if columns.is_empty() {
+                let group_expr_count = group_exprs.len();
+                let group_columns = group_exprs
+                    .into_iter()
+                    .filter_map(|expr| match expr {
+                        Expr::Column(column) => Some(column.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let input_schema = aggregate.input.schema();
+                let group_exprs = distinct_group_exprs(&aggregate.group_expr)
+                    .expect("group expressions were already validated");
+                let transformed_group_inputs =
+                    transformed_group_input_indices(&group_exprs, input_schema);
+                let group_columns = group_columns
+                    .into_iter()
+                    .filter(|column| {
+                        let Some(index) = unique_column_index(input_schema, column)
+                        else {
+                            return false;
+                        };
+                        input_schema.field(index).data_type() == &DataType::Utf8View
+                            && !transformed_group_inputs.contains(&index)
+                            && !aggregate.aggr_expr.iter().any(|expr| {
+                                expression_references_column(expr, input_schema, index)
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                let allow_partial = group_request_reaches_join(aggregate.input.as_ref());
+                if group_columns.len() != group_expr_count && !allow_partial {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }
-                let input_schema = aggregate.input.schema();
-                let all_columns_eligible = columns.iter().all(|column| {
-                    let Some(index) = unique_column_index(input_schema, column) else {
-                        return false;
-                    };
-                    input_schema.field(index).data_type() == &DataType::Utf8View
-                        && !aggregate.aggr_expr.iter().any(|expr| {
-                            expression_references_column(expr, input_schema, index)
+                let case_columns = allow_partial
+                    .then(|| {
+                        aggregate_case_candidate_columns(
+                            &aggregate.aggr_expr,
+                            input_schema,
+                        )
+                        .into_iter()
+                        .filter(|column| {
+                            unique_column_index(input_schema, column).is_some_and(
+                                |index| !transformed_group_inputs.contains(&index),
+                            )
                         })
-                });
-                if !all_columns_eligible {
+                        .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let columns = canonical_candidate_columns(
+                    input_schema,
+                    group_columns.into_iter().chain(case_columns),
+                );
+                if columns.is_empty() {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }
 
                 let (input, changed) = request_group_columns(
                     Arc::unwrap_or_clone(aggregate.input),
                     &columns,
+                    allow_partial,
                 );
                 aggregate.input = Arc::new(input);
                 Ok(Transformed::new_transformed(
@@ -224,9 +290,237 @@ impl OptimizerRule for ReplaceFilterTop1WithDictionaryStatistics {
     }
 }
 
+/// Return the distinct grouping expressions, flattening the single logical
+/// grouping-set wrapper used for `ROLLUP`, `CUBE`, and `GROUPING SETS`.
+fn distinct_group_exprs(group_expr: &[Expr]) -> Option<Vec<&Expr>> {
+    match group_expr {
+        [] => None,
+        [Expr::GroupingSet(grouping_set)] => Some(grouping_set.distinct_expr()),
+        exprs
+            if exprs
+                .iter()
+                .all(|expr| !matches!(expr, Expr::GroupingSet(_))) =>
+        {
+            Some(exprs.iter().collect())
+        }
+        _ => None,
+    }
+}
+
+fn transformed_group_input_indices(
+    group_exprs: &[&Expr],
+    input_schema: &DFSchema,
+) -> HashSet<usize> {
+    group_exprs
+        .iter()
+        .filter(|expr| !matches!(expr, Expr::Column(_)))
+        .flat_map(|expr| expr.column_refs())
+        .filter_map(|column| unique_column_index(input_schema, column))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseCandidateUse {
+    Unreferenced,
+    Supported,
+    Unsupported,
+}
+
+impl CaseCandidateUse {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::Supported, _) | (_, Self::Supported) => Self::Supported,
+            (Self::Unreferenced, Self::Unreferenced) => Self::Unreferenced,
+        }
+    }
+}
+
+/// Find `Utf8View` columns used only by supported searched `CASE WHEN`
+/// predicates in aggregate arguments. The caller keeps these candidates
+/// joined-only because changing the representation for a direct scan has not
+/// shown the same aggregate benefit.
+fn aggregate_case_candidate_columns(
+    aggregate_exprs: &[Expr],
+    input_schema: &DFSchema,
+) -> Vec<Column> {
+    let mut candidate_indices = HashSet::new();
+    for expr in aggregate_exprs {
+        let Some(aggregate) = logical_aggregate_function(expr) else {
+            continue;
+        };
+        for arg in &aggregate.params.args {
+            let Expr::Case(case) = arg else {
+                continue;
+            };
+            if case.expr.is_some() {
+                continue;
+            }
+            for (when, _) in &case.when_then_expr {
+                candidate_indices.extend(
+                    supported_filter_columns(when)
+                        .into_iter()
+                        .filter_map(|column| unique_column_index(input_schema, &column)),
+                );
+            }
+        }
+    }
+
+    let mut candidate_indices = candidate_indices.into_iter().collect::<Vec<_>>();
+    candidate_indices.sort_unstable();
+    candidate_indices
+        .into_iter()
+        .filter(|&index| {
+            input_schema.field(index).data_type() == &DataType::Utf8View
+                && aggregate_exprs.iter().all(|expr| {
+                    aggregate_expression_supports_case_candidate(
+                        expr,
+                        input_schema,
+                        index,
+                    )
+                })
+        })
+        .map(|index| Column::from(input_schema.qualified_field(index)))
+        .collect()
+}
+
+fn logical_aggregate_function(expr: &Expr) -> Option<&AggregateFunction> {
+    match expr {
+        Expr::AggregateFunction(aggregate) => Some(aggregate),
+        Expr::Alias(alias) => logical_aggregate_function(alias.expr.as_ref()),
+        _ => None,
+    }
+}
+
+fn aggregate_expression_supports_case_candidate(
+    expr: &Expr,
+    input_schema: &DFSchema,
+    candidate_index: usize,
+) -> bool {
+    if !expression_references_column(expr, input_schema, candidate_index) {
+        return true;
+    }
+    let Some(aggregate) = logical_aggregate_function(expr) else {
+        return false;
+    };
+    if aggregate.params.filter.as_ref().is_some_and(|filter| {
+        expression_references_column(filter, input_schema, candidate_index)
+    }) || aggregate.params.order_by.iter().any(|sort| {
+        expression_references_column(&sort.expr, input_schema, candidate_index)
+    }) {
+        return false;
+    }
+    aggregate.params.args.iter().all(|arg| {
+        case_aggregate_argument_supports_candidate(arg, input_schema, candidate_index)
+    })
+}
+
+fn case_aggregate_argument_supports_candidate(
+    expr: &Expr,
+    input_schema: &DFSchema,
+    candidate_index: usize,
+) -> bool {
+    if !expression_references_column(expr, input_schema, candidate_index) {
+        return true;
+    }
+    let Expr::Case(case) = expr else {
+        return false;
+    };
+    if case.expr.is_some()
+        || case.else_expr.as_ref().is_some_and(|expr| {
+            expression_references_column(expr, input_schema, candidate_index)
+        })
+    {
+        return false;
+    }
+    case.when_then_expr.iter().all(|(when, then)| {
+        case_predicate_candidate_use(when, input_schema, candidate_index)
+            == CaseCandidateUse::Supported
+            && !expression_references_column(then, input_schema, candidate_index)
+    })
+}
+
+fn case_predicate_candidate_use(
+    expr: &Expr,
+    input_schema: &DFSchema,
+    candidate_index: usize,
+) -> CaseCandidateUse {
+    match expr {
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
+            case_predicate_candidate_use(
+                binary.left.as_ref(),
+                input_schema,
+                candidate_index,
+            )
+            .combine(case_predicate_candidate_use(
+                binary.right.as_ref(),
+                input_schema,
+                candidate_index,
+            ))
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+            let is_candidate = |expr: &Expr| {
+                matches!(
+                    expr,
+                    Expr::Column(column)
+                        if unique_column_index(input_schema, column)
+                            == Some(candidate_index)
+                )
+            };
+            if (is_candidate(binary.left.as_ref())
+                && matches!(binary.right.as_ref(), Expr::Literal(_, _)))
+                || (is_candidate(binary.right.as_ref())
+                    && matches!(binary.left.as_ref(), Expr::Literal(_, _)))
+            {
+                CaseCandidateUse::Supported
+            } else if expression_references_column(expr, input_schema, candidate_index) {
+                CaseCandidateUse::Unsupported
+            } else {
+                CaseCandidateUse::Unreferenced
+            }
+        }
+        Expr::InList(in_list)
+            if !in_list.negated
+                && !in_list.list.is_empty()
+                && matches!(
+                    in_list.expr.as_ref(),
+                    Expr::Column(column)
+                        if unique_column_index(input_schema, column)
+                            == Some(candidate_index)
+                )
+                && in_list
+                    .list
+                    .iter()
+                    .all(|expr| matches!(expr, Expr::Literal(_, _))) =>
+        {
+            CaseCandidateUse::Supported
+        }
+        _ if expression_references_column(expr, input_schema, candidate_index) => {
+            CaseCandidateUse::Unsupported
+        }
+        _ => CaseCandidateUse::Unreferenced,
+    }
+}
+
+fn canonical_candidate_columns(
+    schema: &DFSchema,
+    columns: impl IntoIterator<Item = Column>,
+) -> Vec<Column> {
+    let mut indices = columns
+        .into_iter()
+        .filter_map(|column| unique_column_index(schema, &column))
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+        .into_iter()
+        .map(|index| Column::from(schema.qualified_field(index)))
+        .collect()
+}
+
 /// Dictionary group statistics require direct lineage through this deliberately
 /// small set of nodes. Borrow the plan first so failed lineage does not rebuild
-/// every wrapper on the way to an unsupported node such as a join.
+/// every wrapper on the way to an unsupported node.
 fn group_request_reaches_scan(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(projection) => {
@@ -236,7 +530,31 @@ fn group_request_reaches_scan(plan: &LogicalPlan) -> bool {
         LogicalPlan::SubqueryAlias(alias) => {
             group_request_reaches_scan(alias.input.as_ref())
         }
+        LogicalPlan::Join(join)
+            if join.join_type == JoinType::Inner && join.filter.is_none() =>
+        {
+            group_request_reaches_scan(join.left.as_ref())
+                || group_request_reaches_scan(join.right.as_ref())
+        }
         LogicalPlan::TableScan(_) => true,
+        _ => false,
+    }
+}
+
+fn group_request_reaches_join(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            group_request_reaches_join(projection.input.as_ref())
+        }
+        LogicalPlan::Filter(filter) => group_request_reaches_join(filter.input.as_ref()),
+        LogicalPlan::SubqueryAlias(alias) => {
+            group_request_reaches_join(alias.input.as_ref())
+        }
+        LogicalPlan::Join(join)
+            if join.join_type == JoinType::Inner && join.filter.is_none() =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -266,9 +584,14 @@ impl OptimizerRule for RequestDictionaryStatistics {
 }
 
 /// Trace group columns through the intentionally small set of plan nodes that
-/// preserve both direct column lineage and exact row counts, and attach
-/// requests at the leaf scan.
-fn request_group_columns(plan: LogicalPlan, columns: &[Column]) -> (LogicalPlan, bool) {
+/// preserve direct column lineage, and attach requests at the leaf scan. Keep
+/// direct-scan groups all-or-nothing while allowing joined payload candidates
+/// to proceed independently.
+fn request_group_columns(
+    plan: LogicalPlan,
+    columns: &[Column],
+    allow_partial: bool,
+) -> (LogicalPlan, bool) {
     match plan {
         LogicalPlan::Projection(mut projection) => {
             let expected_columns = columns.len();
@@ -290,11 +613,15 @@ fn request_group_columns(plan: LogicalPlan, columns: &[Column]) -> (LogicalPlan,
                     .then_some(input_column)
                 })
                 .collect();
-            if columns.len() != expected_columns {
+            if columns.is_empty() || (!allow_partial && columns.len() != expected_columns)
+            {
                 return (LogicalPlan::Projection(projection), false);
             }
-            let (input, changed) =
-                request_group_columns(Arc::unwrap_or_clone(projection.input), &columns);
+            let (input, changed) = request_group_columns(
+                Arc::unwrap_or_clone(projection.input),
+                &columns,
+                allow_partial,
+            );
             projection.input = Arc::new(input);
             (LogicalPlan::Projection(projection), changed)
         }
@@ -310,11 +637,15 @@ fn request_group_columns(plan: LogicalPlan, columns: &[Column]) -> (LogicalPlan,
                     !expression_references_column(&filter.predicate, schema, index)
                 })
                 .collect::<Vec<_>>();
-            if columns.len() != expected_columns {
+            if columns.is_empty() || (!allow_partial && columns.len() != expected_columns)
+            {
                 return (LogicalPlan::Filter(filter), false);
             }
-            let (input, changed) =
-                request_group_columns(Arc::unwrap_or_clone(filter.input), &columns);
+            let (input, changed) = request_group_columns(
+                Arc::unwrap_or_clone(filter.input),
+                &columns,
+                allow_partial,
+            );
             filter.input = Arc::new(input);
             (LogicalPlan::Filter(filter), changed)
         }
@@ -327,16 +658,74 @@ fn request_group_columns(plan: LogicalPlan, columns: &[Column]) -> (LogicalPlan,
                     Some(Column::from(alias.input.schema().qualified_field(index)))
                 })
                 .collect();
-            if columns.len() != expected_columns {
+            if columns.is_empty() || (!allow_partial && columns.len() != expected_columns)
+            {
                 return (LogicalPlan::SubqueryAlias(alias), false);
             }
-            let (input, changed) =
-                request_group_columns(Arc::unwrap_or_clone(alias.input), &columns);
+            let (input, changed) = request_group_columns(
+                Arc::unwrap_or_clone(alias.input),
+                &columns,
+                allow_partial,
+            );
             alias.input = Arc::new(input);
             (LogicalPlan::SubqueryAlias(alias), changed)
         }
+        LogicalPlan::Join(mut join)
+            if join.join_type == JoinType::Inner && join.filter.is_none() =>
+        {
+            let left_schema = join.left.schema();
+            let right_schema = join.right.schema();
+            let mut left_columns = Vec::new();
+            let mut right_columns = Vec::new();
+            for column in columns {
+                match (
+                    unique_column_index(left_schema, column),
+                    unique_column_index(right_schema, column),
+                ) {
+                    (Some(index), None)
+                        if !join.on.iter().any(|(left, _)| {
+                            expression_references_column(left, left_schema, index)
+                        }) =>
+                    {
+                        left_columns
+                            .push(Column::from(left_schema.qualified_field(index)));
+                    }
+                    (None, Some(index))
+                        if !join.on.iter().any(|(_, right)| {
+                            expression_references_column(right, right_schema, index)
+                        }) =>
+                    {
+                        right_columns
+                            .push(Column::from(right_schema.qualified_field(index)));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut changed = false;
+            if !left_columns.is_empty() {
+                let (left, left_changed) = request_group_columns(
+                    Arc::unwrap_or_clone(join.left),
+                    &left_columns,
+                    true,
+                );
+                join.left = Arc::new(left);
+                changed |= left_changed;
+            }
+            if !right_columns.is_empty() {
+                let (right, right_changed) = request_group_columns(
+                    Arc::unwrap_or_clone(join.right),
+                    &right_columns,
+                    true,
+                );
+                join.right = Arc::new(right);
+                changed |= right_changed;
+            }
+            (LogicalPlan::Join(join), changed)
+        }
         LogicalPlan::TableScan(mut scan) => {
-            let changed = insert_projected_scan_requests(&mut scan, columns);
+            let changed =
+                insert_projected_scan_requests(&mut scan, columns, allow_partial);
             (LogicalPlan::TableScan(scan), changed)
         }
         _ => (plan, false),
@@ -464,30 +853,24 @@ fn unique_column_index(schema: &DFSchema, column: &Column) -> Option<usize> {
 fn insert_projected_scan_requests(
     scan: &mut datafusion_expr::TableScan,
     columns: &[Column],
+    allow_partial: bool,
 ) -> bool {
     // The data source distinguishes partition-only filters, which preserve
     // exact scan cardinality, from remaining data filters and rejects the
     // latter before optional dictionary-header I/O.
-    let Some(source_indices): Option<Vec<_>> = columns
+    let source_schema = scan.source.schema();
+    let source_columns = columns
         .iter()
-        .map(|column| {
+        .filter_map(|column| {
             let projected_index = unique_column_index(&scan.projected_schema, column)?;
             let source_index = scan
                 .projection
                 .as_ref()
                 .and_then(|projection| projection.get(projected_index).copied())
                 .unwrap_or(projected_index);
-            (!scan_filters_reference_source_index(scan, source_index))
-                .then_some(source_index)
-        })
-        .collect()
-    else {
-        return false;
-    };
-    let source_schema = scan.source.schema();
-    let Some(source_columns): Option<Vec<_>> = source_indices
-        .into_iter()
-        .map(|source_index| {
+            if scan_filters_reference_source_index(scan, source_index) {
+                return None;
+            }
             let field = source_schema.fields().get(source_index)?;
             let unique_name = source_schema
                 .fields()
@@ -498,10 +881,10 @@ fn insert_projected_scan_requests(
             (unique_name && field.data_type() == &DataType::Utf8View)
                 .then(|| field.name().clone())
         })
-        .collect()
-    else {
+        .collect::<Vec<_>>();
+    if !allow_partial && source_columns.len() != columns.len() {
         return false;
-    };
+    }
     source_columns.into_iter().fold(false, |changed, column| {
         let request =
             StatisticsRequest::DistinctCount(Arc::new(Column::new_unqualified(column)));
@@ -597,10 +980,10 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion_expr::expr_fn::cast;
+    use datafusion_expr::expr_fn::{case, cast, rollup, when};
     use datafusion_expr::logical_plan::table_scan;
     use datafusion_expr::{JoinType, LogicalPlanBuilder, TableSource, col, lit};
-    use datafusion_functions_aggregate::expr_fn::min;
+    use datafusion_functions_aggregate::expr_fn::{min, sum};
 
     use crate::{Optimizer, OptimizerContext};
 
@@ -769,7 +1152,23 @@ mod tests {
     }
 
     #[test]
-    fn group_key_used_by_filter_does_not_request_distinct_count() -> Result<()> {
+    fn rollup_group_keys_request_distinct_counts() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+            .aggregate(
+                vec![rollup(vec![col("key"), col("other")])],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+        let optimized = optimize(plan, true)?;
+        assert_eq!(
+            requests(&optimized),
+            BTreeSet::from([distinct_count("key"), distinct_count("other")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_on_one_direct_group_key_suppresses_all_requests() -> Result<()> {
         let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
             .filter(col("key").eq(lit("x")))?
             .aggregate(vec![col("key")], Vec::<Expr>::new())?
@@ -914,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn join_group_key_does_not_request_unusable_statistics() -> Result<()> {
+    fn join_payload_group_keys_request_distinct_counts() -> Result<()> {
         let left = table_scan(Some("l"), &schema(), None)?.build()?;
         let right = table_scan(Some("r"), &schema(), None)?.build()?;
         let plan = LogicalPlanBuilder::from(left)
@@ -928,32 +1327,244 @@ mod tests {
                 None,
             )?
             .aggregate(
-                vec![Expr::Column(Column::from_qualified_name("l.key"))],
+                vec![
+                    Expr::Column(Column::from_qualified_name("l.key")),
+                    Expr::Column(Column::from_qualified_name("r.key")),
+                    Expr::Column(Column::from_qualified_name("l.value")),
+                ],
                 Vec::<Expr>::new(),
             )?
             .build()?;
-        let optimized = optimize(plan.clone(), true)?;
+        assert!(RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        for optimized in [
+            optimize(plan.clone(), true)?,
+            optimize_with_built_in_final_pass(plan)?,
+        ] {
+            assert_eq!(
+                requests_by_table(&optimized),
+                BTreeMap::from([
+                    ("l".to_string(), BTreeSet::from([distinct_count("key")]),),
+                    ("r".to_string(), BTreeSet::from([distinct_count("key")]),),
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn joined_rollup_requests_only_payload_group_keys() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("l.other")],
+                    vec![Column::from_qualified_name("r.other")],
+                ),
+                None,
+            )?
+            .aggregate(
+                vec![rollup(vec![col("l.key"), col("r.key"), col("l.value")])],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+        assert!(RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        for optimized in [
+            optimize(plan.clone(), true)?,
+            optimize_with_built_in_final_pass(plan)?,
+        ] {
+            assert_eq!(
+                requests_by_table(&optimized),
+                BTreeMap::from([
+                    ("l".to_string(), BTreeSet::from([distinct_count("key")]),),
+                    ("r".to_string(), BTreeSet::from([distinct_count("key")]),),
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn joined_transformed_group_keeps_independent_payload_requests() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("l.other")],
+                    vec![Column::from_qualified_name("r.other")],
+                ),
+                None,
+            )?
+            .aggregate(
+                vec![
+                    col("l.key"),
+                    col("r.key"),
+                    cast(col("l.value"), DataType::Utf8View),
+                ],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+
+        let optimized = optimize(plan, true)?;
+        assert_eq!(
+            requests_by_table(&optimized),
+            BTreeMap::from([
+                ("l".to_string(), BTreeSet::from([distinct_count("key")]),),
+                ("r".to_string(), BTreeSet::from([distinct_count("key")]),),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn join_key_does_not_request_distinct_count() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("l.other")],
+                    vec![Column::from_qualified_name("r.other")],
+                ),
+                None,
+            )?
+            .aggregate(
+                vec![Expr::Column(Column::from_qualified_name("l.other"))],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+        let optimized = optimize(plan, true)?;
 
         assert!(
             requests_by_table(&optimized)
                 .values()
                 .all(BTreeSet::is_empty)
         );
+        Ok(())
+    }
 
+    #[test]
+    fn joined_searched_case_requests_distinct_count_once() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let sunday =
+            when(col("r.key").eq(lit("Sunday")), col("l.value")).otherwise(lit(0_i64))?;
+        let weekdays = when(
+            col("r.key").in_list(vec![lit("Monday"), lit("Tuesday")], false),
+            col("l.value"),
+        )
+        .otherwise(lit(0_i64))?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("l.other")],
+                    vec![Column::from_qualified_name("r.other")],
+                ),
+                None,
+            )?
+            .aggregate(
+                vec![col("l.value")],
+                vec![sum(sunday).alias("sun"), sum(weekdays).alias("weekdays")],
+            )?
+            .build()?;
         let LogicalPlan::Aggregate(aggregate) = &plan else {
             unreachable!()
         };
-        let original_input = Arc::clone(&aggregate.input);
-        let mut options = ConfigOptions::default();
-        options.optimizer.enable_dictionary_preservation = true;
-        let context = OptimizerContext::new_with_config_options(Arc::new(options));
-        let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
-            .rewrite(plan, &context)?;
-        assert!(!rewritten.transformed);
-        let LogicalPlan::Aggregate(aggregate) = &rewritten.data else {
-            unreachable!()
-        };
-        assert!(Arc::ptr_eq(&original_input, &aggregate.input));
+        assert_eq!(
+            aggregate_case_candidate_columns(
+                &aggregate.aggr_expr,
+                aggregate.input.schema(),
+            ),
+            vec![Column::from_qualified_name("r.key")]
+        );
+        assert!(RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        for optimized in [
+            optimize(plan.clone(), true)?,
+            optimize_with_built_in_final_pass(plan)?,
+        ] {
+            assert_eq!(
+                requests_by_table(&optimized),
+                BTreeMap::from([
+                    ("l".to_string(), BTreeSet::new()),
+                    ("r".to_string(), BTreeSet::from([distinct_count("key")])),
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_searched_case_does_not_request_distinct_count() -> Result<()> {
+        let aggregate =
+            sum(when(col("key").eq(lit("Sunday")), col("value")).otherwise(lit(0_i64))?);
+        let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+            .aggregate(vec![col("value")], vec![aggregate])?
+            .build()?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        for optimized in [
+            optimize(plan.clone(), true)?,
+            optimize_with_built_in_final_pass(plan)?,
+        ] {
+            assert!(requests(&optimized).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_case_candidate_uses_do_not_request_distinct_count() -> Result<()> {
+        let simple = sum(case(col("r.key"))
+            .when(lit("Sunday"), col("l.value"))
+            .otherwise(lit(0_i64))?);
+        let then_use =
+            min(when(col("r.key").eq(lit("Sunday")), col("r.key"))
+                .otherwise(lit("other"))?);
+        let else_use =
+            min(when(col("r.key").eq(lit("Sunday")), lit("other"))
+                .otherwise(col("r.key"))?);
+
+        for aggregate in [simple, then_use, else_use] {
+            let left = table_scan(Some("l"), &schema(), None)?.build()?;
+            let right = table_scan(Some("r"), &schema(), None)?.build()?;
+            let plan = LogicalPlanBuilder::from(left)
+                .join(
+                    right,
+                    JoinType::Inner,
+                    (
+                        vec![Column::from_qualified_name("l.other")],
+                        vec![Column::from_qualified_name("r.other")],
+                    ),
+                    None,
+                )?
+                .aggregate(vec![col("l.value")], vec![aggregate])?
+                .build()?;
+            let optimized = optimize(plan, true)?;
+            assert!(
+                requests_by_table(&optimized)
+                    .values()
+                    .all(BTreeSet::is_empty)
+            );
+        }
         Ok(())
     }
 
@@ -978,22 +1589,34 @@ mod tests {
 
     #[test]
     fn built_in_final_pass_skips_non_string_aggregate_candidate() -> Result<()> {
-        for group_expr in [vec![col("value")], vec![col("key"), col("value")]] {
-            let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
-                .aggregate(group_expr, Vec::<Expr>::new())?
-                .build()?;
-            assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
-                &plan
-            ));
+        let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+            .aggregate(vec![col("value")], Vec::<Expr>::new())?
+            .build()?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
 
-            let mut options = ConfigOptions::default();
-            options.optimizer.enable_dictionary_preservation = true;
-            let context = OptimizerContext::new_with_config_options(Arc::new(options));
-            let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
-                .rewrite(plan, &context)?;
-            assert!(!rewritten.transformed);
-            assert!(requests(&rewritten.data).is_empty());
-        }
+        let mut options = ConfigOptions::default();
+        options.optimizer.enable_dictionary_preservation = true;
+        let context = OptimizerContext::new_with_config_options(Arc::new(options));
+        let rewritten = RequestDictionaryStatistics::new_with_replace_filter_top1()
+            .rewrite(plan, &context)?;
+        assert!(!rewritten.transformed);
+        assert!(requests(&rewritten.data).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_final_pass_skips_direct_mixed_group() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
+            .aggregate(vec![col("key"), col("value")], Vec::<Expr>::new())?
+            .build()?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        let optimized = optimize_with_built_in_final_pass(plan)?;
+        assert!(requests(&optimized).is_empty());
         Ok(())
     }
 
@@ -1076,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_expression_does_not_request_statistics() -> Result<()> {
+    fn unsupported_direct_group_candidates_suppress_all_requests() -> Result<()> {
         let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
             .aggregate(vec![lit("constant")], Vec::<Expr>::new())?
             .build()?;

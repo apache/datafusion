@@ -2335,6 +2335,9 @@ pub struct AggregateExecNode {
     /// Output schema preserved by physical optimizer rewrites.
     #[prost(message, optional, tag = "14")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// Use compact storage for one rewritten Int32 dictionary grouping key.
+    #[prost(bool, tag = "15")]
+    pub compact_int32_dictionary_group_values: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GlobalLimitExecNode {

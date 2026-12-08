@@ -9,11 +9,11 @@ mod bytes;
 pub mod bytes_view;
 mod clustered;
 mod dictionary;
-#[cfg(not(feature = "force_hash_collisions"))]
 mod dictionary_bootstrap;
 mod fixed_size_binary;
 mod list;
 pub(super) use clustered::GroupValuesClustered;
+pub(super) use dictionary_bootstrap::CompactInt32DictionaryGroupValues;
 pub mod primitive;
 pub mod row_backed;
 
@@ -1171,14 +1171,11 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         // `try_new` and the reset points in `emit` / `clear_shrink` keep
         // `self.group_values` populated with one builder per schema field,
         // so no lazy initialization is needed here.
-        if self.has_dictionary && self.group_values.len() == 1 {
-            if self.group_values[0].try_map_dictionary_groups(&cols[0], groups) {
-                return Ok(());
-            }
-            #[cfg(not(feature = "force_hash_collisions"))]
-            if INSERT && self.probe_compact_dictionary_bootstrap(&cols[0], groups)? {
-                return Ok(());
-            }
+        if self.has_dictionary
+            && self.group_values.len() == 1
+            && self.group_values[0].try_map_dictionary_groups(&cols[0], groups)
+        {
+            return Ok(());
         }
         if !STREAMING {
             self.vectorized_intern::<INSERT>(cols, groups)
