@@ -3,13 +3,12 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-# Audits the root `Cargo.lock` with `cargo audit`, the same way the
-# "Security audit" GitHub workflow does.
-#
-# With `AUDIT_BASE_REF` set to a git revision, the script fails only on
-# vulnerabilities that the base `Cargo.lock` does not already have. A PR then
-# fails only if it adds a vulnerable dependency. Pushes to `main` run without
+# With `AUDIT_BASE_REF` set to a git revision, a PR fails only if it adds a
+# vulnerable dependency: the script fails only on vulnerabilities that the base
+# `Cargo.lock` does not already have. Without it, the script audits the whole
+# root `Cargo.lock` with `cargo audit`. Pushes to `main` run without
 # `AUDIT_BASE_REF`, so `main` keeps failing until someone fixes the lockfile.
+# The "Security audit" GitHub workflow runs this script the same way.
 
 set -euo pipefail
 
