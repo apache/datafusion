@@ -28,6 +28,8 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 #[cfg(feature = "parquet_encryption")]
 use std::sync::Arc;
+use itertools::Itertools;
+use num_traits::Float;
 
 /// A macro that wraps a configuration struct and automatically derives
 /// [`Default`] and [`ConfigField`] for it, allowing it to be used
@@ -829,6 +831,33 @@ impl Display for ConfigFilterSelectivity {
         write!(f, "{}", self.get())
     }
 }
+
+/// Used for [`ExecutionOptions::skip_partial_aggregation_probe_ratio_threshold`]
+/// to represent a finite ratio in the inclusive range [0.0, 1.0].
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct ConfigUnitInterval(f64);
+
+impl ConfigUnitInterval {
+
+
+    pub fn try_new(value: f64) -> Result<Self> {
+        if value.is_finite() && (0.0 ..=1.0).contains(&value) {
+            Ok(Self(value))
+        } else{
+            _config_err!("value must be between 0 and 1, got {value}")
+        }
+    }
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl From<ConfigUnitInterval> for f64 {
+    fn from(value: ConfigUnitInterval) -> Self {
+        value.get()
+    }
+}
+
 
 impl From<SpillCompression> for Option<CompressionType> {
     fn from(c: SpillCompression) -> Self {
