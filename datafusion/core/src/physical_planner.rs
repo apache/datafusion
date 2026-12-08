@@ -804,9 +804,6 @@ impl DefaultPhysicalPlanner {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 if values.iter().flatten().any(Expr::contains_scalar_subquery) {
-                    if exprs.is_empty() {
-                        return plan_err!("Values list cannot be empty");
-                    }
                     let batch_size: usize =
                         session.config_options().execution.batch_size.into();
                     let generator = ValuesBatchGenerator {
@@ -4724,6 +4721,33 @@ mod tests {
 
         assert!(generator.generate_next_batch().is_err());
         assert!(generator.generate_next_batch()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn values_scalar_subquery_respects_configured_batch_size() -> Result<()> {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_batch_size(2));
+        let subquery_plan = Arc::new(
+            ctx.sql("SELECT CAST(10 AS BIGINT)")
+                .await?
+                .into_unoptimized_plan(),
+        );
+        let values_plan = LogicalPlanBuilder::values(vec![
+            vec![scalar_subquery(subquery_plan)],
+            vec![lit(20_i64)],
+            vec![lit(30_i64)],
+            vec![lit(40_i64)],
+            vec![lit(50_i64)],
+        ])?
+        .build()?;
+
+        let physical_plan = ctx.state().create_physical_plan(&values_plan).await?;
+        let batches =
+            crate::physical_plan::collect(physical_plan, ctx.task_ctx()).await?;
+        let batch_lengths: Vec<usize> =
+            batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(batch_lengths, vec![2, 2, 1]);
         Ok(())
     }
 
