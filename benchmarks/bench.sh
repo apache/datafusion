@@ -1840,11 +1840,8 @@ run_nlj() {
 
 # Runs the hj benchmark
 run_hj() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf10"
-    RESULTS_FILE="${RESULTS_DIR}/hj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running hj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- hj --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner hj hj --scale-factor 10 --path "${DATA_DIR}"
 }
 
 # Runs the smj benchmark
