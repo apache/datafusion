@@ -736,7 +736,7 @@ mod test {
     }
 
     #[test]
-    fn test_expr_key() {
+    fn test_analyze_with_resolve() {
         let schema = schema();
         // `-b` is the key, and `b` is not
         let analyze = |expr: Expr| {

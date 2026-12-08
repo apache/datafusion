@@ -4,33 +4,41 @@
 
 //! Finds the Parquet leaf column that holds the statistics of an expression.
 //!
-//! Parquet keeps min/max values, null counts, a page index and a bloom filter
-//! for each leaf column. An expression has these statistics when its values
-//! are the values of one leaf column:
+//! This module has the statistics keys and the resolvers of the Parquet
+//! reader. See the documentation of the [`datafusion_pruning`] crate for
+//! these concepts.
 //!
-//! | Expression                                  | Leaf column     |
-//! |---------------------------------------------|-----------------|
-//! | A column of a non-nested type               | The column      |
-//! | `get_field(s, 'a')`, for a struct column `s` | The field `s.a` |
+//! A Parquet file stores data in leaf columns. A column of a non-nested type
+//! is one leaf column. A struct column has one leaf column for each of its
+//! non-nested fields, and no leaf column of its own. The file keeps min/max
+//! values, null counts, a page index and a Bloom filter for each leaf column.
 //!
-//! A struct field is null in the rows where the struct is null, and the leaf
-//! column stores a null for those rows too. So the null count of the leaf is
-//! the null count of the expression.
+//! So a predicate can prune on an expression when one leaf column stores
+//! exactly the values of that expression:
+//!
+//! | Expression                                   | Leaf column that stores its values |
+//! |----------------------------------------------|------------------------------------|
+//! | A column of a non-nested type                | The column                         |
+//! | `get_field(s, 'a')`, for a struct column `s` | `s.a`                              |
+//! | The struct column `s`                        | None                               |
+//!
+//! The leaf column `s.a` also stores a null for each row where `s` is null,
+//! so its null count is the null count of `get_field(s, 'a')`.
 //!
 //! Two resolvers inspect an expression. No other code does.
 //!
-//! | Resolver                      | Used when                    | Key                        |
-//! |-------------------------------|------------------------------|-------------------------------|
-//! | [`ParquetStatisticsResolver`] | A file is open               | [`ParquetStatisticsKey`]   |
-//! | [`ArrowStatisticsResolver`]   | The plan is shown, no file   | The Arrow field of the values |
+//! | Resolver                      | Used when                  | Key                                        |
+//! |-------------------------------|----------------------------|--------------------------------------------|
+//! | [`ParquetStatisticsResolver`] | A file is open             | [`ParquetStatisticsKey`]                   |
+//! | [`ArrowStatisticsResolver`]   | The plan is shown, no file | The name that `EXPLAIN` shows, as a string |
 //!
 //! The predicate keeps the key of each expression, and the statistics
 //! sources read by key:
 //!
 //! ```text
 //! expression ---resolve---> ParquetStatisticsKey --+--> row group statistics
-//!  (build the predicate)     (leaf index, field)      +--> bloom filter
-//!                                                     +--> page index
+//!  (build the predicate)     (leaf index, field)   +--> bloom filter
+//!                                                  +--> page index
 //! ```
 
 use std::sync::Arc;
@@ -46,6 +54,20 @@ use parquet::schema::types::SchemaDescriptor;
 
 /// Names the Parquet statistics of one expression of a pruning predicate:
 /// the statistics of one leaf column of one file.
+///
+/// For example, a file with the columns `id: Int32` and
+/// `s: Struct<a: Int32, b: Utf8>` has three leaf columns:
+///
+/// | Leaf index | Leaf column | Expression that the key is for |
+/// |------------|-------------|--------------------------------|
+/// | 0          | `id`        | `id`                           |
+/// | 1          | `s.a`       | `get_field(s, 'a')`            |
+/// | 2          | `s.b`       | `get_field(s, 'b')`            |
+///
+/// The key is not a [`Column`]. `s.a` and `s.b` are not columns of the
+/// table: they are parts of the one column `s`, and no column index or
+/// column name of the Arrow schema identifies them. The key identifies a
+/// leaf column by its index instead.
 ///
 /// The key owns its data, so a predicate does not borrow the schemas of
 /// the file.
@@ -254,7 +276,7 @@ mod tests {
         /// The key of [`ParquetStatisticsResolver`]: the name of its
         /// field, its leaf, and the leaf of its converter.
         parquet: Option<(String, usize, Option<usize>)>,
-        /// The name of the key of [`ArrowStatisticsResolver`]
+        /// The key of [`ArrowStatisticsResolver`]
         arrow: Option<String>,
     }
 

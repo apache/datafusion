@@ -15,13 +15,16 @@ use datafusion_physical_plan::PhysicalExpr;
 /// Decides which expressions of a predicate have statistics, and names the
 /// statistics of each one with a key.
 ///
+/// See the [crate documentation](crate) for how a key, a resolver and a
+/// statistics source work together.
+///
 /// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) calls
 /// [`Self::resolve`] while it builds a
 /// [`PruningPredicate`](crate::PruningPredicate). The predicate stores each
 /// key, and passes it back to the [`PruningStatisticsSource`] when it
 /// prunes. So the source does not inspect expressions.
 ///
-/// | Resolver           | Key     | Expressions with statistics |
+/// | Resolver           | Key        | Expressions with statistics |
 /// |--------------------|------------|-----------------------------|
 /// | [`ColumnResolver`] | [`Column`] | Columns                     |
 /// | Your own           | Your own   | What `resolve` accepts      |
@@ -77,7 +80,8 @@ impl StatisticsResolver for ColumnResolver {
 /// read by key.
 ///
 /// A key names the statistics of one expression of a predicate. A
-/// [`StatisticsResolver`] creates the keys.
+/// [`StatisticsResolver`] creates the keys. See the
+/// [crate documentation](crate) for an overview.
 ///
 /// This is the key based form of [`PruningStatistics`]. Every type that
 /// implements [`PruningStatistics`] also implements this trait for the
