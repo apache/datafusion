@@ -692,33 +692,59 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
 
 /// Runs that output several batches keep each batch reserved until the merge
 /// reserves it, and keep room for the merge's cursors, so the merge can start
-/// after another consumer takes the rest of the pool. The two `Int64` keys
-/// merge in the row format, whose cursors hold memory of their own.
+/// after another consumer takes the rest of the pool. The keys merge in the
+/// row format, whose cursors hold memory of their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
-    let (rows, batch_size): (i64, usize) = (4096, 1024);
+    let rows: i64 = 4096;
+    let int_keys = |run: i64| -> Vec<(&'static str, ArrayRef)> {
+        vec![
+            (
+                "a",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| (i * 7 + run) % rows),
+                )),
+            ),
+            ("b", Arc::new(Int64Array::from_iter_values((0..rows).rev()))),
+        ]
+    };
+    // A payload makes each batch larger than its keys
+    check_merge_keeps_run_batches_reserved(|run| {
+        let payload =
+            FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| [i as u8; 64]))?;
+        Ok([int_keys(run), vec![("c", Arc::new(payload) as ArrayRef)]].concat())
+    })
+    .await?;
+    // Encoded keys are larger than the batch
+    check_merge_keeps_run_batches_reserved(|run| Ok(int_keys(run))).await?;
+    // The row format pads strings, so their keys are larger than their bytes
+    check_merge_keeps_run_batches_reserved(|run| {
+        let strings = |values: Vec<i64>| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(
+                values.into_iter().map(|v| format!("{v:040}")),
+            ))
+        };
+        Ok(vec![
+            (
+                "a",
+                strings((0..rows).map(|i| (i * 7 + run) % rows).collect()),
+            ),
+            ("b", strings((0..rows).rev().collect())),
+        ])
+    })
+    .await
+}
+
+/// Sorts 4 runs of 4 batches each, keyed on the `a` and `b` columns of
+/// `columns(run)`, and checks that the merge starts and keeps every sorted
+/// batch reserved once another consumer holds the rest of the pool.
+async fn check_merge_keeps_run_batches_reserved(
+    columns: impl Fn(i64) -> Result<Vec<(&'static str, ArrayRef)>>,
+) -> Result<()> {
+    let batch_size = 1024;
     let batches = (0..4)
-        .map(|run| {
-            RecordBatch::try_from_iter([
-                (
-                    "a",
-                    Arc::new(Int64Array::from_iter_values(
-                        (0..rows).map(|i| (i * 7 + run) % rows),
-                    )) as ArrayRef,
-                ),
-                (
-                    "b",
-                    Arc::new(Int64Array::from_iter_values((0..rows).rev())) as ArrayRef,
-                ),
-                (
-                    "c",
-                    Arc::new(FixedSizeBinaryArray::try_from_iter(
-                        (0..rows).map(|i| [i as u8; 64]),
-                    )?) as ArrayRef,
-                ),
-            ])
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|run| Ok(RecordBatch::try_from_iter(columns(run)?)?))
+        .collect::<Result<Vec<_>>>()?;
     let ordering: LexOrdering = [
         PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
         PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
