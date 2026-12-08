@@ -12,6 +12,8 @@
 # Exit on error
 set -e
 
+shopt -s extglob
+
 # https://stackoverflow.com/questions/59895/how-do-i-get-the-directory-where-a-bash-script-is-located-from-within-the-script
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
@@ -71,19 +73,15 @@ Benchmarks
 all(default): Data/Run/Compare for all benchmarks
 
 # TPC-H Benchmarks
-tpch:                   TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), single parquet file per table, hash join
-tpch_csv:               TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), single csv file per table, hash join
-tpch_mem:               TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), query from memory
-tpch10:                 TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), single parquet file per table, hash join
-tpch_csv10:             TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), single csv file per table, hash join
-tpch_mem10:             TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), query from memory
+tpch[SF]:               TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single parquet file per table, hash join
+tpch_csv[SF]:           TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single csv file per table, hash join
+tpch_mem[SF]:           TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), query from memory
 
 # TPC-DS Benchmarks
-tpcds:                  TPCDS inspired benchmark on Scale Factor (SF) 1 (~1GB), single parquet file per table, hash join
+tpcds[SF]:              TPCDS inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single parquet file per table, hash join
 
 # Extended TPC-H Benchmarks
-sort_tpch:              Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (SF=1)
-sort_tpch10:            Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (SF=10)
+sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (default SF=1)
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
 topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
 push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
@@ -176,6 +174,10 @@ DATAFUSION_DIR      directory to use (default $DATAFUSION_DIR)
 RESULTS_NAME        folder where the benchmark files are stored
 SIMULATE_LATENCY    Serve local files as if they were remote object storage: per-request
                     latency, per-connection bandwidth and paginated LIST (default false)
+ITERATIONS          Recorded iterations per query (benchmark_runner benchmarks only)
+MAX_TIME            Seconds to run each query adaptively (benchmark_runner benchmarks only)
+LOCKSTEP_IN         Lockstep control FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_OUT)
+LOCKSTEP_OUT        Lockstep report FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_IN)
 DATAFUSION_*        Set the given datafusion configuration
 "
     exit 1
@@ -240,23 +242,20 @@ main() {
                     data_asof_join
                     # nlj uses range() function, no data generation needed
                     ;;
-                tpch)
-                    data_tpch "1" "parquet"
+                tpch*([0-9]))
+                    scale=${BENCHMARK#tpch}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
                     ;;
-                tpch_mem)
-                    data_tpch "1" "parquet"
+                tpch_mem*([0-9]))
+                    scale=${BENCHMARK#tpch_mem}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
                     ;;
-                tpch_csv)
-                    data_tpch "1" "csv"
-                    ;;
-                tpch10)
-                    data_tpch "10" "parquet"
-                    ;;
-                tpch_mem10)
-                    data_tpch "10" "parquet"
-                    ;;
-                tpch_csv10)
-                    data_tpch "10" "csv"
+                tpch_csv*([0-9]))
+                    scale=${BENCHMARK#tpch_csv}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "csv"
                     ;;
                 wide_schema)
                     data_wide_schema
@@ -287,8 +286,10 @@ main() {
                 asof_join)
                     data_asof_join
                     ;;
-                tpcds)
-                    data_tpcds
+                tpcds*([0-9]))
+                    scale=${BENCHMARK#tpcds}
+                    scale=${scale:-1}
+                    data_tpcds "$scale"
                     ;;
                 clickbench_1)
                     data_clickbench_1
@@ -391,13 +392,10 @@ main() {
                 sort_pushdown_inexact|sort_pushdown_inexact_unsorted|sort_pushdown_inexact_overlap)
                     data_sort_pushdown_inexact
                     ;;
-                sort_tpch)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
-                    ;;
-                sort_tpch10)
-                    # same data as for tpch10
-                    data_tpch "10" "parquet"
+                sort_tpch*([0-9]))
+                    scale=${BENCHMARK#sort_tpch}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
                     ;;
                 topk_tpch|topk_sorted_tpch)
                     # same data as for tpch
@@ -504,23 +502,20 @@ main() {
                     run_dict 
                     run_null_aware_join
                     ;;
-                tpch)
-                    run_tpch "1" "parquet"
+                tpch*([0-9]))
+                    scale=${BENCHMARK#tpch}
+                    scale=${scale:-1}
+                    run_tpch "$scale" "parquet"
                     ;;
-                tpch_csv)
-                    run_tpch "1" "csv"
+                tpch_mem*([0-9]))
+                    scale=${BENCHMARK#tpch_mem}
+                    scale=${scale:-1}
+                    run_tpch_mem "$scale" "parquet"
                     ;;
-                tpch_mem)
-                    run_tpch_mem "1"
-                    ;;
-                tpch10)
-                    run_tpch "10" "parquet"
-                    ;;
-                tpch_csv10)
-                    run_tpch "10" "csv"
-                    ;;
-                tpch_mem10)
-                    run_tpch_mem "10"
+                tpch_csv*([0-9]))
+                    scale=${BENCHMARK#tpch_csv}
+                    scale=${scale:-1}
+                    run_tpch "$scale" "csv"
                     ;;
                 wide_schema)
                     run_wide_schema
@@ -543,8 +538,10 @@ main() {
                 asof_join)
                     run_asof_join
                     ;;
-                tpcds)
-                    run_tpcds
+                tpcds*([0-9]))
+                    scale=${BENCHMARK#tpcds}
+                    scale=${scale:-1}
+                    run_tpcds "$scale"
                     ;;
                 cancellation)
                     run_cancellation
@@ -655,11 +652,10 @@ main() {
                 sort_pushdown_inexact_overlap)
                     run_sort_pushdown_inexact_overlap
                     ;;
-                sort_tpch)
-                    run_sort_tpch "1"
-                    ;;
-                sort_tpch10)
-                    run_sort_tpch "10"
+                sort_tpch*([0-9]))
+                    scale=${BENCHMARK#sort_tpch}
+                    scale=${scale:-1}
+                    run_sort_tpch "$scale"
                     ;;
                 topk_tpch)
                     run_topk_tpch
@@ -791,9 +787,15 @@ data_tpch() {
     exit 1
 }
 
-# Generates TPC-DS SF1 data, one parquet file per table
+# Generates TPC-DS data, one parquet file per table
+# Scale factor should be passed as the first argument
 data_tpcds() {
-    TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
+    SCALE_FACTOR=$1
+    if [ -z "$SCALE_FACTOR" ] ; then
+        echo "Internal error: Scale factor not specified"
+        exit 1
+    fi
+    TPCDS_DIR="${DATA_DIR}/tpcds_sf$SCALE_FACTOR"
 
     # Check if `web_site.parquet` exists in the TPCDS data directory to verify data presence
     echo "Checking TPC-DS data directory: ${TPCDS_DIR}"
@@ -806,7 +808,7 @@ data_tpcds() {
         mkdir -p "${TPCDS_DIR}"
         echo "Creating TPC-DS parquet data in ${TPCDS_DIR} using tpcgen-cli..."
         # Omitting --parts writes <table>.parquet directly under the output directory
-        tpcgen-cli tpcds parquet -s 1 --compression='ZSTD(1)' --output-dir "${TPCDS_DIR}"
+        tpcgen-cli tpcds parquet -s $SCALE_FACTOR --compression='ZSTD(1)' --output-dir "${TPCDS_DIR}"
     fi
     echo "Done."
 }
@@ -822,6 +824,55 @@ sql_results_file() {
     echo "${RESULTS_DIR}/criterion/$1.json"
 }
 
+# Runs a SQL benchmark suite with benchmark_runner in its plain (non-Criterion)
+# mode, which writes dfbench-format JSON that `compare` reads.
+#
+# Usage: run_benchmark_runner <results name> <suite> [suite options...]
+#
+# The results go to ${RESULTS_DIR}/<results name>.json. Pass suite options as
+# flags, not environment variables, so that they show in the trace and do not
+# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP
+# (unless the caller passes --subgroup), SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
+# ITERATIONS defaults to 5, the count dfbench used, unless MAX_TIME is set.
+run_benchmark_runner() {
+    local results_file="${RESULTS_DIR}/$1.json"
+    shift
+    local args=("$@" -o "${results_file}")
+    if [ -n "${QUERY}" ]; then
+        args+=(--query "${QUERY}")
+    fi
+    # A subgroup the caller passes wins over BENCH_SUBGROUP, because clap
+    # rejects a repeated --subgroup.
+    local arg caller_subgroup=false
+    for arg in "$@"; do
+        case "${arg}" in
+            --subgroup|--subgroup=*) caller_subgroup=true ;;
+        esac
+    done
+    if [ -n "${BENCH_SUBGROUP}" ] && [ "${caller_subgroup}" = false ]; then
+        args+=(--subgroup "${BENCH_SUBGROUP}")
+    fi
+    if [ "${SIMULATE_LATENCY}" = "true" ]; then
+        args+=(--simulate-latency)
+    fi
+    if [ -n "${ITERATIONS}" ]; then
+        args+=(--iterations "${ITERATIONS}")
+    elif [ -z "${MAX_TIME}" ]; then
+        args+=(--iterations 5)
+    fi
+    if [ -n "${MAX_TIME}" ]; then
+        args+=(--max-time "${MAX_TIME}")
+    fi
+    if [ -n "${LOCKSTEP_IN}" ]; then
+        args+=(--lockstep-in "${LOCKSTEP_IN}")
+    fi
+    if [ -n "${LOCKSTEP_OUT}" ]; then
+        args+=(--lockstep-out "${LOCKSTEP_OUT}")
+    fi
+    echo "RESULTS_FILE: ${results_file}"
+    debug_run $CARGO_COMMAND --bin benchmark_runner -- "${args[@]}"
+}
+
 # Runs the tpch benchmark
 run_tpch() {
     SCALE_FACTOR=$1
@@ -830,16 +881,16 @@ run_tpch() {
         exit 1
     fi
     FORMAT=$2
+    # The parquet run keeps the dfbench file name so that `compare` matches
+    # results from older checkouts.
+    if [ "$FORMAT" = "parquet" ]; then
+        RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
+    else
+        RESULTS_NAME="tpch_${FORMAT}_sf${SCALE_FACTOR}"
+    fi
     echo "Running tpch benchmark..."
-
-    debug_run env BENCH_NAME=tpch \
-      BENCH_RESULTS_FILE="$(sql_results_file tpch_sf${SCALE_FACTOR}_${FORMAT})" \
-      BENCH_SIZE="${SCALE_FACTOR}" \
-      DATA_DIR="${DATA_DIR}" \
-      TPCH_FILE_TYPE="${FORMAT}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner "${RESULTS_NAME}" tpch --format "${FORMAT}" --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Synthesizes two parquet datasets used to measure per-file metadata
@@ -1041,31 +1092,30 @@ run_tpch_mem() {
         exit 1
     fi
     echo "Running tpch_mem benchmark..."
-
-    debug_run env BENCH_NAME=tpch \
-      BENCH_RESULTS_FILE="$(sql_results_file tpch_mem_sf${SCALE_FACTOR})" \
-      BENCH_SIZE="${SCALE_FACTOR}" \
-      DATA_DIR="${DATA_DIR}" \
-      TPCH_FILE_TYPE="mem" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner "tpch_mem_sf${SCALE_FACTOR}" tpch --format mem --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Runs the tpcds benchmark
+# Scale factor should be passed as the first argument
 run_tpcds() {
-    TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
+    SCALE_FACTOR=$1
+    if [ -z "$SCALE_FACTOR" ] ; then
+        echo "Internal error: Scale factor not specified"
+        exit 1
+    fi
+    TPCDS_DIR="${DATA_DIR}/tpcds_sf$SCALE_FACTOR"
 
     # Check if TPCDS data directory and representative file exists
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
         echo "" >&2
         echo "Please prepare TPC-DS data first by following instructions:" >&2
-        echo "  ./bench.sh data tpcds" >&2
+        echo "  ./bench.sh data tpcds$SCALE_FACTOR" >&2
         echo "" >&2
         exit 1
     fi
 
-    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf1.json"
+    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf$SCALE_FACTOR.json"
     echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
 
