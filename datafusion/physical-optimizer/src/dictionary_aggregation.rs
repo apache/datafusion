@@ -21,7 +21,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    DictionaryDistinctCountSource, JoinType, PhysicalFileStatistics, Result, Statistics,
+    Constraint, DictionaryDistinctCountSource, JoinSide, JoinType, NullEquality,
+    PhysicalFileStatistics, Result, Statistics,
 };
 use datafusion_datasource::file::try_rewrite_dictionary_filter_predicate;
 use datafusion_datasource::file_groups::FileGroup;
@@ -42,7 +43,8 @@ use datafusion_physical_plan::aggregates::{
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
-use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
+use datafusion_physical_plan::joins::utils::build_join_schema;
+use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
@@ -97,6 +99,13 @@ const MIN_INEXACT_JOIN_ROWS_PER_DISTINCT_VALUE: usize = 256;
 // for short values. Require their inexact row estimate to clear the byte-work
 // gate with a 2x safety margin; ordinary joined grouping uses measured width.
 const INEXACT_JOIN_SYNTHETIC_WORK_SAFETY_FACTOR: usize = 2;
+// A small unique build side can keep its dictionary while its payload is
+// repeated through a join, then decode immediately before aggregation. These
+// bounds are calibrated to the TPC-DS Q12/Q20/Q98 shape.
+const MAX_JOIN_PAYLOAD_SOURCE_ROWS: usize = 64 * 1024;
+const MIN_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW: usize = 4;
+const MAX_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW: usize = 64;
+const MIN_JOIN_PAYLOAD_SAVED_BYTES: usize = 1024 * 1024;
 // For filter-only rewrites, credit only the logical value bytes beyond a
 // 4-byte dictionary key, capped by a 16-byte Utf8View slot. This conservative
 // work proxy avoids changing representation for short inline strings whose
@@ -107,6 +116,7 @@ enum DictionaryUse {
     JoinedAggregate,
     JoinedCaseAggregate,
     JoinedGroupingSet,
+    JoinPayload,
     Filter,
 }
 
@@ -138,7 +148,8 @@ impl DictionaryUse {
             Self::Aggregate
             | Self::JoinedAggregate
             | Self::JoinedCaseAggregate
-            | Self::JoinedGroupingSet => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+            | Self::JoinedGroupingSet
+            | Self::JoinPayload => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
             Self::Filter => MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
         }
     }
@@ -149,6 +160,7 @@ impl DictionaryUse {
             Self::JoinedAggregate
             | Self::JoinedCaseAggregate
             | Self::JoinedGroupingSet => MIN_JOINED_AGGREGATE_VALUE_BYTES,
+            Self::JoinPayload => MIN_JOIN_PAYLOAD_SAVED_BYTES,
             Self::Filter => MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES,
         }
     }
@@ -166,6 +178,7 @@ impl DictionaryUse {
             Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
                 value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES)
             }
+            Self::JoinPayload => UTF8_VIEW_SLOT_BYTES - size_of::<i32>(),
             Self::Filter => value_bytes_per_row
                 .min(UTF8_VIEW_SLOT_BYTES)
                 .saturating_sub(size_of::<i32>()),
@@ -177,7 +190,10 @@ impl DictionaryUse {
             Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
                 INEXACT_JOIN_SYNTHETIC_WORK_SAFETY_FACTOR
             }
-            Self::Aggregate | Self::JoinedAggregate | Self::Filter => 1,
+            Self::Aggregate
+            | Self::JoinedAggregate
+            | Self::JoinPayload
+            | Self::Filter => 1,
         }
     }
 }
@@ -225,6 +241,11 @@ struct GroupColumn {
     has_filter_exec: bool,
     /// Whether the scan-to-aggregate path contains a `HashJoinExec`.
     has_join_exec: bool,
+    /// Preserved-side input of the semi join above a unique CollectLeft build
+    /// payload. Its cardinality measures the rows that carry the dictionary.
+    join_payload_input: Option<Arc<dyn ExecutionPlan>>,
+    /// Whether this candidate decodes immediately before aggregation.
+    restore_before_aggregate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +257,11 @@ struct ScanTarget {
     has_filter_exec: bool,
     /// Whether the traced path contains a `HashJoinExec`.
     has_join_exec: bool,
+    /// Whether the first join above the scan is the supported unique
+    /// CollectLeft inner-build payload anchor.
+    unique_build_payload: bool,
+    /// Preserved-side input captured at the downstream semi join.
+    join_payload_input: Option<Arc<dyn ExecutionPlan>>,
 }
 
 #[derive(Debug, Clone)]
@@ -622,7 +648,9 @@ impl DictionaryPreservation {
                 Self::first_file_may_be_profitable(
                     config,
                     column.table_index,
-                    if column.has_join_exec {
+                    if column.join_payload_input.is_some() {
+                        DictionaryUse::JoinPayload
+                    } else if column.has_join_exec {
                         if column.group_indices.is_empty() {
                             DictionaryUse::JoinedCaseAggregate
                         } else if raw_agg.group_expr().has_grouping_set() {
@@ -680,6 +708,11 @@ impl DictionaryPreservation {
                 || target.scan_path != column.scan_path
                 || target.has_filter_exec != column.has_filter_exec
                 || target.has_join_exec != column.has_join_exec
+                || !match (&target.join_payload_input, &column.join_payload_input) {
+                    (Some(target), Some(column)) => Arc::ptr_eq(target, column),
+                    (None, None) => true,
+                    (Some(_), None) | (None, Some(_)) => false,
+                }
                 || !Arc::ptr_eq(&target.scan, &column.scan)
             {
                 continue;
@@ -758,9 +791,33 @@ impl DictionaryPreservation {
             return Ok(None);
         }
 
+        let mut join_payload_rows = Vec::new();
+        for input in group_columns
+            .iter()
+            .filter_map(|column| column.join_payload_input.as_ref())
+        {
+            if join_payload_rows
+                .iter()
+                .any(|(existing, _)| Arc::ptr_eq(existing, input))
+            {
+                continue;
+            }
+            let input_statistics =
+                context.compute_statistics(input, &StatisticsArgs::new())?;
+            let rows = match input_statistics.num_rows {
+                Precision::Exact(rows) | Precision::Inexact(rows)
+                    if rows > 0 && rows != usize::MAX =>
+                {
+                    Some(rows)
+                }
+                Precision::Exact(_) | Precision::Inexact(_) | Precision::Absent => None,
+            };
+            join_payload_rows.push((Arc::clone(input), rows));
+        }
+
         let group_columns: Vec<_> = group_columns
             .into_iter()
-            .filter(|column| {
+            .filter_map(|mut column| {
                 let scan = column
                     .scan
                     .downcast_ref::<DataSourceExec>()
@@ -773,17 +830,29 @@ impl DictionaryPreservation {
                 let physical_files = physical_files_by_scan
                     .entry(std::ptr::from_ref(config))
                     .or_insert_with(|| Self::unique_physical_file_statistics(config));
-                let Some(physical_files) = physical_files.as_deref() else {
-                    return false;
-                };
-                let Some(input_rows) = Self::aggregate_input_rows(
+                let physical_files = physical_files.as_deref()?;
+                if let Some(payload_input) = &column.join_payload_input {
+                    let payload_rows = join_payload_rows
+                        .iter()
+                        .find(|(input, _)| Arc::ptr_eq(input, payload_input))
+                        .and_then(|(_, rows)| *rows)?;
+                    if !Self::is_profitable_with_physical_files(
+                        physical_files,
+                        column.table_index,
+                        Some(payload_rows),
+                        DictionaryUse::JoinPayload,
+                    ) {
+                        return None;
+                    }
+                    column.restore_before_aggregate = true;
+                    return Some(column);
+                }
+                let input_rows = Self::aggregate_input_rows(
                     statistics.num_rows,
                     has_source_filter,
                     column.has_filter_exec,
                     column.has_join_exec,
-                ) else {
-                    return false;
-                };
+                )?;
                 let may_have_null = statistics
                     .column_statistics
                     .get(column.aggregate_input_index)
@@ -808,7 +877,7 @@ impl DictionaryPreservation {
                     has_inexact_join_rows,
                     dictionary_use,
                 );
-                Self::has_sufficient_aggregate_evidence(
+                (Self::has_sufficient_aggregate_evidence(
                     physical_files,
                     column.table_index,
                     input_rows,
@@ -819,7 +888,8 @@ impl DictionaryPreservation {
                     column.table_index,
                     Some(cost_input_rows),
                     dictionary_use,
-                )
+                ))
+                .then_some(column)
             })
             .collect();
         if !Self::group_columns_cover_supported_shape(
@@ -827,6 +897,13 @@ impl DictionaryPreservation {
             group_expr_count,
             has_skipped_join_key,
         ) {
+            return Ok(None);
+        }
+        if raw_agg.aggr_expr().is_empty()
+            && group_columns
+                .iter()
+                .all(|column| column.restore_before_aggregate)
+        {
             return Ok(None);
         }
 
@@ -856,21 +933,38 @@ impl DictionaryPreservation {
 
         let rewrite = (|| -> Result<Option<Arc<dyn ExecutionPlan>>> {
             let scan_rewrites = Self::scan_rewrites(&group_columns);
-            let Some(new_raw_input) =
+            let Some(mut new_raw_input) =
                 Self::rewrite_scans(raw_agg.input(), &scan_rewrites, &mut vec![])?
             else {
                 return Ok(None);
             };
+            let restore_input_indices = group_columns
+                .iter()
+                .filter(|column| column.restore_before_aggregate)
+                .map(|column| column.aggregate_input_index)
+                .collect::<HashSet<_>>();
+            if !restore_input_indices.is_empty() {
+                new_raw_input = Self::restore_schema_columns(
+                    &raw_agg.input().schema(),
+                    new_raw_input,
+                    &restore_input_indices,
+                )?;
+            }
             let raw_input_schema = new_raw_input.schema();
+            let aggregate_group_columns = group_columns
+                .iter()
+                .filter(|column| !column.restore_before_aggregate)
+                .cloned()
+                .collect::<Vec<_>>();
             let Some(new_raw_group) = Self::retype_group_by(
                 raw_agg.group_expr(),
                 raw_input_schema.as_ref(),
-                &group_columns,
+                &aggregate_group_columns,
             )?
             else {
                 return Ok(None);
             };
-            let changed_input_indices = group_columns
+            let changed_input_indices = aggregate_group_columns
                 .iter()
                 .map(|column| column.aggregate_input_index)
                 .collect::<HashSet<_>>();
@@ -918,7 +1012,7 @@ impl DictionaryPreservation {
             Self::restore_output_schema(
                 &final_agg.schema(),
                 new_final_agg,
-                &group_columns,
+                &aggregate_group_columns,
             )
             .map(Some)
         })();
@@ -1089,6 +1183,8 @@ impl DictionaryPreservation {
                 scan_path: target.scan_path,
                 has_filter_exec: target.has_filter_exec,
                 has_join_exec: target.has_join_exec,
+                join_payload_input: target.join_payload_input,
+                restore_before_aggregate: false,
             });
         }
         Ok((columns, has_skipped_join_key))
@@ -1290,6 +1386,109 @@ impl DictionaryPreservation {
         ))
     }
 
+    fn has_unique_columns(
+        plan: &Arc<dyn ExecutionPlan>,
+        column_indices: &[usize],
+        null_equality: &NullEquality,
+    ) -> bool {
+        let mut column_indices = column_indices.to_vec();
+        column_indices.sort_unstable();
+        if column_indices.is_empty()
+            || column_indices
+                .windows(2)
+                .any(|indices| indices[0] == indices[1])
+        {
+            return false;
+        }
+        let nullable_unique_keys_match = null_equality == &NullEquality::NullEqualsNull
+            && column_indices.iter().any(|&index| {
+                plan.schema()
+                    .fields()
+                    .get(index)
+                    .is_some_and(|field| field.is_nullable())
+            });
+        if plan
+            .properties()
+            .equivalence_properties()
+            .constraints()
+            .iter()
+            .any(|constraint| {
+                let (mut constraint_indices, unique) = match constraint {
+                    Constraint::PrimaryKey(indices) => (indices.clone(), false),
+                    Constraint::Unique(indices) => (indices.clone(), true),
+                };
+                constraint_indices.sort_unstable();
+                constraint_indices == column_indices
+                    && !(unique && nullable_unique_keys_match)
+            })
+        {
+            return true;
+        }
+
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            let mut input_indices = Vec::with_capacity(column_indices.len());
+            for output_index in column_indices {
+                let Some(expr) = projection.expr().get(output_index) else {
+                    return false;
+                };
+                let Some(column) = expr.expr.downcast_ref::<Column>() else {
+                    return false;
+                };
+                input_indices.push(column.index());
+            }
+            return Self::has_unique_columns(
+                projection.input(),
+                &input_indices,
+                null_equality,
+            );
+        }
+
+        if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+            let input_indices = match filter.projection() {
+                Some(projection) => {
+                    let mut input_indices = Vec::with_capacity(column_indices.len());
+                    for output_index in column_indices {
+                        let Some(&input_index) = projection.get(output_index) else {
+                            return false;
+                        };
+                        input_indices.push(input_index);
+                    }
+                    input_indices
+                }
+                None => column_indices,
+            };
+            return Self::has_unique_columns(
+                filter.input(),
+                &input_indices,
+                null_equality,
+            );
+        }
+
+        if plan.downcast_ref::<CoalescePartitionsExec>().is_some() {
+            let children = plan.children();
+            let Some(input) = children.first() else {
+                return false;
+            };
+            return Self::has_unique_columns(input, &column_indices, null_equality);
+        }
+
+        false
+    }
+
+    fn has_unique_left_join_key(join: &HashJoinExec) -> bool {
+        if join.partition_mode() != &PartitionMode::CollectLeft || join.on().is_empty() {
+            return false;
+        }
+        let mut join_key_indices = Vec::with_capacity(join.on().len());
+        for (left, _) in join.on() {
+            let Some(column) = left.downcast_ref::<Column>() else {
+                return false;
+            };
+            join_key_indices.push(column.index());
+        }
+        Self::has_unique_columns(join.left(), &join_key_indices, &join.null_equality())
+    }
+
     /// Trace a direct grouping column to one file scan while proving every
     /// intervening operator treats it as payload rather than evaluating it.
     fn trace_group_column(
@@ -1335,6 +1534,8 @@ impl DictionaryPreservation {
                 scan_path: vec![],
                 has_filter_exec: false,
                 has_join_exec: false,
+                unique_build_payload: false,
+                join_payload_input: None,
             })));
         }
 
@@ -1429,8 +1630,10 @@ impl DictionaryPreservation {
         }
 
         if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-            if join.join_type() != &JoinType::Inner
-                || join.filter().is_some()
+            if !matches!(
+                join.join_type(),
+                JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+            ) || join.filter().is_some()
                 || join.fetch().is_some()
             {
                 return Ok(None);
@@ -1452,51 +1655,76 @@ impl DictionaryPreservation {
                 }
                 None => output_index,
             };
-            // Inner-join output columns are the left columns followed by the
-            // right columns. Other join types are rejected above.
-            let left_len = join.left().schema().fields().len();
-            let right_len = join.right().schema().fields().len();
-            let (input, child_index, input_index, is_join_key) =
-                if join_output_index < left_len {
-                    (
-                        join.left(),
-                        0,
-                        join_output_index,
-                        join.on().iter().any(|(left, _)| {
-                            Self::expression_references_column(left, join_output_index)
-                        }),
-                    )
-                } else {
-                    let right_index = join_output_index - left_len;
-                    if right_index >= right_len {
-                        return Ok(None);
-                    }
-                    (
-                        join.right(),
-                        1,
-                        right_index,
-                        join.on().iter().any(|(_, right)| {
-                            Self::expression_references_column(right, right_index)
-                        }),
-                    )
-                };
+            let (_, output_columns) = build_join_schema(
+                join.left().schema().as_ref(),
+                join.right().schema().as_ref(),
+                join.join_type(),
+            );
+            let Some(output_column) = output_columns.get(join_output_index) else {
+                return Ok(None);
+            };
+            let (input, child_index, input_index, is_join_key) = match output_column.side
+            {
+                JoinSide::Left => (
+                    join.left(),
+                    0,
+                    output_column.index,
+                    join.on().iter().any(|(left, _)| {
+                        Self::expression_references_column(left, output_column.index)
+                    }),
+                ),
+                JoinSide::Right => (
+                    join.right(),
+                    1,
+                    output_column.index,
+                    join.on().iter().any(|(_, right)| {
+                        Self::expression_references_column(right, output_column.index)
+                    }),
+                ),
+                JoinSide::None => return Ok(None),
+            };
+            let is_preserved_semi_payload = matches!(
+                (join.join_type(), output_column.side),
+                (JoinType::LeftSemi, JoinSide::Left)
+                    | (JoinType::RightSemi, JoinSide::Right)
+            );
+            if join.join_type() != &JoinType::Inner && !is_preserved_semi_payload {
+                return Ok(None);
+            }
             if is_join_key {
                 return Ok(Some(GroupColumnLineage::JoinKey));
             }
             let target =
                 Self::trace_group_column(input, input_index, validate_filter_use)?;
-            return Ok(target.map(|target| match target {
-                GroupColumnLineage::Payload(mut target) => {
-                    target.has_join_exec = true;
-                    GroupColumnLineage::Payload(target.prepend_child(child_index))
-                }
-                GroupColumnLineage::JoinKey => GroupColumnLineage::JoinKey,
-            }));
-        }
+            let Some(GroupColumnLineage::Payload(mut target)) = target else {
+                return Ok(target);
+            };
 
-        // Repartitions and every other unrecognized node are rejected until
-        // their expression and reconstruction contracts are covered explicitly.
-        Ok(None)
+            if is_preserved_semi_payload {
+                if !target.unique_build_payload || target.join_payload_input.is_some() {
+                    return Ok(None);
+                }
+                target.unique_build_payload = false;
+                target.join_payload_input = Some(Arc::clone(input));
+            } else {
+                // Keep the new path exact: the eligible semi join must be the
+                // first join after the unique build-side payload anchor.
+                if target.join_payload_input.is_some() {
+                    return Ok(None);
+                }
+                target.unique_build_payload = !target.has_join_exec
+                    && output_column.side == JoinSide::Left
+                    && Self::has_unique_left_join_key(join);
+            }
+            target.has_join_exec = true;
+            Ok(Some(GroupColumnLineage::Payload(
+                target.prepend_child(child_index),
+            )))
+        } else {
+            // Repartitions and every other unrecognized node are rejected until
+            // their expression and reconstruction contracts are covered explicitly.
+            Ok(None)
+        }
     }
 
     fn scan_rewrites(group_columns: &[GroupColumn]) -> Vec<ScanRewrite> {
@@ -2066,7 +2294,8 @@ impl DictionaryPreservation {
             DictionaryUse::Aggregate
             | DictionaryUse::JoinedAggregate
             | DictionaryUse::JoinedCaseAggregate
-            | DictionaryUse::JoinedGroupingSet => {
+            | DictionaryUse::JoinedGroupingSet
+            | DictionaryUse::JoinPayload => {
                 let Some(input_rows) = input_rows else {
                     return false;
                 };
@@ -2120,9 +2349,27 @@ impl DictionaryPreservation {
         }
         let work_bytes_per_row =
             dictionary_use.work_bytes_per_row(min_value_bytes_per_row);
-        saw_nonempty_file
+        let meets_work_gate = saw_nonempty_file
             && work_bytes_per_row > 0
-            && input_rows >= dictionary_use.min_work_bytes().div_ceil(work_bytes_per_row)
+            && input_rows >= dictionary_use.min_work_bytes().div_ceil(work_bytes_per_row);
+        if !meets_work_gate || !matches!(dictionary_use, DictionaryUse::JoinPayload) {
+            return meets_work_gate;
+        }
+
+        let Some(source_rows) = Self::physical_file_rows(physical_files) else {
+            return false;
+        };
+        source_rows > 0
+            && source_rows <= MAX_JOIN_PAYLOAD_SOURCE_ROWS
+            && source_rows
+                .checked_mul(MIN_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW)
+                .is_some_and(|minimum_rows| input_rows >= minimum_rows)
+            && source_rows
+                .checked_mul(MAX_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW)
+                .is_some_and(|maximum_rows| input_rows < maximum_rows)
+            && input_rows
+                .checked_mul(UTF8_VIEW_SLOT_BYTES - size_of::<i32>())
+                .is_some_and(|saved_bytes| saved_bytes >= MIN_JOIN_PAYLOAD_SAVED_BYTES)
     }
 
     fn restore_output_schema(
@@ -2134,6 +2381,14 @@ impl DictionaryPreservation {
             .iter()
             .flat_map(|column| column.group_indices.iter().copied())
             .collect();
+        Self::restore_schema_columns(output_schema, input, &encoded_groups)
+    }
+
+    fn restore_schema_columns(
+        output_schema: &SchemaRef,
+        input: Arc<dyn ExecutionPlan>,
+        encoded_columns: &HashSet<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let expressions =
             output_schema
                 .fields()
@@ -2142,7 +2397,7 @@ impl DictionaryPreservation {
                 .map(|(index, field)| {
                     let column = Arc::new(Column::new(field.name(), index))
                         as Arc<dyn PhysicalExpr>;
-                    let expr = if encoded_groups.contains(&index) {
+                    let expr = if encoded_columns.contains(&index) {
                         Arc::new(CastExpr::new_with_target_field(
                             column,
                             Arc::clone(field),
@@ -2376,8 +2631,8 @@ mod tests {
     use arrow::datatypes::{Field, Int32Type, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion_common::{
-        ColumnStatistics, JoinSide, NullEquality, PhysicalColumnStatistics, ScalarValue,
-        Statistics,
+        ColumnStatistics, Constraints, JoinSide, NullEquality, PhysicalColumnStatistics,
+        ScalarValue, Statistics,
     };
     use datafusion_datasource::PartitionedFile;
     use datafusion_datasource::file::FileSource;
@@ -2904,6 +3159,207 @@ mod tests {
         )?))
     }
 
+    fn statistics_scan(
+        schema: SchemaRef,
+        rows: usize,
+        distinct_counts: &[Option<usize>],
+        physical_statistics: Option<PhysicalFileStatistics>,
+        constraints: Constraints,
+    ) -> Arc<dyn ExecutionPlan> {
+        assert_eq!(schema.fields().len(), distinct_counts.len());
+        let mut file = PartitionedFile::new("data.parquet", 1024);
+        if let Some(physical_statistics) = physical_statistics {
+            file = file.with_extension(physical_statistics);
+        }
+        let statistics = Statistics {
+            num_rows: Precision::Exact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: distinct_counts
+                .iter()
+                .map(|distinct_count| ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    distinct_count: distinct_count
+                        .map(Precision::Exact)
+                        .unwrap_or(Precision::Absent),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(schema)),
+        )
+        .with_file(file)
+        .with_statistics(statistics)
+        .with_constraints(constraints)
+        .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    fn join_payload_input(
+        source_rows: usize,
+        carried_rows: usize,
+        unique_build_key: bool,
+        anchor_mode: PartitionMode,
+        downstream_join_type: JoinType,
+        storage_ratio: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("build_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8View, false),
+        ]));
+        let physical_statistics = PhysicalFileStatistics {
+            num_rows: Some(source_rows),
+            column_statistics: vec![
+                (0, PhysicalColumnStatistics::default()),
+                (
+                    1,
+                    PhysicalColumnStatistics {
+                        dictionary_distinct_count_upper_bound: Some(100),
+                        dictionary_distinct_count_source: Some(
+                            DictionaryDistinctCountSource::Footer,
+                        ),
+                        native_dictionary_value_type: Some(DataType::Utf8),
+                        min_row_group_value_bytes_per_row: Some(24),
+                        min_row_group_value_bytes_per_encoded_byte: Some(storage_ratio),
+                    },
+                ),
+            ],
+        };
+        let constraints = if unique_build_key {
+            Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])])
+        } else {
+            Constraints::default()
+        };
+        let source = statistics_scan(
+            source_schema,
+            source_rows,
+            &[Some(source_rows), Some(100)],
+            Some(physical_statistics),
+            constraints,
+        );
+        let source =
+            Arc::new(CoalescePartitionsExec::new(source)) as Arc<dyn ExecutionPlan>;
+
+        let fact_schema = Arc::new(Schema::new(vec![
+            Field::new("fact_key", DataType::Int64, false),
+            Field::new("filter_key", DataType::Int64, false),
+        ]));
+        let fact = statistics_scan(
+            fact_schema,
+            carried_rows,
+            &[Some(source_rows), Some(carried_rows)],
+            None,
+            Constraints::default(),
+        );
+        let amplified = Arc::new(HashJoinExec::try_new(
+            source,
+            fact,
+            vec![(
+                Arc::new(Column::new("build_key", 0)),
+                Arc::new(Column::new("fact_key", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            Some(vec![1, 3]),
+            anchor_mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let filter_keys = statistics_scan(
+            Arc::new(Schema::new(vec![Field::new(
+                "filter_key",
+                DataType::Int64,
+                false,
+            )])),
+            source_rows,
+            &[Some(source_rows)],
+            None,
+            Constraints::default(),
+        );
+        let downstream = match downstream_join_type {
+            JoinType::LeftSemi => HashJoinExec::try_new(
+                amplified,
+                filter_keys,
+                vec![(
+                    Arc::new(Column::new("filter_key", 1)),
+                    Arc::new(Column::new("filter_key", 0)),
+                )],
+                None,
+                &JoinType::LeftSemi,
+                Some(vec![0, 1]),
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?,
+            JoinType::RightSemi => HashJoinExec::try_new(
+                filter_keys,
+                amplified,
+                vec![(
+                    Arc::new(Column::new("filter_key", 0)),
+                    Arc::new(Column::new("filter_key", 1)),
+                )],
+                None,
+                &JoinType::RightSemi,
+                Some(vec![0, 1]),
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?,
+            _ => panic!("test helper requires a preserved-side semi join"),
+        };
+        Ok(Arc::new(downstream))
+    }
+
+    fn join_payload_aggregate(
+        source_rows: usize,
+        carried_rows: usize,
+        unique_build_key: bool,
+        anchor_mode: PartitionMode,
+        downstream_join_type: JoinType,
+        storage_ratio: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let input = join_payload_input(
+            source_rows,
+            carried_rows,
+            unique_build_key,
+            anchor_mode,
+            downstream_join_type,
+            storage_ratio,
+        )?;
+        let input_schema = input.schema();
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("payload", 0)) as Arc<dyn PhysicalExpr>,
+            "payload".to_string(),
+        )]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(
+                real_count_udaf(),
+                vec![Arc::new(Column::new("filter_key", 1))],
+            )
+            .schema(Arc::clone(&input_schema))
+            .alias("count_rows")
+            .build()?,
+        );
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            input,
+            Arc::clone(&input_schema),
+        )?) as Arc<dyn ExecutionPlan>;
+        Ok(Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            partial,
+            input_schema,
+        )?))
+    }
+
     fn profitable_scan_with_bound(
         schema: SchemaRef,
         dictionary_distinct_count_upper_bound: usize,
@@ -3370,6 +3826,24 @@ mod tests {
         plan.children()
             .into_iter()
             .find_map(|child| find_scan(child))
+    }
+
+    fn find_scan_with_field<'a>(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        field_name: &str,
+    ) -> Option<&'a FileScanConfig> {
+        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+            && scan
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == field_name)
+        {
+            return scan.data_source().downcast_ref::<FileScanConfig>();
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| find_scan_with_field(child, field_name))
     }
 
     fn find_hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
@@ -5646,6 +6120,112 @@ mod tests {
             scan.file_schema().field(1).data_type(),
             DataType::Dictionary(_, _)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn restores_unique_build_payload_before_aggregate() -> Result<()> {
+        for downstream_join_type in [JoinType::LeftSemi, JoinType::RightSemi] {
+            let plan = join_payload_aggregate(
+                10_000,
+                100_000,
+                true,
+                PartitionMode::CollectLeft,
+                downstream_join_type,
+                6,
+            )?;
+            let original_schema = plan.schema();
+            let optimized = optimize(Arc::clone(&plan))?;
+
+            assert!(!Arc::ptr_eq(&optimized, &plan));
+            assert_eq!(optimized.schema(), original_schema);
+            let (_, partial) = rewritten_aggregate_chain(&optimized);
+            let restoration = partial
+                .input()
+                .downcast_ref::<ProjectionExec>()
+                .expect("join payload should decode immediately before aggregation");
+            assert_eq!(
+                restoration.schema().field(0).data_type(),
+                &DataType::Utf8View
+            );
+            assert_eq!(
+                partial.input_schema().field(0).data_type(),
+                &DataType::Utf8View
+            );
+            let semi = restoration
+                .input()
+                .downcast_ref::<HashJoinExec>()
+                .expect("restoration should consume the downstream semi join");
+            assert_eq!(semi.join_type(), &downstream_join_type);
+            let anchor = match downstream_join_type {
+                JoinType::LeftSemi => semi.left(),
+                JoinType::RightSemi => semi.right(),
+                _ => unreachable!(),
+            }
+            .downcast_ref::<HashJoinExec>()
+            .expect("semi join should preserve the unique-build anchor");
+            let dictionary_type =
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+            assert_eq!(anchor.schema().field(0).data_type(), &dictionary_type);
+            assert_eq!(semi.schema().field(0).data_type(), &dictionary_type);
+            let scan = find_scan_with_field(&optimized, "payload")
+                .expect("rewritten plan should retain the payload scan");
+            assert_eq!(scan.file_schema().field(1).data_type(), &dictionary_type);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn join_payload_requires_unique_collect_left_anchor() -> Result<()> {
+        for (unique_build_key, anchor_mode) in [
+            (false, PartitionMode::CollectLeft),
+            (true, PartitionMode::Partitioned),
+        ] {
+            let plan = join_payload_aggregate(
+                10_000,
+                100_000,
+                unique_build_key,
+                anchor_mode,
+                JoinType::RightSemi,
+                6,
+            )?;
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert!(Arc::ptr_eq(&optimized, &plan));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn join_payload_cost_gate_bounds_source_and_amplification() -> Result<()> {
+        for (source_rows, payload_rows, storage_ratio, expected) in [
+            (10_000, 100_000, 6, true),
+            (65_537, 300_000, 6, false),
+            (10_000, 39_999, 6, false),
+            (10_000, 80_000, 6, false),
+            (10_000, 640_000, 6, false),
+            (10_000, 100_000, 3, false),
+        ] {
+            let input = join_payload_input(
+                source_rows,
+                payload_rows,
+                true,
+                PartitionMode::CollectLeft,
+                JoinType::RightSemi,
+                storage_ratio,
+            )?;
+            let config = find_scan_with_field(&input, "payload")
+                .expect("test input should contain its payload scan");
+            assert_eq!(
+                DictionaryPreservation::is_profitable(
+                    config,
+                    1,
+                    Some(payload_rows),
+                    DictionaryUse::JoinPayload,
+                ),
+                expected,
+                "unexpected result for source={source_rows}, payload={payload_rows}, ratio={storage_ratio}"
+            );
+        }
         Ok(())
     }
 
