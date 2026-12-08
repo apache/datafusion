@@ -7737,6 +7737,161 @@ async fn bitwise_variable_width_filter_keeps_buffered_path() -> Result<()> {
     Ok(())
 }
 
+/// A single-batch table of `columns`, named `names`.
+fn table_of_columns(names: [&str; 3], columns: Vec<ArrayRef>) -> Arc<dyn ExecutionPlan> {
+    let fields: Vec<Field> = names
+        .iter()
+        .zip(&columns)
+        .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    TestMemoryExec::try_new_exec(&[vec![batch]], schema, None).unwrap()
+}
+
+/// A run-end encoded batch can hold more rows than a `u32` row index
+/// addresses in a few runs. Here the inner side has 2^32 rows of key 0 before
+/// the only row of key 1, whose filter value matches the outer row. A row
+/// index truncated to `u32` reads the filter value of row 0 instead and
+/// leaves the outer row unmarked.
+#[tokio::test]
+async fn bitwise_inner_row_beyond_u32_is_not_truncated() -> Result<()> {
+    use arrow::array::{Int64Array, RunArray};
+    use arrow::datatypes::Int64Type;
+
+    let run_end_encoded = |run_ends: Vec<i64>, values: Vec<i32>| -> Result<ArrayRef> {
+        Ok(Arc::new(RunArray::<Int64Type>::try_new(
+            &Int64Array::from(run_ends),
+            &Int32Array::from(values),
+        )?))
+    };
+    // Keys 0 (2^32 rows), 1 and 3, with filter values 10, 20 and 30
+    let first_key_rows = 1i64 << 32;
+    let run_ends = vec![first_key_rows, first_key_rows + 1, first_key_rows + 2];
+    let right = table_of_columns(
+        ["a2", "b1", "c2"],
+        vec![
+            run_end_encoded(run_ends.clone(), vec![0, 1, 2])?,
+            run_end_encoded(run_ends.clone(), vec![0, 1, 3])?,
+            run_end_encoded(run_ends, vec![10, 20, 30])?,
+        ],
+    );
+    // Keys 1 and 2, with filter values 20 and 99
+    let left = table_of_columns(
+        ["a1", "b1", "c1"],
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            run_end_encoded(vec![1, 2], vec![1, 2])?,
+            Arc::new(Int32Array::from(vec![20, 99])),
+        ],
+    );
+    let on: JoinOn = vec![(
+        Arc::new(Column::new("b1", 1)) as _,
+        Arc::new(Column::new("b1", 1)) as _,
+    )];
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c1", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("c2", 1)),
+        )),
+        DataType::Int32,
+        right.schema().field(2).data_type().clone(),
+    );
+
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        LeftMark,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let batches =
+        common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
+    let marks: Vec<bool> = batches
+        .iter()
+        .flat_map(|batch| {
+            let mark = batch.column(batch.num_columns() - 1).as_boolean();
+            mark.values().iter().collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(marks, [true, false]);
+    Ok(())
+}
+
+/// Gathering a run-end encoded column once per queued row pair can produce
+/// more rows than its run ends can count: 512 key groups of 8 x 8 pairs are
+/// 32,768 pairs, one more than an `Int16` run end holds. A filter over such
+/// a column keeps the buffered path.
+#[tokio::test]
+async fn bitwise_run_end_encoded_filter_column_is_not_gathered() -> Result<()> {
+    use arrow::array::{Int16Array, RunArray};
+    use arrow::datatypes::Int16Type;
+
+    const GROUPS: i32 = 512;
+    const GROUP_ROWS: i32 = 8;
+    const PAIRS: usize = (GROUPS * GROUP_ROWS * GROUP_ROWS) as usize;
+    const { assert!(PAIRS > i16::MAX as usize) };
+
+    // 8 rows per key, then one row whose key the other side does not have,
+    // so that every matching key group ends inside its batch.
+    let rows = GROUPS * GROUP_ROWS;
+    let keys = |unmatched: i32| -> ArrayRef {
+        Arc::new(Int32Array::from_iter_values(
+            (0..rows).map(|row| row / GROUP_ROWS).chain([unmatched]),
+        ))
+    };
+    let ids = || -> ArrayRef { Arc::new(Int32Array::from_iter_values(0..=rows)) };
+    let left = table_of_columns(
+        ["a1", "b1", "c1"],
+        vec![
+            ids(),
+            keys(1_000_000),
+            Arc::new(Int32Array::from(vec![1; rows as usize + 1])),
+        ],
+    );
+    // One run per row
+    let run_ends = Int16Array::from_iter_values(1..=(rows as i16 + 1));
+    let values = Int32Array::from(vec![5; rows as usize + 1]);
+    let c2: ArrayRef = Arc::new(RunArray::<Int16Type>::try_new(&run_ends, &values)?);
+    let c2_type = c2.data_type().clone();
+    let right = table_of_columns(["a2", "b1", "c2"], vec![ids(), keys(1_000_001), c2]);
+    let on: JoinOn = vec![(
+        Arc::new(Column::new("b1", 1)) as _,
+        Arc::new(Column::new("b1", 1)) as _,
+    )];
+    let filter = c1_c2_filter(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c1", 0)),
+            Operator::Lt,
+            Arc::new(Column::new("c2", 1)),
+        )),
+        DataType::Int32,
+        c2_type,
+    );
+
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        LeftSemi,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    // A batch of pairs is evaluated at once: all 32,768 of them here.
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::default().with_batch_size(PAIRS)),
+    );
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+    let matched: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(matched, rows as usize);
+    Ok(())
+}
+
 /// A single inner key group spanning several inner batches can spill more
 /// than once under memory pressure. Every spilled slice must still be
 /// evaluated against the outer rows — an earlier spill file must not be
