@@ -1863,11 +1863,9 @@ run_dict() {
 
 # Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.
 run_grouped_count_distinct() {
-    debug_run env BENCH_NAME=grouped_count_distinct \
-      BENCH_RESULTS_FILE="$(sql_results_file grouped_count_distinct)" \
-      GROUPED_DISTINCT_ROWS="${GROUPED_DISTINCT_ROWS:-4000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    echo "Running grouped_count_distinct benchmark..."
+    run_benchmark_runner grouped_count_distinct grouped_count_distinct \
+      --rows "${GROUPED_DISTINCT_ROWS:-4000000}"
 }
 
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.
