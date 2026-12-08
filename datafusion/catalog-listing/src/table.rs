@@ -865,7 +865,7 @@ impl ListingTable {
         }
 
         let mut filter_uses = HashMap::new();
-        if !filter_columns.is_empty() {
+        if !aggregate_columns.is_empty() || !filter_columns.is_empty() {
             for filter in filters {
                 Self::collect_filter_dictionary_uses(filter, &mut filter_uses);
             }
@@ -873,8 +873,11 @@ impl ListingTable {
         let mut columns: Vec<_> = aggregate_columns
             .into_iter()
             .filter(|index| {
-                filters.is_empty()
-                    && projection.is_none_or(|projection| projection.contains(index))
+                // A filter on another column does not change this column's
+                // physical encoding evidence. The physical optimizer still
+                // costs the candidate with post-filter row statistics.
+                projection.is_none_or(|projection| projection.contains(index))
+                    && !filter_uses.contains_key(file_fields[*index].name())
             })
             .chain(filter_columns.into_iter().filter(|index| {
                 filter_uses.get(file_fields[*index].name()).copied()
@@ -2428,7 +2431,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_statistics_requests_reject_remaining_data_filters() {
+    fn physical_statistics_requests_allow_transparent_data_filters() {
         use datafusion_expr::{col, lit};
 
         let schema = Schema::new(vec![
@@ -2451,11 +2454,20 @@ mod tests {
             ),
             vec![0]
         );
+        assert_eq!(
+            ListingTable::physical_statistics_columns_for_scan(
+                &schema,
+                std::slice::from_ref(&distinct),
+                &[col("value").gt(lit(0_i64))],
+                Some(&[0]),
+            ),
+            vec![0]
+        );
         assert!(
             ListingTable::physical_statistics_columns_for_scan(
                 &schema,
                 &[distinct],
-                &[col("value").gt(lit(0_i64))],
+                &[col("key").eq(lit("x"))],
                 Some(&[0]),
             )
             .is_empty()

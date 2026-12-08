@@ -31,8 +31,8 @@ use crate::{ApplyOrder, OptimizerConfig, OptimizerRule};
 /// It requests `ByteSize` for supported equality and `IN` predicates when the
 /// filtered string is discarded by the scan. It deliberately ignores ordinary
 /// projected columns so plain scans do not pay the cost of collecting
-/// dictionary metadata. The data source rejects aggregate requests that still
-/// have non-partition filters before any optional header I/O.
+/// dictionary metadata. For aggregate requests, the data source skips optional
+/// header I/O when a remaining data filter references the requested column.
 #[derive(Debug, Default)]
 pub struct RequestDictionaryStatistics;
 
@@ -852,9 +852,9 @@ fn insert_projected_scan_requests(
     columns: &[Column],
     allow_partial: bool,
 ) -> bool {
-    // The data source distinguishes partition-only filters, which preserve
-    // exact scan cardinality, from remaining data filters and rejects the
-    // latter before optional dictionary-header I/O.
+    // Partition-only filters preserve exact scan cardinality. A remaining data
+    // filter is also safe when it does not reference the requested column; the
+    // data source repeats this check before optional dictionary-header I/O.
     let source_schema = scan.source.schema();
     let source_columns = columns
         .iter()

@@ -343,8 +343,9 @@ async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
             .all(|entry| entry.value.physical_statistics().is_none())
     );
 
-    // Unsupported data filters and scan limits make the dictionary rewrite
-    // ineligible, so they must not backfill or attach its optional metadata.
+    // Data filters that reference the grouping candidate and scan limits make
+    // the dictionary rewrite ineligible, so they must not backfill or attach
+    // its optional metadata.
     for query in [
         "SELECT key, COUNT(*) FROM t WHERE key IS NOT NULL GROUP BY key".to_string(),
         format!("SELECT key FROM t WHERE key = '{GROUP_VALUE}'"),
