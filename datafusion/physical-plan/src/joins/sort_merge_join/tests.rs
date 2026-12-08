@@ -5503,7 +5503,7 @@ async fn join_filtered_with_multiple_buffered_batches() -> Result<()> {
 /// *every* streamed row (`scanning_reset`), and freezes whenever `batch_size`
 /// pairs have accumulated -- which happens mid-scan when `batch_size` is not a
 /// multiple of the group size. So one `freeze_streamed()` can see runs whose
-/// `buffered_batch` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
+/// `buffered_batch_idx` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
 /// rather than a single ascending sequence. `buffered_rows` maps those
 /// indices to `interleave` source slots, so it must not assume either.
 ///

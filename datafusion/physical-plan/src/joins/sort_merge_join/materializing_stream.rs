@@ -87,7 +87,6 @@ impl PairRun {
             && self.buffered_row == previous_end
     }
 
-    /// The buffered rows of the run, whose source is their batch's index
     fn buffered_range(&self) -> BufferedRange {
         BufferedRange {
             source: self.buffered_batch_idx,
@@ -113,41 +112,60 @@ impl KeptPairs {
     /// Appends the pairs of `runs` at which `kept` is set, as runs split at the
     /// pairs that are not kept.
     fn append(&mut self, runs: &[PairRun], kept: &BooleanArray) {
-        let mut runs = runs.iter();
-        let (mut run, mut run_start) = (runs.next(), 0);
-        for (start, end) in kept.values().set_slices() {
-            let mut start = start;
-            while let Some(r) = run {
-                let run_end = run_start + r.len;
-                if run_end <= start {
-                    (run, run_start) = (runs.next(), run_end);
-                    continue;
-                }
+        for_each_set_slice(
+            runs,
+            |r| r.len,
+            kept,
+            |r, offset, len| {
                 debug_assert!(
                     r.buffered_batch_idx.is_some(),
                     "Inner pairs have a buffered row"
                 );
                 let kept_run = PairRun {
-                    buffered_row: r.buffered_row + (start - run_start),
-                    len: end.min(run_end) - start,
+                    buffered_row: r.buffered_row + offset,
+                    len,
                     ..*r
                 };
-                self.num_pairs += kept_run.len;
+                self.num_pairs += len;
                 match self.runs.last_mut() {
                     Some(last)
                         if last.streamed_row == kept_run.streamed_row
                             && kept_run.continues(last) =>
                     {
-                        last.len += kept_run.len
+                        last.len += len
                     }
                     _ => self.runs.push(kept_run),
                 }
-                if end <= run_end {
-                    break;
-                }
-                start = run_end;
-                (run, run_start) = (runs.next(), run_end);
+            },
+        );
+    }
+}
+
+/// Calls `f(item, offset, len)` for each slice of `mask`'s set bits within one
+/// of `items`, whose `len_of` rows follow each other: the `len` rows of `item`
+/// from `offset` on.
+fn for_each_set_slice<T>(
+    items: &[T],
+    len_of: impl Fn(&T) -> usize,
+    mask: &BooleanArray,
+    mut f: impl FnMut(&T, usize, usize),
+) {
+    let mut items = items.iter();
+    let (mut item, mut item_start) = (items.next(), 0);
+    for (start, end) in mask.values().set_slices() {
+        let mut start = start;
+        while let Some(i) = item {
+            let item_end = item_start + len_of(i);
+            if item_end <= start {
+                (item, item_start) = (items.next(), item_end);
+                continue;
             }
+            f(i, start - item_start, end.min(item_end) - start);
+            if end <= item_end {
+                break;
+            }
+            start = item_end;
+            (item, item_start) = (items.next(), item_end);
         }
     }
 }
@@ -265,6 +283,9 @@ impl StreamedRows {
     /// The rows of the pairs at which `kept` is set. `predicate` is built from
     /// `kept`.
     fn filter(self, predicate: &FilterPredicate, kept: &BooleanArray) -> Result<Self> {
+        if predicate.count() == kept.len() {
+            return Ok(self);
+        }
         let indices = match self {
             Self::Range(range) => range_indices(range),
             Self::Repeated { repeats, .. } => {
@@ -332,9 +353,7 @@ impl StreamedRows {
                     },
                 )
                 .collect(),
-            Self::Indices(indices) => arrays
-                .map(|a| Ok(compute::take(a.as_ref(), indices, None)?))
-                .collect(),
+            Self::Indices(indices) => materialize_columns(batch, indices, columns),
         }
     }
 }
@@ -374,12 +393,10 @@ fn repeat_primitive_rows(
     )
 }
 
-/// The indices of the rows of `range`.
 fn range_indices(range: Range<usize>) -> UInt64Array {
     UInt64Array::from_iter_values(range.start as u64..range.end as u64)
 }
 
-/// The `indices` that `predicate` keeps.
 fn filter_indices(
     predicate: &FilterPredicate,
     indices: &UInt64Array,
@@ -391,6 +408,9 @@ fn filter_indices(
 /// range without a source is null rows.
 #[derive(Clone, Copy)]
 struct BufferedRange {
+    /// The index of the rows' batch in `buffered_data`, which
+    /// [`MaterializingSortMergeJoinStream::buffered_rows`] maps to its index
+    /// among the batches that it reads
     source: Option<usize>,
     start: usize,
     len: usize,
@@ -430,6 +450,9 @@ impl BufferedRows<'_> {
     /// `kept`.
     fn filter(self, predicate: &FilterPredicate, kept: &BooleanArray) -> Result<Self> {
         let num_kept = predicate.count();
+        if num_kept == kept.len() {
+            return Ok(self);
+        }
         Ok(match self {
             Self::Range(batch, range) => {
                 Self::Batch(batch, filter_indices(predicate, &range_indices(range))?)
@@ -437,7 +460,7 @@ impl BufferedRows<'_> {
             Self::Ranges {
                 batches, ranges, ..
             } => {
-                let (kept_ranges, nulls) = filter_ranges(&ranges, kept);
+                let (kept_ranges, nulls) = filter_ranges(&ranges, kept, num_kept);
                 ranges_or_gathered(batches, kept_ranges, nulls, num_kept)
             }
             Self::Batch(batch, indices) => {
@@ -503,10 +526,7 @@ impl BufferedRows<'_> {
                     .collect();
             }
             Self::Batch(batch, indices) => {
-                return columns
-                    .iter()
-                    .map(|&c| Ok(compute::take(batch.column(c), indices, None)?))
-                    .collect();
+                return materialize_columns(batch, indices, columns);
             }
             Self::Nulls(schema, num_rows) => {
                 return Ok(create_unmatched_columns(schema, columns, *num_rows));
@@ -602,15 +622,20 @@ fn copy_byte_ranges<T: ByteArrayType>(
 ) -> Result<ArrayRef> {
     let arrays: Vec<&GenericByteArray<T>> =
         arrays.iter().map(|a| a.as_bytes::<T>()).collect();
-    let value_offsets = |range: &BufferedRange| {
+    // The source array of a range and the offsets of its values
+    let source_values = |range: &BufferedRange| {
         range.source.map(|source| {
-            &arrays[source].value_offsets()[range.start..=range.start + range.len]
+            let array = arrays[source];
+            (
+                array,
+                &array.value_offsets()[range.start..=range.start + range.len],
+            )
         })
     };
     let num_bytes: usize = ranges
         .iter()
-        .filter_map(value_offsets)
-        .map(|offsets| (offsets[offsets.len() - 1] - offsets[0]).as_usize())
+        .filter_map(source_values)
+        .map(|(_, offsets)| (offsets[offsets.len() - 1] - offsets[0]).as_usize())
         .sum();
     if T::Offset::from_usize(num_bytes).is_none() {
         return exec_err!("{num_bytes} bytes overflow the offsets of {}", T::DATA_TYPE);
@@ -620,17 +645,17 @@ fn copy_byte_ranges<T: ByteArrayType>(
     offsets.push(T::Offset::default());
     let mut end = T::Offset::default();
     for range in ranges {
-        match (range.source, value_offsets(range)) {
-            (Some(source), Some(source_offsets)) => {
+        match source_values(range) {
+            Some((array, source_offsets)) => {
                 let base = source_offsets[0];
                 offsets.extend(source_offsets[1..].iter().map(|&o| end + (o - base)));
                 let last = source_offsets[range.len];
                 values.extend_from_slice(
-                    &arrays[source].value_data()[base.as_usize()..last.as_usize()],
+                    &array.value_data()[base.as_usize()..last.as_usize()],
                 );
                 end += last - base;
             }
-            _ => offsets.resize(offsets.len() + range.len, end),
+            None => offsets.resize(offsets.len() + range.len, end),
         }
     }
     let source_nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
@@ -675,43 +700,32 @@ fn copy_range_nulls(
     Some(NullBuffer::new(validity.finish()))
 }
 
-/// The rows of `ranges` at which `mask` is set, as ranges, and whether one of
-/// them has no source.
+/// The rows of `ranges` at which `mask` is set, `num_set` in all, as ranges, and
+/// whether one of them has no source.
 fn filter_ranges(
     ranges: &[BufferedRange],
     mask: &BooleanArray,
+    num_set: usize,
 ) -> (Vec<BufferedRange>, bool) {
     // A slice of set bits makes a range, and one more at each boundary between
     // ranges that it crosses. There are at most as many slices as set bits, and
     // one more than unset bits.
-    let mask = mask.values();
-    let num_set = mask.count_set_bits();
     let max_slices = num_set.min(mask.len() - num_set + 1);
     let mut kept = Vec::with_capacity(max_slices + ranges.len());
     let mut nulls = false;
-    let mut ranges = ranges.iter();
-    let (mut range, mut range_start) = (ranges.next(), 0);
-    for (start, end) in mask.set_slices() {
-        let mut start = start;
-        while let Some(r) = range {
-            let range_end = range_start + r.len;
-            if range_end <= start {
-                (range, range_start) = (ranges.next(), range_end);
-                continue;
-            }
+    for_each_set_slice(
+        ranges,
+        |r| r.len,
+        mask,
+        |r, offset, len| {
             nulls |= r.source.is_none();
             kept.push(BufferedRange {
-                start: r.start + (start - range_start),
-                len: end.min(range_end) - start,
+                start: r.start + offset,
+                len,
                 ..*r
             });
-            if end <= range_end {
-                break;
-            }
-            start = range_end;
-            (range, range_start) = (ranges.next(), range_end);
-        }
-    }
+        },
+    );
     (kept, nulls)
 }
 
@@ -1108,9 +1122,10 @@ pub(super) struct MaterializingSortMergeJoinStream {
     pub buffered_projection: Option<Vec<usize>>,
     /// Whether this join filters the pairs of a freeze before it materializes
     /// them (see [`Self::materialize_pairs`]). An outer join always does, which
-    /// also spares the deferred filter the pairs that fail.
+    /// also spares the deferred filter the pairs that fail. An Inner join does
+    /// when this model favors it:
     ///
-    /// For an Inner join, filtering first gathers the filter's columns for every pair, filters them
+    /// Filtering first gathers the filter's columns for every pair, filters them
     /// and the pairs' index arrays, and gathers the `u` emitted columns that the
     /// filter does not read for the share `p` of pairs that pass. The other way
     /// gathers all of these columns for every pair and copies the share `p` of
@@ -2466,18 +2481,7 @@ impl MaterializingSortMergeJoinStream {
             // Streamed rows that no buffered row matches. They need no filter
             // correction, but go through the deferred pipeline when there is one,
             // which keeps the output order.
-            let streamed_columns = StreamedRows::new(runs, &summary)
-                .columns(&self.streamed_batch.batch, &self.streamed_columns)?;
-            let buffered_columns = create_unmatched_columns(
-                &self.buffered_schema,
-                &self.buffered_columns,
-                num_pairs,
-            );
-            let batch = new_batch(
-                &self.schema,
-                self.join_columns(streamed_columns, buffered_columns),
-                num_pairs,
-            )?;
+            let batch = self.materialize_runs(runs, &summary)?;
             if self.deferred_filtering {
                 self.joined_record_batches
                     .push_batch_with_null_metadata(batch, self.join_type);
@@ -2591,7 +2595,7 @@ impl MaterializingSortMergeJoinStream {
             buffered_rows.columns(&self.buffered_filter_columns)?;
         let mut streamed_arrays = streamed_filter_arrays.iter().cloned();
         let mut buffered_arrays = buffered_filter_arrays.iter().cloned();
-        let streamed_side = self.streamed_side();
+        let streamed_side = SortMergeJoinExec::probe_side(&self.join_type);
         let columns = filter
             .column_indices()
             .iter()
@@ -2630,23 +2634,11 @@ impl MaterializingSortMergeJoinStream {
         {
             return Ok(Freeze::Kept(kept));
         }
-        if num_kept == 0 {
-            return Ok(Freeze::Frozen(FrozenPairs {
-                batch: RecordBatch::new_empty(Arc::clone(&self.schema)),
-                metadata: None,
-                passed: Some(passed),
-            }));
-        }
 
         // Filter the filter's columns once, and gather the other emitted columns
         // for the pairs that are kept.
         let predicate = FilterBuilder::new(&kept).optimize().build();
-        let all_kept = num_kept == num_pairs;
-        let kept_streamed = if all_kept {
-            streamed_rows
-        } else {
-            streamed_rows.filter(&predicate, &kept)?
-        };
+        let kept_streamed = streamed_rows.filter(&predicate, &kept)?;
         let streamed_columns = output_columns(
             &self.streamed_columns,
             &self.streamed_filter_columns,
@@ -2659,13 +2651,7 @@ impl MaterializingSortMergeJoinStream {
             &self.buffered_filter_columns,
             &buffered_filter_arrays,
             &predicate,
-            |others| {
-                if all_kept {
-                    buffered_rows.columns(others)
-                } else {
-                    buffered_rows.filter(&predicate, &kept)?.columns(others)
-                }
-            },
+            |others| buffered_rows.filter(&predicate, &kept)?.columns(others),
         )?;
         let batch = new_batch(
             &self.schema,
@@ -2720,8 +2706,9 @@ impl MaterializingSortMergeJoinStream {
             let last = runs[end];
             let read = num_pairs - covered;
             runs[end].len = read;
+            let runs = &self.kept_pairs.runs[..=end];
             let batch =
-                self.materialize_runs(&self.kept_pairs.runs[..=end], num_pairs)?;
+                self.materialize_runs(runs, &RunsSummary::new(runs, num_pairs))?;
             let runs = &mut self.kept_pairs.runs;
             if read < last.len {
                 runs[end] = PairRun {
@@ -2740,32 +2727,30 @@ impl MaterializingSortMergeJoinStream {
         Ok(())
     }
 
-    /// The emitted columns of the `num_pairs` pairs of `runs`, each of which has
-    /// a buffered row.
+    /// The emitted columns of the pairs of `runs`, which `summary` describes.
     fn materialize_runs(
         &self,
         runs: &[PairRun],
-        num_pairs: usize,
+        summary: &RunsSummary,
     ) -> Result<RecordBatch> {
-        let summary = RunsSummary::new(runs, num_pairs);
         // A projection can leave a side without emitted columns, whose rows are
         // then not needed.
         let streamed_columns = if self.streamed_columns.is_empty() {
             vec![]
         } else {
-            StreamedRows::new(runs, &summary)
+            StreamedRows::new(runs, summary)
                 .columns(&self.streamed_batch.batch, &self.streamed_columns)?
         };
         let buffered_columns = if self.buffered_columns.is_empty() {
             vec![]
         } else {
-            self.buffered_rows(runs, &summary)?
+            self.buffered_rows(runs, summary)?
                 .columns(&self.buffered_columns)?
         };
         new_batch(
             &self.schema,
             self.join_columns(streamed_columns, buffered_columns),
-            num_pairs,
+            summary.num_pairs,
         )
     }
 
@@ -2827,12 +2812,8 @@ impl MaterializingSortMergeJoinStream {
         })
     }
 
-    /// The side of the join's filter that the streamed input is on.
-    fn streamed_side(&self) -> JoinSide {
-        SortMergeJoinExec::probe_side(&self.join_type)
-    }
-
-    /// The output columns, given the streamed and the buffered ones.
+    /// The output columns, the buffered ones first for a Right join, whose
+    /// streamed input is its right side.
     fn join_columns(
         &self,
         streamed_columns: Vec<ArrayRef>,
@@ -2863,12 +2844,11 @@ impl MaterializingSortMergeJoinStream {
         } = *summary;
         // Nothing to gather when no pair has a buffered row or the join reads no
         // buffered column
-        let Some((min_batch_idx, max_batch_idx)) = batch_bounds else {
+        let Some((min_batch_idx, max_batch_idx)) =
+            batch_bounds.filter(|_| !self.buffered_gathered_columns.is_empty())
+        else {
             return Ok(BufferedRows::Nulls(&self.buffered_schema, num_pairs));
         };
-        if self.buffered_gathered_columns.is_empty() {
-            return Ok(BufferedRows::Nulls(&self.buffered_schema, num_pairs));
-        }
         if num_ranges == 1 {
             let start = runs[0].buffered_row;
             return Ok(BufferedRows::Range(
@@ -2877,36 +2857,37 @@ impl MaterializingSortMergeJoinStream {
             ));
         }
 
-        // Map each distinct buffered batch to a contiguous source index for
-        // `interleave` or the copied ranges. The keys are not opaque: they are
-        // positions in `self.buffered_data.batches`, so the key space is dense
-        // and bounded by the deque length. A direct-addressed table over
-        // `min..=max` resolves every run in O(1), with no hashing and no key
-        // comparison.
+        // Map each distinct `buffered_batch_idx` to a contiguous source
+        // index for `interleave` or the copied ranges. The keys are not
+        // opaque: they are positions in `self.buffered_data.batches`, so the
+        // key space is dense and bounded by the deque length. A
+        // direct-addressed table over `min..=max` resolves every run in
+        // O(1), with no hashing and no key comparison.
         //
         // The keys a freeze sees are usually a contiguous run, since
         // `scanning_advance_by` walks the deque in order. The exception is a
-        // freeze that straddles a `scanning_reset`: its window wraps (the tail of
-        // one streamed row's pass, then the head of the next) and leaves a gap,
-        // so the table is sized by the whole group rather than by the sources
-        // present. That costs O(group) for O(batch_size) of work -- but only once
-        // per pass, against the O(group) of useful work the rest of the pass
-        // does, so it stays O(1) amortized per pair. Measured over a
-        // 524288-batch group at `batch_size` 8192, a full pass costs 1.17 ms
-        // here against 11.25 ms for a hashmap.
+        // freeze that straddles a `scanning_reset`: its window wraps (the
+        // tail of one streamed row's pass, then the head of the next) and
+        // leaves a gap, so the table is sized by the whole group rather than
+        // by the sources present. That costs O(group) for O(batch_size) of
+        // work -- but only once per pass, against the O(group) of useful
+        // work the rest of the pass does, so it stays O(1) amortized per
+        // pair. Measured over a 524288-batch group at `batch_size` 8192,
+        // a full pass costs 1.17 ms here against 11.25 ms for the hashmap.
         //
-        // A linear `position()` scan over `source_batches` is not enough here,
-        // even though a freeze holds at most `batch_size` pairs.
-        // `pair_streamed_row_with_group` restarts the buffered scan at batch 0
-        // for *every* streamed row of the key group (`scanning_reset`), so the
-        // run sequence cycles `0,1,..,S-1,0,1,..` and the run count is not
-        // bounded by the distinct-source count `S`. The scan is then
+        // A linear `position()` scan over `source_batches` is not enough
+        // here, even though a freeze holds at most `batch_size` pairs.
+        // `pair_streamed_row_with_group` restarts the buffered scan at batch
+        // 0 for *every* streamed row of the key group (`scanning_reset`), so
+        // the run sequence cycles `0,1,..,S-1,0,1,..` and the run count
+        // is not bounded by the distinct-source count `S`. The scan is then
         // O(runs * S), and nothing bounds `S`: `SortMergeJoinExec` accepts
-        // arbitrary `ExecutionPlan` children, so one emitting tiny batches pushes
-        // `S` towards `batch_size`.
+        // arbitrary `ExecutionPlan` children, so one emitting tiny batches
+        // pushes `S` towards `batch_size`.
         //
         // Measured over 8192 rows in 2048 runs, against a
-        // `HashMap<usize, usize>` built in one pass and read back in a second:
+        // `HashMap<usize, usize>` built in one pass and read back in a
+        // second:
         //
         //   distinct sources |  hashmap  |  linear scan  |  direct table
         //   -----------------+-----------+---------------+--------------
@@ -2917,20 +2898,20 @@ impl MaterializingSortMergeJoinStream {
         //               8192 |  293.3 us |    8347.6 us  |     16.9 us
         //
         // The last row is the degenerate shape a one-row-per-batch child
-        // produces: 8192 runs of a single row each, all from distinct buffered
-        // batches. 8.3 ms of index construction, in one freeze.
+        // produces: 8192 runs of a single row each, all from distinct
+        // buffered batches. 8.3 ms of index construction, in one freeze.
         //
-        // The table ties the scan where the scan is at its best (a handful of
-        // sources): both stay in L1 and neither hashes, whereas
-        // `std::collections::HashMap` uses SipHash-1-3 and pays several ns of
-        // serial latency before each probe begins. Unlike the scan, it stays
-        // flat. `source_batches` has to be built regardless (`source_data` is
-        // gathered from it), so the table is the only added state, and it is
-        // transient: sized to the span this freeze touches rather than held
-        // across freezes.
+        // The table ties the scan where the scan is at its best (a handful
+        // of sources): both stay in L1 and neither hashes, whereas
+        // `std::collections::HashMap` uses SipHash-1-3 and pays several ns
+        // of serial latency before each probe begins. Unlike the scan, it
+        // stays flat. `source_batches` has to be built regardless
+        // (`source_data` is gathered from it), so the table is the only
+        // added state, and it is transient: sized to the span this freeze
+        // touches rather than held across freezes.
         //
-        // Every key indexes the live buffered deque -- this is what keeps the key
-        // space dense, and what makes `source_data` below safe.
+        // Every key indexes the live buffered deque -- this is what keeps
+        // the key space dense, and what makes `source_data` below safe.
         debug_assert!(
             max_batch_idx < self.buffered_data.batches.len(),
             "buffered batch index {max_batch_idx} outside the buffered deque"
