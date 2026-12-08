@@ -1781,6 +1781,34 @@ fn test_pretty_roundtrip() -> Result<()> {
         ),
         ("(true AND false) IS FALSE", "(true AND false) IS FALSE"),
         ("true AND (false IS FALSE)", "true AND false IS FALSE"),
+        // a right operand keeps its parenthesis at equal precedence
+        ("id * (age / 8)", "id * (age / 8)"),
+        ("id * (age % 8)", "id * (age % 8)"),
+        ("id % (age * 8)", "id % (age * 8)"),
+        ("id << (age << 8)", "id << (age << 8)"),
+        ("id = (age < 8)", "id = (age < 8)"),
+        ("id + (age - 8)", "id + (age - 8)"),
+        // unless both are the same associative operator
+        ("id & (age & 8)", "id & age & 8"),
+        ("id || (age || 8)", "id || age || 8"),
+        // the parser does not put all the bitwise operators on one level
+        ("(id | age) & 8", "(id | age) & 8"),
+        ("id & (age | 8)", "id & (age | 8)"),
+        ("id | (age & 8)", "id | age & 8"),
+        ("(id ^ age) | 8", "id ^ age | 8"),
+        // and binds `||` as tightly as `*`
+        ("id || (age + 8)", "id || (age + 8)"),
+        ("(id || age) + 8", "id || age + 8"),
+        // an `IS`, `IN` or `NOT` operand must not end up applied to more than its own operand
+        ("id = (age IS NULL | 8)", "id = (age IS NULL | 8)"),
+        ("id = (age IN (1, 2) | 8)", "id = (age IN (1, 2) | 8)"),
+        (
+            "(id BETWEEN 1 AND NOT (age = 8)) = 3",
+            "(id BETWEEN 1 AND NOT (age = 8)) = 3",
+        ),
+        ("(id + NOT (age = 8)) = 3", "(id + NOT (age = 8)) = 3"),
+        ("id OR (age IS NULL | 8)", "id OR age IS NULL | 8"),
+        ("(id + NOT (age = 8)) AND 3", "id + NOT (age = 8) AND 3"),
     ];
 
     for (sql, pretty) in sql_to_pretty_unparse.iter() {
