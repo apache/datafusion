@@ -3,6 +3,12 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 name: Dev
+
+env:
+  # Use ASF 2 CPU cores if USE_RUNS_ON is 'true' and this is a merge queue run;
+  # otherwise 'ubuntu-slim'.
+  ASF_RUNNER_2_CPU: &ASF_RUNNER_2_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+
 on:
   push:
     branches-ignore:
@@ -24,13 +30,13 @@ concurrency:
 
 jobs:
   license-header-check:
-    runs-on: &small-runner ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=2,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-slim' }}
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     name: Check License Header
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install HawkEye
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: hawkeye@7.3.0
       - name: Run license header check
@@ -38,7 +44,7 @@ jobs:
 
   prettier:
     name: Use prettier to check formatting of documents
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -51,7 +57,7 @@ jobs:
 
   markdown-link-check:
     name: Check Markdown Links
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -60,7 +66,7 @@ jobs:
           source ci/scripts/utils/tool_versions.sh
           echo "LYCHEE_VERSION=${LYCHEE_VERSION}" >> "$GITHUB_ENV"
       - name: Install lychee
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: lychee@${{ env.LYCHEE_VERSION }}
       - name: Run markdown link check
@@ -68,7 +74,7 @@ jobs:
 
   asf-yaml-check:
     name: Validate required_status_checks in .asf.yaml
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -83,7 +89,7 @@ jobs:
 
   typos:
     name: Spell Check with Typos
-    runs-on: *small-runner
+    runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -93,7 +99,7 @@ jobs:
       # it may cause checks to fail more often.
       # We can upgrade it manually once a while.
       - name: Install typos
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
         with:
           tool: typos@1.52.2
       - name: Run typos check

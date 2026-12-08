@@ -46,25 +46,25 @@ Create / download all datasets
 ./bench.sh data
 ```
 
-Create / download a specific dataset (TPCH)
+Create / download a specific dataset (TPCH with SF=1)
 
 ```shell
 ./bench.sh data tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh data tpch10
 ```
 
 Data is placed in the `data` subdirectory.
 
 ## Running benchmarks
 
-Run benchmark for TPC-H dataset
+Run benchmark for TPC-H dataset (SF=1)
 
 ```shell
 ./bench.sh run tpch
-```
 
-or for TPC-H dataset scale 10
-
-```shell
+# or with a custom scale, e.g. SF=10
 ./bench.sh run tpch10
 ```
 
@@ -131,6 +131,23 @@ You might want to adjust the results location to avoid overwriting previous resu
 Environment configuration that was picked up by datafusion is logged at `info` level.
 To verify that datafusion picked up your configuration, run the benchmarks with `RUST_LOG=info` or higher.
 
+### Control iterations and timing
+
+For benchmarks that run with `benchmark_runner`, `bench.sh` respects the following environment variables.
+
+| Variable                       | `benchmark_runner` option         | Meaning                                                                        |
+| ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
+| `BENCH_SUBGROUP`               | `--subgroup`                      | Runs one subgroup of the suite                                                 |
+| `SIMULATE_LATENCY=true`        | `--simulate-latency`              | Serves local files as if they were remote object storage                       |
+| `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
+| `MAX_TIME`                     | `--max-time`                      | Runs each query adaptively for up to this many seconds                         |
+| `LOCKSTEP_IN`, `LOCKSTEP_OUT`  | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or none |
+
+```shell
+ITERATIONS=10 ./bench.sh run tpch
+MAX_TIME=30 ./bench.sh run tpch 21
+```
+
 ## Comparing performance of main and a branch
 
 For TPC-H
@@ -138,10 +155,10 @@ For TPC-H
 ./benchmarks/compare_tpch.sh main mybranch
 ```
 
-For TPC-DS. 
-To get data in `DATA_DIR` for TPCDS, please follow instructions in `./benchmarks/bench.sh data tcpds` 
+For TPC-DS, first generate the data with `./benchmarks/bench.sh data tpcds`
+
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/compare_tpcds.sh main mybranch
+./benchmarks/compare_tpcds.sh main mybranch
 ```
 
 Alternatively, you can compare manually following the example below
@@ -231,10 +248,9 @@ Benchmark tpch_mem.json
 
 ### TPCDS
 
-Considering you already have TPCDS data locally
+Considering you already have TPCDS data locally (see `./benchmarks/bench.sh data tpcds`)
 
 ```shell
-export DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/
 export PR_NUMBER=19464
 git fetch upstream pull/$PR_NUMBER/head:pr-$PR_NUMBER
 git checkout main
@@ -642,10 +658,19 @@ See [`sort_tpch.rs`](src/sort_tpch.rs) for more details.
  cargo run --release --bin dfbench -- sort-tpch --sorted --limit 10 -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json'
 ```
 
-4. Run all queries with `bench.sh` script:
+4. Run all queries through the SQL benchmark runner, which `bench.sh` uses:
+
+```bash
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 -o '/tmp/sort_tpch.json'
+```
+
+5. Run all queries with `bench.sh` script:
 
 ```bash
 ./bench.sh run sort_tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh run sort_tpch10
 ```
 
 ### TopK TPCH
@@ -743,28 +768,32 @@ directly against `data/wide_schema/{wide,narrow}/`.
 
 Run the tpcds benchmark.
 
-For data please clone `datafusion-benchmarks` repo which contains the predefined parquet data with SF1.
+Generate the SF1 parquet data with [`tpcgen-cli`](https://github.com/datafusion-contrib/tpcgen-rs)
+(install it with `cargo install tpcgen-cli --version ^4 --locked`):
 
 ```shell
-git clone https://github.com/apache/datafusion-benchmarks
+./benchmarks/bench.sh data tpcds
+
+# or with a custom scale, e.g. SF=10
+./benchmarks/bench.sh data tpcds10
 ```
 
-Then run the benchmark with the following command:
+Then run the benchmark with the following command (SF=1):
 
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/bench.sh run tpcds
+./benchmarks/bench.sh run tpcds
 ```
 
-Alternatively benchmark the specific query
+Alternatively benchmark the specific query (Q30, SF=1):
 
 ```shell
-DATA_DIR=../../datafusion-benchmarks/tpcds/data/sf1/ ./benchmarks/bench.sh run tpcds 30
+./benchmarks/bench.sh run tpcds 30
 ```
 
 More help
 
 ```shell
-cargo run --release --bin dfbench -- tpcds --help
+cargo run --release --bin benchmark_runner -- tpcds --help
 ```
 
 ## External Aggregation
@@ -981,6 +1010,9 @@ queries, whose cost grows with its square, and `NAJ_LARGE_ROWS` (default
 
 # Or, with more rows for the correlated queries (~4x the per-pair filter work)
 NAJ_ROWS=20000 ./bench.sh run null_aware_join
+
+# Or, directly with the benchmark runner
+cargo run --release --bin benchmark_runner -- null_aware_join -r 20000
 ```
 
 ## Sort Merge Join
