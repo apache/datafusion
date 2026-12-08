@@ -45,7 +45,7 @@ git show "${AUDIT_BASE_REF}:Cargo.lock" > "${TMP_DIR}/Cargo.lock"
 # itself failed (for example, the advisory database fetch failed).
 vulnerability_ids() {
   local report
-  report="$(cargo audit --json --file "$1" || true)"
+  report="$(cargo audit --json --file "$1" "${@:2}" || true)"
   if ! jq -e '.vulnerabilities.list | type == "array"' <<< "${report}" > /dev/null 2>&1; then
     echo "[${SCRIPT_NAME}] cargo audit produced no valid report for $1" >&2
     exit 1
@@ -54,7 +54,8 @@ vulnerability_ids() {
 }
 
 base_ids="$(vulnerability_ids "${TMP_DIR}/Cargo.lock")"
-head_ids="$(vulnerability_ids Cargo.lock)"
+# `--no-fetch` makes the head audit use the same advisory database as the base audit.
+head_ids="$(vulnerability_ids Cargo.lock --no-fetch)"
 new_ids="$(comm -13 <(echo "${base_ids}") <(echo "${head_ids}") | sed '/^$/d')"
 
 if [[ -n "${base_ids}" ]]; then
@@ -65,7 +66,7 @@ fi
 if [[ -n "${new_ids}" ]]; then
   echo "[${SCRIPT_NAME}] New vulnerabilities compared with ${AUDIT_BASE_REF}:" >&2
   echo "${new_ids}" >&2
-  cargo audit || true
+  cargo audit --no-fetch || true
   exit 1
 fi
 
