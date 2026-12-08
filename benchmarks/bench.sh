@@ -964,14 +964,8 @@ run_wide_schema() {
 # `data push_down_topk`) first.
 run_push_down_topk() {
     echo "Running push_down_topk benchmark..."
-
-    debug_run env BENCH_NAME=push_down_topk \
-      BENCH_RESULTS_FILE="$(sql_results_file push_down_topk)" \
-      BENCH_SIZE="1" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner push_down_topk push_down_topk --scale-factor 1 \
+      --path "${DATA_DIR}"
 }
 
 # Runs the predicate_eval benchmark suite: conjunctive (AND) filter-evaluation
