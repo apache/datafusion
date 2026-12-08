@@ -170,7 +170,7 @@ The trait already required `'static`, which `Any` implies, so existing
 implementations need no changes. `ParquetSource::parquet_file_reader_factory`
 returns the trait object to downcast.
 
-### `PruningPredicate` has a statistics target type
+### `PruningPredicate` has a statistics key type
 
 `PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
 type parameter with a default, and the new trait `PruningStatisticsSource` has

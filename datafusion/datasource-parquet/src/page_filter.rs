@@ -12,7 +12,7 @@ use crate::metadata::has_untrusted_min_max_order;
 use crate::pruning::{
     ParquetPruningPredicate, build_inverted_predicate, parquet_predicate_builder,
 };
-use crate::statistics_expr::ParquetStatisticsTarget;
+use crate::statistics_expr::ParquetStatisticsKey;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
@@ -180,7 +180,7 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
                 continue;
             }
 
-            if pp.required_columns().single_target().is_none() {
+            if pp.required_columns().single_key().is_none() {
                 debug!("Ignoring multi-column page pruning predicate: {predicate}");
                 all_predicates_supported = false;
                 continue;
@@ -356,7 +356,7 @@ impl PagePruningAccessPlanFilter {
         self.predicates
             .iter()
             .filter_map(|predicate| {
-                Some(predicate.required_columns().single_target()?.leaf())
+                Some(predicate.required_columns().single_key()?.leaf())
             })
             .collect()
     }
@@ -377,7 +377,7 @@ fn inverted_predicates(
                 build_inverted_predicate(predicate, arrow_schema, parquet_schema)?;
             inverted
                 .required_columns()
-                .single_target()
+                .single_key()
                 .is_some()
                 .then_some(inverted)
         })
@@ -702,16 +702,16 @@ impl<'a> PagePruner<'a> {
         #[cfg(test)]
         tests::PAGE_PREDICATE_CALLS.set(tests::PAGE_PREDICATE_CALLS.get() + 1);
 
-        let target = predicate.required_columns().single_target()?;
-        let Some(converter) = target.statistics_converter(self.parquet_schema) else {
-            debug!("Could not create statistics converter for {target:?}");
+        let key = predicate.required_columns().single_key()?;
+        let Some(converter) = key.statistics_converter(self.parquet_schema) else {
+            debug!("Could not create statistics converter for {key:?}");
             return None;
         };
 
         prune_pages_in_one_row_group(
             row_group_index,
             predicate,
-            target,
+            key,
             converter,
             self.parquet_metadata,
             self.file_metrics,
@@ -730,7 +730,7 @@ impl<'a> PagePruner<'a> {
 fn prune_pages_in_one_row_group(
     row_group_index: usize,
     pruning_predicate: &ParquetPruningPredicate,
-    target: &ParquetStatisticsTarget,
+    key: &ParquetStatisticsKey,
     converter: StatisticsConverter<'_>,
     parquet_metadata: &ParquetMetaData,
     metrics: &ParquetFileMetrics,
@@ -738,7 +738,7 @@ fn prune_pages_in_one_row_group(
     let pruning_stats = PagesPruningStatistics::try_new(
         row_group_index,
         converter,
-        target,
+        key,
         parquet_metadata,
     )?;
 
@@ -803,10 +803,10 @@ struct PagesPruningStatistics<'a> {
     page_index: &'a dyn PageIndexProvider,
     page_offsets: &'a Vec<PageLocation>,
     trusted_min_max: bool,
-    /// The target of the leaf column whose pages these statistics describe.
+    /// The key of the leaf column whose pages these statistics describe.
     /// The pages of another leaf column have other row boundaries, so these
-    /// statistics answer for this target only.
-    target: &'a ParquetStatisticsTarget,
+    /// statistics answer for this key only.
+    key: &'a ParquetStatisticsKey,
 }
 
 impl<'a> PagesPruningStatistics<'a> {
@@ -818,7 +818,7 @@ impl<'a> PagesPruningStatistics<'a> {
     fn try_new(
         row_group_index: usize,
         converter: StatisticsConverter<'a>,
-        target: &'a ParquetStatisticsTarget,
+        key: &'a ParquetStatisticsKey,
         parquet_metadata: &'a ParquetMetaData,
     ) -> Option<Self> {
         let Some(parquet_column_index) = converter.parquet_column_index() else {
@@ -859,7 +859,7 @@ impl<'a> PagesPruningStatistics<'a> {
             page_index,
             page_offsets,
             trusted_min_max,
-            target,
+            key,
         })
     }
 
@@ -884,9 +884,9 @@ impl<'a> PagesPruningStatistics<'a> {
         Some(vec)
     }
 }
-impl PruningStatisticsSource<ParquetStatisticsTarget> for PagesPruningStatistics<'_> {
-    fn min_values(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        if !self.trusted_min_max || target != self.target {
+impl PruningStatisticsSource<ParquetStatisticsKey> for PagesPruningStatistics<'_> {
+    fn min_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        if !self.trusted_min_max || key != self.key {
             return None;
         }
         match self
@@ -901,8 +901,8 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for PagesPruningStatistics
         }
     }
 
-    fn max_values(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        if !self.trusted_min_max || target != self.target {
+    fn max_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        if !self.trusted_min_max || key != self.key {
             return None;
         }
         match self
@@ -921,8 +921,8 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for PagesPruningStatistics
         self.page_offsets.len()
     }
 
-    fn null_counts(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        if target != self.target {
+    fn null_counts(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        if key != self.key {
             return None;
         }
         match self
@@ -953,7 +953,7 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for PagesPruningStatistics
 
     fn contained(
         &self,
-        _target: &ParquetStatisticsTarget,
+        _key: &ParquetStatisticsKey,
         _values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
         None

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::statistics_expr::ParquetStatisticsTarget;
+use crate::statistics_expr::ParquetStatisticsKey;
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
@@ -274,12 +274,12 @@ impl PruningStatistics for BloomFilterStatistics {
     }
 }
 
-impl PruningStatisticsSource<ParquetStatisticsTarget> for BloomFilterStatistics {
-    fn min_values(&self, _target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
+impl PruningStatisticsSource<ParquetStatisticsKey> for BloomFilterStatistics {
+    fn min_values(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         None
     }
 
-    fn max_values(&self, _target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
+    fn max_values(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         None
     }
 
@@ -287,7 +287,7 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for BloomFilterStatistics 
         1
     }
 
-    fn null_counts(&self, _target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
+    fn null_counts(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         None
     }
 
@@ -297,10 +297,10 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for BloomFilterStatistics 
 
     fn contained(
         &self,
-        target: &ParquetStatisticsTarget,
+        key: &ParquetStatisticsKey,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
-        let leaf_bloom_filter = self.leaf_sbbf.get(&target.leaf())?;
+        let leaf_bloom_filter = self.leaf_sbbf.get(&key.leaf())?;
         Some(leaf_bloom_filter.contained(values))
     }
 }

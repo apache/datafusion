@@ -6,14 +6,14 @@
 
 use std::sync::Arc;
 
-use crate::statistics_expr::{ParquetStatisticsResolver, ParquetStatisticsTarget};
+use crate::statistics_expr::{ParquetStatisticsKey, ParquetStatisticsResolver};
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::schema::types::SchemaDescriptor;
 
 /// A pruning predicate that reads the statistics of the leaf columns of one
 /// Parquet file (see [`crate::statistics_expr`]).
-pub(crate) type ParquetPruningPredicate = PruningPredicate<ParquetStatisticsTarget>;
+pub(crate) type ParquetPruningPredicate = PruningPredicate<ParquetStatisticsKey>;
 
 /// Returns a builder for the predicates of the Parquet file with these
 /// schemas. The predicates read the statistics of leaf columns, so they also
@@ -29,7 +29,7 @@ pub(crate) fn parquet_predicate_builder<'a>(
 
 /// Builds the predicate of `predicate` again, for the file with these schemas.
 ///
-/// A predicate with column targets is not bound to a file. The public entry
+/// A predicate with column keys is not bound to a file. The public entry
 /// points of this crate take such a predicate, and call this function one
 /// time for each file. The result also reads the statistics of struct fields.
 pub(crate) fn bind_to_file(

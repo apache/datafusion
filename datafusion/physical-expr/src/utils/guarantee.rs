@@ -68,8 +68,8 @@ use std::sync::Arc;
 /// A guarantee can also be about another expression, for example the struct
 /// field `s.a`. [`LiteralGuarantee::analyze_with`] takes a `resolve` function
 /// that decides which expressions can have a guarantee. `resolve` returns a
-/// value of type `T` for each such expression, and the guarantee stores that
-/// value in [`Self::column`]. The caller chooses `T` so that it can find the
+/// value of type `K` for each such expression, and the guarantee stores that
+/// value in [`Self::column`]. The caller chooses `K` so that it can find the
 /// data to check the guarantee against. For example, the Parquet reader uses
 /// the index of the leaf column that holds the values of the expression.
 ///
@@ -99,11 +99,11 @@ use std::sync::Arc;
 /// assert!(guarantees[0].literals.contains(&ScalarValue::from(5i32)));
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct LiteralGuarantee<T = Column> {
+pub struct LiteralGuarantee<K = Column> {
     /// What the guarantee is about. This is a [`Column`], or the value that
     /// the `resolve` function of [`LiteralGuarantee::analyze_with`] returned
     /// for the expression.
-    pub column: T,
+    pub column: K,
     pub guarantee: Guarantee,
     pub literals: HashSet<ScalarValue>,
 }
@@ -120,13 +120,13 @@ pub enum Guarantee {
     NotIn,
 }
 
-impl<T: Clone> LiteralGuarantee<T> {
+impl<K: Clone> LiteralGuarantee<K> {
     /// Create a new instance of the guarantee if the provided operator is
     /// supported. Returns None otherwise. See [`LiteralGuarantee::analyze`]
     /// to create these structures from an predicate (boolean expression).
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn new<'a>(
-        column: T,
+        column: K,
         guarantee: Guarantee,
         literals: impl IntoIterator<Item = &'a ScalarValue>,
     ) -> Self {
@@ -156,9 +156,9 @@ impl<T: Clone> LiteralGuarantee<T> {
     ///    guarantee. The guarantee stores the value in [`Self::column`].
     pub fn analyze_with(
         expr: &Arc<dyn PhysicalExpr>,
-        resolve: impl Fn(&Arc<dyn PhysicalExpr>) -> Option<T>,
+        resolve: impl Fn(&Arc<dyn PhysicalExpr>) -> Option<K>,
     ) -> Vec<Self> {
-        let resolve: Resolve<T> = &resolve;
+        let resolve: Resolve<K> = &resolve;
         // split conjunction: <expr> AND <expr> AND ...
         split_conjunction(expr)
             .into_iter()
@@ -172,7 +172,7 @@ impl<T: Clone> LiteralGuarantee<T> {
                     if let Some(inlist) = ColInList::try_new(inlist, resolve) {
                         builder.aggregate_multi_conjunct(
                             inlist.expr,
-                            inlist.target,
+                            inlist.key,
                             inlist.guarantee,
                             inlist.list.iter().map(|lit| lit.value()),
                         )
@@ -182,7 +182,7 @@ impl<T: Clone> LiteralGuarantee<T> {
                         projected.into_iter().fold(builder, |builder, projected| {
                             builder.aggregate_multi_conjunct(
                                 projected.expr,
-                                projected.target,
+                                projected.key,
                                 Guarantee::In,
                                 &projected.values,
                             )
@@ -235,7 +235,7 @@ impl<T: Clone> LiteralGuarantee<T> {
                     {
                         builder.aggregate_multi_conjunct(
                             first_term.unwrap().expr,
-                            first_term.unwrap().target.clone(),
+                            first_term.unwrap().key.clone(),
                             Guarantee::In,
                             terms.iter().map(|term| term.lit.value()),
                         )
@@ -246,7 +246,7 @@ impl<T: Clone> LiteralGuarantee<T> {
                         // we can infer a guarantee for the column
                         // e.g. (a = 1 AND b = 2) OR (a = 2 AND b = 3) is `a IN (1, 2) AND b IN (2, 3)`
                         // otherwise, we can't infer a guarantee
-                        let termsets: Vec<Vec<ColOpLitOrInList<T>>> = disjunctions
+                        let termsets: Vec<Vec<ColOpLitOrInList<K>>> = disjunctions
                             .iter()
                             .map(|expr| {
                                 split_conjunction(expr)
@@ -272,7 +272,7 @@ impl<T: Clone> LiteralGuarantee<T> {
 
                         // Build guarantees for common columns
                         let mut builder = builder;
-                        for (col, target) in common_cols {
+                        for (col, key) in common_cols {
                             let literals: Vec<_> = termsets
                                 .iter()
                                 .filter_map(|terms| {
@@ -287,7 +287,7 @@ impl<T: Clone> LiteralGuarantee<T> {
 
                             builder = builder.aggregate_multi_conjunct(
                                 col,
-                                target,
+                                key,
                                 Guarantee::In,
                                 literals,
                             );
@@ -301,8 +301,8 @@ impl<T: Clone> LiteralGuarantee<T> {
     }
 }
 
-/// Returns the target of an expression that can have a guarantee.
-type Resolve<'a, T> = &'a dyn Fn(&Arc<dyn PhysicalExpr>) -> Option<T>;
+/// Returns the key of an expression that can have a guarantee.
+type Resolve<'a, K> = &'a dyn Fn(&Arc<dyn PhysicalExpr>) -> Option<K>;
 
 impl LiteralGuarantee {
     /// Return a list of [`LiteralGuarantee`]s that must be satisfied for `expr`
@@ -327,7 +327,7 @@ impl LiteralGuarantee {
     }
 }
 
-impl<T: Display> Display for LiteralGuarantee<T> {
+impl<K: Display> Display for LiteralGuarantee<K> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut sorted_literals: Vec<_> =
             self.literals.iter().map(|lit| lit.to_string()).collect();
@@ -346,18 +346,18 @@ impl<T: Display> Display for LiteralGuarantee<T> {
 /// Combines conjuncts (aka terms `AND`ed together) into [`LiteralGuarantee`]s,
 /// preserving insert order
 #[derive(Debug)]
-struct GuaranteeBuilder<'a, T> {
+struct GuaranteeBuilder<'a, K> {
     /// List of guarantees that have been created so far
     /// if we have determined a subsequent conjunct invalidates a guarantee
     /// e.g. `a = foo AND a = bar` then the relevant guarantee will be None
-    guarantees: Vec<Option<LiteralGuarantee<T>>>,
+    guarantees: Vec<Option<LiteralGuarantee<K>>>,
 
     /// Key is the (expression that the guarantee is about, guarantee type)
     /// Value is the index into `guarantees`
     map: HashMap<(&'a Arc<dyn PhysicalExpr>, Guarantee), usize>,
 }
 
-impl<'a, T: Clone> GuaranteeBuilder<'a, T> {
+impl<'a, K: Clone> GuaranteeBuilder<'a, K> {
     fn new() -> Self {
         Self {
             guarantees: vec![],
@@ -371,10 +371,10 @@ impl<'a, T: Clone> GuaranteeBuilder<'a, T> {
     /// # Examples
     /// * `AND (a = 1)`: `a` is guaranteed to be 1
     /// * `AND (a != 1)`: a is guaranteed to not be 1
-    fn aggregate_conjunct(self, col_op_lit: &ColOpLit<'a, T>) -> Self {
+    fn aggregate_conjunct(self, col_op_lit: &ColOpLit<'a, K>) -> Self {
         self.aggregate_multi_conjunct(
             col_op_lit.expr,
-            col_op_lit.target.clone(),
+            col_op_lit.key.clone(),
             col_op_lit.guarantee,
             [col_op_lit.lit.value()],
         )
@@ -393,12 +393,12 @@ impl<'a, T: Clone> GuaranteeBuilder<'a, T> {
     fn aggregate_multi_conjunct<'b>(
         mut self,
         col: &'a Arc<dyn PhysicalExpr>,
-        target: T,
+        key: K,
         guarantee: Guarantee,
         new_values: impl IntoIterator<Item = &'b ScalarValue>,
     ) -> Self {
-        let key = (col, guarantee);
-        if let Some(index) = self.map.get(&key) {
+        let map_key = (col, guarantee);
+        if let Some(index) = self.map.get(&map_key) {
             // already have a guarantee for this column
             let entry = &mut self.guarantees[*index];
 
@@ -442,37 +442,37 @@ impl<'a, T: Clone> GuaranteeBuilder<'a, T> {
             // This is a new guarantee
             let new_values: HashSet<_> = new_values.into_iter().collect();
 
-            let guarantee = LiteralGuarantee::new(target, guarantee, new_values);
+            let guarantee = LiteralGuarantee::new(key, guarantee, new_values);
             // add it to the list of guarantees
             self.guarantees.push(Some(guarantee));
-            self.map.insert(key, self.guarantees.len() - 1);
+            self.map.insert(map_key, self.guarantees.len() - 1);
         }
 
         self
     }
 
     /// Return all guarantees that have been created so far
-    fn build(self) -> Vec<LiteralGuarantee<T>> {
+    fn build(self) -> Vec<LiteralGuarantee<K>> {
         // filter out any guarantees that have been invalidated
         self.guarantees.into_iter().flatten().collect()
     }
 }
 
 /// The guarantee that a struct `IN` list gives for one field of the struct.
-struct ProjectedInList<'a, T> {
+struct ProjectedInList<'a, K> {
     /// The expression that the guarantee is about.
     expr: &'a Arc<dyn PhysicalExpr>,
     /// What `resolve` returned for `expr`.
-    target: T,
+    key: K,
     /// The values that `expr` must be one of.
     values: Vec<ScalarValue>,
 }
 
 /// Project necessary per-column guarantees; the original predicate retains tuple correlation.
-fn project_struct_in_list<'a, T>(
+fn project_struct_in_list<'a, K>(
     inlist: &'a crate::expressions::InListExpr,
-    resolve: Resolve<T>,
-) -> Option<Vec<ProjectedInList<'a, T>>> {
+    resolve: Resolve<K>,
+) -> Option<Vec<ProjectedInList<'a, K>>> {
     if inlist.negated() || inlist.is_empty() {
         return None;
     }
@@ -510,7 +510,7 @@ fn project_struct_in_list<'a, T>(
     let mut projected = Vec::new();
     for (accessor_args, source_index) in mapping.fields {
         let column = expr.args().get(source_index)?;
-        let target = resolve(column)?;
+        let key = resolve(column)?;
         let mut args: Vec<Arc<dyn PhysicalExpr>> =
             vec![Arc::new(crate::expressions::Column::new("tuple", 0))];
         args.extend(accessor_args.into_iter().map(crate::expressions::lit));
@@ -542,7 +542,7 @@ fn project_struct_in_list<'a, T>(
         if !values.is_empty() {
             projected.push(ProjectedInList {
                 expr: column,
-                target,
+                key,
                 values,
             });
         }
@@ -551,23 +551,23 @@ fn project_struct_in_list<'a, T>(
 }
 
 /// Represents a single `col [not]in literal` expression
-struct ColOpLit<'a, T> {
+struct ColOpLit<'a, K> {
     /// The expression that `resolve` accepted. It is a column only if
     /// `resolve` accepts only columns.
     expr: &'a Arc<dyn PhysicalExpr>,
-    target: T,
+    key: K,
     guarantee: Guarantee,
     lit: &'a crate::expressions::Literal,
 }
 
-impl<'a, T> ColOpLit<'a, T> {
+impl<'a, K> ColOpLit<'a, K> {
     /// Returns Some(ColOpLit) if the expression is either:
     /// 1. `col <op> literal`
     /// 2. `literal <op> col`
     /// 3. operator is `=` or `!=`
     ///
     /// Returns None otherwise
-    fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<T>) -> Option<Self> {
+    fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
         let binary_expr = expr.downcast_ref::<crate::expressions::BinaryExpr>()?;
 
         let (left, op, right) =
@@ -585,7 +585,7 @@ impl<'a, T> ColOpLit<'a, T> {
         };
         Some(Self {
             expr: operand,
-            target: resolve(operand)?,
+            key: resolve(operand)?,
             guarantee,
             lit,
         })
@@ -593,16 +593,16 @@ impl<'a, T> ColOpLit<'a, T> {
 }
 
 /// Represents a single `col [not]in literal` expression
-struct ColInList<'a, T> {
+struct ColInList<'a, K> {
     /// The expression that `resolve` accepted. It is a column only if
     /// `resolve` accepts only columns.
     expr: &'a Arc<dyn PhysicalExpr>,
-    target: T,
+    key: K,
     guarantee: Guarantee,
     list: Vec<&'a crate::expressions::Literal>,
 }
 
-impl<'a, T> ColInList<'a, T> {
+impl<'a, K> ColInList<'a, K> {
     /// Returns Some(ColInList) if the expression is either:
     /// 1. `col <op> (literal1, literal2, ...)`
     /// 3. operator is `in` or `not in`
@@ -610,10 +610,10 @@ impl<'a, T> ColInList<'a, T> {
     /// Returns None otherwise
     fn try_new(
         inlist: &'a crate::expressions::InListExpr,
-        resolve: Resolve<T>,
+        resolve: Resolve<K>,
     ) -> Option<Self> {
         let expr = inlist.expr();
-        let target = resolve(expr)?;
+        let key = resolve(expr)?;
 
         let literals = inlist
             .list()
@@ -629,7 +629,7 @@ impl<'a, T> ColInList<'a, T> {
 
         Some(Self {
             expr,
-            target,
+            key,
             guarantee,
             list: literals,
         })
@@ -637,13 +637,13 @@ impl<'a, T> ColInList<'a, T> {
 }
 
 /// Represents a single `col [not]in literal` expression or a single `col <op> literal` expression
-enum ColOpLitOrInList<'a, T> {
-    ColOpLit(ColOpLit<'a, T>),
-    ColInList(ColInList<'a, T>),
+enum ColOpLitOrInList<'a, K> {
+    ColOpLit(ColOpLit<'a, K>),
+    ColInList(ColInList<'a, K>),
 }
 
-impl<'a, T> ColOpLitOrInList<'a, T> {
-    fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<T>) -> Option<Self> {
+impl<'a, K> ColOpLitOrInList<'a, K> {
+    fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
         match expr.downcast_ref::<crate::expressions::InListExpr>() {
             Some(inlist) => Some(Self::ColInList(ColInList::try_new(inlist, resolve)?)),
             None => ColOpLit::try_new(expr, resolve).map(Self::ColOpLit),
@@ -664,10 +664,10 @@ impl<'a, T> ColOpLitOrInList<'a, T> {
         }
     }
 
-    fn target(&self) -> &T {
+    fn key(&self) -> &K {
         match self {
-            Self::ColOpLit(col_op_lit) => &col_op_lit.target,
-            Self::ColInList(col_in_list) => &col_in_list.target,
+            Self::ColOpLit(col_op_lit) => &col_op_lit.key,
+            Self::ColInList(col_in_list) => &col_in_list.key,
         }
     }
 
@@ -679,10 +679,10 @@ impl<'a, T> ColOpLitOrInList<'a, T> {
     }
 }
 
-/// Find columns that appear in all termsets, and their targets
-fn find_common_columns<'a, T: Clone>(
-    termsets: &[Vec<ColOpLitOrInList<'a, T>>],
-) -> Vec<(&'a Arc<dyn PhysicalExpr>, T)> {
+/// Find columns that appear in all termsets, and their keys
+fn find_common_columns<'a, K: Clone>(
+    termsets: &[Vec<ColOpLitOrInList<'a, K>>],
+) -> Vec<(&'a Arc<dyn PhysicalExpr>, K)> {
     if termsets.is_empty() {
         return Vec::new();
     }
@@ -712,7 +712,7 @@ fn find_common_columns<'a, T: Clone>(
     termsets[0]
         .iter()
         .filter(|term| common_cols.contains(term.expr()))
-        .map(|term| (term.expr(), term.target().clone()))
+        .map(|term| (term.expr(), term.key().clone()))
         .collect()
 }
 
@@ -736,9 +736,9 @@ mod test {
     }
 
     #[test]
-    fn test_expr_target() {
+    fn test_expr_key() {
         let schema = schema();
-        // `-b` is the target, and `b` is not
+        // `-b` is the key, and `b` is not
         let analyze = |expr: Expr| {
             let expr = logical2physical(&expr, &schema);
             LiteralGuarantee::analyze_with(&expr, |expr| {

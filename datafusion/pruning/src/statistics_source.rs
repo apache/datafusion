@@ -13,15 +13,15 @@ use datafusion_physical_expr::expressions as phys_expr;
 use datafusion_physical_plan::PhysicalExpr;
 
 /// Decides which expressions of a predicate have statistics, and names the
-/// statistics of each one with a target.
+/// statistics of each one with a key.
 ///
 /// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) calls
 /// [`Self::resolve`] while it builds a
 /// [`PruningPredicate`](crate::PruningPredicate). The predicate stores each
-/// target, and passes it back to the [`PruningStatisticsSource`] when it
+/// key, and passes it back to the [`PruningStatisticsSource`] when it
 /// prunes. So the source does not inspect expressions.
 ///
-/// | Resolver           | Target     | Expressions with statistics |
+/// | Resolver           | Key     | Expressions with statistics |
 /// |--------------------|------------|-----------------------------|
 /// | [`ColumnResolver`] | [`Column`] | Columns                     |
 /// | Your own           | Your own   | What `resolve` accepts      |
@@ -31,12 +31,12 @@ use datafusion_physical_plan::PhysicalExpr;
 /// predicate does not look inside it.
 ///
 /// A resolver decides for columns too. The predicate cannot use a comparison
-/// that reads a column without a target.
+/// that reads a column without a key.
 pub trait StatisticsResolver {
     /// Names the statistics of one expression.
-    type Target: Clone + Debug;
+    type Key: Clone + Debug;
 
-    /// Returns the target of `expr` if the statistics source has statistics
+    /// Returns the key of `expr` if the statistics source has statistics
     /// for the values of `expr`.
     ///
     /// The statistics must describe exactly the values of `expr`. The
@@ -44,14 +44,14 @@ pub trait StatisticsResolver {
     ///
     /// The builder calls this for many nodes of the predicate, so it must be
     /// cheap to reject an expression. The source may still return `None` for
-    /// a target, and then nothing is pruned for it.
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Target>;
+    /// a key, and then nothing is pruned for it.
+    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key>;
 }
 
 impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
-    type Target = R::Target;
+    type Key = R::Key;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Target> {
+    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
         (**self).resolve(expr)
     }
 }
@@ -59,13 +59,13 @@ impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
 /// The default [`StatisticsResolver`]: every column has statistics, and no
 /// other expression has.
 ///
-/// The target is the [`Column`] that [`PruningStatistics`] takes. It holds
+/// The key is the [`Column`] that [`PruningStatistics`] takes. It holds
 /// the name of the column, and no relation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnResolver;
 
 impl StatisticsResolver for ColumnResolver {
-    type Target = Column;
+    type Key = Column;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
         expr.downcast_ref::<phys_expr::Column>()
@@ -74,57 +74,53 @@ impl StatisticsResolver for ColumnResolver {
 }
 
 /// Statistics for a set of containers (such as files, row groups or pages),
-/// read by target.
+/// read by key.
 ///
-/// A target names the statistics of one expression of a predicate. A
-/// [`StatisticsResolver`] creates the targets.
+/// A key names the statistics of one expression of a predicate. A
+/// [`StatisticsResolver`] creates the keys.
 ///
-/// This is the target based form of [`PruningStatistics`]. Every type that
+/// This is the key based form of [`PruningStatistics`]. Every type that
 /// implements [`PruningStatistics`] also implements this trait for the
-/// [`Column`] target, which is the default. Implement this trait for another
-/// target to provide statistics for expressions other than columns. One type
+/// [`Column`] key, which is the default. Implement this trait for another
+/// key to provide statistics for expressions other than columns. One type
 /// can implement both.
 ///
 /// The project plans to make this trait the only one, and to deprecate
 /// [`PruningStatistics`] after a long notice period. The methods for the
-/// [`Column`] target have the signatures of the [`PruningStatistics`]
+/// [`Column`] key have the signatures of the [`PruningStatistics`]
 /// methods, so a new statistics source can implement this trait directly.
-pub trait PruningStatisticsSource<T = Column> {
-    /// Returns the minimum values of `target`, if known.
+pub trait PruningStatisticsSource<K = Column> {
+    /// Returns the minimum values of `key`, if known.
     ///
     /// The requirements on the values are those of
     /// [`PruningStatistics::min_values`].
-    fn min_values(&self, target: &T) -> Option<ArrayRef>;
+    fn min_values(&self, key: &K) -> Option<ArrayRef>;
 
-    /// Returns the maximum values of `target`, if known.
+    /// Returns the maximum values of `key`, if known.
     ///
     /// The requirements on the values are those of
     /// [`PruningStatistics::max_values`].
-    fn max_values(&self, target: &T) -> Option<ArrayRef>;
+    fn max_values(&self, key: &K) -> Option<ArrayRef>;
 
     /// Returns the number of containers that these statistics describe.
     ///
     /// Every returned array must have this length.
     fn num_containers(&self) -> usize;
 
-    /// Returns the number of rows for which `target` is null, as a
+    /// Returns the number of rows for which `key` is null, as a
     /// [`UInt64Array`](arrow::array::UInt64Array), if known.
-    fn null_counts(&self, target: &T) -> Option<ArrayRef>;
+    fn null_counts(&self, key: &K) -> Option<ArrayRef>;
 
     /// Returns the number of rows in each container, as a
     /// [`UInt64Array`](arrow::array::UInt64Array), if known.
     fn row_counts(&self) -> Option<ArrayRef>;
 
-    /// Returns what is known about whether the values of `target` are in
+    /// Returns what is known about whether the values of `key` are in
     /// `values`.
     ///
     /// The meaning of the result is that of [`PruningStatistics::contained`].
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
-    fn contained(
-        &self,
-        target: &T,
-        values: &HashSet<ScalarValue>,
-    ) -> Option<BooleanArray>;
+    fn contained(&self, key: &K, values: &HashSet<ScalarValue>) -> Option<BooleanArray>;
 }
 
 impl<S: PruningStatistics + ?Sized> PruningStatisticsSource<Column> for S {
@@ -211,7 +207,7 @@ mod tests {
         Arc::new(phys_expr::BinaryExpr::new(left, op, right))
     }
 
-    /// The target of a sum, such as `a + b`.
+    /// The key of a sum, such as `a + b`.
     #[derive(Debug, Clone, PartialEq)]
     struct Sum;
 
@@ -219,7 +215,7 @@ mod tests {
     struct SumResolver;
 
     impl StatisticsResolver for SumResolver {
-        type Target = Sum;
+        type Key = Sum;
 
         fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Sum> {
             expr.downcast_ref::<phys_expr::BinaryExpr>()
@@ -262,7 +258,7 @@ mod tests {
         }
     }
 
-    /// The same type is also a source for the column target.
+    /// The same type is also a source for the column key.
     impl PruningStatistics for SumStats {
         fn min_values(&self, column: &Column) -> Option<ArrayRef> {
             PruningStatistics::min_values(&ColumnStats, column)
@@ -331,7 +327,7 @@ mod tests {
         assert_eq!(predicate.prune(&SumStats).unwrap(), [false, false]);
         let required = predicate.required_columns();
         assert!(required.exprs().all(|expr| expr == &sum()));
-        assert_eq!(required.targets().collect::<Vec<_>>(), [&Sum; 3]);
+        assert_eq!(required.keys().collect::<Vec<_>>(), [&Sum; 3]);
         assert!(required.single_column().is_none());
 
         // By default only columns have statistics, and `a + b` is not one.
@@ -353,7 +349,7 @@ mod tests {
             "a@0 + b@1_null_count@1 != row_count@2 AND a@0 + b@1_min@0 <= 5 OR a@0 + b@1_null_count@1 > 0"
         );
         assert_eq!(
-            inverse.required_columns().targets().collect::<Vec<_>>(),
+            inverse.required_columns().keys().collect::<Vec<_>>(),
             [&Sum; 3]
         );
     }
@@ -433,8 +429,8 @@ mod tests {
     }
 
     #[test]
-    fn column_without_a_target_is_not_prunable() {
-        // `SumResolver` gives no target to `c`. So `c` has no statistics, and
+    fn column_without_a_key_is_not_prunable() {
+        // `SumResolver` gives no key to `c`. So `c` has no statistics, and
         // it is not a constant either.
         for expr in [
             binary(col("c", 2), Operator::Gt, lit(5)),
@@ -450,7 +446,7 @@ mod tests {
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue as a set key, as in the trait
     fn blanket_impl_forwards_columns() {
         let stats: &dyn PruningStatistics = &ColumnStats;
-        // The target holds the name of the column only
+        // The key holds the name of the column only
         let a = ColumnResolver.resolve(&col("a", 7)).unwrap();
         assert_eq!(a, Column::from_name("a"));
         let values = HashSet::from([ScalarValue::from(1)]);
@@ -477,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn one_source_serves_two_targets() {
+    fn one_source_serves_two_keys() {
         // `a > 7` reads the column statistics of `SumStats`.
         let columns = column_predicate(binary(col("a", 0), Operator::Gt, lit(7)));
         assert_eq!(columns.prune(&SumStats).unwrap(), [false, true]);
@@ -493,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn literal_guarantee_passes_the_column_target() {
+    fn literal_guarantee_passes_the_column_key() {
         // The bounds keep the first container for `a = 3`. `contained` rules
         // out the second container.
         let predicate = column_predicate(binary(col("a", 1), Operator::Eq, lit(3)));
@@ -506,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn single_target_requires_one_target() {
+    fn single_key_requires_one_key() {
         let cmp = |name: &str, idx, op| binary(col(name, idx), op, lit(1));
         let one = binary(
             cmp("a", 1, Operator::Gt),
@@ -514,7 +510,7 @@ mod tests {
             cmp("a", 1, Operator::Lt),
         );
         assert_eq!(
-            column_predicate(one).required_columns().single_target(),
+            column_predicate(one).required_columns().single_key(),
             Some(&Column::from_name("a"))
         );
 
@@ -523,14 +519,11 @@ mod tests {
             Operator::And,
             cmp("b", 2, Operator::Lt),
         );
-        assert_eq!(
-            column_predicate(two).required_columns().single_target(),
-            None
-        );
+        assert_eq!(column_predicate(two).required_columns().single_key(), None);
 
         // A predicate that reads no statistics.
         assert_eq!(
-            column_predicate(lit(1)).required_columns().single_target(),
+            column_predicate(lit(1)).required_columns().single_key(),
             None
         );
     }

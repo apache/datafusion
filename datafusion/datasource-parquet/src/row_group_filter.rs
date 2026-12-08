@@ -12,7 +12,7 @@ use crate::metadata::{
     missing_null_counts_are_zero,
 };
 use crate::pruning::{ParquetPruningPredicate, bind_to_file, build_inverted_predicate};
-use crate::statistics_expr::ParquetStatisticsTarget;
+use crate::statistics_expr::ParquetStatisticsKey;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
 use arrow::datatypes::Schema;
@@ -576,7 +576,7 @@ impl RowGroupAccessPlanFilter {
 }
 
 /// Wraps a slice of [`RowGroupMetaData`] in a way that implements
-/// [`PruningStatisticsSource`] for [`ParquetStatisticsTarget`].
+/// [`PruningStatisticsSource`] for [`ParquetStatisticsKey`].
 ///
 /// Visible to sibling modules so runtime row-group pruners (e.g. the dynamic
 /// TopK pruner in `push_decoder.rs`) can reuse this adapter without
@@ -599,9 +599,9 @@ impl RowGroupPruningStatistics<'_> {
 
     fn statistics_converter<'t>(
         &'t self,
-        target: &'t ParquetStatisticsTarget,
+        key: &'t ParquetStatisticsKey,
     ) -> Option<StatisticsConverter<'t>> {
-        let converter = target.statistics_converter(self.parquet_schema)?;
+        let converter = key.statistics_converter(self.parquet_schema)?;
         // Unless the writer omits zero counts, a missing count cannot rule out nulls:
         // when pruning groups or when proving that every row matches the predicate.
         Some(converter.with_missing_null_counts_as_zero(self.missing_null_counts_as_zero))
@@ -609,9 +609,9 @@ impl RowGroupPruningStatistics<'_> {
 
     fn min_max_statistics_converter<'t>(
         &'t self,
-        target: &'t ParquetStatisticsTarget,
+        key: &'t ParquetStatisticsKey,
     ) -> Option<StatisticsConverter<'t>> {
-        let converter = self.statistics_converter(target)?;
+        let converter = self.statistics_converter(key)?;
         let parquet_index = converter.parquet_column_index();
         if parquet_index.is_some_and(|index| {
             has_untrusted_min_max_order(self.parquet_schema, self.column_orders, index)
@@ -642,15 +642,15 @@ impl RowGroupPruningStatistics<'_> {
     }
 }
 
-impl PruningStatisticsSource<ParquetStatisticsTarget> for RowGroupPruningStatistics<'_> {
-    fn min_values(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        let converter = self.min_max_statistics_converter(target)?;
+impl PruningStatisticsSource<ParquetStatisticsKey> for RowGroupPruningStatistics<'_> {
+    fn min_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        let converter = self.min_max_statistics_converter(key)?;
         let values = converter.row_group_mins(self.metadata_iter()).ok()?;
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
 
-    fn max_values(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        let converter = self.min_max_statistics_converter(target)?;
+    fn max_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        let converter = self.min_max_statistics_converter(key)?;
         let values = converter.row_group_maxes(self.metadata_iter()).ok()?;
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
@@ -659,8 +659,8 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for RowGroupPruningStatist
         self.row_group_metadatas.len()
     }
 
-    fn null_counts(&self, target: &ParquetStatisticsTarget) -> Option<ArrayRef> {
-        self.statistics_converter(target)?
+    fn null_counts(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        self.statistics_converter(key)?
             .row_group_null_counts(self.metadata_iter())
             .ok()
             .map(|counts| Arc::new(counts) as ArrayRef)
@@ -677,7 +677,7 @@ impl PruningStatisticsSource<ParquetStatisticsTarget> for RowGroupPruningStatist
 
     fn contained(
         &self,
-        _target: &ParquetStatisticsTarget,
+        _key: &ParquetStatisticsKey,
         _values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
         None
@@ -1848,7 +1848,7 @@ mod tests {
         expected.assert(&row_groups);
     }
 
-    /// The public entry points take a predicate with column targets. They
+    /// The public entry points take a predicate with column keys. They
     /// bind it to the file, so it reads the statistics of struct fields too.
     #[test]
     fn prune_by_statistics_binds_the_predicate_to_the_file() {
@@ -1884,7 +1884,7 @@ mod tests {
             .with_file_schema(Arc::clone(&schema))
             .try_build(expr)
             .unwrap();
-        // With column targets, the predicate reads no statistics.
+        // With column keys, the predicate reads no statistics.
         assert!(predicate.always_true());
 
         let metrics = ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());

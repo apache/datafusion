@@ -1530,8 +1530,8 @@ impl RowGroupsPrunedParquetOpen {
                 reader_metadata,
             );
 
-            // The leaf column of each target with a literal guarantee.
-            // Targets that read the same leaf share its Bloom filter.
+            // The leaf column of each key with a literal guarantee.
+            // Keys that read the same leaf share its Bloom filter.
             let parquet_schema = builder.parquet_schema();
             let mut bloom_filter_leaves = vec![];
             for guarantee in predicate.literal_guarantees() {
@@ -2124,7 +2124,7 @@ pub(crate) fn build_pruning_predicates<R: StatisticsResolver>(
     resolver: R,
     predicate_creation_errors: &Count,
     max_in_list_size: usize,
-) -> Option<Arc<PruningPredicate<R::Target>>> {
+) -> Option<Arc<PruningPredicate<R::Key>>> {
     let predicate = predicate.as_ref()?;
     PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(file_schema))

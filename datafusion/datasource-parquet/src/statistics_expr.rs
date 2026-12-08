@@ -19,16 +19,16 @@
 //!
 //! Two resolvers inspect an expression. No other code does.
 //!
-//! | Resolver                      | Used when                    | Target                        |
+//! | Resolver                      | Used when                    | Key                        |
 //! |-------------------------------|------------------------------|-------------------------------|
-//! | [`ParquetStatisticsResolver`] | A file is open               | [`ParquetStatisticsTarget`]   |
+//! | [`ParquetStatisticsResolver`] | A file is open               | [`ParquetStatisticsKey`]   |
 //! | [`ArrowStatisticsResolver`]   | The plan is shown, no file   | The Arrow field of the values |
 //!
-//! The predicate keeps the target of each expression, and the statistics
-//! sources read by target:
+//! The predicate keeps the key of each expression, and the statistics
+//! sources read by key:
 //!
 //! ```text
-//! expression ---resolve---> ParquetStatisticsTarget --+--> row group statistics
+//! expression ---resolve---> ParquetStatisticsKey --+--> row group statistics
 //!  (build the predicate)     (leaf index, field)      +--> bloom filter
 //!                                                     +--> page index
 //! ```
@@ -47,10 +47,10 @@ use parquet::schema::types::SchemaDescriptor;
 /// Names the Parquet statistics of one expression of a pruning predicate:
 /// the statistics of one leaf column of one file.
 ///
-/// The target owns its data, so a predicate does not borrow the schemas of
+/// The key owns its data, so a predicate does not borrow the schemas of
 /// the file.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ParquetStatisticsTarget {
+pub(crate) struct ParquetStatisticsKey {
     /// The Arrow field of the values. For a column, this is the field of the
     /// file schema.
     field: FieldRef,
@@ -58,14 +58,14 @@ pub(crate) struct ParquetStatisticsTarget {
     leaf: usize,
 }
 
-impl ParquetStatisticsTarget {
+impl ParquetStatisticsKey {
     /// Returns the index of the leaf column that holds the values.
     pub(crate) fn leaf(&self) -> usize {
         self.leaf
     }
 
-    /// Returns a converter for the statistics of this target. `parquet_schema`
-    /// is the schema of the file that the target was resolved for.
+    /// Returns a converter for the statistics of this key. `parquet_schema`
+    /// is the schema of the file that the key was resolved for.
     pub(crate) fn statistics_converter<'a>(
         &'a self,
         parquet_schema: &'a SchemaDescriptor,
@@ -96,9 +96,9 @@ impl<'a> ParquetStatisticsResolver<'a> {
 }
 
 impl StatisticsResolver for ParquetStatisticsResolver<'_> {
-    type Target = ParquetStatisticsTarget;
+    type Key = ParquetStatisticsKey;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ParquetStatisticsTarget> {
+    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ParquetStatisticsKey> {
         let (column, path, field) = statistics_field(self.arrow_schema, expr)?;
         let leaf = if path.is_empty() {
             // `None` for a column of a nested type: it has no single leaf.
@@ -106,7 +106,7 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
         } else {
             struct_field_leaf(column, &path, self.parquet_schema)?
         };
-        Some(ParquetStatisticsTarget {
+        Some(ParquetStatisticsKey {
             field: Arc::clone(field),
             leaf,
         })
@@ -114,9 +114,9 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
 }
 
 /// Resolves the expressions that can have statistics in a file with an Arrow
-/// schema. The target is the name that `EXPLAIN` shows for the expression:
+/// schema. The key is the name that `EXPLAIN` shows for the expression:
 ///
-/// | Expression                             | Target    |
+/// | Expression                             | Key    |
 /// |----------------------------------------|-----------|
 /// | The column `a`                         | `a`       |
 /// | `get_field(s, 'a')`                    | `s[a]`    |
@@ -136,7 +136,7 @@ impl<'a> ArrowStatisticsResolver<'a> {
 }
 
 impl StatisticsResolver for ArrowStatisticsResolver<'_> {
-    type Target = String;
+    type Key = String;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
         let (column, path, _) = statistics_field(self.arrow_schema, expr)?;
@@ -251,10 +251,10 @@ mod tests {
     /// The result of resolving one expression.
     #[derive(Debug, PartialEq)]
     struct Resolved {
-        /// The target of [`ParquetStatisticsResolver`]: the name of its
+        /// The key of [`ParquetStatisticsResolver`]: the name of its
         /// field, its leaf, and the leaf of its converter.
         parquet: Option<(String, usize, Option<usize>)>,
-        /// The name of the target of [`ArrowStatisticsResolver`]
+        /// The name of the key of [`ArrowStatisticsResolver`]
         arrow: Option<String>,
     }
 
@@ -266,11 +266,11 @@ mod tests {
             ParquetStatisticsResolver::new(&arrow_schema, &parquet_schema).resolve(&expr);
         let arrow = ArrowStatisticsResolver::new(&arrow_schema).resolve(&expr);
         Resolved {
-            parquet: parquet.map(|target| {
-                let converter = target.statistics_converter(&parquet_schema);
+            parquet: parquet.map(|key| {
+                let converter = key.statistics_converter(&parquet_schema);
                 (
-                    target.field.name().clone(),
-                    target.leaf(),
+                    key.field.name().clone(),
+                    key.leaf(),
                     converter.and_then(|converter| converter.parquet_column_index()),
                 )
             }),
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_expressions_resolve_to_equal_targets() {
+    fn equal_expressions_resolve_to_equal_keys() {
         let arrow_schema = schema();
         let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema).unwrap();
         let resolver = ParquetStatisticsResolver::new(&arrow_schema, &parquet_schema);
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn expressions_without_statistics_have_no_target() {
+    fn expressions_without_statistics_have_no_key() {
         for expr in [
             // A struct
             get_field(col("s"), "inner"),
