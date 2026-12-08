@@ -6,7 +6,10 @@ use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
-use arrow::array::{Array, ArrayRef, AsArray, DictionaryArray, Int64Array, make_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, DictionaryArray, Int64Array, PrimitiveArray, make_array,
+    new_empty_array,
+};
 use arrow::compute::take;
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Int16Type,
@@ -14,11 +17,9 @@ use arrow::datatypes::{
 };
 use datafusion_common::{Result, exec_err};
 use datafusion_expr::{EmitTo, GroupSelection};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 
-use crate::aggregates::group_values::dictionary::{
-    into_dictionary, is_cached, key_type_fits,
-};
+use crate::aggregates::group_values::dictionary::{is_cached, key_type_fits};
 use crate::aggregates::group_values::{
     GroupValues, new_group_values as new_inner_group_values,
 };
@@ -150,41 +151,14 @@ struct GroupValuesDictionary<K: ArrowDictionaryKeyType + Send + Sync> {
     cached_values: Option<Weak<dyn Array>>,
     /// Group id for both null keys and keys that point to null values.
     null_group: Option<usize>,
-    /// Dictionary value type returned to callers. The internal value type may
-    /// make nested fields nullable so `take` can materialize an outer null key.
-    output_value_type: DataType,
-    internal_value_type: DataType,
+    /// Dictionary value type used to build empty output arrays.
+    value_type: DataType,
     _phantom: PhantomData<K>,
 }
 
 impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
     fn try_new(value_field: Field, group_clustering: &GroupClustering) -> Result<Self> {
-        let output_value_type = value_field.data_type().clone();
-        let internal_value_type = match &output_value_type {
-            DataType::RunEndEncoded(run_ends, values) if !values.is_nullable() => {
-                DataType::RunEndEncoded(
-                    Arc::clone(run_ends),
-                    Arc::new(values.as_ref().clone().with_nullable(true)),
-                )
-            }
-            DataType::Union(fields, mode) => DataType::Union(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (type_id, field))| {
-                        let field = if index == 0 {
-                            field.as_ref().clone().with_nullable(true)
-                        } else {
-                            field.as_ref().clone()
-                        };
-                        (type_id, Arc::new(field))
-                    })
-                    .collect(),
-                *mode,
-            ),
-            _ => output_value_type.clone(),
-        };
-        let value_field = value_field.with_data_type(internal_value_type.clone());
+        let value_type = value_field.data_type().clone();
         let schema = Arc::new(Schema::new(vec![value_field]));
         let values = new_inner_group_values(schema, group_clustering)?;
         Ok(Self {
@@ -192,34 +166,48 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
             value_to_group: ValueToGroup::default(),
             cached_values: None,
             null_group: None,
-            output_value_type,
-            internal_value_type,
+            value_type,
             _phantom: PhantomData,
         })
     }
 
     fn build_output_dictionary(
         &self,
-        values: ArrayRef,
-        groups: Option<&[usize]>,
-        null_slot: Option<usize>,
+        mut values: ArrayRef,
+        groups: &[Option<usize>],
     ) -> Result<ArrayRef> {
-        let dictionary = into_dictionary::<K>(values, groups, null_slot);
-        let dictionary = dictionary.as_dictionary::<K>();
-        if dictionary.values().data_type() == &self.output_value_type {
-            return Ok(Arc::new(dictionary.clone()));
+        if values.data_type() != &self.value_type {
+            let data = values
+                .to_data()
+                .into_builder()
+                .data_type(self.value_type.clone())
+                .build()?;
+            values = make_array(data);
         }
+        let keys: PrimitiveArray<K> = groups
+            .iter()
+            .map(|group| group.map(K::Native::usize_as))
+            .collect();
+        Ok(Arc::new(DictionaryArray::<K>::new(keys, values)))
+    }
 
-        let data = dictionary
-            .values()
-            .to_data()
-            .into_builder()
-            .data_type(self.output_value_type.clone())
-            .build()?;
-        Ok(Arc::new(DictionaryArray::<K>::new(
-            dictionary.keys().clone(),
-            make_array(data),
-        )))
+    fn group_from_inner(&self, inner_group: usize) -> usize {
+        if self
+            .null_group
+            .is_some_and(|null_group| inner_group >= null_group)
+        {
+            inner_group + 1
+        } else {
+            inner_group
+        }
+    }
+
+    fn inner_from_group(&self, group: usize) -> usize {
+        if self.null_group.is_some_and(|null_group| group > null_group) {
+            group - 1
+        } else {
+            group
+        }
     }
 
     fn sync_cache(&mut self, values: &ArrayRef, num_keys: usize) {
@@ -263,7 +251,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
     }
 
     fn check_key_overflow(&self) -> Result<()> {
-        let non_null_count = self.values.len() - self.null_group.is_some() as usize;
+        let non_null_count = self.values.len();
         if !key_type_fits::<K>(non_null_count) {
             return exec_err!(
                 "Dictionary key type {:?} cannot represent {} distinct values",
@@ -319,60 +307,79 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         }
 
         if !pending.is_empty() {
-            let indices: Int64Array = pending
+            let value_nulls = values.logical_nulls();
+            let is_null_value = |value_index: usize| {
+                value_nulls
+                    .as_ref()
+                    .is_some_and(|nulls| nulls.is_null(value_index))
+            };
+            let non_null_pending = pending
                 .iter()
-                .map(|pending| match pending {
-                    PendingValue::Value(value_index) => Some(*value_index as i64),
-                    PendingValue::NullKey => None,
+                .enumerate()
+                .filter_map(|(pending_index, pending)| match pending {
+                    PendingValue::Value(value_index) if !is_null_value(*value_index) => {
+                        Some((pending_index, *value_index))
+                    }
+                    PendingValue::Value(_) | PendingValue::NullKey => None,
                 })
-                .collect();
-            let values_for_take = if values.data_type() == &self.internal_value_type {
-                Arc::clone(values)
-            } else {
-                let data = match values
-                    .to_data()
-                    .into_builder()
-                    .data_type(self.internal_value_type.clone())
-                    .build()
-                {
-                    Ok(data) => data,
+                .collect::<Vec<_>>();
+            let old_inner_len = self.values.len();
+            let mut pending_inner_groups = vec![None; pending.len()];
+            if !non_null_pending.is_empty() {
+                let indices: Int64Array = non_null_pending
+                    .iter()
+                    .map(|(_, value_index)| *value_index as i64)
+                    .collect();
+                let pending_values = match take(values.as_ref(), &indices, None) {
+                    Ok(values) => values,
                     Err(error) => {
                         self.reset_pending(&pending);
                         return Err(error.into());
                     }
                 };
-                make_array(data)
-            };
-            let pending_values = match take(values_for_take.as_ref(), &indices, None) {
-                Ok(values) => values,
-                Err(error) => {
+                let mut inner_groups = Vec::with_capacity(non_null_pending.len());
+                if let Err(error) =
+                    self.values.intern(&[pending_values], &mut inner_groups)
+                {
                     self.reset_pending(&pending);
-                    return Err(error.into());
+                    return Err(error);
                 }
-            };
-            let pending_nulls = pending_values.logical_nulls();
-            let mut pending_groups = Vec::with_capacity(pending.len());
-            if let Err(error) = self.values.intern(&[pending_values], &mut pending_groups)
-            {
-                self.reset_pending(&pending);
-                return Err(error);
+                debug_assert_eq!(inner_groups.len(), non_null_pending.len());
+                for ((pending_index, _), inner_group) in
+                    non_null_pending.iter().zip(inner_groups)
+                {
+                    pending_inner_groups[*pending_index] = Some(inner_group);
+                }
             }
-            debug_assert_eq!(pending_groups.len(), pending.len());
 
-            for (pending_index, (pending, group_index)) in
-                pending.into_iter().zip(pending_groups).enumerate()
+            if self.null_group.is_none()
+                && let Some(first_null) = pending.iter().position(|pending| match pending
+                {
+                    PendingValue::NullKey => true,
+                    PendingValue::Value(value_index) => is_null_value(*value_index),
+                })
             {
-                match pending {
-                    PendingValue::Value(value_index) => {
-                        self.value_to_group.insert(value_index, group_index);
-                        if pending_nulls
-                            .as_ref()
-                            .is_some_and(|nulls| nulls.is_null(pending_index))
-                        {
-                            self.null_group = Some(group_index);
-                        }
-                    }
-                    PendingValue::NullKey => self.null_group = Some(group_index),
+                let new_groups_before_null = pending_inner_groups[..first_null]
+                    .iter()
+                    .flatten()
+                    .filter(|&&group| group >= old_inner_len)
+                    .copied()
+                    .collect::<HashSet<_>>()
+                    .len();
+                self.null_group = Some(old_inner_len + new_groups_before_null);
+            }
+
+            for (pending_index, pending) in pending.iter().enumerate() {
+                if let PendingValue::Value(value_index) = pending {
+                    let group = if is_null_value(*value_index) {
+                        self.null_group.expect("null value was resolved")
+                    } else {
+                        self.group_from_inner(
+                            pending_inner_groups[pending_index]
+                                .expect("non-null value was interned"),
+                        )
+                    };
+                    self.value_to_group.insert(*value_index, group);
                 }
             }
             self.value_to_group.maybe_promote(values.len());
@@ -400,27 +407,48 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
     }
 
     fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.len() == 0
     }
 
     fn len(&self) -> usize {
-        self.values.len()
+        self.values.len() + self.null_group.is_some() as usize
     }
 
     fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let n = match emit_to {
+            EmitTo::All => self.len(),
+            EmitTo::First(n) => n,
+        };
         let emitted_null = match emit_to {
             EmitTo::All => self.null_group,
             EmitTo::First(n) => self.null_group.filter(|&group| group < n),
         };
-        let mut output = self.values.emit(emit_to)?;
-        debug_assert_eq!(output.len(), 1);
-        let values = output.pop().expect("one dictionary value column");
+        let inner_n = n - emitted_null.is_some() as usize;
+        let values = if inner_n == 0 {
+            new_empty_array(&self.value_type)
+        } else {
+            let inner_emit_to = match emit_to {
+                EmitTo::All => EmitTo::All,
+                EmitTo::First(_) => EmitTo::First(inner_n),
+            };
+            let mut output = self.values.emit(inner_emit_to)?;
+            debug_assert_eq!(output.len(), 1);
+            output.pop().expect("one dictionary value column")
+        };
+        let mut next_value = 0;
+        let groups = (0..n)
+            .map(|group| {
+                if emitted_null == Some(group) {
+                    None
+                } else {
+                    let value = next_value;
+                    next_value += 1;
+                    Some(value)
+                }
+            })
+            .collect::<Vec<_>>();
         self.remove_groups(emit_to);
-        Ok(vec![self.build_output_dictionary(
-            values,
-            None,
-            emitted_null,
-        )?])
+        Ok(vec![self.build_output_dictionary(values, &groups)?])
     }
 
     fn values_preserving(
@@ -429,42 +457,45 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
     ) -> Result<Vec<ArrayRef>> {
         selection.validate_num_groups(self.len())?;
 
-        if selection.iter().eq(0..self.len()) {
+        if self.null_group.is_none() && selection.iter().eq(0..self.len()) {
             let mut output = self.values.values_preserving(selection)?;
             debug_assert_eq!(output.len(), 1);
             let values = output.pop().expect("one dictionary value column");
-            return Ok(vec![self.build_output_dictionary(
-                values,
-                None,
-                self.null_group,
-            )?]);
+            let groups = (0..values.len()).map(Some).collect::<Vec<_>>();
+            return Ok(vec![self.build_output_dictionary(values, &groups)?]);
         }
 
-        let mut group_to_unique = HashMap::with_capacity(selection.len());
-        let mut unique_groups = Vec::with_capacity(selection.len());
+        let mut inner_to_unique = HashMap::with_capacity(selection.len());
+        let mut unique_inner_groups = Vec::with_capacity(selection.len());
         let mut selected_groups = Vec::with_capacity(selection.len());
-        for group_index in selection.iter() {
-            let unique_index = *group_to_unique.entry(group_index).or_insert_with(|| {
-                let unique_index = unique_groups.len();
-                unique_groups.push(group_index);
+        for group in selection.iter() {
+            if self.null_group == Some(group) {
+                selected_groups.push(None);
+                continue;
+            }
+            let inner_group = self.inner_from_group(group);
+            let unique_index = *inner_to_unique.entry(inner_group).or_insert_with(|| {
+                let unique_index = unique_inner_groups.len();
+                unique_inner_groups.push(inner_group);
                 unique_index
             });
-            selected_groups.push(unique_index);
+            selected_groups.push(Some(unique_index));
         }
 
-        let unique_selection =
-            GroupSelection::try_from_indices(&unique_groups, self.len())?;
-        let mut output = self.values.values_preserving(unique_selection)?;
-        debug_assert_eq!(output.len(), 1);
-        let values = output.pop().expect("one dictionary value column");
-        let null_slot = self
-            .null_group
-            .and_then(|group| group_to_unique.get(&group).copied());
-        Ok(vec![self.build_output_dictionary(
-            values,
-            Some(&selected_groups),
-            null_slot,
-        )?])
+        let values = if unique_inner_groups.is_empty() {
+            new_empty_array(&self.value_type)
+        } else {
+            let unique_selection = GroupSelection::try_from_indices(
+                &unique_inner_groups,
+                self.values.len(),
+            )?;
+            let mut output = self.values.values_preserving(unique_selection)?;
+            debug_assert_eq!(output.len(), 1);
+            output.pop().expect("one dictionary value column")
+        };
+        Ok(vec![
+            self.build_output_dictionary(values, &selected_groups)?,
+        ])
     }
 
     fn supports_values_preserving(&self) -> bool {
@@ -838,6 +869,105 @@ mod tests {
             .downcast_ref::<UnionArray>()
             .unwrap();
         assert_eq!(union.child(5).as_primitive::<Int32Type>().values(), &[42]);
+    }
+
+    #[test]
+    fn outer_null_key_with_non_nullable_run_union_child() {
+        let run_ends = Int32Array::from(vec![1]);
+        let run_values = StringArray::from(vec!["value"]);
+        let run_array = RunArray::<Int32Type>::try_new(&run_ends, &run_values).unwrap();
+        let (_, run_ends, run_values) = run_array.into_parts();
+        let run_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Utf8, false)),
+        );
+        // SAFETY: these parts came from a valid run array, and its values contain no nulls.
+        let run_array = unsafe {
+            RunArray::<Int32Type>::new_unchecked(run_type.clone(), run_ends, run_values)
+        };
+        let union_fields =
+            UnionFields::try_new(vec![5], vec![Field::new("value", run_type, false)])
+                .unwrap();
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                union_fields,
+                ScalarBuffer::from(vec![5]),
+                Some(ScalarBuffer::from(vec![0])),
+                vec![Arc::new(run_array)],
+            )
+            .unwrap(),
+        );
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None]),
+            union,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let mut group_values = crate::aggregates::group_values::new_group_values(
+            Arc::clone(&schema),
+            &GroupClustering::None,
+        )
+        .unwrap();
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        assert_eq!(groups, vec![0, 1]);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        assert_eq!(emitted[0].logical_null_count(), 1);
+    }
+
+    #[test]
+    fn outer_null_and_union_value_null_share_group() {
+        let union_fields = UnionFields::try_new(
+            vec![5, 7],
+            vec![
+                Field::new("int", DataType::Int32, false),
+                Field::new("string", DataType::Utf8, true),
+            ],
+        )
+        .unwrap();
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                union_fields,
+                ScalarBuffer::from(vec![7]),
+                Some(ScalarBuffer::from(vec![0])),
+                vec![
+                    Arc::new(Int32Array::from(Vec::<i32>::new())),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                ],
+            )
+            .unwrap(),
+        );
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![None, Some(0)]),
+            union,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let mut group_values = crate::aggregates::group_values::new_group_values(
+            Arc::clone(&schema),
+            &GroupClustering::None,
+        )
+        .unwrap();
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        assert_eq!(groups, vec![0, 0]);
+        assert_eq!(group_values.len(), 1);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        let dictionary = emitted[0].as_dictionary::<Int32Type>();
+        assert_eq!(dictionary.keys(), &Int32Array::from(vec![None]));
+        assert!(dictionary.values().is_empty());
     }
 
     #[test]
