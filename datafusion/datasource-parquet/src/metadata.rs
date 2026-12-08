@@ -313,15 +313,6 @@ impl<'a> DFParquetMetadata<'a> {
         self
     }
 
-    /// The configured [`FileMetadataCache`] and this file's key in it.
-    fn metadata_cache(&self) -> Option<(&FileMetadataCache, FileMetadataCacheKey)> {
-        let (cache, url) = self.file_metadata_cache.as_ref()?;
-        Some((
-            cache.as_ref(),
-            FileMetadataCacheKey::new(url, self.object_meta.location.clone()),
-        ))
-    }
-
     /// Sets the policy for loading parquet page index structures (column and
     /// offset indexes), equivalent to
     /// [`ParquetMetaDataReader::with_page_index_policy`].
@@ -385,8 +376,11 @@ impl<'a> DFParquetMetadata<'a> {
         let page_index_policy = self.effective_page_index_policy(cache_metadata);
 
         if cache_metadata
-            && let Some((file_metadata_cache, key)) = self.metadata_cache()
-            && let Some(cached) = file_metadata_cache.get(&key)
+            && let Some((file_metadata_cache, url)) = &self.file_metadata_cache
+            && let Some(cached) = file_metadata_cache.get(&FileMetadataCacheKey::new(
+                url,
+                self.object_meta.location.clone(),
+            ))
             && cached.is_valid_for(self.object_meta)
             && let Some(cached_parquet) = cached
                 .file_metadata
@@ -449,9 +443,9 @@ impl<'a> DFParquetMetadata<'a> {
     /// This is a no-op unless a cache has been configured via
     /// [`Self::with_file_metadata_cache`].
     fn cache_metadata(&self, metadata: Arc<ParquetMetaData>) -> Result<()> {
-        if let Some((file_metadata_cache, key)) = self.metadata_cache() {
+        if let Some((file_metadata_cache, url)) = &self.file_metadata_cache {
             file_metadata_cache.put(
-                &key,
+                &FileMetadataCacheKey::new(url, self.object_meta.location.clone()),
                 CachedFileMetadataEntry::new(
                     self.object_meta.clone(),
                     Arc::new(CachedParquetMetaData::new(metadata)),
@@ -2248,13 +2242,6 @@ mod tests {
         size
     }
 
-    fn max_value_of_a(metadata: &ParquetMetaData) -> i32 {
-        match metadata.row_group(0).column(0).statistics() {
-            Some(ParquetStatistics::Int32(stats)) => *stats.max_opt().unwrap(),
-            other => panic!("unexpected statistics {other:?}"),
-        }
-    }
-
     /// Files with the same path, size and last modified time in two object
     /// stores must not share an entry in the (shared) file metadata cache.
     #[tokio::test]
@@ -2289,6 +2276,15 @@ mod tests {
                     .fetch_metadata()
                     .await
             }
+        };
+
+        let max_value_of_a = |metadata: &ParquetMetaData| match metadata
+            .row_group(0)
+            .column(0)
+            .statistics()
+        {
+            Some(ParquetStatistics::Int32(stats)) => *stats.max_opt().unwrap(),
+            other => panic!("unexpected statistics {other:?}"),
         };
 
         let metadata_a = fetch(&store_a, &url_a).await?;

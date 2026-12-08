@@ -178,14 +178,11 @@ pub trait ObjectStoreRegistry: Send + Sync + std::fmt::Debug + 'static {
     /// Returns the [`ObjectStoreUrl`] under which `store` is registered, if
     /// it is known.
     ///
-    /// This is the reverse of [`Self::get_store`]. It lets code that is only
-    /// handed an [`ObjectStore`], such as `FileFormat::infer_schema`, find the
-    /// identity of that store, for example to key the file metadata cache.
-    /// Returning `None` is always correct, and makes such callers skip work
-    /// that needs the store's identity, such as caching file metadata.
+    /// This is the reverse of [`Self::get_store`], for code that is only
+    /// handed an [`ObjectStore`] and needs to know which store it is.
+    /// Returning `None` is always correct.
     ///
-    /// A registry that wraps another registry should forward this call to
-    /// it, so that such callers keep working.
+    /// A registry that wraps another registry should forward this call to it.
     fn get_store_url(&self, store: &Arc<dyn ObjectStore>) -> Option<ObjectStoreUrl>;
 }
 
