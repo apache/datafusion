@@ -1188,36 +1188,31 @@ data_clickbench_partitioned() {
 
 # Runs the clickbench benchmark with a single large parquet file
 run_clickbench_1() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_1.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet"  --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_1 clickbench --partitioning single --path "${DATA_DIR}"
 }
 
  # Runs the clickbench benchmark with the partitioned parquet dataset (100 files)
 run_clickbench_partitioned() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_partitioned.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_partitioned clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
  # Runs the clickbench benchmark with the partitioned parquet files and filter_pushdown enabled
 run_clickbench_pushdown() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_pushdown.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark with pushdown_filters=true, reorder_filters=true..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench --pushdown --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    # benchmark_runner reads session options from the environment (`SessionConfig::from_env`).
+    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
+    DATAFUSION_EXECUTION_PARQUET_REORDER_FILTERS=true \
+    run_benchmark_runner clickbench_pushdown clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
 # Runs the clickbench "extended" benchmark with a single large parquet file
 run_clickbench_extended() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_extended.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) extended benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet" --queries-path "${SCRIPT_DIR}/queries/clickbench/extended" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_extended clickbench_extended --partitioning single --path "${DATA_DIR}"
 }
 
 # Downloads the csv.gz files IMDB datasets from Peter Boncz's homepage(one of the JOB paper authors)
