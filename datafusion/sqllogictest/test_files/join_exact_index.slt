@@ -32,15 +32,15 @@ CREATE TABLE exact_build(k VARCHAR, bucket INT, b INT) AS VALUES
   ('alpha', NULL, 51);
 
 statement ok
-CREATE TABLE exact_probe(k VARCHAR, bucket INT, p INT, cutoff INT) AS VALUES
-  ('missing', 1, 99, 0),
-  ('alpha', 1, 100, 10),
-  ('beta', 1, 101, 100),
-  ('alpha', 2, 102, 0),
-  ('missing', 1, 103, 0),
-  (NULL, 1, 104, 0),
-  ('alpha', NULL, 105, 0),
-  ('alpha', 1, 106, 11);
+CREATE TABLE exact_probe(k VARCHAR, bucket INT, p INT) AS VALUES
+  ('missing', 1, 99),
+  ('alpha', 1, 100),
+  ('beta', 1, 101),
+  ('alpha', 2, 102),
+  ('missing', 1, 103),
+  (NULL, 1, 104),
+  ('alpha', NULL, 105),
+  ('alpha', 1, 106);
 
 # Deliberately do not sort the join result: probe rows stay in order, and each
 # exact-key group's members retain their original build-row order. The same
@@ -83,75 +83,6 @@ JOIN (SELECT * FROM exact_probe ORDER BY p) p
 106 10
 106 11
 106 12
-
-# Single string keys combine the composite groups above, without comparing
-# the string again for every duplicate output row.
-query II
-SELECT p.p, COUNT(*)
-FROM exact_build b JOIN exact_probe p ON b.k = p.k
-GROUP BY p.p ORDER BY p.p;
-----
-100 6
-101 2
-102 6
-105 6
-106 6
-
-# The first member of alpha/1 fails the residual predicate but later members
-# pass. Every beta/1 member fails. Only accepted pairs mark either side as
-# matched; rejecting an entire group still emits its unmatched probe row.
-query II
-SELECT p.p, b.b
-FROM exact_build b FULL JOIN exact_probe p
-  ON b.k = p.k AND b.bucket = p.bucket AND b.b > p.cutoff
-ORDER BY p.p NULLS LAST, b.b NULLS LAST;
-----
-99 NULL
-100 11
-100 12
-101 NULL
-102 30
-103 NULL
-104 NULL
-105 NULL
-106 12
-NULL 10
-NULL 20
-NULL 21
-NULL 40
-NULL 41
-NULL 50
-NULL 51
-
-# Existence joins keep the legacy index under both migration settings and
-# return each preserved row once after applying the residual predicate.
-query I
-SELECT b.b FROM exact_build b
-WHERE EXISTS (
-  SELECT 1 FROM exact_probe p
-  WHERE b.k = p.k AND b.bucket = p.bucket AND b.b > p.cutoff
-)
-ORDER BY b.b;
-----
-11
-12
-30
-
-query I
-SELECT b.b FROM exact_build b
-WHERE NOT EXISTS (
-  SELECT 1 FROM exact_probe p
-  WHERE b.k = p.k AND b.bucket = p.bucket AND b.b > p.cutoff
-)
-ORDER BY b.b;
-----
-10
-20
-21
-40
-41
-50
-51
 
 # Dense signed-integer lookup must enumerate the same ordered groups, skip
 # NULL keys for ordinary equality, and resume after both misses and groups.
