@@ -553,7 +553,7 @@ example, to configure <code class="docutils literal notranslate"><span class="pr
 </tr>
 <tr class="row-odd"><td><p>datafusion.execution.batch_size</p></td>
 <td><p>8192</p></td>
-<td><p>Default batch size while creating new batches, it’s especially useful for buffer-in-memory batches since creating tiny batches would result in too much metadata memory consumption</p></td>
+<td><p>Target number of rows in output batches and internal processing steps. This is especially useful for in-memory batches, as tiny batches increase metadata memory overhead.</p></td>
 </tr>
 <tr class="row-even"><td><p>datafusion.execution.perfect_hash_join_small_build_threshold</p></td>
 <td><p>1024</p></td>
@@ -1272,6 +1272,14 @@ data pages:</p>
 <p>See the <a class="reference external" href="https://datafusion.apache.org/blog/2026/10/24/point-queries/">Best Practices for Single Row Lookups (Point Queries)</a> blog post for
 more details.</p>
 </section>
+<section id="batch-size">
+<h2>Batch Size<a class="headerlink" href="#batch-size" title="Link to this heading">#</a></h2>
+<p>The <code class="docutils literal notranslate"><span class="pre">datafusion.execution.batch_size</span></code> setting controls the target number of rows
+for output batches and internal processing steps. Larger batches support efficient
+vectorized processing. Smaller batches can improve cache locality and reduce
+temporary memory use.</p>
+<p>The default batch size of 8,192 rows aims to balance these tradeoffs.</p>
+</section>
 <section id="memory-limited-queries">
 <h2>Memory-limited Queries<a class="headerlink" href="#memory-limited-queries" title="Link to this heading">#</a></h2>
 <p>When executing a memory-consuming query under a tight memory limit, DataFusion
@@ -1412,6 +1420,7 @@ equal in size.</p></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-configuration-settings">Runtime Configuration Settings</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-guide">Tuning Guide</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#short-queries-and-point-lookups">Short Queries and Point Lookups</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#batch-size">Batch Size</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#memory-limited-queries">Memory-limited Queries</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#join-queries">Join Queries</a></li>
 </ul>
