@@ -1831,10 +1831,8 @@ data_asof_join() {
 
 # Runs the ASOF join benchmark
 run_asof_join() {
-    RESULTS_FILE="${RESULTS_DIR}/asof_join.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running ASOF join benchmark..."
-    debug_run $CARGO_COMMAND --bin benchmark_runner -- asof_join --iterations 5 --path "${DATA_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner asof_join asof_join --path "${DATA_DIR}"
 }
 
 # Runs the nlj benchmark
