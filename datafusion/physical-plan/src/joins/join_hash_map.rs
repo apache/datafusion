@@ -147,6 +147,25 @@ pub trait JoinHashMapType: Send + Sync {
     /// Returns a BooleanArray indicating which of the provided hashes exist in the map.
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray;
 
+    /// Returns `true` if any hash value maps to more than one build row.
+    fn is_chained(&self) -> bool;
+
+    /// Writes to `heads` the 1-based index of the first build row in the
+    /// chain of each of `hash_values`, or `0` when the map holds no such hash.
+    fn chain_heads(&self, hash_values: &[u64], heads: &mut Vec<u64>);
+
+    /// Emits up to `per_row` build rows from the chain of each probe row in
+    /// `rows`, starting at `next[row]` (1-based, `0` ends the chain), and
+    /// advances `next[row]` past them. See [`ProbeOffset::MidChain`].
+    fn next_in_chains(
+        &self,
+        rows: &[u32],
+        per_row: usize,
+        next: &mut [u64],
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    );
+
     /// Returns `true` if the join hash map contains no entries.
     fn is_empty(&self) -> bool;
 
@@ -229,6 +248,32 @@ impl JoinHashMapType for JoinHashMapU32 {
 
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
         contain_hashes(&self.map, hash_values)
+    }
+
+    fn is_chained(&self) -> bool {
+        self.chained
+    }
+
+    fn chain_heads(&self, hash_values: &[u64], heads: &mut Vec<u64>) {
+        chain_heads(&self.map, hash_values, heads)
+    }
+
+    fn next_in_chains(
+        &self,
+        rows: &[u32],
+        per_row: usize,
+        next: &mut [u64],
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) {
+        next_in_chains::<u32>(
+            &self.next,
+            rows,
+            per_row,
+            next,
+            input_indices,
+            match_indices,
+        )
     }
 
     fn is_empty(&self) -> bool {
@@ -315,6 +360,32 @@ impl JoinHashMapType for JoinHashMapU64 {
 
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
         contain_hashes(&self.map, hash_values)
+    }
+
+    fn is_chained(&self) -> bool {
+        self.chained
+    }
+
+    fn chain_heads(&self, hash_values: &[u64], heads: &mut Vec<u64>) {
+        chain_heads(&self.map, hash_values, heads)
+    }
+
+    fn next_in_chains(
+        &self,
+        rows: &[u32],
+        per_row: usize,
+        next: &mut [u64],
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) {
+        next_in_chains::<u64>(
+            &self.next,
+            rows,
+            per_row,
+            next,
+            input_indices,
+            match_indices,
+        )
     }
 
     fn is_empty(&self) -> bool {
@@ -530,6 +601,51 @@ pub fn contain_hashes<T>(map: &HashTable<(u64, T)>, hash_values: &[u64]) -> Bool
         map.find(hash, |(h, _)| hash == *h).is_some()
     });
     BooleanArray::new(buffer, None)
+}
+
+/// See [`JoinHashMapType::chain_heads`].
+pub fn chain_heads<T>(
+    map: &HashTable<(u64, T)>,
+    hash_values: &[u64],
+    heads: &mut Vec<u64>,
+) where
+    T: Copy + Into<u64>,
+{
+    heads.clear();
+    heads.extend(hash_values.iter().map(|&hash| {
+        map.find(hash, |(h, _)| hash == *h)
+            .map_or(0, |(_, head)| (*head).into())
+    }));
+}
+
+/// See [`JoinHashMapType::next_in_chains`]. An empty `next_chain` holds
+/// chains of one build row.
+pub fn next_in_chains<T>(
+    next_chain: &[T],
+    rows: &[u32],
+    per_row: usize,
+    next: &mut [u64],
+    input_indices: &mut Vec<u32>,
+    match_indices: &mut Vec<u64>,
+) where
+    T: Copy + Into<u64>,
+{
+    input_indices.clear();
+    match_indices.clear();
+    for &row in rows {
+        let cursor = &mut next[row as usize];
+        for _ in 0..per_row {
+            if *cursor == 0 {
+                break;
+            }
+            let build_idx = *cursor - 1;
+            input_indices.push(row);
+            match_indices.push(build_idx);
+            *cursor = next_chain
+                .get(build_idx as usize)
+                .map_or(0, |next| (*next).into());
+        }
+    }
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@ use num_traits::AsPrimitive;
 use std::mem::size_of;
 
 use crate::joins::chain::traverse_chain;
-use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
+use crate::joins::join_hash_map::{ProbeOffset, next_in_chains};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
@@ -227,6 +227,11 @@ impl ArrayMap {
         self.num_of_distinct_key
     }
 
+    /// Returns `true` if any key maps to more than one build row.
+    pub fn is_chained(&self) -> bool {
+        !self.next.is_empty()
+    }
+
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
         self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()
@@ -410,6 +415,63 @@ impl ArrayMap {
             self.get_value(key).is_some()
         });
         Ok(BooleanArray::new(buffer, None))
+    }
+
+    /// Writes to `heads` the 1-based index of the first build row holding each
+    /// key of `probe_side_key`, or `0` when the key is NULL or absent.
+    pub fn chain_heads(
+        &self,
+        probe_side_key: &ArrayRef,
+        heads: &mut Vec<u64>,
+    ) -> Result<()> {
+        downcast_supported_integer!(
+            probe_side_key.data_type() => (
+                chain_heads_helper,
+                self,
+                probe_side_key,
+                heads
+            )
+        )
+    }
+
+    fn chain_heads_helper<T: ArrowNumericType>(
+        &self,
+        array: &ArrayRef,
+        heads: &mut Vec<u64>,
+    ) -> Result<()>
+    where
+        T::Native: AsPrimitive<u64>,
+    {
+        let arr = array.as_primitive::<T>();
+        heads.clear();
+        heads.extend((0..arr.len()).map(|i| {
+            if arr.is_null(i) {
+                return 0;
+            }
+            // SAFETY: i is within bounds [0, arr.len())
+            let key: u64 = unsafe { arr.value_unchecked(i) }.as_();
+            self.get_value(key).map_or(0, u64::from)
+        }));
+        Ok(())
+    }
+
+    /// See [`crate::joins::join_hash_map::JoinHashMapType::next_in_chains`].
+    pub fn next_in_chains(
+        &self,
+        rows: &[u32],
+        per_row: usize,
+        next: &mut [u64],
+        probe_indices: &mut Vec<u32>,
+        build_indices: &mut Vec<u64>,
+    ) {
+        next_in_chains::<u32>(
+            &self.next,
+            rows,
+            per_row,
+            next,
+            probe_indices,
+            build_indices,
+        )
     }
 }
 

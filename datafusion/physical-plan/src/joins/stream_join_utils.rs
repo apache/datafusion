@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::{
-    contain_hashes, get_matched_indices, get_matched_indices_with_limit_offset,
-    update_from_iter,
+    chain_heads, contain_hashes, get_matched_indices,
+    get_matched_indices_with_limit_offset, next_in_chains, update_from_iter,
 };
 use crate::joins::utils::{JoinFilter, JoinHashMapType};
 use crate::metrics::{
@@ -95,6 +95,37 @@ impl JoinHashMapType for PruningJoinHashMap {
 
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
         contain_hashes(&self.map, hash_values)
+    }
+
+    fn is_chained(&self) -> bool {
+        self.map.len() != self.next.len()
+    }
+
+    fn chain_heads(&self, hash_values: &[u64], heads: &mut Vec<u64>) {
+        chain_heads(&self.map, hash_values, heads)
+    }
+
+    fn next_in_chains(
+        &self,
+        rows: &[u32],
+        per_row: usize,
+        next: &mut [u64],
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) {
+        // Flatten the deque, unless it is already contiguous
+        let next_chain = match self.next.as_slices() {
+            (head, []) => Cow::Borrowed(head),
+            _ => Cow::Owned(self.next.iter().copied().collect()),
+        };
+        next_in_chains::<u64>(
+            &next_chain,
+            rows,
+            per_row,
+            next,
+            input_indices,
+            match_indices,
+        )
     }
 
     fn is_empty(&self) -> bool {
