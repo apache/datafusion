@@ -155,9 +155,13 @@ impl DictionaryUse {
     fn work_bytes_per_row(self, value_bytes_per_row: usize) -> usize {
         match self {
             Self::Aggregate => value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES),
-            Self::JoinedAggregate => (value_bytes_per_row >= UTF8_VIEW_SLOT_BYTES)
-                .then_some(value_bytes_per_row)
-                .unwrap_or_default(),
+            Self::JoinedAggregate => {
+                if value_bytes_per_row >= UTF8_VIEW_SLOT_BYTES {
+                    value_bytes_per_row
+                } else {
+                    0
+                }
+            }
             Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
                 value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES)
             }
@@ -5629,7 +5633,8 @@ mod tests {
             .input()
             .downcast_ref::<AggregateExec>()
             .expect("final aggregate input should be partial aggregate");
-        let original_argument = original_partial.aggr_expr()[0].expressions()[0].clone();
+        let original_argument =
+            Arc::clone(&original_partial.aggr_expr()[0].expressions()[0]);
 
         let optimized = optimize_limited_aggregation(Arc::clone(&plan))?;
 
@@ -5637,7 +5642,7 @@ mod tests {
         assert_eq!(optimized.schema(), output_schema);
         let (_, rewritten_partial) = rewritten_aggregate_chain(&optimized);
         let rewritten_argument =
-            rewritten_partial.aggr_expr()[0].expressions()[0].clone();
+            Arc::clone(&rewritten_partial.aggr_expr()[0].expressions()[0]);
         let join = find_hash_join(rewritten_partial.input())
             .expect("rewritten partial aggregate should retain join");
         let left = find_scan(join.left()).expect("left join input should retain scan");

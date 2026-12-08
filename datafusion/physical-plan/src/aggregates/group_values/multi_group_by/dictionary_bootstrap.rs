@@ -8,10 +8,10 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, Int32Array,
 };
 use arrow::datatypes::{Int32Type, SchemaRef};
-use datafusion_common::Result;
 use datafusion_common::float_semantics::{self, has_float_leaf};
 #[cfg(not(feature = "force_hash_collisions"))]
 use datafusion_common::hash_utils::scatter_dictionary_hashes;
+use datafusion_common::{Result, exec_datafusion_err};
 use datafusion_execution::memory_pool::proxy::HashTableAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use std::sync::Arc;
@@ -158,7 +158,12 @@ impl GroupValuesColumn<false> {
         debug_assert_eq!(self.group_values.len(), 1);
 
         groups.clear();
-        groups.reserve(compact.len());
+        groups.try_reserve(compact.len()).map_err(|e| {
+            exec_datafusion_err!(
+                "failed to reserve {} compact dictionary group ids: {e}",
+                compact.len()
+            )
+        })?;
 
         let mut batch_hashes = std::mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
@@ -364,7 +369,7 @@ mod tests {
             .unwrap();
 
         let expected = (0..8192)
-            .map(|row| if row % 4 < 2 { 0 } else { 1 })
+            .map(|row| usize::from(row % 4 >= 2))
             .collect::<Vec<_>>();
         assert_eq!(groups, expected);
         assert_eq!(group_values.len(), 2);
@@ -387,7 +392,7 @@ mod tests {
             .intern(&[dictionary(values)], &mut groups)
             .unwrap();
         let expected = (0..8192)
-            .map(|row| if row % 4 < 2 { 2 } else { 1 })
+            .map(|row| 1 + usize::from(row % 4 < 2))
             .collect::<Vec<_>>();
         assert_eq!(groups, expected);
         assert_eq!(group_values.len(), 3);
@@ -401,7 +406,7 @@ mod tests {
             .intern(&[dictionary(values)], &mut groups)
             .unwrap();
         let expected = (0..8192)
-            .map(|row| if row % 4 < 2 { 0 } else { 1 })
+            .map(|row| usize::from(row % 4 >= 2))
             .collect::<Vec<_>>();
         assert_eq!(groups, expected);
         assert_eq!(group_values.len(), 2);

@@ -302,7 +302,7 @@ mod tests {
             .intern(&[Arc::clone(&input)], &mut groups)
             .unwrap();
         assert_eq!(group_values.len(), 2);
-        for chunk in groups.chunks_exact(3) {
+        for chunk in groups.as_chunks::<3>().0 {
             assert_eq!(chunk[0], chunk[1]);
             assert_ne!(chunk[0], chunk[2]);
         }

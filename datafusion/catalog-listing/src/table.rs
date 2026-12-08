@@ -89,7 +89,7 @@ struct PreparedListingScan {
 
 enum PreparedListingScanPlan {
     Empty(Arc<dyn ExecutionPlan>),
-    Files(FileScanConfig),
+    Files(Box<FileScanConfig>),
 }
 
 impl DictionaryFilterUse {
@@ -1200,7 +1200,7 @@ impl ListingTable {
                     .format
                     .create_physical_plan_with_statistics_requests(
                         state,
-                        scan_config,
+                        *scan_config,
                         statistics_requests,
                     )
                     .await?
@@ -1344,7 +1344,7 @@ impl ListingTable {
             .with_output_partitioning(output_partitioning)
             .with_expr_adapter(self.expr_adapter_factory.clone())
             .build();
-        Ok(PreparedListingScanPlan::Files(scan_config))
+        Ok(PreparedListingScanPlan::Files(Box::new(scan_config)))
     }
 
     fn scan_boxed<'a>(

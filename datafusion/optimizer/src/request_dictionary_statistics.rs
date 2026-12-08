@@ -165,12 +165,8 @@ impl RequestDictionaryStatistics {
                 if group_columns.len() != group_expr_count && !allow_partial {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }
-                let case_columns = allow_partial
-                    .then(|| {
-                        aggregate_case_candidate_columns(
-                            &aggregate.aggr_expr,
-                            input_schema,
-                        )
+                let case_columns = if allow_partial {
+                    aggregate_case_candidate_columns(&aggregate.aggr_expr, input_schema)
                         .into_iter()
                         .filter(|column| {
                             unique_column_index(input_schema, column).is_some_and(
@@ -178,8 +174,9 @@ impl RequestDictionaryStatistics {
                             )
                         })
                         .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                } else {
+                    vec![]
+                };
                 let columns = canonical_candidate_columns(
                     input_schema,
                     group_columns.into_iter().chain(case_columns),
