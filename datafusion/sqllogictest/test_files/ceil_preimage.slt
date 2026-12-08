@@ -74,6 +74,35 @@ WHERE ceil(v) = 9007199254740996;
 ----
 2
 
+# ceil(col) = -0.0 matches the same rows as ceil(col) = 0.0, including both zeros
+query I rowsort
+SELECT id FROM (VALUES
+    (1, CAST('-0.75' AS DOUBLE)),
+    (2, CAST('-0.0' AS DOUBLE)),
+    (3, CAST('0.0' AS DOUBLE)),
+    (4, CAST('-1.0' AS DOUBLE)),
+    (5, CAST('0.25' AS DOUBLE))
+) AS t(id, v)
+WHERE ceil(v) = CAST('-0.0' AS DOUBLE);
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM (VALUES
+    (1, CAST('-0.75' AS FLOAT)),
+    (2, CAST('-0.0' AS FLOAT)),
+    (3, CAST('0.0' AS FLOAT)),
+    (4, CAST('-1.0' AS FLOAT)),
+    (5, CAST('0.25' AS FLOAT))
+) AS t(id, v)
+WHERE ceil(v) = CAST('-0.0' AS FLOAT);
+----
+1
+2
+3
+
 # Other operators each rely on a single bound, so the boundary rows check
 # the lower bound (< and >=) and the upper bound (> and <=) separately.
 

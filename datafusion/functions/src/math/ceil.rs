@@ -329,6 +329,9 @@ fn float_preimage_bounds<F: Float + FloatBits>(n: F) -> Option<(F, F)> {
     if n.fract() != F::zero() {
         return None;
     }
+    // -0.0 == 0.0 under SQL comparison, but next_up(-0.0) is +0.0, which
+    // would make the upper bound exclude both zeros.
+    let n = if n == F::zero() { F::zero() } else { n };
     if n - one >= n {
         return None;
     }
@@ -507,6 +510,22 @@ mod tests {
             ScalarValue::Float32(Some(n)),
             ScalarValue::Float32(Some((n - 1.0).next_up())),
             ScalarValue::Float32(Some(n.next_up())),
+        );
+    }
+
+    #[test]
+    fn test_ceil_preimage_negative_zero() {
+        // ceil(x) = -0.0 must match the same rows as ceil(x) = 0.0,
+        // including x = -0.0 and x = 0.0, so the upper bound must be above 0.0.
+        assert_preimage_range(
+            ScalarValue::Float64(Some(-0.0)),
+            ScalarValue::Float64(Some((-1.0_f64).next_up())),
+            ScalarValue::Float64(Some(0.0_f64.next_up())),
+        );
+        assert_preimage_range(
+            ScalarValue::Float32(Some(-0.0)),
+            ScalarValue::Float32(Some((-1.0_f32).next_up())),
+            ScalarValue::Float32(Some(0.0_f32.next_up())),
         );
     }
 
