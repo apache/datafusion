@@ -40,6 +40,7 @@ use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, aggregate_expressions,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion_physical_plan::projection::{
@@ -560,6 +561,22 @@ impl DictionaryPreservation {
                 && !raw_agg.group_expr().null_expr().is_empty())
             || raw_agg.limit_options().is_some()
             || final_agg.limit_options().is_some()
+        {
+            return Ok(None);
+        }
+
+        // EmptyExec can appear below an aggregate after earlier optimizer
+        // rules prove a join input empty. Avoid reconstructing and analyzing
+        // complex group expressions when the whole aggregate input is also
+        // proven empty. Outer joins and unions may still produce rows, so the
+        // EmptyExec alone is not sufficient evidence.
+        let contains_empty_exec = raw_agg
+            .input()
+            .exists(|plan| Ok(plan.downcast_ref::<EmptyExec>().is_some()))?;
+        if contains_empty_exec
+            && context
+                .compute_statistics(raw_agg.input(), &StatisticsArgs::new())
+                .is_ok_and(|statistics| statistics.num_rows == Precision::Exact(0))
         {
             return Ok(None);
         }
@@ -2350,6 +2367,8 @@ impl PhysicalOptimizerRule for DictionaryPreservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use arrow::array::{
         ArrayRef, BooleanArray, DictionaryArray, Int32Array, Int64Array, StringArray,
         StringViewArray,
@@ -2375,7 +2394,6 @@ mod tests {
     use datafusion_physical_expr::expressions::{IsNotNullExpr, LikeExpr};
     use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
     use datafusion_physical_plan::aggregates::PhysicalGroupBy;
-    use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::filter::FilterExec;
     use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
     use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -2514,6 +2532,13 @@ mod tests {
         config: ConfigOptions,
     }
 
+    struct CountingStatisticsContext {
+        config: ConfigOptions,
+        statistics: Arc<Statistics>,
+        calls: AtomicUsize,
+        fail_first: bool,
+    }
+
     impl PhysicalOptimizerContext for FixedStatisticsContext {
         fn config_options(&self) -> &ConfigOptions {
             &self.config
@@ -2542,6 +2567,26 @@ mod tests {
         }
     }
 
+    impl PhysicalOptimizerContext for CountingStatisticsContext {
+        fn config_options(&self) -> &ConfigOptions {
+            &self.config
+        }
+
+        fn compute_statistics(
+            &self,
+            _plan: &Arc<dyn ExecutionPlan>,
+            _args: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_first && call == 0 {
+                return Err(datafusion_common::DataFusionError::Execution(
+                    "expected empty-input statistics probe failure".to_string(),
+                ));
+            }
+            Ok(Arc::clone(&self.statistics))
+        }
+    }
+
     fn optimize_with_statistics(
         plan: Arc<dyn ExecutionPlan>,
         statistics: Statistics,
@@ -2559,6 +2604,24 @@ mod tests {
         let mut config = ConfigOptions::new();
         config.optimizer.enable_dictionary_preservation = true;
         DictionaryPreservation::new_filter_pass().optimize(plan, &config)
+    }
+
+    fn optimize_with_counted_statistics(
+        plan: Arc<dyn ExecutionPlan>,
+        statistics: Statistics,
+        fail_first: bool,
+    ) -> Result<(Arc<dyn ExecutionPlan>, usize)> {
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+        let context = CountingStatisticsContext {
+            config,
+            statistics: Arc::new(statistics),
+            calls: AtomicUsize::new(0),
+            fail_first,
+        };
+        let optimized =
+            DictionaryPreservation::new().optimize_with_context(plan, &context)?;
+        Ok((optimized, context.calls.load(Ordering::Relaxed)))
     }
 
     fn candidate_physical_statistics(
@@ -5941,8 +6004,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn skips_small_post_join_payload() -> Result<()> {
+    fn empty_build_join_aggregate() -> Result<Arc<dyn ExecutionPlan>> {
         let left_schema = Arc::new(Schema::new(vec![Field::new(
             "join_key",
             DataType::Int64,
@@ -5968,12 +6030,43 @@ mod tests {
             NullEquality::NullEqualsNothing,
             false,
         )?) as Arc<dyn ExecutionPlan>;
-        let plan = single_group_aggregate(join, 0)?;
+        single_group_aggregate(join, 0)
+    }
+
+    #[test]
+    fn skips_proven_empty_aggregate_before_group_analysis() -> Result<()> {
+        let plan = empty_build_join_aggregate()?;
+        let statistics = Statistics::new_unknown(plan.schema().as_ref())
+            .with_num_rows(Precision::Exact(0));
+        let (optimized, calls) =
+            optimize_with_counted_statistics(Arc::clone(&plan), statistics, false)?;
 
         // The source is otherwise profitable, but the empty build side proves
-        // that no rows reach the aggregate.
-        let optimized = optimize(Arc::clone(&plan))?;
+        // that no rows reach the aggregate. The precheck should stop after its
+        // one statistics probe instead of retracing all group expressions.
         assert!(Arc::ptr_eq(&optimized, &plan));
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_exec_precheck_falls_through_unless_exact_zero() -> Result<()> {
+        for fail_first in [false, true] {
+            let plan = empty_build_join_aggregate()?;
+            let statistics = Statistics::new_unknown(plan.schema().as_ref())
+                .with_num_rows(Precision::Exact(20_000_000));
+            let (optimized, calls) = optimize_with_counted_statistics(
+                Arc::clone(&plan),
+                statistics,
+                fail_first,
+            )?;
+
+            assert!(
+                !Arc::ptr_eq(&optimized, &plan),
+                "a nonzero or failed probe must fall through to the existing rewrite"
+            );
+            assert!(calls >= 2, "fallthrough should continue statistics checks");
+        }
         Ok(())
     }
 
