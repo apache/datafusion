@@ -883,12 +883,12 @@ There are three options for running h2o benchmarks: `small`, `medium`, and `big`
 ./bench.sh run h2o_big
 ```
 
-4. Run a specific query with a specific data path
+4. Run a specific query
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --path ./benchmarks/data/h2o/G1_1e7_1e7_100_0.csv  --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup groupby --size small --format csv --query 1
 ```
 
 ### h2o benchmarks for join
@@ -906,12 +906,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_join
 ```
 
-To run a specific query with a specific join data paths, the data paths are including 4 table files.
+To run a specific query, select the `join` subgroup. The suite reads the 4 join table files from `data/h2o`.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/join.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup join --size small --format csv --query 1
 ```
 
 ### Extended h2o benchmarks for window
@@ -929,12 +929,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_window
 ```
 
-To run a specific query with a specific window data paths, the data paths are including 4 table files (the same as h2o-join dataset)
+To run a specific query, select the `window` subgroup. It reads the same 4 table files as the h2o join benchmark.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/window.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup window --size small --format csv --query 1
 ```
 
 # Micro-Benchmarks
