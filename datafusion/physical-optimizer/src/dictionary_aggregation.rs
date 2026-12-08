@@ -72,11 +72,11 @@ const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE: usize = 8;
 // Avoid changing representation when too little string data reaches the
 // aggregate for cheaper key hashing to repay the scan and output conversions.
 const MIN_AGGREGATE_VALUE_BYTES: usize = MIN_DICTIONARY_AGGREGATE_VALUE_BYTES;
-// TPC-DS Q57 has about 5.3 MiB of repeated, 16-byte-wide joined dictionary
-// values at the aggregate and benefits from grouping by their integer keys.
-// Keep this relaxation specific to joined payloads; direct scans retain the
-// more conservative 8 MiB gate above.
-const MIN_JOINED_AGGREGATE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+// TPC-DS Q86 has about 1.2 MiB of repeated, 16-byte-wide joined dictionary
+// values after applying the inexact-estimate safety factor and benefits from
+// grouping by integer keys. Keep this relaxation specific to joined payloads;
+// direct scans retain the more conservative 8 MiB gate above.
+const MIN_JOINED_AGGREGATE_VALUE_BYTES: usize = 1024 * 1024;
 // The canonical dictionary aggregation benchmark wins at 10M rows / 1K
 // distinct values for strings at least 16 bytes wide, but loses by 10K
 // distinct values. Keep the NDV signal independent from the byte/work gate so
