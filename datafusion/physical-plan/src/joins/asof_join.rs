@@ -89,7 +89,7 @@ use futures::{Stream, StreamExt, TryStreamExt, future::poll_fn, ready, stream};
 
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{
-    ColumnIndex, JoinKeyComparator, JoinOn, OnceAsync, build_join_schema,
+    ColumnIndex, JoinKeyComparator, JoinOn, OnceAsync, OnceFut, build_join_schema,
     matchable_join_keys,
 };
 use crate::memory::MemoryStream;
@@ -477,19 +477,24 @@ impl ExecutionPlan for AsOfJoinExec {
             1,
             "AsOfJoinExec requires one right partition, found {right_partitions}"
         );
+        let left_partitions = self.left.output_partitioning().partition_count();
         let left_stream = self.left.execute(partition, Arc::clone(&context))?;
         let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
-        let build_metrics = metrics.clone();
-        let right_fut = self.right_fut.try_once(|| {
-            let right_stream = self.right.execute(0, Arc::clone(&context))?;
-            let reservation =
-                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
-            Ok(collect_right_input(
-                right_stream,
-                reservation,
-                build_metrics,
-            ))
-        })?;
+        let right_source = if left_partitions == 1 {
+            RightSource::Stream(self.right.execute(0, Arc::clone(&context))?)
+        } else {
+            let build_metrics = metrics.clone();
+            RightSource::Broadcast(self.right_fut.try_once(|| {
+                let right_stream = self.right.execute(0, Arc::clone(&context))?;
+                let reservation =
+                    MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
+                Ok(collect_right_input(
+                    right_stream,
+                    reservation,
+                    build_metrics,
+                ))
+            })?)
+        };
         let (left_keys, right_keys) = self.on.iter().cloned().unzip();
         let output_schema = self.schema();
         let stream_schema = Arc::clone(&output_schema);
@@ -505,9 +510,13 @@ impl ExecutionPlan for AsOfJoinExec {
         };
         let batch_size = context.session_config().batch_size();
         let stream = stream::once(async move {
-            let mut right_fut = right_fut;
-            let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
-            let right_stream = right_input.stream()?;
+            let (right_stream, right_input) = match right_source {
+                RightSource::Stream(right_stream) => (right_stream, None),
+                RightSource::Broadcast(mut right_fut) => {
+                    let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
+                    (right_input.stream()?, Some(right_input))
+                }
+            };
             let stream = AsOfJoinStream::new(
                 Arc::clone(&stream_schema),
                 InputCursor::new(left_stream, left_keys, left_match),
@@ -743,6 +752,14 @@ impl AsOfJoinExec {
             projection,
         )?))
     }
+}
+
+/// Where one output partition reads its right rows from.
+enum RightSource {
+    /// The only output partition reads the right input directly.
+    Stream(SendableRecordBatchStream),
+    /// Several output partitions share one collected copy of the right input.
+    Broadcast(OnceFut<BroadcastRightInput>),
 }
 
 /// Materialized right input shared by every left output partition.
@@ -1062,8 +1079,9 @@ struct AsOfJoinStream {
     left: InputCursor,
     /// Independent cursor over the shared, ordered right input.
     right: InputCursor,
-    /// Retains the shared right batches and their memory reservation.
-    _right_input: Arc<BroadcastRightInput>,
+    /// Retains the shared right batches and their memory reservation in
+    /// broadcast mode; `None` when the right input is streamed.
+    _right_input: Option<Arc<BroadcastRightInput>>,
     /// Validated ordered match operator.
     op: Operator,
     /// Projected output columns and their input sides.
@@ -1101,7 +1119,7 @@ impl AsOfJoinStream {
         column_indices: Vec<ColumnIndex>,
         batch_size: usize,
         metrics: AsOfJoinMetrics,
-        right_input: Arc<BroadcastRightInput>,
+        right_input: Option<Arc<BroadcastRightInput>>,
     ) -> Self {
         let group_sort_options = vec![
             SortOptions {
@@ -1988,7 +2006,8 @@ mod tests {
     }
 
     // Ensure the build-side memory usage equals the sum of all build-side input
-    // batches, verifying that the build-side buffer is shared.
+    // batches, verifying that the build-side buffer is shared. Two left
+    // partitions force broadcast mode, and the memory limit fits only one copy.
     #[tokio::test]
     async fn shared_right_buffers_are_reserved_once() -> Result<()> {
         let left_schema = Arc::new(Schema::new(vec![
@@ -1997,12 +2016,20 @@ mod tests {
             Field::new("id", DataType::Int32, false),
         ]));
         let left = TestMemoryExec::try_new_exec(
-            &[vec![make_batch(
-                &left_schema,
-                vec![Some("A")],
-                vec![Some(4095)],
-                vec![0],
-            )?]],
+            &[
+                vec![make_batch(
+                    &left_schema,
+                    vec![Some("A")],
+                    vec![Some(4095)],
+                    vec![0],
+                )?],
+                vec![make_batch(
+                    &left_schema,
+                    vec![Some("A")],
+                    vec![Some(2047)],
+                    vec![1],
+                )?],
+            ],
             Arc::clone(&left_schema),
             None,
         )?;
@@ -2050,7 +2077,7 @@ mod tests {
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
 
         let batches = collect(Arc::clone(&exec) as _, context).await?;
-        let prices = batches
+        let mut prices = batches
             .iter()
             .flat_map(|batch| {
                 batch
@@ -2061,7 +2088,8 @@ mod tests {
                     .iter()
             })
             .collect::<Vec<_>>();
-        assert_eq!(prices, vec![Some(4095)]);
+        prices.sort();
+        assert_eq!(prices, vec![Some(2047), Some(4095)]);
 
         let metrics = exec.metrics().expect("ASOF metrics must be present");
         assert_eq!(
