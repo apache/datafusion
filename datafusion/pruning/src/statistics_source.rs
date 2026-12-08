@@ -164,6 +164,7 @@ mod tests {
     use arrow::array::{Int32Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_expr_common::operator::Operator;
+    use datafusion_physical_expr::utils::Guarantee;
 
     /// Column `a` has the bounds `[1, 5]` and `[10, 20]`, and `contained`
     /// rules out the second container for every column.
@@ -411,15 +412,15 @@ mod tests {
             binary(sum(), Operator::Eq, lit(15)),
         );
         let predicate = sum_predicate(expr);
-        let [guarantee] = predicate.target_literal_guarantees() else {
+        let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.target, Sum);
-        assert_eq!(guarantee.expr.to_string(), "a@0 + b@1");
-        assert_eq!(guarantee.literals.len(), 2);
-        // The column forms have no place for an expression.
-        assert!(predicate.literal_guarantees().is_empty());
-        assert!(predicate.literal_columns().is_empty());
+        assert_eq!(guarantee.column, Sum);
+        assert_eq!(guarantee.guarantee, Guarantee::In);
+        assert_eq!(
+            guarantee.literals,
+            HashSet::from([ScalarValue::from(2), ScalarValue::from(15)])
+        );
         // The bounds keep container 0 for the value 2. `contained` rules it
         // out. Container 1 holds only nulls.
         assert_eq!(predicate.prune(&SumStats).unwrap(), [false, false]);
@@ -496,10 +497,11 @@ mod tests {
         // The bounds keep the first container for `a = 3`. `contained` rules
         // out the second container.
         let predicate = column_predicate(binary(col("a", 1), Operator::Eq, lit(3)));
-        let [guarantee] = predicate.target_literal_guarantees() else {
+        let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.target, Column::from_name("a"));
+        assert_eq!(guarantee.column, Column::from_name("a"));
+        assert_eq!(predicate.literal_columns(), ["a"]);
         assert_eq!(predicate.prune(&ColumnStats).unwrap(), [true, false]);
     }
 }

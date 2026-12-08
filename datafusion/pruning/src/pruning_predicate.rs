@@ -7,7 +7,7 @@
 //!
 //! [`Expr`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.Expr.html
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::in_list::{SetMembership, unwrap_scalar};
 use crate::key_range_bitmap_expr::KeyRangeBitmapPruningExpr;
@@ -36,9 +36,7 @@ use datafusion_common::{
 };
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
-use datafusion_physical_expr::utils::{
-    ExprLiteralGuarantee, Guarantee, LiteralGuarantee,
-};
+use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
@@ -379,11 +377,7 @@ pub struct PruningPredicate<T = Column> {
     /// evaluate to `true`.
     ///
     /// See [`PruningPredicate::literal_guarantees`] for more details.
-    target_literal_guarantees: Vec<ExprLiteralGuarantee<T>>,
-    /// The column form of `target_literal_guarantees`, for
-    /// [`PruningPredicate::literal_guarantees`]. Built on first use, so that a
-    /// predicate built for each file does not copy the literals.
-    literal_guarantees: OnceLock<Vec<LiteralGuarantee>>,
+    literal_guarantees: Vec<LiteralGuarantee<T>>,
     /// Maximum IN-list size used to build this predicate.
     max_in_list_size: usize,
     /// Whether its logical inverse can safely prove every row matches.
@@ -596,16 +590,15 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         // Simplify the newly created predicate to get rid of redundant casts, comparisons, etc.
         let predicate_expr =
             PhysicalExprSimplifier::new(&predicate_schema).simplify(predicate_expr)?;
-        let target_literal_guarantees =
-            ExprLiteralGuarantee::analyze(&predicate, |expr| ctx.resolve(expr));
+        let literal_guarantees =
+            LiteralGuarantee::analyze_with(&predicate, |expr| ctx.resolve(expr));
 
         Ok(PruningPredicate {
             schema: file_schema,
             predicate_expr,
             required_columns,
             orig_expr: predicate,
-            target_literal_guarantees,
-            literal_guarantees: OnceLock::new(),
+            literal_guarantees,
             max_in_list_size: self.max_in_list_size,
             can_be_inverted_for_full_match: !properties.has_filter_semantics_only,
         })
@@ -724,6 +717,24 @@ impl PruningPredicate {
             .with_file_schema(schema)
             .try_build(expr)
     }
+
+    /// Names of the columns that are known to be / not be in a set
+    /// of literals (constants). These are the columns the that may be passed to
+    /// [`PruningStatistics::contained`] during pruning.
+    ///
+    /// This is useful to avoid fetching statistics for columns that will not be
+    /// used in the predicate. For example, it can be used to avoid reading
+    /// unneeded bloom filters (a non trivial operation).
+    pub fn literal_columns(&self) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(self.literal_guarantees.len());
+        self.literal_guarantees
+            .iter()
+            .map(|guarantee| guarantee.column.name())
+            // avoid duplicates
+            .filter(|name| seen.insert(*name))
+            .map(|s| s.to_string())
+            .collect()
+    }
 }
 
 impl<T> PruningPredicate<T> {
@@ -752,12 +763,11 @@ impl<T> PruningPredicate<T> {
 
         // Try to prove the predicate can't be true for the containers based on
         // literal guarantees
-        for ExprLiteralGuarantee {
-            target,
+        for LiteralGuarantee {
+            column: target,
             guarantee,
             literals,
-            ..
-        } in &self.target_literal_guarantees
+        } in &self.literal_guarantees
         {
             if let Some(results) = statistics.contained(target, literals) {
                 match guarantee {
@@ -818,27 +828,11 @@ impl<T> PruningPredicate<T> {
     /// expression to possibly be `true`. If any is not satisfied, the
     /// expression is guaranteed to be `null` or `false`.
     ///
-    /// This is the column form of [`Self::target_literal_guarantees`]. It
-    /// leaves out a guarantee on an expression that is not a column. The
-    /// project plans to deprecate this method together with
-    /// [`LiteralGuarantee`]. Use [`Self::target_literal_guarantees`] in new
-    /// code.
-    pub fn literal_guarantees(&self) -> &[LiteralGuarantee] {
-        self.literal_guarantees.get_or_init(|| {
-            self.target_literal_guarantees
-                .iter()
-                .filter_map(LiteralGuarantee::try_from_expr_guarantee)
-                .collect()
-        })
-    }
-
-    /// Returns the literal guarantees that [`Self::prune`] checks with
-    /// [`PruningStatisticsSource::contained`]. Each guarantee holds the
-    /// target that `prune` passes to `contained`.
-    ///
-    /// [`Self::literal_guarantees`] is the column form of these guarantees.
-    pub fn target_literal_guarantees(&self) -> &[ExprLiteralGuarantee<T>] {
-        &self.target_literal_guarantees
+    /// [`Self::prune`] checks each guarantee with
+    /// [`PruningStatisticsSource::contained`]. [`LiteralGuarantee::column`]
+    /// holds the target that `prune` passes to `contained`.
+    pub fn literal_guarantees(&self) -> &[LiteralGuarantee<T>] {
+        &self.literal_guarantees
     }
 
     /// Returns true if this pruning predicate can not prune anything.
@@ -848,7 +842,7 @@ impl<T> PruningPredicate<T> {
     ///
     /// This can happen when a predicate is simplified to a constant `true`
     pub fn always_true(&self) -> bool {
-        is_always_true(&self.predicate_expr) && self.target_literal_guarantees.is_empty()
+        is_always_true(&self.predicate_expr) && self.literal_guarantees.is_empty()
     }
 
     /// Returns the configured maximum IN-list size used to build this predicate.
@@ -908,32 +902,12 @@ impl<T> PruningPredicate<T> {
         }
         // A literal guarantee prunes a container on its own, before the
         // null count terms can keep it.
-        self.target_literal_guarantees.clear();
-        self.literal_guarantees = OnceLock::new();
+        self.literal_guarantees.clear();
         Ok(())
     }
 
     pub fn required_columns(&self) -> &RequiredColumns<T> {
         &self.required_columns
-    }
-
-    /// Names of the columns that are known to be / not be in a set
-    /// of literals (constants). These are the columns the that may be passed to
-    /// [`PruningStatistics::contained`] during pruning.
-    ///
-    /// This is useful to avoid fetching statistics for columns that will not be
-    /// used in the predicate. For example, it can be used to avoid reading
-    /// unneeded bloom filters (a non trivial operation).
-    pub fn literal_columns(&self) -> Vec<String> {
-        let mut seen = HashSet::with_capacity(self.target_literal_guarantees.len());
-        self.target_literal_guarantees
-            .iter()
-            .filter_map(|e| e.expr.downcast_ref::<phys_expr::Column>())
-            .map(|column| column.name())
-            // avoid duplicates
-            .filter(|name| seen.insert(*name))
-            .map(|s| s.to_string())
-            .collect()
     }
 }
 

@@ -114,7 +114,13 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
 }
 
 /// Resolves the expressions that can have statistics in a file with an Arrow
-/// schema. The target is the Arrow field of the values.
+/// schema. The target is the name that `EXPLAIN` shows for the expression:
+///
+/// | Expression                             | Target    |
+/// |----------------------------------------|-----------|
+/// | The column `a`                         | `a`       |
+/// | `get_field(s, 'a')`                    | `s[a]`    |
+/// | `get_field(get_field(s, 'a'), 'b')`    | `s[a][b]` |
 ///
 /// A predicate built with it shows which statistics a scan can read. No
 /// statistics source prunes with it, because no file is open.
@@ -130,11 +136,17 @@ impl<'a> ArrowStatisticsResolver<'a> {
 }
 
 impl StatisticsResolver for ArrowStatisticsResolver<'_> {
-    type Target = FieldRef;
+    type Target = String;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<FieldRef> {
-        let (_, _, field) = statistics_field(self.arrow_schema, expr)?;
-        Some(Arc::clone(field))
+    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+        let (column, path, _) = statistics_field(self.arrow_schema, expr)?;
+        let mut name = column.name().to_string();
+        for field in path {
+            name.push('[');
+            name.push_str(field);
+            name.push(']');
+        }
+        Some(name)
     }
 }
 
@@ -262,27 +274,27 @@ mod tests {
                     converter.and_then(|converter| converter.parquet_column_index()),
                 )
             }),
-            arrow: arrow.map(|field| field.name().clone()),
+            arrow,
         }
     }
 
-    fn leaf(field: &str, leaf: usize) -> Resolved {
+    fn leaf(field: &str, leaf: usize, arrow: &str) -> Resolved {
         Resolved {
             parquet: Some((field.to_string(), leaf, Some(leaf))),
-            arrow: Some(field.to_string()),
+            arrow: Some(arrow.to_string()),
         }
     }
 
     #[test]
     fn struct_field_resolves_to_its_leaf() {
-        assert_eq!(resolve(&get_field(col("s"), "a")), leaf("a", 0));
+        assert_eq!(resolve(&get_field(col("s"), "a")), leaf("a", 0, "s[a]"));
         let b = get_field(get_field(col("s"), "inner"), "b");
-        assert_eq!(resolve(&b), leaf("b", 1));
+        assert_eq!(resolve(&b), leaf("b", 1, "s[inner][b]"));
     }
 
     #[test]
     fn column_resolves_to_its_leaf() {
-        assert_eq!(resolve(&col("c")), leaf("c", 5));
+        assert_eq!(resolve(&col("c")), leaf("c", 5, "c"));
     }
 
     #[test]

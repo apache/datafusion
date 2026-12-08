@@ -1534,8 +1534,8 @@ impl RowGroupsPrunedParquetOpen {
             // Targets that read the same leaf share its Bloom filter.
             let parquet_schema = builder.parquet_schema();
             let mut bloom_filter_leaves = vec![];
-            for guarantee in predicate.target_literal_guarantees() {
-                let leaf = guarantee.target.leaf();
+            for guarantee in predicate.literal_guarantees() {
+                let leaf = guarantee.column.leaf();
                 if !bloom_filter_leaves.contains(&leaf) {
                     bloom_filter_leaves.push(leaf);
                 }
