@@ -3515,12 +3515,18 @@ fn build_in_memory(
         Some(Map::HashMap(hashmap))
     };
 
-    // Normalize and charge key buffers before exact-key index construction.
+    // Rewrite float `-0.0` to `+0.0` once here, so equal keys share one index
+    // group (see `float_semantics`) and probe batches do not rescan the build
+    // side. Arrays without `-0.0`, and non-float keys, are shared rather than
+    // copied.
     let normalized_values: Vec<ArrayRef> = left_values
         .iter()
         .map(|values| float_semantics::normalize(Arc::clone(values)))
         .collect();
 
+    // Join keys that are plain columns share the buffers of `batch`, any other
+    // expression evaluates to new arrays that are kept for the whole join.
+    // The same goes for normalized keys: only a rewritten copy adds memory.
     let mut key_counter = RecordBatchMemoryCounter::new();
     key_counter.count_batch(&batch);
     let keys_size = left_values
