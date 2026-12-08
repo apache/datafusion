@@ -503,12 +503,29 @@ impl std::io::Write for FileSpillWriter {
             )));
         }
 
-        self.file.write_all(buf).map_err(DataFusionError::IoError)?;
+        // A single `write` reports how many bytes reached the file, so the
+        // writer refunds exactly the reserved bytes that did not. With
+        // `write_all`, a failure after a partial write hides that count.
+        let written = match self.file.write(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.disk_manager
+                    .used_disk_space
+                    .fetch_sub(len, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        let written_u64 = written as u64;
+        if written_u64 < len {
+            self.disk_manager
+                .used_disk_space
+                .fetch_sub(len - written_u64, Ordering::Relaxed);
+        }
 
         self.current_file_disk_usage
-            .fetch_add(len, Ordering::Relaxed);
+            .fetch_add(written_u64, Ordering::Relaxed);
 
-        Ok(buf.len())
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1249,6 +1266,36 @@ mod tests {
         // After drop: used_disk_space must be zero (no leak)
         assert_eq!(dm.used_disk_space(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_file_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let file = dm.create_tmp_file("test_failed_write")?;
+
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        drop(writer);
+        let usage_before = dm.used_disk_space();
+        assert_eq!(usage_before, 2);
+
+        // A read-only handle makes every write fail at the OS level.
+        let read_only = std::fs::File::open(file.path().unwrap())?;
+        let file_usage = Arc::new(AtomicU64::new(0));
+        let mut writer = FileSpillWriter {
+            file: read_only,
+            disk_manager: Arc::clone(&dm),
+            current_file_disk_usage: Arc::clone(&file_usage),
+        };
+        assert!(std::io::Write::write(&mut writer, b"this write fails").is_err());
+
+        assert_eq!(dm.used_disk_space(), usage_before);
+        assert_eq!(file_usage.load(Ordering::Relaxed), 0);
+
+        drop(writer);
+        drop(file);
+        assert_eq!(dm.used_disk_space(), 0);
         Ok(())
     }
 
