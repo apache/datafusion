@@ -533,9 +533,10 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        let remapped_children = (children != self.children).then_some(children);
         Ok(Arc::new(Self {
             children: self.children.clone(),
-            remapped_children: Some(children),
+            remapped_children,
             // Note: expression_id is preserved
             inner: Arc::clone(&self.inner),
             // Fresh cache per derived filter — remap depends on this
