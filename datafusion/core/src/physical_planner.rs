@@ -2626,7 +2626,7 @@ fn collect_dml_target_refs(
             // non-branching projections, filters, sorts, limits, or nested aliases
             && resolves_to_target_scan(alias.input.as_ref(), target)
         {
-            allowed_refs.push(TableReference::bare(alias.alias.to_string()));
+            allowed_refs.push(alias.alias.clone());
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -2640,6 +2640,7 @@ fn resolves_to_target_scan(mut plan: &LogicalPlan, target: &TableReference) -> b
             LogicalPlan::Projection(p) => p.input.as_ref(),
             LogicalPlan::Filter(f) => f.input.as_ref(),
             LogicalPlan::Sort(s) => s.input.as_ref(),
+            LogicalPlan::Repartition(r) => r.input.as_ref(),
             LogicalPlan::SubqueryAlias(a) => a.input.as_ref(),
             _ => return false,
         };
@@ -2975,19 +2976,47 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
     Ok(assignments)
 }
 
-fn replace_columns_bottom_up(
+fn resolve_column_index(schema: &DFSchema, col: &Column) -> Result<usize> {
+    let mut matches = (0..schema.fields().len()).filter(|&idx| {
+        let (field_q, field) = schema.qualified_field(idx);
+        field.name() == &col.name
+            && match (col.relation.as_ref(), field_q) {
+                (Some(q), Some(fq)) => q.resolved_eq(fq),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+    });
+    match (matches.next(), matches.next()) {
+        (Some(idx), None) => Ok(idx),
+        (Some(_), Some(_)) => plan_err!(
+            "Ambiguous column reference '{}' in DML schema",
+            col.flat_name()
+        ),
+        (None, _) => Err(datafusion_common::field_not_found(
+            col.relation.clone(),
+            &col.name,
+            schema,
+        )),
+    }
+}
+
+fn replace_columns_against_schema<F>(
     expr: Expr,
-    replacements: &HashMap<Column, Expr>,
-) -> Result<Expr> {
+    schema: &DFSchema,
+    mut replacement_for_index: F,
+) -> Result<Expr>
+where
+    F: FnMut(usize) -> Expr,
+{
     // Use `transform_up` explicitly so newly inserted replacement
     // expressions are not revisited in this pass: their column
     // references belong to the child plan rather than the current
     // node's output schema, and will be resolved when descending.
     expr.transform_up(|e| match &e {
-        Expr::Column(col) => match replacements.get(col) {
-            Some(replacement) => Ok(Transformed::yes(replacement.clone())),
-            None => Ok(Transformed::no(e)),
-        },
+        Expr::Column(col) => {
+            let idx = resolve_column_index(schema, col)?;
+            Ok(Transformed::yes(replacement_for_index(idx)))
+        }
         _ => Ok(Transformed::no(e)),
     })
     .map(|t| t.data)
@@ -3001,18 +3030,15 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
     loop {
         input = match input {
             LogicalPlan::Projection(projection) => {
-                let replacements: HashMap<Column, Expr> = projection
-                    .schema
-                    .columns()
-                    .into_iter()
-                    .zip(projection.expr.iter().map(|e| e.clone().unalias()))
-                    .collect();
-                expr = replace_columns_bottom_up(expr, &replacements)?;
+                expr = replace_columns_against_schema(expr, &projection.schema, |idx| {
+                    projection.expr[idx].clone().unalias()
+                })?;
                 projection.input.as_ref()
             }
             LogicalPlan::Filter(filter) => filter.input.as_ref(),
             LogicalPlan::Sort(sort) => sort.input.as_ref(),
             LogicalPlan::Limit(limit) => limit.input.as_ref(),
+            LogicalPlan::Repartition(repartition) => repartition.input.as_ref(),
             LogicalPlan::SubqueryAlias(alias) => {
                 let input_cols = alias.input.schema().columns();
                 if alias.schema.fields().len() != input_cols.len() {
@@ -3023,25 +3049,9 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
                         input_cols.len()
                     );
                 }
-                let mut replacements = HashMap::with_capacity(input_cols.len() * 2);
-                let mut unqualified_counts: HashMap<&str, usize> =
-                    HashMap::with_capacity(input_cols.len());
-                for field in alias.schema.fields() {
-                    *unqualified_counts.entry(field.name().as_str()).or_insert(0) += 1;
-                }
-                for (alias_col, input_col) in
-                    alias.schema.columns().into_iter().zip(input_cols)
-                {
-                    let replacement = Expr::Column(input_col);
-                    if unqualified_counts.get(alias_col.name.as_str()) == Some(&1) {
-                        replacements.insert(
-                            Column::new_unqualified(alias_col.name.clone()),
-                            replacement.clone(),
-                        );
-                    }
-                    replacements.insert(alias_col, replacement);
-                }
-                expr = replace_columns_bottom_up(expr, &replacements)?;
+                expr = replace_columns_against_schema(expr, &alias.schema, |idx| {
+                    Expr::Column(input_cols[idx].clone())
+                })?;
                 alias.input.as_ref()
             }
             _ => return Ok(expr),
