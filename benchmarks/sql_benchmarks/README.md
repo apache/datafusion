@@ -47,7 +47,7 @@ This file describes the runner internals and how to write a suite. To run
 benchmarks, generate data and compare branches, see
 [the benchmarks README](../README.md#running-the-benchmarks). It covers
 `bench.sh` and the variables it forwards to `benchmark_runner`, such as
-`ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP`, `QUERY` and `SIMULATE_LATENCY`.
+`ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP` and `SIMULATE_LATENCY`.
 
 `benchmark_runner` reads each suite's `.suite` file and exposes the suite's
 configuration as command-line options:

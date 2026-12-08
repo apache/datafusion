@@ -95,11 +95,11 @@ resolved suite and options as JSON without running any query.
 ## Control iterations and timing
 
 For benchmarks that run with `benchmark_runner`, `bench.sh` forwards these
-environment variables as command-line options:
+environment variables as command-line options. The query argument, as in
+`./bench.sh run tpch 21`, becomes `--query`.
 
 | Variable                        | `benchmark_runner` option         | Meaning                                                                                           |
 | ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `QUERY` (or the query argument) | `--query`                         | Runs one query of the suite                                                                       |
 | `BENCH_SUBGROUP`                | `--subgroup`                      | Runs one subgroup of the suite                                                                    |
 | `SIMULATE_LATENCY=true`         | `--simulate-latency`              | Serves local files as if they were remote object storage                                          |
 | `ITERATIONS`                    | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
