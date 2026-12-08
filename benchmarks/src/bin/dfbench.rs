@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! DataFusion benchmark runner
+//! Benchmarks that `benchmark_runner` cannot express as SQL.
+//!
+//! `dict` and `sort-pushdown` remain until their SQL ports land.
 use datafusion::error::Result;
 use datafusion_benchmarks::sort_pushdown;
 
@@ -18,9 +20,7 @@ static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use datafusion_benchmarks::{
-    clickbench, dict, h2o, hj, imdb, nlj, smj, sort_tpch, statistics, tpcds, tpch,
-};
+use datafusion_benchmarks::dict;
 
 #[derive(Debug, Parser)]
 #[command(about = "benchmark command")]
@@ -31,18 +31,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Options {
-    Clickbench(clickbench::RunOpt),
     Dict(dict::RunOpt),
-    H2o(h2o::RunOpt),
-    HJ(hj::RunOpt),
-    Imdb(imdb::RunOpt),
-    Nlj(nlj::RunOpt),
-    Smj(smj::RunOpt),
-    Statistics(statistics::RunOpt),
     SortPushdown(sort_pushdown::RunOpt),
-    SortTpch(sort_tpch::RunOpt),
-    Tpch(tpch::RunOpt),
-    Tpcds(tpcds::RunOpt),
 }
 
 // Main benchmark runner entrypoint
@@ -53,17 +43,7 @@ pub async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Options::Clickbench(opt) => opt.run().await,
         Options::Dict(opt) => opt.run().await,
-        Options::H2o(opt) => opt.run().await,
-        Options::HJ(opt) => opt.run().await,
-        Options::Imdb(opt) => Box::pin(opt.run()).await,
-        Options::Nlj(opt) => opt.run().await,
-        Options::Smj(opt) => opt.run().await,
-        Options::Statistics(opt) => opt.run().await,
         Options::SortPushdown(opt) => opt.run().await,
-        Options::SortTpch(opt) => opt.run().await,
-        Options::Tpch(opt) => Box::pin(opt.run()).await,
-        Options::Tpcds(opt) => Box::pin(opt.run()).await,
     }
 }

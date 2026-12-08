@@ -13,8 +13,6 @@ mod convert;
 pub use convert::ConvertOpt;
 
 use std::fs;
-mod run;
-pub use run::RunOpt;
 
 // we have 21 tables in the IMDB dataset
 pub const IMDB_TABLES: &[&str] = &[
