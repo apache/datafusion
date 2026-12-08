@@ -65,7 +65,7 @@ pub(crate) enum MatchHandle<T> {
 /// See [`JoinHashIndex`](super::directory::JoinHashIndex) for the design overview.
 #[derive(Debug)]
 pub(super) struct MatchedGroups<T> {
-    pub(super) offsets: Vec<usize>,
+    pub(super) offsets: Vec<T>,
     pub(super) rows: Vec<T>,
 }
 
@@ -214,14 +214,14 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
         }
         let num_rows = self.pending.len() + self.counts.len();
         reservation.try_grow(
-            (self.counts.len() + 1) * size_of::<usize>() + num_rows * size_of::<T>(),
+            (self.counts.len() + 1) * size_of::<T>() + num_rows * size_of::<T>(),
         )?;
         let mut offsets = Vec::with_capacity(self.counts.len() + 1);
         let mut rows = vec![T::default(); num_rows];
-        offsets.push(0);
+        offsets.push(T::default());
         for (first, count) in self.first_rows.iter().zip(&mut self.counts) {
-            let start = *offsets.last().unwrap();
-            offsets.push(start + count.as_index());
+            let start = offsets.last().unwrap().as_index();
+            offsets.push(T::from_index(start + count.as_index()));
             rows[start] = *first;
             // Counts become the next write position; no extra scatter cursor.
             *count = T::from_index(start + 1);
@@ -432,10 +432,7 @@ impl<'a, T: RowId> HandleBuilder<'a, T> {
                 let group = group.as_index();
                 self.ensure_group_ends();
                 self.group_count += 1;
-                (
-                    T::from_index(self.storage.offsets[group]),
-                    T::from_index(self.storage.offsets[group + 1]),
-                )
+                (self.storage.offsets[group], self.storage.offsets[group + 1])
             }
         };
         self.row_or_start.push(row_or_start);
@@ -452,10 +449,7 @@ impl<'a, T: RowId> HandleBuilder<'a, T> {
             MatchHandle::Group(group) => {
                 let group = group.as_index();
                 self.ensure_group_ends();
-                (
-                    T::from_index(self.storage.offsets[group]),
-                    T::from_index(self.storage.offsets[group + 1]),
-                )
+                (self.storage.offsets[group], self.storage.offsets[group + 1])
             }
         };
         self.row_or_start[position] = row_or_start;

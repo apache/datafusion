@@ -147,20 +147,20 @@ impl<T: RowId> DenseIntegerDirectory<T> {
         if num_groups > 0 {
             reservation.try_grow(
                 bitmap_bytes(len)
-                    + (num_groups + 1) * size_of::<usize>()
+                    + (num_groups + 1) * size_of::<T>()
                     + grouped_rows * size_of::<T>(),
             )?;
             // Reuse each group's slot as its write cursor into the final rows.
             let mut flags = BooleanBufferBuilder::new(len);
             flags.append_n(len, false);
             offsets.reserve_exact(num_groups + 1);
-            offsets.push(0);
+            offsets.push(T::default());
             for (position, slot) in slots.iter_mut().enumerate() {
                 let count = slot.as_usize();
                 if count > 1 {
                     let start = offsets[offsets.len() - 1];
-                    *slot = T::usize_as(start);
-                    offsets.push(start + count);
+                    *slot = start;
+                    offsets.push(T::usize_as(start.as_usize() + count));
                     flags.set_bit(position, true);
                 }
             }
@@ -296,8 +296,8 @@ impl<T: RowId> DenseIntegerDirectory<T> {
             if group_flags.value(position) {
                 // Zero ends mark singletons; only group hits need positive ends.
                 let ends = ends.get_or_insert_with(|| vec![T::default(); array.len()]);
-                ends[row_or_start.len()] = T::from_index(groups.offsets[id + 1]);
-                row_or_start.push(T::from_index(groups.offsets[id]));
+                ends[row_or_start.len()] = groups.offsets[id + 1];
+                row_or_start.push(groups.offsets[id]);
             } else {
                 row_or_start.push(T::from_index(id));
             }
