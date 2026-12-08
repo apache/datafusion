@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for the existence_join_to_aggregate optimizer rule, which rewrites a
+# semi, anti or mark join decided by one range comparison into a filter against
+# the min or max of the inner input.
+#
+# The queries in existence_join_to_aggregate.slt.part run twice, with the rule
+# off and then on, against the same expected rows: the rule-off plan is the
+# reference.
+
+statement ok
+CREATE TABLE l(a INT, p INT) AS VALUES (1, 0), (3, 0), (3, 0), (5, 1), (NULL, 0), (1, NULL), (7, 2);
+
+statement ok
+CREATE TABLE r(b INT, c INT) AS VALUES (3, 1), (5, 0), (NULL, 1);
+
+statement ok
+CREATE TABLE r_empty(b INT, c INT) AS SELECT * FROM r WHERE false;
+
+statement ok
+CREATE TABLE r_null(b INT, c INT) AS VALUES (NULL, 1), (NULL, 2);
+
+statement ok
+CREATE TABLE f(x DOUBLE) AS VALUES (-1.0), (-0.0), (0.0), (1.0), ('NaN'), ('inf'), ('-inf'), (NULL);
+
+statement ok
+CREATE TABLE f_zero(y DOUBLE) AS VALUES (-0.0), (0.0);
+
+statement ok
+CREATE TABLE f_nan(y DOUBLE) AS VALUES ('NaN'), (1.0);
+
+statement ok
+CREATE TABLE ree_l AS SELECT arrow_cast(column1, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS v FROM (VALUES (1), (1), (7));
+
+statement ok
+CREATE TABLE ree_r AS SELECT arrow_cast(column1, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS v FROM (VALUES (5), (3));
+
+query T
+SELECT arrow_typeof(v) FROM ree_r LIMIT 1;
+----
+RunEndEncoded(non-null Int32, Int32)
+
+# The last of the 100K rows of r_bad fails `10 / b` and `CAST(w AS INT)`. The
+# join has a match for the one row of l_one long before it reads that row.
+statement ok
+CREATE TABLE l_one(a INT) AS VALUES (1);
+
+statement ok
+CREATE TABLE l_empty(a INT) AS SELECT a FROM l_one WHERE false;
+
+statement ok
+CREATE TABLE r_bad AS SELECT CAST(CASE WHEN value = 100000 THEN 0 ELSE 5 END AS INT) AS b, CAST(5 AS INT) AS c, CAST(CASE WHEN value = 100000 THEN 3000000000 ELSE 5 END AS BIGINT) AS w FROM generate_series(1, 100000);
+
+# Key types the rule rewrites, one column each. kl is 1, 3, 5, NULL and kr is
+# 4, 2, NULL in every type, so each column orders its rows the way `i` does.
+# kr has two values, larger first, so a min or max that orders them unlike the
+# comparison, or returns the first or last row, gives different rows.
+statement ok
+CREATE TABLE kl AS SELECT i,
+  arrow_cast(s, 'Utf8') AS utf8,
+  arrow_cast(s, 'LargeUtf8') AS large_utf8,
+  arrow_cast(s, 'Utf8View') AS utf8_view,
+  arrow_cast(s, 'Binary') AS bin,
+  arrow_cast(s, 'LargeBinary') AS large_bin,
+  arrow_cast(s, 'BinaryView') AS bin_view,
+  arrow_cast(arrow_cast(s, 'Binary'), 'FixedSizeBinary(1)') AS fsb,
+  i > 2 AS bool,
+  arrow_cast(i, 'Decimal128(10, 2)') AS dec128,
+  arrow_cast(i, 'Decimal256(40, 2)') AS dec256,
+  arrow_cast(i, 'Date32') AS date32,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Date64') AS date64,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Timestamp(Second, Some("+00:00"))') AS ts_tz,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Time64(Microsecond)') AS time64,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Duration(Second)') AS duration,
+  arrow_cast(CAST(i AS VARCHAR) || ' days', 'Interval(MonthDayNano)') AS iv_mdn,
+  arrow_cast(CAST(i AS VARCHAR) || ' months', 'Interval(YearMonth)') AS iv_ym,
+  arrow_cast(CAST(i AS VARCHAR) || ' days', 'Interval(DayTime)') AS iv_dt
+FROM (VALUES (1, 'a'), (3, 'c'), (5, 'e'), (NULL, NULL)) t(i, s);
+
+statement ok
+CREATE TABLE kr AS SELECT i,
+  arrow_cast(s, 'Utf8') AS utf8,
+  arrow_cast(s, 'LargeUtf8') AS large_utf8,
+  arrow_cast(s, 'Utf8View') AS utf8_view,
+  arrow_cast(s, 'Binary') AS bin,
+  arrow_cast(s, 'LargeBinary') AS large_bin,
+  arrow_cast(s, 'BinaryView') AS bin_view,
+  arrow_cast(arrow_cast(s, 'Binary'), 'FixedSizeBinary(1)') AS fsb,
+  i > 2 AS bool,
+  arrow_cast(i, 'Decimal128(10, 2)') AS dec128,
+  arrow_cast(i, 'Decimal256(40, 2)') AS dec256,
+  arrow_cast(i, 'Date32') AS date32,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Date64') AS date64,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Timestamp(Second, Some("+00:00"))') AS ts_tz,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Time64(Microsecond)') AS time64,
+  arrow_cast(arrow_cast(i, 'Int64'), 'Duration(Second)') AS duration,
+  arrow_cast(CAST(i AS VARCHAR) || ' days', 'Interval(MonthDayNano)') AS iv_mdn,
+  arrow_cast(CAST(i AS VARCHAR) || ' months', 'Interval(YearMonth)') AS iv_ym,
+  arrow_cast(CAST(i AS VARCHAR) || ' days', 'Interval(DayTime)') AS iv_dt
+FROM (VALUES (4, 'd'), (2, 'b'), (NULL, NULL)) t(i, s);
+
+# Nested keys with a NULL element or field: the comparison sorts NULL first,
+# while max puts it last (lists) or skips it (structs), so these must not be
+# rewritten.
+statement ok
+CREATE TABLE ll(a INT[]) AS VALUES ([0]);
+
+statement ok
+CREATE TABLE lr(b INT[]) AS VALUES ([NULL]), ([1]);
+
+statement ok
+CREATE TABLE sl AS SELECT named_struct('x', 0, 'y', 0) AS a;
+
+statement ok
+CREATE TABLE sr AS SELECT * FROM (VALUES (named_struct('x', CAST(NULL AS INT), 'y', 5)), (named_struct('x', 1, 'y', 3))) t(b);
+
+###
+# results: rule off
+###
+
+statement ok
+set datafusion.optimizer.enable_existence_join_to_aggregate = false;
+
+include ./existence_join_to_aggregate.slt.part
+
+###
+# results: rule on
+###
+
+statement ok
+set datafusion.optimizer.enable_existence_join_to_aggregate = true;
+
+include ./existence_join_to_aggregate.slt.part
+
+###
+# plans
+###
+
+# The semi join becomes a filter against max(b), and the physical plan computes it
+# once in a ScalarSubqueryExec before reading l.
+query TT
+EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b);
+----
+logical_plan
+01)Filter: l.a < (<subquery>)
+02)--Subquery:
+03)----Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+04)------SubqueryAlias: __correlated_sq_1
+05)--------TableScan: r projection=[b]
+06)--TableScan: l projection=[a]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--FilterExec: a@0 < scalar_subquery(<pending>)
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--AggregateExec: mode=Single, gby=[], aggr=[max(__correlated_sq_1.b)]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# A widening cast, here added by the analyzer, cannot fail, so it is rewritten.
+query TT
+EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r_bad WHERE l.a < r_bad.w);
+----
+logical_plan
+01)Filter: CAST(l.a AS Int64) < (<subquery>)
+02)--Subquery:
+03)----Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.w)]]
+04)------SubqueryAlias: __correlated_sq_1
+05)--------TableScan: r_bad projection=[w]
+06)--TableScan: l projection=[a]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--FilterExec: CAST(a@0 AS Int64) < scalar_subquery(<pending>)
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--AggregateExec: mode=Final, gby=[], aggr=[max(__correlated_sq_1.w)]
+05)----CoalescePartitionsExec
+06)------AggregateExec: mode=Partial, gby=[], aggr=[max(__correlated_sq_1.w)]
+07)--------DataSourceExec: partitions=4, partition_sizes=[4, 3, 3, 3]
+
+# Anti: the predicate is wrapped in IS NOT TRUE.
+query TT
+EXPLAIN SELECT a FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b);
+----
+logical_plan
+01)Projection: l.a
+02)--Filter: l.p = Int32(0) AND l.a < (<subquery>) IS NOT TRUE
+03)----Subquery:
+04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+05)--------SubqueryAlias: __correlated_sq_1
+06)----------TableScan: r projection=[b]
+07)----TableScan: l projection=[a, p]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--FilterExec: (p@1 = 0 AND a@0 < scalar_subquery(<pending>)) IS DISTINCT FROM true, projection=[a@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--AggregateExec: mode=Single, gby=[], aggr=[max(__correlated_sq_1.b)]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Mark: a projection replaces the join and keeps the mark column the filter reads.
+query TT
+EXPLAIN SELECT a FROM l WHERE l.p = 2 OR EXISTS (SELECT 1 FROM r WHERE l.a < r.b);
+----
+logical_plan
+01)Projection: l.a
+02)--Filter: l.p = Int32(2) OR l.a < (<subquery>) IS TRUE
+03)----Subquery:
+04)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+05)--------SubqueryAlias: __correlated_sq_1
+06)----------TableScan: r projection=[b]
+07)----TableScan: l projection=[a, p]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--FilterExec: p@1 = 2 OR (a@0 < scalar_subquery(<pending>)) IS NOT DISTINCT FROM true, projection=[a@0]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--AggregateExec: mode=Single, gby=[], aggr=[max(__correlated_sq_1.b)]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# With physical scalar subqueries disabled, ScalarSubqueryToJoin runs after this
+# rule and turns the max into a one-row join.
+statement ok
+set datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+query TT
+EXPLAIN SELECT a FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b);
+----
+logical_plan
+01)Projection: l.a
+02)--Inner Join:  Filter: l.a < __scalar_sq_2.max(__correlated_sq_1.b)
+03)----TableScan: l projection=[a]
+04)----SubqueryAlias: __scalar_sq_2
+05)------Aggregate: groupBy=[[]], aggr=[[max(__correlated_sq_1.b)]]
+06)--------SubqueryAlias: __correlated_sq_1
+07)----------TableScan: r projection=[b]
+physical_plan
+01)NestedLoopJoinExec: join_type=Inner, filter=a@0 < max(__correlated_sq_1.b)@1, projection=[a@1]
+02)--AggregateExec: mode=Single, gby=[], aggr=[max(__correlated_sq_1.b)]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+5 1
+7 2
+NULL 0
+
+statement ok
+reset datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
+
+# A single optimizer pass is enough: the rule creates its scalar subqueries
+# before ScalarSubqueryToJoin, which would otherwise only see them on a later pass.
+statement ok
+set datafusion.optimizer.max_passes = 1;
+
+statement ok
+set datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+
+statement ok
+reset datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
+
+statement ok
+reset datafusion.optimizer.max_passes;
+
+statement ok
+reset datafusion.optimizer.enable_existence_join_to_aggregate;
+
+statement ok
+DROP TABLE l;
+
+statement ok
+DROP TABLE r;
+
+statement ok
+DROP TABLE r_empty;
+
+statement ok
+DROP TABLE r_null;
+
+statement ok
+DROP TABLE f;
+
+statement ok
+DROP TABLE f_zero;
+
+statement ok
+DROP TABLE f_nan;
+
+statement ok
+DROP TABLE ree_l;
+
+statement ok
+DROP TABLE ree_r;
+
+statement ok
+DROP TABLE ll;
+
+statement ok
+DROP TABLE lr;
+
+statement ok
+DROP TABLE sl;
+
+statement ok
+DROP TABLE sr;
+
+statement ok
+DROP TABLE l_one;
+
+statement ok
+DROP TABLE l_empty;
+
+statement ok
+DROP TABLE r_bad;
+
+statement ok
+DROP TABLE kl;
+
+statement ok
+DROP TABLE kr;
