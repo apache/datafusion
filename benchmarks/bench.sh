@@ -1828,10 +1828,8 @@ run_asof_join() {
 
 # Runs the nlj benchmark
 run_nlj() {
-    RESULTS_FILE="${RESULTS_DIR}/nlj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running nlj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- nlj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner nlj nlj
 }
 
 # Runs the hj benchmark
