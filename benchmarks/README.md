@@ -658,7 +658,13 @@ See [`sort_tpch.rs`](src/sort_tpch.rs) for more details.
  cargo run --release --bin dfbench -- sort-tpch --sorted --limit 10 -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json'
 ```
 
-4. Run all queries with `bench.sh` script:
+4. Run all queries through the SQL benchmark runner, which `bench.sh` uses:
+
+```bash
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 -o '/tmp/sort_tpch.json'
+```
+
+5. Run all queries with `bench.sh` script:
 
 ```bash
 ./bench.sh run sort_tpch
