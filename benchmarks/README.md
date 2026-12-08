@@ -793,7 +793,7 @@ Alternatively benchmark the specific query (Q30, SF=1):
 More help
 
 ```shell
-cargo run --release --bin dfbench -- tpcds --help
+cargo run --release --bin benchmark_runner -- tpcds --help
 ```
 
 ## External Aggregation

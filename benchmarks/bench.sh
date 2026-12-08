@@ -497,7 +497,7 @@ main() {
                     run_asof_join
                     run_nlj
                     run_hj
-                    run_tpcds
+                    run_tpcds "1"
                     run_smj
                     run_dict 
                     run_null_aware_join
@@ -1088,11 +1088,8 @@ run_tpcds() {
         exit 1
     fi
 
-    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf$SCALE_FACTOR.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner "tpcds_sf${SCALE_FACTOR}" tpcds --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the compile profile benchmark helper
