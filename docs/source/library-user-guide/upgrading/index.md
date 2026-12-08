@@ -142,7 +142,7 @@ aligns with the SQL specification ([#27393]). Add an explicit `ORDER BY` when
 output order matters. No extra sort runs if the input is already ordered that
 way.
 
-```txt
+```sql
 -- Before
 COPY (SELECT * FROM t) TO 'ordered.parquet';
 -- After
