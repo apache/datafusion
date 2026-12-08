@@ -1886,10 +1886,7 @@ run_grouped_count_distinct() {
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.
 run_array_agg_distinct() {
     echo "Running array_agg_distinct benchmark..."
-    debug_run env BENCH_NAME=array_agg_distinct \
-      BENCH_RESULTS_FILE="$(sql_results_file array_agg_distinct)" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner array_agg_distinct array_agg_distinct
 }
 
 
