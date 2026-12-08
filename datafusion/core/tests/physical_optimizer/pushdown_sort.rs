@@ -1904,6 +1904,29 @@ fn test_sort_pushdown_exact_more_partitions_becomes_merge() {
 }
 
 #[test]
+fn test_sort_pushdown_exact_no_partitions_becomes_merge() {
+    // A source can answer with no partitions, for example when it has nothing to read.
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let plan = sort_exec(ordering, splitting_scan(true, 0));
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+        -   TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC]
+          -   BufferExec: capacity=1073741824
+          -     TestScan: requested_ordering=[a@0 ASC]
+    "
+    );
+}
+
+#[test]
 fn test_sort_pushdown_exact_more_partitions_without_fetch() {
     let a = sort_expr("a", &schema());
     let ordering = LexOrdering::new(vec![a]).unwrap();

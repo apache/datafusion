@@ -328,7 +328,7 @@ fn merge_fetch_covers(sort_fetch: Option<usize>, merge_fetch: Option<usize>) -> 
 /// chose the count, which can be large, and a partition whose rows sort after
 /// another's keeps reading until its buffer is full, so the partitions share
 /// `buffer_capacity` instead of each taking all of it. A partition still buffers
-/// at least one batch.
+/// at least one batch, and a source with no partitions gets `buffer_capacity`.
 fn partition_buffer_capacity(
     buffer_capacity: usize,
     input_partitions: usize,
@@ -338,7 +338,7 @@ fn partition_buffer_capacity(
     if partitions == input_partitions {
         buffer_capacity
     } else {
-        (buffer_capacity / partitions).max(1)
+        (buffer_capacity / partitions.max(1)).max(1)
     }
 }
 
