@@ -369,6 +369,13 @@ FLAGS:
 ...
 ```
 
+The `cancellation` Criterion benchmark measures query cancellation latency.
+It generates its data in `$DATA_DIR/cancellation` on the first run.
+
+```shell
+cargo bench --bench cancellation
+```
+
 # Profiling Memory Stats for each benchmark query
 
 The `mem_profile` program wraps benchmark execution to measure memory usage statistics, such as peak RSS. It runs each benchmark query in a separate subprocess, capturing the child process’s stdout to print structured output.

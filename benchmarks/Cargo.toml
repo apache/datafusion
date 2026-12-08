@@ -59,6 +59,10 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 harness = false
+name = "cancellation"
+
+[[bench]]
+harness = false
 name = "sql"
 
 [[bench]]
