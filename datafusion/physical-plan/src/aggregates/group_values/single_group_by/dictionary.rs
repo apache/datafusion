@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
-use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, DictionaryArray, Int64Array, make_array};
 use arrow::compute::take;
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int8Type, Int16Type,
@@ -150,11 +150,41 @@ struct GroupValuesDictionary<K: ArrowDictionaryKeyType + Send + Sync> {
     cached_values: Option<Weak<dyn Array>>,
     /// Group id for both null keys and keys that point to null values.
     null_group: Option<usize>,
+    /// Dictionary value type returned to callers. The internal value type may
+    /// make nested fields nullable so `take` can materialize an outer null key.
+    output_value_type: DataType,
+    internal_value_type: DataType,
     _phantom: PhantomData<K>,
 }
 
 impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
     fn try_new(value_field: Field, group_clustering: &GroupClustering) -> Result<Self> {
+        let output_value_type = value_field.data_type().clone();
+        let internal_value_type = match &output_value_type {
+            DataType::RunEndEncoded(run_ends, values) if !values.is_nullable() => {
+                DataType::RunEndEncoded(
+                    Arc::clone(run_ends),
+                    Arc::new(values.as_ref().clone().with_nullable(true)),
+                )
+            }
+            DataType::Union(fields, mode) => DataType::Union(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (type_id, field))| {
+                        let field = if index == 0 {
+                            field.as_ref().clone().with_nullable(true)
+                        } else {
+                            field.as_ref().clone()
+                        };
+                        (type_id, Arc::new(field))
+                    })
+                    .collect(),
+                *mode,
+            ),
+            _ => output_value_type.clone(),
+        };
+        let value_field = value_field.with_data_type(internal_value_type.clone());
         let schema = Arc::new(Schema::new(vec![value_field]));
         let values = new_inner_group_values(schema, group_clustering)?;
         Ok(Self {
@@ -162,8 +192,34 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
             value_to_group: ValueToGroup::default(),
             cached_values: None,
             null_group: None,
+            output_value_type,
+            internal_value_type,
             _phantom: PhantomData,
         })
+    }
+
+    fn build_output_dictionary(
+        &self,
+        values: ArrayRef,
+        groups: Option<&[usize]>,
+        null_slot: Option<usize>,
+    ) -> Result<ArrayRef> {
+        let dictionary = into_dictionary::<K>(values, groups, null_slot);
+        let dictionary = dictionary.as_dictionary::<K>();
+        if dictionary.values().data_type() == &self.output_value_type {
+            return Ok(Arc::new(dictionary.clone()));
+        }
+
+        let data = dictionary
+            .values()
+            .to_data()
+            .into_builder()
+            .data_type(self.output_value_type.clone())
+            .build()?;
+        Ok(Arc::new(DictionaryArray::<K>::new(
+            dictionary.keys().clone(),
+            make_array(data),
+        )))
     }
 
     fn sync_cache(&mut self, values: &ArrayRef, num_keys: usize) {
@@ -270,7 +326,24 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
                     PendingValue::NullKey => None,
                 })
                 .collect();
-            let pending_values = match take(values.as_ref(), &indices, None) {
+            let values_for_take = if values.data_type() == &self.internal_value_type {
+                Arc::clone(values)
+            } else {
+                let data = match values
+                    .to_data()
+                    .into_builder()
+                    .data_type(self.internal_value_type.clone())
+                    .build()
+                {
+                    Ok(data) => data,
+                    Err(error) => {
+                        self.reset_pending(&pending);
+                        return Err(error.into());
+                    }
+                };
+                make_array(data)
+            };
+            let pending_values = match take(values_for_take.as_ref(), &indices, None) {
                 Ok(values) => values,
                 Err(error) => {
                     self.reset_pending(&pending);
@@ -343,7 +416,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         debug_assert_eq!(output.len(), 1);
         let values = output.pop().expect("one dictionary value column");
         self.remove_groups(emit_to);
-        Ok(vec![into_dictionary::<K>(values, None, emitted_null)])
+        Ok(vec![self.build_output_dictionary(
+            values,
+            None,
+            emitted_null,
+        )?])
     }
 
     fn values_preserving(
@@ -356,7 +433,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             let mut output = self.values.values_preserving(selection)?;
             debug_assert_eq!(output.len(), 1);
             let values = output.pop().expect("one dictionary value column");
-            return Ok(vec![into_dictionary::<K>(values, None, self.null_group)]);
+            return Ok(vec![self.build_output_dictionary(
+                values,
+                None,
+                self.null_group,
+            )?]);
         }
 
         let mut group_to_unique = HashMap::with_capacity(selection.len());
@@ -379,11 +460,11 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         let null_slot = self
             .null_group
             .and_then(|group| group_to_unique.get(&group).copied());
-        Ok(vec![into_dictionary::<K>(
+        Ok(vec![self.build_output_dictionary(
             values,
             Some(&selected_groups),
             null_slot,
-        )])
+        )?])
     }
 
     fn supports_values_preserving(&self) -> bool {
@@ -441,9 +522,11 @@ pub(in crate::aggregates::group_values) fn new_group_values(
 mod tests {
     use arrow::array::{
         ArrayRef, DictionaryArray, Int8Array, Int32Array, RunArray, StringArray,
+        UnionArray,
     };
+    use arrow::buffer::ScalarBuffer;
     use arrow::compute::cast;
-    use arrow::datatypes::{Int8Type, Int32Type};
+    use arrow::datatypes::{Int8Type, Int32Type, UnionFields};
 
     use super::*;
 
@@ -696,7 +779,7 @@ mod tests {
             true,
         )]));
         let mut group_values = crate::aggregates::group_values::new_group_values(
-            schema,
+            Arc::clone(&schema),
             &GroupClustering::None,
         )
         .unwrap();
@@ -705,6 +788,56 @@ mod tests {
         group_values.intern(&[dictionary], &mut groups).unwrap();
 
         assert_eq!(groups, vec![0, 1]);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        assert_eq!(str_values(&emitted[0]), vec![Some("value".into()), None]);
+    }
+
+    #[test]
+    fn outer_null_key_with_non_nullable_union_child() {
+        let union_fields = UnionFields::try_new(
+            vec![5],
+            vec![Field::new("value", DataType::Int32, false)],
+        )
+        .unwrap();
+        let union: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                union_fields,
+                ScalarBuffer::from(vec![5]),
+                Some(ScalarBuffer::from(vec![0])),
+                vec![Arc::new(Int32Array::from(vec![42]))],
+            )
+            .unwrap(),
+        );
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), None]),
+            union,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let mut group_values = crate::aggregates::group_values::new_group_values(
+            Arc::clone(&schema),
+            &GroupClustering::None,
+        )
+        .unwrap();
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        assert_eq!(groups, vec![0, 1]);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        let dictionary = emitted[0].as_dictionary::<Int32Type>();
+        assert_eq!(dictionary.keys(), &Int32Array::from(vec![Some(0), None]));
+        let union = dictionary
+            .values()
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap();
+        assert_eq!(union.child(5).as_primitive::<Int32Type>().values(), &[42]);
     }
 
     #[test]
