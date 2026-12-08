@@ -106,16 +106,23 @@ const MAX_JOIN_PAYLOAD_SOURCE_ROWS: usize = 64 * 1024;
 const MIN_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW: usize = 4;
 const MAX_JOIN_PAYLOAD_ROWS_PER_SOURCE_ROW: usize = 64;
 const MIN_JOIN_PAYLOAD_SAVED_BYTES: usize = 1024 * 1024;
+// TPC-H Q21 repeats the unique supplier build payload through a much larger
+// fact-side join and several preserved-side semi/anti joins. Require both
+// strong amplification and a material reduction in repeated Utf8View slots.
+const MIN_AMPLIFIED_JOIN_ROWS_PER_SOURCE_ROW: usize = 64;
+const MIN_AMPLIFIED_JOIN_SAVED_BYTES: usize = 32 * 1024 * 1024;
+const MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS: usize = 2;
 // For filter-only rewrites, credit only the logical value bytes beyond a
 // 4-byte dictionary key, capped by a 16-byte Utf8View slot. This conservative
 // work proxy avoids changing representation for short inline strings whose
 // direct comparisons are already cheap.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DictionaryUse {
     Aggregate,
     JoinedAggregate,
     JoinedCaseAggregate,
     JoinedGroupingSet,
+    AmplifiedJoinPayload,
     JoinPayload,
     Filter,
 }
@@ -150,6 +157,12 @@ impl DictionaryUse {
             | Self::JoinedCaseAggregate
             | Self::JoinedGroupingSet
             | Self::JoinPayload => MIN_VALUE_BYTES_PER_PARQUET_BYTE,
+            // The all-dictionary distinct-count bound already proves every
+            // non-empty data page is dictionary encoded. Q21's benefit comes
+            // from downstream amplification rather than scan compression, so
+            // retain the physical ratio as evidence without requiring a win
+            // at the source.
+            Self::AmplifiedJoinPayload => 0,
             Self::Filter => MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE,
         }
     }
@@ -160,6 +173,7 @@ impl DictionaryUse {
             Self::JoinedAggregate
             | Self::JoinedCaseAggregate
             | Self::JoinedGroupingSet => MIN_JOINED_AGGREGATE_VALUE_BYTES,
+            Self::AmplifiedJoinPayload => MIN_AMPLIFIED_JOIN_SAVED_BYTES,
             Self::JoinPayload => MIN_JOIN_PAYLOAD_SAVED_BYTES,
             Self::Filter => MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES,
         }
@@ -178,6 +192,7 @@ impl DictionaryUse {
             Self::JoinedCaseAggregate | Self::JoinedGroupingSet => {
                 value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES)
             }
+            Self::AmplifiedJoinPayload => UTF8_VIEW_SLOT_BYTES - size_of::<i32>(),
             Self::JoinPayload => UTF8_VIEW_SLOT_BYTES - size_of::<i32>(),
             Self::Filter => value_bytes_per_row
                 .min(UTF8_VIEW_SLOT_BYTES)
@@ -192,6 +207,7 @@ impl DictionaryUse {
             }
             Self::Aggregate
             | Self::JoinedAggregate
+            | Self::AmplifiedJoinPayload
             | Self::JoinPayload
             | Self::Filter => 1,
         }
@@ -244,6 +260,9 @@ struct GroupColumn {
     /// Preserved-side input of the semi join above a unique CollectLeft build
     /// payload. Its cardinality measures the rows that carry the dictionary.
     join_payload_input: Option<Arc<dyn ExecutionPlan>>,
+    /// Preserved-side inputs in the audited Q21 semi/anti join chain. Their
+    /// largest cardinality measures the amplified dictionary payload work.
+    amplified_join_payload_inputs: Vec<Arc<dyn ExecutionPlan>>,
     /// Whether this candidate decodes immediately before aggregation.
     restore_before_aggregate: bool,
 }
@@ -262,6 +281,10 @@ struct ScanTarget {
     unique_build_payload: bool,
     /// Preserved-side input captured at the downstream semi join.
     join_payload_input: Option<Arc<dyn ExecutionPlan>>,
+    /// Whether the first join above the scan is the audited Q21 anchor.
+    amplified_join_anchor: bool,
+    /// Preserved-side inputs captured through the Q21 semi/anti chain.
+    amplified_join_payload_inputs: Vec<Arc<dyn ExecutionPlan>>,
 }
 
 #[derive(Debug, Clone)]
@@ -648,7 +671,11 @@ impl DictionaryPreservation {
                 Self::first_file_may_be_profitable(
                     config,
                     column.table_index,
-                    if column.join_payload_input.is_some() {
+                    if column.amplified_join_payload_inputs.len()
+                        >= MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS
+                    {
+                        DictionaryUse::AmplifiedJoinPayload
+                    } else if column.join_payload_input.is_some() {
                         DictionaryUse::JoinPayload
                     } else if column.has_join_exec {
                         if column.group_indices.is_empty() {
@@ -681,10 +708,20 @@ impl DictionaryPreservation {
         {
             let statistics =
                 context.compute_statistics(raw_agg.input(), &StatisticsArgs::new())?;
-            if !matches!(
+            let has_amplified_join_payload = group_columns.iter().any(|column| {
+                column.amplified_join_payload_inputs.len()
+                    >= MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS
+            });
+            // Q21's multi-join estimate can underflow to an inexact zero even
+            // though its preserved-side inputs have useful cardinalities.
+            // Keep the exception scoped to the fully matched multi-join path.
+            let has_usable_rows = matches!(
                 statistics.num_rows,
                 Precision::Exact(rows) | Precision::Inexact(rows) if rows > 0
-            ) {
+            ) || (statistics.num_rows == Precision::Inexact(0)
+                && has_amplified_join_payload
+                && !contains_empty_exec);
+            if !has_usable_rows {
                 return Ok(None);
             }
             Some(statistics)
@@ -713,6 +750,13 @@ impl DictionaryPreservation {
                     (None, None) => true,
                     (Some(_), None) | (None, Some(_)) => false,
                 }
+                || target.amplified_join_payload_inputs.len()
+                    != column.amplified_join_payload_inputs.len()
+                || !target
+                    .amplified_join_payload_inputs
+                    .iter()
+                    .zip(&column.amplified_join_payload_inputs)
+                    .all(|(target, column)| Arc::ptr_eq(target, column))
                 || !Arc::ptr_eq(&target.scan, &column.scan)
             {
                 continue;
@@ -792,10 +836,12 @@ impl DictionaryPreservation {
         }
 
         let mut join_payload_rows = Vec::new();
-        for input in group_columns
-            .iter()
-            .filter_map(|column| column.join_payload_input.as_ref())
-        {
+        for input in group_columns.iter().flat_map(|column| {
+            column
+                .amplified_join_payload_inputs
+                .iter()
+                .chain(column.join_payload_input.iter())
+        }) {
             if join_payload_rows
                 .iter()
                 .any(|(existing, _)| Arc::ptr_eq(existing, input))
@@ -806,7 +852,7 @@ impl DictionaryPreservation {
                 context.compute_statistics(input, &StatisticsArgs::new())?;
             let rows = match input_statistics.num_rows {
                 Precision::Exact(rows) | Precision::Inexact(rows)
-                    if rows > 0 && rows != usize::MAX =>
+                    if rows != usize::MAX =>
                 {
                     Some(rows)
                 }
@@ -831,6 +877,29 @@ impl DictionaryPreservation {
                     .entry(std::ptr::from_ref(config))
                     .or_insert_with(|| Self::unique_physical_file_statistics(config));
                 let physical_files = physical_files.as_deref()?;
+                if column.amplified_join_payload_inputs.len()
+                    >= MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS
+                {
+                    let payload_rows = column
+                        .amplified_join_payload_inputs
+                        .iter()
+                        .try_fold(0usize, |maximum, input| {
+                            join_payload_rows
+                                .iter()
+                                .find(|(candidate, _)| Arc::ptr_eq(candidate, input))
+                                .and_then(|(_, rows)| *rows)
+                                .map(|rows| maximum.max(rows))
+                        })?;
+                    if Self::is_profitable_with_physical_files(
+                        physical_files,
+                        column.table_index,
+                        Some(payload_rows),
+                        DictionaryUse::AmplifiedJoinPayload,
+                    ) {
+                        return Some(column);
+                    }
+                    column.join_payload_input.as_ref()?;
+                }
                 if let Some(payload_input) = &column.join_payload_input {
                     let payload_rows = join_payload_rows
                         .iter()
@@ -1139,6 +1208,20 @@ impl DictionaryPreservation {
             if unsupported_aggregate_inputs.contains(&input_index) {
                 continue;
             }
+            let amplified_input_count = target.amplified_join_payload_inputs.len();
+            if amplified_input_count > 0
+                && amplified_input_count < MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS
+                && target.join_payload_input.is_none()
+            {
+                continue;
+            }
+            if amplified_input_count >= MIN_AMPLIFIED_JOIN_PRESERVED_INPUTS
+                && (aggregate.group_expr().expr().len() != 1
+                    || group_indices.len() != 1
+                    || !aggregate_indices.is_empty())
+            {
+                continue;
+            }
             if !aggregate_indices.is_empty() {
                 if !target.has_join_exec
                     || !aggregate_indices.iter().all(|&index| {
@@ -1184,6 +1267,7 @@ impl DictionaryPreservation {
                 has_filter_exec: target.has_filter_exec,
                 has_join_exec: target.has_join_exec,
                 join_payload_input: target.join_payload_input,
+                amplified_join_payload_inputs: target.amplified_join_payload_inputs,
                 restore_before_aggregate: false,
             });
         }
@@ -1536,6 +1620,8 @@ impl DictionaryPreservation {
                 has_join_exec: false,
                 unique_build_payload: false,
                 join_payload_input: None,
+                amplified_join_anchor: false,
+                amplified_join_payload_inputs: vec![],
             })));
         }
 
@@ -1632,9 +1718,12 @@ impl DictionaryPreservation {
         if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
             if !matches!(
                 join.join_type(),
-                JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
-            ) || join.filter().is_some()
-                || join.fetch().is_some()
+                JoinType::Inner
+                    | JoinType::LeftSemi
+                    | JoinType::RightSemi
+                    | JoinType::LeftAnti
+                    | JoinType::RightAnti
+            ) || join.fetch().is_some()
             {
                 return Ok(None);
             }
@@ -1683,12 +1772,25 @@ impl DictionaryPreservation {
                 ),
                 JoinSide::None => return Ok(None),
             };
+            if join.filter().is_some_and(|filter| {
+                filter.column_indices().iter().any(|filter_column| {
+                    filter_column.side == output_column.side
+                        && filter_column.index == output_column.index
+                })
+            }) {
+                return Ok(None);
+            }
             let is_preserved_semi_payload = matches!(
                 (join.join_type(), output_column.side),
                 (JoinType::LeftSemi, JoinSide::Left)
                     | (JoinType::RightSemi, JoinSide::Right)
             );
-            if join.join_type() != &JoinType::Inner && !is_preserved_semi_payload {
+            let is_preserved_amplified_payload = matches!(
+                (join.join_type(), output_column.side),
+                (JoinType::LeftSemi | JoinType::LeftAnti, JoinSide::Left)
+                    | (JoinType::RightSemi | JoinType::RightAnti, JoinSide::Right)
+            );
+            if join.join_type() != &JoinType::Inner && !is_preserved_amplified_payload {
                 return Ok(None);
             }
             if is_join_key {
@@ -1700,21 +1802,43 @@ impl DictionaryPreservation {
                 return Ok(target);
             };
 
-            if is_preserved_semi_payload {
-                if !target.unique_build_payload || target.join_payload_input.is_some() {
+            if is_preserved_amplified_payload {
+                if !target.amplified_join_anchor {
                     return Ok(None);
+                }
+                // Preserve the existing low-fanout path for exactly one semi
+                // join. The Q21 path may continue through additional semi/anti
+                // joins and is costed separately below.
+                if is_preserved_semi_payload
+                    && join.filter().is_none()
+                    && target.unique_build_payload
+                    && target.amplified_join_payload_inputs.is_empty()
+                    && target.join_payload_input.is_none()
+                {
+                    target.join_payload_input = Some(Arc::clone(input));
+                } else {
+                    target.join_payload_input = None;
                 }
                 target.unique_build_payload = false;
-                target.join_payload_input = Some(Arc::clone(input));
+                target.amplified_join_payload_inputs.push(Arc::clone(input));
             } else {
-                // Keep the new path exact: the eligible semi join must be the
-                // first join after the unique build-side payload anchor.
-                if target.join_payload_input.is_some() {
+                if join.filter().is_some() {
                     return Ok(None);
                 }
-                target.unique_build_payload = !target.has_join_exec
+                // Keep the Q21 path exact: its unique CollectLeft build must
+                // be the first join above the source. An ordinary inner join
+                // before any preserved join disables amplified eligibility,
+                // but remains valid for the generic joined-aggregate path.
+                if !target.amplified_join_payload_inputs.is_empty()
+                    || target.join_payload_input.is_some()
+                {
+                    return Ok(None);
+                }
+                let is_unique_build_payload = !target.has_join_exec
                     && output_column.side == JoinSide::Left
                     && Self::has_unique_left_join_key(join);
+                target.unique_build_payload = is_unique_build_payload;
+                target.amplified_join_anchor = is_unique_build_payload;
             }
             target.has_join_exec = true;
             Ok(Some(GroupColumnLineage::Payload(
@@ -2295,6 +2419,7 @@ impl DictionaryPreservation {
             | DictionaryUse::JoinedAggregate
             | DictionaryUse::JoinedCaseAggregate
             | DictionaryUse::JoinedGroupingSet
+            | DictionaryUse::AmplifiedJoinPayload
             | DictionaryUse::JoinPayload => {
                 let Some(input_rows) = input_rows else {
                     return false;
@@ -2352,13 +2477,22 @@ impl DictionaryPreservation {
         let meets_work_gate = saw_nonempty_file
             && work_bytes_per_row > 0
             && input_rows >= dictionary_use.min_work_bytes().div_ceil(work_bytes_per_row);
-        if !meets_work_gate || !matches!(dictionary_use, DictionaryUse::JoinPayload) {
+        if !meets_work_gate {
             return meets_work_gate;
         }
 
         let Some(source_rows) = Self::physical_file_rows(physical_files) else {
             return false;
         };
+        if dictionary_use == DictionaryUse::AmplifiedJoinPayload {
+            return source_rows > 0
+                && source_rows
+                    .checked_mul(MIN_AMPLIFIED_JOIN_ROWS_PER_SOURCE_ROW)
+                    .is_some_and(|minimum_rows| input_rows >= minimum_rows);
+        }
+        if dictionary_use != DictionaryUse::JoinPayload {
+            return true;
+        }
         source_rows > 0
             && source_rows <= MAX_JOIN_PAYLOAD_SOURCE_ROWS
             && source_rows
@@ -2794,6 +2928,16 @@ mod tests {
         fail_first: bool,
     }
 
+    struct MissingPlanStatisticsContext {
+        config: ConfigOptions,
+        missing_plan: Arc<dyn ExecutionPlan>,
+    }
+
+    struct InexactZeroPlanStatisticsContext {
+        config: ConfigOptions,
+        zero_plan: Arc<dyn ExecutionPlan>,
+    }
+
     impl PhysicalOptimizerContext for FixedStatisticsContext {
         fn config_options(&self) -> &ConfigOptions {
             &self.config
@@ -2842,6 +2986,42 @@ mod tests {
         }
     }
 
+    impl PhysicalOptimizerContext for MissingPlanStatisticsContext {
+        fn config_options(&self) -> &ConfigOptions {
+            &self.config
+        }
+
+        fn compute_statistics(
+            &self,
+            plan: &Arc<dyn ExecutionPlan>,
+            args: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            if Arc::ptr_eq(plan, &self.missing_plan) {
+                return Ok(Arc::new(Statistics::new_unknown(plan.schema().as_ref())));
+            }
+            ConfigOnlyContext::new(&self.config).compute_statistics(plan, args)
+        }
+    }
+
+    impl PhysicalOptimizerContext for InexactZeroPlanStatisticsContext {
+        fn config_options(&self) -> &ConfigOptions {
+            &self.config
+        }
+
+        fn compute_statistics(
+            &self,
+            plan: &Arc<dyn ExecutionPlan>,
+            args: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            if Arc::ptr_eq(plan, &self.zero_plan) {
+                let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
+                statistics.num_rows = Precision::Inexact(0);
+                return Ok(Arc::new(statistics));
+            }
+            ConfigOnlyContext::new(&self.config).compute_statistics(plan, args)
+        }
+    }
+
     fn optimize_with_statistics(
         plan: Arc<dyn ExecutionPlan>,
         statistics: Statistics,
@@ -2877,6 +3057,23 @@ mod tests {
         let optimized =
             DictionaryPreservation::new().optimize_with_context(plan, &context)?;
         Ok((optimized, context.calls.load(Ordering::Relaxed)))
+    }
+
+    fn join_output_statistics(num_rows: Precision<usize>) -> Statistics {
+        Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    ..Default::default()
+                },
+                ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    ..Default::default()
+                },
+            ],
+        }
     }
 
     fn candidate_physical_statistics(
@@ -3312,22 +3509,187 @@ mod tests {
         Ok(Arc::new(downstream))
     }
 
-    fn join_payload_aggregate(
+    fn filtered_join_payload_input(
         source_rows: usize,
         carried_rows: usize,
-        unique_build_key: bool,
-        anchor_mode: PartitionMode,
-        downstream_join_type: JoinType,
         storage_ratio: usize,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input = join_payload_input(
             source_rows,
             carried_rows,
-            unique_build_key,
-            anchor_mode,
-            downstream_join_type,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::RightSemi,
             storage_ratio,
         )?;
+        let join = input
+            .downcast_ref::<HashJoinExec>()
+            .expect("join payload input should end in a hash join");
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("left_filter_key", 0)),
+                Operator::NotEq,
+                Arc::new(Column::new("right_filter_key", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("left_filter_key", DataType::Int64, false),
+                Field::new("right_filter_key", DataType::Int64, false),
+            ])),
+        );
+        Ok(Arc::new(join.builder().with_filter(Some(filter)).build()?))
+    }
+
+    fn two_inner_join_payload_input() -> Result<Arc<dyn ExecutionPlan>> {
+        let downstream = join_payload_input(
+            10_000,
+            100_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::RightSemi,
+            6,
+        )?;
+        let downstream = downstream
+            .downcast_ref::<HashJoinExec>()
+            .expect("join payload input should end in a hash join");
+        let anchor = Arc::clone(downstream.right());
+        let dimension = statistics_scan(
+            Arc::new(Schema::new(vec![Field::new(
+                "filter_key",
+                DataType::Int64,
+                false,
+            )])),
+            10_000,
+            &[Some(10_000)],
+            None,
+            Constraints::default(),
+        );
+        Ok(Arc::new(HashJoinExec::try_new(
+            anchor,
+            dimension,
+            vec![(
+                Arc::new(Column::new("filter_key", 1)),
+                Arc::new(Column::new("filter_key", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            Some(vec![0, 1]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?))
+    }
+
+    fn q21_join_input(
+        carried_rows: usize,
+        unique_build_key: bool,
+        anchor_mode: PartitionMode,
+        final_join_type: JoinType,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut input = join_payload_input(
+            10_000,
+            carried_rows,
+            unique_build_key,
+            anchor_mode,
+            JoinType::RightSemi,
+            0,
+        )?;
+
+        // Model the remaining Q21 chain: a second right-semi join followed by
+        // left-semi and left-anti existence checks. The final join type is
+        // parameterized to exercise an invalid non-preserving near miss.
+        let nation = statistics_scan(
+            Arc::new(Schema::new(vec![Field::new(
+                "filter_key",
+                DataType::Int64,
+                false,
+            )])),
+            25,
+            &[Some(25)],
+            None,
+            Constraints::default(),
+        );
+        input = Arc::new(HashJoinExec::try_new(
+            nation,
+            input,
+            vec![(
+                Arc::new(Column::new("filter_key", 0)),
+                Arc::new(Column::new("filter_key", 1)),
+            )],
+            None,
+            &JoinType::RightSemi,
+            Some(vec![0, 1]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        for join_type in [JoinType::LeftSemi, final_join_type] {
+            let lineitem = statistics_scan(
+                Arc::new(Schema::new(vec![Field::new(
+                    "filter_key",
+                    DataType::Int64,
+                    false,
+                )])),
+                3_790_000,
+                &[Some(1_000_000)],
+                None,
+                Constraints::default(),
+            );
+            let join_filter =
+                matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti).then(|| {
+                    JoinFilter::new(
+                        Arc::new(BinaryExpr::new(
+                            Arc::new(Column::new("left_filter_key", 0)),
+                            Operator::NotEq,
+                            Arc::new(Column::new("right_filter_key", 1)),
+                        )),
+                        vec![
+                            ColumnIndex {
+                                index: 1,
+                                side: JoinSide::Left,
+                            },
+                            ColumnIndex {
+                                index: 0,
+                                side: JoinSide::Right,
+                            },
+                        ],
+                        Arc::new(Schema::new(vec![
+                            Field::new("left_filter_key", DataType::Int64, false),
+                            Field::new("right_filter_key", DataType::Int64, false),
+                        ])),
+                    )
+                });
+            input = Arc::new(HashJoinExec::try_new(
+                input,
+                lineitem,
+                vec![(
+                    Arc::new(Column::new("filter_key", 1)),
+                    Arc::new(Column::new("filter_key", 0)),
+                )],
+                join_filter,
+                &join_type,
+                Some(vec![0, 1]),
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+        }
+        Ok(input)
+    }
+
+    fn join_payload_group_count_aggregate(
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let input_schema = input.schema();
         let group_by = PhysicalGroupBy::new_single(vec![(
             Arc::new(Column::new("payload", 0)) as Arc<dyn PhysicalExpr>,
@@ -3358,6 +3720,38 @@ mod tests {
             partial,
             input_schema,
         )?))
+    }
+
+    fn q21_join_aggregate(
+        carried_rows: usize,
+        unique_build_key: bool,
+        anchor_mode: PartitionMode,
+        final_join_type: JoinType,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        join_payload_group_count_aggregate(q21_join_input(
+            carried_rows,
+            unique_build_key,
+            anchor_mode,
+            final_join_type,
+        )?)
+    }
+
+    fn join_payload_aggregate(
+        source_rows: usize,
+        carried_rows: usize,
+        unique_build_key: bool,
+        anchor_mode: PartitionMode,
+        downstream_join_type: JoinType,
+        storage_ratio: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        join_payload_group_count_aggregate(join_payload_input(
+            source_rows,
+            carried_rows,
+            unique_build_key,
+            anchor_mode,
+            downstream_join_type,
+            storage_ratio,
+        )?)
     }
 
     fn profitable_scan_with_bound(
@@ -6224,6 +6618,235 @@ mod tests {
                 ),
                 expected,
                 "unexpected result for source={source_rows}, payload={payload_rows}, ratio={storage_ratio}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_q21_amplified_build_payload_through_filtered_join_chain() -> Result<()> {
+        let plan = q21_join_aggregate(
+            3_790_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::LeftAnti,
+        )?;
+        let original_schema = plan.schema();
+        let optimized = optimize(Arc::clone(&plan))?;
+
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        assert_eq!(optimized.schema(), original_schema);
+        let (_, partial) = rewritten_aggregate_chain(&optimized);
+        assert!(partial.input().downcast_ref::<HashJoinExec>().is_some());
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        assert_eq!(
+            partial.input_schema().field(0).data_type(),
+            &dictionary_type
+        );
+        let scan = find_scan_with_field(&optimized, "payload")
+            .expect("rewritten Q21 plan should retain the supplier payload scan");
+        assert_eq!(scan.file_schema().field(1).data_type(), &dictionary_type);
+        Ok(())
+    }
+
+    #[test]
+    fn q21_amplified_payload_requires_unique_collect_left_anchor() -> Result<()> {
+        for (unique_build_key, anchor_mode) in [
+            (false, PartitionMode::CollectLeft),
+            (true, PartitionMode::Partitioned),
+        ] {
+            let plan = q21_join_aggregate(
+                3_790_000,
+                unique_build_key,
+                anchor_mode,
+                JoinType::LeftAnti,
+            )?;
+            let optimized = optimize(Arc::clone(&plan))?;
+            assert!(Arc::ptr_eq(&optimized, &plan));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q21_amplified_payload_rejects_non_preserving_downstream_join() -> Result<()> {
+        let plan = q21_join_aggregate(
+            3_790_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::Inner,
+        )?;
+        let optimized = optimize(Arc::clone(&plan))?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_join_payload_does_not_fall_back_to_low_fanout_gate() -> Result<()> {
+        let plan = q21_join_aggregate(
+            100_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::LeftAnti,
+        )?;
+        let optimized = optimize_with_statistics(
+            Arc::clone(&plan),
+            join_output_statistics(Precision::Exact(100_000)),
+        )?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_single_join_payload_does_not_use_low_fanout_gate() -> Result<()> {
+        let plan = join_payload_group_count_aggregate(filtered_join_payload_input(
+            10_000, 100_000, 6,
+        )?)?;
+        let optimized = optimize_with_statistics(
+            Arc::clone(&plan),
+            join_output_statistics(Precision::Exact(100_000)),
+        )?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn single_join_payload_does_not_use_amplified_high_fanout_gate() -> Result<()> {
+        let plan = join_payload_aggregate(
+            10_000,
+            3_790_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::RightSemi,
+            6,
+        )?;
+        let optimized = optimize_with_statistics(
+            Arc::clone(&plan),
+            join_output_statistics(Precision::Exact(3_790_000)),
+        )?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn second_inner_join_after_unique_anchor_uses_generic_joined_aggregate() -> Result<()>
+    {
+        let plan = join_payload_group_count_aggregate(two_inner_join_payload_input()?)?;
+        let optimized = optimize_with_statistics(
+            Arc::clone(&plan),
+            join_output_statistics(Precision::Exact(3_790_000)),
+        )?;
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn inexact_zero_rows_are_scoped_to_multi_join_amplified_payload() -> Result<()> {
+        let cases = [
+            (
+                join_payload_aggregate(
+                    10_000,
+                    100_000,
+                    true,
+                    PartitionMode::CollectLeft,
+                    JoinType::RightSemi,
+                    6,
+                )?,
+                false,
+            ),
+            (
+                q21_join_aggregate(
+                    3_790_000,
+                    true,
+                    PartitionMode::CollectLeft,
+                    JoinType::LeftAnti,
+                )?,
+                true,
+            ),
+        ];
+
+        for (plan, expected_rewrite) in cases {
+            let final_aggregate = plan
+                .downcast_ref::<AggregateExec>()
+                .expect("test plan should end in a final aggregate");
+            let partial_aggregate = final_aggregate
+                .input()
+                .downcast_ref::<AggregateExec>()
+                .expect("final aggregate should consume a partial aggregate");
+            let mut config = ConfigOptions::new();
+            config.optimizer.enable_dictionary_preservation = true;
+            let context = InexactZeroPlanStatisticsContext {
+                config,
+                zero_plan: Arc::clone(partial_aggregate.input()),
+            };
+            let optimized = DictionaryPreservation::new()
+                .optimize_with_context(Arc::clone(&plan), &context)?;
+            assert_eq!(!Arc::ptr_eq(&optimized, &plan), expected_rewrite);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q21_amplified_payload_requires_statistics_for_every_preserved_input() -> Result<()>
+    {
+        let plan = q21_join_aggregate(
+            3_790_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::LeftAnti,
+        )?;
+        let final_aggregate = plan
+            .downcast_ref::<AggregateExec>()
+            .expect("test plan should end in a final aggregate");
+        let partial_aggregate = final_aggregate
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .expect("final aggregate should consume a partial aggregate");
+        let final_join = partial_aggregate
+            .input()
+            .downcast_ref::<HashJoinExec>()
+            .expect("partial aggregate should consume the final Q21 join");
+
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_dictionary_preservation = true;
+        let context = MissingPlanStatisticsContext {
+            config,
+            missing_plan: Arc::clone(final_join.left()),
+        };
+        let optimized = DictionaryPreservation::new()
+            .optimize_with_context(Arc::clone(&plan), &context)?;
+        assert!(Arc::ptr_eq(&optimized, &plan));
+        Ok(())
+    }
+
+    #[test]
+    fn amplified_join_payload_cost_gate_requires_fanout_and_saved_bytes() -> Result<()> {
+        let input = join_payload_input(
+            10_000,
+            3_790_000,
+            true,
+            PartitionMode::CollectLeft,
+            JoinType::RightSemi,
+            0,
+        )?;
+        let config = find_scan_with_field(&input, "payload")
+            .expect("test input should contain its payload scan");
+        let saved_bytes_rows = MIN_AMPLIFIED_JOIN_SAVED_BYTES
+            .div_ceil(UTF8_VIEW_SLOT_BYTES - size_of::<i32>());
+        for (payload_rows, expected) in [
+            (10_000 * MIN_AMPLIFIED_JOIN_ROWS_PER_SOURCE_ROW - 1, false),
+            (saved_bytes_rows - 1, false),
+            (saved_bytes_rows, true),
+        ] {
+            assert_eq!(
+                DictionaryPreservation::is_profitable(
+                    config,
+                    1,
+                    Some(payload_rows),
+                    DictionaryUse::AmplifiedJoinPayload,
+                ),
+                expected,
+                "unexpected amplified-payload result for rows={payload_rows}",
             );
         }
         Ok(())

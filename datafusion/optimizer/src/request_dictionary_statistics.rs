@@ -518,6 +518,19 @@ fn canonical_candidate_columns(
 /// Dictionary group statistics require direct lineage through this deliberately
 /// small set of nodes. Borrow the plan first so failed lineage does not rebuild
 /// every wrapper on the way to an unsupported node.
+fn group_request_join_is_supported(join: &datafusion_expr::logical_plan::Join) -> bool {
+    match join.join_type {
+        JoinType::Inner => join.filter.is_none(),
+        JoinType::LeftSemi | JoinType::LeftAnti => {
+            group_request_reaches_join(join.left.as_ref())
+        }
+        JoinType::RightSemi | JoinType::RightAnti => {
+            group_request_reaches_join(join.right.as_ref())
+        }
+        _ => false,
+    }
+}
+
 fn group_request_reaches_scan(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Projection(projection) => {
@@ -527,11 +540,20 @@ fn group_request_reaches_scan(plan: &LogicalPlan) -> bool {
         LogicalPlan::SubqueryAlias(alias) => {
             group_request_reaches_scan(alias.input.as_ref())
         }
-        LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner && join.filter.is_none() =>
-        {
-            group_request_reaches_scan(join.left.as_ref())
-                || group_request_reaches_scan(join.right.as_ref())
+        LogicalPlan::Join(join) if group_request_join_is_supported(join) => {
+            match join.join_type {
+                JoinType::Inner => {
+                    group_request_reaches_scan(join.left.as_ref())
+                        || group_request_reaches_scan(join.right.as_ref())
+                }
+                JoinType::LeftSemi | JoinType::LeftAnti => {
+                    group_request_reaches_scan(join.left.as_ref())
+                }
+                JoinType::RightSemi | JoinType::RightAnti => {
+                    group_request_reaches_scan(join.right.as_ref())
+                }
+                _ => false,
+            }
         }
         LogicalPlan::TableScan(_) => true,
         _ => false,
@@ -547,11 +569,7 @@ fn group_request_reaches_join(plan: &LogicalPlan) -> bool {
         LogicalPlan::SubqueryAlias(alias) => {
             group_request_reaches_join(alias.input.as_ref())
         }
-        LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner && join.filter.is_none() =>
-        {
-            true
-        }
+        LogicalPlan::Join(join) => group_request_join_is_supported(join),
         _ => false,
     }
 }
@@ -667,11 +685,17 @@ fn request_group_columns(
             alias.input = Arc::new(input);
             (LogicalPlan::SubqueryAlias(alias), changed)
         }
-        LogicalPlan::Join(mut join)
-            if join.join_type == JoinType::Inner && join.filter.is_none() =>
-        {
+        LogicalPlan::Join(mut join) if group_request_join_is_supported(&join) => {
             let left_schema = join.left.schema();
             let right_schema = join.right.schema();
+            let preserves_left = matches!(
+                join.join_type,
+                JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti
+            );
+            let preserves_right = matches!(
+                join.join_type,
+                JoinType::Inner | JoinType::RightSemi | JoinType::RightAnti
+            );
             let mut left_columns = Vec::new();
             let mut right_columns = Vec::new();
             for column in columns {
@@ -680,17 +704,25 @@ fn request_group_columns(
                     unique_column_index(right_schema, column),
                 ) {
                     (Some(index), None)
-                        if !join.on.iter().any(|(left, _)| {
-                            expression_references_column(left, left_schema, index)
-                        }) =>
+                        if preserves_left
+                            && !join.on.iter().any(|(left, _)| {
+                                expression_references_column(left, left_schema, index)
+                            })
+                            && join.filter.as_ref().is_none_or(|filter| {
+                                !expression_references_column(filter, left_schema, index)
+                            }) =>
                     {
                         left_columns
                             .push(Column::from(left_schema.qualified_field(index)));
                     }
                     (None, Some(index))
-                        if !join.on.iter().any(|(_, right)| {
-                            expression_references_column(right, right_schema, index)
-                        }) =>
+                        if preserves_right
+                            && !join.on.iter().any(|(_, right)| {
+                                expression_references_column(right, right_schema, index)
+                            })
+                            && join.filter.as_ref().is_none_or(|filter| {
+                                !expression_references_column(filter, right_schema, index)
+                            }) =>
                     {
                         right_columns
                             .push(Column::from(right_schema.qualified_field(index)));
@@ -1095,6 +1127,88 @@ mod tests {
         StatisticsRequest::ByteSize(Arc::new(Column::new_unqualified(column)))
     }
 
+    fn q21_group_request_plan(
+        candidate_in_join_key: bool,
+        candidate_in_join_filter: bool,
+    ) -> Result<LogicalPlan> {
+        let supplier = table_scan(Some("supplier"), &schema(), None)?.build()?;
+        let l1 = table_scan(Some("l1"), &schema(), None)?.build()?;
+        let anchor = LogicalPlanBuilder::from(supplier)
+            .join(
+                l1,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("supplier.value")],
+                    vec![Column::from_qualified_name("l1.value")],
+                ),
+                None,
+            )?
+            .build()?;
+
+        let orders = table_scan(Some("orders"), &schema(), None)?.build()?;
+        let after_orders = LogicalPlanBuilder::from(orders)
+            .join(
+                anchor,
+                JoinType::RightSemi,
+                (
+                    vec![Column::from_qualified_name("orders.value")],
+                    vec![Column::from_qualified_name("l1.value")],
+                ),
+                None,
+            )?
+            .build()?;
+
+        let nation = table_scan(Some("nation"), &schema(), None)?.build()?;
+        let after_nation = LogicalPlanBuilder::from(nation)
+            .join(
+                after_orders,
+                JoinType::RightSemi,
+                (
+                    vec![Column::from_qualified_name("nation.value")],
+                    vec![Column::from_qualified_name("supplier.value")],
+                ),
+                None,
+            )?
+            .build()?;
+
+        let l2 = table_scan(Some("l2"), &schema(), None)?.build()?;
+        let after_semi = LogicalPlanBuilder::from(after_nation)
+            .join(
+                l2,
+                JoinType::LeftSemi,
+                (
+                    vec![Column::from_qualified_name("l1.value")],
+                    vec![Column::from_qualified_name("l2.value")],
+                ),
+                Some(col("l1.other").not_eq(col("l2.other"))),
+            )?
+            .build()?;
+
+        let (left_key, right_key) = if candidate_in_join_key {
+            ("supplier.key", "l3.key")
+        } else {
+            ("l1.value", "l3.value")
+        };
+        let filter = if candidate_in_join_filter {
+            col("supplier.key").not_eq(col("l3.key"))
+        } else {
+            col("l1.other").not_eq(col("l3.other"))
+        };
+        let l3 = table_scan(Some("l3"), &schema(), None)?.build()?;
+        LogicalPlanBuilder::from(after_semi)
+            .join(
+                l3,
+                JoinType::LeftAnti,
+                (
+                    vec![Column::from_qualified_name(left_key)],
+                    vec![Column::from_qualified_name(right_key)],
+                ),
+                Some(filter),
+            )?
+            .aggregate(vec![col("supplier.key")], Vec::<Expr>::new())?
+            .build()
+    }
+
     #[test]
     fn aggregate_group_key_requests_distinct_count() -> Result<()> {
         let plan = LogicalPlanBuilder::from(scan_with_filters(vec![])?)
@@ -1348,6 +1462,109 @@ mod tests {
                 ])
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_inner_join_does_not_request_distinct_count() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (
+                    vec![Column::from_qualified_name("l.other")],
+                    vec![Column::from_qualified_name("r.other")],
+                ),
+                Some(col("l.value").not_eq(col("r.value"))),
+            )?
+            .aggregate(vec![col("l.key")], Vec::<Expr>::new())?
+            .build()?;
+        let optimized = optimize(plan, true)?;
+
+        assert!(
+            requests_by_table(&optimized)
+                .values()
+                .all(BTreeSet::is_empty)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn semi_join_without_inner_anchor_does_not_request_distinct_count() -> Result<()> {
+        let left = table_scan(Some("l"), &schema(), None)?.build()?;
+        let right = table_scan(Some("r"), &schema(), None)?.build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::LeftSemi,
+                (
+                    vec![Column::from_qualified_name("l.value")],
+                    vec![Column::from_qualified_name("r.value")],
+                ),
+                None,
+            )?
+            .aggregate(vec![col("l.key")], Vec::<Expr>::new())?
+            .build()?;
+        assert!(!RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+        let optimized = optimize(plan, true)?;
+
+        assert!(
+            requests_by_table(&optimized)
+                .values()
+                .all(BTreeSet::is_empty)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn q21_join_payload_requests_distinct_count() -> Result<()> {
+        let plan = q21_group_request_plan(false, false)?;
+        assert!(RequestDictionaryStatistics::has_untransformed_candidate(
+            &plan
+        ));
+
+        for optimized in [
+            optimize(plan.clone(), true)?,
+            optimize_with_built_in_final_pass(plan)?,
+        ] {
+            let requests = requests_by_table(&optimized);
+            assert_eq!(
+                requests.get("supplier"),
+                Some(&BTreeSet::from([distinct_count("key")]))
+            );
+            assert!(
+                requests
+                    .iter()
+                    .filter(|(table, _)| table.as_str() != "supplier")
+                    .all(|(_, requests)| requests.is_empty())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q21_join_payload_rejects_candidate_join_key() -> Result<()> {
+        let optimized = optimize(q21_group_request_plan(true, false)?, true)?;
+        assert!(
+            requests_by_table(&optimized)
+                .values()
+                .all(BTreeSet::is_empty)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn q21_join_payload_rejects_candidate_join_filter() -> Result<()> {
+        let optimized = optimize(q21_group_request_plan(false, true)?, true)?;
+        assert!(
+            requests_by_table(&optimized)
+                .values()
+                .all(BTreeSet::is_empty)
+        );
         Ok(())
     }
 
