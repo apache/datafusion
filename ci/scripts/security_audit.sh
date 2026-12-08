@@ -40,14 +40,21 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 git show "${AUDIT_BASE_REF}:Cargo.lock" > "${TMP_DIR}/Cargo.lock"
 
-# `cargo audit` exits non-zero when it finds vulnerabilities, so the exit
-# status is ignored and the JSON report decides the result.
+# `cargo audit` exits non-zero when it finds vulnerabilities, so its exit
+# status is ignored. A report without a vulnerabilities list means the audit
+# itself failed (for example, the advisory database fetch failed).
 vulnerability_ids() {
-  cargo audit --json --file "$1" | jq -r '.vulnerabilities.list[].advisory.id' | sort -u
+  local report
+  report="$(cargo audit --json --file "$1" || true)"
+  if ! jq -e '.vulnerabilities.list | type == "array"' <<< "${report}" > /dev/null 2>&1; then
+    echo "[${SCRIPT_NAME}] cargo audit produced no valid report for $1" >&2
+    exit 1
+  fi
+  jq -r '.vulnerabilities.list[].advisory.id' <<< "${report}" | sort -u
 }
 
-base_ids="$(vulnerability_ids "${TMP_DIR}/Cargo.lock" || true)"
-head_ids="$(vulnerability_ids Cargo.lock || true)"
+base_ids="$(vulnerability_ids "${TMP_DIR}/Cargo.lock")"
+head_ids="$(vulnerability_ids Cargo.lock)"
 new_ids="$(comm -13 <(echo "${base_ids}") <(echo "${head_ids}") | sed '/^$/d')"
 
 if [[ -n "${base_ids}" ]]; then
