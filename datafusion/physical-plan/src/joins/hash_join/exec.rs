@@ -6108,6 +6108,59 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn last_probe_partition_takes_the_visited_bitmap() -> Result<()> {
+        let ctx = prepare_task_ctx(2, false);
+        let (left, first, on) = final_build_rows_inputs(8, &[2]);
+        let (_, second, _) = final_build_rows_inputs(8, &[5]);
+        let right = crate::union::UnionExec::try_new(vec![first, second])?;
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::LeftAnti)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build()?;
+
+        let first = common::collect(join.execute(0, Arc::clone(&ctx))?).await?;
+        assert!(first.iter().all(|batch| batch.num_rows() == 0));
+        let mut shared = join
+            .left_fut
+            .try_once(|| Ok(async { internal_err!("expected the shared build") }))?;
+        let build = futures::future::poll_fn(|cx| shared.get_shared(cx)).await?;
+        assert_eq!(build.visited_indices_bitmap().lock().len(), 8);
+
+        let batches = common::collect(join.execute(1, ctx)?).await?;
+        assert_eq!(build.visited_indices_bitmap().lock().capacity(), 0);
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(JoinType::LeftAnti, 8, &[2, 5])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn last_regular_probe_partition_takes_the_visited_bitmap() -> Result<()> {
+        let ctx = prepare_task_ctx(2, false);
+        let (left, first, on) = final_build_rows_inputs(8, &[2]);
+        let (_, second, _) = final_build_rows_inputs(8, &[5]);
+        let right = crate::union::UnionExec::try_new(vec![first, second])?;
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::Left)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build()?;
+
+        let mut batches = common::collect(join.execute(0, Arc::clone(&ctx))?).await?;
+        let mut shared = join
+            .regular_left_fut
+            .try_once(|| Ok(async { internal_err!("expected the shared build") }))?;
+        let build = futures::future::poll_fn(|cx| shared.get_shared(cx)).await?;
+        assert_ne!(build.visited_capacity(), Some(0));
+
+        batches.extend(common::collect(join.execute(1, ctx)?).await?);
+        assert_eq!(build.visited_capacity(), Some(0));
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(JoinType::Left, 8, &[2, 5])
+        );
+        Ok(())
+    }
+
     /// `fetch` stops each output partition separately, so the overall
     /// statistics must allow for the rows of every partition.
     #[tokio::test]
