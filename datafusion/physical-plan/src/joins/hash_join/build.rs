@@ -72,6 +72,12 @@ impl RegularJoinLeftData {
         unmatched.remaining_probes -= 1;
         (unmatched.remaining_probes == 0).then(|| unmatched.visited.finish())
     }
+
+    /// The bit capacity of the shared visited bitmap, for tests.
+    #[cfg(test)]
+    pub(super) fn visited_capacity(&self) -> Option<usize> {
+        Some(self.unmatched.as_ref()?.lock().visited.capacity())
+    }
 }
 
 /// Collecting the build-side data of a hash join.
