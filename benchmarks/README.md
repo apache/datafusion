@@ -25,25 +25,22 @@ benchmarks that compare performance with other engines. For example:
 
 # Running the benchmarks
 
-This file is the entry point for running benchmarks. For the internals of the
-SQL benchmark runner and for how to write a benchmark suite, see
-[sql_benchmarks/README.md](sql_benchmarks/README.md).
+The easiest way to run benchmarks is the [bench.sh](bench.sh) script. It
+creates or downloads the data, runs the benchmarks and compares results
+between branches.
 
-There are two layers:
+Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
+`bench.sh` runs with the `benchmark_runner` binary. See
+[sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
+and how to write a suite.
 
-| Tool                 | Purpose                                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------- |
-| [bench.sh](bench.sh) | Generates or downloads data, runs named benchmarks, and compares results between branches.      |
-| `benchmark_runner`   | Rust binary that runs one SQL suite from [sql_benchmarks](sql_benchmarks). `bench.sh` calls it. |
-
-Most `bench.sh` benchmarks run through `benchmark_runner`. A few benchmarks
-(`cancellation`, `dict` and the `sort_pushdown*` family) still run through the
-legacy `dfbench` binary. These benchmarks ignore the `ITERATIONS`, `MAX_TIME`,
-`BENCH_SUBGROUP` and lockstep variables below.
+A few benchmarks (`cancellation`, `dict` and the `sort_pushdown*` family) still
+use the older `dfbench` binary, so `ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP`
+and the lockstep variables described below have no effect on them.
 
 ## `bench.sh`
 
-Show the usage and the list of benchmarks:
+To see the usage and the list of benchmarks:
 
 ```shell
 cd ./benchmarks/
@@ -67,8 +64,8 @@ Create or download a specific dataset (TPC-H with SF=1):
 ./bench.sh data tpch10
 ```
 
-`bench.sh` puts the data in the `data` subdirectory. Set `DATA_DIR` to use
-another directory.
+Data is placed in the `data` subdirectory. Set `DATA_DIR` to put it somewhere
+else.
 
 ## Running benchmarks
 
@@ -81,22 +78,24 @@ Run the TPC-H benchmark (SF=1):
 ./bench.sh run tpch10
 ```
 
-Run one query, for example Q21:
+To run a specific query, for example Q21:
 
 ```shell
 ./bench.sh run tpch10 21
 ```
 
-`bench.sh` writes results to `results/<RESULTS_NAME>/<benchmark>.json`.
-`RESULTS_NAME` defaults to the current git branch. The trace output shows the
-full `benchmark_runner` command. Copy it and add `--dry-run` to print the
-resolved suite and options as JSON without running any query.
+Results are written to `benchmarks/results/<RESULTS_NAME>/<benchmark>.json`,
+where `RESULTS_NAME` defaults to the current git branch.
+
+`bench.sh` prints each `benchmark_runner` command before running it. To check
+what a run will do, copy that command and add `--dry-run`, which prints the
+resolved suite and options as JSON without running any queries.
 
 ## Control iterations and timing
 
-For benchmarks that run with `benchmark_runner`, `bench.sh` forwards these
-environment variables as command-line options. The query argument, as in
-`./bench.sh run tpch 21`, becomes `--query`.
+For benchmarks that run with `benchmark_runner`, `bench.sh` passes the
+following environment variables on as command line options. The query number
+(the `21` in `./bench.sh run tpch 21`) is passed as `--query`.
 
 | Variable                        | `benchmark_runner` option         | Meaning                                                                                           |
 | ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -104,7 +103,7 @@ environment variables as command-line options. The query argument, as in
 | `SIMULATE_LATENCY=true`         | `--simulate-latency`              | Serves local files as if they were remote object storage                                          |
 | `ITERATIONS`                    | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
 | `MAX_TIME`                      | `--max-time`                      | Runs each query adaptively for up to this many seconds                                            |
-| `LOCKSTEP_IN`, `LOCKSTEP_OUT`   | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or none                    |
+| `LOCKSTEP_IN`, `LOCKSTEP_OUT`   | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or neither                 |
 
 ```shell
 ITERATIONS=10 ./bench.sh run tpch
@@ -113,7 +112,7 @@ BENCH_SUBGROUP=costsel ./bench.sh run predicate_eval
 SIMULATE_LATENCY=true ./bench.sh run clickbench_partitioned
 ```
 
-Other variables that `bench.sh` reads:
+`bench.sh` also reads these variables:
 
 | Variable         | Meaning                                                                    |
 | ---------------- | -------------------------------------------------------------------------- |
@@ -121,34 +120,34 @@ Other variables that `bench.sh` reads:
 | `RESULTS_NAME`   | Results subdirectory. Defaults to the current git branch.                  |
 | `CARGO_COMMAND`  | Command that runs the benchmark binary. Defaults to `cargo run --release`. |
 | `DATAFUSION_DIR` | DataFusion checkout to benchmark.                                          |
-| `DATAFUSION_*`   | DataFusion configuration options. See below.                               |
+| `DATAFUSION_*`   | DataFusion configuration options, described in the next section.           |
 
 ## Benchmark with modified configurations
 
 ### Configure with environment variables
 
-The benchmarks read any [DataFusion option](https://datafusion.apache.org/user-guide/configs.html)
-from its `DATAFUSION_*` environment variable. The following command runs
-TPC-H with DataFusion configured to _not_ repartition join keys:
+You can set any [DataFusion option](https://datafusion.apache.org/user-guide/configs.html)
+with its `DATAFUSION_*` environment variable. For example, to run TPC-H with
+DataFusion configured to _not_ repartition join keys:
 
 ```shell
 DATAFUSION_OPTIMIZER_REPARTITION_JOINS=false ./bench.sh run tpch
 ```
 
-The following command runs TPC-H with joins other than hash join:
+Or to run TPC-H with joins other than hash join:
 
 ```shell
 DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN=false ./bench.sh run tpch
 ```
 
-Set `RESULTS_NAME` to avoid overwriting earlier results. DataFusion logs the
-environment configuration that it picks up at `info` level. Run with
-`RUST_LOG=info` to check it.
+You might want to set `RESULTS_NAME` to avoid overwriting previous results.
+DataFusion logs the configuration it picked up from the environment at `info`
+level, so run with `RUST_LOG=info` to verify that your setting was applied.
 
 ### Different features
 
-`CARGO_COMMAND` accepts Cargo features, for example the `mimalloc` or
-`snmalloc` allocators:
+To use the `mimalloc` or `snmalloc` allocator, pass the feature in
+`CARGO_COMMAND`:
 
 ```shell
 CARGO_COMMAND="cargo run --release --features mimalloc" ./bench.sh run tpch
@@ -156,9 +155,7 @@ CARGO_COMMAND="cargo run --release --features mimalloc" ./bench.sh run tpch
 
 ## Comparing performance of main and a branch
 
-`bench.sh compare` reads the JSON results of two result directories and prints
-a table per benchmark. `bench.sh compare_detail` also prints the minimum,
-average (with standard deviation) and maximum of each query.
+Run the same benchmark on both branches, then compare the results:
 
 ```shell
 git checkout main
@@ -178,7 +175,9 @@ git checkout mybranch
 ./benchmarks/bench.sh compare_detail main mybranch
 ```
 
-This produces results like:
+`compare` prints one table per benchmark, like the one below.
+`compare_detail` also shows the minimum, average (± stddev) and maximum time
+of each query.
 
 ```text
 Comparing main and mybranch
@@ -199,10 +198,10 @@ Benchmark tpch_sf1.json
 You can also compare two results files directly:
 
 ```shell
-uv run ./benchmarks/compare.py results/main/tpch_sf1.json results/mybranch/tpch_sf1.json
+uv run ./benchmarks/compare.py benchmarks/results/main/tpch_sf1.json benchmarks/results/mybranch/tpch_sf1.json
 ```
 
-These helper scripts build both branches and run the full comparison:
+The `compare_tpch.sh` and `compare_tpcds.sh` scripts do all of this for you:
 
 ```shell
 ./benchmarks/compare_tpch.sh main mybranch
@@ -221,18 +220,23 @@ git pull
 ./benchmarks/compare_tpcds.sh main pr-$PR_NUMBER
 ```
 
-If `gh` is installed, `gh pr checkout $PR_NUMBER` replaces the `git fetch`
-command.
+Note: if `gh` is installed, you can run `gh pr checkout $PR_NUMBER` instead of
+the `git fetch` command.
 
 ## Running `benchmark_runner` directly
 
-`benchmark_runner` runs one suite from [sql_benchmarks](sql_benchmarks). It
-needs the data that `./bench.sh data <benchmark>` creates. Always build it in
-release mode.
+You can also run a suite from [sql_benchmarks](sql_benchmarks) without
+`bench.sh`. Create the data first with `./bench.sh data <benchmark>`, and make
+sure to build in release mode.
 
 ```shell
+# List the available suites
 cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- --list
+
+# Show the options of the tpch suite
 cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- tpch --help
+
+# Run TPC-H Q1 three times and save the results
 cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- tpch --query 1 --iterations 3 -o /tmp/tpch.json
 ```
 
@@ -334,24 +338,26 @@ When running benchmarks, `mem_profile` collects several memory-related statistic
 
 # Writing a new benchmark
 
-Write new benchmarks as SQL suites under [sql_benchmarks](sql_benchmarks).
-A suite needs no Rust code. See
-[Adding a new benchmark suite](sql_benchmarks/README.md#adding-a-new-benchmark-suite).
+New benchmarks should be SQL suites under [sql_benchmarks](sql_benchmarks),
+which do not need any Rust code. See
+[Adding a new benchmark suite](sql_benchmarks/README.md#adding-a-new-benchmark-suite)
+for how to write one.
 
-To make the suite available through `bench.sh`:
+To run the suite from [bench.sh](bench.sh):
 
-1. If the suite needs generated or downloaded data, add a `data_<name>`
-   function to [bench.sh](bench.sh). Call it from the `data` command case
-   and from the `data all` case.
-2. Add a `run_<name>` function that calls `run_benchmark_runner` with the
-   results name, the suite name and any suite options, for example
-   `run_benchmark_runner nlj nlj`. Call it from the `run` command case and
-   from the `run all` case.
-3. Document the benchmark in the `usage` function and in this file.
+1. If the suite needs data, define a function named `data_<name>` that creates
+   or downloads it. Call that function in the `data` command case and in the
+   `data all` case.
+2. Define a function named `run_<name>` that calls `run_benchmark_runner` with
+   the results name, the suite name and any suite options (for example
+   `run_benchmark_runner nlj nlj`). Call that function in the `run` command
+   case and in the `run all` case.
+3. Add documentation for your benchmark to the `usage` function and to this
+   file.
 
 # Benchmarks
 
-This section describes each benchmark. Run `./bench.sh` for the full list of `bench.sh` names.
+The sections below describe each benchmark. Run `./bench.sh` to see the name to pass to `bench.sh` for each one.
 
 ## ClickBench
 

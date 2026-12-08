@@ -43,11 +43,12 @@ in the community:
 
 # Running Benchmarks
 
-This file describes the runner internals and how to write a suite. To run
-benchmarks, generate data and compare branches, see
-[the benchmarks README](../README.md#running-the-benchmarks). It covers
-`bench.sh` and the variables it forwards to `benchmark_runner`, such as
-`ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP` and `SIMULATE_LATENCY`.
+The easiest way to create the data, run benchmarks and compare branches is the
+`bench.sh` script one level above this directory. See
+[the benchmarks README](../README.md#running-the-benchmarks) for how to use it
+and for the environment variables it passes to `benchmark_runner` (`ITERATIONS`,
+`MAX_TIME`, `BENCH_SUBGROUP`, `SIMULATE_LATENCY`). The rest of this file
+explains how the runner works and how to write a suite.
 
 `benchmark_runner` reads each suite's `.suite` file and exposes the suite's
 configuration as command-line options:
@@ -474,11 +475,11 @@ If you want to add a new query:
 - Create a new directory named for the new benchmark suite.
 - Within there create a `<name>.benchmark` for each individual benchmark.
 - Populate the benchmark with directives as described above. Use the other benchmarks as examples for standardization.
-- Add a `<name>/<name>.suite` metadata file (see [Suite metadata](#suite-metadata)) so that
-  `benchmark_runner` discovers the suite.
+- Add a `<name>/<name>.suite` metadata file (see [Suite metadata](#suite-metadata)) so
+  `benchmark_runner` can find the suite.
 - No Rust files need to be updated to run the new benchmark suite.
 - To run the suite from `bench.sh`, add `data_<name>` and `run_<name>` functions as described in
   [Writing a new benchmark](../README.md#writing-a-new-benchmark).
 
-A single TOML config file for all suite and runner options is out of scope for now. Suites keep
-their options in their own `.suite` files.
+There is no single config file for all suite and runner options. Each suite keeps its options in
+its own `.suite` file.
