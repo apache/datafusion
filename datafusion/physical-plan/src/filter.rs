@@ -1129,6 +1129,7 @@ fn unique_match_limit(
 
 /// The column an expression restricts to a fixed set of values, and how many values
 /// that is. NULL is never one of them: it matches nothing.
+#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         if in_list.negated() {
