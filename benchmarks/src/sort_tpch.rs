@@ -202,6 +202,8 @@ impl RunOpt {
         query_id: usize,
         benchmark_run: &mut BenchmarkRun,
     ) -> Result<Vec<QueryResult>> {
+        // Before the setup, so that a setup error reports `failed` in lockstep mode.
+        let mut sampler = self.common.sampler();
         let config = self.common.config()?;
         let rt = self.common.build_runtime()?;
         let state = SessionStateBuilder::new()
@@ -218,7 +220,6 @@ impl RunOpt {
         let mut millis = vec![];
         // run benchmark
         let mut query_results = vec![];
-        let mut sampler = self.common.sampler();
         while let Some(i) = sampler.next_iteration() {
             let start = Instant::now();
 
@@ -233,7 +234,9 @@ impl RunOpt {
             let row_count = self.execute_query(&ctx, sql.as_str()).await?;
 
             let elapsed = start.elapsed(); //.as_secs_f64() * 1000.0;
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
 

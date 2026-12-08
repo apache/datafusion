@@ -311,7 +311,9 @@ impl RunOpt {
             }
 
             let elapsed = start.elapsed(); //.as_secs_f64() * 1000.0;
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
             info!("output:\n\n{}\n\n", pretty_format_batches(&result)?);
@@ -493,6 +495,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: Some(2),
             batch_size: Some(8192),
             mem_pool_type: "fair".to_string(),
@@ -532,6 +536,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: Some(2),
             batch_size: Some(8192),
             mem_pool_type: "fair".to_string(),

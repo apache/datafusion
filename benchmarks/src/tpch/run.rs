@@ -126,13 +126,14 @@ impl RunOpt {
         scale_factor: f64,
         ctx: &SessionContext,
     ) -> Result<Vec<QueryResult>> {
+        // Before the setup, so that a setup error reports `failed` in lockstep mode.
+        let mut sampler = self.common.sampler();
         let mut millis = vec![];
         // run benchmark
         let mut query_results = vec![];
 
         let sql = &get_query_sql_for_scale_factor(query_id, scale_factor)?;
 
-        let mut sampler = self.common.sampler();
         while let Some(i) = sampler.next_iteration() {
             let start = Instant::now();
 
@@ -154,7 +155,9 @@ impl RunOpt {
             }
 
             let elapsed = start.elapsed();
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             let ms = elapsed.as_secs_f64() * 1000.0;
             millis.push(ms);
             info!("output:\n\n{}\n\n", pretty_format_batches(&result)?);
@@ -427,6 +430,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: Some(2),
             batch_size: Some(8192),
             mem_pool_type: "fair".to_string(),
@@ -468,6 +473,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: Some(2),
             batch_size: Some(8192),
             mem_pool_type: "fair".to_string(),
