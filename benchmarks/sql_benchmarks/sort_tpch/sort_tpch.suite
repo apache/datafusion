@@ -19,6 +19,13 @@ default = "false"
 values = ["false", "true"]
 help = "Controls whether the lineitem table is loaded in l_orderkey order."
 
+[[options]]
+name = "limit"
+env = "LIMIT"
+default = "false"
+values = ["false", "true"]
+help = "Controls whether each query ends with LIMIT 100 (top-k)."
+
 [[examples]]
 command = "cargo run --release --bin benchmark_runner -- sort_tpch"
 description = "Run all TPC-H sorting queries at scale factor 1."
@@ -26,3 +33,7 @@ description = "Run all TPC-H sorting queries at scale factor 1."
 [[examples]]
 command = "cargo run --release --bin benchmark_runner -- sort_tpch --query 4 --sorted true"
 description = "Run sorting query 4 over pre-sorted lineitem data."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- sort_tpch --limit true"
+description = "Run all TPC-H sorting queries as top-k queries with LIMIT 100."

@@ -851,9 +851,9 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct ExecutionOptions {
-        /// Default batch size while creating new batches, it's especially useful for
-        /// buffer-in-memory batches since creating tiny batches would result in too much
-        /// metadata memory consumption
+        /// Target number of rows in output batches and internal processing steps.
+        /// This is especially useful for in-memory batches, as tiny batches increase
+        /// metadata memory overhead.
         pub batch_size: ConfigNonZeroUsize, default = non_zero_usize_default(8192)
 
         /// A perfect hash join (see `HashJoinExec` for more details) will be considered
@@ -1052,6 +1052,20 @@ config_namespace! {
         /// partitions from Hive compliant directories. Defaults to true (partition columns are
         /// inferred and will be represented in the table schema).
         pub listing_table_factory_infer_partitions: bool, default = true
+
+        /// Should a `ListingTable` return an error, rather than skip the file, when a
+        /// listed file's directories do not match the table's partition columns.
+        /// When true, every file must be under one `key=value` directory per partition
+        /// column, in the declared order, with no further `key=value` directories below
+        /// them (this also applies to tables without partition columns). Defaults to
+        /// false (non-matching files are skipped). Only files listed for a query are
+        /// checked, so partition filters that narrow the listing prefix narrow the check,
+        /// and a `LIMIT` can stop the listing before it reaches a non-matching file.
+        /// When `listing_table_ignore_subdirectory` is true, a file inside a directory
+        /// whose name has no `=` is not listed, so it is not checked either.
+        /// `INSERT INTO` lists every file in the table, so it also fails when any file
+        /// does not match.
+        pub listing_table_strict_partitions: bool, default = false
 
         /// The directory name Hive compliant writers use in place of a null partition
         /// value, e.g. `/table/date=__HIVE_DEFAULT_PARTITION__/data.parquet`. Partition
