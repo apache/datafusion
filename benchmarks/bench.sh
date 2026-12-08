@@ -2004,23 +2004,14 @@ EOF
 
 # Runs the sorted data benchmark with prefer_existing_sort configuration
 run_clickbench_sorted() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_sorted.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sorted data benchmark with prefer_existing_sort optimization..."
 
     # Ensure sorted data exists
     clickbench_sorted
 
-    # Run benchmark with prefer_existing_sort configuration
-    # This allows DataFusion to optimize away redundant sorts while maintaining parallelism
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench \
-        --iterations 5 \
-        --path "${DATA_DIR}/hits_sorted.parquet" \
-        --queries-path "${SCRIPT_DIR}/queries/clickbench/queries/sorted_data" \
-        --sorted-by "EventTime" \
-        -c datafusion.optimizer.prefer_existing_sort=true \
-        -o "${RESULTS_FILE}" \
-        ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_sorted clickbench_sorted \
+        --sort-column EventTime --sort-order ASC \
+        --path "${DATA_DIR}"
 }
 
 
