@@ -1045,7 +1045,7 @@ impl<T> RequiredColumns<T> {
     /// * `true` returns None
     #[deprecated(
         since = "57.0.0",
-        note = "use `RequiredColumns::targets` and compare the targets instead"
+        note = "use `RequiredColumns::single_target` instead"
     )]
     pub fn single_column(&self) -> Option<&phys_expr::Column> {
         let (first, rest) = self.columns.split_first()?;
@@ -1053,6 +1053,23 @@ impl<T> RequiredColumns<T> {
             .all(|statistic| statistic.expr.eq(&first.expr))
             .then(|| first.expr.downcast_ref::<phys_expr::Column>())
             .flatten()
+    }
+
+    /// Returns the target of every required statistic, if they all have the
+    /// same target. Returns `None` if the predicate reads the statistics of
+    /// several targets, or of none.
+    ///
+    /// Examples, for the default [`Column`] target:
+    /// * `a > 5 OR a < 10` returns `Some(a)`
+    /// * `a > 5 OR b < 10` returns `None`
+    /// * `true` returns `None`
+    pub fn single_target(&self) -> Option<&T>
+    where
+        T: PartialEq,
+    {
+        let mut targets = self.targets();
+        let first = targets.next()?;
+        targets.all(|target| target == first).then_some(first)
     }
 
     /// Returns the expression that each required statistic describes: a

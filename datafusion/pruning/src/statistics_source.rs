@@ -504,4 +504,34 @@ mod tests {
         assert_eq!(predicate.literal_columns(), ["a"]);
         assert_eq!(predicate.prune(&ColumnStats).unwrap(), [true, false]);
     }
+
+    #[test]
+    fn single_target_requires_one_target() {
+        let cmp = |name: &str, idx, op| binary(col(name, idx), op, lit(1));
+        let one = binary(
+            cmp("a", 1, Operator::Gt),
+            Operator::And,
+            cmp("a", 1, Operator::Lt),
+        );
+        assert_eq!(
+            column_predicate(one).required_columns().single_target(),
+            Some(&Column::from_name("a"))
+        );
+
+        let two = binary(
+            cmp("a", 1, Operator::Gt),
+            Operator::And,
+            cmp("b", 2, Operator::Lt),
+        );
+        assert_eq!(
+            column_predicate(two).required_columns().single_target(),
+            None
+        );
+
+        // A predicate that reads no statistics.
+        assert_eq!(
+            column_predicate(lit(1)).required_columns().single_target(),
+            None
+        );
+    }
 }

@@ -7,13 +7,25 @@
 use std::sync::Arc;
 
 use crate::statistics_expr::{ParquetStatisticsResolver, ParquetStatisticsTarget};
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::schema::types::SchemaDescriptor;
 
 /// A pruning predicate that reads the statistics of the leaf columns of one
 /// Parquet file (see [`crate::statistics_expr`]).
 pub(crate) type ParquetPruningPredicate = PruningPredicate<ParquetStatisticsTarget>;
+
+/// Returns a builder for the predicates of the Parquet file with these
+/// schemas. The predicates read the statistics of leaf columns, so they also
+/// prune with the statistics of struct fields.
+pub(crate) fn parquet_predicate_builder<'a>(
+    arrow_schema: &'a SchemaRef,
+    parquet_schema: &'a SchemaDescriptor,
+) -> PruningPredicateBuilder<'a, ParquetStatisticsResolver<'a>> {
+    PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(arrow_schema))
+        .with_resolver(ParquetStatisticsResolver::new(arrow_schema, parquet_schema))
+}
 
 /// Builds the predicate of `predicate` again, for the file with these schemas.
 ///

@@ -41,7 +41,7 @@ use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
 use crate::push_decoder::RowGroupPruner;
 use crate::row_group_filter::RowGroupPruningStatistics;
 use crate::statistics_expr::ParquetStatisticsResolver;
-use crate::{PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics};
+use crate::{PagePruningAccessPlanFilterBuilder, ParquetAccessPlan, ParquetFileMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatisticsOrder {
@@ -251,11 +251,12 @@ impl TestFile {
         physical: &Arc<dyn PhysicalExpr>,
         plan: ParquetAccessPlan,
     ) -> ParquetAccessPlan {
-        PagePruningAccessPlanFilter::new_with_parquet_schema(
+        PagePruningAccessPlanFilterBuilder::new(
             physical,
             &self.schema,
             self.metadata.file_metadata().schema_descr(),
         )
+        .build()
         .prune_plan_with_page_index(
             plan,
             &self.schema,
@@ -675,11 +676,12 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                     &metrics(),
                 );
                 assert_eq!(row_groups.build().should_scan(0), !trusted || deprecated);
-                let pages = PagePruningAccessPlanFilter::new_with_parquet_schema(
+                let pages = PagePruningAccessPlanFilterBuilder::new(
                     &physical,
                     &schema,
                     metadata.file_metadata().schema_descr(),
                 )
+                .build()
                 .prune_plan_with_page_index(
                     ParquetAccessPlan::new_all(1),
                     &schema,
@@ -834,11 +836,12 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         &metrics(),
     );
     assert!(row_groups.build().should_scan(0));
-    let pages = PagePruningAccessPlanFilter::new_with_parquet_schema(
+    let pages = PagePruningAccessPlanFilterBuilder::new(
         &physical,
         &schema,
         metadata.file_metadata().schema_descr(),
     )
+    .build()
     .prune_plan_with_page_index(
         ParquetAccessPlan::new_all(1),
         &schema,

@@ -15,7 +15,9 @@ use crate::access_plan::PreparedAccessPlan;
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::page_filter::{
+    PagePruningAccessPlanFilter, PagePruningAccessPlanFilterBuilder,
+};
 use crate::pruning::ParquetPruningPredicate;
 use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
@@ -1463,10 +1465,8 @@ impl RowGroupsPrunedParquetOpen {
         //
         // Note: offsets are recorded in the footer, so we can determine if a
         // page index exists before attempting to read it.
-        let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
-        let parquet_schema = parquet_metadata.file_metadata().schema_descr();
         Ok(page_pruning_predicate
-            .leaf_indexes(arrow_schema, parquet_schema)
+            .leaf_indexes()
             .into_iter()
             .any(|leaf_idx| {
                 row_groups.row_group_indexes().any(|rg_idx| {
@@ -2105,12 +2105,11 @@ pub(crate) fn build_page_pruning_predicate(
     parquet_schema: &SchemaDescriptor,
     max_in_list_size: usize,
 ) -> Arc<PagePruningAccessPlanFilter> {
-    Arc::new(PagePruningAccessPlanFilter::new_with_max_in_list_size(
-        predicate,
-        file_schema,
-        parquet_schema,
-        max_in_list_size,
-    ))
+    Arc::new(
+        PagePruningAccessPlanFilterBuilder::new(predicate, file_schema, parquet_schema)
+            .with_max_in_list_size(max_in_list_size)
+            .build(),
+    )
 }
 
 /// Builds the pruning predicate of the files with `file_schema`.
