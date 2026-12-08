@@ -1129,17 +1129,19 @@ fn unique_match_limit(
 
 /// The column an expression restricts to a fixed set of values, and how many values
 /// that is. NULL is never one of them: it matches nothing.
+#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         if in_list.negated() {
             return None;
         }
         let column = in_list.expr().downcast_ref::<Column>()?;
-        let mut values: Vec<&ScalarValue> = Vec::with_capacity(in_list.list().len());
+        let mut values: HashSet<&ScalarValue> =
+            HashSet::with_capacity(in_list.list().len());
         for expr in in_list.list() {
             let value = expr.downcast_ref::<Literal>()?.value();
-            if !value.is_null() && !values.contains(&value) {
-                values.push(value);
+            if !value.is_null() {
+                values.insert(value);
             }
         }
         return Some((column.index(), values.len()));
