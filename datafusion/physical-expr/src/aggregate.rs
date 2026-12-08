@@ -27,6 +27,7 @@ use std::sync::Arc;
 use crate::expressions::Column;
 use crate::physical_expr::create_physical_sort_exprs;
 use crate::planner::{create_physical_expr, create_physical_exprs};
+use crate::projection::ProjectionExprs;
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
@@ -1047,6 +1048,30 @@ impl AggregateFunctionExpr {
             args,
             order_by_exprs,
         }
+    }
+
+    /// Rebinds the arguments and ordering to a column-only projection of the input.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_input_projection(
+        &self,
+        projection: &ProjectionExprs,
+        schema: &Schema,
+    ) -> Result<Self> {
+        let mut projected = self.clone();
+        projected.schema = schema.clone();
+        for arg in &mut projected.args {
+            *arg = projection.project_expr(arg)?;
+        }
+        for order_by in &mut projected.order_bys {
+            order_by.expr = projection.project_expr(&order_by.expr)?;
+        }
+        Ok(projected)
     }
 
     /// Rewrites [`AggregateFunctionExpr`], with new expressions given. The argument should be consistent
