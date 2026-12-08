@@ -9,7 +9,8 @@ use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
     memory_pool::{
-        GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool,
+        FairSpillPool, GreedyMemoryPool, MemoryPool, PeakRecordingPool,
+        TrackConsumersPool, UnboundedMemoryPool,
     },
     object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry},
 };
@@ -77,8 +78,28 @@ impl Debug for RuntimeEnv {
     }
 }
 
+/// The `datafusion.runtime.memory_pool` value of `pool`: the type of the
+/// pool that `SET datafusion.runtime.memory_limit` and
+/// `SET datafusion.runtime.memory_pool` build. A [`PeakRecordingPool`] reports
+/// the pool it wraps. Any other pool, such as a custom one, reports `None`.
+fn memory_pool_type(mut pool: &dyn MemoryPool) -> Option<&'static str> {
+    while let Some(recorder) = PeakRecordingPool::from_pool(pool) {
+        pool = recorder.inner();
+    }
+    if pool.is::<TrackConsumersPool<FairSpillPool>>() || pool.is::<FairSpillPool>() {
+        Some("fair")
+    } else if pool.is::<TrackConsumersPool<GreedyMemoryPool>>()
+        || pool.is::<GreedyMemoryPool>()
+    {
+        Some("greedy")
+    } else {
+        None
+    }
+}
+
 struct RuntimeConfigValues {
     memory_limit: Option<String>,
+    memory_pool: Option<String>,
     max_temp_directory_size: Option<String>,
     max_spill_merge_fan_in: Option<String>,
     temp_directory: Option<String>,
@@ -97,6 +118,7 @@ impl RuntimeConfigValues {
     fn into_config_entries(self) -> Vec<ConfigEntry> {
         let Self {
             memory_limit,
+            memory_pool,
             max_temp_directory_size,
             max_spill_merge_fan_in,
             temp_directory,
@@ -110,6 +132,11 @@ impl RuntimeConfigValues {
                 key: "datafusion.runtime.memory_limit".to_string(),
                 value: memory_limit,
                 description: "Maximum memory limit for query execution. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+            },
+            ConfigEntry {
+                key: "datafusion.runtime.memory_pool".to_string(),
+                value: memory_pool,
+                description: "The memory pool that enforces `datafusion.runtime.memory_limit`: 'greedy' or 'fair'. 'greedy' grants memory first come, first served. 'fair' divides memory evenly between the operators that can spill. Setting this option requires a memory limit. NULL when there is no memory limit.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_temp_directory_size".to_string(),
@@ -273,6 +300,9 @@ impl RuntimeEnv {
             MemoryLimit::Unknown => None,
         };
 
+        let memory_pool_value = memory_pool_type(self.memory_pool.as_ref())
+            .map(|pool_type| pool_type.to_string());
+
         let max_temp_dir_size = self.disk_manager.max_temp_directory_size();
         let max_temp_dir_value = format_byte_size(max_temp_dir_size);
         let max_spill_merge_fan_in =
@@ -320,6 +350,7 @@ impl RuntimeEnv {
 
         RuntimeConfigValues {
             memory_limit: memory_limit_value,
+            memory_pool: memory_pool_value,
             max_temp_directory_size: Some(max_temp_dir_value),
             max_spill_merge_fan_in: Some(max_spill_merge_fan_in),
             temp_directory: temp_dir_value,
@@ -537,6 +568,7 @@ impl RuntimeEnvBuilder {
     pub fn entries(&self) -> Vec<ConfigEntry> {
         RuntimeConfigValues {
             memory_limit: None,
+            memory_pool: None,
             max_temp_directory_size: Some("100G".to_string()),
             max_spill_merge_fan_in: Some("0".to_string()),
             temp_directory: None,
