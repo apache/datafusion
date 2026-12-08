@@ -997,13 +997,8 @@ run_push_down_topk() {
 #   PRED_FILL        filler chars per marker = string-column width knob
 run_predicate_eval() {
     echo "Running predicate_eval benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-1000000})..."
-    debug_run env BENCH_NAME=predicate_eval \
-      BENCH_RESULTS_FILE="$(sql_results_file predicate_eval)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      PRED_ROWS="${PRED_ROWS:-1000000}" \
-      ${PRED_FILL:+PRED_FILL="${PRED_FILL}"} \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner predicate_eval predicate_eval --rows "${PRED_ROWS:-1000000}" \
+      ${PRED_FILL:+--fill "${PRED_FILL}"}
 }
 
 # Runs the parquet_row_filter_skip suite: the load SQL COPYs a Parquet file
