@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Install cargo-audit
@@ -39,4 +41,7 @@ jobs:
         with:
           tool: cargo-audit
       - name: Run audit check
+        env:
+          # Empty on `push`, so pushes to main audit the full lockfile.
+          AUDIT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: bash ci/scripts/security_audit.sh
