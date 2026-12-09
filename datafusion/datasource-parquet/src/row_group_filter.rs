@@ -11,7 +11,7 @@ use crate::metadata::{
     has_untrusted_byte_array_stats, has_untrusted_min_max_order,
     missing_null_counts_are_zero,
 };
-use crate::pruning::{ParquetPruningPredicate, bind_to_file, build_inverted_predicate};
+use crate::pruning::ParquetPruningPredicate;
 use crate::statistics_expr::ParquetStatisticsKey;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
@@ -297,8 +297,12 @@ impl RowGroupAccessPlanFilter {
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
-        let Some(predicate) = bind_to_file(predicate, arrow_schema, parquet_schema)
-        else {
+        let Ok(predicate) = ParquetPruningPredicate::try_new(
+            Arc::clone(predicate.orig_expr()),
+            &Arc::new(arrow_schema.clone()),
+            parquet_schema,
+            predicate.max_in_list_size(),
+        ) else {
             metrics.predicate_evaluation_errors.add(1);
             return;
         };
@@ -328,8 +332,12 @@ impl RowGroupAccessPlanFilter {
         metrics: &ParquetFileMetrics,
     ) {
         let parquet_schema = metadata.file_metadata().schema_descr();
-        let Some(predicate) = bind_to_file(predicate, arrow_schema, parquet_schema)
-        else {
+        let Ok(predicate) = ParquetPruningPredicate::try_new(
+            Arc::clone(predicate.orig_expr()),
+            &Arc::new(arrow_schema.clone()),
+            parquet_schema,
+            predicate.max_in_list_size(),
+        ) else {
             metrics.predicate_evaluation_errors.add(1);
             return;
         };
@@ -395,7 +403,7 @@ impl RowGroupAccessPlanFilter {
         };
 
         // try to prune the row groups in a single call
-        match predicate.prune(&pruning_stats) {
+        match predicate.predicate().prune(&pruning_stats) {
             Ok(values) => {
                 let mut fully_contained_candidates_original_idx: Vec<usize> =
                     Vec::with_capacity(row_group_indexes.len());
@@ -447,11 +455,8 @@ impl RowGroupAccessPlanFilter {
         }
         let arrow_schema = pruning_stats.arrow_schema;
 
-        let Some(inverted_predicate) = build_inverted_predicate(
-            predicate,
-            arrow_schema,
-            pruning_stats.parquet_schema,
-        ) else {
+        let Some(inverted_predicate) = predicate.inverse(pruning_stats.parquet_schema)
+        else {
             return;
         };
 
@@ -559,7 +564,7 @@ impl RowGroupAccessPlanFilter {
         metrics: &ParquetFileMetrics,
     ) -> bool {
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
-        match predicate.prune(bloom_filters) {
+        match predicate.predicate().prune(bloom_filters) {
             Ok(values) if !values[0] => {
                 metrics.row_groups_pruned_bloom_filter.add_pruned(1);
                 self.access_plan.skip(idx);

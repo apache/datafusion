@@ -399,14 +399,13 @@ fn large_string_in_list_preserves_rows_with_untrusted_page_order() {
                 .contains("IN_SET_INTERSECTS")
         );
 
-        // Exercise the opener's configured-cap path, not the page filter's
-        // compatibility constructor that retains the default limit of 20.
-        let page_filter = crate::opener::build_page_pruning_predicate(
+        let page_filter = PagePruningAccessPlanFilterBuilder::new(
             &physical,
             &file.schema,
             file.metadata.file_metadata().schema_descr(),
-            max_in_list_size,
-        );
+        )
+        .with_max_in_list_size(max_in_list_size)
+        .build();
         assert_eq!(page_filter.filter_number(), 1);
         let all = ParquetAccessPlan::new_all(file.metadata.num_row_groups());
         assert_eq!(file.matching_rows(&physical, all.clone()), 1);
