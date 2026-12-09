@@ -125,10 +125,6 @@ impl PeakRecordingPool {
         pool.downcast_ref::<Self>()
     }
 
-    pub(crate) fn inner(&self) -> &dyn MemoryPool {
-        self.inner.as_ref()
-    }
-
     /// Peak reservation, in bytes, since the last [`Self::reset_peak`].
     pub fn peak_reserved(&self) -> usize {
         self.peak.load(Ordering::Relaxed)

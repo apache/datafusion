@@ -1378,10 +1378,7 @@ impl SessionContext {
     }
 
     fn uses_fair_spill_pool(runtime_env: &RuntimeEnv) -> bool {
-        runtime_env.config_entries().iter().any(|entry| {
-            entry.key == "datafusion.runtime.memory_pool"
-                && entry.value.as_deref() == Some("fair")
-        })
+        runtime_env.memory_pool.name() == "fair"
     }
 
     /// Parse memory limit from string to number of bytes

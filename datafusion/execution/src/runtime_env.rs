@@ -9,8 +9,7 @@ use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
     memory_pool::{
-        FairSpillPool, GreedyMemoryPool, MemoryPool, PeakRecordingPool,
-        TrackConsumersPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool,
     },
     object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry},
 };
@@ -75,25 +74,6 @@ pub struct RuntimeEnv {
 impl Debug for RuntimeEnv {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "RuntimeEnv")
-    }
-}
-
-/// The `datafusion.runtime.memory_pool` value of `pool`: the type of the
-/// pool that `SET datafusion.runtime.memory_limit` and
-/// `SET datafusion.runtime.memory_pool` build. A [`PeakRecordingPool`] reports
-/// the pool it wraps. Any other pool, such as a custom one, reports `None`.
-fn memory_pool_type(mut pool: &dyn MemoryPool) -> Option<&'static str> {
-    while let Some(recorder) = PeakRecordingPool::from_pool(pool) {
-        pool = recorder.inner();
-    }
-    if pool.is::<TrackConsumersPool<FairSpillPool>>() || pool.is::<FairSpillPool>() {
-        Some("fair")
-    } else if pool.is::<TrackConsumersPool<GreedyMemoryPool>>()
-        || pool.is::<GreedyMemoryPool>()
-    {
-        Some("greedy")
-    } else {
-        None
     }
 }
 
@@ -300,8 +280,10 @@ impl RuntimeEnv {
             MemoryLimit::Unknown => None,
         };
 
-        let memory_pool_value = memory_pool_type(self.memory_pool.as_ref())
-            .map(|pool_type| pool_type.to_string());
+        let memory_pool_value = match self.memory_pool.name() {
+            name @ ("greedy" | "fair") => Some(name.to_string()),
+            _ => None,
+        };
 
         let max_temp_dir_size = self.disk_manager.max_temp_directory_size();
         let max_temp_dir_value = format_byte_size(max_temp_dir_size);
