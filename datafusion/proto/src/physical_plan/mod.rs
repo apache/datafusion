@@ -63,6 +63,7 @@ use datafusion_physical_plan::proto::{
     ExecutionPlanEncodeCtx, ProtoDecoderRegistry, decode_execution_plan,
     execution_plan_names,
 };
+use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
@@ -70,6 +71,7 @@ use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeE
 use datafusion_physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion_physical_plan::unnest::UnnestExec;
 use datafusion_physical_plan::windows::WindowAggExec;
+use datafusion_physical_plan::work_table::WorkTableExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use prost::Message;
 use prost::bytes::BufMut;
@@ -1263,6 +1265,12 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::Union(_) => {
                 UnionExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::RecursiveQuery(_) => {
+                RecursiveQueryExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::WorkTable(_) => {
+                WorkTableExec::try_from_proto(self.node(), &decode_ctx)
             }
             PhysicalPlanType::Interleave(_) => {
                 InterleaveExec::try_from_proto(self.node(), &decode_ctx)

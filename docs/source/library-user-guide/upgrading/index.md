@@ -14,6 +14,31 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `PhysicalPlanType` adds variants for recursive CTEs
+
+`datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType` has two new
+variants, `RecursiveQuery` and `WorkTable`. If you match this enum exhaustively,
+add an arm for each new variant alongside your existing arms. For example, a
+plan visitor should traverse both terms of a recursive query and handle a
+work-table scan as a leaf.
+
+```rust,ignore
+match plan_type {
+    PhysicalPlanType::RecursiveQuery(query) => {
+        for child in [query.static_term.as_deref(), query.recursive_term.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            visit(child);
+        }
+    }
+    PhysicalPlanType::WorkTable(_) => {}
+    // Existing arms
+}
+```
+
+See [PR #28100](https://github.com/apache/datafusion/pull/28100).
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary

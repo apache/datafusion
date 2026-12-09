@@ -921,6 +921,8 @@ message PhysicalPlanNode {
     AsOfJoinExecNode as_of_join = 41;
     DataSourceExecNode data_source = 42;
     DataSinkExecNode data_sink = 43;
+    RecursiveQueryExecNode recursive_query = 44;
+    WorkTableExecNode work_table = 45;
   }
 }
 
@@ -1421,6 +1423,25 @@ message InterleaveExecNode {
 
 message UnionExecNode {
   repeated PhysicalPlanNode inputs = 1;
+}
+
+message RecursiveQueryExecNode {
+  string name = 1;
+  PhysicalPlanNode static_term = 2;
+  PhysicalPlanNode recursive_term = 3;
+  datafusion_common.Schema output_schema = 4;
+  bool is_distinct = 5;
+}
+
+message WorkTableExecNode {
+  string name = 1;
+  datafusion_common.Schema input_schema = 2;
+  // An absent projection reads all columns. A present, empty projection reads none.
+  WorkTableProjection projection = 3;
+}
+
+message WorkTableProjection {
+  repeated uint64 columns = 1;
 }
 
 message ExplainExecNode {

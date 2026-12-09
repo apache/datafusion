@@ -35,6 +35,7 @@ mod lazy_memory;
 mod leaves;
 mod limits;
 mod misc;
+mod recursive_cte;
 mod scalar_subquery;
 mod sinks;
 mod sorts;
