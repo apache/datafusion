@@ -22,14 +22,17 @@
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, UInt32Array};
 use arrow::compute::take_record_batch;
 use arrow::datatypes::SchemaRef;
-use futures::StreamExt;
+use bytes::{Bytes, BytesMut};
+use datafusion_common_runtime::SpawnedTask;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use log::debug;
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -54,7 +57,10 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metadata::missing_null_counts_are_zero;
-use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
+use crate::metrics::{
+    ByteProgress, ReadAheadMetrics, RowFilterSkippedFullyMatchedMetric,
+};
+use crate::read_ahead::{Cover, Fetch, Plan, PlanItem, Scheduler};
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
 };
@@ -116,6 +122,9 @@ pub(crate) struct RgPlanEntry {
     /// expose the selections of the row groups it has not started. `None`
     /// when the scan has no runtime pruner, because nothing reads it then.
     pub(crate) selection: Option<RowSelection>,
+    /// `false` when the selection of this RG selects no rows. The decoder
+    /// skips such an RG without a reader.
+    pub(crate) selects_rows: bool,
 }
 
 /// The initial per-file decoder state the opener builds and hands off to the
@@ -323,6 +332,8 @@ pub(crate) struct PushDecoderStreamState {
     /// row group is decoded in full before any of it is returned, so one
     /// decoded row group is held in memory at a time.
     pub(crate) reverser: Option<RowGroupReverser>,
+    /// Set when the scan has `read_ahead_bytes`.
+    pub(crate) read_ahead: Option<ReadAhead>,
 }
 
 /// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
@@ -480,6 +491,9 @@ impl PushDecoderStreamState {
                         // Reader exhausted: drop and fall through to per-RG
                         // boundary handling, then try_next_reader.
                         self.active_reader = None;
+                        if let Some(read_ahead) = self.read_ahead.as_mut() {
+                            read_ahead.finished();
+                        }
                         // In reverse mode, emit the row group from step 0
                         // first.
                         if let Some(reverser) = self.reverser.as_mut() {
@@ -521,18 +535,42 @@ impl PushDecoderStreamState {
             // and the per-RG `RowFilter` toggle consume `rg_plan`, so sync when
             // either is active; gating avoids the O(remaining row groups) cost of
             // `peek_next_row_group()` on ordinary scans that never rebuild.
-            if at_boundary
-                && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
-                && let Err(e) = self.sync_rg_plan_to_decoder_frontier()
-            {
+            // Read-ahead needs the next row group at every boundary, so it
+            // compares queue lengths instead, which costs O(1).
+            let synced = match &self.read_ahead {
+                _ if !at_boundary => Ok(()),
+                Some(_) => self.sync_rg_plan_to_decoder_queue(),
+                None if self.row_group_pruner.is_some()
+                    || self.row_filter_context.is_some() =>
+                {
+                    self.sync_rg_plan_to_decoder_frontier()
+                }
+                None => Ok(()),
+            };
+            if let Err(e) = synced {
                 return Some((Err(e), self));
             }
             if at_boundary && !self.rg_plan.is_empty() {
                 let pruned_count = self.prune_boundary_row_groups();
-                match self.rebuild_decoder_at_boundary(pruned_count) {
-                    Ok(true) => return None,
-                    Ok(false) => {}
+                let rebuilt = match self.rebuild_decoder_at_boundary(pruned_count) {
+                    Ok(Rebuild::Finished) => return None,
+                    Ok(Rebuild::Rebuilt) => true,
+                    Ok(Rebuild::Unchanged) => false,
                     Err(e) => return Some((Err(e), self)),
+                };
+                // The scan plan of the old decoder is not valid for the new
+                // one: a filter toggle changes the columns it reads.
+                if rebuilt && let Some(read_ahead) = self.read_ahead.as_mut() {
+                    let kept: HashSet<usize> =
+                        self.rg_plan.iter().map(|e| e.rg_index).collect();
+                    let decoder = self.decoder.as_ref().expect("decoder present");
+                    read_ahead.retain(|rg| kept.contains(&rg), plan_items(decoder));
+                }
+            }
+            if at_boundary && let Some(read_ahead) = self.read_ahead.as_mut() {
+                read_ahead.building(next_readable(&self.rg_plan).map(|e| e.rg_index));
+                if let Err(e) = read_ahead.start_fetches() {
+                    return Some((Err(e), self));
                 }
             }
 
@@ -542,6 +580,17 @@ impl PushDecoderStreamState {
                 Ok(DecodeResult::NeedsData(ranges)) => {
                     // I/O, not compute.
                     timer.stop();
+                    if let Some(read_ahead) = self.read_ahead.as_mut() {
+                        let decoder = self.decoder.as_mut().expect("decoder present");
+                        let fetched = read_ahead
+                            .fetch(ranges, self.reader.as_mut(), decoder)
+                            .await;
+                        timer.restart();
+                        if let Err(e) = fetched {
+                            return Some((Err(e), self));
+                        }
+                        continue;
+                    }
                     let data = self
                         .reader
                         .get_byte_ranges(ranges.clone())
@@ -646,6 +695,55 @@ impl PushDecoderStreamState {
         )
     }
 
+    /// Keep `rg_plan` equal to the row groups the decoder has queued.
+    /// `try_next_reader` silently finishes row groups whose post-predicate
+    /// selection is empty (no reader handed back), which would otherwise
+    /// leave `rg_plan` trailing the decoder: a later prune/rebuild would then
+    /// re-include an already-delivered row group (#24352) or toggle the
+    /// filter for the wrong RG.
+    ///
+    /// The decoder consumes its queue in order, so the entries it consumed
+    /// are the front of `rg_plan`. Comparing the lengths costs O(1), unlike
+    /// [`Self::sync_rg_plan_to_decoder_frontier`], which clones the queue.
+    /// Read-ahead syncs at every boundary, so it uses this. The entries that
+    /// the decoder will skip stay: see [`next_readable`].
+    fn sync_rg_plan_to_decoder_queue(&mut self) -> Result<()> {
+        let remaining = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .row_groups_remaining();
+        Self::pop_rg_plan_to_len(&mut self.rg_plan, remaining, &mut self.byte_progress)
+    }
+
+    /// Pop entries off `rg_plan` until it holds `remaining` entries.
+    ///
+    /// Fewer than `remaining` entries means the decoder's queue and `rg_plan`
+    /// have diverged; we surface that as an internal error rather than
+    /// silently continuing. Kept free-standing on `rg_plan` (rather than
+    /// `&mut self`) so the pop/guard logic is unit-testable without
+    /// constructing a full stream state.
+    fn pop_rg_plan_to_len(
+        rg_plan: &mut VecDeque<RgPlanEntry>,
+        remaining: usize,
+        byte_progress: &mut ByteProgress,
+    ) -> Result<()> {
+        if rg_plan.len() < remaining {
+            return internal_err!(
+                "push decoder has {remaining} row groups queued but rg_plan has {}; \
+                 decoder and plan have diverged",
+                rg_plan.len()
+            );
+        }
+        while rg_plan.len() > remaining {
+            // Popped here means arrow-rs finished this row group without
+            // handing back a reader, so the scan is done with its bytes.
+            let popped = rg_plan.pop_front().expect("front present");
+            byte_progress.credit(popped.bytes);
+        }
+        Ok(())
+    }
+
     /// Drop every `rg_plan` entry the dynamic pruner proves cannot contribute,
     /// returning how many were pruned. The single decoder rebuild that acts on
     /// the survivors is left to the caller (at most one rebuild per boundary).
@@ -673,12 +771,11 @@ impl PushDecoderStreamState {
     /// surviving `rg_plan` and toggle the per-row `RowFilter` for the upcoming
     /// RG. Rebuilds only when something changed (`pruned_count > 0` or the
     /// filter status flips), doing at most one `into_builder` rebuild per
-    /// boundary. Returns `Ok(true)` when the plan is now empty (the stream
-    /// should finish).
+    /// boundary.
     fn rebuild_decoder_at_boundary(
         &mut self,
         pruned_count: usize,
-    ) -> Result<bool, DataFusionError> {
+    ) -> Result<Rebuild, DataFusionError> {
         // `desired_filter` is `Some(true)` when the next RG needs a real
         // filter, `Some(false)` when it is fully-matched (filter is a no-op, so
         // we suppress it), and `None` when there is no pushdown predicate at
@@ -686,15 +783,15 @@ impl PushDecoderStreamState {
         let desired_filter: Option<bool> = self
             .row_filter_context
             .as_ref()
-            .and_then(|_| self.rg_plan.front().map(|e| !e.fully_matched));
+            .and_then(|_| next_readable(&self.rg_plan).map(|e| !e.fully_matched));
         let filter_needs_toggle =
             desired_filter.is_some_and(|want| want != self.filter_installed);
 
         if pruned_count == 0 && !filter_needs_toggle {
-            return Ok(false);
+            return Ok(Rebuild::Unchanged);
         }
         if self.rg_plan.is_empty() {
-            return Ok(true);
+            return Ok(Rebuild::Finished);
         }
 
         let decoder = self.decoder.take().expect("decoder present");
@@ -731,7 +828,7 @@ impl PushDecoderStreamState {
             }
         }
         self.decoder = Some(builder.build().map_err(DataFusionError::from)?);
-        Ok(false)
+        Ok(Rebuild::Rebuilt)
     }
 
     /// Copies metrics from ArrowReaderMetrics (the metrics collected by the
@@ -747,6 +844,281 @@ impl PushDecoderStreamState {
 
     fn project_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         self.decoder_projection.map(batch)
+    }
+}
+
+/// What [`PushDecoderStreamState::rebuild_decoder_at_boundary`] did.
+enum Rebuild {
+    Unchanged,
+    Rebuilt,
+    /// Pruning left no row group: the stream should finish.
+    Finished,
+}
+
+/// The first entry of `rg_plan` that the decoder will hand a reader for,
+/// unless a filter empties it. The decoder skips the entries before it.
+fn next_readable(rg_plan: &VecDeque<RgPlanEntry>) -> Option<&RgPlanEntry> {
+    rg_plan.iter().find(|e| e.selects_rows)
+}
+
+/// Creates a reader for the file, with the call that the opener makes. Each
+/// read-ahead fetch in flight uses its own reader.
+pub(crate) type ReaderFactory = Box<dyn Fn() -> Result<Box<dyn AsyncFileReader>> + Send>;
+
+/// What a read-ahead fetch returns: its reader and the data of its ranges.
+type FetchResult = (
+    Box<dyn AsyncFileReader>,
+    parquet::errors::Result<Vec<Bytes>>,
+);
+
+struct InFlight {
+    id: u64,
+    ranges: Vec<Range<u64>>,
+    task: SpawnedTask<FetchResult>,
+}
+
+/// The data of a fetch that landed, by range.
+struct Landed {
+    id: u64,
+    chunks: Vec<(Range<u64>, Bytes)>,
+}
+
+/// The scan plan of `decoder` as the [`Scheduler`] reads it.
+pub(crate) fn plan_items(decoder: &ParquetPushDecoder) -> Plan {
+    Box::new(decoder.scan_plan().map(|planned| PlanItem {
+        range: planned.range,
+        row_group: planned.row_group,
+        column: planned.column,
+    }))
+}
+
+/// Read-ahead for a scan with `read_ahead_bytes`. The [`Scheduler`] chooses
+/// the fetches, and this type runs them. It pushes the data of each request
+/// of the decoder into the decoder.
+///
+/// A fetch that the scheduler starts waits for the next request of the
+/// decoder. If that request needs data that no task holds, the scan reads the
+/// data with its own reader, in one request with all waiting fetches. Else
+/// each waiting fetch runs as a task with its own reader. A task first waits
+/// for a free runtime worker, and its result reaches the decoder through one
+/// more wake-up. Its read also competes with the decoders for cores when the
+/// scan is CPU bound. So the scan uses tasks only for fetches that can run
+/// while the decoder decodes.
+pub(crate) struct ReadAhead {
+    scheduler: Scheduler,
+    /// Started fetches that wait for the next request of the decoder.
+    waiting: Vec<Fetch>,
+    in_flight: Vec<InFlight>,
+    landed: Vec<Landed>,
+    /// Idle readers.
+    readers: Vec<Box<dyn AsyncFileReader>>,
+    new_reader: ReaderFactory,
+    metrics: ReadAheadMetrics,
+}
+
+impl ReadAhead {
+    pub(crate) fn new(
+        scheduler: Scheduler,
+        new_reader: ReaderFactory,
+        metrics: ReadAheadMetrics,
+    ) -> Self {
+        Self {
+            scheduler,
+            waiting: vec![],
+            in_flight: vec![],
+            landed: vec![],
+            readers: vec![],
+            new_reader,
+            metrics,
+        }
+    }
+
+    /// Drops the data of released fetches. Dropping a task aborts it.
+    fn forget(&mut self, ids: &[u64]) {
+        self.waiting.retain(|f| !ids.contains(&f.id));
+        self.in_flight.retain(|f| !ids.contains(&f.id));
+        self.landed.retain(|l| !ids.contains(&l.id));
+    }
+
+    /// See [`Scheduler::building`].
+    pub(crate) fn building(&mut self, row_group: Option<usize>) {
+        let ids = self.scheduler.building(row_group);
+        self.forget(&ids);
+    }
+
+    /// See [`Scheduler::finished`].
+    pub(crate) fn finished(&mut self) {
+        let ids = self.scheduler.finished();
+        self.forget(&ids);
+    }
+
+    /// See [`Scheduler::retain`].
+    pub(crate) fn retain(&mut self, keep: impl Fn(usize) -> bool, plan: Plan) {
+        let ids = self.scheduler.retain(keep, plan);
+        self.forget(&ids);
+    }
+
+    /// Lands the tasks that finished, then starts the fetches that fit. They
+    /// wait for the next request of the decoder.
+    pub(crate) fn start_fetches(&mut self) -> Result<()> {
+        let mut pos = 0;
+        while pos < self.in_flight.len() {
+            match (&mut self.in_flight[pos].task).now_or_never() {
+                Some(joined) => {
+                    let in_flight = self.in_flight.swap_remove(pos);
+                    self.land(in_flight.id, in_flight.ranges, joined)?;
+                }
+                None => pos += 1,
+            }
+        }
+        for fetch in self.scheduler.start_fetches() {
+            self.metrics.bytes_fetched.add(fetch.len() as usize);
+            self.waiting.push(fetch);
+        }
+        Ok(())
+    }
+
+    /// Runs each waiting fetch as a task with its own reader.
+    fn spawn_waiting(&mut self) -> Result<()> {
+        for fetch in std::mem::take(&mut self.waiting) {
+            let mut reader = match self.readers.pop() {
+                Some(reader) => reader,
+                None => (self.new_reader)()?,
+            };
+            let ranges = fetch.ranges.clone();
+            let task = SpawnedTask::spawn(async move {
+                let data = reader.get_byte_ranges(ranges).await;
+                (reader, data)
+            });
+            self.in_flight.push(InFlight {
+                id: fetch.id,
+                ranges: fetch.ranges,
+                task,
+            });
+        }
+        Ok(())
+    }
+
+    fn land(
+        &mut self,
+        id: u64,
+        ranges: Vec<Range<u64>>,
+        joined: std::result::Result<FetchResult, tokio::task::JoinError>,
+    ) -> Result<()> {
+        self.scheduler.landed(id);
+        let (reader, data) =
+            joined.map_err(|e| DataFusionError::External(Box::new(e)))?;
+        self.readers.push(reader);
+        let chunks = ranges.into_iter().zip(data?).collect();
+        self.landed.push(Landed { id, chunks });
+        Ok(())
+    }
+
+    /// Answers a request of the decoder: pushes `needed` into `decoder`.
+    /// Waits only for the tasks that hold part of it. If no task holds some
+    /// of it, reads that data with `reader`, together with the waiting
+    /// fetches.
+    pub(crate) async fn fetch(
+        &mut self,
+        needed: Vec<Range<u64>>,
+        reader: &mut dyn AsyncFileReader,
+        decoder: &mut ParquetPushDecoder,
+    ) -> Result<()> {
+        let Cover {
+            wait,
+            required,
+            released,
+        } = self.scheduler.cover(&needed);
+        self.forget(&released);
+        // A request for a row group after skipped ones moves the scheduler
+        // without a boundary, so start the units that now fit here.
+        if !released.is_empty() {
+            self.start_fetches()?;
+        }
+        let read_now = required.is_some()
+            || self.waiting.iter().any(|fetch| wait.contains(&fetch.id));
+        if !read_now {
+            self.spawn_waiting()?;
+        }
+        for id in wait {
+            let Some(pos) = self.in_flight.iter().position(|f| f.id == id) else {
+                continue;
+            };
+            let mut in_flight = self.in_flight.swap_remove(pos);
+            let joined = match (&mut in_flight.task).now_or_never() {
+                Some(joined) => joined,
+                None => {
+                    let _timer = self.metrics.wait_time.timer();
+                    (&mut in_flight.task).await
+                }
+            };
+            self.land(id, in_flight.ranges, joined)?;
+        }
+        if read_now {
+            let fetches: Vec<Fetch> = required
+                .into_iter()
+                .chain(std::mem::take(&mut self.waiting))
+                .collect();
+            let ids: Vec<u64> = fetches.iter().map(|f| f.id).collect();
+            self.scheduler.read_together(&ids);
+            let ranges = fetches.iter().flat_map(|f| f.ranges.clone()).collect();
+            let data = {
+                let _timer = self.metrics.wait_time.timer();
+                reader.get_byte_ranges(ranges).await?
+            };
+            let mut data = data.into_iter();
+            for fetch in fetches {
+                self.scheduler.landed(fetch.id);
+                let chunks = fetch.ranges.into_iter().zip(data.by_ref()).collect();
+                self.landed.push(Landed {
+                    id: fetch.id,
+                    chunks,
+                });
+            }
+        }
+        for range in needed {
+            let data = self.read(&range)?;
+            decoder.push_range(range, data)?;
+        }
+        Ok(())
+    }
+
+    /// Reads `range` from the landed data: a slice when one chunk holds it,
+    /// else a copy of the pieces.
+    fn read(&self, range: &Range<u64>) -> Result<Bytes> {
+        let mut pieces: Vec<(&Range<u64>, &Bytes)> = self
+            .landed
+            .iter()
+            .flat_map(|l| l.chunks.iter().map(|(r, b)| (r, b)))
+            .filter(|(r, _)| r.start < range.end && range.start < r.end)
+            .collect();
+        if let Some((r, b)) = pieces
+            .iter()
+            .find(|(r, _)| r.start <= range.start && range.end <= r.end)
+        {
+            return Ok(b.slice(
+                (range.start - r.start) as usize..(range.end - r.start) as usize,
+            ));
+        }
+        pieces.sort_by_key(|(r, _)| r.start);
+        let mut out = BytesMut::with_capacity((range.end - range.start) as usize);
+        let mut at = range.start;
+        for (r, b) in pieces {
+            if r.start > at {
+                break;
+            }
+            if r.end > at {
+                let end = r.end.min(range.end);
+                out.extend_from_slice(
+                    &b[(at - r.start) as usize..(end - r.start) as usize],
+                );
+                at = end;
+            }
+        }
+        if at < range.end {
+            return internal_err!("read-ahead holds no data for {range:?}");
+        }
+        Ok(out.freeze())
     }
 }
 
@@ -1048,6 +1420,7 @@ mod tests {
                 fully_matched: false,
                 bytes: 100 * (rg_index as u64 + 1),
                 selection: None,
+                selects_rows: true,
             })
             .collect()
     }
@@ -1081,6 +1454,43 @@ mod tests {
         let err =
             PushDecoderStreamState::advance_rg_plan_to(&mut plan, 5, &mut byte_progress)
                 .expect_err("a target absent from the plan must be an internal error");
+        assert!(
+            err.to_string().contains("diverged"),
+            "expected a divergence internal error, got: {err}",
+        );
+    }
+
+    #[test]
+    fn pop_rg_plan_to_len_pops_the_consumed_entries() {
+        let mut plan = rg_plan([0usize, 1, 2, 3]);
+        let bytes_processed = Count::new();
+        let mut byte_progress = ByteProgress::new(1_000, Count::clone(&bytes_processed));
+
+        PushDecoderStreamState::pop_rg_plan_to_len(&mut plan, 2, &mut byte_progress)
+            .unwrap();
+
+        assert_eq!(
+            plan.iter().map(|e| e.rg_index).collect::<Vec<_>>(),
+            vec![2, 3],
+            "must pop the entries the decoder consumed and keep the rest",
+        );
+        assert_eq!(
+            bytes_processed.value(),
+            300,
+            "row groups finished without a reader must still credit their bytes",
+        );
+    }
+
+    #[test]
+    fn pop_rg_plan_to_len_errors_when_decoder_has_more_queued() {
+        let mut plan = rg_plan([0usize, 1, 2]);
+        let mut byte_progress = ByteProgress::new(1_000, Count::new());
+
+        let err =
+            PushDecoderStreamState::pop_rg_plan_to_len(&mut plan, 5, &mut byte_progress)
+                .expect_err(
+                    "more queued row groups than plan entries is an internal error",
+                );
         assert!(
             err.to_string().contains("diverged"),
             "expected a divergence internal error, got: {err}",
