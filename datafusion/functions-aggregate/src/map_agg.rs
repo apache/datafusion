@@ -219,7 +219,6 @@ impl AggregateUDFImpl for MapAgg {
             ordering_dtypes,
             ordering,
             self.is_input_pre_ordered,
-            acc_args.is_reversed,
         )))
     }
 
@@ -371,8 +370,6 @@ pub struct OrderSensitiveMapAggAccumulator {
     /// When true the input already satisfies `ordering_req`, so the pairs do
     /// not have to be sorted again before de-duplication.
     is_input_pre_ordered: bool,
-    /// Whether to restore the output order after sorting by a reversed requirement.
-    reverse: bool,
 }
 
 impl OrderSensitiveMapAggAccumulator {
@@ -385,7 +382,6 @@ impl OrderSensitiveMapAggAccumulator {
         ordering_dtypes: Vec<DataType>,
         ordering_req: LexOrdering,
         is_input_pre_ordered: bool,
-        reverse: bool,
     ) -> Self {
         Self {
             key_type,
@@ -394,16 +390,11 @@ impl OrderSensitiveMapAggAccumulator {
             ordering_dtypes,
             ordering_req,
             is_input_pre_ordered,
-            reverse,
         }
     }
 
     /// Sort options of each ordering expression, used when sorting the pairs
     /// and when merging partial states.
-    ///
-    /// For a reversed accumulator these are the already-reversed options;
-    /// the requested output order is restored separately by
-    /// reversing the rows in [`Self::sorted_deduped`].
     fn sort_options(&self) -> Vec<SortOptions> {
         self.ordering_req.iter().map(|s| s.options).collect()
     }
@@ -430,9 +421,6 @@ impl OrderSensitiveMapAggAccumulator {
             )?;
             let ordering_rows = converter.convert_columns(&columns[2..])?;
             rows.sort_by(|&a, &b| ordering_rows.row(a).cmp(&ordering_rows.row(b)));
-        }
-        if self.reverse {
-            rows.reverse();
         }
         let mut seen = HashSet::new();
         let mut indices = Vec::new();
@@ -1004,20 +992,6 @@ mod tests {
     /// Accumulator ordered by an `Int32` `ord` column (ascending, nulls last).
     fn ordered_accumulator(
         is_input_pre_ordered: bool,
-        reverse: bool,
-    ) -> Result<OrderSensitiveMapAggAccumulator> {
-        ordered_accumulator_with_options(
-            is_input_pre_ordered,
-            reverse,
-            SortOptions::new(false, false),
-        )
-    }
-
-    /// Accumulator ordered by an `Int32` `ord` column with the given options.
-    fn ordered_accumulator_with_options(
-        is_input_pre_ordered: bool,
-        reverse: bool,
-        options: SortOptions,
     ) -> Result<OrderSensitiveMapAggAccumulator> {
         use datafusion_physical_expr::expressions::Column;
         use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -1031,8 +1005,11 @@ mod tests {
         let ord_expr = Arc::new(
             Column::new_with_schema("ord", &schema).expect("column not in schema"),
         ) as Arc<dyn PhysicalExpr>;
-        let ordering =
-            LexOrdering::new(vec![PhysicalSortExpr::new(ord_expr, options)]).unwrap();
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            ord_expr,
+            SortOptions::new(false, false),
+        )])
+        .unwrap();
 
         Ok(OrderSensitiveMapAggAccumulator::new(
             DataType::Utf8,
@@ -1040,7 +1017,6 @@ mod tests {
             vec![DataType::Int32],
             ordering,
             is_input_pre_ordered,
-            reverse,
         ))
     }
 
@@ -1055,7 +1031,7 @@ mod tests {
 
     #[test]
     fn ordered_map_agg_sorts_and_keeps_first_pair_per_key() -> Result<()> {
-        let mut acc = ordered_accumulator(false, false)?;
+        let mut acc = ordered_accumulator(false)?;
         acc.update_batch(&ordered_batch(&["a", "b", "a"], &[10, 20, 30], &[3, 1, 2]))?;
 
         // State carries the map plus the parallel ordering column.
@@ -1078,7 +1054,7 @@ mod tests {
     fn assert_ordered_map_agg_normalizes_ordering_type(
         is_input_pre_ordered: bool,
     ) -> Result<()> {
-        let mut acc = ordered_accumulator(is_input_pre_ordered, false)?;
+        let mut acc = ordered_accumulator(is_input_pre_ordered)?;
         let declared_field = Arc::new(Field::new("n", DataType::Int32, true));
         acc.ordering_dtypes[0] =
             DataType::Struct(Fields::from(vec![Arc::clone(&declared_field)]));
@@ -1134,7 +1110,7 @@ mod tests {
         let keys = StringArray::from_iter_values((0..10_000).map(|i| format!("key-{i}")));
         let values = Int32Array::from_iter_values(0..10_000);
         let orderings = Int32Array::from_iter_values((0..10_000).rev());
-        let mut acc = ordered_accumulator(false, false)?;
+        let mut acc = ordered_accumulator(false)?;
         acc.update_batch(&[
             Arc::new(keys.slice(3, 1)),
             Arc::new(values.slice(3, 1)),
@@ -1166,10 +1142,10 @@ mod tests {
 
     #[test]
     fn ordered_map_agg_merges_partition_states_in_ordering() -> Result<()> {
-        let mut lhs = ordered_accumulator(true, false)?;
+        let mut lhs = ordered_accumulator(true)?;
         lhs.update_batch(&ordered_batch(&["a", "c"], &[1, 3], &[1, 3]))?;
 
-        let mut rhs = ordered_accumulator(false, false)?;
+        let mut rhs = ordered_accumulator(false)?;
         rhs.update_batch(&ordered_batch(&["b", "a"], &[2, 4], &[2, 4]))?;
         let state = rhs
             .state()?
@@ -1193,84 +1169,8 @@ mod tests {
     }
 
     #[test]
-    fn ordered_map_agg_reverses_preordered_input_before_deduplication() -> Result<()> {
-        // Reversed accumulator arguments carry reversed ordering options.
-        let mut acc =
-            ordered_accumulator_with_options(true, true, SortOptions::new(true, false))?;
-        acc.update_batch(&ordered_batch(&["a", "a", "b"], &[20, 10, 5], &[20, 10, 5]))?;
-
-        let ScalarValue::Map(map) = acc.evaluate()? else {
-            panic!("expected map scalar");
-        };
-        let map_keys = map.keys().as_any().downcast_ref::<StringArray>().unwrap();
-        let map_values = map.values().as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(map_keys, &StringArray::from(vec!["b", "a"]));
-        assert_eq!(map_values, &Int32Array::from(vec![5, 10]));
-
-        Ok(())
-    }
-
-    #[test]
-    fn ordered_map_agg_reverses_unordered_input_before_deduplication() -> Result<()> {
-        // A reversed aggregate can receive the reversed ordering options
-        // without pre-ordered input, for example in a Final aggregate.
-        let mut acc =
-            ordered_accumulator_with_options(false, true, SortOptions::new(true, false))?;
-        acc.update_batch(&ordered_batch(&["a", "b", "a"], &[20, 5, 10], &[20, 5, 10]))?;
-
-        let ScalarValue::Map(map) = acc.evaluate()? else {
-            panic!("expected map scalar");
-        };
-        // The requested order is ascending, so `b` (5) comes first and the
-        // earlier `a` pair (10) wins over the later one (20).
-        let map_keys = map.keys().as_any().downcast_ref::<StringArray>().unwrap();
-        let map_values = map.values().as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(map_keys, &StringArray::from(vec!["b", "a"]));
-        assert_eq!(map_values, &Int32Array::from(vec![5, 10]));
-
-        Ok(())
-    }
-
-    #[test]
-    fn ordered_map_agg_reversed_partial_states_merge_before_deduplication() -> Result<()>
-    {
-        let options = SortOptions::new(true, false);
-
-        let mut lhs = ordered_accumulator_with_options(true, true, options)?;
-        lhs.update_batch(&ordered_batch(&["a"], &[20], &[20]))?;
-        let lhs_state = lhs
-            .state()?
-            .iter()
-            .map(ScalarValue::to_array)
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut rhs = ordered_accumulator_with_options(true, true, options)?;
-        rhs.update_batch(&ordered_batch(&["a", "b"], &[10, 5], &[10, 5]))?;
-        let rhs_state = rhs
-            .state()?
-            .iter()
-            .map(ScalarValue::to_array)
-            .collect::<Result<Vec<_>>>()?;
-
-        // The final stage is reversed but not pre-ordered.
-        let mut final_acc = ordered_accumulator_with_options(false, true, options)?;
-        final_acc.merge_batch(&lhs_state)?;
-        final_acc.merge_batch(&rhs_state)?;
-
-        let ScalarValue::Map(map) = final_acc.evaluate()? else {
-            panic!("expected map scalar");
-        };
-        let map_keys = map.keys().as_any().downcast_ref::<StringArray>().unwrap();
-        let map_values = map.values().as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(map_keys, &StringArray::from(vec!["b", "a"]));
-        assert_eq!(map_values, &Int32Array::from(vec![5, 10]));
-
-        Ok(())
-    }
-
-    #[test]
     fn ordered_map_agg_null_key_errors() -> Result<()> {
-        let mut acc = ordered_accumulator(false, false)?;
+        let mut acc = ordered_accumulator(false)?;
         let err = acc
             .update_batch(&[
                 Arc::new(StringArray::from(vec![Some("a"), None])),
@@ -1295,7 +1195,7 @@ mod tests {
         assert_eq!(keys.null_count(), 0);
         for ordered in [false, true] {
             let mut acc: Box<dyn Accumulator> = if ordered {
-                let mut acc = ordered_accumulator(false, false)?;
+                let mut acc = ordered_accumulator(false)?;
                 acc.key_type = keys.data_type().clone();
                 Box::new(acc)
             } else {
@@ -1339,7 +1239,7 @@ mod tests {
 
     #[test]
     fn ordered_map_agg_empty_state_roundtrip() -> Result<()> {
-        let mut acc = ordered_accumulator(false, false)?;
+        let mut acc = ordered_accumulator(false)?;
         let expected = acc.evaluate()?;
         assert_eq!(
             expected,
@@ -1438,7 +1338,7 @@ mod tests {
             assert_eq!(lists.values().len(), 6);
             assert_eq!(lists, &values);
 
-            let mut ordered = ordered_accumulator(false, false)?;
+            let mut ordered = ordered_accumulator(false)?;
             ordered.value_type = values.data_type().clone();
             ordered.update_batch(&[
                 Arc::new(StringArray::from(vec!["a", "b", "c"])),
@@ -1468,7 +1368,7 @@ mod tests {
             Arc::new(Int32Array::from_iter_values(0..10_000)),
             None,
         )?;
-        let mut acc = ordered_accumulator(false, false)?;
+        let mut acc = ordered_accumulator(false)?;
         acc.value_type = values.data_type().clone();
         acc.update_batch(&[
             Arc::new(StringArray::from(vec!["a", "a"])),
@@ -1506,7 +1406,7 @@ mod tests {
         )?);
         let mut unordered =
             MapAggAccumulator::try_new(DataType::Utf8, input.data_type().clone())?;
-        let mut ordered = ordered_accumulator(false, false)?;
+        let mut ordered = ordered_accumulator(false)?;
         ordered.value_type = input.data_type().clone();
         let batch = [
             Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
