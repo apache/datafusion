@@ -767,7 +767,8 @@ impl Statistics {
                 let acc_all_null = is_all_null_or_empty(col_stats, &acc_num_rows);
                 let item_all_null = is_all_null_or_empty(item_cs, &stat.num_rows);
 
-                col_stats.null_count = col_stats.null_count.add(&item_cs.null_count);
+                col_stats.null_count = null_count_or_zero(col_stats, &acc_num_rows)
+                    .add(&null_count_or_zero(item_cs, &stat.num_rows));
 
                 // NDV must be computed before min/max update (needs pre-merge ranges)
                 col_stats.distinct_count = match (
@@ -792,8 +793,12 @@ impl Statistics {
                         col_stats.min_value = item_cs.min_value.clone();
                         col_stats.max_value = item_cs.max_value.clone();
                     }
-                    // (false, true) and (true, true): keep accumulator as-is
-                    _ => {}
+                    (false, true) => {}
+                    // No real values on either side, so no bounds.
+                    (true, true) => {
+                        col_stats.min_value = Precision::Absent;
+                        col_stats.max_value = Precision::Absent;
+                    }
                 }
 
                 precision_add_for_sum_in_place(
@@ -917,6 +922,18 @@ fn is_all_null_or_empty(
         (Precision::Exact(0), _) => true,
         (Precision::Exact(rows), Precision::Exact(nulls)) if nulls == rows => true,
         _ => false,
+    }
+}
+
+/// Returns the column's null_count, or `Exact(0)` for a provably empty input.
+#[inline]
+fn null_count_or_zero(
+    col_stats: &ColumnStatistics,
+    num_rows: &Precision<usize>,
+) -> Precision<usize> {
+    match num_rows {
+        Precision::Exact(0) => Precision::Exact(0),
+        _ => col_stats.null_count,
     }
 }
 
@@ -3709,5 +3726,75 @@ mod tests {
             Precision::Exact(ScalarValue::from(100))
         );
         assert_eq!(merged.column_statistics[0].null_count, Precision::Exact(7));
+    }
+
+    fn single_col_stats(
+        rows: usize,
+        nulls: Precision<usize>,
+        bounds: Option<(i32, i32)>,
+    ) -> Statistics {
+        let (min, max) = match bounds {
+            Some((min, max)) => (
+                Precision::Exact(ScalarValue::from(min)),
+                Precision::Exact(ScalarValue::from(max)),
+            ),
+            None => (Precision::Absent, Precision::Absent),
+        };
+        Statistics::default()
+            .with_num_rows(Precision::Exact(rows))
+            .add_column_statistics(
+                ColumnStatistics::new_unknown()
+                    .with_null_count(nulls)
+                    .with_min_value(min)
+                    .with_max_value(max),
+            )
+    }
+
+    /// An empty input can carry bounds (e.g. from its partition value); merged
+    /// with an all-null input, no real value is left, so bounds must be Absent.
+    #[test]
+    fn test_try_merge_iter_empty_with_bounds_and_all_null() {
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let empty = single_col_stats(0, Precision::Exact(0), Some((7, 7)));
+        let all_null = single_col_stats(5, Precision::Exact(5), None);
+
+        for inputs in [
+            [empty.clone(), all_null.clone()],
+            [all_null.clone(), empty.clone()],
+        ] {
+            let merged = Statistics::try_merge_iter(&inputs, &schema).unwrap();
+            let col = &merged.column_statistics[0];
+            assert_eq!(col.min_value, Precision::Absent);
+            assert_eq!(col.max_value, Precision::Absent);
+            assert_eq!(col.null_count, Precision::Exact(5));
+        }
+    }
+
+    /// Empty inputs with an Absent null_count must not make the result depend
+    /// on merge order.
+    #[test]
+    fn test_try_merge_iter_empty_absent_null_count_order_independent() {
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let empty = single_col_stats(0, Precision::Absent, Some((7, 7)));
+        let all_null = single_col_stats(5, Precision::Exact(5), None);
+        let real = single_col_stats(10, Precision::Exact(0), Some((1, 100)));
+
+        let orders = [
+            [&empty, &all_null, &real],
+            [&empty, &real, &all_null],
+            [&all_null, &empty, &real],
+            [&all_null, &real, &empty],
+            [&real, &empty, &all_null],
+            [&real, &all_null, &empty],
+        ];
+        for order in orders {
+            let inputs: Vec<Statistics> = order.into_iter().cloned().collect();
+            let merged = Statistics::try_merge_iter(&inputs, &schema).unwrap();
+            let col = &merged.column_statistics[0];
+            assert_eq!(col.min_value, Precision::Exact(ScalarValue::from(1)));
+            assert_eq!(col.max_value, Precision::Exact(ScalarValue::from(100)));
+            assert_eq!(col.null_count, Precision::Exact(5));
+            assert_eq!(merged.num_rows, Precision::Exact(15));
+        }
     }
 }

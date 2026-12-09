@@ -358,10 +358,9 @@ impl FileGroupPartitioner {
 /// in the group for the **full table schema** (file columns + partition columns).
 ///
 /// Partition column statistics are derived from the individual file partition values:
-/// - `min` = minimum partition value across all files in the group
-///   (all-null partitions are skipped; see #26748)
-/// - `max` = maximum partition value across all files in the group
-///   (all-null partitions are skipped)
+/// - `min` / `max` = minimum / maximum partition value across all files in the group.
+///   Only files whose counts prove them empty or all-null are skipped (see #26748);
+///   bounds may stay absent when the counts cannot rule out non-null values.
 /// - `null_count` = the number of rows in files with a null partition value
 ///
 /// This allows query optimizers to prune entire file groups based on partition bounds.
