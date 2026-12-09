@@ -7146,6 +7146,80 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_small_dictionary_page_source_after_join_amplification() -> Result<()> {
+        const SOURCE_ROWS: usize = 18_000;
+        const JOINED_ROWS: usize = 20_000_000;
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("join_key", DataType::Int64, false),
+            Field::new("group_key", DataType::Utf8View, false),
+        ]));
+        let mut physical_statistics =
+            candidate_physical_statistics(2, 1, DataType::Utf8, 24, 6);
+        physical_statistics.num_rows = Some(SOURCE_ROWS);
+        physical_statistics.column_statistics[1]
+            .1
+            .dictionary_distinct_count_source =
+            Some(DictionaryDistinctCountSource::DictionaryPage);
+        let source = statistics_scan(
+            source_schema,
+            SOURCE_ROWS,
+            &[Some(SOURCE_ROWS), Some(100)],
+            Some(physical_statistics),
+            Constraints::default(),
+        );
+
+        let direct = single_group_aggregate(Arc::clone(&source), 1)?;
+        let optimized_direct = optimize(Arc::clone(&direct))?;
+        assert!(Arc::ptr_eq(&optimized_direct, &direct));
+        let direct_scan = find_scan(&optimized_direct)
+            .expect("unchanged direct aggregate should retain its scan");
+        assert_eq!(
+            direct_scan.file_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+
+        let fact = statistics_scan(
+            Arc::new(Schema::new(vec![Field::new(
+                "right_key",
+                DataType::Int64,
+                false,
+            )])),
+            JOINED_ROWS,
+            &[Some(SOURCE_ROWS)],
+            None,
+            Constraints::default(),
+        );
+        let join = Arc::new(HashJoinExec::try_new(
+            source,
+            fact,
+            vec![(
+                Arc::new(Column::new("join_key", 0)),
+                Arc::new(Column::new("right_key", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            Some(vec![1]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let plan = single_group_aggregate(join, 0)?;
+        let statistics = Statistics::new_unknown(plan.schema().as_ref())
+            .with_num_rows(Precision::Exact(JOINED_ROWS));
+        let optimized = optimize_with_statistics(Arc::clone(&plan), statistics)?;
+
+        assert!(!Arc::ptr_eq(&optimized, &plan));
+        let rewritten_scan =
+            find_scan(&optimized).expect("rewritten aggregate should retain its scan");
+        assert_eq!(
+            rewritten_scan.file_schema().field(1).data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rewrites_unfiltered_inexact_right_join_payload() -> Result<()> {
         let left_schema = Arc::new(Schema::new(vec![Field::new(
             "join_key",

@@ -57,7 +57,7 @@ pub(crate) const MAX_DICTIONARY_PAGE_HEADER_BYTES_PER_SCAN: u64 =
     MAX_DICTIONARY_PAGE_HEADER_BYTES
         * MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN as u64;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct DictionaryPageHeaderBudget {
     remaining_requests: usize,
     remaining_bytes: u64,

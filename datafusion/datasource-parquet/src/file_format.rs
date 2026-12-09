@@ -34,11 +34,7 @@ use datafusion_common::config::{ConfigField, ConfigFileType, TableParquetOptions
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::parquet_config::DFTimeUnit;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::stats::{
-    MIN_DICTIONARY_AGGREGATE_VALUE_BYTES,
-    MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE,
-    MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE, Precision, UTF8_VIEW_SLOT_BYTES,
-};
+use datafusion_common::stats::MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE;
 use datafusion_common::{
     DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, Result, TableReference,
     internal_datafusion_err, internal_err, not_impl_err,
@@ -597,9 +593,10 @@ impl ParquetFormat {
         saw_file
     }
 
-    /// Reject scans whose first physical file alone would exhaust the
-    /// scan-wide dictionary-header budget. Cache misses and inconsistent
-    /// metadata fail open; the full refinement path retains final authority.
+    /// Reject scans whose first physical file proves that no refinable column
+    /// can fit the scan-wide dictionary-header budget. Cache misses and
+    /// inconsistent metadata fail open; the full refinement path retains final
+    /// authority.
     fn first_file_dictionary_page_budget_may_fit(
         conf: &FileScanConfig,
         requested_table_indices: &[usize],
@@ -621,7 +618,7 @@ impl ParquetFormat {
             return true;
         };
 
-        let mut refinable_columns = 0usize;
+        let mut has_refinable_column = false;
         for &table_index in requested_table_indices {
             let Some(column) = statistics.column(table_index) else {
                 return true;
@@ -636,16 +633,20 @@ impl ParquetFormat {
                     DictionaryDistinctCountSource::RowCountFallback
                     | DictionaryDistinctCountSource::Mixed,
                 ) => {
-                    refinable_columns = refinable_columns.saturating_add(1);
+                    has_refinable_column = true;
                 }
                 Some(
                     DictionaryDistinctCountSource::Footer
                     | DictionaryDistinctCountSource::DictionaryPage,
-                ) => {}
+                ) => {
+                    // A column that is strict in the first file may still
+                    // need a bounded refinement in a later file.
+                    return true;
+                }
                 None => return true,
             }
         }
-        if refinable_columns == 0 {
+        if !has_refinable_column {
             return true;
         }
 
@@ -670,11 +671,7 @@ impl ParquetFormat {
         if metadata_rows != expected_rows {
             return true;
         }
-        nonempty_row_groups
-            .checked_mul(refinable_columns)
-            .is_some_and(|requests| {
-                requests <= MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN
-            })
+        nonempty_row_groups <= MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN
     }
 
     fn unique_dictionary_page_files(
@@ -723,83 +720,6 @@ impl ParquetFormat {
             }
         }
         (!unique_files.is_empty()).then_some(unique_files)
-    }
-
-    /// Reject refinement before resolving an object store when strict cached
-    /// bounds already make an aggregate unprofitable, or when every requested
-    /// column is already strict. Unknown and fallback evidence fails open.
-    fn dictionary_page_refinement_may_be_useful(
-        conf: &FileScanConfig,
-        requested_table_indices: &[usize],
-        unique_files: &BTreeMap<Path, ScanDictionaryPageFile>,
-    ) -> bool {
-        let mut file_rows = 0usize;
-        let mut strict_upper_bounds = vec![0usize; requested_table_indices.len()];
-        let mut saw_fallback = false;
-        for file in unique_files.values() {
-            let Some(rows) = file.base_statistics.num_rows else {
-                return true;
-            };
-            let Some(next_file_rows) = file_rows.checked_add(rows) else {
-                return true;
-            };
-            file_rows = next_file_rows;
-            for (&table_index, strict_upper_bound) in
-                requested_table_indices.iter().zip(&mut strict_upper_bounds)
-            {
-                let statistics = &file.base_statistics;
-                let Some(column) = statistics.column(table_index) else {
-                    return true;
-                };
-                if column.native_dictionary_value_type != Some(DataType::Utf8) {
-                    return true;
-                }
-                if rows == 0 {
-                    continue;
-                }
-                match column.dictionary_distinct_count_source {
-                    Some(
-                        DictionaryDistinctCountSource::Footer
-                        | DictionaryDistinctCountSource::DictionaryPage,
-                    ) => {
-                        let Some(upper_bound) =
-                            column.dictionary_distinct_count_upper_bound
-                        else {
-                            return true;
-                        };
-                        let Some(next_upper_bound) =
-                            strict_upper_bound.checked_add(upper_bound)
-                        else {
-                            return true;
-                        };
-                        *strict_upper_bound = next_upper_bound;
-                    }
-                    Some(
-                        DictionaryDistinctCountSource::RowCountFallback
-                        | DictionaryDistinctCountSource::Mixed,
-                    ) => saw_fallback = true,
-                    None => return true,
-                }
-            }
-        }
-        if !saw_fallback || strict_upper_bounds.iter().all(|bound| *bound == 0) {
-            return saw_fallback;
-        }
-        let exact_scan_rows = match conf.effective_num_rows() {
-            Precision::Exact(rows) => Some(rows),
-            Precision::Inexact(_) | Precision::Absent => None,
-        };
-        if exact_scan_rows.is_some_and(|rows| rows != file_rows) {
-            return true;
-        }
-        if exact_scan_rows.is_some_and(|rows| {
-            strict_upper_bounds.iter().any(|upper_bound| {
-                *upper_bound > rows / MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE
-            })
-        }) {
-            return false;
-        }
-        saw_fallback
     }
 
     async fn enrich_dictionary_page_ndv_for_scan(
@@ -884,14 +804,6 @@ impl ParquetFormat {
         let Some(unique_files) = Self::unique_dictionary_page_files(conf) else {
             return;
         };
-        if !Self::dictionary_page_refinement_may_be_useful(
-            conf,
-            &requested_table_indices,
-            &unique_files,
-        ) {
-            return;
-        }
-
         let mut file_plans = BTreeMap::new();
         for (path, mut file) in unique_files {
             let Ok(file_size) = i64::try_from(file.object_meta.size) else {
@@ -929,11 +841,8 @@ impl ParquetFormat {
 
         let mut budget = DictionaryPageHeaderBudget::new();
         let mut selected = vec![];
-        for table_index in requested_table_indices {
+        'column: for table_index in requested_table_indices {
             let mut eligible = true;
-            let mut input_rows = 0usize;
-            let mut min_value_bytes_per_row = usize::MAX;
-            let mut fixed_upper_bound = 0usize;
             let mut fallback_paths = vec![];
             for (path, file) in &file_plans {
                 let Some(statistics) = file.base_statistics.column(table_index) else {
@@ -948,22 +857,15 @@ impl ParquetFormat {
                     eligible = false;
                     break;
                 };
-                let Some(next_input_rows) = input_rows.checked_add(rows) else {
-                    eligible = false;
-                    break;
-                };
-                input_rows = next_input_rows;
                 // Empty files neither add work nor cardinality. They must not
                 // make a profitable nonempty file fail its byte/source gates.
                 if rows == 0 {
                     continue;
                 }
-                let Some(value_bytes_per_row) =
-                    statistics.min_row_group_value_bytes_per_row
-                else {
+                if statistics.min_row_group_value_bytes_per_row.is_none() {
                     eligible = false;
                     break;
-                };
+                }
                 if statistics
                     .min_row_group_value_bytes_per_encoded_byte
                     .is_none_or(|ratio| {
@@ -973,26 +875,15 @@ impl ParquetFormat {
                     eligible = false;
                     break;
                 }
-                min_value_bytes_per_row =
-                    min_value_bytes_per_row.min(value_bytes_per_row);
                 match statistics.dictionary_distinct_count_source {
                     Some(
                         DictionaryDistinctCountSource::Footer
                         | DictionaryDistinctCountSource::DictionaryPage,
                     ) => {
-                        let Some(upper_bound) =
-                            statistics.dictionary_distinct_count_upper_bound
-                        else {
+                        if statistics.dictionary_distinct_count_upper_bound.is_none() {
                             eligible = false;
                             break;
-                        };
-                        let Some(next_upper_bound) =
-                            fixed_upper_bound.checked_add(upper_bound)
-                        else {
-                            eligible = false;
-                            break;
-                        };
-                        fixed_upper_bound = next_upper_bound;
+                        }
                     }
                     Some(
                         DictionaryDistinctCountSource::RowCountFallback
@@ -1010,21 +901,17 @@ impl ParquetFormat {
                     }
                 }
             }
-            let work_bytes_per_row = min_value_bytes_per_row.max(UTF8_VIEW_SLOT_BYTES);
-            if !eligible
-                || input_rows
-                    < MIN_DICTIONARY_AGGREGATE_VALUE_BYTES.div_ceil(work_bytes_per_row)
-                || (fixed_upper_bound > 0
-                    && fixed_upper_bound
-                        .checked_mul(MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE)
-                        .is_none_or(|minimum_rows| input_rows < minimum_rows))
-            {
-                return;
+            // A small source can feed a much larger joined aggregate. The
+            // physical optimizer applies the query-aware work and cardinality
+            // gates after refinement, so do not repeat them with scan rows.
+            if !eligible {
+                continue;
             }
             if fallback_paths.is_empty() {
                 continue;
             }
             let mut candidates = vec![];
+            let mut column_budget = budget.clone();
             for path in fallback_paths {
                 let file = &file_plans[&path];
                 let statistics = file
@@ -1035,19 +922,20 @@ impl ParquetFormat {
                     DFParquetMetadata::new(store.as_ref(), &file.object_meta)
                         .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
                 let Some(metadata) = metadata_reader.cached_metadata() else {
-                    return;
+                    continue 'column;
                 };
                 let Some(candidate) = metadata_reader.dictionary_page_ndv_candidate(
                     &metadata,
                     file_schema.as_ref(),
                     table_index,
                     statistics,
-                    &mut budget,
+                    &mut column_budget,
                 ) else {
-                    return;
+                    continue 'column;
                 };
                 candidates.push((path, candidate));
             }
+            budget = column_budget;
             selected.push(ScanDictionaryPageColumnPlan {
                 table_index,
                 candidates,
@@ -1107,12 +995,12 @@ impl ParquetFormat {
                 })
             })
             .collect();
-        if selected.iter().any(|plan| {
-            !plan
-                .candidates
+        selected.retain(|plan| {
+            plan.candidates
                 .iter()
                 .all(|(path, _)| bounds.contains_key(&(path.clone(), plan.table_index)))
-        }) {
+        });
+        if selected.is_empty() {
             return;
         }
 
@@ -1777,6 +1665,9 @@ mod dictionary_page_planning_tests {
     use arrow::record_batch::RecordBatch;
     use async_trait::async_trait;
     use datafusion_common::config::TableOptions;
+    use datafusion_common::stats::{
+        MIN_DICTIONARY_AGGREGATE_VALUE_BYTES, Precision, UTF8_VIEW_SLOT_BYTES,
+    };
     use datafusion_common::{Column, DFSchema, PhysicalColumnStatistics};
     use datafusion_datasource::PartitionedFile;
     use datafusion_datasource::file_groups::FileGroup;
@@ -2237,195 +2128,6 @@ mod dictionary_page_planning_tests {
         );
     }
 
-    #[test]
-    fn dictionary_refinement_preflight_uses_strict_partial_bounds() {
-        const ROWS: usize = 10_000_000;
-        const HALF_ROWS: usize = ROWS / 2;
-        const BOUNDARY: usize = ROWS / MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE;
-        let store_url =
-            ObjectStoreUrl::parse("memory://dictionary-refinement-preflight").unwrap();
-        let may_refine = |files, num_rows| {
-            let conf =
-                config_with_scan_rows(store_url.clone(), schema(1), files, num_rows);
-            let unique_files = ParquetFormat::unique_dictionary_page_files(&conf)
-                .expect("valid unique files");
-            ParquetFormat::dictionary_page_refinement_may_be_useful(
-                &conf,
-                &[0],
-                &unique_files,
-            )
-        };
-        let strict = |path: &str, rows, bound| {
-            file_with_statistics(
-                path,
-                statistics_with_dictionary_bound(
-                    rows,
-                    bound,
-                    DictionaryDistinctCountSource::Footer,
-                ),
-            )
-        };
-        let fallback =
-            |path: &str, rows| file_with_statistics(path, fallback_statistics(1, rows));
-
-        assert!(may_refine(
-            vec![
-                strict("strict.parquet", HALF_ROWS, BOUNDARY),
-                fallback("fallback.parquet", HALF_ROWS),
-            ],
-            Precision::Exact(ROWS),
-        ));
-        assert!(!may_refine(
-            vec![
-                strict("strict.parquet", HALF_ROWS, BOUNDARY + 1),
-                fallback("fallback.parquet", HALF_ROWS),
-            ],
-            Precision::Exact(ROWS),
-        ));
-        for (bound, expected) in [(BOUNDARY, true), (BOUNDARY + 1, false)] {
-            assert_eq!(
-                may_refine(
-                    vec![
-                        file_with_statistics(
-                            "page.parquet",
-                            statistics_with_dictionary_bound(
-                                HALF_ROWS,
-                                bound,
-                                DictionaryDistinctCountSource::DictionaryPage,
-                            ),
-                        ),
-                        fallback("fallback.parquet", HALF_ROWS),
-                    ],
-                    Precision::Exact(ROWS),
-                ),
-                expected,
-            );
-        }
-        assert!(may_refine(
-            vec![fallback("fallback.parquet", ROWS)],
-            Precision::Exact(ROWS),
-        ));
-        assert!(may_refine(
-            vec![file_with_statistics(
-                "mixed.parquet",
-                statistics_with_dictionary_bound(
-                    ROWS,
-                    BOUNDARY + 1,
-                    DictionaryDistinctCountSource::Mixed,
-                ),
-            )],
-            Precision::Exact(ROWS),
-        ));
-        let mut unknown = fallback_statistics(1, ROWS);
-        Arc::make_mut(&mut unknown).column_statistics[0]
-            .1
-            .dictionary_distinct_count_source = None;
-        assert!(may_refine(
-            vec![file_with_statistics("unknown.parquet", unknown)],
-            Precision::Exact(ROWS),
-        ));
-        assert!(!may_refine(
-            vec![strict("strict.parquet", ROWS, BOUNDARY)],
-            Precision::Exact(ROWS),
-        ));
-
-        // Split files are counted once. Counting the 600 bound twice would
-        // cross the 1,000 boundary and incorrectly reject refinement.
-        let shared = statistics_with_dictionary_bound(
-            HALF_ROWS,
-            600,
-            DictionaryDistinctCountSource::DictionaryPage,
-        );
-        assert!(may_refine(
-            vec![
-                file_with_statistics("split.parquet", Arc::clone(&shared)),
-                file_with_statistics("split.parquet", shared),
-                fallback("fallback.parquet", HALF_ROWS),
-            ],
-            Precision::Exact(ROWS),
-        ));
-
-        // Conflicting split metadata fails the shared scan validation before
-        // preflight, while inexact scan rows cannot prove a rejection.
-        let conflicting = config_with_scan_rows(
-            store_url.clone(),
-            schema(1),
-            vec![
-                strict("conflict.parquet", ROWS, BOUNDARY + 1),
-                strict("conflict.parquet", ROWS, 1),
-            ],
-            Precision::Exact(ROWS),
-        );
-        assert!(ParquetFormat::unique_dictionary_page_files(&conflicting).is_none());
-        assert!(may_refine(
-            vec![
-                strict("strict.parquet", HALF_ROWS, BOUNDARY + 1),
-                fallback("fallback.parquet", HALF_ROWS),
-            ],
-            Precision::Inexact(ROWS),
-        ));
-
-        // Exact scan rows must agree with the deduplicated file rows before
-        // they can prove a rejection.
-        assert!(may_refine(
-            vec![
-                strict("strict.parquet", HALF_ROWS, BOUNDARY + 1),
-                fallback("fallback.parquet", HALF_ROWS),
-            ],
-            Precision::Exact(ROWS + 1),
-        ));
-
-        // Missing strict bounds and row/bound overflows cannot prove a
-        // rejection, so they fail open to the full validation path.
-        let mut missing_bound = statistics_with_dictionary_bound(
-            ROWS,
-            BOUNDARY,
-            DictionaryDistinctCountSource::Footer,
-        );
-        Arc::make_mut(&mut missing_bound).column_statistics[0]
-            .1
-            .dictionary_distinct_count_upper_bound = None;
-        assert!(may_refine(
-            vec![file_with_statistics("missing.parquet", missing_bound)],
-            Precision::Exact(ROWS),
-        ));
-        assert!(may_refine(
-            vec![
-                strict("max.parquet", usize::MAX, usize::MAX),
-                strict("overflow.parquet", 1, 1),
-            ],
-            Precision::Exact(usize::MAX),
-        ));
-        assert!(may_refine(
-            vec![
-                strict("max-bound.parquet", 1, usize::MAX),
-                strict("overflow-bound.parquet", 1, 1),
-            ],
-            Precision::Exact(2),
-        ));
-
-        // Refinement is all-or-none across group keys. One strict key that
-        // cannot meet the cost ratio rejects a fallback key atomically.
-        let mut multi_key = fallback_statistics(2, ROWS);
-        let strict_key = &mut Arc::make_mut(&mut multi_key).column_statistics[0].1;
-        strict_key.dictionary_distinct_count_upper_bound = Some(BOUNDARY + 1);
-        strict_key.dictionary_distinct_count_source =
-            Some(DictionaryDistinctCountSource::Footer);
-        let conf = config_with_scan_rows(
-            store_url,
-            schema(2),
-            vec![file_with_statistics("multi.parquet", multi_key)],
-            Precision::Exact(ROWS),
-        );
-        let unique_files = ParquetFormat::unique_dictionary_page_files(&conf)
-            .expect("valid unique files");
-        assert!(!ParquetFormat::dictionary_page_refinement_may_be_useful(
-            &conf,
-            &[0, 1],
-            &unique_files,
-        ));
-    }
-
     #[tokio::test]
     async fn byte_size_request_skips_dictionary_header_io() {
         let store_url = ObjectStoreUrl::parse("memory://dictionary-byte-size").unwrap();
@@ -2448,13 +2150,30 @@ mod dictionary_page_planning_tests {
     }
 
     #[tokio::test]
-    async fn sub_threshold_distinct_count_skips_dictionary_header_io() {
+    async fn sub_threshold_scan_refines_requested_dictionary_header() {
         let store_url =
             ObjectStoreUrl::parse("memory://dictionary-sub-threshold").unwrap();
         let store = Arc::new(RecordingStore::new());
         let session = session(&store_url, Arc::clone(&store));
-        let mut file = PartitionedFile::new("missing.parquet", 100);
-        file.extensions.insert_arc(fallback_statistics(1, 1));
+        let path = Path::from("data.parquet");
+        store
+            .put(&path, PutPayload::from(dictionary_file(1)))
+            .await
+            .unwrap();
+        let object_meta = store.head(&path).await.unwrap();
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        DFParquetMetadata::new(store.as_ref(), &object_meta)
+            .with_file_metadata_cache(Some(cache))
+            .fetch_metadata()
+            .await
+            .unwrap();
+        store.take_ranges();
+
+        let mut file = PartitionedFile::new_from_meta(object_meta);
+        file.extensions.insert_arc(fallback_statistics(1, 3));
         let mut conf = config(store_url, schema(1), vec![file]);
 
         ParquetFormat::default()
@@ -2465,36 +2184,59 @@ mod dictionary_page_planning_tests {
             )
             .await;
 
-        assert!(store.take_ranges().is_empty());
+        assert_eq!(store.take_ranges().len(), 1);
+        let statistics = conf.file_groups[0][0]
+            .extension::<PhysicalFileStatistics>()
+            .unwrap()
+            .column(0)
+            .unwrap();
+        assert_eq!(
+            statistics.dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::DictionaryPage)
+        );
+        assert_eq!(statistics.dictionary_distinct_count_upper_bound, Some(2));
     }
 
     #[tokio::test]
-    async fn fixed_footer_bound_skips_unhelpful_header_io() {
+    async fn strict_footer_bound_does_not_block_fallback_refinement() {
         let store_url = ObjectStoreUrl::parse("memory://dictionary-known-bound").unwrap();
         let store = Arc::new(RecordingStore::new());
         let session = session(&store_url, Arc::clone(&store));
-        let rows_per_file = MIN_DICTIONARY_AGGREGATE_VALUE_BYTES / UTF8_VIEW_SLOT_BYTES;
-        let mut footer = fallback_statistics(1, rows_per_file);
-        let footer_statistics = Arc::make_mut(&mut footer);
-        footer_statistics.column_statistics[0]
-            .1
-            .dictionary_distinct_count_upper_bound = Some(
-            rows_per_file
-                .saturating_mul(2)
-                .div_ceil(MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE)
-                .saturating_add(1),
-        );
-        footer_statistics.column_statistics[0]
-            .1
-            .dictionary_distinct_count_source =
-            Some(DictionaryDistinctCountSource::Footer);
-        let mut footer_file = PartitionedFile::new("footer.parquet", 100);
-        footer_file.extensions.insert_arc(footer);
-        let mut fallback_file = PartitionedFile::new("fallback.parquet", 100);
-        fallback_file
-            .extensions
-            .insert_arc(fallback_statistics(1, rows_per_file));
-        let mut conf = config(store_url, schema(1), vec![footer_file, fallback_file]);
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let bytes = dictionary_file(1);
+        let mut files = vec![];
+        for (name, source) in [
+            ("footer.parquet", DictionaryDistinctCountSource::Footer),
+            (
+                "fallback.parquet",
+                DictionaryDistinctCountSource::RowCountFallback,
+            ),
+        ] {
+            let path = Path::from(name);
+            store
+                .put(&path, PutPayload::from(bytes.clone()))
+                .await
+                .unwrap();
+            let object_meta = store.head(&path).await.unwrap();
+            DFParquetMetadata::new(store.as_ref(), &object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_metadata()
+                .await
+                .unwrap();
+
+            let mut statistics = fallback_statistics(1, 3);
+            let column = &mut Arc::make_mut(&mut statistics).column_statistics[0].1;
+            column.dictionary_distinct_count_upper_bound = Some(2);
+            column.dictionary_distinct_count_source = Some(source);
+            let mut file = PartitionedFile::new_from_meta(object_meta);
+            file.extensions.insert_arc(statistics);
+            files.push(file);
+        }
+        store.take_ranges();
+        let mut conf = config(store_url, schema(1), files);
 
         ParquetFormat::default()
             .enrich_dictionary_page_ndv_for_scan(
@@ -2504,7 +2246,32 @@ mod dictionary_page_planning_tests {
             )
             .await;
 
-        assert!(store.take_ranges().is_empty());
+        let ranges = store.take_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0, Path::from("fallback.parquet"));
+        let mut files = conf.file_groups.iter().flat_map(|group| group.iter());
+        assert_eq!(
+            files
+                .next()
+                .unwrap()
+                .extension::<PhysicalFileStatistics>()
+                .unwrap()
+                .column(0)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::Footer)
+        );
+        assert_eq!(
+            files
+                .next()
+                .unwrap()
+                .extension::<PhysicalFileStatistics>()
+                .unwrap()
+                .column(0)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::DictionaryPage)
+        );
     }
 
     #[tokio::test]
@@ -2578,7 +2345,7 @@ mod dictionary_page_planning_tests {
     }
 
     #[tokio::test]
-    async fn multi_key_header_refinement_is_atomic() {
+    async fn multi_key_header_refinement_skips_ineligible_key() {
         let store_url = ObjectStoreUrl::parse("memory://dictionary-atomic").unwrap();
         let store = Arc::new(RecordingStore::new());
         let session = session(&store_url, Arc::clone(&store));
@@ -2615,14 +2382,21 @@ mod dictionary_page_planning_tests {
             )
             .await;
 
-        assert!(store.take_ranges().is_empty());
+        assert_eq!(store.take_ranges().len(), 1);
         let actual = conf.file_groups[0]
             .iter()
             .next()
             .unwrap()
             .extension::<PhysicalFileStatistics>()
             .unwrap();
-        assert_eq!(actual, statistics.as_ref());
+        assert_eq!(
+            actual.column(0).unwrap().dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::DictionaryPage)
+        );
+        assert_eq!(
+            actual.column(1).unwrap().dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::RowCountFallback)
+        );
     }
 
     #[tokio::test]
@@ -2752,7 +2526,7 @@ mod dictionary_page_planning_tests {
     }
 
     #[tokio::test]
-    async fn over_budget_multi_key_refinement_does_no_header_io() {
+    async fn over_budget_multi_key_refinement_uses_complete_columns() {
         const FILE_COUNT: usize = 8;
         const COLUMN_COUNT: usize = 3;
 
@@ -2794,7 +2568,10 @@ mod dictionary_page_planning_tests {
             )
             .await;
 
-        assert!(store.take_ranges().is_empty());
+        assert_eq!(
+            store.take_ranges().len(),
+            MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN
+        );
         for file in conf.file_groups.iter().flat_map(|group| group.iter()) {
             let statistics = file.extension::<PhysicalFileStatistics>().unwrap();
             for index in 0..COLUMN_COUNT {
@@ -2803,7 +2580,11 @@ mod dictionary_page_planning_tests {
                         .column(index)
                         .unwrap()
                         .dictionary_distinct_count_source,
-                    Some(DictionaryDistinctCountSource::RowCountFallback)
+                    Some(if index < 2 {
+                        DictionaryDistinctCountSource::DictionaryPage
+                    } else {
+                        DictionaryDistinctCountSource::RowCountFallback
+                    })
                 );
             }
         }
@@ -2814,7 +2595,155 @@ mod dictionary_page_planning_tests {
     }
 
     #[tokio::test]
-    async fn first_file_header_budget_rejects_before_candidate_allocation() {
+    async fn failed_column_candidate_rolls_back_header_budget() {
+        let store_url =
+            ObjectStoreUrl::parse("memory://dictionary-budget-rollback").unwrap();
+        let store = Arc::new(RecordingStore::new());
+        let session = session(&store_url, Arc::clone(&store));
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let mut files = vec![];
+        for (name, row_group_count) in [("a.parquet", 9), ("b.parquet", 8)] {
+            let path = Path::from(name);
+            store
+                .put(
+                    &path,
+                    PutPayload::from(dictionary_file_with_row_groups(2, row_group_count)),
+                )
+                .await
+                .unwrap();
+            let object_meta = store.head(&path).await.unwrap();
+            DFParquetMetadata::new(store.as_ref(), &object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_metadata()
+                .await
+                .unwrap();
+
+            let mut statistics = fallback_statistics(2, row_group_count * 3);
+            if name == "b.parquet" {
+                let fixed = &mut Arc::make_mut(&mut statistics).column_statistics[1].1;
+                fixed.dictionary_distinct_count_upper_bound = Some(2);
+                fixed.dictionary_distinct_count_source =
+                    Some(DictionaryDistinctCountSource::Footer);
+            }
+            let mut file = PartitionedFile::new_from_meta(object_meta);
+            file.extensions.insert_arc(statistics);
+            files.push(file);
+        }
+        store.take_ranges();
+        let mut conf = config(store_url, schema(2), files);
+
+        ParquetFormat::default()
+            .enrich_dictionary_page_ndv_for_scan(
+                &session,
+                &mut conf,
+                &requests(StatisticsRequest::DistinctCount, 2),
+            )
+            .await;
+
+        let ranges = store.take_ranges();
+        assert_eq!(ranges.len(), 9);
+        assert!(ranges.iter().all(|(path, _)| path.as_ref() == "a.parquet"));
+        let files = conf.file_groups.iter().flat_map(|group| group.iter());
+        let sources = files
+            .map(|file| {
+                let statistics = file.extension::<PhysicalFileStatistics>().unwrap();
+                [
+                    statistics
+                        .column(0)
+                        .unwrap()
+                        .dictionary_distinct_count_source,
+                    statistics
+                        .column(1)
+                        .unwrap()
+                        .dictionary_distinct_count_source,
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            vec![
+                [
+                    Some(DictionaryDistinctCountSource::RowCountFallback),
+                    Some(DictionaryDistinctCountSource::DictionaryPage),
+                ],
+                [
+                    Some(DictionaryDistinctCountSource::RowCountFallback),
+                    Some(DictionaryDistinctCountSource::Footer),
+                ],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_key_does_not_discard_complete_key() {
+        let store_url =
+            ObjectStoreUrl::parse("memory://dictionary-partial-parse").unwrap();
+        let store = Arc::new(RecordingStore::new());
+        let session = session(&store_url, Arc::clone(&store));
+        let path = Path::from("data.parquet");
+        let bytes = dictionary_file(2);
+        store
+            .put(&path, PutPayload::from(bytes.clone()))
+            .await
+            .unwrap();
+        let object_meta = store.head(&path).await.unwrap();
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let metadata = DFParquetMetadata::new(store.as_ref(), &object_meta)
+            .with_file_metadata_cache(Some(cache))
+            .fetch_metadata()
+            .await
+            .unwrap();
+        let malformed = metadata.row_group(0).column(1);
+        let start = usize::try_from(malformed.dictionary_page_offset().unwrap()).unwrap();
+        let end = usize::try_from(malformed.data_page_offset()).unwrap();
+        let mut corrupted = bytes.to_vec();
+        corrupted[start..end].fill(0);
+        store
+            .put(&path, PutPayload::from(Bytes::from(corrupted)))
+            .await
+            .unwrap();
+        store.take_ranges();
+
+        let mut file = PartitionedFile::new_from_meta(object_meta);
+        file.extensions.insert_arc(fallback_statistics(2, 3));
+        let mut conf = config(store_url, schema(2), vec![file]);
+
+        ParquetFormat::default()
+            .enrich_dictionary_page_ndv_for_scan(
+                &session,
+                &mut conf,
+                &requests(StatisticsRequest::DistinctCount, 2),
+            )
+            .await;
+
+        assert_eq!(store.take_ranges().len(), 2);
+        let statistics = conf.file_groups[0][0]
+            .extension::<PhysicalFileStatistics>()
+            .unwrap();
+        assert_eq!(
+            statistics
+                .column(0)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::DictionaryPage)
+        );
+        assert_eq!(
+            statistics
+                .column(1)
+                .unwrap()
+                .dictionary_distinct_count_source,
+            Some(DictionaryDistinctCountSource::RowCountFallback)
+        );
+    }
+
+    #[tokio::test]
+    async fn first_file_header_budget_allows_one_complete_column() {
         const ROW_GROUP_COUNT: usize = 10;
         const COLUMN_COUNT: usize = 2;
 
@@ -2846,29 +2775,143 @@ mod dictionary_page_planning_tests {
 
         let rows = ROW_GROUP_COUNT * 3;
         let mut file = PartitionedFile::new_from_meta(object_meta);
-        let mut statistics = fallback_statistics(COLUMN_COUNT, rows);
-        file.extensions.insert_arc(Arc::clone(&statistics));
-        let conf = config(store_url, schema(COLUMN_COUNT), vec![file]);
-        assert!(!ParquetFormat::first_file_dictionary_page_budget_may_fit(
-            &conf,
-            &[0, 1],
-            store.as_ref(),
-            &cache,
-        ));
-
-        let fixed = &mut Arc::make_mut(&mut statistics).column_statistics[1].1;
-        fixed.dictionary_distinct_count_upper_bound = Some(2);
-        fixed.dictionary_distinct_count_source =
-            Some(DictionaryDistinctCountSource::Footer);
-        let mut file = conf.file_groups[0].iter().next().unwrap().clone();
-        file.extensions.insert_arc(statistics);
-        let conf = config(conf.object_store_url, schema(COLUMN_COUNT), vec![file]);
+        file.extensions
+            .insert_arc(fallback_statistics(COLUMN_COUNT, rows));
+        let conf = config(store_url.clone(), schema(COLUMN_COUNT), vec![file]);
         assert!(ParquetFormat::first_file_dictionary_page_budget_may_fit(
             &conf,
             &[0, 1],
             store.as_ref(),
             &cache,
         ));
+
+        let path = Path::from("too-many-row-groups.parquet");
+        let row_group_count = MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN + 1;
+        store
+            .put(
+                &path,
+                PutPayload::from(dictionary_file_with_row_groups(1, row_group_count)),
+            )
+            .await
+            .unwrap();
+        let object_meta = store.head(&path).await.unwrap();
+        DFParquetMetadata::new(store.as_ref(), &object_meta)
+            .with_file_metadata_cache(Some(Arc::clone(&cache)))
+            .fetch_metadata()
+            .await
+            .unwrap();
+        let mut file = PartitionedFile::new_from_meta(object_meta);
+        file.extensions
+            .insert_arc(fallback_statistics(1, row_group_count * 3));
+        let conf = config(store_url, schema(1), vec![file]);
+        assert!(!ParquetFormat::first_file_dictionary_page_budget_may_fit(
+            &conf,
+            &[0],
+            store.as_ref(),
+            &cache,
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_file_strict_column_allows_later_file_refinement() {
+        const COLUMN_COUNT: usize = 2;
+
+        let store_url =
+            ObjectStoreUrl::parse("memory://dictionary-first-file-strict").unwrap();
+        let store = Arc::new(RecordingStore::new());
+        let session = session(&store_url, Arc::clone(&store));
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let mut files = vec![];
+        for (name, row_group_count) in [
+            (
+                "first.parquet",
+                MAX_DICTIONARY_PAGE_HEADER_REQUESTS_PER_SCAN + 1,
+            ),
+            ("second.parquet", 1),
+        ] {
+            let path = Path::from(name);
+            store
+                .put(
+                    &path,
+                    PutPayload::from(dictionary_file_with_row_groups(
+                        COLUMN_COUNT,
+                        row_group_count,
+                    )),
+                )
+                .await
+                .unwrap();
+            let object_meta = store.head(&path).await.unwrap();
+            DFParquetMetadata::new(store.as_ref(), &object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_metadata()
+                .await
+                .unwrap();
+
+            let mut statistics = fallback_statistics(COLUMN_COUNT, row_group_count * 3);
+            let strict_index = usize::from(name == "first.parquet");
+            let strict =
+                &mut Arc::make_mut(&mut statistics).column_statistics[strict_index].1;
+            strict.dictionary_distinct_count_upper_bound = Some(2);
+            strict.dictionary_distinct_count_source =
+                Some(DictionaryDistinctCountSource::Footer);
+            let mut file = PartitionedFile::new_from_meta(object_meta);
+            file.extensions.insert_arc(statistics);
+            files.push(file);
+        }
+        store.take_ranges();
+        let mut conf = config(store_url, schema(COLUMN_COUNT), files);
+
+        assert!(ParquetFormat::first_file_dictionary_page_budget_may_fit(
+            &conf,
+            &[0, 1],
+            store.as_ref(),
+            &cache,
+        ));
+        ParquetFormat::default()
+            .enrich_dictionary_page_ndv_for_scan(
+                &session,
+                &mut conf,
+                &requests(StatisticsRequest::DistinctCount, COLUMN_COUNT),
+            )
+            .await;
+
+        let ranges = store.take_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0.as_ref(), "second.parquet");
+        let sources = conf
+            .file_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|file| {
+                let statistics = file.extension::<PhysicalFileStatistics>().unwrap();
+                [
+                    statistics
+                        .column(0)
+                        .unwrap()
+                        .dictionary_distinct_count_source,
+                    statistics
+                        .column(1)
+                        .unwrap()
+                        .dictionary_distinct_count_source,
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            vec![
+                [
+                    Some(DictionaryDistinctCountSource::RowCountFallback),
+                    Some(DictionaryDistinctCountSource::Footer),
+                ],
+                [
+                    Some(DictionaryDistinctCountSource::Footer),
+                    Some(DictionaryDistinctCountSource::DictionaryPage),
+                ],
+            ]
+        );
     }
 }
 
