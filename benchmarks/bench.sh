@@ -1731,10 +1731,8 @@ run_smj() {
 
 # Runs the dict benchmark
 run_dict() {
-    RESULTS_FILE="${RESULTS_DIR}/dict.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running dict benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- dict --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner dict dict
 }
 
 # Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.
