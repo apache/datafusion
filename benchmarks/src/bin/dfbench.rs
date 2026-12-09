@@ -19,8 +19,7 @@ static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use datafusion_benchmarks::{
-    cancellation, clickbench, dict, h2o, hj, imdb, nlj, smj, sort_tpch, statistics,
-    tpcds, tpch,
+    clickbench, dict, h2o, hj, imdb, nlj, smj, sort_tpch, statistics, tpcds, tpch,
 };
 
 #[derive(Debug, Parser)]
@@ -32,7 +31,6 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Options {
-    Cancellation(cancellation::RunOpt),
     Clickbench(clickbench::RunOpt),
     Dict(dict::RunOpt),
     H2o(h2o::RunOpt),
@@ -50,11 +48,11 @@ enum Options {
 // Main benchmark runner entrypoint
 #[tokio::main]
 pub async fn main() -> Result<()> {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
 
     let cli = Cli::parse();
     match cli.command {
-        Options::Cancellation(opt) => opt.run().await,
         Options::Clickbench(opt) => opt.run().await,
         Options::Dict(opt) => opt.run().await,
         Options::H2o(opt) => opt.run().await,
