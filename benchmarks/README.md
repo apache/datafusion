@@ -34,9 +34,9 @@ Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
 and how to write a suite.
 
-`cancellation` is a Criterion benchmark, and the `sort_pushdown_inexact*`
-benchmarks still use the older `dfbench` binary. `ITERATIONS`, `MAX_TIME`,
-`BENCH_SUBGROUP` and the lockstep variables have no effect on them.
+`cancellation` is a Criterion benchmark, and `sort_pushdown_inexact` still uses
+the older `dfbench` binary. `ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP` and the
+lockstep variables have no effect on them.
 
 ## `bench.sh`
 
