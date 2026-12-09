@@ -180,7 +180,11 @@ pub use pool::*;
 /// * [`MergeMemoryPool`]: Shares retained workspace across child reservations and
 ///   temporary loans, charging a single consumer in its parent pool.
 pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
-    /// Return pool name
+    /// Return the pool name, such as `greedy` or `fair`.
+    ///
+    /// `SHOW datafusion.runtime.memory_pool` reports this name. A pool that
+    /// wraps another pool, such as [`TrackConsumersPool`], returns the name
+    /// of the pool it wraps.
     fn name(&self) -> &str;
 
     /// Registers a new [`MemoryConsumer`]
