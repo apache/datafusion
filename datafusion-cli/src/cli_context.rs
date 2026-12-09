@@ -50,15 +50,21 @@ pub trait CliSessionContext {
     /// across `.await` points. Implementations must drive `fut` to completion
     /// in the returned future, otherwise the statement will not run.
     ///
+    /// Statement parsing failures and non-SQL CLI commands (such as `\?`)
+    /// happen outside this hook, while SQL-dispatching commands (such as `\d`)
+    /// invoke it. Ctrl-C cancellation drops the returned future via
+    /// `tokio::select!`, so synchronous cleanup on cancellation belongs in a
+    /// drop guard rather than after `fut.await`.
+    ///
     /// # Example
     ///
     /// ```ignore
     /// fn execute_statement<'a>(
     ///     &'a self,
-    ///     statement: &'a Statement,
+    ///     _statement: &'a Statement,
     ///     fut: LocalBoxFuture<'a, Result<(), DataFusionError>>,
     /// ) -> LocalBoxFuture<'a, Result<(), DataFusionError>> {
-    ///     fut.instrument(tracing::info_span!("query", sql = %statement)).boxed_local()
+    ///     fut.instrument(tracing::info_span!("query")).boxed_local()
     /// }
     /// ```
     fn execute_statement<'a>(
