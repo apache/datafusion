@@ -2,6 +2,12 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+statement ok
+CREATE TABLE lead_lag_input (id BIGINT NOT NULL, v BIGINT);
+
+statement ok
+INSERT INTO lead_lag_input VALUES (1, 10), (2, NULL), (3, 30);
+
 # Zero-offset LEAD/LAG returns the current value, including NULL, with or without IGNORE NULLS
 query IIIIII
 SELECT id, v,
@@ -9,7 +15,7 @@ SELECT id, v,
        LAG(v, 0, -7) IGNORE NULLS OVER (ORDER BY id),
        LEAD(v, 0, -7) OVER (ORDER BY id),
        LAG(v, 0, -7) OVER (ORDER BY id)
-FROM (VALUES (1, 10), (2, NULL), (3, 30)) AS t(id, v)
+FROM lead_lag_input
 ORDER BY id;
 ----
 1 10 10 10 10 10
@@ -27,7 +33,7 @@ SELECT id, v,
        LAG(v, 0, -7) IGNORE NULLS OVER (ORDER BY id DESC),
        LEAD(v, 0) IGNORE NULLS OVER (ORDER BY id DESC),
        LAG(v, 0) IGNORE NULLS OVER (ORDER BY id DESC)
-FROM (VALUES (1, 10), (2, NULL), (3, 30)) AS t(id, v)
+FROM lead_lag_input
 ORDER BY id;
 ----
 1 10 10 10 10 10 10 10 10 10
@@ -41,7 +47,7 @@ SELECT id, v,
        LAG(v, 1, -7) IGNORE NULLS OVER w,
        LEAD(v, 2, -7) IGNORE NULLS OVER w,
        LAG(v, 2, -7) IGNORE NULLS OVER w
-FROM (VALUES (1, 10), (2, NULL), (3, 30)) AS t(id, v)
+FROM lead_lag_input
 WINDOW w AS (ORDER BY id)
 ORDER BY id;
 ----
@@ -57,7 +63,7 @@ SELECT id, v,
        LEAD(v, 0, -7) OVER (ORDER BY id),
        LAG(v, 0, -7) OVER (ORDER BY id),
        SUM(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
-FROM (VALUES (1, 10), (2, NULL), (3, 30)) AS t(id, v)
+FROM lead_lag_input
 ORDER BY id;
 ----
 1 10 10 10 10 10 6
