@@ -1128,8 +1128,16 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
     value: &ScalarValue,
     size: usize,
 ) -> Result<ArrayRef> {
-    // values array is one element long (the value)
-    let values_array = value.to_array_of_size(1)?;
+    // Values array is one element long, except a null union with no fields:
+    // a slot needs a type id and there is none, so `to_array_of_size(1)`
+    // panics in `new_null_array`. An all-null dictionary is null keys over
+    // an empty values array (a length-0 union is valid).
+    let values_array = match value {
+        ScalarValue::Union(None, fields, mode) if fields.is_empty() => {
+            new_empty_array(&DataType::Union(fields.clone(), *mode))
+        }
+        _ => value.to_array_of_size(1)?,
+    };
 
     // Create a key array with `size` elements, each of 0
     // Use cache to avoid repeated allocations for the same size
@@ -10697,6 +10705,28 @@ mod tests {
         assert!(dictionary_scalar.is_null());
         let dictionary_array = dictionary_scalar.to_array().unwrap();
         assert!(dictionary_array.is_null(0));
+    }
+
+    #[test]
+    fn null_dict_empty_union_to_array_of_size() {
+        // Repro for a null dictionary whose value type is a union with no
+        // fields: building a one-element values array panics, because a slot
+        // has no type id. The result must be null keys over an empty values
+        // array.
+        let no_fields =
+            UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap();
+        let dict = DataType::Dictionary(
+            Box::new(DataType::Int16),
+            Box::new(DataType::Union(no_fields, UnionMode::Sparse)),
+        );
+        let null = ScalarValue::try_new_null(&dict).unwrap();
+        let array = null.to_array_of_size(3).unwrap();
+        assert_eq!(array.len(), 3);
+        assert_eq!(array.null_count(), 3);
+        assert_eq!(array.data_type(), &dict);
+        let dict_array = as_dictionary_array::<Int16Type>(array.as_ref()).unwrap();
+        assert!(dict_array.keys().iter().all(|key| key.is_none()));
+        assert_eq!(dict_array.values().len(), 0);
     }
 
     #[test]
