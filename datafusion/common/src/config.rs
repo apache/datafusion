@@ -28,8 +28,6 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 #[cfg(feature = "parquet_encryption")]
 use std::sync::Arc;
-use itertools::Itertools;
-use num_traits::Float;
 
 /// A macro that wraps a configuration struct and automatically derives
 /// [`Default`] and [`ConfigField`] for it, allowing it to be used
@@ -836,7 +834,7 @@ impl Display for ConfigFilterSelectivity {
 /// use `?`. All external construction should use
 /// [`ConfigUnitInterval::try_new`].
 const fn unit_interval_default(value: f64) -> ConfigUnitInterval {
-    if value.is_finite() && value >=0.0 && value<=1.0 {
+    if value.is_finite() && value >= 0.0 && value <= 1.0 {
         ConfigUnitInterval(value)
     } else {
         panic!("value must be finite and should be between 0.0 and 1.0")
@@ -844,16 +842,14 @@ const fn unit_interval_default(value: f64) -> ConfigUnitInterval {
 }
 /// Used for [`ExecutionOptions::skip_partial_aggregation_probe_ratio_threshold`]
 /// to represent a finite ratio in the inclusive range [0.0, 1.0].
-#[derive(Debug,Clone,Copy,PartialEq,PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct ConfigUnitInterval(f64);
 
 impl ConfigUnitInterval {
-
-
     pub fn try_new(value: f64) -> Result<Self> {
-        if value.is_finite() && (0.0 ..=1.0).contains(&value) {
+        if value.is_finite() && (0.0..=1.0).contains(&value) {
             Ok(Self(value))
-        } else{
+        } else {
             _config_err!("value must be finite and between 0.0 and 1.0, got {value}")
         }
     }
@@ -867,7 +863,6 @@ impl From<ConfigUnitInterval> for f64 {
         value.get()
     }
 }
-
 
 impl FromStr for ConfigUnitInterval {
     type Err = DataFusionError;
