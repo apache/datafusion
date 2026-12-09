@@ -31,6 +31,9 @@ DATAFUSION_DIR=${DATAFUSION_DIR:-$SCRIPT_DIR/..}
 DATA_DIR=${DATA_DIR:-$SCRIPT_DIR/data}
 CARGO_COMMAND=${CARGO_COMMAND:-"cargo run --release"}
 SQL_CARGO_COMMAND=${SQL_CARGO_COMMAND:-"cargo bench --bench sql"}
+# Derived from SQL_CARGO_COMMAND so that Criterion options in it (for example
+# `-- --save-baseline main`) also apply to the cancellation benchmark.
+CANCELLATION_CARGO_COMMAND=${CANCELLATION_CARGO_COMMAND:-"${SQL_CARGO_COMMAND/--bench sql/--bench cancellation}"}
 SIMULATE_LATENCY=${SIMULATE_LATENCY:-false}
 
 # Build latency arg based on SIMULATE_LATENCY setting
@@ -1106,12 +1109,11 @@ run_compile_profile() {
     debug_run "${cmd[@]}"
 }
 
-# Runs the cancellation benchmark
+# Runs the cancellation benchmark with Criterion. Criterion keeps the results
+# under target/criterion.
 run_cancellation() {
-    RESULTS_FILE="${RESULTS_DIR}/cancellation.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running cancellation benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- cancellation --iterations 5 --path "${DATA_DIR}/cancellation" -o "${RESULTS_FILE}" ${LATENCY_ARG}
+    debug_run env DATA_DIR="${DATA_DIR}" bash -c "$CANCELLATION_CARGO_COMMAND"
 }
 
 
