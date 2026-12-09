@@ -50,6 +50,7 @@ arrow_field.slt
 arrow_try_cast.slt
 arrow_typeof.slt
 asof_join.slt
+asof_join_memory.slt
 case.slt
 cast.slt
 cast_extension_type_metadata.slt
