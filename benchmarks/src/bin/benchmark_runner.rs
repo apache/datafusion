@@ -36,9 +36,17 @@ use std::path::Path;
 #[global_allocator]
 static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 
-// `cargo clippy --all-features` enables both allocator features, so prefer
-// `snmalloc` in that case and fall back to `mimalloc` otherwise.
-#[cfg(all(not(feature = "snmalloc"), feature = "mimalloc"))]
+// The default features enable `jemalloc` and `mimalloc`, and `--all-features`
+// adds `snmalloc`. Prefer `snmalloc`, then `jemalloc` on Linux, then `mimalloc`.
+#[cfg(all(not(feature = "snmalloc"), feature = "jemalloc", target_os = "linux"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(
+    not(feature = "snmalloc"),
+    not(all(feature = "jemalloc", target_os = "linux")),
+    feature = "mimalloc"
+))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

@@ -22,7 +22,9 @@ workspace = true
 
 [features]
 ci = []
-default = ["mimalloc"]
+# `jemalloc` only applies on Linux, where it takes precedence over `mimalloc`.
+default = ["jemalloc", "mimalloc"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys", "libmimalloc-sys/extended"]
 snmalloc = ["snmalloc-rs"]
 mimalloc_extended = ["mimalloc"]
@@ -51,6 +53,10 @@ snmalloc-rs = { version = "0.7", optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "parking_lot"] }
 tokio-util = { version = "0.7.17" }
 toml = "1.1.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-sys = { version = "0.8", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 [dev-dependencies]
 datafusion-proto = { workspace = true, features = ["parquet"] }

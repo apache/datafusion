@@ -85,11 +85,13 @@ pub async fn main() -> Result<()> {
 
     // 2. Prebuild dfbench binary so that memory does not blow up due to build process
     println!("Pre-building benchmark binary...");
+    // The stats come from mimalloc, so leave out the default `jemalloc` (Linux).
     let status = Command::new("cargo")
         .args([
             "build",
             "--profile",
             &profile,
+            "--no-default-features",
             "--features",
             "mimalloc_extended",
             "--bin",
