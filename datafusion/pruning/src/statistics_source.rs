@@ -123,7 +123,6 @@ pub trait PruningStatisticsSource<K = Column> {
     /// `values`.
     ///
     /// The meaning of the result is that of [`PruningStatistics::contained`].
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn contained(&self, key: &K, values: &HashSet<ScalarValue>) -> Option<BooleanArray>;
 }
 
@@ -447,7 +446,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue as a set key, as in the trait
     fn blanket_impl_forwards_columns() {
         let stats: &dyn PruningStatistics = &ColumnStats;
         // The key holds the name of the column only

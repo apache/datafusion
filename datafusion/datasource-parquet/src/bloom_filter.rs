@@ -109,7 +109,6 @@ impl BloomFilterStatistics {
     ///
     /// If all values are confirmed absent by the Bloom filter, returns `true`.
     /// If any value might be present (or checking is unsupported), returns `false`.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn is_known_not_present(
         sbbf: &Sbbf,
         values: &HashSet<ScalarValue>,
@@ -217,7 +216,6 @@ impl ColumnBloomFilter {
     ///
     /// The `contained` API returns false if the bloom filters knows that *ALL*
     /// of the values in a column are not present.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn contained(&self, values: &HashSet<ScalarValue>) -> BooleanArray {
         // Bloom filters are probabilistic data structures that can return false
         // positives (i.e. it might return true even if the value is not
