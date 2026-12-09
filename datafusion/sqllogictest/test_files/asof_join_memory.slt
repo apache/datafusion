@@ -66,9 +66,42 @@ ON l.k = r.k
 ----
 1000 1000 100095500
 
+# One BIGINT fits in the pool. A full 8192-row output buffer would need 64 KiB.
+statement ok
+SET datafusion.runtime.memory_limit = '32K'
+
+query I
+SELECT r.payload
+FROM (VALUES (1::BIGINT)) l(ts)
+ASOF JOIN (VALUES (1::BIGINT, 2::BIGINT)) r(ts, payload)
+MATCH_CONDITION (l.ts >= r.ts)
+----
+2
+
+# Each match takes one struct from a different right batch. Buffering those
+# slices keeps the backing arrays of earlier batches alive.
+statement ok
+SET datafusion.execution.batch_size = 256
+
+statement ok
+SET datafusion.runtime.memory_limit = '64K'
+
+query I
+SELECT count(DISTINCT r.payload)
+FROM generate_series(100, 65124, 512) l
+ASOF JOIN (
+    SELECT value AS ts, named_struct('v', value + 1) AS payload
+    FROM generate_series(0, 65535)
+) r MATCH_CONDITION (l.value >= r.ts)
+----
+128
+
 # Restore settings to slt runner defaults
 statement ok
 RESET datafusion.runtime.memory_limit
+
+statement ok
+RESET datafusion.execution.batch_size
 
 statement ok
 RESET datafusion.execution.sort_spill_reservation_bytes

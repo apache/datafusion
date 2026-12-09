@@ -68,7 +68,7 @@ use arrow::array::{
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::{BatchCoalescer, SortOptions, interleave};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::float_semantics;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -498,7 +498,6 @@ impl ExecutionPlan for AsOfJoinExec {
                 Box::new(StreamedMemory {
                     reservation,
                     pending: RecordBatchMemoryTracker::new(),
-                    output: BatchCoalescer::new(Arc::clone(&output_schema), batch_size),
                     peak_mem_used,
                 }),
             )
@@ -794,7 +793,6 @@ enum InputMemory {
 struct StreamedMemory {
     reservation: MemoryReservation,
     pending: RecordBatchMemoryTracker,
-    output: BatchCoalescer,
     peak_mem_used: Gauge,
 }
 
@@ -1051,7 +1049,7 @@ impl PendingRows {
     fn materialize_column(
         &self,
         source_column: usize,
-        data_type: &arrow::datatypes::DataType,
+        data_type: &DataType,
         interleave_indices: &mut Vec<(usize, usize)>,
     ) -> Result<ArrayRef> {
         if self.indices.is_empty() {
@@ -1142,6 +1140,9 @@ struct AsOfJoinStream {
     pending_left: PendingRows,
     /// Matched right row references, aligned with `pending_left`.
     pending_right: PendingRows,
+    /// Collects rows copied out of pending rows into full output batches.
+    /// Only used when streaming, and only for column types it copies.
+    output: Option<BatchCoalescer>,
     /// Maximum number of pending rows before an output flush.
     batch_size: usize,
     metrics: AsOfJoinMetrics,
@@ -1166,7 +1167,18 @@ impl AsOfJoinStream {
             };
             left.key_exprs.len()
         ];
+        let coalesce = matches!(input_memory, InputMemory::Streamed(_))
+            && schema.fields().iter().all(|field| {
+                let dt = field.data_type();
+                !dt.is_nested()
+                    && !matches!(
+                        dt,
+                        DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                    )
+            });
         Self {
+            output: coalesce
+                .then(|| BatchCoalescer::new(Arc::clone(&schema), batch_size)),
             pending_left: PendingRows::default(),
             pending_right: PendingRows::default(),
             schema,
@@ -1243,7 +1255,8 @@ impl AsOfJoinStream {
         for array in arrays.clone() {
             memory.pending.count_array(array.as_ref());
         }
-        let size = memory.pending.memory_usage() + memory.output.size();
+        let size = memory.pending.memory_usage()
+            + self.output.as_ref().map_or(0, BatchCoalescer::size);
         for batch in batches.iter().flatten() {
             memory.pending.uncount_batch(batch);
         }
@@ -1388,8 +1401,8 @@ impl AsOfJoinStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
         loop {
-            if let InputMemory::Streamed(memory) = &mut self.input_memory
-                && let Some(batch) = memory.output.next_completed_batch()
+            if let Some(output) = &mut self.output
+                && let Some(batch) = output.next_completed_batch()
             {
                 return self.emit(batch);
             }
@@ -1407,9 +1420,9 @@ impl AsOfJoinStream {
                 {
                     return self.emit(batch);
                 }
-                if let InputMemory::Streamed(memory) = &mut self.input_memory {
-                    memory.output.finish_buffered_batch()?;
-                    if let Some(batch) = memory.output.next_completed_batch() {
+                if let Some(output) = &mut self.output {
+                    output.finish_buffered_batch()?;
+                    if let Some(batch) = output.next_completed_batch() {
                         return self.emit(batch);
                     }
                 }
@@ -1503,23 +1516,18 @@ impl AsOfJoinStream {
     }
 
     /// Builds a batch from the pending rows and returns the next batch that is
-    /// ready for output, if any. When streaming, partial batches wait in
-    /// `output` until it has `batch_size` rows. A full batch skips an empty
-    /// `output` so it is not copied.
+    /// ready for output, if any.
     fn flush(&mut self) -> Result<Option<RecordBatch>> {
         let batch = self.materialize_pending()?;
-        let output = match &mut self.input_memory {
-            InputMemory::Broadcast(_) => Some(batch),
-            InputMemory::Streamed(memory)
-                if memory.output.is_empty() && batch.num_rows() >= self.batch_size =>
-            {
-                Some(batch)
-            }
-            InputMemory::Streamed(memory) => {
-                let _timer = self.metrics.baseline.elapsed_compute().timer();
-                memory.output.push_batch(batch)?;
-                memory.output.next_completed_batch()
-            }
+        let output = if let Some(output) = &mut self.output
+            && (!output.is_empty()
+                || (!self.left.eof && batch.num_rows() < self.batch_size))
+        {
+            let _timer = self.metrics.baseline.elapsed_compute().timer();
+            output.push_batch(batch)?;
+            output.next_completed_batch()
+        } else {
+            Some(batch)
         };
         self.update_reservation()?;
         Ok(output)
