@@ -53,9 +53,9 @@ SET datafusion.explain.physical_plan_only = false
 statement ok
 SET datafusion.execution.sort_spill_reservation_bytes = 0
 
-# Less than half the size of the right input.
+# Well under the 4.8 MB right input, which broadcasting would collect.
 statement ok
-SET datafusion.runtime.memory_limit = '2M'
+SET datafusion.runtime.memory_limit = '3M'
 
 query III
 SELECT count(*), count(r.payload), sum(r.payload)

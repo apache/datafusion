@@ -1193,8 +1193,13 @@ impl AsOfJoinStream {
         self.input_group_comparator = None;
         self.input_match_comparator = None;
         self.update_reservation()?;
+        let candidate_batch = self.candidate.as_ref().map(|c| Arc::as_ptr(&c.batch));
         if matches!(self.input_memory, InputMemory::Streamed(_))
-            && !self.pending_right.sources.is_empty()
+            && self
+                .pending_right
+                .sources
+                .iter()
+                .any(|batch| Some(Arc::as_ptr(batch)) != candidate_batch)
         {
             return self.flush();
         }
@@ -2465,8 +2470,10 @@ mod tests {
 
     // With one left partition the right input is streamed, so the join fits
     // under a limit that broadcasting exceeds. Each left row matches in a
-    // different right batch, so without copying pending rows out on every right
-    // load the join would hold all 16 right batches.
+    // different right batch, so without copying pending rows out the join
+    // would hold all 16 right batches. With the copy it holds at most three:
+    // the cursor's batch, the candidate's batch, and one older batch that only
+    // pending rows point into.
     #[tokio::test]
     async fn streaming_reserves_only_retained_batches() -> Result<()> {
         let (exec, right_batches) = streaming_memory_exec(1)?;
@@ -2501,7 +2508,7 @@ mod tests {
             .expect("streaming reports its peak")
             .as_usize();
         assert!(
-            (2 * right_batch_size..3 * right_batch_size).contains(&peak),
+            (3 * right_batch_size..4 * right_batch_size).contains(&peak),
             "peak {peak} with right batches of {right_batch_size}"
         );
         assert_eq!(
