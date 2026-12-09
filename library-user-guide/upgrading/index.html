@@ -746,6 +746,10 @@ schema.</p>
 </table>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::scans</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::find_in</span></code> do not change.</p>
+<p>A plan decoder uses <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::try_from_encoded</span></code> and
+<code class="docutils literal notranslate"><span class="pre">MaterializedCte::try_from_encoded</span></code>. They take the id of the serialized plan,
+give each CTE a new id, and bind its scans to it. A decoded plan therefore
+has different ids than the plan that was encoded.</p>
 <p>Build a node with
 <code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder</span></code>, which allocates the id that binds the scans to the
 node:</p>
