@@ -31,7 +31,7 @@ use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinKeyComparator,
     adjust_indices_by_join_type, apply_join_filter_to_indices,
     build_batch_empty_build_side, build_batch_from_indices, matchable_join_keys,
-    project_batch_for_join_side,
+    project_batch_for_join_side, slice_batch_for_contiguous_indices,
 };
 
 /// Join semantics and output settings for one probe partition.
@@ -463,7 +463,13 @@ impl BatchedJoinProcessor {
                 &context.column_indices,
                 JoinSide::Right,
             )? {
-            self.output.push_batch_with_indices(batch, &probe_indices)?
+            if let Some(batch) =
+                slice_batch_for_contiguous_indices(&batch, &probe_indices)
+            {
+                self.output.push_batch(batch)?
+            } else {
+                self.output.push_batch_with_indices(batch, &probe_indices)?
+            }
         } else {
             let output = build_batch_from_indices(
                 &context.schema,

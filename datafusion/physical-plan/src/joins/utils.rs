@@ -1585,6 +1585,25 @@ pub(crate) fn project_batch_for_join_side(
     )?))
 }
 
+/// Returns a zero-copy slice of `batch` when `indices` select a contiguous range.
+pub(crate) fn slice_batch_for_contiguous_indices(
+    batch: &RecordBatch,
+    indices: &UInt32Array,
+) -> Option<RecordBatch> {
+    let (&start, rest) = indices.values().split_first()?;
+    let end = (start as usize).checked_add(indices.len())?;
+    if indices.null_count() != 0
+        || end > batch.num_rows()
+        || !rest
+            .iter()
+            .enumerate()
+            .all(|(offset, &index)| index as usize == start as usize + offset + 1)
+    {
+        return None;
+    }
+    Some(batch.slice(start as usize, indices.len()))
+}
+
 /// Returns a new [RecordBatch] by combining the `left` and `right` according to `indices`.
 /// The resulting batch has [Schema] `schema`.
 #[expect(clippy::too_many_arguments)]
@@ -3019,6 +3038,58 @@ mod tests {
 
     fn assert_u32_values(array: &UInt32Array, expected: &[u32]) {
         assert_eq!(array.values().as_ref(), expected);
+    }
+
+    #[test]
+    fn slice_batch_for_contiguous_indices_only_accepts_contiguous_ranges() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int32Array::from_iter_values(0..5)) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(StringViewArray::from(vec!["a", "b", "c", "d", "e"]))
+                    as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let sliced =
+            slice_batch_for_contiguous_indices(&batch, &UInt32Array::from(vec![1, 2, 3]))
+                .unwrap();
+        assert_eq!(sliced.num_rows(), 3);
+        assert_eq!(
+            sliced.column(0).as_ref(),
+            &Int32Array::from_iter_values(1..4)
+        );
+        assert_eq!(
+            sliced.column(1).as_ref(),
+            &StringViewArray::from(vec!["b", "c", "d"])
+        );
+
+        assert!(
+            slice_batch_for_contiguous_indices(&batch, &UInt32Array::from(vec![1, 3]))
+                .is_none()
+        );
+        assert!(
+            slice_batch_for_contiguous_indices(
+                &batch,
+                &UInt32Array::from(vec![Some(1), None])
+            )
+            .is_none()
+        );
+        assert!(
+            slice_batch_for_contiguous_indices(&batch, &UInt32Array::from(vec![4, 5]))
+                .is_none()
+        );
+        assert!(
+            slice_batch_for_contiguous_indices(
+                &batch,
+                &UInt32Array::from(Vec::<u32>::new())
+            )
+            .is_none()
+        );
     }
 
     #[test]

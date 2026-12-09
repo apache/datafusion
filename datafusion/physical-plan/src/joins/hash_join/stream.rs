@@ -47,6 +47,7 @@ use crate::{
         StatefulStreamResult, adjust_indices_by_join_type, apply_join_filter_to_indices,
         build_batch_empty_build_side, build_batch_from_indices,
         need_produce_result_in_final, project_batch_for_join_side,
+        slice_batch_for_contiguous_indices,
     },
 };
 
@@ -85,6 +86,9 @@ fn push_batch_from_indices(
         && let Some(batch) =
             project_batch_for_join_side(schema, probe_batch, column_indices, probe_side)?
     {
+        if let Some(batch) = slice_batch_for_contiguous_indices(&batch, probe_indices) {
+            return output.push_batch(batch);
+        }
         return output.push_batch_with_indices(batch, probe_indices);
     }
 
