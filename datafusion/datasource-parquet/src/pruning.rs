@@ -4,7 +4,7 @@
 
 //! Shared predicate construction for row-group and page-index pruning.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::statistics_expr::{ParquetStatisticsKey, ParquetStatisticsResolver};
 use arrow::datatypes::SchemaRef;
@@ -22,9 +22,11 @@ use parquet::schema::types::SchemaDescriptor;
 #[derive(Debug, Clone)]
 pub struct ParquetPruningPredicate {
     predicate: PruningPredicate<ParquetStatisticsKey>,
-    /// The inverse of `predicate`, built on first use. `None` if no inverse
-    /// can prove a full match.
-    inverse: OnceLock<Option<PruningPredicate<ParquetStatisticsKey>>>,
+    /// The inverse of `predicate`. `None` if no inverse can prove a full
+    /// match. It is built with `predicate`, because only `try_new` has the
+    /// Parquet schema of the file. An inverse built with the schema of
+    /// another file can read the wrong leaf columns.
+    inverse: Option<PruningPredicate<ParquetStatisticsKey>>,
 }
 
 impl ParquetPruningPredicate {
@@ -71,15 +73,23 @@ impl ParquetPruningPredicate {
         parquet_schema: &SchemaDescriptor,
         max_in_list_size: usize,
     ) -> Result<Self> {
-        let predicate = PruningPredicateBuilder::new()
-            .with_file_schema(Arc::clone(arrow_schema))
-            .with_resolver(ParquetStatisticsResolver::new(arrow_schema, parquet_schema))
-            .with_max_in_list_size(max_in_list_size)
-            .try_build(expr)?;
-        Ok(Self {
-            predicate,
-            inverse: OnceLock::new(),
-        })
+        let builder = || {
+            PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(arrow_schema))
+                .with_resolver(ParquetStatisticsResolver::new(
+                    arrow_schema,
+                    parquet_schema,
+                ))
+                .with_max_in_list_size(max_in_list_size)
+        };
+        let predicate = builder().try_build(Arc::clone(&expr))?;
+        // Callers drop an always true predicate, so its inverse is never
+        // used.
+        let inverse = (!predicate.always_true()
+            && predicate.can_be_inverted_for_full_match())
+        .then(|| builder().try_build_inverse(expr).ok().flatten())
+        .flatten();
+        Ok(Self { predicate, inverse })
     }
 
     /// Returns the predicate that reads the leaf column statistics.
@@ -94,28 +104,8 @@ impl ParquetPruningPredicate {
 
     /// Returns the predicate that proves that every row of a container passes
     /// this predicate, see [`PruningPredicateBuilder::try_build_inverse`].
-    ///
-    /// `parquet_schema` is the schema of the file that this predicate was
-    /// built for. The first call builds the inverse, and later calls reuse it.
-    pub(crate) fn inverse(
-        &self,
-        parquet_schema: &SchemaDescriptor,
-    ) -> Option<&PruningPredicate<ParquetStatisticsKey>> {
-        self.inverse
-            .get_or_init(|| {
-                let arrow_schema = self.predicate.schema();
-                PruningPredicateBuilder::new()
-                    .with_file_schema(Arc::clone(arrow_schema))
-                    .with_resolver(ParquetStatisticsResolver::new(
-                        arrow_schema,
-                        parquet_schema,
-                    ))
-                    .with_max_in_list_size(self.predicate.max_in_list_size())
-                    .try_build_inverse(Arc::clone(self.predicate.orig_expr()))
-                    .ok()
-                    .flatten()
-            })
-            .as_ref()
+    pub(crate) fn inverse(&self) -> Option<&PruningPredicate<ParquetStatisticsKey>> {
+        self.inverse.as_ref()
     }
 }
 

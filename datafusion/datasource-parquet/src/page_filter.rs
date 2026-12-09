@@ -271,7 +271,7 @@ impl PagePruningAccessPlanFilter {
         // Build inverse predicates only for unordered LIMIT queries. Ordinary
         // page pruning does not need them.
         let inverted_predicates = if limit.is_some() && self.all_predicates_supported {
-            inverted_predicates(predicates, parquet_schema)
+            inverted_predicates(predicates)
         } else {
             None
         };
@@ -365,14 +365,13 @@ impl PagePruningAccessPlanFilter {
 /// Returns the inverse of each predicate, see
 /// [`PruningPredicateBuilder::try_build_inverse`](datafusion_pruning::PruningPredicateBuilder::try_build_inverse). Returns `None` if page
 /// pruning cannot use the inverse of every predicate.
-fn inverted_predicates<'a>(
-    predicates: &'a [ParquetPruningPredicate],
-    parquet_schema: &SchemaDescriptor,
-) -> Option<Vec<&'a PruningPredicate<ParquetStatisticsKey>>> {
+fn inverted_predicates(
+    predicates: &[ParquetPruningPredicate],
+) -> Option<Vec<&PruningPredicate<ParquetStatisticsKey>>> {
     predicates
         .iter()
         .map(|predicate| {
-            let inverted = predicate.inverse(parquet_schema)?;
+            let inverted = predicate.inverse()?;
             single_key(inverted).is_some().then_some(inverted)
         })
         .collect()

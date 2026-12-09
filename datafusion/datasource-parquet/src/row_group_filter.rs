@@ -420,8 +420,7 @@ impl RowGroupAccessPlanFilter {
         }
         let arrow_schema = pruning_stats.arrow_schema;
 
-        let Some(inverted_predicate) = predicate.inverse(pruning_stats.parquet_schema)
-        else {
+        let Some(inverted_predicate) = predicate.inverse() else {
             return;
         };
 
@@ -1867,5 +1866,66 @@ mod tests {
         let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
         filter.prune_by_statistics_with_metadata(&other, &predicate, &metrics);
         assert_eq!(filter.build().row_group_indexes(), vec![0, 1]);
+    }
+
+    /// The inverse of a predicate reads the leaf columns of the file that the
+    /// predicate was built for, also if its first use is with another file.
+    #[test]
+    fn inverse_uses_the_file_of_the_predicate() {
+        use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+        use arrow::datatypes::SchemaRef;
+        use datafusion_pruning::MAX_IN_LIST_SIZE;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        // Writes one row group with the values `a = [1, 2]` and
+        // `b = [10, 11]`, with the columns in the order of `names`.
+        fn write(names: [&str; 2]) -> (SchemaRef, Arc<ParquetMetaData>) {
+            let schema = Arc::new(Schema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Int32, true))
+                    .collect::<Vec<_>>(),
+            ));
+            let columns = names
+                .iter()
+                .map(|name| {
+                    let values = if *name == "a" { [1, 2] } else { [10, 11] };
+                    Arc::new(Int32Array::from(values.to_vec())) as ArrayRef
+                })
+                .collect();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+            writer.write(&batch).unwrap();
+            let file = bytes::Bytes::from(writer.into_inner().unwrap());
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+            (schema, Arc::clone(reader.metadata()))
+        }
+
+        let (schema, metadata) = write(["a", "b"]);
+        let (_, reordered) = write(["b", "a"]);
+        let predicate = ParquetPruningPredicate::try_new(
+            logical2physical(&col("a").gt(lit(5)), &schema),
+            &schema,
+            metadata.file_metadata().schema_descr(),
+            MAX_IN_LIST_SIZE,
+        )
+        .unwrap();
+        let metrics = ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
+
+        // The first use is with the reordered file. The predicate cannot
+        // read its statistics, so the row group is scanned, and must not be
+        // fully matched: no value of `a` is greater than 5.
+        let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
+        filter.prune_by_statistics_with_metadata(&reordered, &predicate, &metrics);
+        let plan = filter.build();
+        assert!(plan.should_scan(0));
+        assert!(!plan.is_fully_matched(0));
+
+        // With its own file, the predicate prunes the row group.
+        let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
+        filter.prune_by_statistics_with_metadata(&metadata, &predicate, &metrics);
+        assert!(!filter.build().should_scan(0));
     }
 }
