@@ -940,26 +940,16 @@ data_wide_schema() {
 }
 
 # Runs the wide_schema benchmark. Each query has a `subgroup`
-# directive that picks up BENCH_SUBGROUP, so we invoke the framework
-# twice — once with subgroup=wide (the actual workload) and once with
-# subgroup=narrow (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
+# directive that picks up the subgroup, so we run the suite twice: once
+# with subgroup=wide (the actual workload) and once with subgroup=narrow
+# (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
 # hardcode `subgroup wide`, so they're skipped on the narrow pass.
 run_wide_schema() {
     echo "Running wide_schema benchmark (wide subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=wide \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_wide)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_wide wide_schema --subgroup wide --path "${DATA_DIR}"
 
     echo "Running wide_schema benchmark (narrow baseline subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=narrow \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_narrow)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_narrow wide_schema --subgroup narrow --path "${DATA_DIR}"
 }
 
 # Runs the push_down_topk benchmark (ORDER BY ... LIMIT over outer joins).
