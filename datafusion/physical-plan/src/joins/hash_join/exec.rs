@@ -3432,7 +3432,9 @@ fn build_in_memory(
     // Bound before the map so error paths release the map before its charge.
     let mut map_reservation = reservation.new_empty();
 
-    // Outside prepared mode, release the input batches before allocating the map.
+    // Merge all batches into a single batch, so the map or index can address
+    // build rows by their position in it. Outside prepared mode the input
+    // batches are dropped here, before the map or index is allocated.
     let batch = if prepared {
         concat_batches(schema, batches.iter())?
     } else {

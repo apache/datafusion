@@ -53,7 +53,7 @@ macro_rules! for_each_valid {
 /// 12    2                  One(1)   -> build row 1
 /// ```
 ///
-/// Groups still use [`MatchedGroups`](super::super::matches::MatchedGroups)
+/// Groups still use [`MatchedGroups`]
 /// for lazy expansion. Gaps consume slots too, so compact ranges work best.
 #[derive(Debug)]
 pub(super) struct DenseIntegerDirectory<T> {
