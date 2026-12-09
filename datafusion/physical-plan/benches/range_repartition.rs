@@ -5,23 +5,102 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, StringViewArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+};
 use datafusion_common::ScalarValue;
+use datafusion_execution::TaskContext;
 use datafusion_physical_expr::expressions::col;
 use datafusion_physical_expr::{
-    LexOrdering, PhysicalExpr, PhysicalSortExpr, RangePartitioning, SplitPoint,
+    LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr, RangePartitioning,
+    SplitPoint,
 };
 use datafusion_physical_plan::metrics::Time;
-use datafusion_physical_plan::repartition::{BatchPartitioner, RangeExpr};
+use datafusion_physical_plan::repartition::{
+    BatchPartitioner, RangeExpr, RepartitionExec,
+};
+use datafusion_physical_plan::test::TestMemoryExec;
+use datafusion_physical_plan::{ExecutionPlan, collect_partitioned};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 const BATCH_SIZE: usize = 8192;
 const PARTITION_COUNTS: [usize; 7] = [8, 16, 32, 64, 128, 256, 512];
+const HASH_PARTITION_COUNTS: [usize; 4] = [4, 8, 32, 128];
+const HASH_INPUT_PARTITIONS: usize = 4;
+const HASH_BATCHES_PER_PARTITION: usize = 32;
 const SEED: u64 = 42;
+
+fn create_hash_partitions() -> (SchemaRef, Vec<Vec<RecordBatch>>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8View, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..BATCH_SIZE as i64)) as ArrayRef,
+            Arc::new(StringViewArray::from_iter_values(
+                (0..BATCH_SIZE).map(|i| format!("payload-{i:016}")),
+            )) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let partitions = (0..HASH_INPUT_PARTITIONS)
+        .map(|_| vec![batch.clone(); HASH_BATCHES_PER_PARTITION])
+        .collect();
+    (schema, partitions)
+}
+
+fn hash_repartition_plan(
+    schema: &SchemaRef,
+    partitions: &[Vec<RecordBatch>],
+    output_partitions: usize,
+) -> Arc<dyn ExecutionPlan> {
+    let input =
+        TestMemoryExec::try_new_exec(partitions, Arc::clone(schema), None).unwrap();
+    Arc::new(
+        RepartitionExec::try_new(
+            input,
+            Partitioning::Hash(vec![col("key", schema).unwrap()], output_partitions),
+        )
+        .unwrap(),
+    )
+}
+
+fn bench_hash_repartition_utf8_view(c: &mut Criterion) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let context = Arc::new(TaskContext::default());
+    let (schema, partitions) = create_hash_partitions();
+    let mut group = c.benchmark_group("hash_repartition_utf8_view");
+    group.throughput(Throughput::Elements(
+        (BATCH_SIZE * HASH_BATCHES_PER_PARTITION * HASH_INPUT_PARTITIONS) as u64,
+    ));
+
+    for output_partitions in HASH_PARTITION_COUNTS {
+        group.bench_with_input(
+            BenchmarkId::new("partitions", output_partitions),
+            &output_partitions,
+            |b, &output_partitions| {
+                b.iter_batched(
+                    || hash_repartition_plan(&schema, &partitions, output_partitions),
+                    |plan| {
+                        black_box(
+                            runtime
+                                .block_on(collect_partitioned(plan, Arc::clone(&context)))
+                                .unwrap(),
+                        );
+                    },
+                    BatchSize::LargeInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
 
 fn create_i64_uniform_batch(schema: &SchemaRef, max_val: i64) -> RecordBatch {
     let mut rng = StdRng::seed_from_u64(SEED);
@@ -402,6 +481,7 @@ fn bench_range_partitioner_construction(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    bench_hash_repartition_utf8_view,
     bench_range_repartition_i64_uniform,
     bench_range_repartition_i64_sequential,
     bench_range_repartition_utf8_uniform,
