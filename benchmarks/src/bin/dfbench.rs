@@ -4,7 +4,8 @@
 
 //! Benchmarks that `benchmark_runner` cannot express as SQL.
 //!
-//! `dict` and `sort-pushdown` remain until their SQL ports land.
+//! `bench.sh` runs `sort-pushdown --sorted` for the `sort_pushdown_inexact`
+//! suite. That is the only remaining user of this binary.
 use datafusion::error::Result;
 use datafusion_benchmarks::sort_pushdown;
 
@@ -20,8 +21,6 @@ static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use datafusion_benchmarks::dict;
-
 #[derive(Debug, Parser)]
 #[command(about = "benchmark command")]
 struct Cli {
@@ -31,7 +30,6 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Options {
-    Dict(dict::RunOpt),
     SortPushdown(sort_pushdown::RunOpt),
 }
 
@@ -43,7 +41,6 @@ pub async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Options::Dict(opt) => opt.run().await,
         Options::SortPushdown(opt) => opt.run().await,
     }
 }
