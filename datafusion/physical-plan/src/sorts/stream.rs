@@ -1102,4 +1102,44 @@ mod tests {
         assert_eq!(harness.reserved(), expected_remaining);
         Ok(())
     }
+
+    /// A column key is part of its batch, which the merge reserves, so its cursor
+    /// reserves nothing. A computed key is a new array, which its cursor reserves.
+    #[test]
+    fn field_cursor_reserves_only_computed_keys() -> Result<()> {
+        use arrow::array::PrimitiveArray;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..1024))],
+        )?;
+        let column = col("a", &schema)?;
+        let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&column),
+            Operator::Plus,
+            lit(1i32),
+        ));
+        for (expr, expected) in [(column, 0), (computed, 1024 * size_of::<i32>())] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let reservation = MemoryConsumer::new("cursor").register(&pool);
+            let stream =
+                MemoryStream::try_new(vec![batch.clone()], Arc::clone(&schema), None)?;
+            let mut cursors = FieldCursorStream::<PrimitiveArray<Int32Type>>::new(
+                PhysicalSortExpr::new_default(Arc::clone(&expr)),
+                vec![Box::pin(stream)],
+                reservation,
+            );
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let Poll::Ready(Some(polled)) = cursors.poll_next(&mut cx, 0) else {
+                panic!("expected a cursor");
+            };
+            let (_cursor, _batch) = polled?;
+            assert_eq!(pool.reserved(), expected, "sort key {expr}");
+        }
+        Ok(())
+    }
 }
