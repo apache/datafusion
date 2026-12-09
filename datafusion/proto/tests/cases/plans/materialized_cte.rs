@@ -7,8 +7,9 @@
 
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::materialized_cte::{
-    MaterializedCteExec, MaterializedCteScanExec,
+    MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
 };
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, collect, displayable,
@@ -175,6 +176,33 @@ async fn materialized_cte_scan_without_its_cte_fails_at_execution() -> Result<()
         err.strip_backtrace(),
         "Execution error: The materialized CTE c has a MaterializedCteScanExec but no MaterializedCteExec in this plan. The body and the scans of a materialized CTE must be in one plan and run in one process"
     );
+    Ok(())
+}
+
+/// The decoder binds a scan before it can see the body, so a scan whose
+/// schema does not match the body fails when it is executed.
+#[tokio::test]
+async fn materialized_cte_scan_with_wrong_schema_fails_at_execution() -> Result<()> {
+    let body_schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int64, true)]));
+    let scan_schema =
+        Arc::new(Schema::new(vec![Field::new("r", DataType::Float64, true)]));
+    let body = Arc::new(EmptyExec::new(body_schema));
+    let scan = Arc::new(MaterializedCteScanExec::new(7, "c", scan_schema, 1));
+    let plan = Arc::new(MaterializedCteExec::new(
+        body,
+        scan,
+        Arc::new(MaterializedCteBuffer::new(7, "c")),
+    ));
+    let bytes = physical_plan_to_bytes(plan)?;
+
+    let ctx = SessionContext::new();
+    let decoded = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref())?;
+    let err = collect(decoded, ctx.task_ctx()).await.unwrap_err();
+    // The `backtrace` feature also strips the "file a bug report" suffix of
+    // internal errors, so compare only the message.
+    let err = err.strip_backtrace();
+    let expected = "Internal error: MaterializedCteScanExec c reads the columns [0] as Field { \"r\": nullable Float64 }, but the CTE has the schema Field { \"r\": nullable Int64 }";
+    assert!(err.starts_with(expected), "{err}");
     Ok(())
 }
 

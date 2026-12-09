@@ -302,6 +302,10 @@ impl MaterializedCteBuffer {
         *self.body.lock() = Some(body);
     }
 
+    fn body_schema(&self) -> Option<SchemaRef> {
+        self.body.lock().as_ref().map(|body| body.schema())
+    }
+
     fn reset(&self) {
         *self.output.lock() = Arc::default();
     }
@@ -1022,6 +1026,11 @@ impl ExecutionPlan for MaterializedCteScanExec {
                 self.name
             );
         };
+        // A decoded scan can be bound before its body is decoded, so the
+        // decoder cannot check the schema. The planner checks it when it binds.
+        if let Some(body) = buffer.body_schema() {
+            self.check_body_schema(&body)?;
+        }
         let mut output = buffer.materialize(context)?;
         let output_partitions = self.cache.partitioning.partition_count();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
