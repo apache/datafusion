@@ -53,7 +53,8 @@ impl ReferencedBuffers {
         &self.kept
     }
 
-    /// Whether `array`, the array scanned, already lists exactly these buffers.
+    /// Whether `array`, the array scanned, already references every entry it
+    /// lists and lists no buffer twice, so [`Self::apply`] would change nothing.
     pub(crate) fn is_unchanged<T: ByteViewType>(
         &self,
         array: &GenericByteViewArray<T>,
@@ -99,8 +100,9 @@ impl ReferencedBuffers {
         // SAFETY: every non-null, non-inline view keeps its offset and length
         // and points at an entry of `buffers` that holds the same bytes as the
         // entry it pointed at in `array` (same pointer and length); inline
-        // views are unchanged and null views are inline empty views. The null
-        // buffer is the array's own, of the same length as the views.
+        // views are unchanged, and null views are either unchanged inline views
+        // or zeroed (inline empty views). The null buffer is the array's own,
+        // of the same length as the views.
         unsafe {
             GenericByteViewArray::new_unchecked(views, buffers, array.nulls().cloned())
         }
