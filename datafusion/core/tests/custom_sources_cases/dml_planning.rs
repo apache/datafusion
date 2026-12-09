@@ -1480,9 +1480,97 @@ async fn test_delete_rejects_unresolved_or_ambiguous_dml_binding() -> Result<()>
         .await
         .expect_err("ambiguous binding must be rejected");
     assert!(provider.captured_filters().is_none());
-    assert!(
-        err.to_string().contains("Ambiguous column reference"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("Ambiguous reference"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rejects_aliased_limit_before_provider() -> Result<()> {
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .limit(0, Some(1))?
+        .alias("s")?
+        .filter(col("s.id").gt(lit(0)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await
+        .expect_err("aliased LIMIT must be rejected before calling delete_from");
+    assert!(provider.captured_filters().is_none());
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_prefers_exact_qualifier_in_both_orders() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )?;
+    let ctx = SessionContext::new();
+
+    for (first_public, filter_col, expected_remaining) in [
+        // Projection(public.t.id = t.id - 1, t.id = t.id)
+        (true, col("public.t.id"), vec![1]),
+        (true, col("t.id"), vec![2]),
+        // Projection(t.id = t.id, public.t.id = t.id - 1)
+        (false, col("public.t.id"), vec![1]),
+        (false, col("t.id"), vec![2]),
+    ] {
+        let mem_table = Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![batch.clone()]],
+        )?);
+        let target = provider_as_source(mem_table.clone());
+        let proj_exprs = if first_public {
+            vec![
+                (col("t.id") - lit(1)).alias_qualified(Some("public.t"), "id"),
+                col("t.id").alias_qualified(Some("t"), "id"),
+            ]
+        } else {
+            vec![
+                col("t.id").alias_qualified(Some("t"), "id"),
+                (col("t.id") - lit(1)).alias_qualified(Some("public.t"), "id"),
+            ]
+        };
+        let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+            .project(proj_exprs)?
+            .filter(filter_col.eq(lit(1)))?
+            .build()?;
+        let plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            target,
+            WriteOp::Delete,
+            Arc::new(input),
+        ));
+        let exec = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&plan, &ctx.state())
+            .await?;
+        datafusion_physical_plan::collect(exec, ctx.task_ctx()).await?;
+
+        let remaining = ctx.read_table(mem_table)?.collect().await?;
+        let remaining_ids: Vec<i32> = remaining
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(remaining_ids, expected_remaining);
+    }
     Ok(())
 }

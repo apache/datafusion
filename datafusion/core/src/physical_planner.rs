@@ -2623,7 +2623,7 @@ fn collect_dml_target_refs(
     input.apply(|node| {
         if let LogicalPlan::SubqueryAlias(alias) = node
             // Check if this alias resolves to the target table through
-            // non-branching projections, filters, sorts, limits, or nested aliases
+            // non-branching projections, filters, sorts, repartitions, or nested aliases
             && resolves_to_target_scan(alias.input.as_ref(), target)
         {
             allowed_refs.push(alias.alias.clone());
@@ -2709,6 +2709,15 @@ fn classify_dml_input(
             }
             // Plans that pass every row of the target table through, or that
             // hold no row restriction of their own.
+            LogicalPlan::SubqueryAlias(alias)
+                if !resolves_to_target_scan(alias.input.as_ref(), target) =>
+            {
+                return not_impl_err!(
+                    "{op} on table '{target}' is not supported: alias '{}' wraps a \
+                     derived or limited input whose restrictions cannot reach the table provider",
+                    alias.alias
+                );
+            }
             LogicalPlan::TableScan(_)
             | LogicalPlan::Projection(_)
             | LogicalPlan::SubqueryAlias(_)
@@ -2977,23 +2986,52 @@ fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, E
 }
 
 fn resolve_column_index(schema: &DFSchema, col: &Column) -> Result<usize> {
-    let mut matches = (0..schema.fields().len()).filter(|&idx| {
-        let (field_q, field) = schema.qualified_field(idx);
-        field.name() == &col.name
-            && match (col.relation.as_ref(), field_q) {
-                (Some(q), Some(fq)) => q.resolved_eq(fq),
-                (Some(_), None) => false,
-                (None, _) => true,
-            }
+    let Some(q) = col.relation.as_ref() else {
+        // Delegate unqualified lookup (including unique-unqualified tie-breaking
+        // and ambiguity errors) to DFSchema itself.
+        let (matched_q, _) = schema.qualified_field_with_unqualified_name(&col.name)?;
+        return (0..schema.fields().len())
+            .find(|&idx| {
+                let (fq, field) = schema.qualified_field(idx);
+                field.name() == &col.name && fq == matched_q
+            })
+            .ok_or_else(|| {
+                datafusion_common::field_not_found::<TableReference>(
+                    None, &col.name, schema,
+                )
+            });
+    };
+
+    // For qualified columns, prefer exact qualifier matches over `resolved_eq`
+    // matches so schemas with overlapping qualifiers (e.g. `public.t.id` and
+    // `t.id`) resolve unambiguously in any projection order.
+    let mut exact = (0..schema.fields().len()).filter(|&idx| {
+        let (fq, field) = schema.qualified_field(idx);
+        field.name() == &col.name && fq == Some(q)
     });
-    match (matches.next(), matches.next()) {
+    match (exact.next(), exact.next()) {
+        (Some(idx), None) => return Ok(idx),
+        (Some(_), Some(_)) => {
+            return plan_err!(
+                "Ambiguous column reference '{}' in DML schema",
+                col.flat_name()
+            );
+        }
+        (None, _) => {}
+    }
+
+    let mut resolved = (0..schema.fields().len()).filter(|&idx| {
+        let (fq, field) = schema.qualified_field(idx);
+        field.name() == &col.name && fq.is_some_and(|fq| q.resolved_eq(fq))
+    });
+    match (resolved.next(), resolved.next()) {
         (Some(idx), None) => Ok(idx),
         (Some(_), Some(_)) => plan_err!(
             "Ambiguous column reference '{}' in DML schema",
             col.flat_name()
         ),
         (None, _) => Err(datafusion_common::field_not_found(
-            col.relation.clone(),
+            Some(q.clone()),
             &col.name,
             schema,
         )),
