@@ -1210,11 +1210,15 @@ example, to set and reset <code class="docutils literal notranslate"><span class
 <td><p>NULL</p></td>
 <td><p>Maximum memory limit for query execution. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or ‘0’ for 0. Example: ‘2G’ for 2 gigabytes.</p></td>
 </tr>
-<tr class="row-even"><td><p>datafusion.runtime.metadata_cache_limit</p></td>
+<tr class="row-even"><td><p>datafusion.runtime.memory_pool</p></td>
+<td><p>unbounded</p></td>
+<td><p>The name of the memory pool, such as ‘unbounded’ when there is no memory limit. SET accepts ‘greedy’ or ‘fair’ and requires a memory limit. ‘greedy’ grants memory first come, first served. ‘fair’ divides memory evenly between the operators that can spill.</p></td>
+</tr>
+<tr class="row-odd"><td><p>datafusion.runtime.metadata_cache_limit</p></td>
 <td><p>50M</p></td>
 <td><p>Maximum memory to use for file metadata cache such as Parquet metadata. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or ‘0’ for 0. Example: ‘2G’ for 2 gigabytes.</p></td>
 </tr>
-<tr class="row-odd"><td><p>datafusion.runtime.temp_directory</p></td>
+<tr class="row-even"><td><p>datafusion.runtime.temp_directory</p></td>
 <td><p>NULL</p></td>
 <td><p>The path to the temporary file directory.</p></td>
 </tr>
