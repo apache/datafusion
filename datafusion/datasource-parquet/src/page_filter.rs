@@ -22,7 +22,7 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
-use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningStatisticsSource};
+use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatisticsSource};
 
 use log::{debug, trace};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
