@@ -36,6 +36,7 @@ use arrow::array::{
     FixedSizeBinaryArray, Int8Array, Int32Array, RecordBatch, StringArray, UInt64Array,
     new_null_array,
 };
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
 use arrow::datatypes::{DataType, Field, Int8Type, Int32Type, Schema};
 use arrow_ord::sort::SortColumn;
@@ -5702,9 +5703,9 @@ async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
 }
 
 /// Long runs of buffered rows are copied as ranges. Here they come from two
-/// buffered batches, with a null-joined pair between them, into a key without
-/// nulls and columns with nulls: integers and strings, which are copied, and
-/// booleans, which are gathered.
+/// buffered batches, with a null-joined pair between them, into a key and
+/// strings without nulls and integers with nulls. Booleans with nulls are
+/// gathered.
 #[tokio::test]
 async fn join_left_copies_runs_of_several_batches() -> Result<()> {
     let left = build_table(
@@ -5715,7 +5716,7 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
     let right_schema = Arc::new(Schema::new(vec![
         Field::new("a2", DataType::Int32, false),
         Field::new("b2", DataType::Int32, true),
-        Field::new("c2", DataType::Utf8, true),
+        Field::new("c2", DataType::Utf8, false),
         Field::new("d2", DataType::Boolean, true),
     ]));
     // Key 1 has rows 0 to 39 of the first batch, and key 3 its rows 40 to 59
@@ -5729,8 +5730,8 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
                 Arc::new(Int32Array::from_iter(
                     rows.clone().map(|i| (i % 5 != 4).then_some(i)),
                 )),
-                Arc::new(StringArray::from_iter(
-                    rows.clone().map(|i| (i % 7 != 6).then(|| format!("r{i}"))),
+                Arc::new(StringArray::from_iter_values(
+                    rows.clone().map(|i| format!("r{i}")),
                 )),
                 Arc::new(BooleanArray::from_iter(
                     rows.map(|i| (i % 11 != 10).then_some(i % 3 == 0)),
@@ -5756,6 +5757,45 @@ async fn join_left_copies_runs_of_several_batches() -> Result<()> {
         ])?;
         assert_eq!(output.column(3 + column), &expected, "column {column}");
     }
+    Ok(())
+}
+
+/// Buffered byte values with nulls are gathered with `take` even in long runs,
+/// since a null value can still span bytes (e.g. after `nullif`), which `take`
+/// skips and copying the run's byte range would repeat for every streamed row.
+#[tokio::test]
+async fn join_skips_bytes_behind_null_buffered_values() -> Result<()> {
+    use arrow::array::Array;
+    let left = build_table(
+        ("a1", &vec![1; 512]),
+        ("b1", &vec![0; 512]),
+        ("c1", &vec![0; 512]),
+    );
+    // 15 empty values, then a null that spans 1 KiB
+    let mut offsets = vec![0; 17];
+    offsets[16] = 1024;
+    let payload = BinaryArray::try_new(
+        OffsetBuffer::new(offsets.into()),
+        vec![0u8; 1024].into(),
+        Some(NullBuffer::from_iter((0..16).map(|i| i < 15))),
+    )?;
+    let right = build_table_from_batches(vec![build_batch_two_cols(
+        ("a2", Arc::new(Int32Array::from(vec![1; 16]))),
+        ("b2", Arc::new(payload)),
+    )?]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Inner).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let payload = output
+        .column(4)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!((payload.len(), payload.null_count()), (8192, 512));
+    assert!(payload.value_data().is_empty());
     Ok(())
 }
 

@@ -501,9 +501,9 @@ impl BufferedRows<'_> {
                 nulls,
                 num_rows,
             } => {
-                // Columns of the types without a copy are gathered, from rows
-                // built once for all of them. For dictionaries `interleave` also
-                // merges what copying would concatenate.
+                // Columns that are not copied are gathered, from rows built once
+                // for all of them. For dictionaries `interleave` also merges what
+                // copying would concatenate.
                 let mut gathered = None;
                 return columns
                     .iter()
@@ -558,8 +558,8 @@ impl BufferedRows<'_> {
 }
 
 /// Copies `ranges` of the `column` of `batches` into one array of `num_rows`,
-/// or returns `None` unless the column holds primitive or byte values. `nulls`
-/// tells whether a range has no source.
+/// or returns `None` unless the column holds primitive values or bytes without
+/// nulls. `nulls` tells whether a range has no source.
 fn copy_ranges(
     batches: &[&RecordBatch],
     column: usize,
@@ -569,20 +569,18 @@ fn copy_ranges(
 ) -> Result<Option<ArrayRef>> {
     let arrays: Vec<&ArrayRef> = batches.iter().map(|b| b.column(column)).collect();
     let array = arrays[0];
-    Ok(Some(downcast_primitive_array!(
-        array => copy_primitive_ranges(array, &arrays, ranges, nulls, num_rows),
-        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(&arrays, ranges, nulls, num_rows)?,
+    downcast_primitive_array!(
+        array => Ok(Some(copy_primitive_ranges(array, &arrays, ranges, nulls, num_rows))),
+        DataType::Utf8 => copy_byte_ranges::<Utf8Type>(&arrays, ranges, nulls, num_rows),
         DataType::LargeUtf8 => {
-            copy_byte_ranges::<LargeUtf8Type>(&arrays, ranges, nulls, num_rows)?
+            copy_byte_ranges::<LargeUtf8Type>(&arrays, ranges, nulls, num_rows)
         }
-        DataType::Binary => {
-            copy_byte_ranges::<BinaryType>(&arrays, ranges, nulls, num_rows)?
-        }
+        DataType::Binary => copy_byte_ranges::<BinaryType>(&arrays, ranges, nulls, num_rows),
         DataType::LargeBinary => {
-            copy_byte_ranges::<LargeBinaryType>(&arrays, ranges, nulls, num_rows)?
+            copy_byte_ranges::<LargeBinaryType>(&arrays, ranges, nulls, num_rows)
         }
-        _ => return Ok(None),
-    )))
+        _ => Ok(None),
+    )
 }
 
 /// [`copy_ranges`] for the primitive `arrays`, of which `first` is the first.
@@ -613,13 +611,17 @@ fn copy_primitive_ranges<T: ArrowPrimitiveType>(
 }
 
 /// [`copy_ranges`] for the byte `arrays`, which copies whole values and rebases
-/// their offsets.
+/// their offsets, or returns `None` if one has nulls: a null value can still
+/// span bytes (e.g. after `nullif`), which `take` skips but copying would repeat.
 fn copy_byte_ranges<T: ByteArrayType>(
     arrays: &[&ArrayRef],
     ranges: &[BufferedRange],
     nulls: bool,
     num_rows: usize,
-) -> Result<ArrayRef> {
+) -> Result<Option<ArrayRef>> {
+    if arrays.iter().any(|a| a.null_count() > 0) {
+        return Ok(None);
+    }
     let arrays: Vec<&GenericByteArray<T>> =
         arrays.iter().map(|a| a.as_bytes::<T>()).collect();
     // The source array of a range and the offsets of its values
@@ -664,9 +666,9 @@ fn copy_byte_ranges<T: ByteArrayType>(
     // value, up to `num_bytes`, which fits the offset type. The values are whole
     // values of arrays of the same type, so they are valid (e.g. UTF-8).
     let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
-    Ok(Arc::new(unsafe {
+    Ok(Some(Arc::new(unsafe {
         GenericByteArray::<T>::new_unchecked(offsets, values.into(), nulls)
-    }))
+    })))
 }
 
 /// The validity of the rows of `ranges` from sources with the validity
