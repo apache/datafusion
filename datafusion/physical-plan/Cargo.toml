@@ -46,6 +46,7 @@ name = "datafusion_physical_plan"
 
 [dependencies]
 arrow = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 # Spill IPC writes require lz4 and zstd codec support. Keep these features in
 # sync with the SpillCompression variants in datafusion-common so codec
