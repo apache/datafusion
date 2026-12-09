@@ -1673,12 +1673,14 @@ mod tests {
 
     use super::*;
     use crate::collect;
+    use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
+    use crate::test::exec::MockExec;
     use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field};
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_common::utils::memory::get_record_batch_memory_size;
-    use datafusion_common::{ScalarValue, assert_contains};
+    use datafusion_common::{ScalarValue, assert_contains, exec_err};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::ColumnarValue;
@@ -2352,12 +2354,9 @@ mod tests {
         Ok(())
     }
 
-    /// Joins 16 left rows against 16 separately allocated right batches of 256
-    /// rows each, with each left row matching in a different right batch.
-    /// The left rows are in `left_partitions` partitions.
-    fn streaming_memory_exec(
-        left_partitions: usize,
-    ) -> Result<(Arc<AsOfJoinExec>, Vec<RecordBatch>)> {
+    /// 16 left rows and 16 separately allocated right batches of 256 rows each.
+    /// Left row `i` matches row `match_row` of right batch `i`.
+    fn sparse_inputs(match_row: i64) -> Result<(RecordBatch, Vec<RecordBatch>)> {
         let left_schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Utf8, false),
             Field::new("ts", DataType::Int64, false),
@@ -2366,13 +2365,9 @@ mod tests {
         let left_batch = make_batch(
             &left_schema,
             vec![Some("A"); 16],
-            (0..16).map(|row| Some(row * 256 + 100)).collect(),
+            (0..16).map(|row| Some(row * 256 + match_row)).collect(),
             (0..16).collect(),
         )?;
-        let mut left_batches = vec![vec![]; left_partitions];
-        left_batches[0].push(left_batch);
-        let left =
-            TestMemoryExec::try_new_exec(&left_batches, Arc::clone(&left_schema), None)?;
 
         let right_schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Utf8, false),
@@ -2390,13 +2385,16 @@ mod tests {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let right = TestMemoryExec::try_new_exec(
-            std::slice::from_ref(&right_batches),
-            Arc::clone(&right_schema),
-            None,
-        )?;
+        Ok((left_batch, right_batches))
+    }
 
-        let exec = Arc::new(AsOfJoinExec::try_new(
+    /// Joins the inputs from [`sparse_inputs`] and outputs the left `id` and
+    /// the matched right `value`.
+    fn sparse_join(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<AsOfJoinExec>> {
+        AsOfJoinExec::try_new(
             left,
             right,
             vec![(
@@ -2409,8 +2407,60 @@ mod tests {
                 Arc::new(PhysicalColumn::new("ts", 1)),
             ),
             Some(vec![2, 5]),
-        )?);
-        Ok((exec, right_batches))
+        )
+        .map(Arc::new)
+    }
+
+    /// The join from [`sparse_join`] over in-memory inputs, with the left rows
+    /// in `left_partitions` partitions.
+    fn streaming_memory_exec(
+        left_partitions: usize,
+    ) -> Result<(Arc<AsOfJoinExec>, Vec<RecordBatch>)> {
+        let (left_batch, right_batches) = sparse_inputs(100)?;
+        let left_schema = left_batch.schema();
+        let mut left_batches = vec![vec![]; left_partitions];
+        left_batches[0].push(left_batch);
+        let left = TestMemoryExec::try_new_exec(&left_batches, left_schema, None)?;
+        let right = TestMemoryExec::try_new_exec(
+            std::slice::from_ref(&right_batches),
+            right_batches[0].schema(),
+            None,
+        )?;
+        Ok((sparse_join(left, right)?, right_batches))
+    }
+
+    /// An input partition that returns `Pending` once before each batch.
+    #[derive(Debug)]
+    struct PendingPartition(Vec<RecordBatch>);
+
+    impl PartitionStream for PendingPartition {
+        fn schema(&self) -> &SchemaRef {
+            self.0[0].schema_ref()
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let batches = stream::iter(self.0.clone()).then(|batch| async move {
+                tokio::task::yield_now().await;
+                Ok(batch)
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(self.schema()),
+                batches,
+            ))
+        }
+    }
+
+    fn pending_exec(batches: Vec<RecordBatch>) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = batches[0].schema();
+        let partition: Arc<dyn PartitionStream> = Arc::new(PendingPartition(batches));
+        Ok(Arc::new(StreamingTableExec::try_new(
+            schema,
+            vec![partition],
+            None,
+            vec![],
+            false,
+            None,
+        )?))
     }
 
     // With one left partition the right input is streamed, so the join fits
@@ -2479,6 +2529,70 @@ mod tests {
 
         let err = collect(exec as _, context).await.unwrap_err();
         assert_contains!(err.to_string(), "AsOfJoinStream[0]");
+        Ok(())
+    }
+
+    // Both inputs return `Pending` before every batch. Each left row matches
+    // the last row of a right batch, so the join only knows it has its match
+    // after loading the next right batch, which first returns `Pending`. With
+    // a batch size of 4, the rows copied out at those loads also complete
+    // output batches that are returned from inside the join loop.
+    #[tokio::test]
+    async fn streaming_resumes_after_pending_inputs() -> Result<()> {
+        let (left_batch, right_batches) = sparse_inputs(255)?;
+        let exec = sparse_join(
+            pending_exec(vec![left_batch])?,
+            pending_exec(right_batches)?,
+        )?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(4)),
+        );
+
+        let batches = collect(exec as _, context).await?;
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            vec![4; 4]
+        );
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                let values = batch.column(1).as_any().downcast_ref::<Int32Array>();
+                values.unwrap().values().to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            (0..16).map(|row| row * 256 + 255).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_returns_right_input_error() -> Result<()> {
+        let (left_batch, right_batches) = sparse_inputs(100)?;
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![left_batch.clone()]],
+            left_batch.schema(),
+            None,
+        )?;
+        let right = MockExec::new(
+            vec![
+                Ok(right_batches[0].clone()),
+                exec_err!("right input failed"),
+            ],
+            right_batches[0].schema(),
+        )
+        .with_use_task(false);
+
+        let exec = sparse_join(left, Arc::new(right))?;
+        let err = collect(exec as _, Arc::new(TaskContext::default()))
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "right input failed");
         Ok(())
     }
 }
