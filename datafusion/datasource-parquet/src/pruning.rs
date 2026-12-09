@@ -20,7 +20,7 @@ use parquet::schema::types::SchemaDescriptor;
 /// statistic records the path of its leaf column. With the statistics of a
 /// file that has another column layout, the predicate does not prune.
 #[derive(Debug, Clone)]
-pub(crate) struct ParquetPruningPredicate {
+pub struct ParquetPruningPredicate {
     predicate: PruningPredicate<ParquetStatisticsKey>,
     /// The inverse of `predicate`, built on first use. `None` if no inverse
     /// can prove a full match.
@@ -33,8 +33,39 @@ impl ParquetPruningPredicate {
     ///
     /// `max_in_list_size` is the largest `IN (...)` list that the predicate
     /// prunes with, see
-    /// [`PruningPredicateBuilder::with_max_in_list_size`].
-    pub(crate) fn try_new(
+    /// [`PruningPredicateBuilder::with_max_in_list_size`]. The default is
+    /// [`MAX_IN_LIST_SIZE`](datafusion_pruning::MAX_IN_LIST_SIZE).
+    ///
+    /// Build the predicate one time for each file, and reuse it for each
+    /// row group of the file.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow::datatypes::{DataType, Field, Schema};
+    /// # use datafusion_datasource_parquet::ParquetPruningPredicate;
+    /// # use datafusion_physical_expr::expressions::{col, lit, BinaryExpr};
+    /// # use datafusion_expr::Operator;
+    /// # use datafusion_pruning::MAX_IN_LIST_SIZE;
+    /// # use parquet::arrow::ArrowSchemaConverter;
+    /// let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+    /// let parquet_schema = ArrowSchemaConverter::new().convert(&schema).unwrap();
+    /// // a > 5
+    /// let expr = Arc::new(BinaryExpr::new(
+    ///     col("a", &schema).unwrap(),
+    ///     Operator::Gt,
+    ///     lit(5),
+    /// ));
+    /// let predicate = ParquetPruningPredicate::try_new(
+    ///     expr,
+    ///     &schema,
+    ///     &parquet_schema,
+    ///     MAX_IN_LIST_SIZE,
+    /// )
+    /// .unwrap();
+    /// ```
+    pub fn try_new(
         expr: Arc<dyn PhysicalExpr>,
         arrow_schema: &SchemaRef,
         parquet_schema: &SchemaDescriptor,
@@ -85,5 +116,24 @@ impl ParquetPruningPredicate {
                     .flatten()
             })
             .as_ref()
+    }
+}
+
+#[cfg(test)]
+impl ParquetPruningPredicate {
+    /// Builds the predicate of `predicate` again, for the file with these
+    /// schemas.
+    pub(crate) fn bind(
+        predicate: &PruningPredicate,
+        arrow_schema: &arrow::datatypes::Schema,
+        parquet_schema: &SchemaDescriptor,
+    ) -> Self {
+        Self::try_new(
+            Arc::clone(predicate.orig_expr()),
+            &Arc::new(arrow_schema.clone()),
+            parquet_schema,
+            predicate.max_in_list_size(),
+        )
+        .unwrap()
     }
 }

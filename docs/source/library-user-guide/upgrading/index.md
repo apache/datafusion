@@ -219,6 +219,35 @@ scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.
 
+### `RowGroupAccessPlanFilter::prune_by_statistics` takes a `ParquetPruningPredicate`
+
+`RowGroupAccessPlanFilter::prune_by_statistics` and
+`RowGroupAccessPlanFilter::prune_by_statistics_with_metadata` take a
+`ParquetPruningPredicate` instead of a `PruningPredicate`, and no longer take
+the Arrow schema. A `ParquetPruningPredicate` is built for one Parquet file, so
+that it can prune with the statistics of struct fields. Before, each call
+built such a predicate again. Build it one time for each file, and reuse it
+for each call:
+
+```diff
+-filter.prune_by_statistics_with_metadata(&arrow_schema, &metadata, &predicate, &metrics);
++let predicate = ParquetPruningPredicate::try_new(
++    expr,
++    &arrow_schema,
++    metadata.file_metadata().schema_descr(),
++    max_in_list_size,
++)?;
++filter.prune_by_statistics_with_metadata(&metadata, &predicate, &metrics);
+```
+
+`prune_by_statistics` changes in the same way: remove the first argument
+(the Arrow schema). If you use the predicate with a file that has another
+column layout, the predicate does not prune that file.
+
+`PagePruningAccessPlanFilter::prune_plan_with_page_index` ignores its
+`arrow_schema` argument. The filter uses the Arrow schema that
+`PagePruningAccessPlanFilterBuilder::new` got.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which

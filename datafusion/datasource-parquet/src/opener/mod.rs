@@ -1332,8 +1332,7 @@ impl FiltersPreparedParquetOpen {
         // If there is a predicate that can be evaluated against the metadata
         if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
             if prepared.enable_row_group_stats_pruning {
-                row_groups.prune_by_leaf_statistics(
-                    &prepared.physical_file_schema,
+                row_groups.prune_by_statistics_with_metadata(
                     &file_metadata,
                     predicate,
                     &prepared.file_metrics,
