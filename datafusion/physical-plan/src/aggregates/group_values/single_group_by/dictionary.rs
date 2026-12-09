@@ -7,8 +7,8 @@ use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, DictionaryArray, Int64Array, PrimitiveArray, make_array,
-    new_empty_array,
+    Array, ArrayData, ArrayRef, AsArray, DictionaryArray, Int64Array, PrimitiveArray,
+    make_array, new_empty_array,
 };
 use arrow::compute::take;
 use arrow::datatypes::{
@@ -33,6 +33,47 @@ const SPARSE_CACHE_RATIO: usize = 4;
 // Arrow arrays are bounded by `isize::MAX`, leaving the high bit available to
 // tag unresolved row entries without allocating another row-sized buffer.
 const PENDING_VALUE_BIT: usize = 1 << (usize::BITS - 1);
+
+fn restore_data_type(data: ArrayData, data_type: &DataType) -> Result<ArrayData> {
+    let child_types = match data_type {
+        DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => vec![field.data_type()],
+        DataType::Struct(fields) => {
+            fields.iter().map(|field| field.data_type()).collect()
+        }
+        DataType::Union(fields, _) => {
+            fields.iter().map(|(_, field)| field.data_type()).collect()
+        }
+        DataType::Dictionary(_, value_type) => vec![value_type.as_ref()],
+        DataType::RunEndEncoded(run_ends, values) => {
+            vec![run_ends.data_type(), values.data_type()]
+        }
+        _ => vec![],
+    };
+    if data.child_data().len() != child_types.len() {
+        return exec_err!(
+            "Expected {} children for {data_type}, found {}",
+            child_types.len(),
+            data.child_data().len()
+        );
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .cloned()
+        .zip(child_types)
+        .map(|(child, data_type)| restore_data_type(child, data_type))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(data
+        .into_builder()
+        .data_type(data_type.clone())
+        .child_data(children)
+        .build()?)
+}
 
 enum ValueToGroup {
     Dense(Vec<usize>),
@@ -171,21 +212,17 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
         })
     }
 
-    fn build_output_dictionary(
+    fn build_output_dictionary<I>(
         &self,
         mut values: ArrayRef,
-        groups: &[Option<usize>],
-    ) -> Result<ArrayRef> {
-        if values.data_type() != &self.value_type {
-            let data = values
-                .to_data()
-                .into_builder()
-                .data_type(self.value_type.clone())
-                .build()?;
-            values = make_array(data);
-        }
+        groups: I,
+    ) -> Result<ArrayRef>
+    where
+        I: IntoIterator<Item = Option<usize>>,
+    {
+        values = make_array(restore_data_type(values.to_data(), &self.value_type)?);
         let keys: PrimitiveArray<K> = groups
-            .iter()
+            .into_iter()
             .map(|group| group.map(K::Native::usize_as))
             .collect();
         Ok(Arc::new(DictionaryArray::<K>::new(keys, values)))
@@ -307,20 +344,49 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
         }
 
         if !pending.is_empty() {
-            let value_nulls = values.logical_nulls();
-            let is_null_value = |value_index: usize| {
-                value_nulls
-                    .as_ref()
-                    .is_some_and(|nulls| nulls.is_null(value_index))
+            let referenced_indices: Int64Array = pending
+                .iter()
+                .filter_map(|pending| match pending {
+                    PendingValue::Value(value_index) => Some(*value_index as i64),
+                    PendingValue::NullKey => None,
+                })
+                .collect();
+            let referenced_values = match take(values.as_ref(), &referenced_indices, None)
+            {
+                Ok(values) => values,
+                Err(error) => {
+                    self.reset_pending(&pending);
+                    return Err(error.into());
+                }
             };
+            let referenced_nulls = referenced_values.logical_nulls();
+            let mut referenced_index = 0;
+            let pending_is_null = pending
+                .iter()
+                .map(|pending| match pending {
+                    PendingValue::Value(_) => {
+                        let is_null = referenced_nulls
+                            .as_ref()
+                            .is_some_and(|nulls| nulls.is_null(referenced_index));
+                        referenced_index += 1;
+                        is_null
+                    }
+                    PendingValue::NullKey => true,
+                })
+                .collect::<Vec<_>>();
+            let mut referenced_index = 0;
             let non_null_pending = pending
                 .iter()
                 .enumerate()
-                .filter_map(|(pending_index, pending)| match pending {
-                    PendingValue::Value(value_index) if !is_null_value(*value_index) => {
-                        Some((pending_index, *value_index))
+                .filter_map(|(pending_index, pending)| {
+                    if matches!(pending, PendingValue::Value(_)) {
+                        let value_index = referenced_index;
+                        referenced_index += 1;
+                        (!pending_is_null[pending_index])
+                            .then_some((pending_index, value_index))
+                    } else {
+                        None
                     }
-                    PendingValue::Value(_) | PendingValue::NullKey => None,
                 })
                 .collect::<Vec<_>>();
             let old_inner_len = self.values.len();
@@ -330,13 +396,14 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
                     .iter()
                     .map(|(_, value_index)| *value_index as i64)
                     .collect();
-                let pending_values = match take(values.as_ref(), &indices, None) {
-                    Ok(values) => values,
-                    Err(error) => {
-                        self.reset_pending(&pending);
-                        return Err(error.into());
-                    }
-                };
+                let pending_values =
+                    match take(referenced_values.as_ref(), &indices, None) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            self.reset_pending(&pending);
+                            return Err(error.into());
+                        }
+                    };
                 let mut inner_groups = Vec::with_capacity(non_null_pending.len());
                 if let Err(error) =
                     self.values.intern(&[pending_values], &mut inner_groups)
@@ -353,11 +420,8 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             }
 
             if self.null_group.is_none()
-                && let Some(first_null) = pending.iter().position(|pending| match pending
-                {
-                    PendingValue::NullKey => true,
-                    PendingValue::Value(value_index) => is_null_value(*value_index),
-                })
+                && let Some(first_null) =
+                    pending_is_null.iter().position(|is_null| *is_null)
             {
                 let new_groups_before_null = pending_inner_groups[..first_null]
                     .iter()
@@ -371,7 +435,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
 
             for (pending_index, pending) in pending.iter().enumerate() {
                 if let PendingValue::Value(value_index) = pending {
-                    let group = if is_null_value(*value_index) {
+                    let group = if pending_is_null[pending_index] {
                         self.null_group.expect("null value was resolved")
                     } else {
                         self.group_from_inner(
@@ -436,19 +500,18 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             output.pop().expect("one dictionary value column")
         };
         let mut next_value = 0;
-        let groups = (0..n)
-            .map(|group| {
-                if emitted_null == Some(group) {
-                    None
-                } else {
-                    let value = next_value;
-                    next_value += 1;
-                    Some(value)
-                }
-            })
-            .collect::<Vec<_>>();
+        let groups = (0..n).map(|group| {
+            if emitted_null == Some(group) {
+                None
+            } else {
+                let value = next_value;
+                next_value += 1;
+                Some(value)
+            }
+        });
+        let output = self.build_output_dictionary(values, groups)?;
         self.remove_groups(emit_to);
-        Ok(vec![self.build_output_dictionary(values, &groups)?])
+        Ok(vec![output])
     }
 
     fn values_preserving(
@@ -461,8 +524,8 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             let mut output = self.values.values_preserving(selection)?;
             debug_assert_eq!(output.len(), 1);
             let values = output.pop().expect("one dictionary value column");
-            let groups = (0..values.len()).map(Some).collect::<Vec<_>>();
-            return Ok(vec![self.build_output_dictionary(values, &groups)?]);
+            let groups = (0..values.len()).map(Some);
+            return Ok(vec![self.build_output_dictionary(values, groups)?]);
         }
 
         let mut inner_to_unique = HashMap::with_capacity(selection.len());
@@ -493,9 +556,7 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
             debug_assert_eq!(output.len(), 1);
             output.pop().expect("one dictionary value column")
         };
-        Ok(vec![
-            self.build_output_dictionary(values, &selected_groups)?,
-        ])
+        Ok(vec![self.build_output_dictionary(values, selected_groups)?])
     }
 
     fn supports_values_preserving(&self) -> bool {
@@ -825,6 +886,27 @@ mod tests {
     }
 
     #[test]
+    fn nullable_run_values_only_materialize_referenced_slots() {
+        let run_ends = Int32Array::from(vec![100_000_000]);
+        let run_values = StringArray::from(vec![None::<&str>]);
+        let values: ArrayRef =
+            Arc::new(RunArray::<Int32Type>::try_new(&run_ends, &run_values).unwrap());
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![99_999_999]),
+            values,
+        ));
+        let field = Field::new("group", dictionary.data_type().clone(), true);
+        let mut group_values = new_group_values(&field, &GroupClustering::None).unwrap();
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups).unwrap();
+
+        assert_eq!(groups, vec![0]);
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted[0].logical_null_count(), 1);
+    }
+
+    #[test]
     fn outer_null_key_with_non_nullable_union_child() {
         let union_fields = UnionFields::try_new(
             vec![5],
@@ -918,6 +1000,7 @@ mod tests {
         assert_eq!(groups, vec![0, 1]);
         let emitted = group_values.emit(EmitTo::All).unwrap();
         assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        emitted[0].to_data().validate_full().unwrap();
         assert_eq!(emitted[0].logical_null_count(), 1);
     }
 
