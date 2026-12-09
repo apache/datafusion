@@ -652,7 +652,10 @@ pub(super) fn lookup_first_match(
                 )?
                 .1
             }
-            None => probe_indices,
+            None => {
+                drop(build_indices);
+                probe_indices
+            }
         };
         for &row in probe_indices.values() {
             matched[row as usize] = true;

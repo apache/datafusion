@@ -8212,6 +8212,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn join_right_existence_reuses_index_buffers() -> Result<()> {
+        let left = build_table_i32(
+            ("a", &vec![1, 1]),
+            ("x", &vec![100, 200]),
+            ("y", &vec![200, 300]),
+        );
+        let map = Map::ArrayMap(ArrayMap::try_new(left.column(0), 1, 1)?);
+        let right = build_table_i32(("a", &vec![1]), ("b", &vec![0]), ("c", &vec![30]));
+
+        let mut probe_indices_buffer = Vec::with_capacity(16);
+        let mut build_indices_buffer = Vec::with_capacity(16);
+        let buffers = (probe_indices_buffer.as_ptr(), build_indices_buffer.as_ptr());
+        let (probe, _, _) = lookup_first_match(
+            &map,
+            &left,
+            &[Arc::clone(left.column(0))],
+            &right,
+            &[Arc::clone(right.column(0))],
+            NullEquality::NullEqualsNothing,
+            &[0],
+            None,
+            None,
+            JoinType::RightSemi,
+            16,
+            0,
+            &mut probe_indices_buffer,
+            &mut build_indices_buffer,
+        )?;
+        assert_eq!(probe, UInt32Array::from(vec![0]));
+        assert_eq!(
+            (probe_indices_buffer.as_ptr(), build_indices_buffer.as_ptr()),
+            buffers
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn join_with_duplicated_column_names() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
