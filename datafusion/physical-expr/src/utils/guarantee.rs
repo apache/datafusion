@@ -103,6 +103,10 @@ pub struct LiteralGuarantee<K = Column> {
     /// What the guarantee is about. This is a [`Column`], or the value that
     /// the `resolve` function of [`LiteralGuarantee::analyze_with`] returned
     /// for the expression.
+    //
+    // TODO: rename this field to `key`. The name `column` is from the time
+    // when a guarantee was always about a column. A rename breaks every user
+    // of the field, so it needs a release of its own.
     pub column: K,
     pub guarantee: Guarantee,
     pub literals: HashSet<ScalarValue>,
