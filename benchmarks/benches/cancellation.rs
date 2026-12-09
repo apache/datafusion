@@ -2,16 +2,33 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+//! Measures how long a query takes to stop after it is cancelled.
+//!
+//! Queries in DataFusion should stop executing "quickly" after they are
+//! cancelled (the output stream is dropped).
+//!
+//! The benchmark runs an anonymized real-world query over a synthetic,
+//! anonymized version of a real-world dataset. Each iteration starts the
+//! query, waits [`WAIT_TIME`], cancels it, and records the time from
+//! `token.cancel()` until the Tokio runtime is fully dropped. Criterion
+//! reports that latency, not the wall time of the iteration.
+//!
+//! The data lives in `$DATA_DIR/cancellation` (default `data/cancellation`,
+//! relative to the `benchmarks` crate). The benchmark generates it on the
+//! first run and reuses it afterwards.
+//!
+//! ```shell
+//! cargo bench --bench cancellation
+//! ```
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::util::{BenchmarkRun, CommonOpt};
-
 use arrow::array::Array;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use clap::Args;
+use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -32,117 +49,81 @@ use rand::prelude::*;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
-/// Test performance of cancelling queries
-///
-/// Queries in DataFusion should stop executing "quickly" after they are
-/// cancelled (the output stream is dropped).
-///
-/// The queries are executed on a synthetic dataset generated during
-/// the benchmark execution that is an anonymized version of a
-/// real-world data set.
-///
-/// The query is an anonymized version of a real-world query, and the
-/// test starts the query then cancels it and reports how long it takes
-/// for the runtime to fully exit.
-#[derive(Debug, Args, Clone)]
-#[command(verbatim_doc_comment)]
-pub struct RunOpt {
-    /// Common options
-    #[command(flatten)]
-    common: CommonOpt,
+#[cfg(feature = "snmalloc")]
+#[global_allocator]
+static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 
-    /// Path to folder where data will be generated
-    #[arg(required = true, short = 'p', long = "path")]
-    path: PathBuf,
+// `cargo clippy --all-features` enables both allocator features, so prefer
+// `snmalloc` in that case and fall back to `mimalloc` otherwise.
+#[cfg(all(not(feature = "snmalloc"), feature = "mimalloc"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-    /// Path to machine readable output file
-    #[arg(short = 'o', long = "output")]
-    output_path: Option<PathBuf>,
+const NUM_FILES: usize = 7;
+const NUM_ROWS_PER_FILE: usize = 5_000_000;
+/// How long the query runs before the benchmark cancels it.
+const WAIT_TIME: Duration = Duration::from_millis(100);
 
-    /// Number of files to generate
-    #[arg(long = "num-files", default_value = "7")]
-    num_files: usize,
+fn cancellation(c: &mut Criterion) {
+    datafusion_benchmarks::util::configure_allocator();
 
-    /// Number of rows per file to generate
-    #[arg(long = "num-rows-per-file", default_value = "5000000")]
-    num_rows_per_file: usize,
+    let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string());
+    let path = Path::new(&data_dir).join("cancellation");
 
-    /// How long to wait, in milliseconds, before attempting to cancel
-    #[arg(long = "wait-time", default_value = "100")]
-    wait_time: u64,
+    // An in-memory object store makes the benchmark depend on DataFusion
+    // yielding often enough, not on whether the file reads happen to yield.
+    let store = Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>;
+    Runtime::new()
+        .unwrap()
+        .block_on(async {
+            let files_on_disk =
+                find_or_generate_files(&path, NUM_FILES, NUM_ROWS_PER_FILE).await?;
+            println!("Loading data into in-memory object store");
+            load_data(Arc::clone(&store), &files_on_disk)
+                .await
+                .map_err(datafusion::error::DataFusionError::External)
+        })
+        .unwrap();
+
+    let mut group = c.benchmark_group("cancellation");
+    group.sampling_mode(SamplingMode::Flat);
+    group.bench_function("query", |b| {
+        b.iter_custom(|iters| {
+            (0..iters)
+                .map(|_| run_test(Arc::clone(&store)).unwrap())
+                .sum()
+        })
+    });
+    group.finish();
 }
 
-impl RunOpt {
-    pub async fn run(self) -> Result<()> {
-        let files_on_disk =
-            find_or_generate_files(&self.path, self.num_files, self.num_rows_per_file)
-                .await?;
-
-        // Using an in-memory object store is important for this benchmark to ensure `datafusion`
-        // is yielding often enough regardless of whether the file reading happens to be yielding.
-        let store =
-            Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>;
-        println!("Starting to load data into in-memory object store");
-        load_data(Arc::clone(&store), &files_on_disk).await?;
-        println!("Done loading data into in-memory object store");
-
-        let mut rundata = BenchmarkRun::new();
-        rundata.start_new_case("Cancellation");
-
-        let mut sampler = self.common.sampler();
-        while let Some(i) = sampler.next_iteration() {
-            let elapsed = run_test(self.wait_time, Arc::clone(&store))?;
-            sampler.record(elapsed);
-            let ms = elapsed.as_secs_f64() * 1000.0;
-            println!("Iteration {i} cancelled in {ms} ms");
-            rundata.write_iter(elapsed, 0);
-        }
-
-        rundata.maybe_write_json(self.output_path.as_ref())?;
-
-        Ok(())
-    }
-}
-
-fn run_test(wait_time: u64, store: Arc<dyn ObjectStore>) -> Result<Duration> {
+/// Starts the query on a fresh runtime, cancels it after [`WAIT_TIME`] and
+/// returns the time from cancellation until the runtime is dropped.
+fn run_test(store: Arc<dyn ObjectStore>) -> Result<Duration> {
     std::thread::spawn(move || {
         let token = CancellationToken::new();
         let captured_token = token.clone();
 
         let rt = Runtime::new()?;
         rt.spawn(async move {
-            println!("Starting spawned");
             loop {
                 let store = Arc::clone(&store);
                 tokio::select! {
                     biased;
                     _ = async move {
                         datafusion(store).await.unwrap();
-                    } => {
-                        println!("matched case doing work");
-                    },
-                    _ = captured_token.cancelled() => {
-                        println!("Received shutdown request");
-                        return;
-                    },
+                    } => {},
+                    _ = captured_token.cancelled() => return,
                 }
             }
         });
 
-        println!("in main, sleeping");
-        std::thread::sleep(Duration::from_millis(wait_time));
+        std::thread::sleep(WAIT_TIME);
 
         let start = Instant::now();
-
-        println!("cancelling thread");
         token.cancel();
-
         drop(rt);
-
-        let elapsed = start.elapsed();
-        println!("done dropping runtime in {elapsed:?}");
-
-        Ok(elapsed)
+        Ok(start.elapsed())
     })
     .join()
     .unwrap()
@@ -173,22 +154,17 @@ async fn datafusion(store: Arc<dyn ObjectStore>) -> Result<()> {
     )
     .await?;
 
-    println!("Creating logical plan...");
     let logical_plan = ctx.state().create_logical_plan(query).await?;
 
-    println!("Creating physical plan...");
     let physical_plan = Arc::new(CoalescePartitionsExec::new(
         ctx.state().create_physical_plan(&logical_plan).await?,
     ));
 
-    println!("Executing physical plan...");
     let partition = 0;
     let task_context = Arc::new(TaskContext::from(&ctx));
     let stream = physical_plan.execute(partition, task_context).unwrap();
 
-    println!("Getting results...");
-    let results: Vec<_> = stream.try_collect().await?;
-    println!("Got {} record batches", results.len());
+    let _results: Vec<_> = stream.try_collect().await?;
 
     Ok(())
 }
@@ -320,3 +296,17 @@ fn random_value(rng: &mut StdRng, column_type: &DataType) -> ScalarValue {
         other => unimplemented!("No random value generation implemented for {other:?}"),
     }
 }
+
+// Each iteration costs at least `WAIT_TIME` of wall time, but `iter_custom`
+// reports only the much shorter cancellation latency. Criterion sizes the
+// iteration count from the reported time, so flat sampling and the tiny warm-up and measurement
+// times keep it at about one iteration per sample.
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .sample_size(10)
+        .warm_up_time(Duration::from_millis(1))
+        .measurement_time(Duration::from_millis(1));
+    targets = cancellation
+}
+criterion_main!(benches);
