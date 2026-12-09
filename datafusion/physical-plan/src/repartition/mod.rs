@@ -190,23 +190,6 @@ enum PartitionedBatch {
 }
 
 impl PartitionedBatch {
-    /// Materializes an indexed selection and returns its index allocation for
-    /// reuse. An already materialized batch has no allocation to return.
-    fn materialize(self) -> Result<(RecordBatch, Option<Vec<u32>>)> {
-        match self {
-            Self::Batch(batch) => Ok((batch, None)),
-            Self::Indexed { batch, indices } => {
-                let indices = UInt32Array::from(indices);
-                let columns = take_arrays(batch.columns(), &indices, None)?;
-                let options =
-                    RecordBatchOptions::new().with_row_count(Some(indices.len()));
-                let batch =
-                    RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
-                Ok((batch, Some(Self::recycle_indices(indices)?)))
-            }
-        }
-    }
-
     /// Recovers the uniquely owned `Vec<u32>` backing an index array.
     ///
     /// This fails if the array no longer owns a complete, unshared allocation.
@@ -256,22 +239,20 @@ impl OutputChannel {
         batch: PartitionedBatch,
         out: &mut Vec<RecordBatch>,
     ) -> Result<Option<Vec<u32>>> {
-        match (&self.shared_coalescer, batch) {
-            (Some(shared), PartitionedBatch::Batch(batch)) => {
+        let shared = self.shared_coalescer.as_ref().ok_or_else(|| {
+            internal_datafusion_err!("Output channel has no shared coalescer")
+        })?;
+        match batch {
+            PartitionedBatch::Batch(batch) => {
                 shared.push_and_drain(batch, out)?;
                 Ok(None)
             }
-            (Some(shared), PartitionedBatch::Indexed { batch, indices }) => {
+            PartitionedBatch::Indexed { batch, indices } => {
                 let indices = UInt32Array::from(indices);
                 let result = shared.push_indices_and_drain(batch, &indices, out);
                 let indices = PartitionedBatch::recycle_indices(indices)?;
                 result?;
                 Ok(Some(indices))
-            }
-            (None, batch) => {
-                let (batch, indices) = batch.materialize()?;
-                out.push(batch);
-                Ok(indices)
             }
         }
     }
@@ -2613,6 +2594,9 @@ impl RepartitionExec {
         }
 
         // While there are still outputs to send to, keep pulling inputs
+        let shared_output = output_channels
+            .values()
+            .all(|output| output.shared_coalescer.is_some());
         let mut batches_until_yield = partitioner.num_partitions();
         let mut coalesced = Vec::new();
         while !output_channels.is_empty() {
@@ -2632,14 +2616,34 @@ impl RepartitionExec {
                 continue;
             }
 
+            let partitioned = if shared_output {
+                partitioner.partition_for_output(batch)?
+            } else {
+                partitioner
+                    .partition_iter(batch)?
+                    .map(|result| {
+                        result.map(|(partition, batch)| {
+                            (partition, PartitionedBatch::Batch(batch))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+
             let mut closed = vec![];
-            for (partition, batch) in partitioner.partition_for_output(batch)? {
+            for (partition, batch) in partitioned {
                 let timer = metrics.send_time(partition).timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
-                    if let Some(indices) =
+                    let recycled = if shared_output {
                         output_channel.coalesce(batch, &mut coalesced)?
-                    {
+                    } else {
+                        let PartitionedBatch::Batch(batch) = batch else {
+                            unreachable!("only shared outputs use indexed batches")
+                        };
+                        coalesced.push(batch);
+                        None
+                    };
+                    if let Some(indices) = recycled {
                         // The coalescer borrows the indices synchronously, so restore the
                         // values allocation before any channel send can yield.
                         partitioner.recycle_indices(partition, indices);
@@ -3304,6 +3308,21 @@ mod tests {
             .collect()
     }
 
+    fn partition_into_hashes(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(
+            vec![col("k", &batch.schema())?],
+            8,
+            metrics::Time::default(),
+        )?;
+        if unshared {
+            partitioner = partitioner.with_unshared_output(&batch.schema());
+        }
+        partitioner.partition_iter(batch.clone())?.collect()
+    }
+
     #[test]
     fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
         let batch = batch_with_shared_buffers(8192)?;
@@ -3325,6 +3344,28 @@ mod tests {
                 "column {column}: {output_size} vs input {input_size}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unshared_hash_output_charges_view_rows_once() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        let unshared = partition_into_hashes(&batch, true)?;
+        assert_eq!(unshared.len(), 8);
+        assert_eq!(unshared, partition_into_hashes(&batch, false)?);
+
+        let size = |batch: &RecordBatch| -> Result<usize> {
+            Ok(get_record_batch_memory_size(&batch.project(&[1])?))
+        };
+        let input_size = size(&batch)?;
+        let output_size = unshared
+            .iter()
+            .map(|(_, batch)| size(batch))
+            .sum::<Result<usize>>()?;
+        assert!(
+            output_size < input_size + input_size / 4,
+            "{output_size} vs input {input_size}"
+        );
         Ok(())
     }
 
