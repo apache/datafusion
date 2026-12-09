@@ -889,27 +889,14 @@ impl ExternalSorter {
             .acquire_owned()
             .await
             .map_err(|e| internal_datafusion_err!("Sort concurrency closed: {e}"))?;
-        let stream = SpawnedTask::spawn(async move {
+        SpawnedTask::spawn(async move {
             // Keep the permit until this job exits, even if its caller is cancelled.
             let _permit = permit;
             sort.await
         })
         .join_unwind()
         .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
-        Ok(Self::with_lookahead(stream))
-    }
-
-    /// [`Self::sort_run`] materializes all output and releases each batch's
-    /// reservation when that batch is pulled. Reading one batch ahead returns
-    /// extra spill workspace for the merge's current batch and cursor.
-    /// Each run can hold one prefetched batch whose reservation is already released.
-    fn with_lookahead(stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
-        let schema = stream.schema();
-        // Buffer the current batch and one ahead to return borrowed spill workspace
-        // before the merge processes the current batch.
-        let batches = stream.map(std::future::ready).buffered(2);
-        Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
     }
 
     /// Concatenates `batches` into fewer, larger runs, each bounded by
@@ -1119,16 +1106,25 @@ impl ExternalSorter {
                 .iter()
                 .map(get_record_batch_memory_size)
                 .sum();
+            // Keep the rest of the sorting reservation until the merge takes
+            // the first batch, which is when the merge's cursor reserves that
+            // batch's keys. The run then returns it to the pool just before
+            // the merge reserves the cursor.
+            let mut cursor_allowance =
+                reservation.size().saturating_sub(total_sorted_size);
             let mut workspace =
                 merge_pool.borrow(total_sorted_size.saturating_sub(reservation.size()));
             reservation
-                .try_resize(total_sorted_size - workspace.size())
+                .try_resize(total_sorted_size + cursor_allowance - workspace.size())
                 .map_err(Self::err_with_oom_context)?;
 
-            // Return borrowed workspace first so the merge's cursors can reuse
-            // it immediately. Both reservations also release on stream drop.
+            // Each batch stays reserved until its consumer takes it, which then
+            // reserves the batch itself. Return borrowed workspace first so the
+            // merge can reuse it immediately. Both reservations also release on
+            // stream drop.
             let batches = sorted_batches.into_iter().map(move |batch| {
-                let size = get_record_batch_memory_size(&batch);
+                let size = get_record_batch_memory_size(&batch)
+                    + std::mem::take(&mut cursor_allowance);
                 let borrowed = size.min(workspace.size());
                 workspace.shrink(borrowed);
                 reservation.shrink(size - borrowed);
