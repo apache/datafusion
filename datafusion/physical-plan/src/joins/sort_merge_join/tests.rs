@@ -9201,8 +9201,7 @@ async fn join_inner_selective_filter_materializes_kept_pairs_in_batches() -> Res
             DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
         )
         .build_arc()?;
-    for (batch_size, full_batches) in [(5, false), (32, true), (300, true), (8192, true)]
-    {
+    for batch_size in [5, 32, 300, 8192] {
         let config = SessionConfig::new().with_batch_size(batch_size);
         let task_ctx =
             Arc::new(TaskContext::default().with_session_config(config.clone()));
@@ -9238,7 +9237,15 @@ async fn join_inner_selective_filter_materializes_kept_pairs_in_batches() -> Res
         );
         for ctx in [&task_ctx, &spilling_ctx] {
             let output = common::collect(filtered.execute(0, Arc::clone(ctx))?).await?;
-            if full_batches {
+            assert_eq!(
+                arrow::compute::concat_batches(&filtered.schema(), &output)?,
+                expected,
+                "batch_size {batch_size}"
+            );
+            // Unlike the rows above, this depends on the output coalescer passing
+            // large batches on uncopied (see
+            // https://github.com/apache/datafusion/issues/25515).
+            if batch_size >= 32 {
                 let (last, others) = output.split_last().unwrap();
                 assert!(
                     others.iter().all(|b| b.num_rows() == batch_size)
@@ -9247,11 +9254,6 @@ async fn join_inner_selective_filter_materializes_kept_pairs_in_batches() -> Res
                     output.iter().map(|b| b.num_rows()).collect::<Vec<_>>()
                 );
             }
-            assert_eq!(
-                arrow::compute::concat_batches(&filtered.schema(), &output)?,
-                expected,
-                "batch_size {batch_size}"
-            );
         }
         assert!(filtered.metrics().unwrap().spill_count().unwrap() > 0);
     }
