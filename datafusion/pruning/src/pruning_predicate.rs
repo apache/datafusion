@@ -1014,6 +1014,28 @@ impl Default for RequiredColumns {
     }
 }
 
+impl RequiredColumns {
+    /// Returns Some(column) if this is a single column predicate.
+    ///
+    /// Returns None if this is a multi-column predicate.
+    ///
+    /// Examples:
+    /// * `a > 5 OR a < 10` returns `Some(a)`
+    /// * `a > 5 OR b < 10` returns `None`
+    /// * `true` returns None
+    #[deprecated(
+        since = "57.0.0",
+        note = "use `RequiredColumns::keys` and compare the keys instead"
+    )]
+    pub fn single_column(&self) -> Option<&phys_expr::Column> {
+        let (first, rest) = self.columns.split_first()?;
+        rest.iter()
+            .all(|statistic| statistic.expr.eq(&first.expr))
+            .then(|| first.expr.downcast_ref::<phys_expr::Column>())
+            .flatten()
+    }
+}
+
 /// One statistic that a [`PruningPredicate`] reads from the statistics source.
 #[derive(Debug, Clone)]
 pub(crate) struct RequiredStatistic<K> {
@@ -1033,26 +1055,6 @@ pub(crate) struct RequiredStatistic<K> {
 impl<K> RequiredColumns<K> {
     fn new() -> Self {
         Self { columns: vec![] }
-    }
-
-    /// Returns Some(column) if this is a single column predicate.
-    ///
-    /// Returns None if this is a multi-column predicate.
-    ///
-    /// Examples:
-    /// * `a > 5 OR a < 10` returns `Some(a)`
-    /// * `a > 5 OR b < 10` returns `None`
-    /// * `true` returns None
-    #[deprecated(
-        since = "57.0.0",
-        note = "use `RequiredColumns::keys` and compare the keys instead"
-    )]
-    pub fn single_column(&self) -> Option<&phys_expr::Column> {
-        let (first, rest) = self.columns.split_first()?;
-        rest.iter()
-            .all(|statistic| statistic.expr.eq(&first.expr))
-            .then(|| first.expr.downcast_ref::<phys_expr::Column>())
-            .flatten()
     }
 
     /// Returns the expression that each required statistic describes: a

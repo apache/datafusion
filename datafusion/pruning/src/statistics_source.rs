@@ -318,7 +318,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(deprecated)]
     fn resolved_expression_reads_its_own_statistics() {
         let expr = binary(sum(), Operator::Gt, lit(5));
         let predicate = sum_predicate(Arc::clone(&expr));
@@ -331,7 +330,6 @@ mod tests {
         let required = predicate.required_columns();
         assert!(required.exprs().all(|expr| expr == &sum()));
         assert_eq!(required.keys().collect::<Vec<_>>(), [&Sum; 3]);
-        assert!(required.single_column().is_none());
 
         // By default only columns have statistics, and `a + b` is not one.
         let predicate = column_predicate(expr);
