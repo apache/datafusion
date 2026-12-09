@@ -497,20 +497,27 @@ impl ExecutionPlan for AsOfJoinExec {
             None => self.column_indices.clone(),
         };
         let left_cursor = InputCursor::new(left_stream, left_keys, left_match);
-        if left_partitions == 1 {
-            let right_stream = self.right.execute(0, Arc::clone(&context))?;
-            let reservation = MemoryConsumer::new(format!("AsOfJoinStream[{partition}]"))
-                .register(context.memory_pool());
-            let peak_mem_used = MetricBuilder::new(&self.metrics)
-                .peak_memory_usage("peak_mem_used", partition);
-            return Ok(Box::pin(AsOfJoinStream::new(
-                output_schema,
+        let stream_schema = Arc::clone(&output_schema);
+        let make_stream = move |right_stream, input_memory| {
+            AsOfJoinStream::new(
+                stream_schema,
                 left_cursor,
                 InputCursor::new(right_stream, right_keys, right_match),
                 match_op,
                 column_indices,
                 batch_size,
                 metrics,
+                input_memory,
+            )
+        };
+        if left_partitions == 1 {
+            let right_stream = self.right.execute(0, Arc::clone(&context))?;
+            let reservation = MemoryConsumer::new(format!("AsOfJoinStream[{partition}]"))
+                .register(context.memory_pool());
+            let peak_mem_used = MetricBuilder::new(&self.metrics)
+                .peak_memory_usage("peak_mem_used", partition);
+            return Ok(Box::pin(make_stream(
+                right_stream,
                 InputMemory::Streamed {
                     reservation,
                     peak_mem_used,
@@ -529,22 +536,11 @@ impl ExecutionPlan for AsOfJoinExec {
                 build_mem_used,
             ))
         })?;
-        let stream_schema = Arc::clone(&output_schema);
         let stream = stream::once(async move {
             let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
             let right_stream = right_input.stream()?;
-            let stream = AsOfJoinStream::new(
-                Arc::clone(&stream_schema),
-                left_cursor,
-                InputCursor::new(right_stream, right_keys, right_match),
-                match_op,
-                column_indices,
-                batch_size,
-                metrics,
-                InputMemory::Broadcast(right_input),
-            );
             Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(Box::pin(
-                stream,
+                make_stream(right_stream, InputMemory::Broadcast(right_input)),
             ))
         })
         .try_flatten();
@@ -830,7 +826,6 @@ async fn collect_right_input(
 /// The row and its evaluated keys survive right batch changes and output
 /// flushes. It belongs to the join state rather than `InputCursor` because its
 /// validity also depends on the current left equality group.
-#[derive(Clone)]
 struct Candidate {
     /// Right batch containing the nearest eligible row.
     batch: Arc<RecordBatch>,
@@ -1168,34 +1163,31 @@ impl AsOfJoinStream {
         }
     }
 
-    /// Returns an output batch if copying out the pending rows filled one.
     fn on_right_batch_loaded(&mut self) -> Result<Option<RecordBatch>> {
         self.input_group_comparator = None;
         self.input_match_comparator = None;
+        if !matches!(self.input_memory, InputMemory::Streamed { .. }) {
+            return Ok(None);
+        }
         self.update_reservation()?;
         let candidate_batch = self.candidate.as_ref().map(|c| Arc::as_ptr(&c.batch));
-        if matches!(self.input_memory, InputMemory::Streamed { .. })
-            && self
-                .pending_right
-                .sources
-                .iter()
-                .any(|batch| Some(Arc::as_ptr(batch)) != candidate_batch)
+        if self
+            .pending_right
+            .sources
+            .iter()
+            .any(|batch| Some(Arc::as_ptr(batch)) != candidate_batch)
         {
             return self.flush();
         }
         Ok(None)
     }
 
-    /// Reserves what this stream holds on the right side: the right cursor's
-    /// batch, the candidate's batch, the batches pending rows point into, and
-    /// the rows waiting in `output`.
+    /// Reserves right-side memory currently held by this stream: the right
+    /// cursor's batch and evaluated keys, the candidate's batch and keys, any
+    /// batches referenced by `pending_right`, and buffered rows in `output`.
     ///
-    /// Left batches are not reserved. Every left row is output in order, so
-    /// pending rows only point into the last `batch_size` left rows.
-    ///
-    /// Call this after the right cursor loads a batch and after rows are copied
-    /// into `output`. Nothing else adds memory: the candidate and pending rows
-    /// only point into batches the right cursor has already loaded.
+    /// Left batches are not reserved because every left row is emitted in
+    /// order, bounding `pending_left` to at most `batch_size` rows.
     fn update_reservation(&mut self) -> Result<()> {
         let InputMemory::Streamed {
             reservation,
@@ -1400,7 +1392,7 @@ impl AsOfJoinStream {
             if self.left.match_is_null() || self.left.group_has_null() {
                 self.candidate = None;
                 self.candidate_group_comparator = None;
-                self.push_current_left(None)?;
+                self.push_current_left()?;
                 self.left.advance();
                 continue;
             }
@@ -1467,19 +1459,20 @@ impl AsOfJoinStream {
                 self.right.advance();
             }
 
-            self.push_current_left(self.candidate.clone())?;
+            self.push_current_left()?;
             self.left.advance();
         }
     }
 
-    fn push_current_left(&mut self, candidate: Option<Candidate>) -> Result<()> {
+    fn push_current_left(&mut self) -> Result<()> {
         let _timer = self.metrics.elapsed_compute().timer();
         let (left_batch, left_row) = self.left.batch_row()?;
         self.pending_left.push(left_batch, left_row);
         if self.projects_right {
-            match candidate {
+            match &self.candidate {
                 Some(candidate) => {
-                    self.pending_right.push(candidate.batch, candidate.row);
+                    self.pending_right
+                        .push(Arc::clone(&candidate.batch), candidate.row);
                 }
                 None => self.pending_right.push_null(),
             }
@@ -1487,8 +1480,6 @@ impl AsOfJoinStream {
         Ok(())
     }
 
-    /// Builds a batch from the pending rows and returns the next batch that is
-    /// ready for output, if any.
     fn flush(&mut self) -> Result<Option<RecordBatch>> {
         let batch = self.materialize_pending()?;
         let output = if let Some(output) = &mut self.output
