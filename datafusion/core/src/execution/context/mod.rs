@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Debug;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ use datafusion_execution::cache::cache_manager::{
 pub use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{
     DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerBuilder,
+};
+use datafusion_execution::memory_pool::{
+    FairSpillPool, MemoryLimit, MemoryPool, TrackConsumersPool,
 };
 use datafusion_execution::registry::SerializerRegistry;
 use datafusion_expr::HigherOrderUDF;
@@ -1245,7 +1249,31 @@ impl SessionContext {
         builder = match key {
             "memory_limit" => {
                 let memory_limit = Self::parse_capacity_limit(variable, value)?;
-                builder.with_memory_limit(memory_limit, 1.0)
+                if Self::uses_fair_spill_pool(state.runtime_env()) {
+                    builder.with_memory_pool(Self::fair_spill_pool(memory_limit))
+                } else {
+                    builder.with_memory_limit(memory_limit, 1.0)
+                }
+            }
+            "memory_pool" => {
+                let MemoryLimit::Finite(memory_limit) =
+                    state.runtime_env().memory_pool.memory_limit()
+                else {
+                    return plan_err!(
+                        "Cannot set '{variable}' without a memory limit. Set 'datafusion.runtime.memory_limit' first"
+                    );
+                };
+                match value.to_ascii_lowercase().as_str() {
+                    "fair" => {
+                        builder.with_memory_pool(Self::fair_spill_pool(memory_limit))
+                    }
+                    "greedy" => builder.with_memory_limit(memory_limit, 1.0),
+                    _ => {
+                        return plan_err!(
+                            "Invalid value '{value}' for '{variable}'. Expected 'greedy' or 'fair'"
+                        );
+                    }
+                }
             }
             "max_temp_directory_size" => {
                 let directory_size = Self::parse_capacity_limit(variable, value)?;
@@ -1297,6 +1325,13 @@ impl SessionContext {
             "memory_limit" => {
                 builder.memory_pool = None;
             }
+            "memory_pool" => {
+                if let MemoryLimit::Finite(memory_limit) =
+                    state.runtime_env().memory_pool.memory_limit()
+                {
+                    builder = builder.with_memory_limit(memory_limit, 1.0);
+                }
+            }
             "max_temp_directory_size" => {
                 builder =
                     builder.with_max_temp_directory_size(DEFAULT_MAX_TEMP_DIRECTORY_SIZE);
@@ -1331,6 +1366,19 @@ impl SessionContext {
             .build();
 
         Ok(())
+    }
+
+    /// The `datafusion.runtime.memory_pool = 'fair'` pool. It tracks the same
+    /// number of consumers as [`RuntimeEnvBuilder::with_memory_limit`].
+    fn fair_spill_pool(memory_limit: usize) -> Arc<dyn MemoryPool> {
+        Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(memory_limit),
+            NonZeroUsize::new(5).unwrap(),
+        ))
+    }
+
+    fn uses_fair_spill_pool(runtime_env: &RuntimeEnv) -> bool {
+        runtime_env.memory_pool.name() == "fair"
     }
 
     /// Parse memory limit from string to number of bytes
