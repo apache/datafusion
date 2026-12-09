@@ -289,6 +289,8 @@ pub fn collect_columns(expr: &Arc<dyn PhysicalExpr>) -> HashSet<Column> {
 /// This can be useful when attempting to map an expression onto a different schema.
 /// A column whose index already points at a field with its name is kept as is,
 /// so an expression that already matches `schema` is returned unchanged.
+/// If `schema` has duplicate names, such a column keeps its index. Any other
+/// column resolves to the first field with its name.
 ///
 /// # Errors
 ///
@@ -607,6 +609,25 @@ pub(crate) mod tests {
         let err =
             reassign_expr_columns(Arc::new(Column::new("typo", 0)), &schema).unwrap_err();
         assert!(err.to_string().contains("typo"), "{err}");
+    }
+
+    /// With a duplicated name, a column whose index already names a matching
+    /// field keeps that index. `index_of` would return the first match and
+    /// silently switch the expression to a different column.
+    #[test]
+    fn test_reassign_expr_columns_duplicate_names() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let second: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 1));
+        let actual = reassign_expr_columns(Arc::clone(&second), &schema).unwrap();
+        assert!(Arc::ptr_eq(&actual, &second));
+
+        // An index that does not name a matching field resolves to the first match.
+        let out_of_range: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 5));
+        let actual = reassign_expr_columns(out_of_range, &schema).unwrap();
+        assert_eq!(actual.downcast_ref::<Column>(), Some(&Column::new("a", 0)));
     }
 
     #[test]
