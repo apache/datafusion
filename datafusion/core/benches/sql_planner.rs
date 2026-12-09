@@ -29,7 +29,7 @@ const BENCHMARKS_PATH_1: &str = "../../benchmarks/";
 const BENCHMARKS_PATH_2: &str = "./benchmarks/";
 const CLICKBENCH_DATA_PATH: &str = "data/hits_partitioned/";
 
-/// Create a logical plan from the specified sql (parse + analyze only, NO optimization)
+/// Create a logical plan from the specified sql (parse + SQL planning only, NO analysis or optimization)
 fn logical_plan(ctx: &SessionContext, rt: &Runtime, sql: &str) {
     black_box(rt.block_on(ctx.sql(sql)).unwrap());
 }
@@ -739,13 +739,13 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // ==========================================================================
-    // Optimizer-focused benchmarks
-    // These benchmarks are designed to stress the logical optimizer with
-    // varying plan sizes, expression counts, and node type distributions.
+    // Logical planning benchmarks (parse + SQL-to-logical-plan only)
+    // These stress SQL planning across varying plan sizes, expression counts,
+    // and query shapes; see the `optimizer_*` section below for logical
+    // optimizer benchmarks.
     // ==========================================================================
 
     // --- Deep join trees (many plan nodes, few expressions) ---
-    // Tests optimizer traversal cost as plan node count grows.
     // Each join adds ~3 nodes (Join, TableScan, CrossJoin/Filter).
 
     // Register additional tables for join benchmarks
@@ -810,8 +810,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // --- Wide expressions (few plan nodes, many expressions) ---
-    // Tests expression processing overhead in optimizer rules like
-    // SimplifyExpressions, CommonSubexprEliminate, OptimizeProjections.
 
     // Many WHERE clauses (filter expressions)
     {
@@ -861,8 +859,47 @@ fn criterion_benchmark(c: &mut Criterion) {
         });
     }
 
+    // Nested SELECT statements that each name every column of the one below.
+    // `{depth}_levels` counts the wrappers around the base query over `t700`,
+    // so `8_levels` plans nine SELECT statements.
+    {
+        let named_columns = |qualifier: &str, width: usize| {
+            (0..width)
+                .map(|i| format!("{qualifier}.c{i} AS c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nested_query = |depth: usize, projection: &dyn Fn(&str) -> String| {
+            let mut query = format!("SELECT {} FROM t700", projection("t700"));
+            for level in 0..depth {
+                query = format!(
+                    "SELECT {} FROM ({query}) l{level}",
+                    projection(&format!("l{level}"))
+                );
+            }
+            query
+        };
+        for (width, depth) in [(100, 1), (100, 8), (700, 1), (700, 8)] {
+            let query = nested_query(depth, &|qualifier| named_columns(qualifier, width));
+            c.bench_function(
+                &format!("logical_nested_select_{width}_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+        // Controls for the cases above: the same nesting through qualified
+        // wildcards, whose projections need no USING-column lookup (#26313).
+        // Compare each case with itself across revisions, not with the named
+        // cases, which also differ in parsing and other planning costs.
+        for depth in [1, 8] {
+            let query = nested_query(depth, &|qualifier| format!("{qualifier}.*"));
+            c.bench_function(
+                &format!("logical_nested_qualified_wildcard_700_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+    }
+
     // --- Mixed: deep plan + wide expressions ---
-    // This is the worst case for optimizer: many nodes AND many expressions.
 
     c.bench_function("logical_join_4_with_agg_and_filter", |b| {
         b.iter(|| {
@@ -907,8 +944,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- Subqueries (trigger decorrelation rules) ---
-    // Tests rules like DecorrelatePredicateSubquery, ScalarSubqueryToJoin.
+    // --- Subqueries ---
 
     c.bench_function("logical_correlated_subquery_exists", |b| {
         b.iter(|| {
@@ -956,7 +992,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- UNION queries (test OptimizeUnions, PropagateEmptyRelation) ---
+    // --- UNION queries ---
 
     c.bench_function("logical_union_4_branches", |b| {
         b.iter(|| {
@@ -988,7 +1024,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- DISTINCT (test ReplaceDistinctWithAggregate) ---
+    // --- DISTINCT ---
 
     c.bench_function("logical_distinct_many_columns", |b| {
         let cols: Vec<String> = (0..50).map(|i| format!("a{i}")).collect();

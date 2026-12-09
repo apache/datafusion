@@ -78,6 +78,14 @@ Check that the description:
 
 [pr template]: https://github.com/apache/datafusion/blob/main/.github/pull_request_template.md
 
+## Review the Change as a Whole
+
+As the reviewer, you should understand how the change affects the subsystem it
+modifies, and evaluate whether the change is a good and useful one for the
+project. If you do not understand the affected code well enough to make that
+judgment, say so in your review and request review from another reviewer who
+has worked on that subsystem.
+
 ## Review the Code Comments
 
 The goal of code comments is to help future readers of the code understand what
@@ -95,7 +103,7 @@ Some practical guidelines for reviewing comments:
    code, e.g. "// changed to use a HashMap" or "// this handles the case
    mentioned above"). Such comments become irrelevant as soon as the PR merges.
 3. When comments refer to other structs, functions, or modules, they should use
-   [rustdoc intra-doc links] (e.g. `` [`LogicalPlan`] ``) rather than plain
+   [rustdoc intra-doc links] (e.g. ``[`LogicalPlan`]``) rather than plain
    text names, so that `cargo doc` link checking ensures the references stay
    valid as the code evolves. For an item in a crate that depends on the
    current one, link to its docs.rs URL instead.
@@ -157,7 +165,9 @@ Check that:
 3. New APIs are consistent with existing public APIs and patterns; where a
    similar mechanism already exists, the PR should extend it rather than
    introduce a parallel one.
-4. Any changes to the public API follow the [API health policy].
+4. Any changes to the public API follow the [API health policy], and new or
+   revised upgrade guide entries follow its
+   [guidance on writing them](api-health.md#upgrade-guides).
 5. The change is appropriately scoped: unrelated refactoring, formatting
    churn, or drive-by changes make review longer and are better as separate
    PRs.
