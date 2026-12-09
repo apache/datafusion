@@ -1401,6 +1401,43 @@ impl DataFrame {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Output order
+    ///
+    /// The rows of the returned `DataFrame` are in this order, but operations
+    /// applied to it afterwards, such as [`select`](Self::select) or
+    /// [`filter`](Self::filter), may run on several partitions in parallel and
+    /// return the rows in a different order. When the result must be ordered,
+    /// call `sort` last. The optimizer removes an earlier sort that a later
+    /// sort makes unnecessary, so sorting again at the end does not sort the
+    /// data twice.
+    ///
+    /// ```
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::assert_batches_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let df = ctx
+    ///     .read_csv("tests/data/example_long.csv", CsvReadOptions::new())
+    ///     .await?;
+    /// let df = df
+    ///     .select(vec![col("a"), (col("a") + lit(1)).alias("a_plus_one")])?
+    ///     .sort(vec![col("a").sort(false, true)])?;
+    /// let expected = vec![
+    ///     "+---+------------+",
+    ///     "| a | a_plus_one |",
+    ///     "+---+------------+",
+    ///     "| 7 | 8          |",
+    ///     "| 4 | 5          |",
+    ///     "| 1 | 2          |",
+    ///     "+---+------------+",
+    /// ];
+    /// assert_batches_eq!(expected, &df.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn sort(self, expr: Vec<SortExpr>) -> Result<DataFrame> {
         let plan = LogicalPlanBuilder::from(self.plan).sort(expr)?.build()?;
         Ok(DataFrame {

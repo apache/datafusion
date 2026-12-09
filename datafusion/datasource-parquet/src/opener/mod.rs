@@ -1155,56 +1155,55 @@ impl MetadataLoadedParquetOpen {
             )?;
         }
 
-        // Adapt the projection & filter predicate to the physical file schema.
-        // This evaluates missing columns and inserts any necessary casts.
+        // Run the `PhysicalExprAdapter` on the projection & filter predicate.
+        // The default adapter evaluates missing columns and inserts any
+        // necessary casts. A custom adapter may rewrite expressions further.
         // After rewriting to the file schema, further simplifications may be possible.
         // For example, if `'a' = col_that_is_missing` becomes `'a' = NULL` that can then be simplified to `FALSE`
         // and we can avoid doing any more work on the file (bloom filters, loading the page index, etc.).
         // Additionally, if any casts were inserted we can move casts from the column to the literal side:
         // `CAST(col AS INT) = 5` can become `col = CAST(5 AS <col type>)`, which can be evaluated statically.
         //
-        // When the schemas are identical and there is no predicate, the
-        // rewriter is a no-op: column indices already match (partition
-        // columns are appended after file columns in the table schema),
-        // types are the same, and there are no missing columns. Skip the
-        // tree walk entirely in that case.
-        let needs_rewrite = prepared.predicate.is_some()
-            || prepared.logical_file_schema != physical_file_schema;
-        if needs_rewrite {
-            // When virtual columns are requested, augment the logical and
-            // physical schemas passed to the rewriter/simplifier with those
-            // fields. The rewriter identity-rewrites references found in both
-            // schemas, keeping virtual-column references as `Column` rather
-            // than replacing them with null literals; the simplifier needs
-            // them present so it can resolve their data types while walking
-            // expression trees. We keep `physical_file_schema` itself as the
-            // pure file schema so downstream predicate pushdown, pruning, and
-            // row filter construction stay unaffected.
-            let (logical_for_rewrite, physical_for_rewrite) =
-                if let Some(state) = prepared.virtual_state.as_ref() {
-                    (
-                        Arc::clone(&state.logical_schema_with_virtual),
-                        append_fields(&physical_file_schema, &state.virtual_columns),
-                    )
-                } else {
-                    (
-                        Arc::clone(&prepared.logical_file_schema),
-                        Arc::clone(&physical_file_schema),
-                    )
-                };
-            let rewriter = prepared.expr_adapter_factory.create(
-                Arc::clone(&logical_for_rewrite),
-                Arc::clone(&physical_for_rewrite),
-            )?;
-            let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
-            prepared.predicate = prepared
-                .predicate
-                .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
-                .transpose()?;
-            prepared.projection = prepared
-                .projection
-                .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
-        }
+        // When virtual columns are requested, augment the logical and
+        // physical schemas passed to the rewriter/simplifier with those
+        // fields. The rewriter identity-rewrites references found in both
+        // schemas, keeping virtual-column references as `Column` rather
+        // than replacing them with null literals; the simplifier needs
+        // them present so it can resolve their data types while walking
+        // expression trees. We keep `physical_file_schema` itself as the
+        // pure file schema so downstream predicate pushdown, pruning, and
+        // row filter construction stay unaffected.
+        let (logical_for_rewrite, physical_for_rewrite) =
+            if let Some(state) = prepared.virtual_state.as_ref() {
+                (
+                    Arc::clone(&state.logical_schema_with_virtual),
+                    append_fields(&physical_file_schema, &state.virtual_columns),
+                )
+            } else {
+                (
+                    Arc::clone(&prepared.logical_file_schema),
+                    Arc::clone(&physical_file_schema),
+                )
+            };
+        // Always run the adapter, as a custom adapter may rewrite expressions
+        // even when the schemas match.
+        let rewriter = prepared.expr_adapter_factory.create(
+            Arc::clone(&logical_for_rewrite),
+            Arc::clone(&physical_for_rewrite),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
+        prepared.predicate = prepared
+            .predicate
+            .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
+            .transpose()?;
+        prepared.projection = prepared.projection.try_map_exprs(|p| {
+            let rewritten = rewriter.rewrite(Arc::clone(&p))?;
+            if Arc::ptr_eq(&rewritten, &p) {
+                Ok(rewritten)
+            } else {
+                simplifier.simplify(rewritten)
+            }
+        })?;
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
         // The physical schema is only known here, so this is the first point
@@ -1746,7 +1745,7 @@ impl RowGroupsPrunedParquetOpen {
         let InitialDecoderState {
             decoder,
             rg_plan,
-            has_row_selection,
+            pruner_eligible,
             filter_installed,
             row_filter_context,
         } = {
@@ -1766,9 +1765,14 @@ impl RowGroupsPrunedParquetOpen {
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;
-            let has_row_selection = prepared_access_plan.has_row_selection;
+            let pruner_eligible = runtime_pruning_eligible(
+                prepared.predicate.as_ref(),
+                prepared_access_plan.row_groups.len(),
+            );
             // Move selections into the decoder, retaining only the metadata
-            // needed for pruning, filter toggles, and byte accounting.
+            // needed for pruning, filter toggles, and byte accounting. Only a
+            // pruning rebuild reads `RgPlanEntry::selection`, so a scan
+            // without a pruner does not hold a second copy of each selection.
             let (selections, rg_plan): (Vec<_>, VecDeque<RgPlanEntry>) =
                 prepared_access_plan
                     .row_groups
@@ -1779,6 +1783,9 @@ impl RowGroupsPrunedParquetOpen {
                             rg_index,
                             bytes: row_group_bytes(&rg_metadata[rg_index]),
                             fully_matched: rg.fully_matched,
+                            selection: pruner_eligible
+                                .then(|| rg.selection.selection().cloned())
+                                .flatten(),
                         };
                         (rg.selection, entry)
                     })
@@ -1827,7 +1834,7 @@ impl RowGroupsPrunedParquetOpen {
             InitialDecoderState {
                 decoder: builder.build()?,
                 rg_plan,
-                has_row_selection,
+                pruner_eligible,
                 filter_installed,
                 row_filter_context,
             }
@@ -1879,28 +1886,17 @@ impl RowGroupsPrunedParquetOpen {
         // via the `DynamicFilterTracker` watch channel (#22460), so detecting
         // a threshold change is a single atomic load — not a tree walk per
         // RG check.
-        // Preserve the current policy for scans with selections. Enabling
-        // runtime pruning for them is separate from adopting the local API
-        // and is tracked in https://github.com/apache/datafusion/issues/24358.
-        let row_group_pruner =
-            match (&prepared.predicate, rg_plan.len() > 1, has_row_selection) {
-                (Some(predicate), true, false)
-                    if matches!(
-                        DynamicFilterTracking::classify(predicate),
-                        DynamicFilterTracking::Watching(_)
-                    ) =>
-                {
-                    Some(RowGroupPruner::new(
-                        Arc::clone(predicate),
-                        Arc::clone(&prepared.physical_file_schema),
-                        Arc::clone(reader_metadata.metadata()),
-                        prepared.predicate_creation_errors.clone(),
-                        prepared.file_metrics.predicate_evaluation_errors.clone(),
-                        prepared.max_in_list_size,
-                    ))
-                }
-                _ => None,
-            };
+        let row_group_pruner = match &prepared.predicate {
+            Some(predicate) if pruner_eligible => Some(RowGroupPruner::new(
+                Arc::clone(predicate),
+                Arc::clone(&prepared.physical_file_schema),
+                Arc::clone(reader_metadata.metadata()),
+                prepared.predicate_creation_errors.clone(),
+                prepared.file_metrics.predicate_evaluation_errors.clone(),
+                prepared.max_in_list_size,
+            )),
+            _ => None,
+        };
         let row_groups_pruned_dynamic = prepared
             .file_metrics
             .row_groups_pruned_dynamic_filter
@@ -2162,6 +2158,23 @@ async fn load_page_index<T: AsyncFileReader>(
     }
 }
 
+/// Whether the scan builds a runtime [`RowGroupPruner`]. It needs a predicate
+/// with a dynamic filter that is not yet complete (static or complete
+/// predicates were fully used at file open), and at least two row groups
+/// (the pruner only acts at a boundary, before a later row group).
+fn runtime_pruning_eligible(
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    row_group_count: usize,
+) -> bool {
+    row_group_count > 1
+        && predicate.is_some_and(|predicate| {
+            matches!(
+                DynamicFilterTracking::classify(predicate),
+                DynamicFilterTracking::Watching(_)
+            )
+        })
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -2178,6 +2191,7 @@ mod test {
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use bytes::{BufMut, BytesMut};
     use datafusion_common::DataFusionError;
+    use datafusion_common::tree_node::{Transformed, TransformedResult};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
         stats::Precision,
@@ -2192,16 +2206,18 @@ mod test {
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::memory_pool::GreedyMemoryPool;
     use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_expr::Operator;
     use datafusion_expr::{Expr, col, lit};
     use datafusion_functions::core::expr_fn::get_field;
     use datafusion_physical_expr::{
         PhysicalExpr,
-        expressions::{Column, DynamicFilterPhysicalExpr, Literal},
+        expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal},
         planner::logical2physical,
         projection::ProjectionExprs,
     };
     use datafusion_physical_expr_adapter::{
-        DefaultPhysicalExprAdapterFactory, replace_columns_with_literals,
+        DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        replace_columns_with_literals,
     };
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion_pruning::MAX_IN_LIST_SIZE;
@@ -2254,6 +2270,7 @@ mod test {
         reverse_rows: bool,
         memory_pool: Option<Arc<dyn MemoryPool>>,
         preserve_order: bool,
+        expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
     }
 
     #[test]
@@ -2476,6 +2493,7 @@ mod test {
                 reverse_rows: false,
                 memory_pool: None,
                 preserve_order: false,
+                expr_adapter_factory: None,
             }
         }
 
@@ -2516,6 +2534,16 @@ mod test {
         /// schema only.
         fn with_projection(mut self, projection: ProjectionExprs) -> Self {
             self.projection = Some(projection);
+            self
+        }
+
+        /// Set the expression adapter factory. Defaults to
+        /// [`DefaultPhysicalExprAdapterFactory`].
+        fn with_expr_adapter_factory(
+            mut self,
+            factory: Arc<dyn PhysicalExprAdapterFactory>,
+        ) -> Self {
+            self.expr_adapter_factory = Some(factory);
             self
         }
 
@@ -2691,7 +2719,9 @@ mod test {
                 coerce_int96_tz: None,
                 #[cfg(feature = "parquet_encryption")]
                 file_decryption_properties: None,
-                expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
+                expr_adapter_factory: self
+                    .expr_adapter_factory
+                    .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
@@ -3249,6 +3279,64 @@ mod test {
             assert_eq!(rows, 2);
             assert_eq!(bytes_processed(&metrics), data_len);
         }
+    }
+
+    /// Adds one to every `Int32` column reference.
+    #[derive(Debug)]
+    struct AddOneAdapterFactory;
+
+    #[derive(Debug)]
+    struct AddOneAdapter;
+
+    impl PhysicalExprAdapterFactory for AddOneAdapterFactory {
+        fn create(
+            &self,
+            _logical_file_schema: SchemaRef,
+            _physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(AddOneAdapter))
+        }
+    }
+
+    impl PhysicalExprAdapter for AddOneAdapter {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            expr.transform(|e| {
+                if e.downcast_ref::<Column>().is_some() {
+                    let one = Arc::new(Literal::new(ScalarValue::Int32(Some(1))));
+                    return Ok(Transformed::yes(Arc::new(BinaryExpr::new(
+                        e,
+                        Operator::Plus,
+                        one,
+                    ))
+                        as Arc<dyn PhysicalExpr>));
+                }
+                Ok(Transformed::no(e))
+            })
+            .data()
+        }
+    }
+
+    /// A custom adapter rewrites the projection even when the file schema
+    /// matches the table schema and the scan has no predicate.
+    #[tokio::test]
+    async fn test_custom_adapter_rewrites_projection_without_predicate() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_expr_adapter_factory(Arc::new(AddOneAdapterFactory))
+            .build();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let stream = open_file(&opener, file).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 4]);
     }
 
     #[tokio::test]
@@ -4746,6 +4834,18 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_runtime_pruning_eligible() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let static_predicate = logical2physical(&col("a").lt(lit(200i32)), &schema);
+        let dynamic_predicate = make_dynamic_expr(Arc::clone(&static_predicate));
+
+        assert!(!runtime_pruning_eligible(None, 3));
+        assert!(!runtime_pruning_eligible(Some(&static_predicate), 3));
+        assert!(!runtime_pruning_eligible(Some(&dynamic_predicate), 1));
+        assert!(runtime_pruning_eligible(Some(&dynamic_predicate), 2));
+    }
+
     #[tokio::test]
     async fn test_dynamic_pruning_preserves_external_row_selection() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
@@ -4820,30 +4920,25 @@ mod test {
                 .update(logical2physical(&col("a").lt(lit(50i32)), &schema))
                 .unwrap();
 
-            // Apply the final predicate as the consumer would. Runtime
-            // pruning is best-effort, so RG1 may still be read when the
-            // selection disables it. RG2's unselected rows also satisfy
-            // this predicate and must never reach the consumer.
+            // Apply the final predicate as the consumer would. RG2's
+            // unselected rows (11 and 13) also satisfy it, so they reach the
+            // consumer only if the pruning rebuild drops RG2's selection.
             let remaining: Vec<i32> = collect_int32_values(stream)
                 .await
                 .into_iter()
                 .filter(|&value| value < 50)
                 .collect();
-            if has_selection {
-                // Do not assert that runtime pruning is disabled: enabling it
-                // later must preserve these rows through decoder rebuilds.
-                // Replacing RG2's selection with None would also return 11/13,
-                // which satisfy the predicate but not the external selection.
-                assert_eq!(remaining, vec![10, 12]);
+            let expected = if has_selection {
+                vec![10, 12]
             } else {
-                assert_eq!(remaining, vec![10, 11, 12, 13]);
-                // Control case: prove the late update exercises runtime
-                // pruning rather than only the per-row filter.
-                assert_eq!(
-                    counter_metric_value(&metrics, "row_groups_pruned_dynamic_filter"),
-                    1
-                );
-            }
+                vec![10, 11, 12, 13]
+            };
+            assert_eq!(remaining, expected);
+            // The late update prunes RG1 whether or not RG2 has a selection.
+            assert_eq!(
+                counter_metric_value(&metrics, "row_groups_pruned_dynamic_filter"),
+                1
+            );
         }
     }
 
