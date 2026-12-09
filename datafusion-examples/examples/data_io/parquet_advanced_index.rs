@@ -356,7 +356,7 @@ impl IndexTableProvider {
         let guarantee = guarantees.first()?;
 
         // Only handle IN guarantees for the "in" column
-        if guarantee.guarantee != Guarantee::In || guarantee.column.name() != "id" {
+        if guarantee.guarantee != Guarantee::In || guarantee.key.name() != "id" {
             return None;
         }
         Some(&guarantee.literals)

@@ -412,7 +412,7 @@ mod tests {
         let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.column, Sum);
+        assert_eq!(guarantee.key, Sum);
         assert_eq!(guarantee.guarantee, Guarantee::In);
         assert_eq!(
             guarantee.literals,
@@ -496,7 +496,7 @@ mod tests {
         let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.column, Column::from_name("a"));
+        assert_eq!(guarantee.key, Column::from_name("a"));
         assert_eq!(predicate.literal_columns(), ["a"]);
         assert_eq!(predicate.prune(&ColumnStats).unwrap(), [true, false]);
     }

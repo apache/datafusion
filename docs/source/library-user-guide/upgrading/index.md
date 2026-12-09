@@ -215,6 +215,19 @@ re-export, because `datafusion-physical-expr` cannot depend on
 In the `datafusion` crate, the types are at
 `datafusion::physical_optimizer::pruning`.
 
+The `column` field of `LiteralGuarantee` is renamed to `key`, because a
+guarantee can be about an expression that is not a column:
+
+```diff
+-let name = guarantee.column.name();
++let name = guarantee.key.name();
+```
+
+`LiteralGuarantee::analyze_with` is removed. It was hidden from the
+documentation and was not part of the public API. Use
+`LiteralGuarantee::analyze` for guarantees on columns, or
+`PruningPredicate::literal_guarantees` for guarantees on other expressions.
+
 ### `PagePruningAccessPlanFilter::new` is replaced by a builder
 
 `PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
