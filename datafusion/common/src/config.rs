@@ -844,7 +844,7 @@ const fn unit_interval_default(value: f64) -> ConfigUnitInterval {
 }
 /// Used for [`ExecutionOptions::skip_partial_aggregation_probe_ratio_threshold`]
 /// to represent a finite ratio in the inclusive range [0.0, 1.0].
-#[derive(Debug,Clone,Copy,PartialEq)]
+#[derive(Debug,Clone,Copy,PartialEq,PartialOrd)]
 pub struct ConfigUnitInterval(f64);
 
 impl ConfigUnitInterval {
