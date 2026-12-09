@@ -5,12 +5,13 @@
 //! [`LiteralGuarantee`] predicate analysis to determine if a column is a
 //! constant.
 
-use crate::expressions::Column as PhysicalColumn;
-use crate::utils::split_disjunction;
-use crate::{PhysicalExpr, split_conjunction};
 use arrow::array::{Array, RecordBatch};
 use datafusion_common::{Column, HashMap, ScalarValue};
-use datafusion_expr::{Operator, Volatility};
+use datafusion_expr_common::operator::Operator;
+use datafusion_expr_common::signature::Volatility;
+use datafusion_physical_expr::expressions::Column as PhysicalColumn;
+use datafusion_physical_expr::utils::split_disjunction;
+use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
@@ -149,7 +150,7 @@ impl<K: Clone> LiteralGuarantee<K> {
                 if let Some(cel) = ColOpLit::try_new(expr, resolve) {
                     builder.aggregate_conjunct(&cel)
                 } else if let Some(inlist) =
-                    expr.downcast_ref::<crate::expressions::InListExpr>()
+                    expr.downcast_ref::<datafusion_physical_expr::expressions::InListExpr>()
                 {
                     if let Some(inlist) = ColInList::try_new(inlist, resolve) {
                         builder.aggregate_multi_conjunct(
@@ -449,18 +450,20 @@ struct ProjectedInList<'a, K> {
 
 /// Project necessary per-column guarantees; the original predicate retains tuple correlation.
 fn project_struct_in_list<'a, K>(
-    inlist: &'a crate::expressions::InListExpr,
+    inlist: &'a datafusion_physical_expr::expressions::InListExpr,
     resolve: Resolve<K>,
 ) -> Option<Vec<ProjectedInList<'a, K>>> {
     if inlist.negated() || inlist.is_empty() {
         return None;
     }
-    let expr = inlist.expr().downcast_ref::<crate::ScalarFunctionExpr>()?;
+    let expr = inlist
+        .expr()
+        .downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()?;
     let literal_args = expr
         .args()
         .iter()
         .map(|arg| {
-            arg.downcast_ref::<crate::expressions::Literal>()
+            arg.downcast_ref::<datafusion_physical_expr::expressions::Literal>()
                 .map(|lit| lit.value().clone())
         })
         .collect::<Vec<_>>();
@@ -472,7 +475,8 @@ fn project_struct_in_list<'a, K>(
         .list()
         .iter()
         .map(|value| {
-            let literal = value.downcast_ref::<crate::expressions::Literal>()?;
+            let literal =
+                value.downcast_ref::<datafusion_physical_expr::expressions::Literal>()?;
             let ScalarValue::Struct(array) = literal.value() else {
                 return None;
             };
@@ -490,10 +494,15 @@ fn project_struct_in_list<'a, K>(
     for (accessor_args, source_index) in mapping.fields {
         let column = expr.args().get(source_index)?;
         let key = resolve(column)?;
-        let mut args: Vec<Arc<dyn PhysicalExpr>> =
-            vec![Arc::new(crate::expressions::Column::new("tuple", 0))];
-        args.extend(accessor_args.into_iter().map(crate::expressions::lit));
-        let accessor = crate::ScalarFunctionExpr::try_new(
+        let mut args: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(
+            datafusion_physical_expr::expressions::Column::new("tuple", 0),
+        )];
+        args.extend(
+            accessor_args
+                .into_iter()
+                .map(datafusion_physical_expr::expressions::lit),
+        );
+        let accessor = datafusion_physical_expr::ScalarFunctionExpr::try_new(
             Arc::clone(&mapping.field_accessor),
             args,
             batch.schema_ref(),
@@ -536,7 +545,7 @@ struct ColOpLit<'a, K> {
     expr: &'a Arc<dyn PhysicalExpr>,
     key: K,
     guarantee: Guarantee,
-    lit: &'a crate::expressions::Literal,
+    lit: &'a datafusion_physical_expr::expressions::Literal,
 }
 
 impl<'a, K> ColOpLit<'a, K> {
@@ -547,7 +556,8 @@ impl<'a, K> ColOpLit<'a, K> {
     ///
     /// Returns None otherwise
     fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
-        let binary_expr = expr.downcast_ref::<crate::expressions::BinaryExpr>()?;
+        let binary_expr =
+            expr.downcast_ref::<datafusion_physical_expr::expressions::BinaryExpr>()?;
 
         let (left, op, right) =
             (binary_expr.left(), binary_expr.op(), binary_expr.right());
@@ -556,11 +566,16 @@ impl<'a, K> ColOpLit<'a, K> {
             Operator::NotEq => Guarantee::NotIn,
             _ => return None,
         };
-        let (operand, lit) = match right.downcast_ref::<crate::expressions::Literal>() {
+        let (operand, lit) = match right
+            .downcast_ref::<datafusion_physical_expr::expressions::Literal>()
+        {
             // col <op> literal
             Some(lit) => (left, lit),
             // literal <op> col
-            None => (right, left.downcast_ref::<crate::expressions::Literal>()?),
+            None => (
+                right,
+                left.downcast_ref::<datafusion_physical_expr::expressions::Literal>()?,
+            ),
         };
         Some(Self {
             expr: operand,
@@ -578,7 +593,7 @@ struct ColInList<'a, K> {
     expr: &'a Arc<dyn PhysicalExpr>,
     key: K,
     guarantee: Guarantee,
-    list: Vec<&'a crate::expressions::Literal>,
+    list: Vec<&'a datafusion_physical_expr::expressions::Literal>,
 }
 
 impl<'a, K> ColInList<'a, K> {
@@ -588,7 +603,7 @@ impl<'a, K> ColInList<'a, K> {
     ///
     /// Returns None otherwise
     fn try_new(
-        inlist: &'a crate::expressions::InListExpr,
+        inlist: &'a datafusion_physical_expr::expressions::InListExpr,
         resolve: Resolve<K>,
     ) -> Option<Self> {
         let expr = inlist.expr();
@@ -597,7 +612,7 @@ impl<'a, K> ColInList<'a, K> {
         let literals = inlist
             .list()
             .iter()
-            .map(|e| e.downcast_ref::<crate::expressions::Literal>())
+            .map(|e| e.downcast_ref::<datafusion_physical_expr::expressions::Literal>())
             .collect::<Option<Vec<_>>>()?;
 
         let guarantee = if inlist.negated() {
@@ -623,7 +638,7 @@ enum ColOpLitOrInList<'a, K> {
 
 impl<'a, K> ColOpLitOrInList<'a, K> {
     fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
-        match expr.downcast_ref::<crate::expressions::InListExpr>() {
+        match expr.downcast_ref::<datafusion_physical_expr::expressions::InListExpr>() {
             Some(inlist) => Some(Self::ColInList(ColInList::try_new(inlist, resolve)?)),
             None => ColOpLit::try_new(expr, resolve).map(Self::ColOpLit),
         }
@@ -650,7 +665,7 @@ impl<'a, K> ColOpLitOrInList<'a, K> {
         }
     }
 
-    fn lits(&self) -> Vec<&'a crate::expressions::Literal> {
+    fn lits(&self) -> Vec<&'a datafusion_physical_expr::expressions::Literal> {
         match self {
             Self::ColOpLit(col_op_lit) => vec![col_op_lit.lit],
             Self::ColInList(col_in_list) => col_in_list.list.clone(),
@@ -700,7 +715,7 @@ mod test {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::planner::logical2physical;
+    use datafusion_physical_expr::planner::logical2physical;
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_expr::expr_fn::*;
@@ -721,7 +736,7 @@ mod test {
         let analyze = |expr: Expr| {
             let expr = logical2physical(&expr, &schema);
             LiteralGuarantee::analyze_with(&expr, |expr| {
-                expr.is::<crate::expressions::NegativeExpr>()
+                expr.is::<datafusion_physical_expr::expressions::NegativeExpr>()
                     .then(|| expr.to_string())
             })
             .into_iter()
@@ -1041,9 +1056,9 @@ mod test {
 
     #[test]
     fn test_struct_inlist_guarantees() {
-        use crate::expressions::InListExpr;
         use arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
         use arrow::buffer::NullBuffer;
+        use datafusion_physical_expr::expressions::InListExpr;
 
         let make_expr = |strings: ArrayRef, nulls: Option<NullBuffer>, negated| {
             let schema = Schema::new(vec![

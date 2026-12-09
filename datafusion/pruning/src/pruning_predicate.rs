@@ -27,6 +27,7 @@ use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
 use crate::{ColumnResolver, PruningStatisticsSource, StatisticsResolver};
+use crate::{Guarantee, LiteralGuarantee};
 use datafusion_common::error::Result;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
 use datafusion_common::{_internal_datafusion_err, assert_eq_or_internal_err};
@@ -36,7 +37,6 @@ use datafusion_common::{
 };
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
