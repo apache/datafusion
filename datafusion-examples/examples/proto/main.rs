@@ -13,7 +13,7 @@
 //! crates. [`composed_extension_codec`] and [`expression_deduplication`] use a
 //! [`PhysicalExtensionCodec`], the older path, which also serves types that
 //! cannot serialize themselves. <https://github.com/apache/datafusion/issues/28177>
-//! tracks unifying the two paths. 
+//! tracks unifying the two paths.
 //!
 //! [`PhysicalExtensionCodec`]: datafusion_proto::physical_plan::PhysicalExtensionCodec
 //!
