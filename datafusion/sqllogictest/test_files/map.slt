@@ -1343,6 +1343,28 @@ FROM map_metadata_output;
 ----
 {00010203040506070809000102030506: 1, 00010203040506070809000102030507: NULL} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
 
+query ?T?T
+SELECT map_keys(m), arrow_field(map_keys(m))['data_type'],
+       map_values(m), arrow_field(map_values(m))['data_type']
+FROM map_metadata_output;
+----
+[00010203040506070809000102030506, 00010203040506070809000102030507] List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}) [1, NULL] List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})
+
+# Materialize both results to check the runtime item fields.
+statement ok
+CREATE TABLE map_accessors_metadata_output AS
+SELECT map_keys(m) AS keys, map_values(m) AS vals FROM map_metadata_output;
+
+query ?T?T
+SELECT keys, arrow_field(keys)['data_type'],
+       vals, arrow_field(vals)['data_type']
+FROM map_accessors_metadata_output;
+----
+[00010203040506070809000102030506, 00010203040506070809000102030507] List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}) [1, NULL] List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})
+
+statement ok
+DROP TABLE map_accessors_metadata_output;
+
 # Empty maps retain the types and metadata of their input lists.
 query ?T
 SELECT m, arrow_field(m)['data_type']
