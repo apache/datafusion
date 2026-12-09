@@ -470,17 +470,13 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
         .collect()
 }
 
-/// Bytes reserved on the global disk quota for one write. Whatever is not
-/// committed is refunded when the reservation is dropped, so every early
-/// return gives back the bytes that did not reach the file.
+/// Uncommitted bytes are refunded to the quota on drop.
 struct DiskReservation<'a> {
     used: &'a AtomicU64,
     remaining: u64,
 }
 
 impl DiskReservation<'_> {
-    /// Keeps up to `n` reserved bytes against the quota and returns how many
-    /// were kept.
     fn commit(&mut self, n: u64) -> u64 {
         let n = n.min(self.remaining);
         self.remaining -= n;
@@ -511,7 +507,6 @@ impl std::io::Write for FileSpillWriter {
 
         let used = &self.disk_manager.used_disk_space;
         let new_global = used.fetch_add(len, Ordering::Relaxed) + len;
-        // Every return path below refunds whatever was not committed.
         let mut reservation = DiskReservation {
             used,
             remaining: len,
