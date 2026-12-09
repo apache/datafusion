@@ -14,14 +14,12 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, GenericByteViewArray, RecordBatchOptions, new_empty_array,
-};
-use arrow::buffer::{Buffer, ScalarBuffer};
-use arrow::datatypes::{ByteViewType, DataType, SchemaRef};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatchOptions, new_empty_array};
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use datafusion_common::{HashMap, Result};
+
+use crate::byte_view::referenced_buffers;
 
 /// See [`should_compact`].
 const ROWS_PER_NEW_ENTRY: usize = 4096;
@@ -159,85 +157,12 @@ fn compact_view_column(column: &ArrayRef) -> Option<ArrayRef> {
     }
 }
 
-/// Returns `array` listing only the data buffers its views reference, each
-/// once, or `None` if it already does. Entries are the same buffer when they
-/// have the same pointer and length. The kept entries are the original
-/// `Buffer`s: no bytes are copied, only the views are rewritten.
-fn referenced_buffers<T: ByteViewType>(
-    array: &GenericByteViewArray<T>,
-) -> Option<GenericByteViewArray<T>> {
-    const UNREFERENCED: u32 = u32::MAX;
-    let buffers = array.data_buffers();
-    let nulls = array.nulls();
-    let is_referenced = |index: usize, raw: &u128| {
-        (*raw as u32) > MAX_INLINE_VIEW_LEN && !nulls.is_some_and(|n| n.is_null(index))
-    };
-
-    // The kept buffers, in order of first reference, and the new index of
-    // every referenced entry.
-    let mut remap = vec![UNREFERENCED; buffers.len()];
-    let mut kept: Vec<Buffer> = Vec::new();
-    let mut first_index: HashMap<(*const u8, usize), u32> = HashMap::new();
-    for (index, raw) in array.views().iter().enumerate() {
-        if !is_referenced(index, raw) {
-            continue;
-        }
-        let entry = &mut remap[ByteView::from(*raw).buffer_index as usize];
-        if *entry == UNREFERENCED {
-            let buffer = &buffers[ByteView::from(*raw).buffer_index as usize];
-            *entry = *first_index
-                .entry((buffer.as_ptr(), buffer.len()))
-                .or_insert_with(|| {
-                    kept.push(buffer.clone());
-                    (kept.len() - 1) as u32
-                });
-        }
-    }
-    if kept.len() == buffers.len() {
-        return None;
-    }
-
-    // Null views may point at a dropped entry, so they are zeroed.
-    let views: Vec<u128> = array
-        .views()
-        .iter()
-        .enumerate()
-        .map(|(index, raw)| {
-            if !is_referenced(index, raw) {
-                return if (*raw as u32) <= MAX_INLINE_VIEW_LEN {
-                    *raw
-                } else {
-                    0
-                };
-            }
-            let view = ByteView::from(*raw);
-            ByteView {
-                buffer_index: remap[view.buffer_index as usize],
-                ..view
-            }
-            .as_u128()
-        })
-        .collect();
-    let views = ScalarBuffer::from(views);
-    let buffers: Arc<[Buffer]> = kept.into();
-
-    #[cfg(debug_assertions)]
-    T::validate(&views, &buffers).expect("remapped views stay valid");
-
-    // SAFETY: every non-null, non-inline view keeps its offset and length and
-    // points at an entry of `buffers` that holds the same bytes as the entry
-    // it pointed at in `array` (same pointer and length); inline views are
-    // unchanged and null views are inline empty views. The null buffer is the
-    // array's own, of the same length as the views.
-    Some(unsafe { GenericByteViewArray::new_unchecked(views, buffers, nulls.cloned()) })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use arrow::array::{BinaryViewArray, Int32Array, StringViewArray, StringViewBuilder};
-    use arrow::buffer::NullBuffer;
+    use arrow::buffer::{Buffer, NullBuffer};
     use arrow::compute::concat;
 
     fn long(i: usize) -> String {

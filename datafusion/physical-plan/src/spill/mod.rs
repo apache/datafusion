@@ -26,7 +26,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BinaryViewArray, BufferSpec, GenericByteViewArray,
     StringViewArray, layout, make_array,
 };
-use arrow::buffer::{Buffer, ScalarBuffer};
+use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
 use arrow::datatypes::{ByteViewType, Schema, SchemaRef};
 use arrow::ipc::{
@@ -35,12 +35,13 @@ use arrow::ipc::{
     writer::{IpcWriteOptions, StreamEncoder},
 };
 use arrow::record_batch::RecordBatch;
-use arrow_data::{ArrayDataBuilder, ByteView, MAX_INLINE_VIEW_LEN};
+use arrow_data::ArrayDataBuilder;
 #[cfg(test)]
 use arrow_ipc::writer::StreamWriter;
 use arrow_ipc::{CompressionType, root_as_message};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 
+use crate::byte_view::ReferencedBuffers;
 use datafusion_common::config::SpillCompression;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::RecordBatchStream;
@@ -964,60 +965,31 @@ fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
 /// batch, and `gc()` copies it once per row
 /// (<https://github.com/apache/datafusion/issues/23564>).
 ///
-/// Repeated buffer entries are merged first. `gc()` then runs if it writes
-/// less than the merged buffers hold, or if several buffers remain and the
-/// views share no bytes, since each buffer read back from the spill is a slice
-/// of one IPC message and is charged for all of it. It runs on the original
-/// array so that the views are rewritten at most once.
+/// The array is first reduced to the buffers its views reference, each once
+/// ([`ReferencedBuffers`]). `gc()` then runs if it writes less than those
+/// buffers hold, or if several buffers remain and the views share no bytes,
+/// since each buffer read back from the spill is a slice of one IPC message
+/// and is charged for all of it. It runs on the original array so that the
+/// views are rewritten at most once.
 fn compact_view_array<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
 ) -> Option<GenericByteViewArray<T>> {
-    let buffers = array.data_buffers();
-    if buffers.is_empty() {
+    if array.data_buffers().is_empty() {
         return None;
     }
 
-    let (remap, unique) = dedup_buffer_entries(buffers);
-    let unique_size: usize = unique.iter().map(|b| b.len()).sum();
-    if should_gc_view_array(array, unique_size)
-        || (unique.len() > 1 && array.total_buffer_bytes_used() <= unique_size)
+    let referenced = ReferencedBuffers::of(array);
+    let kept = referenced.kept();
+    let kept_size: usize = kept.iter().map(|b| b.len()).sum();
+    if should_gc_view_array(array, kept_size)
+        || (kept.len() > 1 && array.total_buffer_bytes_used() <= kept_size)
     {
         return Some(array.gc());
     }
-    if unique.len() == buffers.len() {
+    if referenced.is_unchanged(array) {
         return None;
     }
-
-    let views: Vec<u128> = array
-        .views()
-        .iter()
-        .enumerate()
-        .map(|(i, &raw)| {
-            if array.is_null(i) {
-                0
-            } else if (raw as u32) <= MAX_INLINE_VIEW_LEN {
-                raw
-            } else {
-                let view = ByteView::from(raw);
-                ByteView {
-                    buffer_index: remap[view.buffer_index as usize],
-                    ..view
-                }
-                .as_u128()
-            }
-        })
-        .collect();
-
-    // SAFETY: every non-null, non-inline view points at the same bytes as
-    // before, in an entry of `unique` that holds the same buffer, and inline
-    // views are unchanged.
-    Some(unsafe {
-        GenericByteViewArray::new_unchecked(
-            ScalarBuffer::from(views),
-            unique.into(),
-            array.nulls().cloned(),
-        )
-    })
+    Some(referenced.apply(array))
 }
 
 /// Returns, for each entry of `buffers`, its index in a list without repeated
@@ -1086,8 +1058,8 @@ fn gc_array_children(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, 
 }
 
 /// Determines whether a view array should be garbage collected before spilling,
-/// given `data_size`, the bytes its data buffers hold after
-/// [`dedup_buffer_entries`].
+/// given `data_size`, the bytes of the data buffers its views reference
+/// ([`ReferencedBuffers`]).
 ///
 /// Arrow's `gc()` always allocates new compact buffers (it is never a no-op), so
 /// it is skipped when the data buffers are small. It is also skipped when it
@@ -1114,7 +1086,7 @@ fn calculate_string_view_waste_ratio(array: &StringViewArray) -> f64 {
     calculate_view_waste_ratio(array.len(), array.data_buffers(), |i| {
         if !array.is_null(i) {
             let value = array.value(i);
-            if value.len() > MAX_INLINE_VIEW_LEN as usize {
+            if value.len() > arrow_data::MAX_INLINE_VIEW_LEN as usize {
                 return value.len();
             }
         }
@@ -2722,6 +2694,30 @@ mod tests {
         let compacted = compact_view_array(merged).expect("buffer entries repeat");
         assert_eq!(compacted.data_buffers().len(), 2);
         assert_eq!(&compacted, merged);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_gc_drops_unreferenced_buffers() -> Result<()> {
+        use arrow::array::AsArray;
+        use arrow::compute::concat;
+
+        let (dictionary, first) = shared_dictionary_views(1000, 8, 1024)?;
+        let (_, second) = shared_dictionary_views(1000, 8, 1024)?;
+        let merged = concat(&[&first as &dyn Array, &second])?;
+        // The rows of `first` only: `second`'s dictionary is listed but unused
+        let sliced = merged.slice(0, first.len());
+        let sliced = sliced.as_string_view();
+        assert_eq!(sliced.data_buffers().len(), 16);
+
+        let compacted = compact_view_array(sliced).expect("buffers to drop");
+        assert_eq!(compacted.data_buffers().len(), 1);
+        assert_eq!(
+            compacted.data_buffers()[0].as_ptr(),
+            dictionary.data_buffers()[0].as_ptr()
+        );
+        assert_eq!(&compacted, sliced);
 
         Ok(())
     }

@@ -1567,9 +1567,8 @@ impl BoundedWindowAggStream {
             );
             let pb_state = &mut self.partition_buffers[partition_row];
 
-            let (view_columns, watermarks) = self
-                .view_watermarks
-                .partition_mut(partition_row, &pb_state.record_batch);
+            let (view_columns, watermarks) =
+                self.view_watermarks.partition_mut(partition_row);
             pb_state.record_batch = prune_batch_prefix(
                 &pb_state.record_batch,
                 *n_prune,
@@ -1650,12 +1649,10 @@ impl BoundedWindowAggStream {
 /// A partition's entry is made when it is first pruned and dropped when the
 /// partition ends.
 struct ViewBufferWatermarks {
-    /// The view columns of the input schema, i.e. of `input_buffer`.
+    /// The view columns of the input schema, i.e. of `input_buffer` and of
+    /// the partition batches.
     input_columns: Vec<usize>,
     input: Vec<usize>,
-    /// The view columns of the partition batches, taken from the first one
-    /// pruned: they share one schema, which may be a projection of the input's.
-    partition_columns: Option<Vec<usize>>,
     partitions: HashMap<PartitionKey, Vec<usize>>,
     /// Per window expression with a view-typed result, by partition.
     out_cols: Vec<Option<HashMap<PartitionKey, usize>>>,
@@ -1678,31 +1675,23 @@ impl ViewBufferWatermarks {
         Ok(Self {
             input: vec![0; input_columns.len()],
             input_columns,
-            partition_columns: None,
             partitions: HashMap::default(),
             out_cols,
         })
     }
 
-    /// The view columns of the partition batches and the watermarks of
-    /// `partition`'s batch (`batch`).
-    fn partition_mut(
-        &mut self,
-        partition: &PartitionKey,
-        batch: &RecordBatch,
-    ) -> (&[usize], &mut [usize]) {
-        let columns = self
-            .partition_columns
-            .get_or_insert_with(|| view_column_indices(&batch.schema()));
-        if columns.is_empty() {
+    /// The view columns of the partition batches, which have the input
+    /// schema, and the watermarks of `partition`'s batch.
+    fn partition_mut(&mut self, partition: &PartitionKey) -> (&[usize], &mut [usize]) {
+        if self.input_columns.is_empty() {
             return (&[], &mut []);
         }
-        let n_view_columns = columns.len();
+        let n_view_columns = self.input_columns.len();
         let watermarks = self
             .partitions
-            .entry(partition.clone())
+            .entry_ref(partition)
             .or_insert_with(|| vec![0; n_view_columns]);
-        (columns.as_slice(), watermarks.as_mut_slice())
+        (&self.input_columns, watermarks)
     }
 
     /// The watermark of the results of window expression `expr_index` for
@@ -1721,7 +1710,7 @@ impl ViewBufferWatermarks {
             }
             return None;
         }
-        Some(map.entry(partition.clone()).or_insert(0))
+        Some(map.entry_ref(partition).or_insert(0))
     }
 
     fn drop_ended_partitions(
