@@ -180,7 +180,7 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
                 continue;
             }
 
-            if pp.required_columns().single_key().is_none() {
+            if single_key(&pp).is_none() {
                 debug!("Ignoring multi-column page pruning predicate: {predicate}");
                 all_predicates_supported = false;
                 continue;
@@ -355,9 +355,7 @@ impl PagePruningAccessPlanFilter {
     pub(crate) fn leaf_indexes(&self) -> Vec<usize> {
         self.predicates
             .iter()
-            .filter_map(|predicate| {
-                Some(predicate.required_columns().single_key()?.leaf())
-            })
+            .filter_map(|predicate| Some(single_key(predicate)?.leaf()))
             .collect()
     }
 }
@@ -375,13 +373,20 @@ fn inverted_predicates(
         .map(|predicate| {
             let inverted =
                 build_inverted_predicate(predicate, arrow_schema, parquet_schema)?;
-            inverted
-                .required_columns()
-                .single_key()
-                .is_some()
-                .then_some(inverted)
+            single_key(&inverted).is_some().then_some(inverted)
         })
         .collect()
+}
+
+/// Returns the key of every statistic that `predicate` reads. Returns `None`
+/// if the predicate reads the statistics of several keys, or of none.
+///
+/// The pages of each leaf column have their own row boundaries. So page
+/// pruning can evaluate a predicate only on the pages of one leaf column.
+fn single_key<K: PartialEq>(predicate: &PruningPredicate<K>) -> Option<&K> {
+    let mut keys = predicate.required_columns().keys();
+    let first = keys.next()?;
+    keys.all(|key| key == first).then_some(first)
 }
 
 fn update_selection(
@@ -702,7 +707,7 @@ impl<'a> PagePruner<'a> {
         #[cfg(test)]
         tests::PAGE_PREDICATE_CALLS.set(tests::PAGE_PREDICATE_CALLS.get() + 1);
 
-        let key = predicate.required_columns().single_key()?;
+        let key = single_key(predicate)?;
         let Some(converter) = key.statistics_converter(self.parquet_schema) else {
             debug!("Could not create statistics converter for {key:?}");
             return None;
@@ -970,6 +975,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion_pruning::PruningPredicateBuilder;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
@@ -1166,5 +1172,44 @@ mod tests {
             .set_column_metadata(vec![column])
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn single_key_requires_one_key() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let cmp = |name: &str, idx, op| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new(name, idx)),
+                op,
+                lit(1),
+            ))
+        };
+        let one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cmp("a", 0, Operator::Gt),
+            Operator::And,
+            cmp("a", 0, Operator::Lt),
+        ));
+        let pp = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(one)
+            .unwrap();
+        assert_eq!(
+            single_key(&pp),
+            Some(&datafusion_common::Column::from_name("a"))
+        );
+
+        let two: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cmp("a", 0, Operator::Gt),
+            Operator::And,
+            cmp("b", 1, Operator::Lt),
+        ));
+        let pp = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(two)
+            .unwrap();
+        assert_eq!(single_key(&pp), None);
     }
 }

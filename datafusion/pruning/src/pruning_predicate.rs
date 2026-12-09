@@ -1043,30 +1043,16 @@ impl<K> RequiredColumns<K> {
     /// * `a > 5 OR a < 10` returns `Some(a)`
     /// * `a > 5 OR b < 10` returns `None`
     /// * `true` returns None
-    #[deprecated(since = "57.0.0", note = "use `RequiredColumns::single_key` instead")]
+    #[deprecated(
+        since = "57.0.0",
+        note = "use `RequiredColumns::keys` and compare the keys instead"
+    )]
     pub fn single_column(&self) -> Option<&phys_expr::Column> {
         let (first, rest) = self.columns.split_first()?;
         rest.iter()
             .all(|statistic| statistic.expr.eq(&first.expr))
             .then(|| first.expr.downcast_ref::<phys_expr::Column>())
             .flatten()
-    }
-
-    /// Returns the key of every required statistic, if they all have the
-    /// same key. Returns `None` if the predicate reads the statistics of
-    /// several keys, or of none.
-    ///
-    /// Examples, for the default [`Column`] key:
-    /// * `a > 5 OR a < 10` returns `Some(a)`
-    /// * `a > 5 OR b < 10` returns `None`
-    /// * `true` returns `None`
-    pub fn single_key(&self) -> Option<&K>
-    where
-        K: PartialEq,
-    {
-        let mut keys = self.keys();
-        let first = keys.next()?;
-        keys.all(|key| key == first).then_some(first)
     }
 
     /// Returns the expression that each required statistic describes: a
