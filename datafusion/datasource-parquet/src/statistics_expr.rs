@@ -50,7 +50,7 @@ use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion_pruning::StatisticsResolver;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::parquet_column;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 
 /// Names the Parquet statistics of one expression of a pruning predicate:
 /// the statistics of one leaf column of one file.
@@ -78,6 +78,9 @@ pub(crate) struct ParquetStatisticsKey {
     field: FieldRef,
     /// The index of the leaf column that holds the values.
     leaf: usize,
+    /// The path of that leaf column. A leaf index is valid in one file
+    /// only, and the path detects the use of the key with another file.
+    leaf_path: ColumnPath,
 }
 
 impl ParquetStatisticsKey {
@@ -86,12 +89,21 @@ impl ParquetStatisticsKey {
         self.leaf
     }
 
-    /// Returns a converter for the statistics of this key. `parquet_schema`
-    /// is the schema of the file that the key was resolved for.
+    /// Returns a converter for the statistics of this key.
+    ///
+    /// Returns `None` if `parquet_schema` does not have the leaf column of
+    /// this key at the same index. This is the case for a file with another
+    /// column order than the file that the key was resolved for. Then the
+    /// caller cannot prune, but it does not read another column.
     pub(crate) fn statistics_converter<'a>(
         &'a self,
         parquet_schema: &'a SchemaDescriptor,
     ) -> Option<StatisticsConverter<'a>> {
+        if self.leaf >= parquet_schema.num_columns()
+            || parquet_schema.column(self.leaf).path() != &self.leaf_path
+        {
+            return None;
+        }
         StatisticsConverter::from_column_index(self.leaf, &self.field, parquet_schema)
             .ok()
     }
@@ -131,6 +143,7 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
         Some(ParquetStatisticsKey {
             field: Arc::clone(field),
             leaf,
+            leaf_path: self.parquet_schema.column(leaf).path().clone(),
         })
     }
 }

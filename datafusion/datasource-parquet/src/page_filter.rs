@@ -114,6 +114,7 @@ pub struct PagePruningAccessPlanFilter {
 /// The filter prunes with the statistics of columns and of struct fields.
 /// Use it only with the page index of a file that has the schemas that the
 /// builder got.
+/// For a file with another column layout, the filter does not prune.
 ///
 /// # Supported predicates
 ///
@@ -1172,6 +1173,75 @@ mod tests {
             .set_column_metadata(vec![column])
             .build()
             .unwrap()
+    }
+
+    /// Writes one row group with the columns in `names`, in that order.
+    /// Every value of `a` is 10 and every value of `b` is 0.
+    fn file_with_columns(
+        names: [&str; 2],
+    ) -> (SchemaRef, ParquetRecordBatchReaderBuilder<Bytes>) {
+        let schema = Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let columns = names
+            .iter()
+            .map(|name| {
+                let value = if *name == "a" { 10 } else { 0 };
+                Arc::new(Int32Array::from(vec![value; 4])) as ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        let options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(writer.into_inner().unwrap()),
+            options,
+        )
+        .unwrap();
+        (schema, reader)
+    }
+
+    /// A filter holds the leaf column indexes of the file that it was built
+    /// for. In another file the same index can be another column.
+    #[test]
+    fn filter_for_another_file_does_not_prune() {
+        let (schema, reader) = file_with_columns(["a", "b"]);
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            lit(5i32),
+        ));
+        let filter = PagePruningAccessPlanFilterBuilder::new(
+            &expr,
+            &schema,
+            reader.parquet_schema(),
+        )
+        .build();
+
+        // Every row of both files matches `a > 5`.
+        for names in [["a", "b"], ["b", "a"]] {
+            let (schema, reader) = file_with_columns(names);
+            let metrics =
+                ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
+            let plan = filter.prune_plan_with_page_index(
+                ParquetAccessPlan::new_all(1),
+                &schema,
+                reader.parquet_schema(),
+                reader.metadata(),
+                &metrics,
+            );
+            assert_eq!(
+                selected_row_count(&plan, reader.metadata().row_groups()),
+                4,
+                "columns {names:?}"
+            );
+        }
     }
 
     #[test]

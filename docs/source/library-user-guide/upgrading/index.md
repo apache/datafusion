@@ -214,6 +214,11 @@ the file:
 +        .build();
 ```
 
+Build one filter for each file. Before, one filter could prune every file of a
+scan, because it found each column by name in each file. A filter now holds
+leaf column indexes of the file that it was built for. If you use it with a
+file that has another column layout, the filter does not prune that file.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which
