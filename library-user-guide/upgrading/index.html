@@ -616,6 +616,46 @@ types (via <code class="docutils literal notranslate"><span class="pre">is::&lt;
 implementations need no changes. <code class="docutils literal notranslate"><span class="pre">ParquetSource::parquet_file_reader_factory</span></code>
 returns the trait object to downcast.</p>
 </section>
+<section id="pruningpredicate-has-a-statistics-key-type">
+<h3><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type<a class="headerlink" href="#pruningpredicate-has-a-statistics-key-type" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code>, <code class="docutils literal notranslate"><span class="pre">RequiredColumns</span></code> and <code class="docutils literal notranslate"><span class="pre">PruningPredicateBuilder</span></code> have a new
+type parameter with a default, and the new trait <code class="docutils literal notranslate"><span class="pre">PruningStatisticsSource</span></code> has
+methods with the same names as <code class="docutils literal notranslate"><span class="pre">PruningStatistics</span></code>
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27736">#27736</a>). Most code compiles
+without changes.</p>
+<p>Code that imports both traits must name the trait in a call:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-let min = statistics.min_values(&amp;column);</span>
+<span class="gi">+let min = PruningStatistics::min_values(&amp;statistics, &amp;column);</span>
+</pre></div>
+</div>
+<p>Code that lets the compiler infer the type of a <code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> or a
+<code class="docutils literal notranslate"><span class="pre">RequiredColumns</span></code> from nothing else must name the type.</p>
+<p>The type parameter is the statistics key. It lets a statistics source prune
+on expressions that are not columns, such as the fields of a struct. See the
+<a class="reference external" href="https://docs.rs/datafusion-pruning/latest/datafusion_pruning/"><code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code> crate documentation</a> for an overview of statistics keys,
+resolvers and statistics sources.</p>
+<p><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> has the same type parameter with the same default, and
+<code class="docutils literal notranslate"><span class="pre">PruningPredicate::literal_guarantees</span></code> returns guarantees with the key type of
+the predicate.</p>
+</section>
+<section id="pagepruningaccessplanfilter-new-is-replaced-by-a-builder">
+<span id="pagepruningaccessplanfilternew-is-replaced-by-a-builder"></span><h3><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder<a class="headerlink" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter</span></code> is built for one Parquet file, so that it can
+prune with the statistics of struct fields
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27736">#27736</a>). Use
+<code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilterBuilder</span></code>, which also takes the Parquet schema of
+the file:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-let filter = PagePruningAccessPlanFilter::new(&amp;predicate, schema);</span>
+<span class="gi">+let filter =</span>
+<span class="gi">+    PagePruningAccessPlanFilterBuilder::new(&amp;predicate, &amp;schema, parquet_schema)</span>
+<span class="gi">+        .build();</span>
+</pre></div>
+</div>
+<p>Build one filter for each file. Before, one filter could prune every file of a
+scan, because it found each column by name in each file. A filter now holds
+leaf column indexes of the file that it was built for. If you use it with a
+file that has another column layout, the filter does not prune that file.</p>
+</section>
 <section id="copy-to-ordering">
 <h3><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering<a class="headerlink" href="#copy-to-ordering" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> no longer guarantees preservation of its input’s ordering, which
@@ -1161,6 +1201,8 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-spark-moved-to-its-own-repository"><code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> moved to its own repository</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sparkoptions-mapkeydeduppolicy-and-configoptions-spark-removed"><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code>, <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> removed</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetfilereaderfactory-adds-any-as-a-supertrait"><code class="docutils literal notranslate"><span class="pre">ParquetFileReaderFactory</span></code> adds <code class="docutils literal notranslate"><span class="pre">Any</span></code> as a supertrait</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pruningpredicate-has-a-statistics-key-type"><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitioned-by-column-names-are-normalized-like-other-identifiers"><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deprecated-expr-wildcard-has-been-removed">Deprecated <code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code> has been removed</a></li>
