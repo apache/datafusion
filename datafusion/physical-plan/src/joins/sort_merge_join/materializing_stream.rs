@@ -1596,20 +1596,8 @@ impl MaterializingSortMergeJoinStream {
                 //     batch of pairs accumulates — then advance streamed.
                 //     The group stays for the next streamed row.
                 Ordering::Equal => {
-                    let mut straddled = false;
-                    while !self.pair_streamed_row_with_group() {
-                        self.freeze_and_emit(emitter).await?;
-                        straddled = true;
-                    }
-                    // The deferred filter needs a row's pairs back to back, and a
-                    // Full join's next `freeze_all` stages null-joined buffered
-                    // rows ahead of the rest of a row that straddled a freeze.
-                    if straddled
-                        && self.deferred_filtering
-                        && self.join_type == JoinType::Full
-                    {
-                        self.restore_spilled_batches_for_freeze().await?;
-                        self.freeze_streamed()?;
+                    if !self.pair_streamed_row_with_group() {
+                        self.pair_rest_of_streamed_row(emitter).await?;
                     }
                     if !self.try_advance_streamed_row() {
                         self.load_next_streamed_batch().await?;
@@ -1631,6 +1619,26 @@ impl MaterializingSortMergeJoinStream {
 
         // 5. Flush everything that remains.
         self.on_children_exhausted(emitter).await
+    }
+
+    /// The rest of `Equal` once a full batch of pairs accumulated: freezes and
+    /// pairs on until the streamed row has paired with the whole buffered group.
+    async fn pair_rest_of_streamed_row(
+        &mut self,
+        emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
+    ) -> Result<()> {
+        self.freeze_and_emit(emitter).await?;
+        while !self.pair_streamed_row_with_group() {
+            self.freeze_and_emit(emitter).await?;
+        }
+        // The deferred filter needs a row's pairs back to back, and a Full
+        // join's next `freeze_all` stages null-joined buffered rows ahead of the
+        // rest of a row that straddled a freeze.
+        if self.deferred_filtering && self.join_type == JoinType::Full {
+            self.restore_spilled_batches_for_freeze().await?;
+            self.freeze_streamed()?;
+        }
+        Ok(())
     }
 
     /// `Equal`: pair the current streamed row with every row of the
