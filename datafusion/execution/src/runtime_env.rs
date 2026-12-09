@@ -116,7 +116,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.memory_pool".to_string(),
                 value: memory_pool,
-                description: "The memory pool that enforces `datafusion.runtime.memory_limit`: 'greedy' or 'fair'. 'greedy' grants memory first come, first served. 'fair' divides memory evenly between the operators that can spill. Setting this option requires a memory limit. NULL when there is no memory limit.",
+                description: "The name of the memory pool, such as 'unbounded' when there is no memory limit. SET accepts 'greedy' or 'fair' and requires a memory limit. 'greedy' grants memory first come, first served. 'fair' divides memory evenly between the operators that can spill.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_temp_directory_size".to_string(),
@@ -280,10 +280,7 @@ impl RuntimeEnv {
             MemoryLimit::Unknown => None,
         };
 
-        let memory_pool_value = match self.memory_pool.name() {
-            name @ ("greedy" | "fair") => Some(name.to_string()),
-            _ => None,
-        };
+        let memory_pool_value = Some(self.memory_pool.name().to_string());
 
         let max_temp_dir_size = self.disk_manager.max_temp_directory_size();
         let max_temp_dir_value = format_byte_size(max_temp_dir_size);
@@ -550,7 +547,7 @@ impl RuntimeEnvBuilder {
     pub fn entries(&self) -> Vec<ConfigEntry> {
         RuntimeConfigValues {
             memory_limit: None,
-            memory_pool: None,
+            memory_pool: Some("unbounded".to_string()),
             max_temp_directory_size: Some("100G".to_string()),
             max_spill_merge_fan_in: Some("0".to_string()),
             temp_directory: None,
@@ -583,5 +580,78 @@ impl RuntimeEnvBuilder {
             );
         }
         docs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::{Display, Formatter};
+
+    use super::*;
+    use crate::memory_pool::MemoryReservation;
+
+    fn memory_pool_entry(pool: Arc<dyn MemoryPool>) -> Option<String> {
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build()
+            .unwrap();
+        runtime_env
+            .config_entries()
+            .into_iter()
+            .find(|entry| entry.key == "datafusion.runtime.memory_pool")
+            .unwrap()
+            .value
+    }
+
+    #[derive(Debug)]
+    struct CustomPool(GreedyMemoryPool);
+
+    impl Display for CustomPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "custom")
+        }
+    }
+
+    impl MemoryPool for CustomPool {
+        fn name(&self) -> &str {
+            "custom"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.0.grow(reservation, additional)
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.0.shrink(reservation, shrink)
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.0.try_grow(reservation, additional)
+        }
+        fn reserved(&self) -> usize {
+            self.0.reserved()
+        }
+    }
+
+    #[test]
+    fn memory_pool_entry_reports_the_pool_name() {
+        assert_eq!(
+            memory_pool_entry(Arc::new(UnboundedMemoryPool::default())).as_deref(),
+            Some("unbounded")
+        );
+        assert_eq!(
+            memory_pool_entry(Arc::new(TrackConsumersPool::new(
+                GreedyMemoryPool::new(1024),
+                NonZeroUsize::new(5).unwrap(),
+            )))
+            .as_deref(),
+            Some("greedy")
+        );
+        assert_eq!(
+            memory_pool_entry(Arc::new(CustomPool(GreedyMemoryPool::new(1024))))
+                .as_deref(),
+            Some("custom")
+        );
     }
 }

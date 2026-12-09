@@ -602,7 +602,7 @@ datafusion.runtime.memory_limit unlimited
 query TT
 SHOW datafusion.runtime.memory_pool
 ----
-datafusion.runtime.memory_pool NULL
+datafusion.runtime.memory_pool unbounded
 
 statement error DataFusion error: Error during planning: Cannot set 'datafusion\.runtime\.memory_pool' without a memory limit\. Set 'datafusion\.runtime\.memory_limit' first
 SET datafusion.runtime.memory_pool = 'fair'
