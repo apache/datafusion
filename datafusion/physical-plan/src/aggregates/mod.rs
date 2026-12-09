@@ -2269,16 +2269,10 @@ impl ExecutionPlan for AggregateExec {
                 ..Self::clone(&*self)
             })),
             ChildrenPropertiesMode::Recompute => {
-                let aggr_expr = match self.mode.input_mode() {
-                    AggregateInputMode::Partial => {
-                        match_state_direction(self.aggr_expr(), &children[0])
-                    }
-                    AggregateInputMode::Raw => self.aggr_expr().to_vec(),
-                };
                 let mut me = AggregateExec::try_new_with_schema(
                     self.mode,
                     Arc::clone(self.group_by()),
-                    aggr_expr,
+                    self.aggr_expr().to_vec(),
                     self.clone_filter_exprs(),
                     Arc::clone(&children[0]),
                     Arc::clone(&self.input_schema),
@@ -3084,55 +3078,6 @@ fn determine_finer(
         candidate.partial_cmp(ordering).map(|cmp| cmp.is_gt())
     } else {
         Some(true)
-    }
-}
-
-/// Reverses the expressions in `aggr_expr` that the producer of the state in
-/// `input` has reversed (#27458).
-///
-/// Only the direction is copied: the producer's expressions can carry
-/// settings valid only for its own input, such as `with_beneficial_ordering`.
-fn match_state_direction(
-    aggr_expr: &[Arc<AggregateFunctionExpr>],
-    input: &Arc<dyn ExecutionPlan>,
-) -> Vec<Arc<AggregateFunctionExpr>> {
-    let Some(producer) = find_state_producer(input) else {
-        return aggr_expr.to_vec();
-    };
-    let producer = producer.aggr_expr();
-    if producer.len() != aggr_expr.len() {
-        return aggr_expr.to_vec();
-    }
-    aggr_expr
-        .iter()
-        .zip(producer)
-        .map(|(expr, produced)| {
-            // `first_value` and `last_value` reverse into each other and merge
-            // by comparing orderings, so they need no sync. Reversing them would
-            // also rename the expression away from its output field.
-            if expr.is_reversed() == produced.is_reversed()
-                || expr.fun().name() != produced.fun().name()
-            {
-                return Arc::clone(expr);
-            }
-            expr.reverse_expr()
-                .map_or_else(|| Arc::clone(expr), Arc::new)
-        })
-        .collect()
-}
-
-/// Returns the nearest [`AggregateExec`] below `input` if it outputs state.
-fn find_state_producer(input: &Arc<dyn ExecutionPlan>) -> Option<&AggregateExec> {
-    let mut plan = input;
-    loop {
-        if let Some(agg_exec) = plan.downcast_ref::<AggregateExec>() {
-            return (agg_exec.mode().output_mode() == AggregateOutputMode::Partial)
-                .then_some(agg_exec);
-        }
-        match plan.children().as_slice() {
-            [child] => plan = child,
-            _ => return None,
-        }
     }
 }
 
@@ -10761,8 +10706,8 @@ mod tests {
         Ok(())
     }
 
-    /// A `Final` above a `PartialReduce` must follow a `Partial` that
-    /// reversed `nth_value` after the input ordering changed (#27458).
+    /// A `Final` above a `PartialReduce` reads the state of a reversed
+    /// `nth_value` correctly (#27458).
     #[tokio::test]
     async fn final_over_partial_reduce_follows_reversed_partial() -> Result<()> {
         use crate::execution_plan::replace_children_if_necessary;
