@@ -192,6 +192,10 @@ name = "range_repartition"
 
 [[bench]]
 harness = false
+name = "hash_repartition"
+
+[[bench]]
+harness = false
 name = "unnest"
 
 [[bench]]
