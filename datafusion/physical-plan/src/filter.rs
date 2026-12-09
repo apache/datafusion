@@ -1254,11 +1254,25 @@ fn compute_fallback_selectivity(
     let mut selectivity = 1.0;
     let mut has_unhandled = false;
 
-    for expr in conjuncts {
+    for (index, expr) in conjuncts.iter().enumerate() {
+        // Another conjunct that rejects nulls on the column already accounts
+        // for an `IS NOT NULL` on it.
+        if let Some((column, false)) = null_check_column(expr)
+            && conjuncts.iter().enumerate().any(|(other_index, other)| {
+                other_index != index
+                    && null_check_column(other).is_none()
+                    && rejects_nulls(other, column)
+            })
+        {
+            continue;
+        }
+
         if let Some((column, estimate)) =
-            string_selectivity(expr, schema, input_stats, default_selectivity).or_else(
-                || in_list_selectivity(expr.downcast_ref::<InListExpr>()?, input_stats),
-            )
+            string_selectivity(expr, schema, input_stats, default_selectivity)
+                .or_else(|| {
+                    in_list_selectivity(expr.downcast_ref::<InListExpr>()?, input_stats)
+                })
+                .or_else(|| null_check_selectivity(expr, input_stats))
         {
             column_selectivities
                 .entry(column)
@@ -1711,6 +1725,29 @@ fn null_check_num_rows(
         input_stats.num_rows.sub(&null_count)
     };
     num_rows.get_value().is_some().then_some(num_rows)
+}
+
+/// Returns true if `expr` is never true when `column` is NULL.
+fn rejects_nulls(expr: &Arc<dyn PhysicalExpr>, column: usize) -> bool {
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::Or
+    {
+        return rejects_nulls(binary.left(), column)
+            && rejects_nulls(binary.right(), column);
+    }
+    collect_null_rejecting_columns(expr).contains(&column)
+}
+
+/// Returns the checked column and the fraction of input rows that pass, when
+/// `expr` is a null check on a column with a known null count.
+fn null_check_selectivity(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_stats: &Statistics,
+) -> Option<(usize, f64)> {
+    let (column, is_null) = null_check_column(expr)?;
+    let rows = *null_check_num_rows(input_stats, column, is_null)?.get_value()?;
+    let input_rows = *input_stats.num_rows.get_value()?;
+    (input_rows > 0).then(|| (column, rows as f64 / input_rows as f64))
 }
 
 /// Builds the statistics of a bare null check on `column` that keeps
@@ -5220,6 +5257,97 @@ mod tests {
             assert_eq!(checked.byte_size, column_bytes);
             assert_eq!(stats.column_statistics[0].byte_size, column_bytes);
         }
+        Ok(())
+    }
+
+    // A null check inside a conjunction is estimated from the null count, not
+    // the default selectivity.
+    #[tokio::test]
+    async fn test_filter_statistics_null_check_in_conjunction() -> Result<()> {
+        use Precision::{Exact, Inexact};
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        for (null_count, keep_nulls, expected_rows) in
+            [(0, false, 100), (30, false, 70), (30, true, 30)]
+        {
+            let input: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+                Statistics {
+                    num_rows: Exact(100),
+                    total_byte_size: Exact(800),
+                    column_statistics: vec![
+                        ColumnStatistics {
+                            null_count: Exact(null_count),
+                            ..ColumnStatistics::new_unknown()
+                        },
+                        ColumnStatistics {
+                            min_value: Exact(ScalarValue::Int32(Some(1))),
+                            max_value: Exact(ScalarValue::Int32(Some(10))),
+                            ..ColumnStatistics::new_unknown()
+                        },
+                    ],
+                },
+                schema.clone(),
+            ));
+            let null_check = if keep_nulls {
+                is_null(col("a", &schema)?)?
+            } else {
+                is_not_null(col("a", &schema)?)?
+            };
+            let predicate = binary(
+                null_check,
+                Operator::And,
+                binary(col("b", &schema)?, Operator::Gt, lit(0i32), &schema)?,
+                &schema,
+            )?;
+            let filter = FilterExecBuilder::new(predicate, input).build()?;
+            let stats =
+                StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
+            assert_eq!(stats.num_rows, Inexact(expected_rows));
+        }
+        Ok(())
+    }
+
+    // `IS NOT NULL` adds nothing next to a conjunct that already rejects nulls
+    // on the same column, here an OR of LIKEs.
+    #[tokio::test]
+    async fn test_filter_statistics_redundant_is_not_null() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Exact(100),
+                total_byte_size: Precision::Exact(800),
+                column_statistics: vec![ColumnStatistics {
+                    null_count: Precision::Exact(50),
+                    ..ColumnStatistics::new_unknown()
+                }],
+            },
+            schema.clone(),
+        ));
+        let like = |pattern: &str| -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(LikeExpr::new(
+                false,
+                false,
+                col("a", &schema)?,
+                lit(ScalarValue::Utf8(Some(pattern.to_owned()))),
+            )))
+        };
+        let likes = binary(like("%x%")?, Operator::Or, like("%y%")?, &schema)?;
+        let with_check = binary(
+            is_not_null(col("a", &schema)?)?,
+            Operator::And,
+            Arc::clone(&likes),
+            &schema,
+        )?;
+        let num_rows = |predicate| -> Result<Precision<usize>> {
+            let filter = FilterExecBuilder::new(predicate, Arc::clone(&input)).build()?;
+            Ok(StatisticsContext::new()
+                .compute(&filter, &StatisticsArgs::new())?
+                .num_rows)
+        };
+        assert_eq!(num_rows(with_check)?, num_rows(likes)?);
         Ok(())
     }
 
