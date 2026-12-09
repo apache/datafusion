@@ -470,6 +470,32 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
         .collect()
 }
 
+/// Bytes reserved on the global disk quota for one write. Whatever is not
+/// committed is refunded when the reservation is dropped, so every early
+/// return gives back the bytes that did not reach the file.
+struct DiskReservation<'a> {
+    used: &'a AtomicU64,
+    remaining: u64,
+}
+
+impl DiskReservation<'_> {
+    /// Keeps up to `n` reserved bytes against the quota and returns how many
+    /// were kept.
+    fn commit(&mut self, n: u64) -> u64 {
+        let n = n.min(self.remaining);
+        self.remaining -= n;
+        n
+    }
+}
+
+impl Drop for DiskReservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.used.fetch_sub(self.remaining, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct FileSpillWriter {
     file: std::fs::File,
     disk_manager: Arc<DiskManager>,
@@ -483,19 +509,17 @@ impl std::io::Write for FileSpillWriter {
             return Ok(0);
         }
 
-        let new_global = self
-            .disk_manager
-            .used_disk_space
-            .fetch_add(len, Ordering::Relaxed)
-            + len;
+        let used = &self.disk_manager.used_disk_space;
+        let new_global = used.fetch_add(len, Ordering::Relaxed) + len;
+        // Every return path below refunds whatever was not committed.
+        let mut reservation = DiskReservation {
+            used,
+            remaining: len,
+        };
 
         let limit = self.disk_manager.max_temp_directory_size();
 
         if new_global > limit {
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(len, Ordering::Relaxed);
-
             return Err(std::io::Error::other(format!(
                 "The used disk space during the spilling process has exceeded the allowable limit of {}. \
                         Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
@@ -503,27 +527,14 @@ impl std::io::Write for FileSpillWriter {
             )));
         }
 
-        // A single `write` reports how many bytes reached the file, so the
-        // writer refunds exactly the reserved bytes that did not. With
-        // `write_all`, a failure after a partial write hides that count.
-        let written = match self.file.write(buf) {
-            Ok(n) => n,
-            Err(e) => {
-                self.disk_manager
-                    .used_disk_space
-                    .fetch_sub(len, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
-        let written_u64 = written as u64;
-        if written_u64 < len {
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(len - written_u64, Ordering::Relaxed);
-        }
+        // A single `write` reports how many bytes reached the file, so only
+        // those are committed. With `write_all`, a failure after a partial
+        // write hides that count.
+        let written = self.file.write(buf)?;
+        let committed = reservation.commit(written as u64);
 
         self.current_file_disk_usage
-            .fetch_add(written_u64, Ordering::Relaxed);
+            .fetch_add(committed, Ordering::Relaxed);
 
         Ok(written)
     }
@@ -1266,6 +1277,23 @@ mod tests {
         // After drop: used_disk_space must be zero (no leak)
         assert_eq!(dm.used_disk_space(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_over_limit_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(
+            DiskManagerBuilder::default()
+                .with_max_temp_directory_size(4)
+                .build()?,
+        );
+        let file = dm.create_tmp_file("test_over_limit_write")?;
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        assert!(std::io::Write::write(&mut writer, b"too long").is_err());
+        assert_eq!(dm.used_disk_space(), 2);
+        writer.write_all(b"ok")?;
+        assert_eq!(dm.used_disk_space(), 4);
         Ok(())
     }
 
