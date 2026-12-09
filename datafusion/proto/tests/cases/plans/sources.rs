@@ -57,11 +57,149 @@ use datafusion_proto::physical_plan::{
 };
 use datafusion_proto::protobuf;
 use datafusion_proto::protobuf::PhysicalPlanNode;
+use datafusion_proto::protobuf::file_source_node::FileSourceType;
 use prost::Message;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::vec;
+
+#[test]
+fn parquet_decode_rejects_out_of_bounds_projection_bytes() {
+    // https://github.com/apache/datafusion/issues/27327: an empty schema with
+    // legacy projection [10] and no predicate must return an error, not panic.
+    use protobuf::data_source_node::SourceType;
+    use protobuf::file_source_node::FileSourceType;
+    let node = PhysicalPlanNode {
+        physical_plan_type: Some(
+            protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+                protobuf::DataSourceExecNode {
+                    source: Some(protobuf::DataSourceNode {
+                        source_type: Some(SourceType::File(protobuf::FileScanNode {
+                            base: Some(protobuf::FileScanExecConf {
+                                schema: Some(Default::default()),
+                                projection: vec![10],
+                                ..Default::default()
+                            }),
+                            source: Some(protobuf::FileSourceNode {
+                                file_source_type: Some(FileSourceType::Parquet(
+                                    Default::default(),
+                                )),
+                            }),
+                        })),
+                    }),
+                },
+            ),
+        ),
+    };
+    let ctx = SessionContext::new();
+    let err = physical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx())
+        .unwrap_err()
+        .to_string();
+    assert_contains!(&err, "FileScanExecConf.projection");
+    assert_contains!(&err, "project index 10 out of bounds, max field 0");
+}
+
+/// Returns the legacy column-index projection of an encoded file scan.
+fn legacy_projection_mut(node: &mut PhysicalPlanNode) -> Result<&mut Vec<u32>> {
+    use protobuf::data_source_node::SourceType;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+        protobuf::DataSourceExecNode {
+            source:
+                Some(protobuf::DataSourceNode {
+                    source_type:
+                        Some(SourceType::File(protobuf::FileScanNode {
+                            base: Some(base),
+                            ..
+                        })),
+                }),
+        },
+    )) = node.physical_plan_type.as_mut()
+    else {
+        return internal_err!("Expected file scan node");
+    };
+    Ok(&mut base.projection)
+}
+
+#[test]
+fn parquet_decode_validates_legacy_projection() -> Result<()> {
+    let ctx = SessionContext::new();
+    let task_ctx = ctx.task_ctx();
+    let codec = DefaultPhysicalExtensionCodec {};
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+
+    for with_predicate in [false, true] {
+        let mut source = ParquetSource::new(Arc::clone(&schema));
+        if with_predicate {
+            source = source.with_predicate(lit(true));
+        }
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source),
+        )
+        .build();
+        let node = PhysicalPlanNode::try_from_physical_plan(
+            DataSourceExec::from_data_source(config),
+            &codec,
+        )?;
+
+        for projection in [
+            vec![],
+            vec![0],
+            vec![0, 0],
+            vec![1],
+            vec![0, 1],
+            vec![u32::MAX],
+        ] {
+            let mut node = node.clone();
+            *legacy_projection_mut(&mut node)? = projection.clone();
+
+            let result = node.try_into_physical_plan(&task_ctx, &codec);
+            if let Some(index) = projection.iter().find(|&&index| index >= 1) {
+                assert_contains!(
+                    result.unwrap_err().to_string(),
+                    format!("project index {index} out of bounds, max field 1")
+                );
+            } else {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parquet_decode_legacy_projection_preserves_predicate_schema_order() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let predicate = Arc::new(CustomPredicateExpr {
+        inner: Arc::new(Column::new("label", 0)),
+    });
+    let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
+    let config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+            .build();
+
+    let codec = CustomPhysicalExtensionCodec::default();
+    let mut node = PhysicalPlanNode::try_from_physical_plan(
+        DataSourceExec::from_data_source(config),
+        &codec,
+    )?;
+    *legacy_projection_mut(&mut node)? = vec![1, 0];
+
+    node.try_into_physical_plan(&SessionContext::new().task_ctx(), &codec)?;
+
+    let decoded_schema = codec.decoded_schema.lock().unwrap().take().unwrap();
+    let names: Vec<_> = decoded_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    assert_eq!(names, ["label", "id"]);
+    Ok(())
+}
 
 #[test]
 fn parquet_schema_provider_requires_extension_codec() -> Result<()> {
@@ -141,11 +279,9 @@ fn roundtrip_parquet_exec_with_pruning_predicate() -> Result<()> {
         )?;
         #[cfg(feature = "json")]
         let roundtripped = super::roundtrip_test_json_and_return(roundtripped, &ctx)?;
-        let node = PhysicalPlanNode::try_from_physical_plan(roundtripped, &codec)?;
-        let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
-            node.physical_plan_type
-        else {
-            return internal_err!("Expected ParquetScan node");
+        let mut node = PhysicalPlanNode::try_from_physical_plan(roundtripped, &codec)?;
+        let (_, FileSourceType::Parquet(scan)) = file_scan_parts(&mut node)? else {
+            return internal_err!("Expected Parquet source");
         };
         assert_eq!(
             scan.metadata_size_hint,
@@ -239,15 +375,7 @@ fn file_scan_rejects_zero_batch_size() -> Result<()> {
         DataSourceExec::from_data_source(scan_config),
         &codec,
     )?;
-    let Some(protobuf::physical_plan_node::PhysicalPlanType::ParquetScan(scan)) =
-        node.physical_plan_type.as_mut()
-    else {
-        return internal_err!("Expected ParquetScan node");
-    };
-    scan.base_conf
-        .as_mut()
-        .expect("Parquet scan has a base config")
-        .batch_size = Some(0);
+    file_scan_parts(&mut node)?.0.batch_size = Some(0);
 
     let ctx = SessionContext::new();
     let err = node
@@ -385,7 +513,7 @@ fn roundtrip_arrow_stream_scan() -> Result<()> {
 
 #[test]
 fn arrow_scan_without_format_field_decodes_as_file_format() -> Result<()> {
-    // Payloads encoded before `ArrowScanExecNode.format` existed carry no
+    // Payloads encoded before the Arrow `format` field existed carry no
     // format discriminator; they must keep decoding as the IPC file format.
     let file_schema =
         Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, false)]));
@@ -411,11 +539,11 @@ fn arrow_scan_without_format_field_decodes_as_file_format() -> Result<()> {
     let mut node = PhysicalPlanNode::decode(bytes.as_ref()).map_err(|e| {
         internal_datafusion_err!("Failed to decode PhysicalPlanNode: {e}")
     })?;
-    match node.physical_plan_type.as_mut() {
-        Some(protobuf::physical_plan_node::PhysicalPlanType::ArrowScan(scan)) => {
-            scan.format = protobuf::ArrowIpcFormat::File as i32;
+    match file_scan_parts(&mut node)? {
+        (_, FileSourceType::Arrow(source)) => {
+            source.format = protobuf::ArrowIpcFormat::File as i32;
         }
-        other => return internal_err!("Expected ArrowScan node, got {other:?}"),
+        other => return internal_err!("Expected Arrow source, got {other:?}"),
     }
 
     let ctx = SessionContext::new();
@@ -471,16 +599,13 @@ fn roundtrip_json_scan_preserves_format_options() -> Result<()> {
     // Payloads written before these fields existed must keep their historical
     // defaults: newline-delimited JSON without compression or primitive coercion.
     let mut node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
-    match node.physical_plan_type.as_mut() {
-        Some(protobuf::physical_plan_node::PhysicalPlanType::JsonScan(scan)) => {
-            scan.newline_delimited = None;
-            scan.coerce_primitive = None;
-            scan.base_conf
-                .as_mut()
-                .expect("JSON scan has a base config")
-                .file_compression_type = None;
+    match file_scan_parts(&mut node)? {
+        (base, FileSourceType::Json(source)) => {
+            source.newline_delimited = None;
+            source.coerce_primitive = None;
+            base.file_compression_type = None;
         }
-        other => return internal_err!("Expected JsonScan node, got {other:?}"),
+        other => return internal_err!("Expected Json source, got {other:?}"),
     }
     let decoded = node.try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)?;
     let file_scan = decoded
@@ -625,13 +750,13 @@ fn roundtrip_csv_scan_preserves_format_options() -> Result<()> {
         assert_eq!(csv_source.escape(), Some(b'\\'));
         assert_eq!(csv_source.comment(), Some(b'#'));
         assert_eq!(csv_source.terminator(), Some(0xff));
-        let node =
+        let mut node =
             PhysicalPlanNode::try_from_physical_plan(Arc::clone(&roundtripped), &codec)?;
-        match node.physical_plan_type {
-            Some(protobuf::physical_plan_node::PhysicalPlanType::CsvScan(scan)) => {
+        match file_scan_parts(&mut node)? {
+            (_, FileSourceType::Csv(scan)) => {
                 assert_eq!(scan.newlines_in_values, newlines_in_values.unwrap_or(false));
             }
-            other => return internal_err!("Expected CsvScan node, got {other:?}"),
+            other => return internal_err!("Expected Csv source, got {other:?}"),
         }
         assert!(csv_source.truncate_rows());
         assert_eq!(file_scan.file_compression_type, FileCompressionType::GZIP);
@@ -643,11 +768,11 @@ fn roundtrip_csv_scan_preserves_format_options() -> Result<()> {
         for invalid_terminator in [vec![], vec![b'\r', b'\n']] {
             let mut node =
                 PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)?;
-            match node.physical_plan_type.as_mut() {
-                Some(protobuf::physical_plan_node::PhysicalPlanType::CsvScan(scan)) => {
+            match file_scan_parts(&mut node)? {
+                (_, FileSourceType::Csv(scan)) => {
                     scan.terminator = Some(invalid_terminator);
                 }
-                other => return internal_err!("Expected CsvScan node, got {other:?}"),
+                other => return internal_err!("Expected Csv source, got {other:?}"),
             }
             let err = node
                 .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
@@ -725,6 +850,115 @@ async fn roundtrip_parquet_exec_with_table_partition_cols() -> Result<()> {
     roundtrip_test(DataSourceExec::from_data_source(scan_config))
 }
 
+#[derive(Debug, Clone, Eq)]
+struct CustomPredicateExpr {
+    inner: Arc<dyn PhysicalExpr>,
+}
+
+// Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
+impl PartialEq for CustomPredicateExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.eq(&other.inner)
+    }
+}
+
+impl std::hash::Hash for CustomPredicateExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.hash(state);
+    }
+}
+
+impl Display for CustomPredicateExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CustomPredicateExpr")
+    }
+}
+
+impl PhysicalExpr for CustomPredicateExpr {
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        unreachable!()
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        unreachable!()
+    }
+
+    fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
+        unreachable!()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.inner]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(self)
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+/// Decodes [`CustomPredicateExpr`] and records the schema it was decoded against.
+#[derive(Debug, Default)]
+struct CustomPhysicalExtensionCodec {
+    decoded_schema: std::sync::Mutex<Option<Schema>>,
+}
+impl PhysicalExtensionCodec for CustomPhysicalExtensionCodec {
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        unreachable!()
+    }
+
+    fn try_encode(
+        &self,
+        _node: Arc<dyn ExecutionPlan>,
+        _buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        unreachable!()
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        if buf == b"CustomPredicateExpr" {
+            *self.decoded_schema.lock().unwrap() = Some(ctx.schema().clone());
+            Ok(Arc::new(CustomPredicateExpr {
+                inner: inputs[0].clone(),
+            }))
+        } else {
+            internal_err!("Not supported")
+        }
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        _ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        if node.downcast_ref::<CustomPredicateExpr>().is_some() {
+            buf.extend_from_slice(b"CustomPredicateExpr");
+            Ok(())
+        } else {
+            internal_err!("Not supported")
+        }
+    }
+}
+
 #[test]
 fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
     let file_schema =
@@ -754,118 +988,13 @@ fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
             })
             .build();
 
-    #[derive(Debug, Clone, Eq)]
-    struct CustomPredicateExpr {
-        inner: Arc<dyn PhysicalExpr>,
-    }
-
-    // Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
-    impl PartialEq for CustomPredicateExpr {
-        fn eq(&self, other: &Self) -> bool {
-            self.inner.eq(&other.inner)
-        }
-    }
-
-    impl std::hash::Hash for CustomPredicateExpr {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            self.inner.hash(state);
-        }
-    }
-
-    impl Display for CustomPredicateExpr {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CustomPredicateExpr")
-        }
-    }
-
-    impl PhysicalExpr for CustomPredicateExpr {
-        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
-            unreachable!()
-        }
-
-        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
-            unreachable!()
-        }
-
-        fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
-            unreachable!()
-        }
-
-        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-            vec![&self.inner]
-        }
-
-        fn with_new_children(
-            self: Arc<Self>,
-            _children: Vec<Arc<dyn PhysicalExpr>>,
-        ) -> Result<Arc<dyn PhysicalExpr>> {
-            Ok(self)
-        }
-
-        fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            Display::fmt(self, f)
-        }
-    }
-
-    #[derive(Debug)]
-    struct CustomPhysicalExtensionCodec;
-    impl PhysicalExtensionCodec for CustomPhysicalExtensionCodec {
-        fn try_decode(
-            &self,
-            _buf: &[u8],
-            _inputs: &[Arc<dyn ExecutionPlan>],
-            _ctx: &TaskContext,
-            _proto_converter: &dyn PhysicalProtoConverterExtension,
-        ) -> Result<Arc<dyn ExecutionPlan>> {
-            unreachable!()
-        }
-
-        fn try_encode(
-            &self,
-            _node: Arc<dyn ExecutionPlan>,
-            _buf: &mut Vec<u8>,
-            _proto_converter: &dyn PhysicalProtoConverterExtension,
-        ) -> Result<()> {
-            unreachable!()
-        }
-
-        fn try_decode_expr(
-            &self,
-            buf: &[u8],
-            inputs: &[Arc<dyn PhysicalExpr>],
-            _ctx: &PhysicalExprDecodeCtx<'_>,
-        ) -> Result<Arc<dyn PhysicalExpr>> {
-            if buf == b"CustomPredicateExpr" {
-                Ok(Arc::new(CustomPredicateExpr {
-                    inner: inputs[0].clone(),
-                }))
-            } else {
-                internal_err!("Not supported")
-            }
-        }
-
-        fn try_encode_expr(
-            &self,
-            node: &Arc<dyn PhysicalExpr>,
-            buf: &mut Vec<u8>,
-            _ctx: &PhysicalExprEncodeCtx<'_>,
-        ) -> Result<()> {
-            if node.downcast_ref::<CustomPredicateExpr>().is_some() {
-                buf.extend_from_slice(b"CustomPredicateExpr");
-                Ok(())
-            } else {
-                internal_err!("Not supported")
-            }
-        }
-    }
-
     let exec_plan = DataSourceExec::from_data_source(scan_config);
 
     let ctx = SessionContext::new();
     roundtrip_test_and_return(
         exec_plan,
         &ctx,
-        &CustomPhysicalExtensionCodec {},
+        &CustomPhysicalExtensionCodec::default(),
         &DefaultPhysicalProtoConverter {},
     )?;
     Ok(())
@@ -1303,14 +1432,28 @@ fn roundtrip_parquet_exec_range_output_partitioning_utf8view_split_points() -> R
     Ok(())
 }
 
-/// Decoding an `AvroScan` node returns an error rather than panicking, with or
-/// without the `avro` feature.
+/// Decoding an Avro file source returns an error rather than panicking, with
+/// or without the `avro` feature.
 #[test]
 fn avro_scan_decode_returns_error() {
+    use protobuf::data_source_node::SourceType;
+    use protobuf::file_source_node::FileSourceType;
+
     let node = PhysicalPlanNode {
         physical_plan_type: Some(
-            protobuf::physical_plan_node::PhysicalPlanType::AvroScan(
-                protobuf::AvroScanExecNode::default(),
+            protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+                protobuf::DataSourceExecNode {
+                    source: Some(protobuf::DataSourceNode {
+                        source_type: Some(SourceType::File(protobuf::FileScanNode {
+                            base: Some(protobuf::FileScanExecConf::default()),
+                            source: Some(protobuf::FileSourceNode {
+                                file_source_type: Some(FileSourceType::Avro(
+                                    protobuf::AvroSourceNode {},
+                                )),
+                            }),
+                        })),
+                    }),
+                },
             ),
         ),
     };
@@ -1319,7 +1462,35 @@ fn avro_scan_decode_returns_error() {
         physical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
 
     #[cfg(feature = "avro")]
-    assert_contains!(err.to_string(), "missing required field 'base_conf'");
+    assert_contains!(
+        err.to_string(),
+        "FileScanExecConf is missing required field 'schema'"
+    );
     #[cfg(not(feature = "avro"))]
     assert_contains!(err.to_string(), "`avro` feature is not enabled");
+}
+
+/// Split an encoded file-scan `DataSourceExec` into its base config and source.
+pub(crate) fn file_scan_parts(
+    node: &mut PhysicalPlanNode,
+) -> Result<(&mut protobuf::FileScanExecConf, &mut FileSourceType)> {
+    use protobuf::data_source_node::SourceType;
+    match node.physical_plan_type.as_mut() {
+        Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(
+            protobuf::DataSourceExecNode {
+                source:
+                    Some(protobuf::DataSourceNode {
+                        source_type:
+                            Some(SourceType::File(protobuf::FileScanNode {
+                                base: Some(base),
+                                source:
+                                    Some(protobuf::FileSourceNode {
+                                        file_source_type: Some(source),
+                                    }),
+                            })),
+                    }),
+            },
+        )) => Ok((base, source)),
+        other => internal_err!("Expected a file scan DataSource node, got {other:?}"),
+    }
 }

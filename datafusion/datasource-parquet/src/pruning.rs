@@ -6,53 +6,59 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
-use datafusion_expr::Operator;
-use datafusion_physical_expr::expressions::{BinaryExpr, IsNullExpr, NotExpr};
-use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr::{PhysicalExpr, PhysicalExprSimplifier};
+use crate::statistics_expr::{ParquetStatisticsKey, ParquetStatisticsResolver};
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
+use parquet::schema::types::SchemaDescriptor;
 
-/// Build a null-safe inverse used to prove every row matches `predicate`.
+/// A pruning predicate that reads the statistics of the leaf columns of one
+/// Parquet file (see [`crate::statistics_expr`]).
+pub(crate) type ParquetPruningPredicate = PruningPredicate<ParquetStatisticsKey>;
+
+/// Returns a builder for the predicates of the Parquet file with these
+/// schemas. The predicates read the statistics of leaf columns, so they also
+/// prune with the statistics of struct fields.
+pub(crate) fn parquet_predicate_builder<'a>(
+    arrow_schema: &'a SchemaRef,
+    parquet_schema: &'a SchemaDescriptor,
+) -> PruningPredicateBuilder<'a, ParquetStatisticsResolver<'a>> {
+    PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(arrow_schema))
+        .with_resolver(ParquetStatisticsResolver::new(arrow_schema, parquet_schema))
+}
+
+/// Builds the predicate of `predicate` again, for the file with these schemas.
 ///
-/// Rows where a filter evaluates to NULL do not pass it, so nullable referenced
-/// columns are included in the inverse. If the inverse can be pruned, every row
-/// is guaranteed to satisfy the original predicate.
-pub(crate) fn build_inverted_predicate(
+/// A predicate with column keys is not bound to a file. The public entry
+/// points of this crate take such a predicate, and call this function one
+/// time for each file. The result also reads the statistics of struct fields.
+pub(crate) fn bind_to_file(
     predicate: &PruningPredicate,
     arrow_schema: &Schema,
-) -> Option<PruningPredicate> {
-    // Some pruning rewrites preserve only whether rows can be TRUE, while
-    // full-match inference must distinguish FALSE from UNKNOWN.
-    if !predicate.can_be_inverted_for_full_match() {
-        return None;
-    }
-    let mut inverted_expr: Arc<dyn PhysicalExpr> =
-        Arc::new(NotExpr::new(Arc::clone(predicate.orig_expr())));
-
-    let mut columns = collect_columns(predicate.orig_expr())
-        .into_iter()
-        .filter(|column| arrow_schema.field(column.index()).is_nullable())
-        .collect::<Vec<_>>();
-    columns.sort_by(|a, b| {
-        a.index()
-            .cmp(&b.index())
-            .then_with(|| a.name().cmp(b.name()))
-    });
-
-    for column in columns {
-        inverted_expr = Arc::new(BinaryExpr::new(
-            inverted_expr,
-            Operator::Or,
-            Arc::new(IsNullExpr::new(Arc::new(column))),
-        ));
-    }
-
-    let simplifier = PhysicalExprSimplifier::new(arrow_schema);
-    let inverted_expr = simplifier.simplify(inverted_expr).ok()?;
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ParquetPruningPredicate> {
     PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(predicate.schema()))
+        .with_resolver(ParquetStatisticsResolver::new(arrow_schema, parquet_schema))
         .with_max_in_list_size(predicate.max_in_list_size())
-        .try_build(inverted_expr)
+        .try_build(Arc::clone(predicate.orig_expr()))
         .ok()
+}
+
+/// Returns the predicate that proves that every row of a container passes
+/// `predicate`, see [`PruningPredicateBuilder::try_build_inverse`].
+///
+/// `parquet_schema` is the schema of the file that `predicate` was built for.
+pub(crate) fn build_inverted_predicate(
+    predicate: &ParquetPruningPredicate,
+    arrow_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ParquetPruningPredicate> {
+    PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(predicate.schema()))
+        .with_resolver(ParquetStatisticsResolver::new(arrow_schema, parquet_schema))
+        .with_max_in_list_size(predicate.max_in_list_size())
+        .try_build_inverse(Arc::clone(predicate.orig_expr()))
+        .ok()
+        .flatten()
 }
