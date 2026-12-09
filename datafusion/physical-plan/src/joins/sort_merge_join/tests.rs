@@ -5820,6 +5820,52 @@ async fn join_left_keeps_nulls_of_passing_null_joined_pair() -> Result<()> {
     Ok(())
 }
 
+/// A Left join stages its pairs for the deferred filter in batches whose
+/// dictionaries merge, so a buffered dictionary keeps only the values of the
+/// pairs that passed. Here 129 rows each fail with their own buffered batch,
+/// whose `Int8` dictionaries hold more values in all than the keys can address.
+#[tokio::test]
+async fn join_left_stages_dictionary_values_of_passing_pairs() -> Result<()> {
+    let keys: Vec<i32> = (0..129).collect();
+    let left = build_table(("a1", &keys), ("b1", &keys), ("c1", &keys));
+    let right = build_table_from_batches(
+        keys.iter()
+            .map(|&key| {
+                let payload = DictionaryArray::<Int8Type>::new(
+                    Int8Array::from(vec![0; 4]),
+                    Arc::new(StringArray::from(vec![format!("payload-{key}")])),
+                );
+                RecordBatch::try_from_iter([
+                    ("a2", Arc::new(Int32Array::from(vec![key; 4])) as ArrayRef),
+                    ("d2", Arc::new(payload) as ArrayRef),
+                ])
+            })
+            .collect::<Result<_, _>>()?,
+    );
+    let on = early_filtering_on(&left.schema(), &right.schema())?;
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        column_free_early_filter(false),
+        Left,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(256)),
+    );
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 129);
+    assert!(
+        batches
+            .iter()
+            .all(|b| b.column(4).null_count() == b.num_rows())
+    );
+    Ok(())
+}
+
 /// A Full join row whose pairs straddle a freeze, and of which only the first
 /// passes the filter, keeps just that pair when a buffered group that matches
 /// nothing comes before the rest of its pairs reach the deferred filter.

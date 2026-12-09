@@ -2654,24 +2654,27 @@ impl MaterializingSortMergeJoinStream {
             &predicate,
             |others| kept_streamed.columns(streamed_batch, others),
         )?;
-        let buffered_columns = output_columns(
+        let mut buffered_columns = output_columns(
             &self.buffered_columns,
             &self.buffered_filter_columns,
             &buffered_filter_arrays,
             &predicate,
             |others| buffered_rows.filter(&predicate, &kept)?.columns(others),
         )?;
+        let metadata = if self.deferred_filtering {
+            let passed = as_boolean_array(&predicate.filter(&passed)?)?.clone();
+            // The staged batches merge their dictionaries until the deferred filter
+            // runs, and it emits only the buffered values of the pairs that passed.
+            keep_passed_dictionary_values(&mut buffered_columns, &passed)?;
+            Some((kept_streamed.indices(), passed))
+        } else {
+            None
+        };
         let batch = new_batch(
             &self.schema,
             self.join_columns(streamed_columns, buffered_columns),
             num_kept,
         )?;
-        let metadata = if self.deferred_filtering {
-            let passed = predicate.filter(&passed)?;
-            Some((kept_streamed.indices(), as_boolean_array(&passed)?.clone()))
-        } else {
-            None
-        };
         Ok(Freeze::Frozen(FrozenPairs {
             batch,
             metadata,
@@ -3197,6 +3200,23 @@ fn output_columns(
                 .ok_or_else(|| internal_datafusion_err!("missing output column")),
         })
         .collect()
+}
+
+/// Encodes the dictionary `columns` again with just the values of the rows at
+/// which `passed` is set, the others becoming null: an outer join's placeholders,
+/// the first pair of each row whose pairs all failed, and their buffered values.
+fn keep_passed_dictionary_values(
+    columns: &mut [ArrayRef],
+    passed: &BooleanArray,
+) -> Result<()> {
+    for column in columns {
+        if let DataType::Dictionary(_, values) = column.data_type() {
+            let nulled = compute::nullif(column.as_ref(), &compute::not(passed)?)?;
+            *column =
+                compute::cast(&compute::cast(&nulled, values)?, column.data_type())?;
+        }
+    }
+    Ok(())
 }
 
 /// The columns of `side` that `filter` reads, in its order.
