@@ -28,7 +28,7 @@ use datafusion::physical_plan::{
 use datafusion::prelude::SessionContext;
 
 /// Register custom plans whose native implementations are hidden from the optimizer.
-pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> {
+pub(super) async fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> {
     let batch = record_batch!(("a", Int32, [2, 1, 3]))?;
     let schema = batch.schema();
     let input = TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
@@ -39,7 +39,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
     ctx.register_table(
         "custom_negated_projection",
         Arc::new(CustomExec(Arc::new(projection))),
-    )?;
+    )
+    .await?;
 
     let batch = record_batch!(("a", Int32, [2, 1, 3]), ("b", Int32, [10, 30, 20]))?;
     let schema = batch.schema();
@@ -54,7 +55,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
     ctx.register_table(
         "custom_reordered_projection",
         Arc::new(CustomExec(Arc::new(projection))),
-    )?;
+    )
+    .await?;
 
     let batch = record_batch!(("t", Int32, [1, 2, 3]), ("x", Int32, [0, 2, 4]))?;
     let schema = batch.schema();
@@ -63,7 +65,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
     ctx.register_table(
         "custom_filtered_input",
         Arc::new(CustomExec(Arc::new(FilterExec::try_new(predicate, input)?))),
-    )?;
+    )
+    .await?;
 
     let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Int32, [30, 20, 10]))?;
     let schema = batch.schema();
@@ -78,7 +81,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
     ctx.register_table(
         "custom_ordered_limit",
         Arc::new(CustomExec(Arc::new(limit))),
-    )?;
+    )
+    .await?;
 
     // The custom node hides the final sort key while selecting its first row.
     // Refining its visible ordering must still preserve that hidden key.
@@ -103,7 +107,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
     ctx.register_table(
         "custom_projected_limit",
         Arc::new(CustomExec(Arc::new(projected_limit))),
-    )?;
+    )
+    .await?;
 
     // The output fetch excludes the skipped row, so it cannot also bound input.
     let batch = record_batch!(("a", Int32, [2, 1, 3]), ("b", Int32, [20, 30, 10]))?;
@@ -113,7 +118,8 @@ pub(super) fn register_custom_sort_pushdown(ctx: &SessionContext) -> Result<()> 
         [PhysicalSortExpr::new_default(col("a", &schema)?).nulls_last()].into();
     let input = Arc::new(SortExec::new(ordering, input).with_fetch(Some(3)));
     let limit = GlobalLimitExec::new(input, 1, Some(1));
-    ctx.register_table("custom_offset_limit", Arc::new(CustomExec(Arc::new(limit))))?;
+    ctx.register_table("custom_offset_limit", Arc::new(CustomExec(Arc::new(limit))))
+        .await?;
     Ok(())
 }
 

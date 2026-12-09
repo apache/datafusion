@@ -150,7 +150,7 @@ async fn prunes_before_grouping_and_aggregates_survivor_statistics() -> Result<(
         config.statistics().column_statistics[0].max_value,
         Precision::Exact(39_i64.into())
     );
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     let optimized = ctx
         .sql("select * from t where d >= 20 and d < 40")
         .await?
@@ -190,7 +190,7 @@ async fn disabled_statistics_keep_all_files() -> Result<()> {
             .sum::<usize>(),
         8
     );
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     assert_eq!(
         rows(&ctx, "select * from t where d >= 20 and d < 40").await?,
         20
@@ -212,7 +212,7 @@ async fn missing_statistics_keep_files() -> Result<()> {
             .sum::<usize>(),
         2
     );
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     assert_eq!(
         rows(&ctx, "select * from t where d >= 20 and d < 40").await?,
         1
@@ -237,7 +237,7 @@ async fn null_semantics_and_empty_scan() -> Result<()> {
         .scan(&ctx.state(), None, &[col("d").gt(lit(100_i64))], None)
         .await?;
     assert!(plan.downcast_ref::<EmptyExec>().is_some());
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     assert_eq!(rows(&ctx, "select * from t where d is null").await?, 3);
     assert_eq!(rows(&ctx, "select * from t where d is not null").await?, 3);
     assert_eq!(
@@ -274,7 +274,7 @@ async fn limits_offsets_and_projection_keep_row_filter() -> Result<()> {
     let dir = eight_files();
     let ctx = context(true);
     let table = table(&dir, None, false, false);
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     assert_eq!(
         rows(
             &ctx,
@@ -339,7 +339,7 @@ async fn hive_and_data_predicates_preserve_partition_groups() -> Result<()> {
     let filters = [col("p").eq(lit(0_i64)), predicate()];
     let plan = table.scan(&ctx.state(), None, &filters, None).await?;
     assert_eq!(names(scan_config(&plan)), vec![vec!["f2.parquet"]]);
-    ctx.register_table("t", Arc::new(table))?;
+    ctx.register_table("t", Arc::new(table)).await?;
     assert_eq!(
         rows(&ctx, "select * from t where p = 0 and d >= 20 and d < 40").await?,
         10

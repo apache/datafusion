@@ -56,9 +56,11 @@ async fn null_aware_join_matches_reference(#[case] seeds: Range<u64>) {
         );
         reference_ctx
             .register_table("o", Arc::clone(&outer) as _)
+            .await
             .unwrap();
         reference_ctx
             .register_table("i", Arc::clone(&inner) as _)
+            .await
             .unwrap();
         let mut expected_rows = Vec::with_capacity(cases.len());
         for (_, reference) in &cases {
@@ -82,8 +84,12 @@ async fn null_aware_join_matches_reference(#[case] seeds: Range<u64>) {
                         0,
                     );
                 let ctx = SessionContext::new_with_config(config);
-                ctx.register_table("o", Arc::clone(&outer) as _).unwrap();
-                ctx.register_table("i", Arc::clone(&inner) as _).unwrap();
+                ctx.register_table("o", Arc::clone(&outer) as _)
+                    .await
+                    .unwrap();
+                ctx.register_table("i", Arc::clone(&inner) as _)
+                    .await
+                    .unwrap();
                 for ((query, reference), expected) in cases.iter().zip(&expected_rows) {
                     let (actual, plan) = run(&ctx, query).await;
                     plans.record(plan.as_ref());

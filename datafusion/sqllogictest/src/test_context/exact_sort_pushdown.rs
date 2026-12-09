@@ -21,12 +21,14 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 
-pub(super) fn register_exact_sort_source(ctx: &SessionContext) -> Result<()> {
-    ctx.register_table("exact_sort_source", Arc::new(exact_sort_source(4)?))?;
+pub(super) async fn register_exact_sort_source(ctx: &SessionContext) -> Result<()> {
+    ctx.register_table("exact_sort_source", Arc::new(exact_sort_source(4)?))
+        .await?;
     ctx.register_table(
         "exact_sort_fetch_source",
         Arc::new(exact_sort_source(4)?.with_fetch_support()),
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
