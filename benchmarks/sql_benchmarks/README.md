@@ -45,10 +45,8 @@ in the community:
 
 The easiest way to create the data, run benchmarks and compare branches is the
 `bench.sh` script one level above this directory. See
-[the benchmarks README](../README.md#running-the-benchmarks) for how to use it
-and for the environment variables it passes to `benchmark_runner` (`ITERATIONS`,
-`MAX_TIME`, `BENCH_SUBGROUP`, `SIMULATE_LATENCY`). The rest of this file
-explains how the runner works and how to write a suite.
+[the benchmarks README](../README.md#running-the-benchmarks) for how to use it.
+The rest of this file explains how the runner works and how to write a suite.
 
 `benchmark_runner` reads each suite's `.suite` file and exposes the suite's
 configuration as command-line options:

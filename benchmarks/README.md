@@ -34,9 +34,9 @@ Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
 and how to write a suite.
 
-A few benchmarks (`cancellation`, `dict` and the `sort_pushdown*` family) still
-use the older `dfbench` binary, so `ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP`
-and the lockstep variables described below have no effect on them.
+`cancellation` is a Criterion benchmark, and the `sort_pushdown_inexact*`
+benchmarks still use the older `dfbench` binary. `ITERATIONS`, `MAX_TIME`,
+`BENCH_SUBGROUP` and the lockstep variables have no effect on them.
 
 ## `bench.sh`
 
@@ -87,40 +87,20 @@ To run a specific query, for example Q21:
 Results are written to `benchmarks/results/<RESULTS_NAME>/<benchmark>.json`,
 where `RESULTS_NAME` defaults to the current git branch.
 
-`bench.sh` prints each `benchmark_runner` command before running it. To check
-what a run will do, copy that command and add `--dry-run`, which prints the
-resolved suite and options as JSON without running any queries.
+`bench.sh` prints each `benchmark_runner` command before running it. Add
+`--dry-run` to that command to see what it will do without running any queries.
 
-## Control iterations and timing
+## Environment variables
 
-For benchmarks that run with `benchmark_runner`, `bench.sh` passes the
-following environment variables on as command line options. The query number
-(the `21` in `./bench.sh run tpch 21`) is passed as `--query`.
-
-| Variable                        | `benchmark_runner` option         | Meaning                                                                                           |
-| ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `BENCH_SUBGROUP`                | `--subgroup`                      | Runs one subgroup of the suite                                                                    |
-| `SIMULATE_LATENCY=true`         | `--simulate-latency`              | Serves local files as if they were remote object storage                                          |
-| `ITERATIONS`                    | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
-| `MAX_TIME`                      | `--max-time`                      | Runs each query adaptively for up to this many seconds                                            |
-| `LOCKSTEP_IN`, `LOCKSTEP_OUT`   | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or neither                 |
+`bench.sh` reads environment variables such as `ITERATIONS`, `MAX_TIME`,
+`BENCH_SUBGROUP`, `DATA_DIR` and `RESULTS_NAME`. Run `./bench.sh` without
+arguments, or see the `usage` function in [bench.sh](bench.sh), for the full
+list.
 
 ```shell
 ITERATIONS=10 ./bench.sh run tpch
 MAX_TIME=30 ./bench.sh run tpch 21
-BENCH_SUBGROUP=costsel ./bench.sh run predicate_eval
-SIMULATE_LATENCY=true ./bench.sh run clickbench_partitioned
 ```
-
-`bench.sh` also reads these variables:
-
-| Variable         | Meaning                                                                    |
-| ---------------- | -------------------------------------------------------------------------- |
-| `DATA_DIR`       | Directory for datasets. Defaults to `benchmarks/data`.                     |
-| `RESULTS_NAME`   | Results subdirectory. Defaults to the current git branch.                  |
-| `CARGO_COMMAND`  | Command that runs the benchmark binary. Defaults to `cargo run --release`. |
-| `DATAFUSION_DIR` | DataFusion checkout to benchmark.                                          |
-| `DATAFUSION_*`   | DataFusion configuration options, described in the next section.           |
 
 ## Benchmark with modified configurations
 
