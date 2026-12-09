@@ -4,14 +4,18 @@
 
 //! # Examples demonstrating DataFusion's plan serialization via the `datafusion-proto` crate
 //!
-//! These examples show how to serialize plans that contain types DataFusion does not define.
+//! These examples show how to serialize plans that contain extension types defined
+//! outside the core DataFusion crate.
 //!
-//! Start with `extension_crate`. It shows the recommended path: each type
+//! Start with [`extension_crate`]. It shows the recommended path: each type
 //! serializes itself, and a crate registers all of its types with one function.
-//! `extension_plan_registry` uses the same path for plans from two independent
-//! crates. `composed_extension_codec` and `expression_deduplication` use a
-//! `PhysicalExtensionCodec`, the older path, which also serves types that
-//! cannot serialize themselves.
+//! [`extension_plan_registry`] uses the same path for plans from two independent
+//! crates. [`composed_extension_codec`] and [`expression_deduplication`] use a
+//! [`PhysicalExtensionCodec`], the older path, which also serves types that
+//! cannot serialize themselves. <https://github.com/apache/datafusion/issues/28177>
+//! tracks unifying the two paths. 
+//!
+//! [`PhysicalExtensionCodec`]: datafusion_proto::physical_plan::PhysicalExtensionCodec
 //!
 //! ## Usage
 //! ```bash
@@ -32,6 +36,9 @@
 //!
 //! - `extension_plan_registry`
 //!   (file: extension_plan_registry.rs, desc: Decode two crates' extension plans by name, with no composed codec)
+
+// The module docs link to the example modules, which are private
+#![allow(rustdoc::private_intra_doc_links)]
 
 mod composed_extension_codec;
 mod expression_deduplication;
