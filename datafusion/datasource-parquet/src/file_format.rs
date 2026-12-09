@@ -20,7 +20,9 @@ pub use crate::schema_coercion::{
 
 pub use crate::sink::ParquetSink;
 
-use arrow::datatypes::{DataType, FieldRef, Fields, Metadata, Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, FieldRef, Fields, Metadata, Schema, SchemaRef, TimeUnit,
+};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -411,6 +413,7 @@ async fn fetch_stats_and_ordering(
     file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
     file_metadata_cache: Arc<FileMetadataCache>,
     table_schema: &SchemaRef,
+    (coerce_int96, coerce_int96_tz): (Option<TimeUnit>, Option<Arc<str>>),
 ) -> Result<datafusion_datasource::file_format::FileMeta> {
     let metadata = DFParquetMetadata::new(store, object)
         .with_metadata_size_hint(metadata_size_hint)
@@ -418,8 +421,12 @@ async fn fetch_stats_and_ordering(
         .with_file_metadata_cache(Some(file_metadata_cache))
         .fetch_metadata()
         .await?;
-    let statistics =
-        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
+    let statistics = DFParquetMetadata::statistics_from_parquet_metadata_with_coercion(
+        &metadata,
+        table_schema,
+        coerce_int96,
+        coerce_int96_tz,
+    )?;
     let ordering =
         crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
     Ok(
@@ -455,7 +462,7 @@ impl FileFormat for ParquetFormat {
         store: &Arc<dyn ObjectStore>,
         objects: &[ObjectMeta],
     ) -> Result<SchemaRef> {
-        let coerce_int96 = self.coerce_int96().map(arrow::datatypes::TimeUnit::from);
+        let coerce_int96 = self.coerce_int96().map(TimeUnit::from);
         let coerce_int96_tz = self
             .options
             .global
@@ -597,6 +604,14 @@ impl FileFormat for ParquetFormat {
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
             .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_coerce_int96(self.coerce_int96().map(TimeUnit::from))
+            .with_coerce_int96_tz(
+                self.options
+                    .global
+                    .coerce_int96_tz
+                    .as_ref()
+                    .map(|tz| Arc::<str>::from(tz.as_str())),
+            )
             .fetch_statistics(&table_schema)
             .await
     }
@@ -635,6 +650,14 @@ impl FileFormat for ParquetFormat {
         let file_metadata_cache =
             state.runtime_env().cache_manager.get_file_metadata_cache();
         let metadata_size_hint = self.metadata_size_hint();
+        let int96_coercion = (
+            self.coerce_int96().map(TimeUnit::from),
+            self.options
+                .global
+                .coerce_int96_tz
+                .as_ref()
+                .map(|tz| Arc::<str>::from(tz.as_str())),
+        );
 
         // Decoding the footer and converting its statistics is CPU bound and
         // grows with the number of columns. Callers such as `ListingTable` run
@@ -652,6 +675,7 @@ impl FileFormat for ParquetFormat {
                 file_decryption_properties,
                 file_metadata_cache,
                 &table_schema,
+                int96_coercion,
             )
             .await
         };

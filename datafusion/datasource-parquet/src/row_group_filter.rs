@@ -574,6 +574,7 @@ impl<'a> RowGroupPruningStatistics<'a> {
             self.arrow_schema,
             self.parquet_schema,
         )?
+        .with_column_orders(self.column_orders)
         // Unless the writer omits zero counts, a missing count cannot rule out nulls:
         // when pruning groups or when proving that every row matches the predicate.
         .with_missing_null_counts_as_zero(self.missing_null_counts_as_zero))
