@@ -1976,12 +1976,23 @@ impl MaterializingSortMergeJoinStream {
                 match spill_stream.next().await.transpose()? {
                     Some(batch) => {
                         // Computed keys have already been evaluated for this batch.
-                        // Column keys can share the restored batch's allocations again.
+                        // Column keys can share the restored batch's allocations again,
+                        // unless it dropped their column. They address the input's
+                        // columns, of which the batch keeps `buffered_projection`.
                         for (key, expr) in
                             bb.join_arrays.iter_mut().zip(&self.on_buffered)
                         {
-                            if let Some(column) = expr.downcast_ref::<Column>() {
-                                *key = Arc::clone(batch.column(column.index()));
+                            let Some(column) = expr.downcast_ref::<Column>() else {
+                                continue;
+                            };
+                            let index = match &self.buffered_projection {
+                                Some(kept) => {
+                                    kept.iter().position(|&c| c == column.index())
+                                }
+                                None => Some(column.index()),
+                            };
+                            if let Some(index) = index {
+                                *key = Arc::clone(batch.column(index));
                             }
                         }
                         // Arrow's comparator closures retain their input buffers.
