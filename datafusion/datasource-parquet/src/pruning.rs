@@ -14,7 +14,7 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::schema::types::SchemaDescriptor;
 
 /// A pruning predicate that reads the statistics of the leaf columns of one
-/// Parquet file (see [`crate::statistics_expr`]).
+/// Parquet file.
 ///
 /// The predicate also prunes with the statistics of struct fields. Each
 /// statistic records the path of its leaf column. With the statistics of a
