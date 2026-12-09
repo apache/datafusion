@@ -66,43 +66,14 @@ use std::sync::Arc;
 /// [`LiteralGuarantee::analyze`] creates such guarantees.
 ///
 /// A guarantee can also be about another expression, for example the struct
-/// field `s.a`. [`LiteralGuarantee::analyze_with`] takes a `resolve` function
-/// that decides which expressions can have a guarantee. `resolve` returns a
-/// value of type `K` for each such expression, and the guarantee stores that
-/// value in [`Self::column`]. The caller chooses `K` so that it can find the
-/// data to check the guarantee against. For example, the Parquet reader uses
-/// the index of the leaf column that holds the values of the expression.
-///
-/// ```
-/// # use std::sync::Arc;
-/// # use datafusion_expr::Operator;
-/// # use datafusion_common::ScalarValue;
-/// # use datafusion_physical_expr::PhysicalExpr;
-/// # use datafusion_physical_expr::expressions::{BinaryExpr, Column, NegativeExpr, lit};
-/// # use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
-/// // The predicate `(- a) = 5`
-/// let negated: Arc<dyn PhysicalExpr> =
-///     Arc::new(NegativeExpr::new(Arc::new(Column::new("a", 0))));
-/// let predicate: Arc<dyn PhysicalExpr> =
-///     Arc::new(BinaryExpr::new(negated, Operator::Eq, lit(5i32)));
-///
-/// // No column must have a literal value.
-/// assert!(LiteralGuarantee::analyze(&predicate).is_empty());
-///
-/// // This `resolve` accepts a negation, and names it with a `String`.
-/// let guarantees = LiteralGuarantee::analyze_with(&predicate, |expr| {
-///     expr.is::<NegativeExpr>().then(|| expr.to_string())
-/// });
-/// assert_eq!(guarantees.len(), 1);
-/// assert_eq!(guarantees[0].column, "(- a@0)");
-/// assert_eq!(guarantees[0].guarantee, Guarantee::In);
-/// assert!(guarantees[0].literals.contains(&ScalarValue::from(5i32)));
-/// ```
+/// field `s.a`. Then `K` is the statistics key of the expression. A
+/// `PruningPredicate<K>` of the `datafusion-pruning` crate creates such
+/// guarantees, and returns them from its `literal_guarantees` method. See
+/// the documentation of that crate for statistics keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiteralGuarantee<K = Column> {
-    /// What the guarantee is about. This is a [`Column`], or the value that
-    /// the `resolve` function of [`LiteralGuarantee::analyze_with`] returned
-    /// for the expression.
+    /// What the guarantee is about. This is a [`Column`], or the statistics
+    /// key of an expression.
     //
     // TODO: rename this field to `key`. The name `column` is from the time
     // when a guarantee was always about a column. A rename breaks every user
@@ -146,7 +117,11 @@ impl<K: Clone> LiteralGuarantee<K> {
     /// to evaluate to `true`.
     ///
     /// This is [`LiteralGuarantee::analyze`] for the expressions that
-    /// `resolve` accepts, see [the type documentation](Self).
+    /// `resolve` accepts.
+    ///
+    /// This function is not part of the public API. It is public only
+    /// because `datafusion-pruning` calls it from another crate, and it can
+    /// change without a deprecation.
     ///
     /// If more than one `LiteralGuarantee` is returned, they must **all** hold
     /// for the expression to possibly be `true`. If any is not satisfied, the
@@ -157,6 +132,10 @@ impl<K: Clone> LiteralGuarantee<K> {
     /// 2. `expr` is not simplified prior to analysis.
     /// 3. Only the expressions that `resolve` returns a value for get a
     ///    guarantee. The guarantee stores the value in [`Self::column`].
+    //
+    // TODO: move `LiteralGuarantee` to `datafusion-pruning`. Then this
+    // function is private to that crate and takes a `StatisticsResolver`.
+    #[doc(hidden)]
     pub fn analyze_with(
         expr: &Arc<dyn PhysicalExpr>,
         resolve: impl Fn(&Arc<dyn PhysicalExpr>) -> Option<K>,
@@ -315,9 +294,7 @@ impl LiteralGuarantee {
     /// for the expression to possibly be `true`. If any is not satisfied, the
     /// expression is guaranteed to be `null` or `false`.
     ///
-    /// Only columns get a guarantee. This is
-    /// [`LiteralGuarantee::analyze_with`] with a `resolve` function that
-    /// accepts every column.
+    /// Only columns get a guarantee.
     ///
     /// # Notes:
     /// 1. `expr` must be a boolean expression or inlist expression.
