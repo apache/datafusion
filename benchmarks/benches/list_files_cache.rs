@@ -9,6 +9,8 @@
 //! them, so large allocations come from listing/cache behavior, not the harness.
 //! Cases vary whether a complete listing fits the 1 MiB cache, whether the consumer
 //! stops after ten matches, and whether only one percent of extensions match.
+//! Timings include clearing the cache: this drops retained metadata for cacheable
+//! listings, whereas oversized listings leave the cache empty.
 //!
 //! Run with `cargo bench -p datafusion-benchmarks --bench list_files_cache`.
 
@@ -136,6 +138,27 @@ fn criterion_benchmark(criterion: &mut Criterion) {
     let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
     let state = context.state();
     let url = ListingTableUrl::parse("test:///table/").unwrap();
+
+    // Check cache admission independently of the number of matching files.
+    for (files, parquet_every, expected_cache_entries) in
+        [(1_000, 1, 1), (100_000, 100, 0)]
+    {
+        let store = GeneratedObjectStore {
+            files,
+            parquet_every,
+        };
+        cache.clear();
+        let count = runtime.block_on(async {
+            url.list_all_files(&state, &store, ".parquet")
+                .await
+                .unwrap()
+                .try_fold(0usize, |count, _| future::ready(Ok(count + 1)))
+                .await
+                .unwrap()
+        });
+        assert_eq!(count, 1_000);
+        assert_eq!(cache.len(), expected_cache_entries);
+    }
 
     let mut group = criterion.benchmark_group("list_files_cache_miss");
     for (name, files, take, parquet_every) in [
