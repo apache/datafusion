@@ -38,6 +38,9 @@ impl ParquetPruningPredicate {
     /// [`PruningPredicateBuilder::with_max_in_list_size`]. The default is
     /// [`MAX_IN_LIST_SIZE`](datafusion_pruning::MAX_IN_LIST_SIZE).
     ///
+    /// Returns `None` if the predicate can never prune, because it is always
+    /// true.
+    ///
     /// Build the predicate one time for each file, and reuse it for each
     /// row group of the file.
     ///
@@ -66,13 +69,14 @@ impl ParquetPruningPredicate {
     ///     MAX_IN_LIST_SIZE,
     /// )
     /// .unwrap();
+    /// assert!(predicate.is_some());
     /// ```
     pub fn try_new(
         expr: Arc<dyn PhysicalExpr>,
         arrow_schema: &SchemaRef,
         parquet_schema: &SchemaDescriptor,
         max_in_list_size: usize,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let builder = || {
             PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(arrow_schema))
@@ -83,13 +87,14 @@ impl ParquetPruningPredicate {
                 .with_max_in_list_size(max_in_list_size)
         };
         let predicate = builder().try_build(Arc::clone(&expr))?;
-        // Callers drop an always true predicate, so its inverse is never
-        // used.
-        let inverse = (!predicate.always_true()
-            && predicate.can_be_inverted_for_full_match())
-        .then(|| builder().try_build_inverse(expr).ok().flatten())
-        .flatten();
-        Ok(Self { predicate, inverse })
+        if predicate.always_true() {
+            return Ok(None);
+        }
+        let inverse = predicate
+            .can_be_inverted_for_full_match()
+            .then(|| builder().try_build_inverse(expr).ok().flatten())
+            .flatten();
+        Ok(Some(Self { predicate, inverse }))
     }
 
     /// Returns the predicate that reads the leaf column statistics.
@@ -97,9 +102,22 @@ impl ParquetPruningPredicate {
         &self.predicate
     }
 
-    /// Returns `true` if the predicate can never prune.
-    pub(crate) fn always_true(&self) -> bool {
-        self.predicate.always_true()
+    /// Returns the key of the statistics that the predicate reads, if they
+    /// are the statistics of one leaf column.
+    ///
+    /// The pages of each leaf column have their own row boundaries. So page
+    /// pruning can evaluate a predicate only on the pages of one leaf column.
+    pub(crate) fn single_key(&self) -> Option<&ParquetStatisticsKey> {
+        single_key(&self.predicate)
+    }
+
+    /// Returns the inverse of the predicate, if it reads the statistics of
+    /// the same one leaf column as the predicate. See [`Self::single_key`].
+    pub(crate) fn single_key_inverse(
+        &self,
+    ) -> Option<&PruningPredicate<ParquetStatisticsKey>> {
+        let inverse = self.inverse()?;
+        single_key(inverse).is_some().then_some(inverse)
     }
 
     /// Returns the predicate that proves that every row of a container passes
@@ -109,21 +127,10 @@ impl ParquetPruningPredicate {
     }
 }
 
-#[cfg(test)]
-impl ParquetPruningPredicate {
-    /// Builds the predicate of `predicate` again, for the file with these
-    /// schemas.
-    pub(crate) fn bind(
-        predicate: &PruningPredicate,
-        arrow_schema: &arrow::datatypes::Schema,
-        parquet_schema: &SchemaDescriptor,
-    ) -> Self {
-        Self::try_new(
-            Arc::clone(predicate.orig_expr()),
-            &Arc::new(arrow_schema.clone()),
-            parquet_schema,
-            predicate.max_in_list_size(),
-        )
-        .unwrap()
-    }
+/// Returns the key of every statistic that `predicate` reads. Returns `None`
+/// if the predicate reads the statistics of several keys, or of none.
+pub(crate) fn single_key<K: PartialEq>(predicate: &PruningPredicate<K>) -> Option<&K> {
+    let mut keys = predicate.required_columns().keys();
+    let first = keys.next()?;
+    keys.all(|key| key == first).then_some(first)
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
 use crate::metadata::has_untrusted_min_max_order;
-use crate::pruning::ParquetPruningPredicate;
+use crate::pruning::{ParquetPruningPredicate, single_key};
 use crate::statistics_expr::ParquetStatisticsKey;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
@@ -163,7 +163,12 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
                 self.parquet_schema,
                 self.max_in_list_size,
             ) {
-                Ok(pp) => pp,
+                Ok(Some(pp)) => pp,
+                Ok(None) => {
+                    debug!("Ignoring always true page pruning predicate: {predicate}");
+                    all_predicates_supported = false;
+                    continue;
+                }
                 Err(e) => {
                     debug!("Ignoring error creating page pruning predicate: {e}");
                     all_predicates_supported = false;
@@ -171,13 +176,7 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
                 }
             };
 
-            if pp.always_true() {
-                debug!("Ignoring always true page pruning predicate: {predicate}");
-                all_predicates_supported = false;
-                continue;
-            }
-
-            if single_key(pp.predicate()).is_none() {
+            if pp.single_key().is_none() {
                 debug!("Ignoring multi-column page pruning predicate: {predicate}");
                 all_predicates_supported = false;
                 continue;
@@ -263,7 +262,10 @@ impl PagePruningAccessPlanFilter {
         // Build inverse predicates only for unordered LIMIT queries. Ordinary
         // page pruning does not need them.
         let inverted_predicates = if limit.is_some() && self.all_predicates_supported {
-            inverted_predicates(predicates)
+            predicates
+                .iter()
+                .map(ParquetPruningPredicate::single_key_inverse)
+                .collect::<Option<Vec<_>>>()
         } else {
             None
         };
@@ -349,35 +351,9 @@ impl PagePruningAccessPlanFilter {
     pub(crate) fn leaf_indexes(&self) -> Vec<usize> {
         self.predicates
             .iter()
-            .filter_map(|predicate| Some(single_key(predicate.predicate())?.leaf()))
+            .filter_map(|predicate| Some(predicate.single_key()?.leaf()))
             .collect()
     }
-}
-
-/// Returns the inverse of each predicate, see
-/// [`PruningPredicateBuilder::try_build_inverse`](datafusion_pruning::PruningPredicateBuilder::try_build_inverse). Returns `None` if page
-/// pruning cannot use the inverse of every predicate.
-fn inverted_predicates(
-    predicates: &[ParquetPruningPredicate],
-) -> Option<Vec<&PruningPredicate<ParquetStatisticsKey>>> {
-    predicates
-        .iter()
-        .map(|predicate| {
-            let inverted = predicate.inverse()?;
-            single_key(inverted).is_some().then_some(inverted)
-        })
-        .collect()
-}
-
-/// Returns the key of every statistic that `predicate` reads. Returns `None`
-/// if the predicate reads the statistics of several keys, or of none.
-///
-/// The pages of each leaf column have their own row boundaries. So page
-/// pruning can evaluate a predicate only on the pages of one leaf column.
-fn single_key<K: PartialEq>(predicate: &PruningPredicate<K>) -> Option<&K> {
-    let mut keys = predicate.required_columns().keys();
-    let first = keys.next()?;
-    keys.all(|key| key == first).then_some(first)
 }
 
 fn update_selection(

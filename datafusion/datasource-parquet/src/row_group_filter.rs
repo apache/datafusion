@@ -657,6 +657,8 @@ impl PruningStatisticsSource<ParquetStatisticsKey> for RowGroupPruningStatistics
 mod tests {
     use std::ops::Rem;
 
+    use crate::test_util::bind_to_file;
+
     use super::*;
     use crate::test_util::ExpectedPruning;
 
@@ -900,7 +902,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]))
@@ -956,7 +958,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rg_with_null, rg_without_null, rg_unknown_null_count],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
 
@@ -1001,7 +1003,7 @@ mod tests {
             filter.prune_by_statistics(
                 &schema_descr,
                 &groups,
-                &ParquetPruningPredicate::bind(&predicate, &schema, &schema_descr),
+                &bind_to_file(&predicate, &schema, &schema_descr),
                 &parquet_file_metrics(),
             );
             assert_eq!(filter.build().row_group_indexes(), expected, "{expr}");
@@ -1106,7 +1108,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::None);
@@ -1152,7 +1154,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             groups,
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]));
@@ -1161,18 +1163,14 @@ mod tests {
         // this bypasses the entire predicate expression and no row groups are filtered out
         let expr = col("c1").gt(lit(15)).or(col("c2").rem(lit(2)).eq(lit(0)));
         let expr = logical2physical(&expr, &schema);
-        let pruning_predicate = build_test_pruning_predicate(expr, Arc::clone(&schema));
-
-        // if conditions in predicate are joined with OR and an unsupported expression is used
-        // this bypasses the entire predicate expression and no row groups are filtered out
-        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
-        row_groups.prune_by_statistics(
+        let predicate = ParquetPruningPredicate::try_new(
+            expr,
+            &schema,
             &schema_descr,
-            groups,
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
-            &metrics,
-        );
-        assert_pruned(row_groups, ExpectedPruning::None);
+            datafusion_pruning::MAX_IN_LIST_SIZE,
+        )
+        .unwrap();
+        assert!(predicate.is_none());
     }
 
     #[test]
@@ -1224,11 +1222,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             groups,
-            &ParquetPruningPredicate::bind(
-                &pruning_predicate,
-                &file_schema,
-                &schema_descr,
-            ),
+            &bind_to_file(&pruning_predicate, &file_schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![0]));
@@ -1276,7 +1270,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &groups,
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]));
@@ -1308,7 +1302,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &groups,
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]));
@@ -1373,7 +1367,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2, rgm3],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![0, 2]));
@@ -1466,7 +1460,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2, rgm3, rgm4, rgm5],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![0, 1, 4]));
@@ -1519,7 +1513,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2, rgm3],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1, 2]));
@@ -1593,7 +1587,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2, rgm3],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1, 2]));
@@ -1658,7 +1652,7 @@ mod tests {
         row_groups.prune_by_statistics(
             &schema_descr,
             &[rgm1, rgm2, rgm3],
-            &ParquetPruningPredicate::bind(&pruning_predicate, &schema, &schema_descr),
+            &bind_to_file(&pruning_predicate, &schema, &schema_descr),
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1, 2]));
@@ -1853,6 +1847,7 @@ mod tests {
             metadata.file_metadata().schema_descr(),
             MAX_IN_LIST_SIZE,
         )
+        .unwrap()
         .unwrap();
 
         let metrics = ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
@@ -1911,6 +1906,7 @@ mod tests {
             metadata.file_metadata().schema_descr(),
             MAX_IN_LIST_SIZE,
         )
+        .unwrap()
         .unwrap();
         let metrics = ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
 

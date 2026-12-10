@@ -229,7 +229,7 @@ impl RowGroupPruner {
                 file_metadata.schema_descr(),
                 self.max_in_list_size,
             ) {
-                Ok(pp) => (!pp.always_true()).then(|| Arc::new(pp)),
+                Ok(pp) => pp.map(Arc::new),
                 Err(e) => {
                     debug!("Could not create pruning predicate for: {e}");
                     self.predicate_creation_errors.add(1);

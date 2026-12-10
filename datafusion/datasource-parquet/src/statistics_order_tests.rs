@@ -41,10 +41,8 @@ use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
 use crate::push_decoder::RowGroupPruner;
 use crate::row_group_filter::RowGroupPruningStatistics;
 use crate::statistics_expr::ParquetStatisticsResolver;
-use crate::{
-    PagePruningAccessPlanFilterBuilder, ParquetAccessPlan, ParquetFileMetrics,
-    ParquetPruningPredicate,
-};
+use crate::test_util::bind_to_file;
+use crate::{PagePruningAccessPlanFilterBuilder, ParquetAccessPlan, ParquetFileMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatisticsOrder {
@@ -242,7 +240,7 @@ impl TestFile {
         ));
         filter.prune_by_statistics_with_metadata(
             &self.metadata,
-            &ParquetPruningPredicate::bind(
+            &bind_to_file(
                 predicate,
                 &self.schema,
                 self.metadata.file_metadata().schema_descr(),
@@ -509,7 +507,7 @@ fn byte_array_order_modern_bounds_and_null_only_groups_remain_usable() {
     filter.prune_by_statistics(
         file.metadata.file_metadata().schema_descr(),
         file.metadata.row_groups(),
-        &ParquetPruningPredicate::bind(
+        &bind_to_file(
             &predicate,
             &file.schema,
             file.metadata.file_metadata().schema_descr(),
@@ -677,7 +675,7 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                     RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
                 row_groups.prune_by_statistics_with_metadata(
                     &metadata,
-                    &ParquetPruningPredicate::bind(
+                    &bind_to_file(
                         &predicate,
                         &schema,
                         metadata.file_metadata().schema_descr(),
@@ -757,11 +755,7 @@ fn signed_decimal_byte_array_statistics_remain_usable() {
         let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
         row_groups.prune_by_statistics_with_metadata(
             &metadata,
-            &ParquetPruningPredicate::bind(
-                &predicate,
-                &schema,
-                metadata.file_metadata().schema_descr(),
-            ),
+            &bind_to_file(&predicate, &schema, metadata.file_metadata().schema_descr()),
             &metrics(),
         );
         assert!(!row_groups.build().should_scan(0));
@@ -842,11 +836,7 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
     let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
     row_groups.prune_by_statistics_with_metadata(
         &metadata,
-        &ParquetPruningPredicate::bind(
-            &predicate,
-            &schema,
-            metadata.file_metadata().schema_descr(),
-        ),
+        &bind_to_file(&predicate, &schema, metadata.file_metadata().schema_descr()),
         &metrics(),
     );
     assert!(row_groups.build().should_scan(0));

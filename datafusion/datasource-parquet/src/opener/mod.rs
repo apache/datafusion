@@ -1235,7 +1235,7 @@ impl MetadataLoadedParquetOpen {
                 parquet_schema,
                 prepared.max_in_list_size,
             ) {
-                Ok(pp) => (!pp.always_true()).then(|| Arc::new(pp)),
+                Ok(pp) => pp.map(Arc::new),
                 Err(e) => {
                     debug!("Could not create pruning predicate for: {e}");
                     prepared.predicate_creation_errors.add(1);
