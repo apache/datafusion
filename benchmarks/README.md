@@ -46,25 +46,25 @@ Create / download all datasets
 ./bench.sh data
 ```
 
-Create / download a specific dataset (TPCH)
+Create / download a specific dataset (TPCH with SF=1)
 
 ```shell
 ./bench.sh data tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh data tpch10
 ```
 
 Data is placed in the `data` subdirectory.
 
 ## Running benchmarks
 
-Run benchmark for TPC-H dataset
+Run benchmark for TPC-H dataset (SF=1)
 
 ```shell
 ./bench.sh run tpch
-```
 
-or for TPC-H dataset scale 10
-
-```shell
+# or with a custom scale, e.g. SF=10
 ./bench.sh run tpch10
 ```
 
@@ -130,6 +130,23 @@ DATAFUSION_OPTIMIZER_REPARTITION_JOINS=false ./bench.sh run tpch
 You might want to adjust the results location to avoid overwriting previous results.
 Environment configuration that was picked up by datafusion is logged at `info` level.
 To verify that datafusion picked up your configuration, run the benchmarks with `RUST_LOG=info` or higher.
+
+### Control iterations and timing
+
+For benchmarks that run with `benchmark_runner`, `bench.sh` respects the following environment variables.
+
+| Variable                       | `benchmark_runner` option         | Meaning                                                                        |
+| ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
+| `BENCH_SUBGROUP`               | `--subgroup`                      | Runs one subgroup of the suite                                                 |
+| `SIMULATE_LATENCY=true`        | `--simulate-latency`              | Serves local files as if they were remote object storage                       |
+| `ITERATIONS`                   | `--iterations`                    | Recorded iterations after one discarded warm-up iteration. Defaults to 5 unless `MAX_TIME` is set |
+| `MAX_TIME`                     | `--max-time`                      | Runs each query adaptively for up to this many seconds                         |
+| `LOCKSTEP_IN`, `LOCKSTEP_OUT`  | `--lockstep-in`, `--lockstep-out` | FIFOs that let an orchestrator run two checkouts in lockstep. Set both or none |
+
+```shell
+ITERATIONS=10 ./bench.sh run tpch
+MAX_TIME=30 ./bench.sh run tpch 21
+```
 
 ## Comparing performance of main and a branch
 
@@ -350,6 +367,13 @@ FLAGS:
     -h, --help
             Prints help information
 ...
+```
+
+The `cancellation` Criterion benchmark measures query cancellation latency.
+It generates its data in `$DATA_DIR/cancellation` on the first run.
+
+```shell
+cargo bench --bench cancellation
 ```
 
 # Profiling Memory Stats for each benchmark query
@@ -641,10 +665,19 @@ See [`sort_tpch.rs`](src/sort_tpch.rs) for more details.
  cargo run --release --bin dfbench -- sort-tpch --sorted --limit 10 -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json'
 ```
 
-4. Run all queries with `bench.sh` script:
+4. Run all queries through the SQL benchmark runner, which `bench.sh` uses:
+
+```bash
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 -o '/tmp/sort_tpch.json'
+```
+
+5. Run all queries with `bench.sh` script:
 
 ```bash
 ./bench.sh run sort_tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh run sort_tpch10
 ```
 
 ### TopK TPCH
@@ -747,15 +780,18 @@ Generate the SF1 parquet data with [`tpcgen-cli`](https://github.com/datafusion-
 
 ```shell
 ./benchmarks/bench.sh data tpcds
+
+# or with a custom scale, e.g. SF=10
+./benchmarks/bench.sh data tpcds10
 ```
 
-Then run the benchmark with the following command:
+Then run the benchmark with the following command (SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds
 ```
 
-Alternatively benchmark the specific query
+Alternatively benchmark the specific query (Q30, SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds 30
@@ -764,7 +800,7 @@ Alternatively benchmark the specific query
 More help
 
 ```shell
-cargo run --release --bin dfbench -- tpcds --help
+cargo run --release --bin benchmark_runner -- tpcds --help
 ```
 
 ## External Aggregation
@@ -773,29 +809,18 @@ Run the benchmark for aggregations with limited memory.
 
 When the memory limit is exceeded, the aggregation intermediate results will be spilled to disk, and finally read back with sort-merge.
 
-External aggregation benchmarks run several aggregation queries with different memory limits, on TPCH `lineitem` table. Queries can be found in [`external_aggr.rs`](src/bin/external_aggr.rs).
+External aggregation benchmarks run `DISTINCT` aggregation queries under several memory limits. The queries are in the [`external_aggr` SQL suite](sql_benchmarks/external_aggr).
 
 This benchmark is inspired by [DuckDB's external aggregation paper](https://hannes.muehleisen.org/publications/icde2024-out-of-core-kuiper-boncz-muehleisen.pdf), specifically Section VI.
 
 ### External Aggregation Example Runs
 
-1. Run all queries with predefined memory limits:
-
 ```bash
 # Under 'benchmarks/' directory
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json'
-```
-
-2. Run a query with specific memory limit:
-
-```bash
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json' --query 1 --memory-limit 30M
-```
-
-3. Run all queries with `bench.sh` script:
-
-```bash
-./bench.sh data external_aggr
+cargo run --release --bin benchmark_runner -- external_aggr
+# All queries under the greedy pool with a 64M limit
+EXTERNAL_AGGR_LIMIT=64M cargo run --release --bin benchmark_runner -- external_aggr --pool greedy
+# With bench.sh
 ./bench.sh run external_aggr
 ```
 
@@ -854,12 +879,12 @@ There are three options for running h2o benchmarks: `small`, `medium`, and `big`
 ./bench.sh run h2o_big
 ```
 
-4. Run a specific query with a specific data path
+4. Run a specific query
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --path ./benchmarks/data/h2o/G1_1e7_1e7_100_0.csv  --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup groupby --size small --format csv --query 1
 ```
 
 ### h2o benchmarks for join
@@ -877,12 +902,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_join
 ```
 
-To run a specific query with a specific join data paths, the data paths are including 4 table files.
+To run a specific query, select the `join` subgroup. The suite reads the 4 join table files from `data/h2o`.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/join.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup join --size small --format csv --query 1
 ```
 
 ### Extended h2o benchmarks for window
@@ -900,12 +925,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_window
 ```
 
-To run a specific query with a specific window data paths, the data paths are including 4 table files (the same as h2o-join dataset)
+To run a specific query, select the `window` subgroup. It reads the same 4 table files as the h2o join benchmark.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/window.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup window --size small --format csv --query 1
 ```
 
 # Micro-Benchmarks
@@ -981,6 +1006,9 @@ queries, whose cost grows with its square, and `NAJ_LARGE_ROWS` (default
 
 # Or, with more rows for the correlated queries (~4x the per-pair filter work)
 NAJ_ROWS=20000 ./bench.sh run null_aware_join
+
+# Or, directly with the benchmark runner
+cargo run --release --bin benchmark_runner -- null_aware_join -r 20000
 ```
 
 ## Sort Merge Join

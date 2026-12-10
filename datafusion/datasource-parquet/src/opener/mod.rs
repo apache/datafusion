@@ -15,12 +15,16 @@ use crate::access_plan::PreparedAccessPlan;
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::page_filter::{
+    PagePruningAccessPlanFilter, PagePruningAccessPlanFilterBuilder,
+};
+use crate::pruning::ParquetPruningPredicate;
 use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner, RowGroupReverser,
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
+use crate::statistics_expr::ParquetStatisticsResolver;
 use crate::{
     Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
     ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
@@ -59,7 +63,9 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
 };
-use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::{
+    FilePruner, PruningPredicate, PruningPredicateBuilder, StatisticsResolver,
+};
 
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::config::EncryptionFactoryOptions;
@@ -74,9 +80,9 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, MaskRunIter,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::arrow::parquet_column;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::schema::types::SchemaDescriptor;
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -515,7 +521,7 @@ struct MetadataLoadedParquetOpen {
 /// specialized for the files specific schema.
 struct FiltersPreparedParquetOpen {
     loaded: MetadataLoadedParquetOpen,
-    pruning_predicate: Option<Arc<PruningPredicate>>,
+    pruning_predicate: Option<Arc<ParquetPruningPredicate>>,
     page_pruning_predicate: Option<Arc<PagePruningAccessPlanFilter>>,
 }
 
@@ -1155,56 +1161,55 @@ impl MetadataLoadedParquetOpen {
             )?;
         }
 
-        // Adapt the projection & filter predicate to the physical file schema.
-        // This evaluates missing columns and inserts any necessary casts.
+        // Run the `PhysicalExprAdapter` on the projection & filter predicate.
+        // The default adapter evaluates missing columns and inserts any
+        // necessary casts. A custom adapter may rewrite expressions further.
         // After rewriting to the file schema, further simplifications may be possible.
         // For example, if `'a' = col_that_is_missing` becomes `'a' = NULL` that can then be simplified to `FALSE`
         // and we can avoid doing any more work on the file (bloom filters, loading the page index, etc.).
         // Additionally, if any casts were inserted we can move casts from the column to the literal side:
         // `CAST(col AS INT) = 5` can become `col = CAST(5 AS <col type>)`, which can be evaluated statically.
         //
-        // When the schemas are identical and there is no predicate, the
-        // rewriter is a no-op: column indices already match (partition
-        // columns are appended after file columns in the table schema),
-        // types are the same, and there are no missing columns. Skip the
-        // tree walk entirely in that case.
-        let needs_rewrite = prepared.predicate.is_some()
-            || prepared.logical_file_schema != physical_file_schema;
-        if needs_rewrite {
-            // When virtual columns are requested, augment the logical and
-            // physical schemas passed to the rewriter/simplifier with those
-            // fields. The rewriter identity-rewrites references found in both
-            // schemas, keeping virtual-column references as `Column` rather
-            // than replacing them with null literals; the simplifier needs
-            // them present so it can resolve their data types while walking
-            // expression trees. We keep `physical_file_schema` itself as the
-            // pure file schema so downstream predicate pushdown, pruning, and
-            // row filter construction stay unaffected.
-            let (logical_for_rewrite, physical_for_rewrite) =
-                if let Some(state) = prepared.virtual_state.as_ref() {
-                    (
-                        Arc::clone(&state.logical_schema_with_virtual),
-                        append_fields(&physical_file_schema, &state.virtual_columns),
-                    )
-                } else {
-                    (
-                        Arc::clone(&prepared.logical_file_schema),
-                        Arc::clone(&physical_file_schema),
-                    )
-                };
-            let rewriter = prepared.expr_adapter_factory.create(
-                Arc::clone(&logical_for_rewrite),
-                Arc::clone(&physical_for_rewrite),
-            )?;
-            let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
-            prepared.predicate = prepared
-                .predicate
-                .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
-                .transpose()?;
-            prepared.projection = prepared
-                .projection
-                .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
-        }
+        // When virtual columns are requested, augment the logical and
+        // physical schemas passed to the rewriter/simplifier with those
+        // fields. The rewriter identity-rewrites references found in both
+        // schemas, keeping virtual-column references as `Column` rather
+        // than replacing them with null literals; the simplifier needs
+        // them present so it can resolve their data types while walking
+        // expression trees. We keep `physical_file_schema` itself as the
+        // pure file schema so downstream predicate pushdown, pruning, and
+        // row filter construction stay unaffected.
+        let (logical_for_rewrite, physical_for_rewrite) =
+            if let Some(state) = prepared.virtual_state.as_ref() {
+                (
+                    Arc::clone(&state.logical_schema_with_virtual),
+                    append_fields(&physical_file_schema, &state.virtual_columns),
+                )
+            } else {
+                (
+                    Arc::clone(&prepared.logical_file_schema),
+                    Arc::clone(&physical_file_schema),
+                )
+            };
+        // Always run the adapter, as a custom adapter may rewrite expressions
+        // even when the schemas match.
+        let rewriter = prepared.expr_adapter_factory.create(
+            Arc::clone(&logical_for_rewrite),
+            Arc::clone(&physical_for_rewrite),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
+        prepared.predicate = prepared
+            .predicate
+            .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
+            .transpose()?;
+        prepared.projection = prepared.projection.try_map_exprs(|p| {
+            let rewritten = rewriter.rewrite(Arc::clone(&p))?;
+            if Arc::ptr_eq(&rewritten, &p) {
+                Ok(rewritten)
+            } else {
+                simplifier.simplify(rewritten)
+            }
+        })?;
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
         // The physical schema is only known here, so this is the first point
@@ -1226,9 +1231,11 @@ impl MetadataLoadedParquetOpen {
         }
 
         // Build predicates for this specific file
+        let parquet_schema = reader_metadata.metadata().file_metadata().schema_descr();
         let pruning_predicate = build_pruning_predicates(
             prepared.predicate.as_ref(),
             &physical_file_schema,
+            ParquetStatisticsResolver::new(&physical_file_schema, parquet_schema),
             &prepared.predicate_creation_errors,
             prepared.max_in_list_size,
         );
@@ -1239,6 +1246,7 @@ impl MetadataLoadedParquetOpen {
                 let p = build_page_pruning_predicate(
                     predicate,
                     &physical_file_schema,
+                    parquet_schema,
                     prepared.max_in_list_size,
                 );
                 (p.filter_number() > 0).then_some(p)
@@ -1319,7 +1327,7 @@ impl FiltersPreparedParquetOpen {
         // If there is a predicate that can be evaluated against the metadata
         if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
             if prepared.enable_row_group_stats_pruning {
-                row_groups.prune_by_statistics_with_metadata(
+                row_groups.prune_by_leaf_statistics(
                     &prepared.physical_file_schema,
                     &file_metadata,
                     predicate,
@@ -1456,19 +1464,16 @@ impl RowGroupsPrunedParquetOpen {
         //
         // Note: offsets are recorded in the footer, so we can determine if a
         // page index exists before attempting to read it.
-        let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
-        let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-        Ok(page_pruning_predicate.predicate_column_names().any(|name| {
-            let Some((leaf_idx, _)) = parquet_column(parquet_schema, arrow_schema, name)
-            else {
-                return false;
-            };
-            row_groups.row_group_indexes().any(|rg_idx| {
-                let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
-                column.column_index_offset().is_some()
-                    && column.offset_index_offset().is_some()
-            })
-        }))
+        Ok(page_pruning_predicate
+            .leaf_indexes()
+            .into_iter()
+            .any(|leaf_idx| {
+                row_groups.row_group_indexes().any(|rg_idx| {
+                    let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
+                    column.column_index_offset().is_some()
+                        && column.offset_index_offset().is_some()
+                })
+            }))
     }
 
     /// Load the page index if pruning requires it and metadata did not include it.
@@ -1524,21 +1529,21 @@ impl RowGroupsPrunedParquetOpen {
                 reader_metadata,
             );
 
-            let parquet_columns = predicate
-                .literal_columns()
+            // The leaf column of each key with a literal guarantee.
+            // Keys that read the same leaf share its Bloom filter.
+            let parquet_schema = builder.parquet_schema();
+            let mut bloom_filter_leaves = vec![];
+            for guarantee in predicate.literal_guarantees() {
+                let leaf = guarantee.key.leaf();
+                if !bloom_filter_leaves.contains(&leaf) {
+                    bloom_filter_leaves.push(leaf);
+                }
+            }
+            let parquet_columns = bloom_filter_leaves
                 .into_iter()
-                .filter_map(|column_name| {
-                    let (column_idx, _) = parquet_column(
-                        builder.parquet_schema(),
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        builder.parquet_schema().column(column_idx).physical_type(),
-                        builder.parquet_schema().column(column_idx).type_length(),
-                    ))
+                .map(|leaf| {
+                    let descr = parquet_schema.column(leaf);
+                    (leaf, descr.physical_type(), descr.type_length())
                 })
                 .collect::<Vec<_>>();
 
@@ -1551,12 +1556,10 @@ impl RowGroupsPrunedParquetOpen {
                     continue;
                 }
                 let mut bloom_filter_stats =
-                    BloomFilterStatistics::with_capacity(parquet_columns.len());
+                    BloomFilterStatistics::with_leaf_capacity(parquet_columns.len());
                 let mut pruned = false;
 
-                for (column_name, column_idx, physical_type, type_length) in
-                    &parquet_columns
-                {
+                for (column_idx, physical_type, type_length) in &parquet_columns {
                     let bf: Sbbf = match builder
                         .get_row_group_column_bloom_filter(idx, *column_idx)
                         .await
@@ -1570,8 +1573,8 @@ impl RowGroupsPrunedParquetOpen {
                         }
                     };
 
-                    bloom_filter_stats.insert(
-                        column_name.clone(),
+                    bloom_filter_stats.insert_leaf(
+                        *column_idx,
                         bf,
                         *physical_type,
                         *type_length,
@@ -2098,24 +2101,33 @@ fn create_initial_plan(
 pub(crate) fn build_page_pruning_predicate(
     predicate: &Arc<dyn PhysicalExpr>,
     file_schema: &SchemaRef,
+    parquet_schema: &SchemaDescriptor,
     max_in_list_size: usize,
 ) -> Arc<PagePruningAccessPlanFilter> {
-    Arc::new(PagePruningAccessPlanFilter::new_with_max_in_list_size(
-        predicate,
-        file_schema,
-        max_in_list_size,
-    ))
+    Arc::new(
+        PagePruningAccessPlanFilterBuilder::new(predicate, file_schema, parquet_schema)
+            .with_max_in_list_size(max_in_list_size)
+            .build(),
+    )
 }
 
-pub(crate) fn build_pruning_predicates(
+/// Builds the pruning predicate of the files with `file_schema`.
+///
+/// | `resolver`                    | The predicate                                         |
+/// |-------------------------------|-------------------------------------------------------|
+/// | [`ParquetStatisticsResolver`] | Prunes the file that the resolver was created for     |
+/// | `ArrowStatisticsResolver`     | Shows which statistics a scan reads. It prunes nothing |
+pub(crate) fn build_pruning_predicates<R: StatisticsResolver>(
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     file_schema: &SchemaRef,
+    resolver: R,
     predicate_creation_errors: &Count,
     max_in_list_size: usize,
-) -> Option<Arc<PruningPredicate>> {
+) -> Option<Arc<PruningPredicate<R::Key>>> {
     let predicate = predicate.as_ref()?;
     PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(file_schema))
+        .with_resolver(resolver)
         .with_error_counter(predicate_creation_errors)
         .with_max_in_list_size(max_in_list_size)
         .build(Arc::clone(predicate))
@@ -2192,6 +2204,7 @@ mod test {
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use bytes::{BufMut, BytesMut};
     use datafusion_common::DataFusionError;
+    use datafusion_common::tree_node::{Transformed, TransformedResult};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
         stats::Precision,
@@ -2201,21 +2214,23 @@ mod test {
     use datafusion_datasource::morsel::{Morsel, Morselizer};
     use datafusion_datasource::{PartitionedFile, TableSchema, TableSchemaBuilder};
     use datafusion_execution::cache::cache_manager::{
-        CachedFileMetadataEntry, FileMetadataCache,
+        CachedFileMetadataEntry, FileMetadataCache, FileMetadataCacheKey,
     };
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::memory_pool::GreedyMemoryPool;
     use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_expr::Operator;
     use datafusion_expr::{Expr, col, lit};
     use datafusion_functions::core::expr_fn::get_field;
     use datafusion_physical_expr::{
         PhysicalExpr,
-        expressions::{Column, DynamicFilterPhysicalExpr, Literal},
+        expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal},
         planner::logical2physical,
         projection::ProjectionExprs,
     };
     use datafusion_physical_expr_adapter::{
-        DefaultPhysicalExprAdapterFactory, replace_columns_with_literals,
+        DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        replace_columns_with_literals,
     };
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion_pruning::MAX_IN_LIST_SIZE;
@@ -2268,6 +2283,7 @@ mod test {
         reverse_rows: bool,
         memory_pool: Option<Arc<dyn MemoryPool>>,
         preserve_order: bool,
+        expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
     }
 
     #[test]
@@ -2427,7 +2443,12 @@ mod test {
         );
         let page_pruning_predicate = predicate.map(|expr| {
             let predicate = logical2physical(&expr, &arrow_schema);
-            build_page_pruning_predicate(&predicate, &arrow_schema, MAX_IN_LIST_SIZE)
+            build_page_pruning_predicate(
+                &predicate,
+                &arrow_schema,
+                metadata.file_metadata().schema_descr(),
+                MAX_IN_LIST_SIZE,
+            )
         });
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2490,6 +2511,7 @@ mod test {
                 reverse_rows: false,
                 memory_pool: None,
                 preserve_order: false,
+                expr_adapter_factory: None,
             }
         }
 
@@ -2530,6 +2552,16 @@ mod test {
         /// schema only.
         fn with_projection(mut self, projection: ProjectionExprs) -> Self {
             self.projection = Some(projection);
+            self
+        }
+
+        /// Set the expression adapter factory. Defaults to
+        /// [`DefaultPhysicalExprAdapterFactory`].
+        fn with_expr_adapter_factory(
+            mut self,
+            factory: Arc<dyn PhysicalExprAdapterFactory>,
+        ) -> Self {
+            self.expr_adapter_factory = Some(factory);
             self
         }
 
@@ -2705,7 +2737,9 @@ mod test {
                 coerce_int96_tz: None,
                 #[cfg(feature = "parquet_encryption")]
                 file_decryption_properties: None,
-                expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
+                expr_adapter_factory: self
+                    .expr_adapter_factory
+                    .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
@@ -3263,6 +3297,64 @@ mod test {
             assert_eq!(rows, 2);
             assert_eq!(bytes_processed(&metrics), data_len);
         }
+    }
+
+    /// Adds one to every `Int32` column reference.
+    #[derive(Debug)]
+    struct AddOneAdapterFactory;
+
+    #[derive(Debug)]
+    struct AddOneAdapter;
+
+    impl PhysicalExprAdapterFactory for AddOneAdapterFactory {
+        fn create(
+            &self,
+            _logical_file_schema: SchemaRef,
+            _physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(AddOneAdapter))
+        }
+    }
+
+    impl PhysicalExprAdapter for AddOneAdapter {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            expr.transform(|e| {
+                if e.downcast_ref::<Column>().is_some() {
+                    let one = Arc::new(Literal::new(ScalarValue::Int32(Some(1))));
+                    return Ok(Transformed::yes(Arc::new(BinaryExpr::new(
+                        e,
+                        Operator::Plus,
+                        one,
+                    ))
+                        as Arc<dyn PhysicalExpr>));
+                }
+                Ok(Transformed::no(e))
+            })
+            .data()
+        }
+    }
+
+    /// A custom adapter rewrites the projection even when the file schema
+    /// matches the table schema and the scan has no predicate.
+    #[tokio::test]
+    async fn test_custom_adapter_rewrites_projection_without_predicate() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_expr_adapter_factory(Arc::new(AddOneAdapterFactory))
+            .build();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let stream = open_file(&opener, file).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 4]);
     }
 
     #[tokio::test]
@@ -4172,6 +4264,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&cache),
                 ),
             ))
@@ -4224,7 +4317,10 @@ mod test {
         .await;
         let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
         let original = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
-            .with_file_metadata_cache(Some(Arc::clone(&cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .with_page_index_policy(Some(PageIndexPolicy::Optional))
             .fetch_metadata()
             .await
@@ -4240,6 +4336,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&cache),
                 ),
             ))
@@ -4269,7 +4366,11 @@ mod test {
                 prepared.loaded.reader_metadata.metadata()
             ));
         }
-        let cached = cache.get(&file.object_meta.location).unwrap();
+        let key = FileMetadataCacheKey::new(
+            &ObjectStoreUrl::local_filesystem(),
+            file.object_meta.location.clone(),
+        );
+        let cached = cache.get(&key).unwrap();
         let cached = cached
             .file_metadata
             .as_any()
@@ -4367,6 +4468,7 @@ mod test {
                 .with_parquet_file_reader_factory(Arc::new(
                     CachedParquetFileReaderFactory::new(
                         Arc::clone(&store),
+                        ObjectStoreUrl::local_filesystem(),
                         Arc::clone(&cache),
                     ),
                 ))
@@ -4396,7 +4498,7 @@ mod test {
             };
             assert_eq!(pruning_metrics.pruned(), 2);
             assert!(
-                cache.get(&file.object_meta.location).is_none(),
+                cache.is_empty(),
                 "encrypted metadata must not enter the shared cache"
             );
         }
@@ -5630,10 +5732,12 @@ mod test {
     #[tokio::test]
     async fn test_page_index_skipped_with_cached_reader_factory() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let metadata_cache: Arc<FileMetadataCache> =
-            Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(
-                64 * 1024 * 1024,
-            ));
+        let metadata_cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::<
+            FileMetadataCacheKey,
+            CachedFileMetadataEntry,
+        >::new(
+            64 * 1024 * 1024
+        ));
         let values: Vec<i32> = (1..=100).collect();
         let batch = record_batch!((
             "a",
@@ -5671,6 +5775,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&metadata_cache),
                 ),
             ))
@@ -5682,7 +5787,10 @@ mod test {
         assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
 
         let cached = metadata_cache
-            .get(&Path::from("test.parquet"))
+            .get(&FileMetadataCacheKey::new(
+                &ObjectStoreUrl::local_filesystem(),
+                Path::from("test.parquet"),
+            ))
             .expect("metadata cache should contain the file");
         let extra_info = cached.file_metadata.extra_info();
         let page_index_cached = extra_info.get("page_index").map(String::as_str);

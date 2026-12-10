@@ -38,6 +38,7 @@ use crate::{
 use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow::compute::{take_arrays, take_record_batch};
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
+use arrow_buffer::DivisorU64;
 use arrow_schema::SortOptions;
 use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
@@ -418,7 +419,6 @@ impl RepartitionExecState {
 
         let num_input_partitions = input.output_partitioning().partition_count();
         let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
-
         for i in 0..num_input_partitions {
             let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
 
@@ -654,7 +654,7 @@ pub struct BatchPartitioner {
 enum BatchPartitionerState {
     Hash {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
-        partition_reducer: StrengthReducedU64,
+        partition_divisor: DivisorU64,
         hash_buffer: Vec<u64>,
         indices: Vec<Vec<u32>>,
     },
@@ -950,75 +950,29 @@ impl RangeExpr {
     }
 }
 
-/// Computes `value % divisor` without division in the hot loop when `divisor`
-/// is fixed for many values.
-///
-/// Hash repartitioning computes a remainder for every row. Integer division is
-/// relatively expensive, so this precomputes the strength-reduced form of the
-/// divisor: powers of two use a bit mask, and other divisors use a reciprocal
-/// multiply to recover the quotient and therefore the remainder. This is the
-/// same invariant-divisor optimization compilers use for `%` by a constant.
-#[derive(Debug, Clone, Copy)]
-enum StrengthReducedU64 {
-    PowerOfTwo { mask: u64 },
-    Reciprocal { divisor: u64, reciprocal: u128 },
-}
-
-impl StrengthReducedU64 {
-    fn new(divisor: u64) -> Self {
-        debug_assert!(divisor > 0);
-
-        if divisor.is_power_of_two() {
-            Self::PowerOfTwo { mask: divisor - 1 }
-        } else {
-            Self::Reciprocal {
-                divisor,
-                // ceil(2^128 / divisor), computed without representing 2^128
-                reciprocal: u128::MAX / u128::from(divisor) + 1,
-            }
+/// Pushes the index of each row to partition `hash % num_partitions`
+fn push_partition_indices(
+    num_partitions: DivisorU64,
+    hashes: &[u64],
+    indices: &mut [Vec<u32>],
+) {
+    fn push(hashes: &[u64], indices: &mut [Vec<u32>], partition: impl Fn(u64) -> u64) {
+        for (index, hash) in hashes.iter().enumerate() {
+            // The partition is less than `indices.len()`, so it fits in `usize`
+            indices[partition(*hash) as usize].push(index as u32);
         }
     }
 
-    fn partition_indices(self, hash_buffer: &[u64], indices: &mut [Vec<u32>]) {
-        match self {
-            Self::PowerOfTwo { mask } => {
-                for (index, hash) in hash_buffer.iter().enumerate() {
-                    indices[(*hash & mask) as usize].push(index as u32);
-                }
-            }
-            Self::Reciprocal {
-                divisor,
-                reciprocal,
-            } => {
-                for (index, hash) in hash_buffer.iter().enumerate() {
-                    let quotient = Self::quotient(*hash, reciprocal);
-                    let partition = *hash - quotient * divisor;
-                    indices[partition as usize].push(index as u32);
-                }
-            }
+    // Match once per batch so that each loop computes one variant's remainder
+    match num_partitions {
+        DivisorU64::PowerOfTwo(d) => {
+            push(hashes, indices, move |h| d.wrapping_div_rem(h).1)
         }
-    }
-
-    #[cfg(test)]
-    fn remainder(self, value: u64) -> u64 {
-        match self {
-            Self::PowerOfTwo { mask } => value & mask,
-            Self::Reciprocal {
-                divisor,
-                reciprocal,
-            } => value - Self::quotient(value, reciprocal) * divisor,
+        DivisorU64::Up(d) => push(hashes, indices, move |h| d.wrapping_div_rem(h).1),
+        DivisorU64::AddIndicator(d) => {
+            push(hashes, indices, move |h| d.wrapping_div_rem(h).1)
         }
-    }
-
-    #[inline]
-    fn quotient(value: u64, reciprocal: u128) -> u64 {
-        let reciprocal_low = reciprocal as u64;
-        let reciprocal_high = (reciprocal >> 64) as u64;
-        let low_product = u128::from(value) * u128::from(reciprocal_low);
-        let high_product = u128::from(value) * u128::from(reciprocal_high);
-        let carry = ((high_product & u128::from(u64::MAX)) + (low_product >> 64)) >> 64;
-
-        ((high_product >> 64) + carry) as u64
+        d => push(hashes, indices, move |h| d.wrapping_div_rem(h).1),
     }
 }
 
@@ -1031,7 +985,7 @@ impl BatchPartitioner {
     /// - `timer`: Metric used to record time spent during repartitioning.
     ///
     /// The partition count is fixed for the lifetime of the partitioner, so this
-    /// precomputes a strength-reduced reducer for `hash % num_partitions`.
+    /// precomputes a [`DivisorU64`] for `hash % num_partitions`.
     ///
     /// # Errors
     /// Returns an error if `num_partitions` is zero.
@@ -1040,14 +994,14 @@ impl BatchPartitioner {
         num_partitions: usize,
         timer: metrics::Time,
     ) -> Result<Self> {
-        if num_partitions == 0 {
+        let Some(partition_divisor) = DivisorU64::new(num_partitions as u64) else {
             return internal_err!("Hash repartition requires at least one partition");
-        }
+        };
 
         Ok(Self {
             state: BatchPartitionerState::Hash {
                 exprs,
-                partition_reducer: StrengthReducedU64::new(num_partitions as u64),
+                partition_divisor,
                 hash_buffer: vec![],
                 indices: vec![vec![]; num_partitions],
             },
@@ -1296,7 +1250,7 @@ impl BatchPartitioner {
                 }
                 BatchPartitionerState::Hash {
                     exprs,
-                    partition_reducer,
+                    partition_divisor,
                     hash_buffer,
                     indices,
                 } => {
@@ -1319,7 +1273,7 @@ impl BatchPartitioner {
                         v.clear();
                     }
 
-                    partition_reducer.partition_indices(hash_buffer, indices);
+                    push_partition_indices(*partition_divisor, hash_buffer, indices);
 
                     // Finished building index-arrays for output partitions
                     timer.done();
@@ -1659,14 +1613,18 @@ struct RepartitionMetrics {
     repartition_time: metrics::Time,
     /// Time in nanos for sending resulting batches to channels.
     ///
-    /// One metric per output partition.
-    send_time: Vec<metrics::Time>,
+    /// One metric per used output partition, registered on first use. Delaying
+    /// registration avoids creating metrics for every input/output partition
+    /// pair, which is significant for operators with many partitions.
+    send_time: Vec<Option<metrics::Time>>,
+    metrics: ExecutionPlanMetricsSet,
+    input_partition: usize,
 }
 
 impl RepartitionMetrics {
     pub fn new(
         input_partition: usize,
-        num_output_partitions: usize,
+        output_partitions: usize,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
         // Time in nanos to execute child operator and fetch batches
@@ -1677,22 +1635,25 @@ impl RepartitionMetrics {
         let repartition_time =
             MetricBuilder::new(metrics).subset_time("repartition_time", input_partition);
 
-        // Time in nanos for sending resulting batches to channels
-        let send_time = (0..num_output_partitions)
-            .map(|output_partition| {
-                let label =
-                    metrics::Label::new("outputPartition", output_partition.to_string());
-                MetricBuilder::new(metrics)
-                    .with_label(label)
-                    .subset_time("send_time", input_partition)
-            })
-            .collect();
+        let send_time = vec![None; output_partitions];
 
         Self {
             fetch_time,
             repartition_time,
             send_time,
+            metrics: metrics.clone(),
+            input_partition,
         }
+    }
+
+    fn send_time(&mut self, output_partition: usize) -> &metrics::Time {
+        let metrics = &self.metrics;
+        let input_partition = self.input_partition;
+        self.send_time[output_partition].get_or_insert_with(|| {
+            MetricBuilder::new(metrics)
+                .with_label(metrics::Label::new("outputPartition", output_partition))
+                .subset_time("send_time", input_partition)
+        })
     }
 }
 
@@ -2398,7 +2359,7 @@ impl RepartitionExec {
         mut output_channels: HashMap<usize, OutputChannel>,
         partitioning: Partitioning,
         range_router: Option<Arc<RangeRouter>>,
-        metrics: RepartitionMetrics,
+        mut metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
         unshared_output: bool,
@@ -2449,7 +2410,7 @@ impl RepartitionExec {
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
 
-                let timer = metrics.send_time[partition].timer();
+                let timer = metrics.send_time(partition).timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
                     output_channel.coalesce(batch, &mut coalesced)?;
@@ -2805,6 +2766,48 @@ mod tests {
     use insta::assert_snapshot;
 
     #[test]
+    fn send_time_metrics_are_registered_on_first_use() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut repartition_metrics = RepartitionMetrics::new(1, 3, &metrics);
+
+        let stale_metrics = metrics.clone_inner();
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time")
+        );
+
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(7));
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(5));
+
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time"),
+            "existing metric snapshots have fixed membership"
+        );
+
+        let fresh_metrics = metrics.clone_inner();
+        let send_time = fresh_metrics
+            .iter()
+            .filter(|metric| metric.value().name() == "send_time")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            send_time.len(),
+            1,
+            "unused output partitions must not register send_time metrics"
+        );
+        assert_eq!(send_time[0].partition(), Some(1));
+        assert_eq!(send_time[0].labels()[0].name(), "outputPartition");
+        assert_eq!(send_time[0].labels()[0].value(), "2");
+        assert_eq!(send_time[0].value().as_usize(), 12);
+    }
+
+    #[test]
     fn grouping_is_cleared_only_when_input_partitions_are_merged() -> Result<()> {
         let input = crate::test::mem_exec(2);
         let grouping = col("i", &input.schema())?;
@@ -2900,79 +2903,42 @@ mod tests {
     }
 
     #[test]
-    fn strength_reduced_u64_remainder_matches_modulo() {
-        let divisors = [
-            1,
-            2,
-            3,
-            4,
-            5,
-            7,
-            8,
-            10,
-            16,
-            31,
-            32,
-            63,
-            64,
-            65,
-            97,
-            u64::from(u32::MAX),
-            u64::from(u32::MAX) + 1,
-            1_u64 << 32,
-            (1_u64 << 63) - 1,
-            1_u64 << 63,
-            u64::MAX - 1,
-            u64::MAX,
-        ];
-        let values = [
-            0,
-            1,
-            2,
-            3,
-            4,
-            5,
-            31,
-            32,
-            33,
-            63,
-            64,
-            65,
-            u64::from(u32::MAX) - 1,
-            u64::from(u32::MAX),
-            u64::from(u32::MAX) + 1,
-            (1_u64 << 32) - 1,
-            1_u64 << 32,
-            (1_u64 << 32) + 1,
-            (1_u64 << 63) - 1,
-            1_u64 << 63,
-            (1_u64 << 63) + 1,
-            u64::MAX - 1,
-            u64::MAX,
-        ];
+    fn hash_partitioner_sends_row_to_hash_modulo_partitions() -> Result<()> {
+        // The partition counts below reach every arm of `push_partition_indices`
+        let divisor = |n| DivisorU64::new(n).unwrap();
+        assert!(matches!(divisor(1), DivisorU64::PowerOfTwo(_)));
+        assert!(matches!(divisor(12), DivisorU64::Up(_)));
+        assert!(matches!(divisor(14), DivisorU64::AddIndicator(_)));
 
-        for divisor in divisors {
-            let reducer = StrengthReducedU64::new(divisor);
-            for value in values {
-                assert_eq!(
-                    reducer.remainder(value),
-                    value % divisor,
-                    "value={value} divisor={divisor}"
-                );
-            }
-
-            let mut value = 0x1234_5678_9abc_def0 ^ divisor;
-            for _ in 0..10_000 {
-                value = value
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                assert_eq!(
-                    reducer.remainder(value),
-                    value % divisor,
-                    "value={value} divisor={divisor}"
-                );
-            }
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from_iter_values(0..1000))],
+        )?;
+        for num_partitions in [1, 12, 14, 16] {
+            let mut partitioner = BatchPartitioner::new_hash_partitioner(
+                vec![col("c0", &schema)?],
+                num_partitions,
+                metrics::Time::default(),
+            )?;
+            let mut rows = 0;
+            partitioner.partition(batch.clone(), |partition, output| {
+                let mut hashes = vec![0; output.num_rows()];
+                create_hashes(
+                    output.columns(),
+                    REPARTITION_RANDOM_STATE.random_state(),
+                    &mut hashes,
+                )?;
+                for hash in hashes {
+                    assert_eq!(hash % num_partitions as u64, partition as u64);
+                }
+                rows += output.num_rows();
+                Ok(())
+            })?;
+            assert_eq!(rows, batch.num_rows());
         }
+        Ok(())
     }
 
     #[test]
