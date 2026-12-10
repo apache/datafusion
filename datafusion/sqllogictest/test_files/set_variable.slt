@@ -1091,13 +1091,13 @@ SHOW datafusion.runtime.memory_limit
 ----
 datafusion.runtime.memory_limit 1G
 
-statement error DataFusion error: Error during planning: Unsupported unit '5' in 'datafusion\.runtime\.memory_limit', limit '1025'\. Unit must be one of: 'K', 'M', 'G'
+statement ok
 SET datafusion.runtime.memory_limit = '1025'
 
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1G
+datafusion.runtime.memory_limit 1K
 
 statement ok
 SET datafusion.runtime.memory_limit = '1.0009765625K'
@@ -1115,27 +1115,40 @@ SHOW datafusion.runtime.max_temp_directory_size
 ----
 datafusion.runtime.max_temp_directory_size 2M
 
-statement error DataFusion error: Error during planning: Unsupported unit '3' in 'datafusion\.runtime\.max_temp_directory_size', limit '9007199254740993'\. Unit must be one of: 'K', 'M', 'G'
+statement ok
 SET datafusion.runtime.max_temp_directory_size = '9007199254740993'
 
 query TT
 SHOW datafusion.runtime.max_temp_directory_size
 ----
-datafusion.runtime.max_temp_directory_size 2M
+datafusion.runtime.max_temp_directory_size 8388608G
 
-statement error DataFusion error: Error during planning: Unsupported unit '3' in 'datafusion\.runtime\.memory_limit', limit '9007199254740993'\. Unit must be one of: 'K', 'M', 'G'
+statement ok
 SET datafusion.runtime.memory_limit = '9007199254740993'
 
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1K
+datafusion.runtime.memory_limit 8388608G
 
 statement ok
 RESET datafusion.runtime.memory_limit
 
 statement ok
 RESET datafusion.runtime.max_temp_directory_size
+
+# SET rejects inputs that are not a plain number with an optional unit.
+statement error DataFusion error: Error during planning: Invalid value '1e3K' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = '1e3K'
+
+statement error DataFusion error: Error during planning: Invalid value '\+1K' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = '+1K'
+
+statement error DataFusion error: Error during planning: Invalid value 'NaNK' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = 'NaNK'
+
+statement error DataFusion error: Error during planning: Invalid value '1\.5' for 'datafusion.runtime.memory_limit': invalid byte size: a fraction needs a unit, expected K, M or G
+SET datafusion.runtime.memory_limit = '1.5'
 
 # Config reset
 statement ok

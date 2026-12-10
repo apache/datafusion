@@ -111,7 +111,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.memory_limit".to_string(),
                 value: memory_limit,
-                description: "Maximum memory limit for query execution. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory limit for query execution. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.memory_pool".to_string(),
@@ -121,7 +121,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.max_temp_directory_size".to_string(),
                 value: max_temp_directory_size,
-                description: "Maximum temporary file directory size. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum temporary file directory size. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_spill_merge_fan_in".to_string(),
@@ -136,12 +136,12 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.metadata_cache_limit".to_string(),
                 value: metadata_cache_limit,
-                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_limit".to_string(),
                 value: list_files_cache_limit,
-                description: "Maximum memory to use for list files cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for list files cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_ttl".to_string(),
@@ -151,7 +151,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.file_statistics_cache_limit".to_string(),
                 value: file_statistics_cache_limit,
-                description: "Maximum memory to use for file statistics cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file statistics cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
         ]
     }
