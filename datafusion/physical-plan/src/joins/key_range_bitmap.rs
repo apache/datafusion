@@ -4,10 +4,25 @@
 
 //! Bitmap over a hash join build side's key range, for container pruning.
 
-use arrow::array::{Array, ArrayRef, BooleanArray, downcast_integer_array};
+use std::fmt::{self, Display, Formatter};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, downcast_integer_array};
 use arrow::buffer::{BooleanBuffer, MutableBuffer};
+use arrow::datatypes::{DataType, Schema};
 use arrow::util::bit_util;
-use datafusion_common::ScalarValue;
+#[cfg(feature = "proto")]
+use datafusion_common::internal_err;
+use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
+use datafusion_expr::ColumnarValue;
+#[cfg(feature = "proto")]
+use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
+#[cfg(feature = "proto")]
+use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
+use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
+#[cfg(feature = "proto")]
+use datafusion_proto_models::protobuf;
 use num_traits::AsPrimitive;
 
 use crate::joins::array_map::ArrayMap;
@@ -82,9 +97,7 @@ impl KeyRangeBitmap {
         let offset = ArrayMap::key_to_u64(min)?;
         let span = ArrayMap::key_to_u64(max)?.wrapping_sub(offset);
 
-        // One bucket per key value where the range allows it, so the bitmap is
-        // exact; otherwise as many as the cap permits.
-        let buckets = span.saturating_add(1).min(MAX_BUCKETS).next_power_of_two();
+        let (buckets, shift, reachable) = layout(span);
 
         // Use a heuristic to bail-out for the common shape which renders each bucket
         // set (contiguous surrogate keys, a date range) before actually computing it.
@@ -92,12 +105,9 @@ impl KeyRangeBitmap {
             return None;
         }
 
-        let shift = (0u32..63).find(|s| (span >> s) < buckets).unwrap_or(63);
-
         let bits = bucket_bits(array, offset, shift, buckets);
 
         // Every bucket set means nothing can be excluded.
-        let reachable = ((span >> shift) + 1) as usize;
         bits.slice(0, reachable).has_false().then_some(Self {
             offset,
             span,
@@ -124,13 +134,11 @@ impl KeyRangeBitmap {
     ) -> Option<Self> {
         let offset = ArrayMap::key_to_u64(min)?;
         let span = ArrayMap::key_to_u64(max)?.wrapping_sub(offset);
-        let buckets = span.saturating_add(1).min(MAX_BUCKETS).next_power_of_two();
-        let shift = (0u32..63).find(|s| (span >> s) < buckets).unwrap_or(63);
+        let (buckets, shift, reachable) = layout(span);
 
         // One bit per bucket, in words, so a part's bitmap ORs in a word at a time.
         let mut words =
             MutableBuffer::from_len_zeroed((buckets as usize).div_ceil(64) * 8);
-        let reachable = ((span >> shift) + 1) as usize;
         for part in parts {
             match part {
                 KeyRangePart::Bitmap(part) => {
@@ -285,6 +293,173 @@ impl KeyRangeBitmap {
     /// One bit per bucket.
     pub fn bits(&self) -> &BooleanBuffer {
         &self.bits
+    }
+}
+
+/// Bucket count, width, and reachable bucket count for a key range of `span`:
+/// one bucket per key value where the range allows it, so the bitmap is exact;
+/// otherwise as many as the cap permits, each covering `1 << shift` keys.
+fn layout(span: u64) -> (u64, u32, usize) {
+    let buckets = span.saturating_add(1).min(MAX_BUCKETS).next_power_of_two();
+    let shift = (0u32..63).find(|s| (span >> s) < buckets).unwrap_or(63);
+    let reachable = ((span >> shift) + 1) as usize;
+    (buckets, shift, reachable)
+}
+
+/// A hash join's build side reduced to its [`KeyRangeBitmap`], for pruning
+/// containers only.
+///
+/// This is what a [`HashTableLookupExpr`] with a pruning bitmap becomes once
+/// serialized: its hash table stays with the join, so every row passes, while
+/// `PruningPredicate` still skips containers whose key range holds no build key.
+///
+/// [`HashTableLookupExpr`]: crate::joins::HashTableLookupExpr
+#[derive(Debug)]
+pub struct KeyRangeBitmapExpr {
+    on_column: PhysicalExprRef,
+    bitmap: Arc<KeyRangeBitmap>,
+}
+
+impl KeyRangeBitmapExpr {
+    /// Pruning-only view of `bitmap`, over the join key `on_column`.
+    pub fn new(on_column: PhysicalExprRef, bitmap: Arc<KeyRangeBitmap>) -> Self {
+        Self { on_column, bitmap }
+    }
+
+    /// The probe side's join key.
+    pub fn on_column(&self) -> &PhysicalExprRef {
+        &self.on_column
+    }
+
+    /// Which parts of the build side's key range hold keys.
+    pub fn bitmap(&self) -> &Arc<KeyRangeBitmap> {
+        &self.bitmap
+    }
+}
+
+impl Display for KeyRangeBitmapExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "key_range_bitmap({})", self.on_column)
+    }
+}
+
+impl Hash for KeyRangeBitmapExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.on_column.hash(state);
+        Arc::as_ptr(&self.bitmap).hash(state);
+    }
+}
+
+impl PartialEq for KeyRangeBitmapExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.on_column.eq(&other.on_column) && Arc::ptr_eq(&self.bitmap, &other.bitmap)
+    }
+}
+
+impl Eq for KeyRangeBitmapExpr {}
+
+impl PhysicalExpr for KeyRangeBitmapExpr {
+    fn children(&self) -> Vec<&PhysicalExprRef> {
+        vec![&self.on_column]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<PhysicalExprRef>,
+    ) -> Result<PhysicalExprRef> {
+        let [on_column] = <[PhysicalExprRef; 1]>::try_from(children).map_err(|c| {
+            internal_datafusion_err!(
+                "KeyRangeBitmapExpr takes one child, got {}",
+                c.len()
+            )
+        })?;
+        Ok(Arc::new(Self::new(on_column, Arc::clone(&self.bitmap))))
+    }
+
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn evaluate(&self, _batch: &RecordBatch) -> Result<ColumnarValue> {
+        Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<protobuf::PhysicalExprNode>> {
+        // Destructure exhaustively (no `..`) so that a newly added field is a
+        // compile error here instead of being silently left out of the proto.
+        let Self { on_column, bitmap } = self;
+
+        // Only buckets `0..=span >> shift` can hold a key in `[min, max]`, so
+        // trailing unreachable buckets are omitted.
+        let reachable = ((bitmap.span >> bitmap.shift) + 1) as usize;
+        let bits = &bitmap.bits.values()[..reachable.div_ceil(8)];
+        Ok(Some(protobuf::PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(protobuf::physical_expr_node::ExprType::KeyRangeBitmap(
+                Box::new(protobuf::PhysicalKeyRangeBitmapExprNode {
+                    on_column: Some(Box::new(ctx.encode_child(on_column)?)),
+                    offset: bitmap.offset,
+                    span: bitmap.span,
+                    bits: bits.to_vec(),
+                }),
+            )),
+        }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl KeyRangeBitmapExpr {
+    /// Reconstruct a [`KeyRangeBitmapExpr`] from its protobuf representation.
+    pub fn try_from_proto(
+        node: &protobuf::PhysicalExprNode,
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<PhysicalExprRef> {
+        let Some(protobuf::physical_expr_node::ExprType::KeyRangeBitmap(node)) =
+            &node.expr_type
+        else {
+            return internal_err!("PhysicalExprNode is not a KeyRangeBitmap");
+        };
+        // Destructure exhaustively (no `..`) so that a newly added proto field
+        // is a compile error here instead of being silently ignored.
+        let protobuf::PhysicalKeyRangeBitmapExprNode {
+            on_column,
+            offset,
+            span,
+            bits,
+        } = node.as_ref();
+        let on_column = ctx.decode_required_expression(
+            on_column.as_deref(),
+            "KeyRangeBitmapExpr",
+            "on_column",
+        )?;
+        let (buckets, shift, reachable) = layout(*span);
+        let Some(reachable_bytes) = bits.get(..reachable.div_ceil(8)) else {
+            return internal_err!(
+                "KeyRangeBitmapExpr: {} bytes of bits are too few for span {span}",
+                bits.len()
+            );
+        };
+        let mut words = MutableBuffer::new_null(buckets as usize);
+        words.as_slice_mut()[..reachable_bytes.len()].copy_from_slice(reachable_bytes);
+        let bitmap = KeyRangeBitmap {
+            offset: *offset,
+            span: *span,
+            shift,
+            bits: BooleanBuffer::new(words.into(), 0, buckets as usize),
+        };
+        Ok(Arc::new(Self::new(on_column, Arc::new(bitmap))))
     }
 }
 

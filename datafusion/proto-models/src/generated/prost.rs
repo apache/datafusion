@@ -1603,7 +1603,7 @@ pub struct PhysicalExprNode {
     pub expr_id: ::core::option::Option<u64>,
     #[prost(
         oneof = "physical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31"
     )]
     pub expr_type: ::core::option::Option<physical_expr_node::ExprType>,
 }
@@ -1674,6 +1674,10 @@ pub mod physical_expr_node {
         ),
         #[prost(message, tag = "29")]
         LiteralWithMetadata(super::PhysicalLiteralNode),
+        #[prost(message, tag = "31")]
+        KeyRangeBitmap(
+            ::prost::alloc::boxed::Box<super::PhysicalKeyRangeBitmapExprNode>,
+        ),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1988,6 +1992,22 @@ pub struct PhysicalHashExprNode {
     pub seed0: u64,
     #[prost(string, tag = "6")]
     pub description: ::prost::alloc::string::String,
+}
+/// A hash join's build side reduced to its key range bitmap, for pruning
+/// containers only: every row passes, as the hash table is not sent.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PhysicalKeyRangeBitmapExprNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub on_column: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
+    /// Smallest build key, in the u64 ordering of the join's array map.
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// Largest build key minus `offset`, from which the bucket layout follows.
+    #[prost(uint64, tag = "3")]
+    pub span: u64,
+    /// One bit per reachable bucket, least significant bit first.
+    #[prost(bytes = "vec", tag = "4")]
+    pub bits: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalRangeExprNode {

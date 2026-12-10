@@ -21492,6 +21492,9 @@ impl serde::Serialize for PhysicalExprNode {
                 physical_expr_node::ExprType::LiteralWithMetadata(v) => {
                     struct_ser.serialize_field("literalWithMetadata", v)?;
                 }
+                physical_expr_node::ExprType::KeyRangeBitmap(v) => {
+                    struct_ser.serialize_field("keyRangeBitmap", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -21553,6 +21556,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
             "sqlSimilarToPattern",
             "literal_with_metadata",
             "literalWithMetadata",
+            "key_range_bitmap",
+            "keyRangeBitmap",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -21585,6 +21590,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
             RangeExpr,
             SqlSimilarToPattern,
             LiteralWithMetadata,
+            KeyRangeBitmap,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -21634,6 +21640,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
                             "rangeExpr" | "range_expr" => Ok(GeneratedField::RangeExpr),
                             "sqlSimilarToPattern" | "sql_similar_to_pattern" => Ok(GeneratedField::SqlSimilarToPattern),
                             "literalWithMetadata" | "literal_with_metadata" => Ok(GeneratedField::LiteralWithMetadata),
+                            "keyRangeBitmap" | "key_range_bitmap" => Ok(GeneratedField::KeyRangeBitmap),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -21852,6 +21859,13 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
                                 return Err(serde::de::Error::duplicate_field("literalWithMetadata"));
                             }
                             expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_expr_node::ExprType::LiteralWithMetadata)
+;
+                        }
+                        GeneratedField::KeyRangeBitmap => {
+                            if expr_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("keyRangeBitmap"));
+                            }
+                            expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_expr_node::ExprType::KeyRangeBitmap)
 ;
                         }
                     }
@@ -23058,6 +23072,161 @@ impl<'de> serde::Deserialize<'de> for PhysicalIsNull {
             }
         }
         deserializer.deserialize_struct("datafusion.PhysicalIsNull", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for PhysicalKeyRangeBitmapExprNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.on_column.is_some() {
+            len += 1;
+        }
+        if self.offset != 0 {
+            len += 1;
+        }
+        if self.span != 0 {
+            len += 1;
+        }
+        if !self.bits.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalKeyRangeBitmapExprNode", len)?;
+        if let Some(v) = self.on_column.as_ref() {
+            struct_ser.serialize_field("onColumn", v)?;
+        }
+        if self.offset != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("offset", ToString::to_string(&self.offset).as_str())?;
+        }
+        if self.span != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("span", ToString::to_string(&self.span).as_str())?;
+        }
+        if !self.bits.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("bits", pbjson::private::base64::encode(&self.bits).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PhysicalKeyRangeBitmapExprNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "on_column",
+            "onColumn",
+            "offset",
+            "span",
+            "bits",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            OnColumn,
+            Offset,
+            Span,
+            Bits,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "onColumn" | "on_column" => Ok(GeneratedField::OnColumn),
+                            "offset" => Ok(GeneratedField::Offset),
+                            "span" => Ok(GeneratedField::Span),
+                            "bits" => Ok(GeneratedField::Bits),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PhysicalKeyRangeBitmapExprNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.PhysicalKeyRangeBitmapExprNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PhysicalKeyRangeBitmapExprNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut on_column__ = None;
+                let mut offset__ = None;
+                let mut span__ = None;
+                let mut bits__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::OnColumn => {
+                            if on_column__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("onColumn"));
+                            }
+                            on_column__ = map_.next_value()?;
+                        }
+                        GeneratedField::Offset => {
+                            if offset__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("offset"));
+                            }
+                            offset__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Span => {
+                            if span__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("span"));
+                            }
+                            span__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Bits => {
+                            if bits__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bits"));
+                            }
+                            bits__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(PhysicalKeyRangeBitmapExprNode {
+                    on_column: on_column__,
+                    offset: offset__.unwrap_or_default(),
+                    span: span__.unwrap_or_default(),
+                    bits: bits__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.PhysicalKeyRangeBitmapExprNode", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for PhysicalLambdaExprNode {
