@@ -405,6 +405,25 @@ SELECT a, g, count(*) FROM (SELECT * FROM sorted_zeros ORDER BY a LIMIT 10) s GR
 statement ok
 DROP TABLE sorted_zeros;
 
+# Same, but the zeros meet on a batch boundary: batch_size = 2 gives
+# [-0.0, -0.0], [0.0, 0.0], [0.0].
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+statement ok
+CREATE TABLE sorted_zeros(a DOUBLE, g INT) AS VALUES
+  (-0.0, 1), (-0.0, 2), (0.0, 2), (0.0, 3), (0.0, 1);
+
+query RII rowsort
+SELECT a, g, count(*) FROM (SELECT * FROM sorted_zeros ORDER BY a LIMIT 10) s GROUP BY a, g;
+----
+0 1 2
+0 2 2
+0 3 1
+
+statement ok
+DROP TABLE sorted_zeros;
+
 statement ok
 SET datafusion.execution.target_partitions = 4;
 
