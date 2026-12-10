@@ -2709,13 +2709,32 @@ fn classify_dml_input(
             }
             // Plans that pass every row of the target table through, or that
             // hold no row restriction of their own.
-            LogicalPlan::SubqueryAlias(alias)
-                if !resolves_to_target_scan(alias.input.as_ref(), target) =>
+            LogicalPlan::TableScan(scan)
+                if !scan.table_name.resolved_eq(target) =>
             {
                 return not_impl_err!(
-                    "{op} on table '{target}' is not supported: alias '{}' wraps a \
-                     derived or limited input whose restrictions cannot reach the table provider",
-                    alias.alias
+                    "{op} on table '{target}' is not supported: plan scans another table '{}'",
+                    scan.table_name
+                );
+            }
+            LogicalPlan::TableScan(scan)
+                if scan.fetch.is_some() || scan.skip.is_some() =>
+            {
+                return not_impl_err!(
+                    "{op} on table '{target}' with scan fetch or skip is not supported: \
+                     the table provider cannot enforce scan row limits"
+                );
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
+                return not_impl_err!(
+                    "{op} on table '{target}' with a Sort fetch limit is not supported: \
+                     the table provider cannot enforce the row limit"
+                );
+            }
+            LogicalPlan::Limit(_) => {
+                return not_impl_err!(
+                    "{op} on table '{target}' with a LIMIT clause is not supported: \
+                     the table provider cannot enforce the row limit"
                 );
             }
             LogicalPlan::TableScan(_)
@@ -2723,11 +2742,6 @@ fn classify_dml_input(
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Repartition(_)
-            // A `Limit` carries no predicate, so it reaches the provider as no
-            // filter at all and `DELETE FROM t LIMIT n` deletes every matching
-            // row. `UPDATE ... LIMIT` is already rejected by the SQL planner.
-            // That gap is separate from this one, and it is tracked separately.
-            | LogicalPlan::Limit(_)
             // A subquery expression that survives to this point fails later,
             // when the provider compiles the filter it belongs to.
             | LogicalPlan::Subquery(_) => {}
@@ -3002,24 +3016,10 @@ fn resolve_column_index(schema: &DFSchema, col: &Column) -> Result<usize> {
             });
     };
 
-    // For qualified columns, prefer exact qualifier matches over `resolved_eq`
-    // matches so schemas with overlapping qualifiers (e.g. `public.t.id` and
-    // `t.id`) resolve unambiguously in any projection order.
-    let mut exact = (0..schema.fields().len()).filter(|&idx| {
-        let (fq, field) = schema.qualified_field(idx);
-        field.name() == &col.name && fq == Some(q)
-    });
-    match (exact.next(), exact.next()) {
-        (Some(idx), None) => return Ok(idx),
-        (Some(_), Some(_)) => {
-            return plan_err!(
-                "Ambiguous column reference '{}' in DML schema",
-                col.flat_name()
-            );
-        }
-        (None, _) => {}
-    }
-
+    // For qualified columns, collect all `resolved_eq` matches and reject
+    // competing bindings (e.g. `[t.id, public.t.id]`) so DML never picks a
+    // different binding than ordinary read planning, while retaining unique
+    // partial matches.
     let mut resolved = (0..schema.fields().len()).filter(|&idx| {
         let (fq, field) = schema.qualified_field(idx);
         field.name() == &col.name && fq.is_some_and(|fq| q.resolved_eq(fq))
@@ -3075,7 +3075,6 @@ fn inline_projected_columns(mut expr: Expr, mut input: &LogicalPlan) -> Result<E
             }
             LogicalPlan::Filter(filter) => filter.input.as_ref(),
             LogicalPlan::Sort(sort) => sort.input.as_ref(),
-            LogicalPlan::Limit(limit) => limit.input.as_ref(),
             LogicalPlan::Repartition(repartition) => repartition.input.as_ref(),
             LogicalPlan::SubqueryAlias(alias) => {
                 let input_cols = alias.input.schema().columns();
