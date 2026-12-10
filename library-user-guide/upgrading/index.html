@@ -694,6 +694,22 @@ COPY (SELECT * FROM t ORDER BY c1) TO &#39;ordered.parquet&#39;;
 </pre></div>
 </div>
 </section>
+<section id="set-parses-runtime-byte-sizes-exactly">
+<h3><code class="docutils literal notranslate"><span class="pre">SET</span></code> parses runtime byte sizes exactly<a class="headerlink" href="#set-parses-runtime-byte-sizes-exactly" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">SET</span> <span class="pre">datafusion.runtime.*</span></code> byte size settings, such as
+<code class="docutils literal notranslate"><span class="pre">datafusion.runtime.memory_limit</span></code>, use an exact integer parser (<a class="reference external" href="https://github.com/apache/datafusion/pull/28186">#28186</a>).</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">SET</span></code> accepts a plain byte count, such as <code class="docutils literal notranslate"><span class="pre">'1025'</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SET</span></code> rejects inputs that the old <code class="docutils literal notranslate"><span class="pre">f64</span></code> parser accepted: exponents such as
+<code class="docutils literal notranslate"><span class="pre">'1e3K'</span></code>, a leading <code class="docutils literal notranslate"><span class="pre">+</span></code> such as <code class="docutils literal notranslate"><span class="pre">'+1K'</span></code>, <code class="docutils literal notranslate"><span class="pre">'NaNK'</span></code>, a fraction without a unit
+such as <code class="docutils literal notranslate"><span class="pre">'1.5'</span></code>, and a <code class="docutils literal notranslate"><span class="pre">.</span></code> without a digit on each side such as <code class="docutils literal notranslate"><span class="pre">'1.K'</span></code> or
+<code class="docutils literal notranslate"><span class="pre">'.5K'</span></code>. Write <code class="docutils literal notranslate"><span class="pre">'1000K'</span></code>, <code class="docutils literal notranslate"><span class="pre">'1K'</span></code> or <code class="docutils literal notranslate"><span class="pre">'0.5K'</span></code> instead.</p></li>
+<li><p>A value that does not fit in the setting returns an error. Before, it
+clamped to the largest value.</p></li>
+</ul>
+<p>The error message for an invalid value also changed. It now has the form
+<code class="docutils literal notranslate"><span class="pre">Invalid</span> <span class="pre">value</span> <span class="pre">'&lt;value&gt;'</span> <span class="pre">for</span> <span class="pre">'&lt;setting&gt;':</span> <span class="pre">invalid</span> <span class="pre">byte</span> <span class="pre">size:</span> <span class="pre">&lt;reason&gt;</span></code>.</p>
+</section>
 <section id="partitioned-by-column-names-are-normalized-like-other-identifiers">
 <h3><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers<a class="headerlink" href="#partitioned-by-column-names-are-normalized-like-other-identifiers" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names in <code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> and <code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">EXTERNAL</span> <span class="pre">TABLE</span></code> are now
@@ -1235,6 +1251,7 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#literalguarantee-moved-to-datafusion-pruning"><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#set-parses-runtime-byte-sizes-exactly"><code class="docutils literal notranslate"><span class="pre">SET</span></code> parses runtime byte sizes exactly</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitioned-by-column-names-are-normalized-like-other-identifiers"><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deprecated-expr-wildcard-has-been-removed">Deprecated <code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code> has been removed</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#statistics-must-have-one-columnstatistics-per-schema-field">Statistics must have one <code class="docutils literal notranslate"><span class="pre">ColumnStatistics</span></code> per schema field</a></li>
