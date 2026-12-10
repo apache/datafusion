@@ -537,7 +537,9 @@ mod tests {
         let m: ColumnStatisticsMap = vec![unknown(), col(1), unknown()].into();
         assert_eq!(m.len(), 3);
         assert_eq!(
-            m.iter_known().map(|(i, c)| (i, c.clone())).collect::<Vec<_>>(),
+            m.iter_known()
+                .map(|(i, c)| (i, c.clone()))
+                .collect::<Vec<_>>(),
             vec![(1, col(1))]
         );
     }
