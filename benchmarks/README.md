@@ -809,29 +809,18 @@ Run the benchmark for aggregations with limited memory.
 
 When the memory limit is exceeded, the aggregation intermediate results will be spilled to disk, and finally read back with sort-merge.
 
-External aggregation benchmarks run several aggregation queries with different memory limits, on TPCH `lineitem` table. Queries can be found in [`external_aggr.rs`](src/bin/external_aggr.rs).
+External aggregation benchmarks run `DISTINCT` aggregation queries under several memory limits. The queries are in the [`external_aggr` SQL suite](sql_benchmarks/external_aggr).
 
 This benchmark is inspired by [DuckDB's external aggregation paper](https://hannes.muehleisen.org/publications/icde2024-out-of-core-kuiper-boncz-muehleisen.pdf), specifically Section VI.
 
 ### External Aggregation Example Runs
 
-1. Run all queries with predefined memory limits:
-
 ```bash
 # Under 'benchmarks/' directory
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json'
-```
-
-2. Run a query with specific memory limit:
-
-```bash
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json' --query 1 --memory-limit 30M
-```
-
-3. Run all queries with `bench.sh` script:
-
-```bash
-./bench.sh data external_aggr
+cargo run --release --bin benchmark_runner -- external_aggr
+# All queries under the greedy pool with a 64M limit
+EXTERNAL_AGGR_LIMIT=64M cargo run --release --bin benchmark_runner -- external_aggr --pool greedy
+# With bench.sh
 ./bench.sh run external_aggr
 ```
 
