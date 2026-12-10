@@ -8,7 +8,7 @@ use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -18,6 +18,11 @@ use datafusion::datasource::physical_plan::{
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_expr_adapter::{
+    DefaultPhysicalExprAdapter, DefaultPhysicalExprAdapterFactory, ExprAdapterDecodeCtx,
+    ExprAdapterEncodeCtx, ExtensionExprAdapterFactoryFromProto, PhysicalExprAdapter,
+    PhysicalExprAdapterFactory,
+};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::proto::{
     ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx, ExtensionPlanFromProto,
@@ -45,8 +50,9 @@ use datafusion_proto::physical_plan::{
 };
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 use datafusion_proto::protobuf::{
-    DataSourceNode, ExtensionDataSourceNode, ExtensionFileSourceNode, FileSourceNode,
-    PhysicalPlanNode, data_source_node::SourceType, file_source_node::FileSourceType,
+    DataSourceNode, ExtensionDataSourceNode, ExtensionExprAdapterFactoryNode,
+    ExtensionFileSourceNode, FileSourceNode, PhysicalPlanNode,
+    data_source_node::SourceType, file_source_node::FileSourceType,
 };
 use datafusion_proto_models::ProtoDecoderRegistry;
 use object_store::ObjectStore;
@@ -679,5 +685,313 @@ fn file_source_decoder_failure_is_returned() -> Result<()> {
     });
     let err = decode(&node, &ctx, &GreedyCodec {}).unwrap_err();
     assert!(err.to_string().contains("expected one tag byte"), "{err}");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TaggedExprAdapterFactory {
+    tag: u8,
+}
+
+impl PhysicalExprAdapterFactory for TaggedExprAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        Ok(Arc::new(DefaultPhysicalExprAdapter::new(
+            logical_file_schema,
+            physical_file_schema,
+        )))
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &ExprAdapterEncodeCtx<'_>,
+    ) -> Result<Option<ExtensionExprAdapterFactoryNode>> {
+        Ok(Some(ctx.extension_node::<Self>(vec![self.tag])))
+    }
+}
+
+impl ExtensionExprAdapterFactoryFromProto for TaggedExprAdapterFactory {
+    const NAME: &'static str = "test.TaggedExprAdapterFactory";
+
+    fn try_from_proto(
+        payload: &[u8],
+        _ctx: &ExprAdapterDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
+        let [tag] = payload else {
+            return internal_err!("expected one adapter tag byte");
+        };
+        Ok(Arc::new(Self { tag: *tag }))
+    }
+}
+
+#[derive(Debug)]
+struct OtherExprAdapterFactory;
+
+impl PhysicalExprAdapterFactory for OtherExprAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        Ok(Arc::new(DefaultPhysicalExprAdapter::new(
+            logical_file_schema,
+            physical_file_schema,
+        )))
+    }
+}
+
+impl ExtensionExprAdapterFactoryFromProto for OtherExprAdapterFactory {
+    const NAME: &'static str = "other.OtherExprAdapterFactory";
+
+    fn try_from_proto(
+        _payload: &[u8],
+        _ctx: &ExprAdapterDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
+        internal_err!("registration-only test adapter factory")
+    }
+}
+
+#[derive(Debug)]
+struct WrapperExprAdapterFactory {
+    prefix: u8,
+    inner: Arc<dyn PhysicalExprAdapterFactory>,
+}
+
+impl PhysicalExprAdapterFactory for WrapperExprAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        self.inner.create(logical_file_schema, physical_file_schema)
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &ExprAdapterEncodeCtx<'_>,
+    ) -> Result<Option<ExtensionExprAdapterFactoryNode>> {
+        let mut payload = vec![self.prefix];
+        if let Some(inner_node) = ctx.encode_factory(&self.inner)? {
+            payload.extend_from_slice(&inner_node.encode_to_vec());
+        }
+        Ok(Some(ctx.extension_node::<Self>(payload)))
+    }
+}
+
+impl ExtensionExprAdapterFactoryFromProto for WrapperExprAdapterFactory {
+    const NAME: &'static str = "test.WrapperExprAdapterFactory";
+
+    fn try_from_proto(
+        payload: &[u8],
+        ctx: &ExprAdapterDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
+        let (&prefix, rest) = payload.split_first().ok_or_else(|| {
+            DataFusionError::Internal("missing prefix byte".to_string())
+        })?;
+        let inner_node = if rest.is_empty() {
+            None
+        } else {
+            Some(
+                ExtensionExprAdapterFactoryNode::decode(rest)
+                    .map_err(|e| DataFusionError::Internal(e.to_string()))?,
+            )
+        };
+        let inner = ctx.decode_factory(inner_node.as_ref())?;
+        Ok(Arc::new(Self { prefix, inner }))
+    }
+}
+
+fn tagged_scan_with_adapter(
+    tag: u8,
+    adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+) -> Arc<dyn ExecutionPlan> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let file_source = Arc::new(TaggedFileSource::new(TableSchema::from(&schema), tag));
+    DataSourceExec::from_data_source(
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "/f.tagged".to_string(),
+                1024,
+            )])])
+            .with_expr_adapter(adapter)
+            .build(),
+    )
+}
+
+#[test]
+fn file_scan_expr_adapter_factory_registry_roundtrips() -> Result<()> {
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        TaggedExprAdapterFactory::register_proto(r)
+    })?;
+    let codec = DefaultPhysicalExtensionCodec {};
+    let original =
+        tagged_scan_with_adapter(5, Some(Arc::new(TaggedExprAdapterFactory { tag: 77 })));
+
+    let node = encode(Arc::clone(&original))?;
+    let Some(PhysicalPlanType::DataSource(exec)) = &node.physical_plan_type else {
+        panic!("expected a data source plan");
+    };
+    let Some(SourceType::File(scan)) = &exec.source.as_ref().unwrap().source_type else {
+        panic!("expected a file scan");
+    };
+    assert_eq!(
+        scan.base.as_ref().unwrap().expr_adapter_factory,
+        Some(ExtensionExprAdapterFactoryNode {
+            name: TaggedExprAdapterFactory::NAME.to_string(),
+            payload: vec![77],
+        })
+    );
+
+    let bytes = physical_plan_to_bytes_with_extension_codec(original, &codec)?;
+    let decoded = physical_plan_from_bytes_with_extension_codec(
+        &bytes,
+        ctx.task_ctx().as_ref(),
+        &codec,
+    )?;
+    let config = decoded_source::<FileScanConfig>(&decoded);
+    let factory = config
+        .expr_adapter_factory
+        .as_ref()
+        .expect("custom factory must be restored")
+        .downcast_ref::<TaggedExprAdapterFactory>()
+        .unwrap();
+    assert_eq!(factory.tag, 77);
+    assert_eq!(encode(decoded)?, node);
+    Ok(())
+}
+
+#[test]
+fn file_scan_nested_expr_adapter_factory_roundtrips() -> Result<()> {
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        TaggedExprAdapterFactory::register_proto(r)?;
+        WrapperExprAdapterFactory::register_proto(r)
+    })?;
+
+    // Wrapper(Wrapper(Default)) and Wrapper(TaggedExprAdapterFactory)
+    let nested_default = Arc::new(WrapperExprAdapterFactory {
+        prefix: 1,
+        inner: Arc::new(WrapperExprAdapterFactory {
+            prefix: 2,
+            inner: Arc::new(DefaultPhysicalExprAdapterFactory),
+        }),
+    });
+    let plan = tagged_scan_with_adapter(3, Some(nested_default));
+    let decoded = decode(&encode(plan)?, &ctx, &DefaultPhysicalExtensionCodec {})?;
+    let config = decoded_source::<FileScanConfig>(&decoded);
+    let outer = config
+        .expr_adapter_factory
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<WrapperExprAdapterFactory>()
+        .unwrap();
+    assert_eq!(outer.prefix, 1);
+    let inner = outer
+        .inner
+        .downcast_ref::<WrapperExprAdapterFactory>()
+        .unwrap();
+    assert_eq!(inner.prefix, 2);
+    assert!(inner.inner.is::<DefaultPhysicalExprAdapterFactory>());
+
+    let nested_custom = Arc::new(WrapperExprAdapterFactory {
+        prefix: 9,
+        inner: Arc::new(TaggedExprAdapterFactory { tag: 42 }),
+    });
+    let plan = tagged_scan_with_adapter(3, Some(nested_custom));
+    let decoded = decode(&encode(plan)?, &ctx, &DefaultPhysicalExtensionCodec {})?;
+    let config = decoded_source::<FileScanConfig>(&decoded);
+    let outer = config
+        .expr_adapter_factory
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<WrapperExprAdapterFactory>()
+        .unwrap();
+    assert_eq!(outer.prefix, 9);
+    assert_eq!(
+        outer
+            .inner
+            .downcast_ref::<TaggedExprAdapterFactory>()
+            .unwrap()
+            .tag,
+        42
+    );
+    Ok(())
+}
+
+#[test]
+fn file_scan_default_expr_adapter_factory_omits_wire_field() -> Result<()> {
+    let ctx = session(TaggedFileSource::register_proto)?;
+    let plan =
+        tagged_scan_with_adapter(5, Some(Arc::new(DefaultPhysicalExprAdapterFactory)));
+    let node = encode(plan)?;
+    let Some(PhysicalPlanType::DataSource(exec)) = &node.physical_plan_type else {
+        panic!("expected a data source plan");
+    };
+    let Some(SourceType::File(scan)) = &exec.source.as_ref().unwrap().source_type else {
+        panic!("expected a file scan");
+    };
+    assert!(scan.base.as_ref().unwrap().expr_adapter_factory.is_none());
+
+    let decoded = decode(&node, &ctx, &DefaultPhysicalExtensionCodec {})?;
+    assert!(
+        decoded_source::<FileScanConfig>(&decoded)
+            .expr_adapter_factory
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn unregistered_expr_adapter_factory_reports_registered_names() -> Result<()> {
+    let node = encode(tagged_scan_with_adapter(
+        5,
+        Some(Arc::new(TaggedExprAdapterFactory { tag: 77 })),
+    ))?;
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        OtherExprAdapterFactory::register_proto(r)
+    })?;
+    let err = decode(&node, &ctx, &GreedyCodec {}).unwrap_err();
+    assert_eq!(
+        err.strip_backtrace(),
+        "Error during planning: No decoder is registered for the extension \
+         PhysicalExprAdapterFactory 'test.TaggedExprAdapterFactory'. Register it in the \
+         ProtoDecoderRegistry attached to the decoding session's SessionConfig. \
+         Registered extension PhysicalExprAdapterFactory names: \
+         other.OtherExprAdapterFactory"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn file_scan_expr_adapter_factory_json_roundtrip() -> Result<()> {
+    let ctx = session(|r| {
+        TaggedFileSource::register_proto(r)?;
+        TaggedExprAdapterFactory::register_proto(r)
+    })?;
+    let node = encode(tagged_scan_with_adapter(
+        5,
+        Some(Arc::new(TaggedExprAdapterFactory { tag: 88 })),
+    ))?;
+    let json = serde_json::to_string(&node).unwrap();
+    assert!(json.contains(TaggedExprAdapterFactory::NAME), "{json}");
+    let node = serde_json::from_str(&json).unwrap();
+    let decoded = decode(&node, &ctx, &DefaultPhysicalExtensionCodec {})?;
+    let config = decoded_source::<FileScanConfig>(&decoded);
+    assert_eq!(
+        config
+            .expr_adapter_factory
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<TaggedExprAdapterFactory>()
+            .unwrap()
+            .tag,
+        88
+    );
     Ok(())
 }

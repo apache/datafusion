@@ -6,6 +6,7 @@
 //! [`PhysicalExprAdapterFactory`], default implementations,
 //! and [`replace_columns_with_literals`].
 
+use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -204,7 +205,7 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
 ///
 /// Partition columns, and columns whose file statistics prove a single
 /// non-null value, are replaced with literals before the adapter runs.
-pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
+pub trait PhysicalExprAdapterFactory: Any + Send + Sync + std::fmt::Debug {
     /// Create a new instance of the physical expression adapter.
     fn create(
         &self,
@@ -215,8 +216,44 @@ pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
     /// Whether replacing this factory with [`DefaultPhysicalExprAdapterFactory`]
     /// preserves execution behavior. Plan serializers may safely omit factories
     /// that return `true` because decoders use the default when none is configured.
+    #[deprecated(
+        since = "57.0.0",
+        note = "Implement `try_to_proto` (or rely on `DefaultPhysicalExprAdapterFactory`) and `ExtensionExprAdapterFactoryFromProto` instead."
+    )]
     fn is_equivalent_to_default(&self) -> bool {
         false
+    }
+
+    /// Serialize this factory into an [`ExtensionExprAdapterFactoryNode`], if
+    /// it knows how.
+    ///
+    /// Return `Ok(Some(...))` using [`ExprAdapterEncodeCtx::extension_node`]
+    /// for custom factories that also implement
+    /// [`ExtensionExprAdapterFactoryFromProto`]. Return `Ok(None)` (the
+    /// default) if this factory cannot be serialized.
+    ///
+    /// [`ExtensionExprAdapterFactoryNode`]: datafusion_proto_models::protobuf::ExtensionExprAdapterFactoryNode
+    /// [`ExprAdapterEncodeCtx::extension_node`]: crate::proto::ExprAdapterEncodeCtx::extension_node
+    /// [`ExtensionExprAdapterFactoryFromProto`]: crate::proto::ExtensionExprAdapterFactoryFromProto
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &crate::proto::ExprAdapterEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::ExtensionExprAdapterFactoryNode>>
+    {
+        Ok(None)
+    }
+}
+
+impl dyn PhysicalExprAdapterFactory {
+    /// Returns `true` if this factory is of type `T`.
+    pub fn is<T: PhysicalExprAdapterFactory>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast this factory to a concrete type `T`.
+    pub fn downcast_ref<T: PhysicalExprAdapterFactory>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
     }
 }
 
