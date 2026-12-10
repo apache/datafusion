@@ -250,6 +250,8 @@ impl StepContext {
             .program("cargo")
             .current_dir(&self.root)
             .failure_message("CI test step failed");
+
+        // Setup common requirements
         for path in ["testing/data", "parquet-testing/data"] {
             cmd_builder.requires_path(
                 self.root_path(path),
