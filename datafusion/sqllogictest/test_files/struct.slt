@@ -322,7 +322,7 @@ select ('x', 'y') = ('y', 'x');
 ----
 false
 
-query error DataFusion error: Error during planning: Cannot infer common argument type for comparison operation Struct.*
+query error DataFusion error: Error during planning: Unequal number of entries in row expressions: 2 and 3
 select ('x', 'y') = ('x', 'y', 'z');
 
 query B
