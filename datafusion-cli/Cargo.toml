@@ -47,7 +47,6 @@ dirs = "7.0.0"
 env_logger = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-mimalloc = { version = "0.1", default-features = false }
 object_store = { workspace = true, features = ["aws", "gcp", "http"] }
 parking_lot = { workspace = true }
 parquet = { workspace = true, default-features = false }
@@ -58,6 +57,12 @@ terminal_size = "0.4.4"
 textwrap = { version = "0.16.4", default-features = false, features = ["unicode-width"] }
 tokio = { workspace = true, features = ["macros", "parking_lot", "rt", "rt-multi-thread", "signal", "sync"] }
 url = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.8"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true
