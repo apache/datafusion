@@ -412,7 +412,13 @@ impl RuntimeEnvBuilder {
     ///
     /// Note DataFusion does not yet respect this limit in all cases.
     pub fn with_memory_limit(self, max_memory: usize, memory_fraction: f64) -> Self {
-        let pool_size = (max_memory as f64 * memory_fraction) as usize;
+        // f64 holds integers exactly only up to 2^53, so skip it for the
+        // common whole-limit case.
+        let pool_size = if memory_fraction == 1.0 {
+            max_memory
+        } else {
+            (max_memory as f64 * memory_fraction) as usize
+        };
         self.with_memory_pool(Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(pool_size),
             NonZeroUsize::new(5).unwrap(),

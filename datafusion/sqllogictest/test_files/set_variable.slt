@@ -1129,7 +1129,7 @@ SET datafusion.runtime.memory_limit = '9007199254740993'
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 8388608G
+datafusion.runtime.memory_limit 9007199254740993
 
 statement ok
 RESET datafusion.runtime.memory_limit
