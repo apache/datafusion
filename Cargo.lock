@@ -2609,6 +2609,7 @@ dependencies = [
  "loom",
  "num-traits",
  "parking_lot 0.13.0",
+ "parquet",
  "pin-project-lite",
  "rand 0.9.4",
  "rstest",
@@ -2698,7 +2699,6 @@ dependencies = [
  "insta",
  "itertools 0.15.0",
  "log",
- "rstest",
 ]
 
 [[package]]
