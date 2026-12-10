@@ -359,13 +359,15 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         self.state.building().group_values.len()
     }
 
-    /// Takes every intermediate aggregate state and resets the table so it can
-    /// continue accumulating raw input.
+    /// Emits all accumulated group keys and intermediate aggregate states via
+    /// [`EmitTo::All`] without shrinking retained hash-table or scratch
+    /// allocations.
     ///
-    /// Unlike normal single aggregation output, this materializes intermediate
-    /// states rather than final values. The states can therefore be merged after
-    /// spilling without finalizing the same group more than once.
-    pub(in crate::aggregates) fn take_state_batch(
+    /// Avoiding `clear_shrink(0)` and `shrink_to_fit()` keeps hash table slots
+    /// (for backends whose `emit(EmitTo::All)` preserves map capacity) and
+    /// `batch_group_indices` / accumulator scratch warm across cache-sized
+    /// partial flushes when memory pressure has not occurred.
+    pub(in crate::aggregates) fn emit_state_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>> {
         let state_schema = Arc::clone(&self.state_schema);
@@ -390,7 +392,24 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
 
         let batch = RecordBatch::try_new(state_schema, output)?;
         debug_assert!(batch.num_rows() > 0);
+        Ok(Some(batch))
+    }
 
+    /// Takes every intermediate aggregate state and resets the table so it can
+    /// continue accumulating raw input, releasing retained capacity back to the
+    /// allocator.
+    ///
+    /// Unlike normal single aggregation output, this materializes intermediate
+    /// states rather than final values. The states can therefore be merged after
+    /// spilling without finalizing the same group more than once.
+    pub(in crate::aggregates) fn take_state_batch(
+        &mut self,
+    ) -> Result<Option<RecordBatch>> {
+        let Some(batch) = self.emit_state_batch()? else {
+            return Ok(None);
+        };
+
+        let state = self.state.building_mut();
         // `emit(EmitTo::All)` resets accumulator state. Explicitly shrink the
         // key/index buffers and accumulator scratch too so the memory
         // reservation can be released before the batch is sorted for spilling.
@@ -676,7 +695,9 @@ impl MaterializedAggregateOutput {
 /// reference, when it has more values than rows. A slice otherwise keeps the
 /// values of every group, so work after this operator would grow with the group
 /// count. Each group is emitted once, so this costs O(rows) overall.
-fn compact_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
+pub(in crate::aggregates) fn compact_dictionaries(
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
     let rows = batch.num_rows();
     let oversized = |column: &ArrayRef| {
         column
