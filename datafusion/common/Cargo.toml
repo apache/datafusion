@@ -53,6 +53,10 @@ name = "stats_merge"
 
 [[bench]]
 harness = false
+name = "column_statistics_layout"
+
+[[bench]]
+harness = false
 name = "record_batch_memory"
 
 [[bench]]
