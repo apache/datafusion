@@ -158,8 +158,7 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
-normalized the same way as other SQL identifiers ([#27808]). Only quoted names
-keep their exact spelling.
+normalized the same way as other SQL identifiers ([#27808]).
 
 Quote partition column names that contain uppercase letters:
 
