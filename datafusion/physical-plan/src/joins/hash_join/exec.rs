@@ -14,7 +14,7 @@ use crate::execution_plan::{
 };
 use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
-    FilterPushdownPropagation, PushedDownPredicate,
+    FilterPushdownPropagation, FilterRemapper, PushedDownPredicate,
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
@@ -54,7 +54,7 @@ use crate::{
 use crate::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties,
-    SendableRecordBatchStream, Statistics,
+    SendableRecordBatchStream, SortOrderPushdownResult, Statistics,
     common::can_project,
     joins::utils::{
         BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinHashMapType,
@@ -90,7 +90,7 @@ use datafusion_physical_expr::equivalence::{
 };
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
-use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
+use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr};
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -1337,6 +1337,18 @@ impl HashJoinExec {
         self.projection.is_some()
     }
 
+    /// Map each output column position to its source side and input index,
+    /// accounting for any embedded projection.
+    fn output_column_indices(&self) -> Vec<ColumnIndex> {
+        match self.projection.as_ref() {
+            Some(projection) => projection
+                .iter()
+                .map(|i| self.column_indices[*i].clone())
+                .collect(),
+            None => self.column_indices.clone(),
+        }
+    }
+
     /// Return new instance of [HashJoinExec] with the given projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
         let projection = projection.map(Into::into);
@@ -2096,13 +2108,7 @@ impl ExecutionPlan for HashJoinExec {
 
         // Map each output position to its input position, accounting for the
         // join's projection.
-        let column_indices: Vec<ColumnIndex> = match self.projection.as_ref() {
-            Some(projection) => projection
-                .iter()
-                .map(|i| self.column_indices[*i].clone())
-                .collect(),
-            None => self.column_indices.clone(),
-        };
+        let column_indices = self.output_column_indices();
 
         let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
         for (output_idx, ci) in column_indices.iter().enumerate() {
@@ -2232,6 +2238,75 @@ impl ExecutionPlan for HashJoinExec {
             .build()
             .ok()
             .map(|exec| Arc::new(exec) as _)
+    }
+
+    /// Pushes `order` into the probe (right) side when the join preserves probe
+    /// order (`CollectLeft` mode and a probe-preserving join type) and every
+    /// sort expression references only probe-side output columns.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if order.is_empty()
+            || self.fetch.is_some()
+            || self.mode != PartitionMode::CollectLeft
+            || !self.maintains_input_order()[1]
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let right_mapping: HashMap<usize, usize> = self
+            .output_column_indices()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(output_idx, ci)| {
+                (ci.side == JoinSide::Right).then_some((output_idx, ci.index))
+            })
+            .collect();
+        let remapper =
+            FilterRemapper::with_column_mapping(self.right.schema(), right_mapping);
+
+        let mut right_order = Vec::with_capacity(order.len());
+        for sort_expr in order {
+            let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            };
+            right_order.push(PhysicalSortExpr {
+                expr,
+                options: sort_expr.options,
+            });
+        }
+
+        let rebuild =
+            |new_right: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                self.builder()
+                    .with_new_children(vec![Arc::clone(&self.left), new_right])?
+                    .build_exec()
+            };
+
+        match self.right.try_pushdown_sort(&right_order)? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let new_join = rebuild(inner)?;
+                if new_join
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
+                {
+                    Ok(SortOrderPushdownResult::Exact { inner: new_join })
+                } else {
+                    // Don't keep an Exact rewrite (e.g., a buffered reverse
+                    // scan) if the join itself cannot satisfy the ordering.
+                    Ok(SortOrderPushdownResult::Unsupported)
+                }
+            }
+            SortOrderPushdownResult::Inexact { inner } => {
+                Ok(SortOrderPushdownResult::Inexact {
+                    inner: rebuild(inner)?,
+                })
+            }
+            SortOrderPushdownResult::Unsupported => {
+                Ok(SortOrderPushdownResult::Unsupported)
+            }
+        }
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(
