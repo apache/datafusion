@@ -4,7 +4,6 @@
 
 //! DataFusion benchmark runner
 pub mod imdb;
-pub mod sort_pushdown;
 pub mod sql_benchmark;
 pub mod sql_benchmark_runner;
 pub mod sql_benchmark_suite;

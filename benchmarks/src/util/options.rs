@@ -92,48 +92,6 @@ pub struct CommonOpt {
     pub lockstep_out: Option<PathBuf>,
 }
 
-/// Session configuration overrides shared by query benchmarks.
-///
-/// Only explicitly supplied CLI arguments override `SessionConfig::from_env()`.
-#[derive(Debug, Args, Clone, Default)]
-pub struct QueryOpt {
-    /// Disable collection of statistics (and cost based optimizations).
-    #[arg(short = 'S', long = "disable-statistics")]
-    disable_statistics: bool,
-
-    /// Prefer hash joins over sort merge joins.
-    #[arg(short = 'j', long = "prefer_hash_join")]
-    prefer_hash_join: Option<bool>,
-
-    /// Allow Piecewise Merge Join instead of Nested Loop Join.
-    #[arg(short = 'w', long = "enable_piecewise_merge_join")]
-    enable_piecewise_merge_join: Option<bool>,
-
-    /// How many bytes to buffer on the probe side of hash joins.
-    #[arg(long)]
-    hash_join_buffering_capacity: Option<usize>,
-}
-
-impl QueryOpt {
-    /// Read standard environment settings, then apply explicit CLI overrides.
-    pub fn config(&self, common: &CommonOpt) -> Result<SessionConfig> {
-        let mut config = common.config()?;
-        if self.disable_statistics {
-            config = config.with_collect_statistics(false);
-        }
-        if let Some(value) = self.prefer_hash_join {
-            config.options_mut().optimizer.prefer_hash_join = value;
-        }
-        if let Some(value) = self.enable_piecewise_merge_join {
-            config.options_mut().optimizer.enable_piecewise_merge_join = value;
-        }
-        if let Some(value) = self.hash_join_buffering_capacity {
-            config.options_mut().execution.hash_join_buffering_capacity = value;
-        }
-        Ok(config)
-    }
-}
-
 impl CommonOpt {
     /// Returns the [`Sampler`] that controls the iteration loop of one query.
     pub fn sampler(&self) -> Sampler {
@@ -263,8 +221,6 @@ mod tests {
     struct TestOptions {
         #[command(flatten)]
         common: CommonOpt,
-        #[command(flatten)]
-        query: QueryOpt,
     }
 
     #[test]
@@ -282,17 +238,10 @@ mod tests {
                     "512",
                     "--sort-spill-reservation-bytes",
                     "2M",
-                    "--prefer_hash_join",
-                    "true",
-                    "--enable_piecewise_merge_join",
-                    "false",
-                    "--hash-join-buffering-capacity",
-                    "0",
-                    "--disable-statistics",
                 ]);
             }
             let options = TestOptions::try_parse_from(args).unwrap();
-            let config = options.query.config(&options.common).unwrap();
+            let config = options.common.config().unwrap();
             let settings = config.options();
             let cli = mode == "cli";
             assert_eq!(
@@ -307,13 +256,6 @@ mod tests {
                 settings.execution.sort_spill_reservation_bytes,
                 if cli { 2 * 1024 * 1024 } else { 1048576 }
             );
-            assert_eq!(settings.optimizer.prefer_hash_join, cli);
-            assert_eq!(settings.optimizer.enable_piecewise_merge_join, !cli);
-            assert_eq!(
-                settings.execution.hash_join_buffering_capacity,
-                if cli { 0 } else { 4096 }
-            );
-            assert!(!settings.execution.collect_statistics);
 
             // The SQL runner uses the same standard environment settings.
             if !cli {
@@ -354,19 +296,10 @@ mod tests {
                     "DATAFUSION_EXECUTION_SORT_SPILL_RESERVATION_BYTES",
                     "1048576",
                 )
-                .env("DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN", "false")
-                .env("DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN", "true")
-                .env("DATAFUSION_EXECUTION_HASH_JOIN_BUFFERING_CAPACITY", "4096")
-                .env(
-                    "DATAFUSION_EXECUTION_COLLECT_STATISTICS",
-                    if mode == "cli" { "true" } else { "false" },
-                )
                 // Obsolete aliases must not override the standard settings.
                 .env("PARTITIONS", "8")
                 .env("BATCH_SIZE", "1024")
                 .env("SORT_SPILL_RESERVATION_BYTES", "8M")
-                .env("PREFER_HASH_JOIN", "true")
-                .env("HASH_JOIN_BUFFERING_CAPACITY", "0")
                 .output()
                 .unwrap();
             assert!(
