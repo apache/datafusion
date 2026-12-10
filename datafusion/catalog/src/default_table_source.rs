@@ -23,12 +23,30 @@ use datafusion_expr::{Expr, TableProviderFilterPushDown, TableSource, TableType}
 pub struct DefaultTableSource {
     /// table provider
     pub table_provider: Arc<dyn TableProvider>,
+    table_function_args: Option<Vec<Expr>>,
 }
 
 impl DefaultTableSource {
     /// Create a new DefaultTableSource to wrap a TableProvider
     pub fn new(table_provider: Arc<dyn TableProvider>) -> Self {
-        Self { table_provider }
+        Self {
+            table_provider,
+            table_function_args: None,
+        }
+    }
+
+    /// Create a new DefaultTableSource to wrap a TableProvider that a table
+    /// function created from `args`.
+    ///
+    /// See [`TableSource::table_function_args`].
+    pub fn new_table_function(
+        table_provider: Arc<dyn TableProvider>,
+        args: Vec<Expr>,
+    ) -> Self {
+        Self {
+            table_provider,
+            table_function_args: Some(args),
+        }
     }
 }
 
@@ -67,6 +85,10 @@ impl TableSource for DefaultTableSource {
 
     fn get_column_default(&self, column: &str) -> Option<&Expr> {
         self.table_provider.get_column_default(column)
+    }
+
+    fn table_function_args(&self) -> Option<&[Expr]> {
+        self.table_function_args.as_deref()
     }
 }
 
