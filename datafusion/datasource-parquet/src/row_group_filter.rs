@@ -1844,7 +1844,7 @@ mod tests {
         let predicate = ParquetPruningPredicate::try_new(
             expr,
             &schema,
-            metadata.file_metadata().schema_descr(),
+            &metadata.file_metadata().schema_descr_ptr(),
             MAX_IN_LIST_SIZE,
         )
         .unwrap()
@@ -1903,7 +1903,7 @@ mod tests {
         let predicate = ParquetPruningPredicate::try_new(
             logical2physical(&col("a").gt(lit(5)), &schema),
             &schema,
-            metadata.file_metadata().schema_descr(),
+            &metadata.file_metadata().schema_descr_ptr(),
             MAX_IN_LIST_SIZE,
         )
         .unwrap()

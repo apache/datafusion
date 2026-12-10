@@ -23,7 +23,7 @@ use log::{debug, trace};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use parquet::file::page_index::offset_index::PageLocation;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 use parquet::{
     arrow::arrow_reader::{RowSelection, RowSelector},
     file::metadata::{ParquetMetaData, RowGroupMetaData},
@@ -121,7 +121,7 @@ pub struct PagePruningAccessPlanFilter {
 pub struct PagePruningAccessPlanFilterBuilder<'a> {
     predicate: &'a Arc<dyn PhysicalExpr>,
     arrow_schema: &'a SchemaRef,
-    parquet_schema: &'a SchemaDescriptor,
+    parquet_schema: &'a SchemaDescPtr,
     max_in_list_size: usize,
 }
 
@@ -131,7 +131,7 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
     pub fn new(
         predicate: &'a Arc<dyn PhysicalExpr>,
         arrow_schema: &'a SchemaRef,
-        parquet_schema: &'a SchemaDescriptor,
+        parquet_schema: &'a SchemaDescPtr,
     ) -> Self {
         Self {
             predicate,
@@ -1014,7 +1014,7 @@ mod tests {
             let filter = PagePruningAccessPlanFilterBuilder::new(
                 &expr,
                 &schema,
-                reader.parquet_schema(),
+                &reader.metadata().file_metadata().schema_descr_ptr(),
             )
             .build();
             {
@@ -1186,7 +1186,7 @@ mod tests {
         let filter = PagePruningAccessPlanFilterBuilder::new(
             &expr,
             &schema,
-            reader.parquet_schema(),
+            &reader.metadata().file_metadata().schema_descr_ptr(),
         )
         .build();
 

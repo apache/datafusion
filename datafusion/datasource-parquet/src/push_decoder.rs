@@ -226,7 +226,7 @@ impl RowGroupPruner {
             self.pruning_predicate = match ParquetPruningPredicate::try_new(
                 Arc::clone(&self.predicate),
                 &self.arrow_schema,
-                file_metadata.schema_descr(),
+                &file_metadata.schema_descr_ptr(),
                 self.max_in_list_size,
             ) {
                 Ok(pp) => pp.map(Arc::new),

@@ -22,7 +22,7 @@ pub(crate) fn bind_to_file(
     ParquetPruningPredicate::try_new(
         Arc::clone(predicate.orig_expr()),
         &Arc::new(arrow_schema.clone()),
-        parquet_schema,
+        &Arc::new(parquet_schema.clone()),
         predicate.max_in_list_size(),
     )
     .unwrap()

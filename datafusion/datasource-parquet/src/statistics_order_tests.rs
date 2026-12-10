@@ -258,7 +258,7 @@ impl TestFile {
         PagePruningAccessPlanFilterBuilder::new(
             physical,
             &self.schema,
-            self.metadata.file_metadata().schema_descr(),
+            &self.metadata.file_metadata().schema_descr_ptr(),
         )
         .build()
         .prune_plan_with_page_index(
@@ -405,7 +405,7 @@ fn large_string_in_list_preserves_rows_with_untrusted_page_order() {
         let page_filter = PagePruningAccessPlanFilterBuilder::new(
             &physical,
             &file.schema,
-            file.metadata.file_metadata().schema_descr(),
+            &file.metadata.file_metadata().schema_descr_ptr(),
         )
         .with_max_in_list_size(max_in_list_size)
         .build();
@@ -686,7 +686,7 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                 let pages = PagePruningAccessPlanFilterBuilder::new(
                     &physical,
                     &schema,
-                    metadata.file_metadata().schema_descr(),
+                    &metadata.file_metadata().schema_descr_ptr(),
                 )
                 .build()
                 .prune_plan_with_page_index(
@@ -843,7 +843,7 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
     let pages = PagePruningAccessPlanFilterBuilder::new(
         &physical,
         &schema,
-        metadata.file_metadata().schema_descr(),
+        &metadata.file_metadata().schema_descr_ptr(),
     )
     .build()
     .prune_plan_with_page_index(

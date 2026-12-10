@@ -1227,7 +1227,10 @@ impl MetadataLoadedParquetOpen {
         }
 
         // Build predicates for this specific file
-        let parquet_schema = reader_metadata.metadata().file_metadata().schema_descr();
+        let parquet_schema = &reader_metadata
+            .metadata()
+            .file_metadata()
+            .schema_descr_ptr();
         let pruning_predicate = prepared.predicate.as_ref().and_then(|predicate| {
             match ParquetPruningPredicate::try_new(
                 Arc::clone(predicate),
@@ -2412,7 +2415,7 @@ mod test {
                 PagePruningAccessPlanFilterBuilder::new(
                     &predicate,
                     &arrow_schema,
-                    metadata.file_metadata().schema_descr(),
+                    &metadata.file_metadata().schema_descr_ptr(),
                 )
                 .build(),
             )
