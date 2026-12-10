@@ -675,4 +675,29 @@ mod tests {
             Some("custom")
         );
     }
+
+    #[test]
+    fn byte_size_display_unit_survives_rebuild() {
+        let env = RuntimeEnvBuilder::new()
+            .with_byte_size_display_unit(ByteSizeDisplayUnit::Megabytes)
+            .with_max_temp_directory_size(1025)
+            .build()
+            .unwrap();
+        let env = RuntimeEnvBuilder::from_runtime_env(&env).build().unwrap();
+        let value = |key: &str| {
+            env.config_entries()
+                .into_iter()
+                .find(|entry| entry.key == key)
+                .unwrap()
+                .value
+        };
+        assert_eq!(
+            value("datafusion.runtime.byte_size_display_unit").as_deref(),
+            Some("M")
+        );
+        assert_eq!(
+            value("datafusion.runtime.max_temp_directory_size").as_deref(),
+            Some("0.00097751617431640625M")
+        );
+    }
 }

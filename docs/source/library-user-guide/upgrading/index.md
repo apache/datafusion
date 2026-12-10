@@ -59,6 +59,20 @@ partition after its last occurrence.
 Callers that relied on duplicate rejection must additionally reject adjacent
 points that compare equal under those sort options.
 
+### New field `byte_size_display_unit` on `RuntimeEnv` and `RuntimeEnvBuilder`
+
+`RuntimeEnv` and `RuntimeEnvBuilder` have a new public field,
+`byte_size_display_unit: ByteSizeDisplayUnit`. It sets the unit that `SHOW`
+uses for runtime byte sizes (`datafusion.runtime.byte_size_display_unit`).
+Code that builds either struct with a struct literal must add the field:
+
+```rust,ignore
+RuntimeEnv {
+    // ... existing fields
+    byte_size_display_unit: ByteSizeDisplayUnit::default(),
+}
+```
+
 ### New field `dictionary_read_max_distinct_values` added to `ParquetOptions`
 
 `ParquetOptions` gained `dictionary_read_max_distinct_values: Option<usize>`.

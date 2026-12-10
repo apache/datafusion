@@ -154,6 +154,7 @@ pub fn parse_byte_size(input: &str) -> Result<u64, ParseByteSizeError> {
 /// |-------------|-------------|-----------------|
 /// | `auto`      | `1536M`     | `1025`          |
 /// | `K`         | `1572864K`  | `1.0009765625K` |
+/// | `M`         | `1536M`     | `0.00097751617431640625M` |
 /// | `G`         | `1.5G`      | `0.000000954605638980865478515625G` |
 ///
 /// # Example
@@ -166,6 +167,7 @@ pub fn parse_byte_size(input: &str) -> Result<u64, ParseByteSizeError> {
 /// assert_eq!(ByteSizeDisplayUnit::default().to_string(), "auto");
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ByteSizeDisplayUnit {
     /// The largest unit that divides the value evenly, else plain bytes.
     #[default]
