@@ -84,6 +84,89 @@ SELECT l.a, l.b, l.c, r.c FROM t_a_bc l JOIN t_a_bc r ON l.a = r.a WHERE l.a % 5
 15 15 15 15
 20 20 20 20
 
+# The same holds when the repartition makes one join input match the
+# partitioning of the other. Here the other input is a table partitioned by the
+# join key, and the files of each partition become one scan partition.
+
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+statement ok
+SET datafusion.optimizer.preserve_file_partitions = 1
+
+query I
+COPY (SELECT value AS v FROM generate_series(1, 10))
+TO 'test_files/scratch/repartition_preserve_required_order/p/k=x0/data.parquet'
+----
+10
+
+query I
+COPY (SELECT value AS v FROM generate_series(1, 10))
+TO 'test_files/scratch/repartition_preserve_required_order/p/k=x1/data.parquet'
+----
+10
+
+query I
+COPY (SELECT value AS v FROM generate_series(1, 10))
+TO 'test_files/scratch/repartition_preserve_required_order/p/k=x2/data.parquet'
+----
+10
+
+query I
+COPY (SELECT 'x' || ((value - 1) / 4)::varchar AS k, value AS b, value AS c FROM generate_series(1, 10) ORDER BY b)
+TO 'test_files/scratch/repartition_preserve_required_order/k/1.parquet'
+----
+10
+
+query I
+COPY (SELECT 'x' || ((value - 11) / 4)::varchar AS k, value AS b, value AS c FROM generate_series(11, 20) ORDER BY b)
+TO 'test_files/scratch/repartition_preserve_required_order/k/2.parquet'
+----
+10
+
+statement ok
+CREATE EXTERNAL TABLE p (v BIGINT) STORED AS PARQUET PARTITIONED BY (k STRING)
+WITH ORDER (k ASC)
+LOCATION 'test_files/scratch/repartition_preserve_required_order/p/';
+
+statement ok
+CREATE EXTERNAL TABLE t_k_bc (k VARCHAR NOT NULL, b BIGINT NOT NULL, c BIGINT NOT NULL)
+STORED AS PARQUET
+WITH ORDER (k ASC)
+WITH ORDER (b ASC, c ASC)
+LOCATION 'test_files/scratch/repartition_preserve_required_order/k/';
+
+query TT
+EXPLAIN SELECT p.v, t_k_bc.b, t_k_bc.c FROM p JOIN t_k_bc ON p.k = t_k_bc.k;
+----
+logical_plan
+01)Projection: p.v, t_k_bc.b, t_k_bc.c
+02)--Inner Join: p.k = t_k_bc.k
+03)----TableScan: p projection=[v, k]
+04)----TableScan: t_k_bc projection=[k, b, c]
+physical_plan
+01)SortMergeJoinExec: join_type=Inner, on=[(k@1, k@0)], projection=[v@0, b@3, c@4]
+02)--SortExec: expr=[k@1 ASC], preserve_partitioning=[true]
+03)----DataSourceExec: file_groups={3 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/repartition_preserve_required_order/p/k=x0/data.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/repartition_preserve_required_order/p/k=x1/data.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/repartition_preserve_required_order/p/k=x2/data.parquet]]}, projection=[v, k], output_ordering=[k@1 ASC NULLS LAST], output_partitioning=Range([k@1 ASC], [(x1), (x2)], 3), file_type=parquet
+04)--RepartitionExec: partitioning=Range([k@0 ASC], [(x1), (x2)], 3), input_partitions=2, preserve_order=true, sort_exprs=k@0 ASC
+05)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/repartition_preserve_required_order/k/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/repartition_preserve_required_order/k/2.parquet]]}, projection=[k, b, c], output_orderings=[[k@0 ASC NULLS LAST], [b@1 ASC NULLS LAST, c@2 ASC NULLS LAST]], file_type=parquet
+
+query TI
+SELECT p.k, count(*) FROM p JOIN t_k_bc ON p.k = t_k_bc.k GROUP BY p.k ORDER BY p.k;
+----
+x0 80
+x1 80
+x2 40
+
+statement ok
+DROP TABLE p;
+
+statement ok
+DROP TABLE t_k_bc;
+
+statement ok
+RESET datafusion.optimizer.preserve_file_partitions
+
 statement ok
 DROP TABLE t_a_bc;
 
