@@ -37,9 +37,6 @@ write, so that memory does not grow with the number of files written
 construct the `ParquetSink` yourself instead and don't call
 `ParquetSink::with_retain_written_metadata(false)`.
 
-The setting is not part of the protobuf encoding, so a sink decoded with
-`datafusion-proto` retains the metadata again.
-
 [#27027]: https://github.com/apache/datafusion/pull/27027
 
 ### Range partitioning accepts equal split points
@@ -49,8 +46,8 @@ constructors now accept non-decreasing split points instead of requiring
 strictly ordered ones. Equal adjacent split points describe empty partitions
 ([#27384]).
 
-Callers that relied on duplicate rejection must additionally reject adjacent
-points that compare equal under the supplied sort options.
+If your code relied on these functions returning an error for duplicate split
+points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
@@ -60,8 +57,6 @@ Custom relation and expression callbacks on `SubstraitConsumer` take a final
 `&SubstraitConsumerContext` argument, which replaces the push and pop scope
 methods ([#26890]). Forward it when calling conversion helpers or consuming
 child relations and expressions:
-
-<!-- Not run as a doctest: `datafusion-substrait` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
 
 ```rust,ignore
 // Before
@@ -104,7 +99,8 @@ as more inputs are added, because window ordering inference now relies on this
 ([#27439]). See [`SetMonotonicity`] for details.
 
 `AggregateFunctionExpr::get_result_ordering` now describes an ever-expanding
-frame with `NULLS FIRST`.
+frame with `NULLS FIRST`. `PlainAggregateWindowExpr::add_equal_orderings` is
+deprecated; inspect the window execution plan's equivalence properties instead.
 
 [#27439]: https://github.com/apache/datafusion/pull/27439
 [`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
@@ -203,8 +199,7 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
-normalized the same way as other SQL identifiers ([#27808]). Only quoted names
-keep their exact spelling.
+normalized the same way as other SQL identifiers ([#27808]).
 
 Quote partition column names that contain uppercase letters:
 
@@ -214,6 +209,11 @@ CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY (Year) LOCATION 'data/'
 -- After
 CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY ("Year") LOCATION 'data/';
 ```
+
+`CopyToStatement::partitioned_by` and
+`CreateExternalTable::table_partition_cols` in `datafusion_sql::parser` are now
+`Vec<Ident>`. Use `Ident::with_quote('"', name)` to keep a name's exact
+spelling.
 
 [#27808]: https://github.com/apache/datafusion/pull/27808
 
@@ -251,6 +251,14 @@ let statistics = Statistics::new_unknown(&self.schema())
 
 [#25694]: https://github.com/apache/datafusion/pull/25694
 
+### `aggregate_functional_dependencies` is deprecated
+
+Use `aggregate_functional_dependencies_with_computed_inputs` instead
+([#27113]). Its additional `computed_input_indices` argument lists, for each
+`GROUP BY` expression, the input fields that a computed expression reads.
+
+[#27113]: https://github.com/apache/datafusion/pull/27113
+
 ### `CreateFunction` argument and return types are `FieldRef`s
 
 `OperateFunctionArg::data_type` is replaced by `OperateFunctionArg::field`, and
@@ -259,15 +267,11 @@ Both are now `FieldRef`s instead of `DataType`s, so that `CREATE FUNCTION` can
 declare argument and return types that need field metadata, such as extension
 types.
 
-<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
-
 ```rust,ignore
 // Before
 let arg_types: Vec<DataType> = args.iter().map(|a| a.data_type.clone()).collect();
 let return_type: Option<DataType> = definition.return_type;
 ```
-
-<!-- But can run the after -->
 
 ```rust
 # use datafusion::arrow::datatypes::DataType;
@@ -289,10 +293,8 @@ let return_type: Option<DataType> = definition
 
 `DataFrame::from_columns` and the `dataframe!` macro now mark a field as
 nullable only when its array may contain nulls (`Array::is_nullable`), instead
-of marking every field as nullable ([#26934]).
-
-Row values are unchanged, but code that compares the resulting schema against a
-hand-written one with `nullable: true` for every field needs to be updated.
+of marking every field as nullable ([#26934]). Update code that expects every
+field of the resulting schema to be nullable.
 
 [#26934]: https://github.com/apache/datafusion/pull/26934
 
@@ -301,16 +303,12 @@ hand-written one with `nullable: true` for every field needs to be updated.
 The following methods now return `Result`, so that implementations backed by a
 remote catalog can report a failed request ([#27644]):
 
-| Trait             | Method           | 56.0.0                            | 57.0.0                                    |
-| ----------------- | ---------------- | --------------------------------- | ----------------------------------------- |
-| `CatalogProvider` | `schema_names()` | `Vec<String>`                     | `Result<Vec<String>>`                     |
-| `CatalogProvider` | `schema()`       | `Option<Arc<dyn SchemaProvider>>` | `Result<Option<Arc<dyn SchemaProvider>>>` |
-| `SchemaProvider`  | `table_names()`  | `Vec<String>`                     | `Result<Vec<String>>`                     |
-| `SchemaProvider`  | `table_exist()`  | `bool`                            | `Result<bool>`                            |
+- `CatalogProvider::schema_names`
+- `CatalogProvider::schema`
+- `SchemaProvider::table_names`
+- `SchemaProvider::table_exist`
 
 Implementations that cannot fail can wrap their existing return value in `Ok`:
-
-<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
 
 ```rust,ignore
 // 56.0.0
@@ -332,8 +330,6 @@ fn table_exist(&self, name: &str) -> Result<bool> {
 ```
 
 Callers need to handle the error, typically with `?`:
-
-<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
 
 ```rust,ignore
 // 56.0.0
