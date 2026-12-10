@@ -1541,7 +1541,7 @@ impl RowGroupsPrunedParquetOpen {
             let parquet_schema = builder.parquet_schema();
             let mut bloom_filter_leaves = vec![];
             for guarantee in predicate.predicate().literal_guarantees() {
-                let leaf = guarantee.column.leaf();
+                let leaf = guarantee.key.leaf();
                 if !bloom_filter_leaves.contains(&leaf) {
                     bloom_filter_leaves.push(leaf);
                 }

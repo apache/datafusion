@@ -199,6 +199,35 @@ the predicate.
 
 [`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
 
+### `LiteralGuarantee` moved to `datafusion-pruning`
+
+`LiteralGuarantee` and `Guarantee` moved from
+`datafusion_physical_expr::utils` to the `datafusion-pruning` crate. The
+pruning crate is the only user of these types. There is no deprecated
+re-export, because `datafusion-physical-expr` cannot depend on
+`datafusion-pruning`.
+
+```diff
+-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
++use datafusion_pruning::{Guarantee, LiteralGuarantee};
+```
+
+In the `datafusion` crate, the types are at
+`datafusion::physical_optimizer::pruning`.
+
+The `column` field of `LiteralGuarantee` is renamed to `key`, because a
+guarantee can be about an expression that is not a column:
+
+```diff
+-let name = guarantee.column.name();
++let name = guarantee.key.name();
+```
+
+`LiteralGuarantee::analyze_with` is removed. It was hidden from the
+documentation and was not part of the public API. Use
+`LiteralGuarantee::analyze` for guarantees on columns, or
+`PruningPredicate::literal_guarantees` for guarantees on other expressions.
+
 ### `PagePruningAccessPlanFilter::new` is replaced by a builder
 
 `PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
@@ -352,6 +381,11 @@ The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
 | `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
 
 `MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+A plan decoder uses `MaterializedCteScan::try_from_encoded` and
+`MaterializedCte::try_from_encoded`. They take the id of the serialized plan,
+give each CTE a new id, and bind its scans to it. A decoded plan therefore
+has different ids than the plan that was encoded.
 
 Build a node with
 `MaterializedCteBuilder`, which allocates the id that binds the scans to the
@@ -730,8 +764,9 @@ let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
 
-[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
-decoder work.
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
 ### Missing Parquet null counts from older parquet-rs writers mean zero again
 
