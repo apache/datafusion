@@ -382,7 +382,8 @@ statement ok
 CREATE VIEW ext_list AS SELECT
   with_metadata('a', 'ARROW:extension:name', 'example.first') AS x,
   with_metadata('b', 'ARROW:extension:name', 'example.second') AS y,
-  with_metadata('a', 'ARROW:extension:name', 'example.second') AS x_second;
+  with_metadata('a', 'ARROW:extension:name', 'example.second') AS x_second,
+  with_metadata('a', 'ARROW:extension:name', 'example.first', 'k1', 'v1') AS xw;
 
 query TTTT
 SELECT
@@ -423,8 +424,10 @@ SELECT
 List(Struct("v": Int64, metadata: {"a": "1"})) [{v: 1}, {v: 2}] List(Struct("v": Int64, metadata: {"a": "1"})) [{v: 1}, {v: 2}] List(Struct("v": Int64)) [{v: 1}, {v: NULL}] true true true
 
 # Comparison-only and output-preserving functions keep source labels and are not
-# retyped or rejected because of a search needle.
-query BBIT?T?T?T?
+# retyped or rejected because of a search needle, including when the source
+# array is empty, while unopted ArraySignature callers (such as array_resize and
+# array_union) retain baseline element type resolution.
+query BBIT?T?T?T?T?T?T?
 SELECT
   array_has(make_array(x), x_second),
   array_has(make_array(make_array(x)), make_array(x_second)),
@@ -436,14 +439,33 @@ SELECT
   arrow_typeof(array_remove(make_array(make_array(x)), make_array('z'))),
   array_remove(make_array(make_array(x)), make_array('z')),
   arrow_typeof(array_remove(make_array(make_array('a')), make_array(x))),
-  array_remove(make_array(make_array('a')), make_array(x))
+  array_remove(make_array(make_array('a')), make_array(x)),
+  arrow_typeof(array_remove([], make_array(xw))),
+  array_remove([], make_array(xw)),
+  arrow_typeof(array_remove_n(make_array(make_array('a')), make_array(xw), 1)),
+  array_remove_n(make_array(make_array('a')), make_array(xw), 1),
+  arrow_typeof(array_remove_all(make_array(make_array(xw)), make_array('z'))),
+  array_remove_all(make_array(make_array(xw)), make_array('z'))
 FROM ext_list;
 ----
-true true 1 List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[a]] List(List(Utf8)) []
+true true 1 List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[a]] List(List(Utf8)) [] List(List(Utf8)) [] List(List(Utf8)) [] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first", "k1": "v1"})) [[a]]
+
+query T?T?T?
+SELECT
+  arrow_typeof(array_resize([], 2, make_array(xw))),
+  array_resize([], 2, make_array(xw)),
+  arrow_typeof(array_resize(make_array(make_array('plain')), 2, make_array(xw))),
+  array_resize(make_array(make_array('plain')), 2, make_array(xw)),
+  arrow_typeof(array_union(make_array(make_array('plain')), make_array(make_array(xw)))),
+  array_union(make_array(make_array('plain')), make_array(make_array(xw)))
+FROM ext_list;
+----
+List(List(Utf8, metadata: {"ARROW:extension:name": "example.first", "k1": "v1"})) [[a], [a]] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first", "k1": "v1"})) [[plain], [a]] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first", "k1": "v1"})) [[plain], [a]]
 
 # array_replace propagates replacement value metadata without conflating the
-# search needle (`from`) with the replacement value (`to`).
-query T?T?T?T?T?
+# search needle (`from`) with the replacement value (`to`), including when all
+# value contributors are empty/NULL.
+query T?T?T?T?T?T?
 SELECT
   arrow_typeof(array_replace(make_array('plain'), 'plain', x)),
   array_replace(make_array('plain'), 'plain', x),
@@ -454,10 +476,12 @@ SELECT
   arrow_typeof(array_replace(make_array(x), x_second, 'c')),
   array_replace(make_array(x), x_second, 'c'),
   arrow_typeof(array_replace(make_array(make_array(x)), make_array(x_second), make_array('c'))),
-  array_replace(make_array(make_array(x)), make_array(x_second), make_array('c'))
+  array_replace(make_array(make_array(x)), make_array(x_second), make_array('c')),
+  arrow_typeof(array_replace([], make_array(xw), NULL)),
+  array_replace([], make_array(xw), NULL)
 FROM ext_list;
 ----
-List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [c] List(List(Utf8)) [[c]] List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [c] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[c]]
+List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [c] List(List(Utf8)) [[c]] List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [c] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[c]] List(List(Utf8)) []
 
 statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 SELECT make_array(make_array(x), make_array(y)) FROM ext_list;

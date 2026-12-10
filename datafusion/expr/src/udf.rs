@@ -1100,8 +1100,8 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
 
     /// Mask of argument positions whose element metadata contributes to the
     /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
-    /// function, or `None` when arguments are compared or filtered without
-    /// combining element metadata across inputs.
+    /// function, or `None` to use the default `ArraySignature` element type
+    /// resolution without metadata reconciliation.
     ///
     /// # Public Only for Internal Use:
     ///

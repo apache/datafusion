@@ -585,11 +585,7 @@ fn get_valid_types_with_udf<F: UDFCoercionExt>(
             // a bug in DataFusion, so report it as a planning error. Reporting it
             // as an internal error told users to file a bug report for their own
             // typo, and the caller appends the candidate signatures anyway.
-            if res.is_empty()
-                || (func.array_value_arguments().is_some()
-                    && res.iter().all(Vec::is_empty)
-                    && !errors.is_empty())
-            {
+            if res.is_empty() {
                 return plan_err!(
                     "Function '{}' failed to match any signature, errors: {}",
                     func.name(),
@@ -625,9 +621,9 @@ fn get_valid_types_inner(
     current_types: &[DataType],
     value_arguments: Option<&[bool]>,
 ) -> Result<Vec<Vec<DataType>>> {
-    fn array_valid_types(
+    fn array_valid_types<'a>(
         function_name: &str,
-        current_types: &[DataType],
+        current_types: &'a [DataType],
         arguments: &[ArrayFunctionArgument],
         array_coercion: Option<&ListCoercion>,
         value_arguments: Option<&[bool]>,
@@ -693,24 +689,29 @@ fn get_valid_types_inner(
         let mut fixed_size = array_coercion != Some(&ListCoercion::FixedSizedListToList);
         let mut list_sizes = Vec::with_capacity(arguments.len());
         let mut element_types = Vec::with_capacity(arguments.len());
-        let mut contributor_types = Vec::with_capacity(arguments.len());
-        let mut first_array_element_type = None;
+        let mut contributor_types = value_arguments
+            .is_some()
+            .then(|| Vec::with_capacity(arguments.len()));
         let mut nested_item_nullability = Vec::with_capacity(arguments.len());
         for (idx, (argument, current_type)) in
             arguments.iter().zip(current_types.iter()).enumerate()
         {
-            let contributes = value_arguments
-                .and_then(|mask| mask.get(idx).copied())
-                .unwrap_or(false);
+            let mut record_element = |elem: &'a DataType| {
+                element_types.push(elem.clone());
+                if let (Some(mask), Some(contributors)) =
+                    (value_arguments, contributor_types.as_mut())
+                    && mask.get(idx).copied().unwrap_or(false)
+                    && !elem.is_null()
+                {
+                    contributors.push(elem);
+                }
+            };
             match argument {
                 ArrayFunctionArgument::Index | ArrayFunctionArgument::String => {
                     nested_item_nullability.push(None);
                 }
                 ArrayFunctionArgument::Element => {
-                    element_types.push(current_type.clone());
-                    if contributes && !current_type.is_null() {
-                        contributor_types.push(current_type);
-                    }
+                    record_element(current_type);
                     nested_item_nullability.push(None);
                 }
                 ArrayFunctionArgument::Array => match current_type {
@@ -719,36 +720,18 @@ fn get_valid_types_inner(
                         nested_item_nullability.push(None);
                     }
                     DataType::List(field) | DataType::ListView(field) => {
-                        let elem = field.data_type();
-                        element_types.push(elem.clone());
-                        if contributes && !elem.is_null() {
-                            contributor_types.push(elem);
-                        } else if first_array_element_type.is_none() && !elem.is_null() {
-                            first_array_element_type = Some(elem);
-                        }
+                        record_element(field.data_type());
                         nested_item_nullability.push(Some(field.is_nullable()));
                         fixed_size = false;
                     }
                     DataType::LargeList(field) | DataType::LargeListView(field) => {
-                        let elem = field.data_type();
-                        element_types.push(elem.clone());
-                        if contributes && !elem.is_null() {
-                            contributor_types.push(elem);
-                        } else if first_array_element_type.is_none() && !elem.is_null() {
-                            first_array_element_type = Some(elem);
-                        }
+                        record_element(field.data_type());
                         nested_item_nullability.push(Some(field.is_nullable()));
                         large_list = true;
                         fixed_size = false;
                     }
                     DataType::FixedSizeList(field, size) => {
-                        let elem = field.data_type();
-                        element_types.push(elem.clone());
-                        if contributes && !elem.is_null() {
-                            contributor_types.push(elem);
-                        } else if first_array_element_type.is_none() && !elem.is_null() {
-                            first_array_element_type = Some(elem);
-                        }
+                        record_element(field.data_type());
                         nested_item_nullability.push(Some(field.is_nullable()));
                         list_sizes.push(*size)
                     }
@@ -764,11 +747,11 @@ fn get_valid_types_inner(
         let Some(raw_element_type) = type_union_resolution(&element_types) else {
             return Ok(vec![vec![]]);
         };
-        let element_type = if value_arguments.is_some() {
-            reconcile_nested_type(&contributor_types, &raw_element_type, true)?
-        } else {
-            let sources = first_array_element_type.into_iter().collect::<Vec<_>>();
-            reconcile_nested_type(&sources, &raw_element_type, true)?
+        let element_type = match contributor_types {
+            Some(contributors) => {
+                reconcile_nested_type(&contributors, &raw_element_type, true)?
+            }
+            None => raw_element_type,
         };
 
         if !fixed_size {
@@ -1141,10 +1124,7 @@ fn get_valid_types_inner(
         }
         TypeSignature::OneOf(types) => types
             .iter()
-            .filter_map(|t| {
-                get_valid_types_inner(function_name, t, current_types, value_arguments)
-                    .ok()
-            })
+            .filter_map(|t| get_valid_types(function_name, t, current_types).ok())
             .flatten()
             .collect::<Vec<_>>(),
     };
@@ -1339,15 +1319,16 @@ fn coerced_from<'a>(
             if f_into.data_type() == f_from.data_type() {
                 Some(FixedSizeList(Arc::clone(f_into), *size_from))
             } else {
-                match coerced_from(f_into.data_type(), f_from.data_type()) {
-                    Some(data_type) if &data_type != f_into.data_type() => {
-                        let new_field =
-                            Arc::new(f_into.as_ref().clone().with_data_type(data_type));
-                        Some(FixedSizeList(new_field, *size_from))
-                    }
-                    Some(_) => Some(FixedSizeList(Arc::clone(f_into), *size_from)),
-                    _ => None,
+                let data_type = coerced_from(f_into.data_type(), f_from.data_type())?;
+                if !can_cast_types(f_from.data_type(), &data_type) {
+                    return None;
                 }
+                let field = if &data_type == f_into.data_type() {
+                    Arc::clone(f_into)
+                } else {
+                    Arc::new(f_into.as_ref().clone().with_data_type(data_type))
+                };
+                Some(FixedSizeList(field, *size_from))
             }
         }
         (Struct(into_fields), Struct(from_fields))
@@ -1368,6 +1349,9 @@ fn coerced_from<'a>(
                     }
                     let coerced =
                         coerced_from(into_field.data_type(), from_field.data_type())?;
+                    if !can_cast_types(from_field.data_type(), &coerced) {
+                        return None;
+                    }
                     if &coerced == into_field.data_type() {
                         Some(Arc::clone(into_field))
                     } else {
@@ -2860,85 +2844,45 @@ mod tests {
             3,
         );
         assert_eq!(coerced_from(&target_fsl, &wrong_len_fsl), None);
-    }
 
-    #[test]
-    fn test_one_of_combining_array_signature_preserves_metadata_conflict() {
-        struct CombiningOneOfUdf {
-            signature: Signature,
-        }
-
-        impl UDFCoercionExt for CombiningOneOfUdf {
-            fn name(&self) -> &str {
-                "combining_one_of"
-            }
-
-            fn signature(&self) -> &Signature {
-                &self.signature
-            }
-
-            fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
-                unimplemented!()
-            }
-
-            fn array_value_arguments(&self) -> Option<&[bool]> {
-                Some(&[true, false, true])
-            }
-        }
-
-        let udf = CombiningOneOfUdf {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::ArraySignature(ArrayFunctionSignature::Array {
-                        arguments: vec![
-                            ArrayFunctionArgument::Array,
-                            ArrayFunctionArgument::Index,
-                        ],
-                        array_coercion: Some(ListCoercion::FixedSizedListToList),
-                    }),
-                    TypeSignature::ArraySignature(ArrayFunctionSignature::Array {
-                        arguments: vec![
-                            ArrayFunctionArgument::Array,
-                            ArrayFunctionArgument::Index,
-                            ArrayFunctionArgument::Element,
-                        ],
-                        array_coercion: Some(ListCoercion::FixedSizedListToList),
-                    }),
-                ],
-                Volatility::Immutable,
+        // Recursive string target still requires actual Arrow castability on children.
+        let utf8_struct =
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Utf8, true)]));
+        assert_eq!(
+            coerced_from(
+                &utf8_struct,
+                &DataType::Struct(Fields::from(vec![Field::new(
+                    "v",
+                    DataType::Int32,
+                    false,
+                )])),
             ),
-        };
-
-        let first_inner = Field::new_list_field(DataType::Utf8, true).with_metadata(
-            arrow::datatypes::Metadata::from([(
-                "ARROW:extension:name".to_string(),
-                "example.first".to_string(),
-            )]),
+            Some(utf8_struct.clone()),
         );
-        let second_inner = Field::new_list_field(DataType::Utf8, true).with_metadata(
-            arrow::datatypes::Metadata::from([(
-                "ARROW:extension:name".to_string(),
-                "example.second".to_string(),
-            )]),
+        let uncastable_inner = DataType::Struct(Fields::from(vec![Field::new(
+            "inner",
+            DataType::Int64,
+            true,
+        )]));
+        assert_eq!(
+            coerced_from(
+                &utf8_struct,
+                &DataType::Struct(Fields::from(vec![Field::new(
+                    "v",
+                    uncastable_inner.clone(),
+                    true,
+                )])),
+            ),
+            None,
         );
-        let args = vec![
-            Arc::new(Field::new(
-                "arr",
-                DataType::new_list(DataType::List(Arc::new(first_inner)), true),
-                true,
-            )),
-            Arc::new(Field::new("len", DataType::Int64, false)),
-            Arc::new(Field::new(
-                "fill",
-                DataType::List(Arc::new(second_inner)),
-                true,
-            )),
-        ];
-
-        let err = fields_with_udf(&args, &udf).unwrap_err();
-        assert_contains!(
-            err.to_string(),
-            "Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'"
+        let utf8_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new_list_field(DataType::Utf8, true)),
+            2,
         );
+        let uncastable_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new_list_field(uncastable_inner, true)),
+            2,
+        );
+        assert_eq!(coerced_from(&utf8_fsl, &uncastable_fsl), None);
     }
 }

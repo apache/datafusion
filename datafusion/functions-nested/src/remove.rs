@@ -131,6 +131,10 @@ impl ScalarUDFImpl for ArrayRemove {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false])
+    }
 }
 
 make_udf_expr_and_func!(
@@ -260,6 +264,10 @@ impl ScalarUDFImpl for ArrayRemoveN {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, false])
+    }
 }
 
 make_udf_expr_and_func!(
@@ -372,6 +380,10 @@ impl ScalarUDFImpl for ArrayRemoveAll {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false])
     }
 }
 
