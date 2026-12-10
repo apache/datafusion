@@ -185,6 +185,110 @@ fn decode_aggregate_without_output_schema() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_compact_dictionary_aggregate_specialization() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        true,
+    )]));
+    let make_aggregate = || {
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("key", &schema)?, "key".to_string())]),
+            vec![],
+            vec![],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&schema),
+        )
+    };
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let ordinary: Arc<dyn ExecutionPlan> = Arc::new(make_aggregate()?);
+    let ordinary_node =
+        PhysicalPlanNode::try_from_physical_plan(Arc::clone(&ordinary), &codec)?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(aggregate)) =
+        ordinary_node.physical_plan_type.as_ref()
+    else {
+        panic!("expected AggregateExecNode");
+    };
+    assert!(!aggregate.compact_int32_dictionary_group_values);
+
+    let compact =
+        make_aggregate()?.try_optimize_compact_int32_dictionary_group_values()?;
+    assert!(compact.transformed);
+    let compact: Arc<dyn ExecutionPlan> = Arc::new(compact.data);
+    let node = PhysicalPlanNode::try_from_physical_plan(compact, &codec)?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(aggregate)) =
+        node.physical_plan_type.as_ref()
+    else {
+        panic!("expected AggregateExecNode");
+    };
+    assert!(aggregate.compact_int32_dictionary_group_values);
+
+    let node = PhysicalPlanNode::decode(node.encode_to_vec().as_slice())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let ctx = SessionContext::new();
+    let decoded = node.try_into_physical_plan(&ctx.task_ctx(), &codec)?;
+    let decoded = decoded
+        .downcast_ref::<AggregateExec>()
+        .expect("expected decoded AggregateExec");
+    assert!(decoded.uses_compact_int32_dictionary_group_values());
+
+    let reencoded =
+        PhysicalPlanNode::try_from_physical_plan(Arc::new(decoded.clone()), &codec)?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(aggregate)) =
+        reencoded.physical_plan_type.as_ref()
+    else {
+        panic!("expected AggregateExecNode");
+    };
+    assert!(aggregate.compact_int32_dictionary_group_values);
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_compact_dictionary_aggregate_specialization() -> Result<()> {
+    let child_schema =
+        Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
+    let forged_input_schema = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        true,
+    )]));
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        PhysicalGroupBy::new_single(vec![(
+            col("key", &child_schema)?,
+            "key".to_string(),
+        )]),
+        vec![],
+        vec![],
+        Arc::new(EmptyExec::new(child_schema)),
+        forged_input_schema,
+    )?);
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+    let Some(protobuf::physical_plan_node::PhysicalPlanType::Aggregate(aggregate)) =
+        node.physical_plan_type.as_mut()
+    else {
+        panic!("expected AggregateExecNode");
+    };
+    aggregate.compact_int32_dictionary_group_values = true;
+    let node = PhysicalPlanNode::decode(node.encode_to_vec().as_slice())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let ctx = SessionContext::new();
+    let error = node
+        .try_into_physical_plan(&ctx.task_ctx(), &codec)
+        .expect_err("invalid compact aggregate marker should be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("Invalid compact Int32 dictionary aggregate configuration")
+    );
+    Ok(())
+}
+
+#[test]
 fn roundtrip_aggregate_with_limit() -> Result<()> {
     let field_a = Field::new("a", DataType::Int64, false);
     let field_b = Field::new("b", DataType::Int64, false);

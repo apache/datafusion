@@ -1317,15 +1317,42 @@ impl FileScanConfig {
         self.file_source.table_schema().table_partition_cols()
     }
 
+    fn filter_may_change_row_count(&self) -> bool {
+        self.file_source.filter().is_some()
+            && self.statistics.num_rows != Precision::Exact(0)
+    }
+
+    /// Returns the effective table row count without cloning column statistics.
+    ///
+    /// When filters are pushed down (including pruning predicates and bloom filters),
+    /// the count is inexact because we don't know how many rows will be filtered out.
+    /// An exact zero remains exact.
+    pub fn effective_num_rows(&self) -> Precision<usize> {
+        if self.filter_may_change_row_count() {
+            self.statistics.num_rows.to_inexact()
+        } else {
+            self.statistics.num_rows
+        }
+    }
+
+    /// Returns the exact table row count before source filters, when known.
+    ///
+    /// This is an upper bound on the rows a filtered scan can emit.
+    #[doc(hidden)]
+    pub fn exact_unfiltered_num_rows(&self) -> Option<usize> {
+        match self.statistics.num_rows {
+            Precision::Exact(rows) => Some(rows),
+            Precision::Inexact(_) | Precision::Absent => None,
+        }
+    }
+
     /// Returns the unprojected table statistics, marking them as inexact if filters are present.
     ///
     /// When filters are pushed down (including pruning predicates and bloom filters),
     /// we can't guarantee the statistics are exact because we don't know how many
     /// rows will be filtered out.
     pub fn statistics(&self) -> Statistics {
-        let filter_may_change_row_count = self.file_source.filter().is_some()
-            && self.statistics.num_rows != Precision::Exact(0);
-        if filter_may_change_row_count {
+        if self.filter_may_change_row_count() {
             self.statistics.clone().to_inexact()
         } else {
             self.statistics.clone()
@@ -2946,6 +2973,30 @@ mod tests {
     }
 
     #[test]
+    fn effective_num_rows_without_filter_stays_exact() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "col0",
+            DataType::Int32,
+            false,
+        )]));
+        let statistics =
+            Statistics::new_unknown(schema.as_ref()).with_num_rows(Precision::Exact(100));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("test:///").unwrap(),
+            Arc::new(MockSource::new(TableSchema::from(&schema))),
+        )
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            "test.parquet",
+            1024,
+        )]))
+        .with_statistics(statistics)
+        .build();
+
+        assert_eq!(config.effective_num_rows(), Precision::Exact(100));
+        assert_eq!(config.exact_unfiltered_num_rows(), Some(100));
+    }
+
+    #[test]
     fn test_statistics_with_filter() {
         assert_num_rows_with_filter(Precision::Absent, Precision::Absent);
         assert_num_rows_with_filter(Precision::Exact(100), Precision::Inexact(100));
@@ -2958,6 +3009,10 @@ mod tests {
             input_num_rows: Precision<usize>,
             expected_num_rows: Precision<usize>,
         ) {
+            let expected_exact_unfiltered = match input_num_rows {
+                Precision::Exact(rows) => Some(rows),
+                Precision::Inexact(_) | Precision::Absent => None,
+            };
             let schema = Arc::new(Schema::new(vec![Field::new(
                 "col0",
                 DataType::Int32,
@@ -2980,7 +3035,12 @@ mod tests {
             .with_statistics(stats)
             .build();
 
-            assert_eq!(config.statistics().num_rows, expected_num_rows,);
+            assert_eq!(config.effective_num_rows(), expected_num_rows);
+            assert_eq!(config.statistics().num_rows, expected_num_rows);
+            assert_eq!(
+                config.exact_unfiltered_num_rows(),
+                expected_exact_unfiltered
+            );
         }
     }
 

@@ -5,12 +5,14 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
+use crate::aggregates::group_values::{
+    AccumulatorPhase, new_compact_int32_dictionary_group_values, new_group_values,
+};
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
@@ -39,6 +41,28 @@ impl AggregateHashTable<PartialMarker> {
             batch_size,
             agg.filter_expr().to_vec(),
         )
+    }
+
+    pub(in crate::aggregates) fn install_compact_int32_dictionary_group_values(
+        &mut self,
+        group_schema: SchemaRef,
+    ) -> Result<()> {
+        let AggregateHashTableState::Building(state) = &mut self.state else {
+            return internal_err!(
+                "compact dictionary group values require a building hash table"
+            );
+        };
+        if !state.group_values.is_empty() || !state.batch_group_indices.is_empty() {
+            return internal_err!(
+                "compact dictionary group values can only replace an empty hash table"
+            );
+        }
+
+        let previous_size = state.group_values.size();
+        let replacement = new_compact_int32_dictionary_group_values(group_schema)?;
+        debug_assert_eq!(previous_size, replacement.size());
+        state.group_values = replacement;
+        Ok(())
     }
 
     /// Emits the next batch of aggregated group keys and aggregate states.

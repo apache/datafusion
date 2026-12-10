@@ -270,6 +270,26 @@ impl PartialHashAggregateStream {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn new_with_compact_int32_dictionary_group_values(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        partition: usize,
+        group_schema: SchemaRef,
+    ) -> Result<Self> {
+        let mut stream = Self::new(agg, context, partition)?;
+        let memory_size = {
+            let hash_table = stream.hash_table.as_mut().ok_or_else(|| {
+                internal_datafusion_err!("new partial aggregate stream has no hash table")
+            })?;
+            hash_table.install_compact_int32_dictionary_group_values(group_schema)?;
+            hash_table.memory_size()
+        };
+        stream.reservation.try_resize(memory_size)?;
+        Ok(stream)
+    }
+
     pub(crate) fn into_stream(self) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
 

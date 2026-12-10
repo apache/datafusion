@@ -1049,6 +1049,54 @@ impl AggregateFunctionExpr {
         }
     }
 
+    /// Rebuilds this aggregate expression against `schema` with new argument
+    /// and ordering expressions.
+    ///
+    /// Unlike [`Self::with_new_expressions`], this recalculates the argument,
+    /// return, ordering, and state fields from the supplied schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_new_expressions_and_schema(
+        &self,
+        args: Vec<Arc<dyn PhysicalExpr>>,
+        order_by_exprs: Vec<Arc<dyn PhysicalExpr>>,
+        schema: SchemaRef,
+    ) -> Result<Option<AggregateFunctionExpr>> {
+        if args.len() != self.args.len() || order_by_exprs.len() != self.order_bys.len() {
+            return Ok(None);
+        }
+
+        let order_bys = self
+            .order_bys
+            .iter()
+            .zip(order_by_exprs)
+            .map(|(order_by, expr)| PhysicalSortExpr {
+                expr,
+                options: order_by.options,
+            })
+            .collect();
+        let mut builder = AggregateExprBuilder::new(Arc::new(self.fun.clone()), args)
+            .order_by(order_bys)
+            .schema(schema)
+            .alias(self.name.clone())
+            .output_metadata(self.return_field_metadata())
+            .with_ignore_nulls(self.ignore_nulls)
+            .with_distinct(self.is_distinct)
+            .with_reversed(self.is_reversed);
+        if let Some(human_display) = self.human_display() {
+            builder = builder.human_display(human_display);
+        }
+        if let Some(alias) = self.human_display_alias() {
+            builder = builder.human_display_alias(alias);
+        }
+        builder.build().map(Some)
+    }
+
     /// Rewrites [`AggregateFunctionExpr`], with new expressions given. The argument should be consistent
     /// with the return value of the [`AggregateFunctionExpr::all_expressions`] method.
     /// Returns `Some(Arc<dyn AggregateExpr>)` if re-write is supported, otherwise returns `None`.
@@ -1358,6 +1406,46 @@ mod tests {
         assert_eq!(expr.state_fields()?.len(), 2);
         let err = expr.create_accumulator().unwrap_err();
         assert!(err.message().contains("accumulator with 1 order_bys"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_aggregate_refreshes_schema_dependent_fields() -> Result<()> {
+        let utf8_view_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8View,
+            true,
+        )]));
+        let fun = AggregateUDF::from(DefaultStateUdaf::new(true));
+        let expr = AggregateExprBuilder::new(
+            Arc::new(fun),
+            vec![Arc::new(Column::new("value", 0))],
+        )
+        .schema(Arc::clone(&utf8_view_schema))
+        .alias("default_state_udaf(value)")
+        .build()?;
+
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dictionary_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            dictionary_type.clone(),
+            true,
+        )]));
+        let rebuilt = expr
+            .with_new_expressions_and_schema(
+                vec![Arc::new(Column::new("value", 0))],
+                vec![],
+                dictionary_schema,
+            )?
+            .expect("aggregate expression can be rebuilt");
+
+        assert_eq!(rebuilt.schema.field(0).data_type(), &dictionary_type);
+        assert_eq!(rebuilt.arg_fields[0].data_type(), &dictionary_type);
+        assert_eq!(rebuilt.return_field.data_type(), &dictionary_type);
+        assert_eq!(rebuilt.input_fields[0].data_type(), &dictionary_type);
+        assert_eq!(rebuilt.state_fields()?[0].data_type(), &dictionary_type);
 
         Ok(())
     }

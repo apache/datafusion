@@ -5,12 +5,40 @@
 //! This module provides data structures to represent statistics
 
 use std::fmt::{self, Debug, Display};
+use std::mem::size_of;
 
 use crate::{Result, ScalarValue};
 
 use crate::error::_plan_err;
 use crate::utils::aggregate::precision_add;
 use arrow::datatypes::{DataType, Schema};
+
+/// Minimum ratio between decoded value bytes and encoded column bytes for
+/// dictionary-preserving aggregation.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_VALUE_BYTES_PER_ENCODED_BYTE: usize = 4;
+
+/// Minimum decoded string work required for dictionary-preserving aggregation.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_AGGREGATE_VALUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum number of aggregate input rows per dictionary value.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_AGGREGATION_ROWS_PER_DISTINCT_VALUE: usize = 10_000;
+
+/// Bytes hashed for each `Utf8View` group key.
+#[doc(hidden)]
+pub const UTF8_VIEW_SLOT_BYTES: usize = size_of::<u128>();
+
+/// Minimum decoded string work required for dictionary-preserving filters.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum input rows that can satisfy the filter work threshold. Filtering
+/// replaces each `Utf8View` with a 4-byte dictionary key.
+#[doc(hidden)]
+pub const MIN_DICTIONARY_FILTER_ROWS: usize = MIN_DICTIONARY_FILTER_VALUE_WORK_BYTES
+    .div_ceil(UTF8_VIEW_SLOT_BYTES - size_of::<i32>());
 
 /// Represents a value with a degree of certainty. `Precision` is used to
 /// propagate information the precision of statistical values.
@@ -367,6 +395,111 @@ pub struct Statistics {
     /// It must contains a [`ColumnStatistics`] for each field in the schema of
     /// the table to which the [`Statistics`] refer.
     pub column_statistics: Vec<ColumnStatistics>,
+}
+
+/// Physical statistics for the columns stored in a single data file.
+///
+/// Unlike [`ColumnStatistics`], which describes the values produced by a plan,
+/// this metadata describes how a file stores those values. File formats can
+/// attach it to a [`PartitionedFile`](https://docs.rs/datafusion-datasource/latest/datafusion_datasource/struct.PartitionedFile.html)
+/// so scan-aware optimizers can make conservative format-specific decisions.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicalFileStatistics {
+    /// Exact number of rows described by the file footer.
+    ///
+    /// `None` means the format did not provide a valid count or the count
+    /// could not be represented by `usize`.
+    pub num_rows: Option<usize>,
+    /// Statistics keyed by column index in the file schema.
+    ///
+    /// Only columns requested by the scan are present. Entries are sorted by
+    /// index so wide schemas do not require a dense vector for every file.
+    pub column_statistics: Vec<(usize, PhysicalColumnStatistics)>,
+}
+
+impl PhysicalFileStatistics {
+    /// Returns statistics for `column_index` when they were collected.
+    pub fn column(&self, column_index: usize) -> Option<&PhysicalColumnStatistics> {
+        if let Ok(index) = self
+            .column_statistics
+            .binary_search_by_key(&column_index, |(index, _)| *index)
+        {
+            return Some(&self.column_statistics[index].1);
+        }
+        // Keep this accessor correct for external/internal-test construction
+        // that does not uphold the sorted representation invariant.
+        self.column_statistics
+            .iter()
+            .find_map(|(index, statistics)| {
+                (*index == column_index).then_some(statistics)
+            })
+    }
+
+    /// Returns the collected column indices.
+    pub fn column_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.column_statistics.iter().map(|(index, _)| *index)
+    }
+}
+
+/// Physical statistics for one column stored in a data file.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicalColumnStatistics {
+    /// Conservative upper bound on the number of distinct dictionary values
+    /// across the file.
+    ///
+    /// `None` means at least one data page is not dictionary encoded, or the
+    /// format does not provide enough metadata to prove an upper bound.
+    pub dictionary_distinct_count_upper_bound: Option<usize>,
+    /// Source of [`Self::dictionary_distinct_count_upper_bound`].
+    ///
+    /// `None` means [`Self::dictionary_distinct_count_upper_bound`] is `None`.
+    pub dictionary_distinct_count_source: Option<DictionaryDistinctCountSource>,
+    /// Native value type used by dictionary pages for this column.
+    ///
+    /// `None` means the type cannot be preserved by the dictionary reader.
+    pub native_dictionary_value_type: Option<DataType>,
+    /// Smallest decoded value-byte count per row among non-empty row groups.
+    ///
+    /// The denominator includes null rows, making this a conservative lower
+    /// bound for the average non-null value width.
+    pub min_row_group_value_bytes_per_row: Option<usize>,
+    /// Smallest ratio of decoded value bytes to uncompressed encoded column
+    /// bytes among non-empty row groups.
+    pub min_row_group_value_bytes_per_encoded_byte: Option<usize>,
+}
+
+/// Source used to construct a dictionary distinct-count upper bound.
+///
+/// # Public Only for Internal Use
+///
+/// This is not a public API and is for internal use only; see the
+/// [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictionaryDistinctCountSource {
+    /// Every non-empty row group reported a usable distinct count.
+    Footer,
+    /// Every non-empty row group's dictionary page header was parsed and its
+    /// entry count contributes to the conservative upper bound.
+    DictionaryPage,
+    /// No non-empty row group reported a distinct count, so the bound uses
+    /// non-null or total row counts.
+    RowCountFallback,
+    /// Some non-empty row groups reported a usable distinct count and others
+    /// used a row-count fallback.
+    Mixed,
 }
 
 /// Returns `true` when the statistics prove that the input contains no rows.
@@ -1193,6 +1326,30 @@ mod tests {
     use crate::assert_contains;
     use arrow::datatypes::Field;
     use std::sync::Arc;
+
+    #[test]
+    fn physical_file_statistics_column_handles_sparse_and_unsorted_entries() {
+        let first = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(1),
+            ..Default::default()
+        };
+        let second = PhysicalColumnStatistics {
+            dictionary_distinct_count_upper_bound: Some(2),
+            ..Default::default()
+        };
+        let statistics = PhysicalFileStatistics {
+            num_rows: None,
+            column_statistics: vec![(17, first), (3, second)],
+        };
+
+        assert_eq!(
+            statistics
+                .column(3)
+                .and_then(|column| column.dictionary_distinct_count_upper_bound),
+            Some(2)
+        );
+        assert!(statistics.column(4).is_none());
+    }
 
     #[test]
     fn test_get_value() {

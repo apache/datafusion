@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::fs::{File, create_dir_all};
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow::array::{Array, Int64Array, StringViewArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
+use datafusion_common::{DictionaryDistinctCountSource, PhysicalFileStatistics, Result};
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::{ARROW_SCHEMA_META_KEY, encode_arrow_schema};
+use parquet::basic::{ColumnOrder, Encoding, SortOrder};
+use parquet::data_type::{ByteArray, ByteArrayType};
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+use tempfile::tempdir;
+
+const VALUE: &str = "dictionary-value-dictionary-value";
+const OTHER_VALUE: &str = "second-dictionary-value-second-dictionary-value";
+const GROUP_VALUE: &str = "A";
+const GROUP_OTHER_VALUE: &str = "R";
+const ROWS_PER_ROW_GROUP: usize = 150_000;
+const FILTER_ROWS_PER_ROW_GROUP: usize = 1_398_102;
+const FILE_COUNT: usize = 2;
+const AGGREGATE_FILE_COUNT: usize = FILE_COUNT + 1;
+const QUERY: &str =
+    "SELECT key, COUNT(*) AS count FROM t GROUP BY key ORDER BY key NULLS FIRST";
+// Keep this independent from the optimizer implementation so a policy change
+// must update both the fixture and its asserted eligibility evidence.
+const MIN_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 4;
+const MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST: usize = 8;
+const MIN_AGGREGATE_VALUE_BYTES_FOR_TEST: usize = 8 * 1024 * 1024;
+const MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST: usize = 32 * 1024 * 1024;
+const FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST: usize = 12;
+const UTF8_VIEW_BYTES_PER_ROW_FOR_TEST: usize = 16;
+
+fn write_dictionary_file(
+    path: &Path,
+    rows_per_row_group: usize,
+    row_group_values: [&str; 2],
+    include_null: bool,
+) -> Result<()> {
+    let schema = Arc::new(parse_message_type(
+        "message schema { OPTIONAL BYTE_ARRAY key; }",
+    )?);
+    let arrow_schema = Schema::new(vec![Field::new("key", DataType::Utf8, true)]);
+    let properties = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                ARROW_SCHEMA_META_KEY.to_string(),
+                encode_arrow_schema(&arrow_schema),
+            )]))
+            .build(),
+    );
+    let mut writer = SerializedFileWriter::new(File::create(path)?, schema, properties)?;
+    if rows_per_row_group == 0 {
+        writer.close()?;
+        return Ok(());
+    }
+    for value in row_group_values {
+        let mut row_group = writer.next_row_group()?;
+        let mut column = row_group
+            .next_column()?
+            .expect("test schema contains one column");
+        let value = ByteArray::from(value);
+        let value_count = rows_per_row_group - usize::from(include_null);
+        let values = vec![value.clone(); value_count];
+        let mut definition_levels = vec![1; rows_per_row_group];
+        if include_null {
+            definition_levels[0] = 0;
+        }
+        column
+            .typed::<ByteArrayType>()
+            .write_batch_with_statistics(
+                &values,
+                Some(&definition_levels),
+                None,
+                Some(&value),
+                Some(&value),
+                None,
+            )?;
+        column.close()?;
+        row_group.close()?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+fn scan_details(plan: &Arc<dyn ExecutionPlan>) -> Option<(DataType, usize)> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+    {
+        return Some((
+            config.file_schema().field(0).data_type().clone(),
+            config.file_groups.len(),
+        ));
+    }
+    plan.children().into_iter().find_map(scan_details)
+}
+
+fn scan_has_physical_statistics(plan: &Arc<dyn ExecutionPlan>) -> Option<bool> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+    {
+        return Some(
+            config
+                .file_groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .any(|file| file.extension::<PhysicalFileStatistics>().is_some()),
+        );
+    }
+    plan.children()
+        .into_iter()
+        .find_map(scan_has_physical_statistics)
+}
+
+type DictionaryEvidence = (
+    Option<usize>,
+    Option<usize>,
+    Option<DictionaryDistinctCountSource>,
+);
+
+fn scan_dictionary_evidence(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<Vec<DictionaryEvidence>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+    {
+        return Some(
+            config
+                .file_groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .map(|file| {
+                    let statistics = file.extension::<PhysicalFileStatistics>();
+                    let column = statistics.and_then(|statistics| statistics.column(0));
+                    (
+                        statistics.and_then(|statistics| statistics.num_rows),
+                        column.and_then(|column| {
+                            column.dictionary_distinct_count_upper_bound
+                        }),
+                        column.and_then(|column| column.dictionary_distinct_count_source),
+                    )
+                })
+                .collect(),
+        );
+    }
+    plan.children()
+        .into_iter()
+        .find_map(scan_dictionary_evidence)
+}
+
+async fn register_table(ctx: &SessionContext, path: &Path) -> Result<()> {
+    ctx.register_parquet(
+        "t",
+        path.to_str().expect("temporary path should be UTF-8"),
+        ParquetReadOptions::default()
+            .table_partition_cols(vec![("bucket".to_string(), DataType::Int64)]),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preserves_native_dictionary_for_profitable_group_by() -> Result<()> {
+    let directory = tempdir()?;
+    let table_path = directory.path().join("table");
+    let partition_path = table_path.join("bucket=1");
+    create_dir_all(&partition_path)?;
+    write_dictionary_file(
+        &partition_path.join("part-0.parquet"),
+        0,
+        [GROUP_VALUE, GROUP_OTHER_VALUE],
+        false,
+    )?;
+    let paths = (0..FILE_COUNT)
+        .map(|index| partition_path.join(format!("part-{}.parquet", index + 1)))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        write_dictionary_file(
+            path,
+            ROWS_PER_ROW_GROUP,
+            [GROUP_VALUE, GROUP_OTHER_VALUE],
+            true,
+        )?;
+    }
+
+    // Verify that the generated file carries every independent fact used by
+    // the optimizer. This keeps the test from passing due to a writer-default
+    // change that silently makes the optimization ineligible.
+    for path in &paths {
+        let reader = SerializedFileReader::new(File::open(path)?)?;
+        assert!(
+            reader
+                .metadata()
+                .file_metadata()
+                .schema_descr()
+                .column(0)
+                .logical_type_ref()
+                .is_none()
+        );
+        assert_eq!(reader.metadata().num_row_groups(), 2);
+        assert_eq!(
+            reader.metadata().file_metadata().column_order(0),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)
+        );
+        for (row_group, value) in [GROUP_VALUE, GROUP_OTHER_VALUE].into_iter().enumerate()
+        {
+            let column = reader.metadata().row_group(row_group).column(0);
+            assert!(column.dictionary_page_offset().is_some());
+            assert!(column.page_encoding_stats_mask().is_some_and(|mask| {
+                mask.is_only(Encoding::PLAIN_DICTIONARY)
+                    || mask.is_only(Encoding::RLE_DICTIONARY)
+            }));
+            assert_eq!(
+                column
+                    .statistics()
+                    .and_then(|statistics| statistics.distinct_count_opt()),
+                None
+            );
+            let statistics = column
+                .statistics()
+                .expect("test row group must contain value statistics");
+            assert_eq!(statistics.null_count_opt(), Some(1));
+            assert!(!statistics.is_min_max_deprecated());
+            assert!(statistics.min_is_exact());
+            assert!(statistics.max_is_exact());
+            assert_eq!(statistics.min_bytes_opt(), Some(value.as_bytes()));
+            assert_eq!(statistics.max_bytes_opt(), Some(value.as_bytes()));
+            let decoded_value_bytes = value.len() * (ROWS_PER_ROW_GROUP - 1);
+            assert_eq!(
+                column.unencoded_byte_array_data_bytes(),
+                Some(decoded_value_bytes as i64)
+            );
+            let parquet_uncompressed_bytes = usize::try_from(column.uncompressed_size())
+                .expect("column size should fit usize");
+            assert!(
+                decoded_value_bytes
+                    >= parquet_uncompressed_bytes
+                        * MIN_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST,
+                "test row group must satisfy the optimizer's decoded-to-Parquet byte ratio"
+            );
+        }
+    }
+
+    // The physical column is an unannotated BYTE_ARRAY whose embedded Arrow
+    // schema declares Utf8. The requested dictionary value type must be
+    // honored inside arrow-rs rather than repaired by a cast in the scan.
+    let dictionary_schema = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        true,
+    )]));
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        File::open(&paths[0])?,
+        ArrowReaderOptions::new().with_schema(Arc::clone(&dictionary_schema)),
+    )?
+    .with_batch_size(1024)
+    .build()?;
+    let batch = reader.next().expect("test file contains rows")?;
+    assert_eq!(batch.schema(), dictionary_schema);
+    const {
+        assert!(
+            FILE_COUNT * 2 * ROWS_PER_ROW_GROUP * UTF8_VIEW_BYTES_PER_ROW_FOR_TEST
+                >= MIN_AGGREGATE_VALUE_BYTES_FOR_TEST,
+            "test input must satisfy the aggregate workload threshold"
+        );
+    }
+    let mut baseline_config = SessionConfig::new();
+    baseline_config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = false;
+    baseline_config.options_mut().execution.target_partitions = FILE_COUNT;
+    let runtime = Arc::new(RuntimeEnv::default());
+    let baseline_ctx =
+        SessionContext::new_with_config_rt(baseline_config, Arc::clone(&runtime));
+    register_table(&baseline_ctx, &table_path).await?;
+    let baseline_plan = baseline_ctx
+        .sql(QUERY)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let baseline_schema = baseline_plan.schema();
+    assert_eq!(
+        scan_details(&baseline_plan),
+        Some((DataType::Utf8View, FILE_COUNT))
+    );
+    let baseline_batches = collect(baseline_plan, baseline_ctx.task_ctx()).await?;
+    let statistics_cache = runtime
+        .cache_manager
+        .get_file_statistic_cache()
+        .expect("file statistics cache should be enabled");
+    let cached = statistics_cache.list_entries();
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_none())
+    );
+
+    let mut config = SessionConfig::new();
+    config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = true;
+    config.options_mut().execution.target_partitions = FILE_COUNT;
+    // Reuse the runtime so this request sees the file-statistics cache entry
+    // populated above without physical encoding statistics. Enabling the rule
+    // must backfill those statistics instead of treating the entry as complete.
+    let ctx = SessionContext::new_with_config_rt(config, Arc::clone(&runtime));
+    register_table(&ctx, &table_path).await?;
+
+    // Enabling the optimizer must not backfill physical metadata for scans
+    // that project no Utf8View columns and therefore cannot be rewritten.
+    // This keeps unrelated queries from paying the dictionary cost model's
+    // footer-processing cost.
+    let unrelated_plan = ctx
+        .sql("SELECT SUM(bucket) FROM t")
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(scan_has_physical_statistics(&unrelated_plan), Some(false));
+    collect(unrelated_plan, ctx.task_ctx()).await?;
+    let cached = statistics_cache.list_entries();
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_none())
+    );
+
+    // Data filters that reference the grouping candidate and scan limits make
+    // the dictionary rewrite ineligible, so they must not backfill or attach
+    // its optional metadata.
+    for query in [
+        "SELECT key, COUNT(*) FROM t WHERE key IS NOT NULL GROUP BY key".to_string(),
+        format!("SELECT key FROM t WHERE key = '{GROUP_VALUE}'"),
+        "SELECT key FROM t LIMIT 1".to_string(),
+    ] {
+        let ineligible_plan = ctx.sql(&query).await?.create_physical_plan().await?;
+        assert_eq!(scan_has_physical_statistics(&ineligible_plan), Some(false));
+        assert!(matches!(
+            scan_details(&ineligible_plan),
+            Some((DataType::Utf8View, _))
+        ));
+    }
+    let cached = statistics_cache.list_entries();
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_none())
+    );
+
+    // The preceding scans cached the table's exact row count. This fixture is
+    // below the filter workload threshold, so it must not request or attach
+    // physical encoding metadata that the optimizer cannot use.
+    let equality_filter_plan = ctx
+        .sql(&format!(
+            "SELECT COUNT(*) FROM t WHERE key = '{GROUP_VALUE}'"
+        ))
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(
+        scan_has_physical_statistics(&equality_filter_plan),
+        Some(false)
+    );
+    assert!(matches!(
+        scan_details(&equality_filter_plan),
+        Some((DataType::Utf8View, _))
+    ));
+    let cached = statistics_cache.list_entries();
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_none())
+    );
+
+    let dataframe = ctx.sql(QUERY).await?;
+    let plan = dataframe.create_physical_plan().await?;
+    let evidence = scan_dictionary_evidence(&plan)
+        .expect("scan should expose physical dictionary statistics");
+    assert_eq!(evidence.len(), AGGREGATE_FILE_COUNT);
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(rows, bound, source)| {
+                *rows == Some(0)
+                    && *bound == Some(0)
+                    && *source == Some(DictionaryDistinctCountSource::Footer)
+            })
+            .count(),
+        1,
+        "the exact empty file must be neutral"
+    );
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|(_, _, source)| {
+                *source == Some(DictionaryDistinctCountSource::DictionaryPage)
+            })
+            .count(),
+        FILE_COUNT
+    );
+    let cached = statistics_cache.list_entries();
+    assert_eq!(cached.len(), AGGREGATE_FILE_COUNT);
+    assert!(
+        cached
+            .values()
+            .all(|entry| entry.value.physical_statistics().is_some())
+    );
+    let cached_sources = cached
+        .values()
+        .filter_map(|entry| {
+            entry
+                .value
+                .physical_statistics()
+                .and_then(|statistics| statistics.column(0))
+                .and_then(|column| column.dictionary_distinct_count_source)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cached_sources.len(), AGGREGATE_FILE_COUNT);
+    assert_eq!(
+        cached_sources
+            .iter()
+            .filter(|source| **source == DictionaryDistinctCountSource::Footer)
+            .count(),
+        1
+    );
+    assert_eq!(
+        cached_sources
+            .iter()
+            .filter(|source| **source == DictionaryDistinctCountSource::DictionaryPage)
+            .count(),
+        FILE_COUNT
+    );
+
+    // The dictionary is an internal physical choice. SQL-visible output stays
+    // Utf8View, while the actual Parquet scan preserves the file-native Utf8
+    // dictionary values.
+    assert_eq!(plan.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(plan.schema(), baseline_schema);
+    assert_eq!(
+        scan_details(&plan),
+        Some((
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8),),
+            FILE_COUNT,
+        ))
+    );
+
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(batches, baseline_batches);
+
+    // Rich cache entries are not attached to later scans that did not request
+    // physical statistics.
+    let unrelated_plan = ctx
+        .sql("SELECT SUM(bucket) FROM t")
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(scan_has_physical_statistics(&unrelated_plan), Some(false));
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        3
+    );
+    let key = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .expect("output should retain Utf8View");
+    let count = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT output should be Int64");
+    assert!(key.is_null(0));
+    assert_eq!(count.value(0), (FILE_COUNT * 2) as i64);
+    assert_eq!(key.value(1), GROUP_VALUE);
+    assert_eq!(
+        count.value(1),
+        (FILE_COUNT * (ROWS_PER_ROW_GROUP - 1)) as i64
+    );
+    assert_eq!(key.value(2), GROUP_OTHER_VALUE);
+    assert_eq!(
+        count.value(2),
+        (FILE_COUNT * (ROWS_PER_ROW_GROUP - 1)) as i64
+    );
+
+    // A second plan is built from cached file metadata. The decoded scalar NDV
+    // facts must survive that path without retaining query-local byte ranges.
+    let cached_plan = ctx.sql(QUERY).await?.create_physical_plan().await?;
+    assert!(matches!(
+        scan_details(&cached_plan),
+        Some((DataType::Dictionary(_, _), FILE_COUNT))
+    ));
+
+    // Partition-only filters are removed before the metadata gate and remain
+    // eligible for the dictionary rewrite.
+    let partition_filtered_plan = ctx
+        .sql("SELECT key, COUNT(*) FROM t WHERE bucket = 1 GROUP BY key")
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(
+        scan_has_physical_statistics(&partition_filtered_plan),
+        Some(true)
+    );
+    assert!(matches!(
+        scan_details(&partition_filtered_plan),
+        Some((DataType::Dictionary(_, _), FILE_COUNT))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn preserves_native_dictionary_for_profitable_filter_only() -> Result<()> {
+    let directory = tempdir()?;
+    let table_path = directory.path().join("table");
+    let partition_path = table_path.join("bucket=1");
+    create_dir_all(&partition_path)?;
+    let path = partition_path.join("part-0.parquet");
+    write_dictionary_file(&path, FILTER_ROWS_PER_ROW_GROUP, [VALUE, OTHER_VALUE], true)?;
+
+    let reader = SerializedFileReader::new(File::open(&path)?)?;
+    assert_eq!(reader.metadata().num_row_groups(), 2);
+    for (row_group, value) in [VALUE, OTHER_VALUE].into_iter().enumerate() {
+        let column = reader.metadata().row_group(row_group).column(0);
+        assert!(column.dictionary_page_offset().is_some());
+        assert!(column.page_encoding_stats_mask().is_some_and(|mask| {
+            mask.is_only(Encoding::PLAIN_DICTIONARY)
+                || mask.is_only(Encoding::RLE_DICTIONARY)
+        }));
+        let decoded_value_bytes = value.len() * (FILTER_ROWS_PER_ROW_GROUP - 1);
+        assert_eq!(
+            column.unencoded_byte_array_data_bytes(),
+            Some(decoded_value_bytes as i64)
+        );
+        let parquet_uncompressed_bytes = usize::try_from(column.uncompressed_size())
+            .expect("column size should fit usize");
+        assert!(
+            decoded_value_bytes
+                >= parquet_uncompressed_bytes
+                    * MIN_FILTER_VALUE_BYTES_PER_PARQUET_BYTE_FOR_TEST,
+            "test row group must satisfy the filter decoded-to-Parquet byte ratio"
+        );
+    }
+    let total_rows = FILTER_ROWS_PER_ROW_GROUP * 2;
+    assert!(
+        total_rows * FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST
+            >= MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST
+    );
+    assert!(
+        (total_rows - 2) * FILTER_VALUE_WORK_BYTES_PER_ROW_FOR_TEST
+            < MIN_FILTER_VALUE_WORK_BYTES_FOR_TEST,
+        "fixture should be the smallest equal-row-group input above the filter threshold"
+    );
+
+    let query = format!("SELECT COUNT(*) FROM t WHERE key = '{VALUE}'");
+    let runtime = Arc::new(RuntimeEnv::default());
+    let mut baseline_config = SessionConfig::new();
+    baseline_config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = false;
+    baseline_config.options_mut().execution.target_partitions = 1;
+    let baseline_ctx =
+        SessionContext::new_with_config_rt(baseline_config, Arc::clone(&runtime));
+    register_table(&baseline_ctx, &table_path).await?;
+    let baseline_plan = baseline_ctx
+        .sql(&query)
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(scan_details(&baseline_plan), Some((DataType::Utf8View, 1)));
+    let baseline_schema = baseline_plan.schema();
+    let baseline_batches = collect(baseline_plan, baseline_ctx.task_ctx()).await?;
+
+    let mut config = SessionConfig::new();
+    config
+        .options_mut()
+        .optimizer
+        .enable_dictionary_preservation = true;
+    config.options_mut().execution.target_partitions = 1;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    register_table(&ctx, &table_path).await?;
+    let plan = ctx.sql(&query).await?.create_physical_plan().await?;
+    assert_eq!(plan.schema(), baseline_schema);
+    assert_eq!(
+        scan_details(&plan),
+        Some((
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            1,
+        ))
+    );
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(batches, baseline_batches);
+    assert_eq!(batches.len(), 1);
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT output should be Int64");
+    assert_eq!(count.len(), 1);
+    assert_eq!(count.value(0), (FILTER_ROWS_PER_ROW_GROUP - 1) as i64);
+    Ok(())
+}

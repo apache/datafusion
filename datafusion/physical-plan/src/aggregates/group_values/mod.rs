@@ -16,7 +16,9 @@ mod row;
 pub use row::GroupValuesRows;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
-use multi_group_by::{GroupValuesClustered, GroupValuesColumn};
+use multi_group_by::{
+    CompactInt32DictionaryGroupValues, GroupValuesClustered, GroupValuesColumn,
+};
 
 pub(crate) use single_group_by::primitive::{GroupValuesPrimitive, HashValue};
 
@@ -228,18 +230,122 @@ pub fn new_group_values(
     }
 }
 
+/// Returns whether `schema` has the exact shape supported by the compact
+/// dictionary bootstrap.
+pub(in crate::aggregates) fn supports_compact_int32_dictionary_group_values(
+    schema: &SchemaRef,
+) -> bool {
+    schema.fields().len() == 1
+        && matches!(
+            schema.fields()[0].data_type(),
+            DataType::Dictionary(key, _) if key.as_ref() == &DataType::Int32
+        )
+        && multi_group_by::supported_schema(schema.as_ref())
+}
+
+/// Constructs the compact bootstrap implementation after its exact schema has
+/// been selected by the aggregate hash table.
+#[cold]
+#[inline(never)]
+pub(in crate::aggregates) fn new_compact_int32_dictionary_group_values(
+    schema: SchemaRef,
+) -> Result<Box<dyn GroupValues>> {
+    debug_assert!(supports_compact_int32_dictionary_group_values(&schema));
+    Ok(Box::new(CompactInt32DictionaryGroupValues::try_new(
+        schema,
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        ArrayRef, AsArray, BooleanArray, Int32Array, StringArray, StringViewArray,
+        ArrayRef, AsArray, BooleanArray, DictionaryArray, FixedSizeListArray,
+        Float64Array, Int32Array, StringArray, StringViewArray,
     };
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_expr::{EmitTo, GroupSelection};
 
-    use super::new_group_values;
+    use super::{
+        new_compact_int32_dictionary_group_values, new_group_values,
+        supports_compact_int32_dictionary_group_values,
+    };
     use crate::aggregates::order::GroupClustering;
+
+    #[test]
+    fn compact_dictionary_factory_normalizes_nested_float_values() {
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let value_type = DataType::FixedSizeList(Arc::clone(&item), 2);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(value_type.clone())),
+            false,
+        )]));
+
+        let values: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item,
+            2,
+            Arc::new(Float64Array::from(vec![0.0, 1.0, -0.0, 1.0, 3.0, 2.0])),
+            None,
+        ));
+        assert_eq!(values.data_type(), &value_type);
+        let input: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]),
+            values,
+        ));
+
+        let mut group_values =
+            new_compact_int32_dictionary_group_values(Arc::clone(&schema)).unwrap();
+        let mut groups = vec![];
+        group_values
+            .intern(&[Arc::clone(&input)], &mut groups)
+            .unwrap();
+        assert_eq!(group_values.len(), 2);
+        for chunk in groups.as_chunks::<3>().0 {
+            assert_eq!(chunk[0], chunk[1]);
+            assert_ne!(chunk[0], chunk[2]);
+        }
+
+        let mut lookup_groups = vec![];
+        group_values.lookup(&[input], &mut lookup_groups).unwrap();
+        assert_eq!(lookup_groups, groups);
+
+        let emitted = group_values.emit(EmitTo::All).unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+        assert_eq!(emitted[0].len(), 2);
+        assert!(group_values.is_empty());
+    }
+
+    #[test]
+    fn compact_dictionary_factory_requires_exact_schema() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        assert!(supports_compact_int32_dictionary_group_values(&schema));
+
+        let wrong_key = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        assert!(!supports_compact_int32_dictionary_group_values(&wrong_key));
+
+        let two_columns = Arc::new(Schema::new(vec![
+            Field::new(
+                "group",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("other", DataType::Int32, false),
+        ]));
+        assert!(!supports_compact_int32_dictionary_group_values(
+            &two_columns
+        ));
+    }
 
     #[test]
     fn preserving_values_keep_group_indices_valid() {

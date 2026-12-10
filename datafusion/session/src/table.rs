@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::session::Session;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion_common::stats::Precision;
 use datafusion_common::{Constraints, Statistics, not_impl_err};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 use datafusion_expr::Expr;
@@ -348,12 +349,24 @@ pub trait TableProvider: Any + Debug + Sync + Send {
         ])
     }
 
-    /// Get statistics for this table, if available
-    /// Although not presently used in mainline DataFusion, this allows implementation specific
-    /// behavior for downstream repositories, in conjunction with specialized optimizer rules to
-    /// perform operations such as re-ordering of joins.
+    /// Get table-wide statistics before applying scan filters, if available.
     fn statistics(&self) -> Option<Statistics> {
         None
+    }
+
+    /// Get a table-wide row-count hint captured before scan filters, if available.
+    ///
+    /// This may describe a previously listed snapshot and must only be used to
+    /// skip optional optimizations.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        Precision::Absent
     }
 
     /// Return an [`ExecutionPlan`] to insert data into this table, if
@@ -656,10 +669,11 @@ impl<'a> ScanArgs<'a> {
     /// or from some other metadata source.
     ///
     /// `TableProvider`s read these via [`Self::statistics_requests()`]; anything
-    /// a `TableProvider` cannot answer cheaply it simply ignores. DataFusion's
-    /// own `TableProvider`s ignore this field — it exists so a request can be
-    /// threaded from a custom optimizer rule (which annotates
-    /// `TableScan::statistics_requests`) through to a custom `TableProvider`.
+    /// a `TableProvider` cannot answer cheaply it simply ignores. Built-in
+    /// Parquet scans use query-relevant `DistinctCount` requests for aggregate
+    /// dictionary cardinality and `ByteSize` requests for filter-only cost and
+    /// encoding evidence. Custom optimizer rules and providers can use the
+    /// same path for other statistics.
     pub fn with_statistics_requests(
         mut self,
         statistics_requests: &'a [StatisticsRequest],

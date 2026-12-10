@@ -55,6 +55,7 @@ pub mod push_down_filter;
 pub mod push_down_limit;
 pub mod replace_distinct_aggregate;
 pub mod replace_filter_top1;
+pub mod request_dictionary_statistics;
 pub mod rewrite_set_comparison;
 pub mod scalar_subquery_to_join;
 pub mod simplify_expressions;

@@ -9,9 +9,11 @@ mod bytes;
 pub mod bytes_view;
 mod clustered;
 mod dictionary;
+mod dictionary_bootstrap;
 mod fixed_size_binary;
 mod list;
 pub(super) use clustered::GroupValuesClustered;
+pub(super) use dictionary_bootstrap::CompactInt32DictionaryGroupValues;
 pub mod primitive;
 pub mod row_backed;
 

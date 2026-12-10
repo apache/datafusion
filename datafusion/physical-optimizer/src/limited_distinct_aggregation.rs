@@ -79,7 +79,7 @@ impl LimitedDistinctAggregation {
     }
 
     /// Rewrite a limit and its immediately adjacent final/partial aggregate pair.
-    fn transform_limit(
+    pub(crate) fn transform_limit(
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
         // Step 1: Identify the plan shape,

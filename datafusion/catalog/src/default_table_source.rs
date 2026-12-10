@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::TableProvider;
 
 use arrow::datatypes::SchemaRef;
+use datafusion_common::stats::Precision;
 use datafusion_common::{Constraints, internal_err};
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableSource, TableType};
 
@@ -46,6 +47,10 @@ impl TableSource for DefaultTableSource {
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         self.table_provider.table_type()
+    }
+
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        self.table_provider.unfiltered_num_rows()
     }
 
     /// Tests whether the table provider can make use of any or all filter expressions
@@ -89,9 +94,10 @@ pub fn source_as_provider(
 }
 
 #[test]
-fn preserves_table_type() {
+fn preserves_table_type_and_row_count() {
+    use arrow::datatypes::Schema;
     use async_trait::async_trait;
-    use datafusion_common::DataFusionError;
+    use datafusion_common::{DataFusionError, stats::Precision};
 
     #[derive(Debug)]
     struct TestTempTable;
@@ -103,7 +109,11 @@ fn preserves_table_type() {
         }
 
         fn schema(&self) -> SchemaRef {
-            unimplemented!()
+            Arc::new(Schema::empty())
+        }
+
+        fn unfiltered_num_rows(&self) -> Precision<usize> {
+            Precision::Exact(7)
         }
 
         async fn scan(
@@ -120,4 +130,5 @@ fn preserves_table_type() {
 
     let table_source = DefaultTableSource::new(Arc::new(TestTempTable));
     assert_eq!(table_source.table_type(), TableType::Temporary);
+    assert_eq!(table_source.unfiltered_num_rows(), Precision::Exact(7));
 }

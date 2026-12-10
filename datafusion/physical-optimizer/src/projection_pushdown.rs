@@ -95,7 +95,7 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
 /// Tries to push down parts of the filter.
 ///
 /// See [JoinFilterRewriter] for details.
-fn try_push_down_join_filter(
+pub(crate) fn try_push_down_join_filter(
     original_plan: Arc<dyn ExecutionPlan>,
     join: &NestedLoopJoinExec,
     alias_generator: &AliasGenerator,
@@ -515,7 +515,7 @@ fn leaf_column_name(index: usize) -> String {
 /// and stops that projection descending past it, so a `MoveTowardsLeafNodes`
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
-fn try_split_leaf_projection(
+pub(crate) fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {

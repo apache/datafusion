@@ -1551,6 +1551,8 @@ message AggregateExecNode {
   PhysicalExprNode dynamic_filter = 13;
   // Output schema preserved by physical optimizer rewrites.
   datafusion_common.Schema schema = 14;
+  // Use compact storage for one rewritten Int32 dictionary grouping key.
+  bool compact_int32_dictionary_group_values = 15;
 }
 
 message GlobalLimitExecNode {

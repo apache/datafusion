@@ -7,6 +7,7 @@
 use crate::{Expr, LogicalPlan};
 
 use arrow::datatypes::SchemaRef;
+use datafusion_common::stats::Precision;
 use datafusion_common::{Constraints, Result};
 
 use std::{any::Any, borrow::Cow};
@@ -90,6 +91,21 @@ pub trait TableSource: Any + Sync + Send {
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         TableType::Base
+    }
+
+    /// Get a table-wide row-count hint captured before scan filters, if available.
+    ///
+    /// This may describe a previously listed snapshot and must only be used to
+    /// skip optional optimizations.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn unfiltered_num_rows(&self) -> Precision<usize> {
+        Precision::Absent
     }
 
     /// Tests whether the table provider can make use of any or all filter expressions

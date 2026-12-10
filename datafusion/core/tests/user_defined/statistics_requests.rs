@@ -6,10 +6,9 @@
 //! `TableScan` with `StatisticsRequest`s and have them reach a *custom*
 //! `TableProvider`'s `scan_with_args`.
 //!
-//! DataFusion ships no rule that populates `TableScan::statistics_requests`
-//! and no provider that consumes `ScanArgs::statistics_requests`. This test
-//! plays both roles, demonstrating that the request-side hooks are
-//! sufficient to build the whole feature outside of DataFusion.
+//! DataFusion has a narrow built-in distinct-count use for dictionary-preserving
+//! Parquet scans. This test plays both custom roles and demonstrates that other
+//! request variants can still be implemented outside DataFusion.
 
 use std::sync::{Arc, Mutex};
 

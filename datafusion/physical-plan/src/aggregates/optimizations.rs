@@ -12,6 +12,7 @@ use arrow_schema::FieldRef;
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::physical_exprs_equal;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use itertools::Itertools;
@@ -22,12 +23,92 @@ use super::{
     AggregateExec, AggregateKind, AggregateMode, GroupClusteringMode,
     aggregate_expressions,
 };
+use crate::aggregates::group_values::supports_compact_int32_dictionary_group_values;
 use crate::execution_plan::EmissionType;
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::{ExecutionPlan, ExecutionPlanProperties};
 
 // Hooks are grouped by the optimizer rules that use them.
 impl AggregateExec {
+    // ========================================================================
+    // DictionaryPreservation
+    // ========================================================================
+    /// Try to use compact group storage for one Int32 dictionary grouping key.
+    ///
+    /// The dictionary-preservation optimizer calls this only after rewriting the
+    /// complete scan-to-aggregate path. Keeping the choice in `AggregateKind`
+    /// means unrelated aggregates pay no shape-inspection cost during execution.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_optimize_compact_int32_dictionary_group_values(
+        mut self,
+    ) -> Result<Transformed<Self>> {
+        if self.mode != AggregateMode::Partial
+            || self.group_clustering_mode != GroupClusteringMode::None
+        {
+            return Ok(Transformed::no(self));
+        }
+
+        let (group_by, aggr_expr, filter_expr) = match &self.kind {
+            AggregateKind::General {
+                group_by,
+                aggr_expr,
+                filter_expr,
+            } => (
+                Arc::clone(group_by),
+                Arc::clone(aggr_expr),
+                Arc::clone(filter_expr),
+            ),
+            _ => return Ok(Transformed::no(self)),
+        };
+        if !group_by.is_single() || group_by.num_group_exprs() != 1 {
+            return Ok(Transformed::no(self));
+        }
+
+        let Some(column) = group_by.expr()[0].0.downcast_ref::<Column>() else {
+            return Ok(Transformed::no(self));
+        };
+        let input_schema = self.input.schema();
+        let Some(field) = input_schema.fields().get(column.index()) else {
+            return Ok(Transformed::no(self));
+        };
+        if !matches!(
+            field.data_type(),
+            DataType::Dictionary(key, _) if key.as_ref() == &DataType::Int32
+        ) {
+            return Ok(Transformed::no(self));
+        }
+
+        let group_schema = group_by.group_schema(&input_schema)?;
+        if !supports_compact_int32_dictionary_group_values(&group_schema) {
+            return Ok(Transformed::no(self));
+        }
+
+        self.kind = AggregateKind::CompactInt32Dictionary {
+            group_by,
+            aggr_expr,
+            filter_expr,
+        };
+        Ok(Transformed::yes(self))
+    }
+
+    /// Whether compact Int32 dictionary group storage has been selected.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn uses_compact_int32_dictionary_group_values(&self) -> bool {
+        matches!(&self.kind, AggregateKind::CompactInt32Dictionary { .. })
+    }
+
     // ========================================================================
     // LimitedDistinctAggregation
     // ========================================================================
@@ -306,9 +387,11 @@ impl AggregateExec {
         // The following logic recognizes all possible patterns produced by `LimitedDistinctAggregation`
         // See its comment for details.
         combined.kind = match (&final_agg.kind, &partial.kind) {
-            (AggregateKind::General { .. }, AggregateKind::General { .. }) => {
-                combined.kind
-            }
+            (
+                AggregateKind::General { .. },
+                AggregateKind::General { .. }
+                | AggregateKind::CompactInt32Dictionary { .. },
+            ) => combined.kind,
             (
                 AggregateKind::DistinctLimit { limit, .. },
                 AggregateKind::DistinctLimit {
@@ -346,7 +429,10 @@ impl AggregateExec {
         let aggr_expr = aggr_expr.into();
         let mut new = self.clone();
         match &mut new.kind {
-            AggregateKind::General { aggr_expr: old, .. } => *old = aggr_expr,
+            AggregateKind::General { aggr_expr: old, .. }
+            | AggregateKind::CompactInt32Dictionary { aggr_expr: old, .. } => {
+                *old = aggr_expr
+            }
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. }
                 if aggr_expr.is_empty() => {}
             // Ordering optimization can revisit an existing TopK with the
