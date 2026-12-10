@@ -1586,14 +1586,11 @@ for file_id in range(n_files):
 }
 
 # Runs the sort pushdown Inexact benchmark (tests RG reorder by statistics).
-# Enables pushdown_filters so TopK's dynamic filter is pushed to the parquet
-# reader for late materialization (only needed for Inexact path).
+# The suite's inexact load file enables pushdown_filters, so TopK's dynamic
+# filter is pushed to the Parquet reader for late materialization.
 run_sort_pushdown_inexact() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, --sorted DESC)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact sort_pushdown --subgroup inexact --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown Inexact benchmark WITHOUT declared ordering.
