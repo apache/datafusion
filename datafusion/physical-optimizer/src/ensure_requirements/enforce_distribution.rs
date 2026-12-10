@@ -1695,8 +1695,11 @@ fn enforce_distribution_relationships(
                 (Arc::clone(&orig.plan), orig)
             };
 
-            let repartition =
-                RepartitionExec::try_new(input, partitioning)?.with_preserve_order();
+            let repartition = order_preserving_repartition(
+                input,
+                partitioning,
+                children[child_idx].required_input_ordering.as_ref(),
+            )?;
             let plan = Arc::new(repartition) as _;
             children[child_idx].context =
                 DistributionContext::new(plan, true, vec![original_child]);
