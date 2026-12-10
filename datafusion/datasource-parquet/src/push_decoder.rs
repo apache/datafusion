@@ -35,7 +35,8 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
+    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelection,
+    RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
@@ -43,15 +44,17 @@ use parquet::arrow::push_decoder::{
 };
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::pruning::ParquetPruningPredicate;
+use crate::pruning::parquet_predicate_builder;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
-use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
+use crate::metadata::missing_null_counts_are_zero;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
@@ -109,6 +112,11 @@ pub(crate) struct RgPlanEntry {
     ///
     /// [`ParquetFileMetrics`]: crate::ParquetFileMetrics
     pub(crate) bytes: u64,
+    /// The row-group-local selection the decoder was built with for this RG.
+    /// A runtime-pruning rebuild passes it back, because the decoder does not
+    /// expose the selections of the row groups it has not started. `None`
+    /// when the scan has no runtime pruner, because nothing reads it then.
+    pub(crate) selection: Option<RowSelection>,
 }
 
 /// The initial per-file decoder state the opener builds and hands off to the
@@ -121,9 +129,9 @@ pub(crate) struct InitialDecoderState {
     pub(crate) decoder: ParquetPushDecoder,
     /// The per-row-group plan, in the physical scan order the decoder reads.
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    /// Whether a row selection is live for this scan. Runtime row-group
-    /// pruning is disabled when it is (see the opener for why).
-    pub(crate) has_row_selection: bool,
+    /// Whether the scan builds a runtime row-group pruner. When it does not,
+    /// the `rg_plan` entries hold no selections.
+    pub(crate) pruner_eligible: bool,
     /// Whether the freshly built decoder carries a real (non-empty)
     /// [`RowFilter`]. `false` when the first row group is fully matched and
     /// the filter was suppressed at open time.
@@ -140,7 +148,7 @@ pub(crate) struct InitialDecoderState {
 /// the row-group level: subscribes once to every still-incomplete dynamic
 /// filter inside the predicate via
 /// [`DynamicFilterTracker`](datafusion_physical_expr::expressions::DynamicFilterTracker)
-/// and only rebuilds the [`PruningPredicate`] when one of those
+/// and only rebuilds the [`ParquetPruningPredicate`] when one of those
 /// subscriptions reports an update, then evaluates the cached predicate
 /// against the statistics of the requested row groups.
 pub(crate) struct RowGroupPruner {
@@ -158,7 +166,7 @@ pub(crate) struct RowGroupPruner {
     /// Cached pruning predicate. `None` means we couldn't build one for the
     /// current generation (e.g. the predicate has no analyzable bounds);
     /// in that case we conservatively don't prune.
-    pruning_predicate: Option<Arc<PruningPredicate>>,
+    pruning_predicate: Option<Arc<ParquetPruningPredicate>>,
     /// Metric for `build_pruning_predicate` failures (predicate creation).
     predicate_creation_errors: Count,
     /// Metric for `PruningPredicate::prune` failures (evaluating an
@@ -214,12 +222,15 @@ impl RowGroupPruner {
             .tracking
             .watcher()
             .is_some_and(|tracker| tracker.changed());
+        let file_metadata = self.parquet_metadata.file_metadata();
         if self.needs_initial_build || dynamic_changed {
-            self.pruning_predicate = PruningPredicateBuilder::new()
-                .with_file_schema(Arc::clone(&self.arrow_schema))
-                .with_error_counter(&self.predicate_creation_errors)
-                .with_max_in_list_size(self.max_in_list_size)
-                .build(Arc::clone(&self.predicate));
+            self.pruning_predicate = parquet_predicate_builder(
+                &self.arrow_schema,
+                file_metadata.schema_descr(),
+            )
+            .with_error_counter(&self.predicate_creation_errors)
+            .with_max_in_list_size(self.max_in_list_size)
+            .build(Arc::clone(&self.predicate));
             self.needs_initial_build = false;
         }
 
@@ -232,14 +243,13 @@ impl RowGroupPruner {
             .map(|&i| self.parquet_metadata.row_group(i))
             .collect::<Vec<_>>();
         let stats = RowGroupPruningStatistics {
-            parquet_schema: self.parquet_metadata.file_metadata().schema_descr(),
-            column_orders: self
-                .parquet_metadata
-                .file_metadata()
-                .column_orders()
-                .map(Vec::as_slice),
+            parquet_schema: file_metadata.schema_descr(),
+            column_orders: file_metadata.column_orders().map(Vec::as_slice),
             row_group_metadatas,
             arrow_schema: self.arrow_schema.as_ref(),
+            missing_null_counts_as_zero: missing_null_counts_are_zero(
+                self.parquet_metadata.file_metadata(),
+            ),
         };
 
         match pp.prune(&stats) {
@@ -690,13 +700,14 @@ impl PushDecoderStreamState {
         let decoder = self.decoder.take().expect("decoder present");
         let mut builder = decoder.into_builder().map_err(DataFusionError::from)?;
         // Filter-only rebuilds preserve the decoder's remaining selections.
-        // Runtime pruning is disabled for scans with selections, so pruned
-        // plans can be rebuilt from row-group indexes alone.
+        // A pruning rebuild replaces the row-group list, so it passes each
+        // survivor's selection back. Rebuilds happen only at a row-group
+        // boundary, so no survivor has started and each selection is intact.
         if pruned_count > 0 {
             let selections = self
                 .rg_plan
                 .iter()
-                .map(|e| RowGroupSelection::new(e.rg_index, None))
+                .map(|e| RowGroupSelection::new(e.rg_index, e.selection.clone()))
                 .collect();
             builder = builder.with_row_group_selections(selections);
         }
@@ -1036,6 +1047,7 @@ mod tests {
                 rg_index,
                 fully_matched: false,
                 bytes: 100 * (rg_index as u64 + 1),
+                selection: None,
             })
             .collect()
     }
