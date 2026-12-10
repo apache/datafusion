@@ -20,7 +20,7 @@ use crate::type_coercion::functions::value_fields_with_higher_order_udf;
 use crate::{AggregateUDF, LambdaParametersProgress, ValueOrLambda, Volatility};
 use crate::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
 
-use arrow::datatypes::{DataType, Field, FieldRef, Metadata};
+use arrow::datatypes::{DataType, FieldRef, Metadata};
 use datafusion_common::cse::{HashNode, NormalizeEq, Normalizeable};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::metadata::format_type_and_metadata;
@@ -577,9 +577,9 @@ impl<'a> TreeNodeContainer<'a, Self> for Expr {
     }
 }
 
-/// The metadata used in [`Field::metadata`].
+/// The metadata used in [`Field::metadata`](arrow::datatypes::Field::metadata).
 ///
-/// This represents the metadata associated with an Arrow [`Field`]. The metadata consists of key-value pairs.
+/// This represents the metadata associated with an Arrow [`Field`](arrow::datatypes::Field). The metadata consists of key-value pairs.
 ///
 /// # Common Use Cases
 ///
@@ -1441,15 +1441,6 @@ pub struct Placeholder {
 }
 
 impl Placeholder {
-    /// Create a new Placeholder expression
-    #[deprecated(since = "51.0.0", note = "Use new_with_field instead")]
-    pub fn new(id: String, data_type: Option<DataType>) -> Self {
-        Self {
-            id,
-            field: data_type.map(|dt| Arc::new(Field::new("", dt, true))),
-        }
-    }
-
     /// Create a new Placeholder expression from a Field
     pub fn new_with_field(id: String, field: Option<FieldRef>) -> Self {
         Self { id, field }
