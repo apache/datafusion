@@ -8,7 +8,7 @@
 #   POOL      datafusion.runtime.memory_pool, from EXTERNAL_AGGR_POOL
 #
 # The load script builds `lineitem` in memory before init/settings.sql sets the
-# memory limit, so building the data never runs under the limit. init pins
+# memory limit, so building the data never runs under the limit. load and init pin
 # target_partitions = 4, as the binary did, so the per-partition limit does not
 # depend on the core count.
 
@@ -19,13 +19,13 @@ init sql_benchmarks/external_aggr/init/settings.sql
 name Q${QPAD}
 group external_aggr
 
-# Guard against silent config no-ops: the query must run under the chosen pool
-# and limit.
+# Guard against silent config no-ops: the query must run under the chosen pool.
+# The memory limit is not checked here, because SHOW rounds it down to whole
+# units (1024M shows as 1G). An invalid limit makes the SET fail instead.
 assert II
-SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.execution.target_partitions', 'datafusion.runtime.memory_limit', 'datafusion.runtime.memory_pool') ORDER BY name;
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.execution.target_partitions', 'datafusion.runtime.memory_pool') ORDER BY name;
 ----
 datafusion.execution.target_partitions|4
-datafusion.runtime.memory_limit|${LIMIT}
 datafusion.runtime.memory_pool|${POOL}
 
 assert I
