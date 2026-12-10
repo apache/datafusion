@@ -28,7 +28,9 @@ use crate::statistics_expr::ParquetStatisticsResolver;
 use crate::{
     Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
     ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
-    schema_coercion::apply_file_schema_type_coercions_with_rle,
+    schema_coercion::{
+        apply_file_schema_type_coercions_with_rle, binary_to_string_coerced_fields,
+    },
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
@@ -453,6 +455,10 @@ struct PreparedParquetOpen {
     batch_size: usize,
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
+    /// Top-level field names coerced from binary to a string type. Decoded
+    /// batches validate UTF-8 for these columns because parquet-rs skips
+    /// validation without a `UTF8` annotation (#25509).
+    utf8_validate_fields: Arc<[String]>,
     output_schema: SchemaRef,
     projection: ProjectionExprs,
     predicate: Option<Arc<dyn PhysicalExpr>>,
@@ -985,6 +991,7 @@ impl ParquetMorselizer {
             batch_size: self.batch_size,
             logical_file_schema: Arc::clone(&logical_file_schema),
             physical_file_schema: logical_file_schema,
+            utf8_validate_fields: Arc::from([]),
             output_schema,
             projection,
             predicate,
@@ -1117,7 +1124,8 @@ impl MetadataLoadedParquetOpen {
         //   parquet reader will actually produce for the file's columns. Any
         //   virtual columns (see [`crate::TableSchema::virtual_columns`]) are
         //   produced separately by the reader and are not part of this schema.
-        let mut physical_file_schema = Arc::clone(reader_metadata.schema());
+        let original_physical_schema = Arc::clone(reader_metadata.schema());
+        let mut physical_file_schema = Arc::clone(&original_physical_schema);
 
         // The schema loaded from the file may not be the same as the
         // desired schema (for example if we want to instruct the parquet
@@ -1128,6 +1136,11 @@ impl MetadataLoadedParquetOpen {
             &physical_file_schema,
             prepared.enable_rle_to_dictionary,
         ) {
+            // Track binary→string coercions so decoded batches can validate
+            // UTF-8. parquet-rs skips validation without a UTF8 annotation.
+            prepared.utf8_validate_fields = Arc::from(
+                binary_to_string_coerced_fields(&original_physical_schema, &merged),
+            );
             physical_file_schema = Arc::new(merged);
             options = options.with_schema(Arc::clone(&physical_file_schema));
             metadata_dirty = true;
@@ -1911,6 +1924,7 @@ impl RowGroupsPrunedParquetOpen {
             rg_plan,
             reader: prepared.async_file_reader,
             decoder_projection,
+            utf8_validate_fields: Arc::clone(&prepared.utf8_validate_fields),
             arrow_reader_metrics,
             predicate_cache_inner_records,
             predicate_cache_records,

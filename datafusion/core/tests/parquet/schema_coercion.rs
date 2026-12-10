@@ -132,6 +132,90 @@ async fn multi_parquet_coercion_projection() {
     ");
 }
 
+/// Regression test for #25509: reading a Parquet Binary column as a string
+/// (`binary_as_string`) must reject invalid UTF-8 with an error instead of
+/// handing an invalid string array to the rest of the plan (which previously
+/// could SIGSEGV).
+#[tokio::test]
+async fn binary_as_string_rejects_invalid_utf8() {
+    use arrow::array::BinaryArray;
+    use datafusion_common::config::TableParquetOptions;
+
+    let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values([b"\xff".as_slice()]));
+    let batch = RecordBatch::try_from_iter([("b", binary)]).unwrap();
+    let (meta, _files) = store_parquet(vec![batch]).unwrap();
+    let file_group = meta.into_iter().map(Into::into).collect();
+
+    // Table schema forces Binary → Utf8View (default view types) the same way
+    // `binary_as_string` does when inferring schema.
+    let file_schema = Arc::new(Schema::new(vec![Field::new(
+        "b",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut options = TableParquetOptions::default();
+    options.global.binary_as_string = true;
+    options.global.schema_force_view_types = true;
+    let source = Arc::new(
+        ParquetSource::new(file_schema).with_table_parquet_options(options),
+    );
+    let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_group(file_group)
+        .build();
+    let parquet_exec = DataSourceExec::from_data_source(conf);
+
+    let session_ctx = SessionContext::new();
+    let err = collect(parquet_exec, session_ctx.task_ctx())
+        .await
+        .expect_err("invalid UTF-8 must not succeed");
+    let msg = err.to_string();
+    assert!(
+        msg.to_lowercase().contains("utf-8") || msg.to_lowercase().contains("utf8"),
+        "expected a UTF-8 validation error, got: {msg}"
+    );
+}
+
+/// Valid UTF-8 stored in a Binary column still reads successfully with
+/// `binary_as_string`.
+#[tokio::test]
+async fn binary_as_string_accepts_valid_utf8() {
+    use arrow::array::BinaryArray;
+    use datafusion_common::config::TableParquetOptions;
+
+    let binary: ArrayRef =
+        Arc::new(BinaryArray::from_iter_values([b"hello".as_slice(), b"world"]));
+    let batch = RecordBatch::try_from_iter([("b", binary)]).unwrap();
+    let (meta, _files) = store_parquet(vec![batch]).unwrap();
+    let file_group = meta.into_iter().map(Into::into).collect();
+
+    let file_schema = Arc::new(Schema::new(vec![Field::new(
+        "b",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut options = TableParquetOptions::default();
+    options.global.binary_as_string = true;
+    options.global.schema_force_view_types = true;
+    let source = Arc::new(
+        ParquetSource::new(file_schema).with_table_parquet_options(options),
+    );
+    let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_group(file_group)
+        .build();
+    let parquet_exec = DataSourceExec::from_data_source(conf);
+
+    let session_ctx = SessionContext::new();
+    let read = collect(parquet_exec, session_ctx.task_ctx()).await.unwrap();
+    assert_snapshot!(batches_to_sort_string(&read), @r"
+    +-------+
+    | b     |
+    +-------+
+    | hello |
+    | world |
+    +-------+
+    ");
+}
+
 /// Writes `batches` to a temporary parquet file
 pub fn store_parquet(
     batches: Vec<RecordBatch>,

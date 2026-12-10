@@ -15,15 +15,18 @@
 //! Coercing a binary file column to a string type makes the Parquet reader
 //! build the string array itself. It only validates UTF-8 for columns carrying
 //! the `UTF8` logical annotation, which such a column by definition does not,
-//! so invalid bytes surface as an invalid string array rather than an error.
-//! This coercion therefore only applies to top-level fields, where it is
-//! long-standing behaviour. Nested binary fields (struct fields, list elements
-//! and map keys and values) are never read as strings: they keep going through
-//! the validating cast instead. The view coercions still apply at every level.
+//! so invalid bytes would otherwise surface as an invalid string array rather
+//! than an error (apache/arrow-rs#11140). DataFusion therefore validates UTF-8
+//! for those coerced top-level columns after decode (see
+//! [`validate_coerced_string_utf8`]). Nested binary fields (struct fields, list
+//! elements and map keys and values) are never read as strings: they keep going
+//! through the validating cast instead. The view coercions still apply at every
+//! level.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::array::Array;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
 use parquet::basic::Type;
 use parquet::schema::types::SchemaDescriptor;
@@ -151,8 +154,8 @@ fn coerce_fields(
 ///
 /// `binary_to_string` allows binary file types to be read as string types.
 /// Parquet only validates UTF-8 when the column carries the `UTF8` logical
-/// annotation, which a binary column by definition does not, so such a
-/// conversion hands back an unvalidated string array; see the module docs.
+/// annotation, which a binary column by definition does not, so DataFusion
+/// validates those coerced columns after decode; see the module docs.
 ///
 /// Returns the new type for the file field, or `None` if no transformation
 /// is needed (including when the two types are unrelated).
@@ -693,6 +696,85 @@ pub fn transform_schema_to_view(schema: &Schema) -> Schema {
         })
         .collect();
     Schema::new_with_metadata(transformed_fields, schema.metadata.clone())
+}
+
+/// Returns `true` when `dt` is a binary (byte) Arrow type.
+fn is_binary_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    ) || matches!(
+        dt,
+        DataType::Dictionary(_, value) if is_binary_type(value)
+    )
+}
+
+/// Returns `true` when `dt` is a UTF-8 string Arrow type.
+fn is_string_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) || matches!(
+        dt,
+        DataType::Dictionary(_, value) if is_string_type(value)
+    )
+}
+
+/// Names of top-level fields that were coerced from a binary type to a string
+/// type when aligning the file schema with the table schema.
+///
+/// Parquet only validates UTF-8 for columns annotated as `UTF8`. A plain
+/// `BYTE_ARRAY` column coerced to `Utf8` / `Utf8View` therefore yields an
+/// unvalidated string array; callers must validate those columns after decode
+/// (see #25509 / apache/arrow-rs#11140). Nested binary fields are never
+/// coerced to strings by [`apply_file_schema_type_coercions`], so only
+/// top-level names are returned.
+pub fn binary_to_string_coerced_fields(
+    file_schema: &Schema,
+    coerced_schema: &Schema,
+) -> Vec<String> {
+    coerced_schema
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            let file_field = file_schema.field_with_name(field.name()).ok()?;
+            if is_binary_type(file_field.data_type()) && is_string_type(field.data_type())
+            {
+                Some(field.name().clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Validate that the named columns in `batch` contain valid UTF-8.
+///
+/// Columns missing from the batch (for example after projection) are skipped.
+/// On failure returns the underlying Arrow invalid-UTF-8 error so callers get
+/// the same message as an explicit cast to string.
+pub fn validate_coerced_string_utf8(
+    batch: &arrow::array::RecordBatch,
+    field_names: &[String],
+) -> datafusion_common::Result<()> {
+    use datafusion_common::DataFusionError;
+
+    for name in field_names {
+        let Some(column) = batch.column_by_name(name) else {
+            continue;
+        };
+        // `validate_values` checks Utf8 / LargeUtf8 / Utf8View (and nested
+        // dictionary value arrays via `validate_full`).
+        column.to_data().validate_full().map_err(|e| {
+            DataFusionError::ArrowError(
+                Box::new(e),
+                Some(format!(
+                    "Invalid UTF-8 in column '{name}' when reading binary Parquet data as a string"
+                )),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Transform a schema so that any binary types are strings.
@@ -2253,5 +2335,53 @@ mod tests {
         );
         // Plain Binary is converted as before
         assert_eq!(result.field(4).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn binary_to_string_coerced_fields_detects_top_level_only() {
+        let file = Schema::new(vec![
+            Field::new("bin", DataType::Binary, true),
+            Field::new("ok", DataType::Utf8, true),
+            Field::new("view", DataType::BinaryView, true),
+        ]);
+        let coerced = Schema::new(vec![
+            Field::new("bin", DataType::Utf8, true),
+            Field::new("ok", DataType::Utf8, true),
+            Field::new("view", DataType::Utf8View, true),
+        ]);
+        let names = binary_to_string_coerced_fields(&file, &coerced);
+        assert_eq!(names, vec!["bin".to_string(), "view".to_string()]);
+    }
+
+    #[test]
+    fn validate_coerced_string_utf8_rejects_invalid_bytes() {
+        use arrow::array::{ArrayDataBuilder, BinaryArray, RecordBatch, StringArray};
+
+        // Build an invalid Utf8 array the way a non-validating reader might.
+        let binary = BinaryArray::from_iter_values([b"\xff".as_slice()]);
+        let binary_data = binary.to_data();
+        // SAFETY: intentionally constructing an invalid Utf8 array to assert
+        // that validation rejects it.
+        let data = unsafe {
+            ArrayDataBuilder::new(DataType::Utf8)
+                .len(1)
+                .add_buffer(binary_data.buffers()[0].clone())
+                .add_buffer(binary_data.buffers()[1].clone())
+                .build_unchecked()
+        };
+        let invalid = arrow::array::make_array(data);
+        let batch = RecordBatch::try_from_iter([("b", invalid)]).unwrap();
+
+        let err = validate_coerced_string_utf8(&batch, &["b".to_string()]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Invalid UTF-8") || msg.contains("invalid utf-8"),
+            "unexpected error: {msg}"
+        );
+
+        // Valid UTF-8 passes.
+        let ok = Arc::new(StringArray::from(vec!["ok"])) as arrow::array::ArrayRef;
+        let batch = RecordBatch::try_from_iter([("b", ok)]).unwrap();
+        validate_coerced_string_utf8(&batch, &["b".to_string()]).unwrap();
     }
 }

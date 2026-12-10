@@ -286,6 +286,9 @@ pub(crate) struct PushDecoderStreamState {
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
+    /// Top-level columns coerced from binary to string that need a post-decode
+    /// UTF-8 check (parquet-rs does not validate without a UTF8 annotation).
+    pub(crate) utf8_validate_fields: Arc<[String]>,
     pub(crate) arrow_reader_metrics: ArrowReaderMetrics,
     pub(crate) predicate_cache_inner_records: Gauge,
     pub(crate) predicate_cache_records: Gauge,
@@ -746,7 +749,14 @@ impl PushDecoderStreamState {
     }
 
     fn project_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        self.decoder_projection.map(batch)
+        let batch = self.decoder_projection.map(batch)?;
+        if !self.utf8_validate_fields.is_empty() {
+            crate::schema_coercion::validate_coerced_string_utf8(
+                &batch,
+                &self.utf8_validate_fields,
+            )?;
+        }
+        Ok(batch)
     }
 }
 
