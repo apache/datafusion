@@ -332,12 +332,7 @@ impl ColumnStatisticsMap {
 /// Builds a map from the statistics of every column, in index order.
 impl From<Vec<ColumnStatistics>> for ColumnStatisticsMap {
     fn from(columns: Vec<ColumnStatistics>) -> Self {
-        // Keeps unknown entries: checking each one costs more than storing
-        // it when most columns are known.
-        Self {
-            len: columns.len(),
-            entries: columns.into_iter().enumerate().collect(),
-        }
+        columns.into_iter().collect()
     }
 }
 
@@ -353,9 +348,25 @@ impl Extend<ColumnStatistics> for ColumnStatisticsMap {
     }
 }
 
+/// Builds a map from the statistics of every column, in index order. Stores
+/// no entry for a column with unknown statistics.
 impl FromIterator<ColumnStatistics> for ColumnStatisticsMap {
     fn from_iter<I: IntoIterator<Item = ColumnStatistics>>(iter: I) -> Self {
-        Vec::from_iter(iter).into()
+        let iter = iter.into_iter();
+        let mut entries = Vec::with_capacity(iter.size_hint().0);
+        let mut len = 0;
+        for stats in iter {
+            if stats != UNKNOWN {
+                entries.push((len, stats));
+            }
+            len += 1;
+        }
+        // Gives back the reservation for the unknown columns of a mostly
+        // unknown input.
+        if entries.len() < entries.capacity() / 2 {
+            entries.shrink_to_fit();
+        }
+        Self { len, entries }
     }
 }
 
@@ -522,6 +533,16 @@ mod tests {
     }
 
     #[test]
+    fn collect_skips_unknown_columns() {
+        let m: ColumnStatisticsMap = vec![unknown(), col(1), unknown()].into();
+        assert_eq!(m.len(), 3);
+        assert_eq!(
+            m.iter_known().map(|(i, c)| (i, c.clone())).collect::<Vec<_>>(),
+            vec![(1, col(1))]
+        );
+    }
+
+    #[test]
     fn new_unknown_reads_unknown() {
         let m = ColumnStatisticsMap::new_unknown(3);
         assert_eq!(m.len(), 3);
@@ -661,7 +682,9 @@ mod tests {
 
     #[test]
     fn eq_ignores_stored_unknown_entries() {
-        let dense: ColumnStatisticsMap = vec![unknown(), col(1)].into();
+        let mut dense = ColumnStatisticsMap::from_entries(2, [(1, col(1))]);
+        dense.get_mut(0);
+        assert_eq!(dense.iter_known().len(), 2);
         let sparse = ColumnStatisticsMap::from_entries(2, [(1, col(1))]);
         assert_eq!(dense, sparse);
         assert_ne!(sparse, ColumnStatisticsMap::from_entries(3, [(1, col(1))]));
