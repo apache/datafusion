@@ -1065,6 +1065,78 @@ statement ok
 SET datafusion.optimizer.default_filter_selectivity = 20
 
 
+# SHOW prints runtime byte sizes exactly, so SET parses the output back to the same byte count.
+
+statement ok
+SET datafusion.runtime.memory_limit = '1.5G'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1G
+
+statement ok
+SET datafusion.runtime.memory_limit = '1536M'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1G
+
+statement ok
+SET datafusion.runtime.memory_limit = '1G'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1G
+
+statement error DataFusion error: Error during planning: Unsupported unit '5' in 'datafusion\.runtime\.memory_limit', limit '1025'\. Unit must be one of: 'K', 'M', 'G'
+SET datafusion.runtime.memory_limit = '1025'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1G
+
+statement ok
+SET datafusion.runtime.memory_limit = '1.0009765625K'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1K
+
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '2.5M'
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 2M
+
+statement error DataFusion error: Error during planning: Unsupported unit '3' in 'datafusion\.runtime\.max_temp_directory_size', limit '9007199254740993'\. Unit must be one of: 'K', 'M', 'G'
+SET datafusion.runtime.max_temp_directory_size = '9007199254740993'
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 2M
+
+statement error DataFusion error: Error during planning: Unsupported unit '3' in 'datafusion\.runtime\.memory_limit', limit '9007199254740993'\. Unit must be one of: 'K', 'M', 'G'
+SET datafusion.runtime.memory_limit = '9007199254740993'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1K
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+RESET datafusion.runtime.max_temp_directory_size
+
 # Config reset
 statement ok
 RESET datafusion.catalog.create_default_catalog_and_schema
