@@ -1305,6 +1305,13 @@ impl SessionContext {
                 })?;
                 builder.with_max_spill_merge_fan_in(fan_in)
             }
+            "byte_size_display_unit" => {
+                builder.with_byte_size_display_unit(value.parse().map_err(|e| {
+                    DataFusionError::Plan(format!(
+                        "Invalid value '{value}' for '{variable}': {e}"
+                    ))
+                })?)
+            }
             _ => return plan_err!("Unknown runtime configuration: {variable}"),
             // Remember to update `reset_runtime_variable()` when adding new options
         };
@@ -1359,6 +1366,9 @@ impl SessionContext {
             "max_spill_merge_fan_in" => {
                 builder =
                     builder.with_max_spill_merge_fan_in(DEFAULT_MAX_SPILL_MERGE_FAN_IN);
+            }
+            "byte_size_display_unit" => {
+                builder.byte_size_display_unit = Default::default();
             }
             _ => return plan_err!("Unknown runtime configuration: {variable}"),
         }

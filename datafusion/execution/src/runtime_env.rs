@@ -5,7 +5,7 @@
 //! Execution [`RuntimeEnv`] environment that manages access to object
 //! store, memory manager, disk manager.
 
-use crate::byte_size::format_byte_size;
+use crate::byte_size::{ByteSizeDisplayUnit, format_byte_size};
 use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
@@ -70,6 +70,8 @@ pub struct RuntimeEnv {
     /// Parquet encryption factory registry
     #[cfg(feature = "parquet_encryption")]
     pub parquet_encryption_factory_registry: Arc<EncryptionFactoryRegistry>,
+    /// The unit [`Self::config_entries`] uses for byte sizes
+    pub byte_size_display_unit: ByteSizeDisplayUnit,
 }
 
 impl Debug for RuntimeEnv {
@@ -88,6 +90,7 @@ struct RuntimeConfigValues {
     list_files_cache_limit: Option<String>,
     list_files_cache_ttl: Option<String>,
     file_statistics_cache_limit: Option<String>,
+    byte_size_display_unit: Option<String>,
 }
 
 impl RuntimeConfigValues {
@@ -107,6 +110,7 @@ impl RuntimeConfigValues {
             list_files_cache_limit,
             list_files_cache_ttl,
             file_statistics_cache_limit,
+            byte_size_display_unit,
         } = self;
         vec![
             ConfigEntry {
@@ -153,6 +157,11 @@ impl RuntimeConfigValues {
                 key: "datafusion.runtime.file_statistics_cache_limit".to_string(),
                 value: file_statistics_cache_limit,
                 description: "Maximum memory to use for file statistics cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
+            },
+            ConfigEntry {
+                key: "datafusion.runtime.byte_size_display_unit".to_string(),
+                value: byte_size_display_unit,
+                description: "The unit SHOW uses for runtime byte sizes. 'auto' uses the largest of G, M or K that divides the value evenly, else a plain byte count. 'K', 'M' or 'G' uses that unit with an exact decimal fraction, such as '1.0009765625K' for 1025 bytes. SET accepts every output.",
             },
         ]
     }
@@ -258,10 +267,12 @@ impl RuntimeEnv {
             format!("{mins}m{secs}s")
         }
 
+        let unit = self.byte_size_display_unit;
         let memory_limit_value = match self.memory_pool.memory_limit() {
             MemoryLimit::Finite(size) => Some(format_byte_size(
                 size.try_into()
                     .expect("Memory limit size conversion failed"),
+                unit,
             )),
             MemoryLimit::Infinite => Some("unlimited".to_string()),
             MemoryLimit::Unknown => None,
@@ -270,7 +281,7 @@ impl RuntimeEnv {
         let memory_pool_value = Some(self.memory_pool.name().to_string());
 
         let max_temp_dir_size = self.disk_manager.max_temp_directory_size();
-        let max_temp_dir_value = format_byte_size(max_temp_dir_size);
+        let max_temp_dir_value = format_byte_size(max_temp_dir_size, unit);
         let max_spill_merge_fan_in =
             self.disk_manager.max_spill_merge_fan_in().to_string();
 
@@ -292,6 +303,7 @@ impl RuntimeEnv {
             metadata_cache_limit
                 .try_into()
                 .expect("Metadata cache size conversion failed"),
+            unit,
         );
 
         let list_files_cache_limit = self.cache_manager.get_list_files_cache_limit();
@@ -299,6 +311,7 @@ impl RuntimeEnv {
             list_files_cache_limit
                 .try_into()
                 .expect("List files cache size conversion failed"),
+            unit,
         );
 
         let list_files_cache_ttl = self
@@ -312,6 +325,7 @@ impl RuntimeEnv {
             file_statistics_cache_limit
                 .try_into()
                 .expect("File statistics cache size conversion failed"),
+            unit,
         );
 
         RuntimeConfigValues {
@@ -324,6 +338,7 @@ impl RuntimeEnv {
             list_files_cache_limit: Some(list_files_cache_value),
             list_files_cache_ttl,
             file_statistics_cache_limit: Some(file_statistics_cache_value),
+            byte_size_display_unit: Some(unit.to_string()),
         }
         .into_config_entries()
     }
@@ -355,6 +370,8 @@ pub struct RuntimeEnvBuilder {
     /// Parquet encryption factory registry
     #[cfg(feature = "parquet_encryption")]
     pub parquet_encryption_factory_registry: Arc<EncryptionFactoryRegistry>,
+    /// The unit [`RuntimeEnv::config_entries`] uses for byte sizes
+    pub byte_size_display_unit: ByteSizeDisplayUnit,
 }
 
 impl Default for RuntimeEnvBuilder {
@@ -374,7 +391,14 @@ impl RuntimeEnvBuilder {
             object_store_registry: Arc::new(DefaultObjectStoreRegistry::default()),
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry: Default::default(),
+            byte_size_display_unit: Default::default(),
         }
+    }
+
+    /// Sets the unit [`RuntimeEnv::config_entries`] uses for byte sizes
+    pub fn with_byte_size_display_unit(mut self, unit: ByteSizeDisplayUnit) -> Self {
+        self.byte_size_display_unit = unit;
+        self
     }
 
     /// Customize the disk manager builder
@@ -480,6 +504,7 @@ impl RuntimeEnvBuilder {
             object_store_registry,
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry,
+            byte_size_display_unit,
         } = self;
         let memory_pool =
             memory_pool.unwrap_or_else(|| Arc::new(UnboundedMemoryPool::default()));
@@ -497,6 +522,7 @@ impl RuntimeEnvBuilder {
             object_store_registry,
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry,
+            byte_size_display_unit,
         })
     }
 
@@ -533,6 +559,7 @@ impl RuntimeEnvBuilder {
             parquet_encryption_factory_registry: Arc::clone(
                 &runtime_env.parquet_encryption_factory_registry,
             ),
+            byte_size_display_unit: runtime_env.byte_size_display_unit,
         }
     }
 
@@ -548,6 +575,7 @@ impl RuntimeEnvBuilder {
             list_files_cache_limit: Some("1M".to_owned()),
             list_files_cache_ttl: None,
             file_statistics_cache_limit: Some("20M".to_owned()),
+            byte_size_display_unit: Some(ByteSizeDisplayUnit::default().to_string()),
         }
         .into_config_entries()
     }

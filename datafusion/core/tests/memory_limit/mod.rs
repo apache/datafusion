@@ -996,6 +996,7 @@ fn setup_context(
         parquet_encryption_factory_registry: runtime
             .parquet_encryption_factory_registry
             .clone(),
+        byte_size_display_unit: runtime.byte_size_display_unit,
     });
 
     let config = SessionConfig::new()

@@ -5,8 +5,8 @@
 //! Exact parsing and formatting of byte sizes such as `1.5G`.
 //!
 //! [`parse_byte_size`] and the crate-private `format_byte_size` use integer
-//! math only, so `parse_byte_size(&format_byte_size(n)) == Ok(n)` holds for
-//! every `u64`.
+//! math only, so `parse_byte_size(&format_byte_size(n, unit)) == Ok(n)` holds
+//! for every `u64` and every [`ByteSizeDisplayUnit`].
 
 use std::fmt;
 
@@ -144,18 +144,105 @@ pub fn parse_byte_size(input: &str) -> Result<u64, ParseByteSizeError> {
     Ok(u64::try_from(bytes).map_err(|_| ErrorKind::Overflow)?)
 }
 
-/// Formats a byte count with the largest unit (`G`, `M` or `K`) that divides
-/// it evenly, or as a plain byte count otherwise.
+/// The unit `SHOW` uses for runtime byte sizes, set by
+/// `datafusion.runtime.byte_size_display_unit`.
+///
+/// Every unit prints the exact value, so [`parse_byte_size`] reads the output
+/// back to the same byte count.
+///
+/// | Unit        | 1536 MiB    | 1025 bytes      |
+/// |-------------|-------------|-----------------|
+/// | `auto`      | `1536M`     | `1025`          |
+/// | `K`         | `1572864K`  | `1.0009765625K` |
+/// | `G`         | `1.5G`      | `0.000000954605638980865478515625G` |
+///
+/// # Example
+/// ```
+/// use datafusion_execution::byte_size::ByteSizeDisplayUnit;
+///
+/// let unit: ByteSizeDisplayUnit = "G".parse().unwrap();
+/// assert_eq!(unit, ByteSizeDisplayUnit::Gigabytes);
+/// assert_eq!(unit.to_string(), "G");
+/// assert_eq!(ByteSizeDisplayUnit::default().to_string(), "auto");
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ByteSizeDisplayUnit {
+    /// The largest unit that divides the value evenly, else plain bytes.
+    #[default]
+    Auto,
+    /// `K` (2^10 bytes).
+    Kilobytes,
+    /// `M` (2^20 bytes).
+    Megabytes,
+    /// `G` (2^30 bytes).
+    Gigabytes,
+}
+
+impl ByteSizeDisplayUnit {
+    fn unit(self) -> Option<(char, u32)> {
+        match self {
+            Self::Auto => None,
+            Self::Kilobytes => Some(UNITS[2]),
+            Self::Megabytes => Some(UNITS[1]),
+            Self::Gigabytes => Some(UNITS[0]),
+        }
+    }
+}
+
+impl fmt::Display for ByteSizeDisplayUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.unit() {
+            None => write!(f, "auto"),
+            Some((unit, _)) => write!(f, "{unit}"),
+        }
+    }
+}
+
+impl std::str::FromStr for ByteSizeDisplayUnit {
+    type Err = String;
+
+    /// Parses `auto`, `K`, `M` or `G`, ignoring ASCII case.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "AUTO" => Ok(Self::Auto),
+            "K" => Ok(Self::Kilobytes),
+            "M" => Ok(Self::Megabytes),
+            "G" => Ok(Self::Gigabytes),
+            _ => Err(format!(
+                "invalid byte size display unit '{s}', expected auto, K, M or G"
+            )),
+        }
+    }
+}
+
+/// Formats a byte count in `unit`.
+///
+/// [`ByteSizeDisplayUnit::Auto`] picks the largest unit (`G`, `M` or `K`)
+/// that divides the count evenly, or prints a plain byte count otherwise. A
+/// fixed unit prints the exact quotient. The fraction ends at most `shift`
+/// digits after the point, because `r / 2^shift == r * 5^shift / 10^shift`.
 ///
 /// The output is exact: [`parse_byte_size`] returns the same count.
-pub(crate) fn format_byte_size(bytes: u64) -> String {
-    UNITS
-        .iter()
-        .find(|(_, shift)| bytes != 0 && bytes.trailing_zeros() >= *shift)
-        .map_or_else(
-            || bytes.to_string(),
-            |(unit, shift)| format!("{}{unit}", bytes >> shift),
-        )
+pub(crate) fn format_byte_size(bytes: u64, unit: ByteSizeDisplayUnit) -> String {
+    let Some((unit, shift)) = unit.unit() else {
+        return UNITS
+            .iter()
+            .find(|(_, shift)| bytes != 0 && bytes.trailing_zeros() >= *shift)
+            .map_or_else(
+                || bytes.to_string(),
+                |(unit, shift)| format!("{}{unit}", bytes >> shift),
+            );
+    };
+    let whole = bytes >> shift;
+    let remainder = bytes & ((1 << shift) - 1);
+    if remainder == 0 {
+        return format!("{whole}{unit}");
+    }
+    // `remainder * 5^shift < 10^shift <= 10^30` fits in a u128.
+    let scaled = u128::from(remainder) * 5u128.pow(shift);
+    let width = shift as usize;
+    let digits = format!("{scaled:0width$}");
+    format!("{whole}.{}{unit}", digits.trim_end_matches('0'))
 }
 
 #[cfg(test)]
@@ -289,8 +376,55 @@ mod tests {
             (5 * G, "5G"),
             (u64::MAX, "18446744073709551615"),
         ] {
-            assert_eq!(format_byte_size(bytes), want, "bytes {bytes}");
+            assert_eq!(
+                format_byte_size(bytes, ByteSizeDisplayUnit::Auto),
+                want,
+                "bytes {bytes}"
+            );
         }
+    }
+
+    #[test]
+    fn format_fixed_unit() {
+        use ByteSizeDisplayUnit::*;
+        for (bytes, unit, want) in [
+            (0, Kilobytes, "0K"),
+            (0, Gigabytes, "0G"),
+            (1, Kilobytes, "0.0009765625K"),
+            (1025, Kilobytes, "1.0009765625K"),
+            (1025, Megabytes, "0.00097751617431640625M"),
+            (1025, Gigabytes, "0.000000954605638980865478515625G"),
+            (3 * G / 2, Kilobytes, "1572864K"),
+            (3 * G / 2, Megabytes, "1536M"),
+            (3 * G / 2, Gigabytes, "1.5G"),
+            (G - 1, Gigabytes, "0.999999999068677425384521484375G"),
+            (u64::MAX, Kilobytes, "18014398509481983.9990234375K"),
+            (
+                u64::MAX,
+                Gigabytes,
+                "17179869183.999999999068677425384521484375G",
+            ),
+        ] {
+            assert_eq!(
+                format_byte_size(bytes, unit),
+                want,
+                "bytes {bytes} in {unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_display_unit() {
+        use ByteSizeDisplayUnit::*;
+        for unit in [Auto, Kilobytes, Megabytes, Gigabytes] {
+            assert_eq!(unit.to_string().parse(), Ok(unit));
+        }
+        assert_eq!("AUTO".parse(), Ok(Auto));
+        assert_eq!("m".parse(), Ok(Megabytes));
+        assert_eq!(
+            "T".parse::<ByteSizeDisplayUnit>(),
+            Err("invalid byte size display unit 'T', expected auto, K, M or G".into())
+        );
     }
 
     #[test]
@@ -315,13 +449,16 @@ mod tests {
             values.extend([u64::MAX / unit * unit, (u64::MAX / unit - 1) * unit]);
             values.extend([P53 - unit, P53 + unit, P53 + 3 * unit]);
         }
+        use ByteSizeDisplayUnit::*;
         for bytes in values {
-            let formatted = format_byte_size(bytes);
-            assert_eq!(
-                parse_byte_size(&formatted),
-                Ok(bytes),
-                "bytes {bytes} formatted as {formatted:?}"
-            );
+            for unit in [Auto, Kilobytes, Megabytes, Gigabytes] {
+                let formatted = format_byte_size(bytes, unit);
+                assert_eq!(
+                    parse_byte_size(&formatted),
+                    Ok(bytes),
+                    "bytes {bytes} formatted in {unit} as {formatted:?}"
+                );
+            }
         }
     }
 }
