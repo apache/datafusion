@@ -428,7 +428,7 @@ partition, so the complete right input must fit in memory and may be scanned
 once per left partition. With a single left partition, for example when
 `datafusion.execution.target_partitions` is 1, the right input is read as a
 stream instead, and the join holds only a few right batches at a time.
-Repartitioned ASOF execution is not yet supported.
+Spilling and repartitioned ASOF execution are not yet supported.
 
 A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys

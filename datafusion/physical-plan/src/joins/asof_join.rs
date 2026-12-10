@@ -540,7 +540,12 @@ impl ExecutionPlan for AsOfJoinExec {
             let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
             let right_stream = right_input.stream()?;
             Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(Box::pin(
-                make_stream(right_stream, InputMemory::Broadcast(right_input)),
+                make_stream(
+                    right_stream,
+                    InputMemory::Broadcast {
+                        _input: right_input,
+                    },
+                ),
             ))
         })
         .try_flatten();
@@ -770,7 +775,7 @@ impl AsOfJoinExec {
 enum InputMemory {
     /// Held so the shared batches stay reserved until the last stream
     /// finishes, even if the plan is dropped first.
-    Broadcast(#[expect(dead_code)] Arc<BroadcastRightInput>),
+    Broadcast { _input: Arc<BroadcastRightInput> },
     Streamed {
         reservation: MemoryReservation,
         peak_mem_used: Gauge,
