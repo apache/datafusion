@@ -712,6 +712,27 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### Array constructors reject conflicting Arrow extension types
+
+`make_array`, `array_append`, `array_prepend`, `array_replace` (and its `_n` /
+`_all` variants), `array_concat` on nested arrays, and `coalesce` now propagate
+element field metadata and fail during planning when inputs with the same
+storage type carry different `ARROW:extension:name` annotations ([#27502]). The
+same check applies recursively to nested `List`, `LargeList`, `FixedSizeList`,
+and `Struct` fields. Cast inputs to their storage type before combining values
+from different extension types into one array:
+
+```sql
+-- Before: succeeded with List(Utf8) and dropped extension metadata
+SELECT make_array(first_ext, second_ext) FROM t;
+
+-- After: fails during planning with differing values of 'ARROW:extension:name';
+-- cast explicitly when plain storage values are intended
+SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM t;
+```
+
+[#27502]: https://github.com/apache/datafusion/pull/27502
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

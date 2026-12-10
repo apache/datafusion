@@ -398,7 +398,7 @@ fn replace_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
         );
     };
     let data_type =
-        list_type_with_element(array_field.data_type(), to_field.is_nullable());
+        list_type_with_element(array_field.data_type(), to_field.as_ref(), false)?;
     Ok(Arc::new(Field::new(name, data_type, true)))
 }
 

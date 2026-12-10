@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::make_array::make_array_inner;
+use crate::make_array::array_array_with_field;
 use crate::utils::{
     align_array_dimensions, check_datatypes, list_inner_field, list_type_with_element,
     make_scalar_function,
@@ -17,16 +17,17 @@ use arrow::array::{
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::Result;
+use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::utils::{
     base_type, coerced_fixed_size_list_to_list, offset_span_len,
 };
 use datafusion_common::{
+    DataFusionError, Result,
     cast::as_generic_list_array,
-    exec_err, internal_err, plan_err,
+    exec_err, internal_err, plan_datafusion_err, plan_err,
     utils::{list_ndims, take_function_args},
 };
-use datafusion_expr::binary::type_union_resolution;
+use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
     Signature, Volatility,
@@ -102,10 +103,10 @@ impl ScalarUDFImpl for ArrayAppend {
         let [array_field, element_field] =
             take_function_args(self.name(), args.arg_fields)?;
         let data_type = append_prepend_return_type(
-            array_field.data_type(),
-            element_field.data_type(),
-            element_field.is_nullable(),
-        );
+            array_field.as_ref(),
+            element_field.as_ref(),
+            false,
+        )?;
         Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
@@ -193,10 +194,10 @@ impl ScalarUDFImpl for ArrayPrepend {
         let [element_field, array_field] =
             take_function_args(self.name(), args.arg_fields)?;
         let data_type = append_prepend_return_type(
-            array_field.data_type(),
-            element_field.data_type(),
-            element_field.is_nullable(),
-        );
+            array_field.as_ref(),
+            element_field.as_ref(),
+            true,
+        )?;
         Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
@@ -342,12 +343,17 @@ fn array_concat_return_type(name: &str, arg_types: &[DataType]) -> Result<DataTy
 
     if max_dims == 1 {
         let element_types: Vec<DataType> = arg_types.iter().map(base_type).collect();
-        let Some(element_type) = type_union_resolution(&element_types) else {
-            return plan_err!(
-                "Failed to unify argument types of {name}: [{}]",
-                arg_types.iter().join(", ")
-            );
-        };
+        let element_type = try_type_union_resolution(&element_types)
+            .map_err(|err| match err {
+                DataFusionError::Execution(_) => plan_datafusion_err!(
+                    "Failed to unify argument types of {name}: [{}]",
+                    arg_types.iter().join(", ")
+                ),
+                err => err,
+            })?
+            .into_iter()
+            .next()
+            .unwrap_or(DataType::Null);
         return Ok(if wrap_with_large_list {
             DataType::new_large_list(element_type, true)
         } else {
@@ -363,14 +369,15 @@ fn array_concat_return_type(name: &str, arg_types: &[DataType]) -> Result<DataTy
         ));
     }
 
-    if let Some(return_type) = type_union_resolution(&aligned_types) {
-        Ok(return_type)
-    } else {
-        plan_err!(
-            "Failed to unify argument types of {name}: [{}]",
-            arg_types.iter().join(", ")
-        )
-    }
+    try_type_union_resolution(&aligned_types)
+        .map(|mut types| types.pop().unwrap_or(DataType::Null))
+        .map_err(|err| match err {
+            DataFusionError::Execution(_) => plan_datafusion_err!(
+                "Failed to unify argument types of {name}: [{}]",
+                arg_types.iter().join(", ")
+            ),
+            err => err,
+        })
 }
 
 fn align_type_dimensions(
@@ -447,17 +454,22 @@ fn array_concat_with_return_type(
 }
 
 /// Return type shared by `array_append` and `array_prepend`: the input list
-/// type, except that its inner field is nullable whenever the appended or
-/// prepended element may be null.
+/// type with inner nullability widened when `element_field` is nullable and
+/// inner field metadata merged with `element_field`.
 fn append_prepend_return_type(
-    array_type: &DataType,
-    element_type: &DataType,
-    element_nullable: bool,
-) -> DataType {
-    if array_type.is_null() {
-        DataType::new_list(element_type.clone(), true)
+    array_field: &Field,
+    element_field: &Field,
+    element_first: bool,
+) -> Result<DataType> {
+    if array_field.data_type().is_null() {
+        let metadata = coerced_fields_metadata([element_field])?;
+        let element = metadata.add_to_field(Field::new_list_field(
+            element_field.data_type().clone(),
+            true,
+        ));
+        Ok(DataType::List(Arc::new(element)))
     } else {
-        list_type_with_element(array_type, element_nullable)
+        list_type_with_element(array_field.data_type(), element_field, element_first)
     }
 }
 
@@ -548,7 +560,10 @@ fn concat_internal<O: OffsetSizeTrait>(
 fn array_append_inner(args: &[ArrayRef], return_type: &DataType) -> Result<ArrayRef> {
     let [array, values] = take_function_args("array_append", args)?;
     match array.data_type() {
-        DataType::Null => make_array_inner(&[Arc::clone(values)]),
+        DataType::Null => array_array_with_field::<i32>(
+            std::slice::from_ref(values),
+            list_inner_field("array_append", return_type)?,
+        ),
         DataType::List(_) => general_append_and_prepend::<i32>(args, true, return_type),
         DataType::LargeList(_) => {
             general_append_and_prepend::<i64>(args, true, return_type)
@@ -560,7 +575,10 @@ fn array_append_inner(args: &[ArrayRef], return_type: &DataType) -> Result<Array
 fn array_prepend_inner(args: &[ArrayRef], return_type: &DataType) -> Result<ArrayRef> {
     let [values, array] = take_function_args("array_prepend", args)?;
     match array.data_type() {
-        DataType::Null => make_array_inner(&[Arc::clone(values)]),
+        DataType::Null => array_array_with_field::<i32>(
+            std::slice::from_ref(values),
+            list_inner_field("array_prepend", return_type)?,
+        ),
         DataType::List(_) => general_append_and_prepend::<i32>(args, false, return_type),
         DataType::LargeList(_) => {
             general_append_and_prepend::<i64>(args, false, return_type)

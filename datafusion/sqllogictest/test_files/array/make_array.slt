@@ -197,6 +197,75 @@ from arrays_values_without_nulls;
 [[21, 22, 23, 24, 25, 26, 27, 28, 29, 30]] [[21, 22, 23, 24, 25, 26, 27, 28, 29, 30], [6, 7]] [[21, 22, 23, 24, 25, 26, 27, 28, 29, 30], [50, 51, 52]]
 [[31, 32, 33, 34, 35, 26, 37, 38, 39, 40]] [[31, 32, 33, 34, 35, 26, 37, 38, 39, 40], [8, 9]] [[31, 32, 33, 34, 35, 26, 37, 38, 39, 40], [50, 51, 52]]
 
+# Scalar field metadata propagation (#21982) and outer result field nullability.
+query T
+SELECT arrow_typeof(make_array(with_metadata('a', 'key', 'value')));
+----
+List(Utf8, metadata: {"key": "value"})
+
+statement ok
+CREATE VIEW make_array_nullability_view AS SELECT make_array(1) AS a;
+
+query TTT
+DESCRIBE make_array_nullability_view;
+----
+a List(Int64) YES
+
+statement ok
+DROP VIEW make_array_nullability_view;
+
+statement ok
+CREATE TABLE make_array_nullability_tbl AS
+SELECT make_array(v) AS a FROM (VALUES (1), (NULL)) AS s(v);
+
+query TTT
+DESCRIBE make_array_nullability_tbl;
+----
+a List(Int64) YES
+
+statement ok
+DROP TABLE make_array_nullability_tbl;
+
+# Untyped NULL inputs contribute no field metadata when coerced, whereas typed
+# NULLs remain typed inputs and retain their metadata.
+query TT
+SELECT
+  arrow_typeof(make_array(with_metadata(NULL, 'k', 'v'), 1)),
+  arrow_typeof(make_array(1, with_metadata(NULL, 'k', 'v')));
+----
+List(Int64) List(Int64)
+
+query T
+SELECT arrow_typeof(make_array(with_metadata(CAST(NULL AS BIGINT), 'k', 'v'), 1));
+----
+List(Int64, metadata: {"k": "v"})
+
+# Same extension name with distinct serialized extension metadata takes the
+# first extension-carrying argument's payload, matching coerced_fields_metadata.
+statement ok
+CREATE VIEW ext_params AS SELECT
+  with_metadata('c', 'ARROW:extension:name', 'example.p', 'ARROW:extension:metadata', '{"p":1}') AS z,
+  with_metadata('d', 'ARROW:extension:name', 'example.p', 'ARROW:extension:metadata', '{"p":2}') AS w;
+
+query TT
+SELECT
+  arrow_typeof(make_array(z, w)),
+  arrow_typeof(make_array(w, z))
+FROM ext_params;
+----
+List(Utf8, metadata: {"ARROW:extension:metadata": "{\"p\":1}", "ARROW:extension:name": "example.p"}) List(Utf8, metadata: {"ARROW:extension:metadata": "{\"p\":2}", "ARROW:extension:name": "example.p"})
+
+query TT
+SELECT
+  arrow_typeof(make_array(make_array(z), make_array(w))),
+  arrow_typeof(make_array(make_array(w), make_array(z)))
+FROM ext_params;
+----
+List(List(Utf8, metadata: {"ARROW:extension:metadata": "{\"p\":1}", "ARROW:extension:name": "example.p"})) List(List(Utf8, metadata: {"ARROW:extension:metadata": "{\"p\":2}", "ARROW:extension:name": "example.p"}))
+
+statement ok
+DROP VIEW ext_params;
+
 # Preserve Struct element extension metadata when only nested metadata differs,
 # while still stripping extension metadata when nested storage types promote.
 statement ok
@@ -218,6 +287,17 @@ query ?
 SELECT make_array(x, y) FROM t;
 ----
 [{v: 1}, {v: 1}]
+
+# ScalarSubquery coercion rewrites the subquery rather than returning Expr::Cast;
+# preserve the subquery's extension even when no sibling carries it, while
+# explicit CAST continues to strip extension keys.
+query T?T
+SELECT
+  arrow_typeof(make_array((SELECT x FROM t), named_struct('v', with_metadata(2, 'b', '1')))),
+  make_array((SELECT x FROM t), named_struct('v', with_metadata(2, 'b', '1'))),
+  arrow_typeof(make_array(CAST(with_metadata('a', 'ARROW:extension:name', 'example.first', 'k', 'v') AS VARCHAR)));
+----
+List(Struct("v": Int64, metadata: {"a": "1", "b": "1"}), metadata: {"ARROW:extension:name": "example.pair"}) [{v: 1}, {v: 2}] List(Utf8View, metadata: {"k": "v"})
 
 query T?
 SELECT
@@ -252,6 +332,39 @@ SELECT
 ----
 List(Struct("v": Int64), metadata: {"origin": "x"}) [{v: 1}, {v: 2}]
 
+# Promoted Struct child carrying both extension keys loses both while retaining
+# ordinary metadata.
+query T?
+SELECT
+  arrow_typeof(
+    make_array(
+      named_struct(
+        'v',
+        with_metadata(
+          arrow_cast(1, 'Int32'),
+          'ARROW:extension:name', 'example.i32',
+          'ARROW:extension:metadata', '{}',
+          'origin', 'child'
+        )
+      ),
+      named_struct('v', 2)
+    )
+  ),
+  make_array(
+    named_struct(
+      'v',
+      with_metadata(
+        arrow_cast(1, 'Int32'),
+        'ARROW:extension:name', 'example.i32',
+        'ARROW:extension:metadata', '{}',
+        'origin', 'child'
+      )
+    ),
+    named_struct('v', 2)
+  );
+----
+List(Struct("v": Int64, metadata: {"origin": "child"})) [{v: 1}, {v: 2}]
+
 statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.pair' and 'example.other'
 SELECT make_array(
   x,
@@ -260,6 +373,41 @@ SELECT make_array(
 
 statement ok
 DROP VIEW t;
+
+# Nested list and array_append/array_prepend preserve compatible extensions and
+# reject conflicting surviving extension names consistently with top-level make_array.
+statement ok
+CREATE VIEW ext_list AS SELECT
+  with_metadata('a', 'ARROW:extension:name', 'example.first') AS x,
+  with_metadata('b', 'ARROW:extension:name', 'example.second') AS y;
+
+query TTTT
+SELECT
+  arrow_typeof(make_array(make_array(x), make_array('plain'))),
+  arrow_typeof(make_array(make_array('plain'), make_array(x))),
+  arrow_typeof(array_append(make_array(x), 'plain')),
+  arrow_typeof(array_append(make_array('plain'), x))
+FROM ext_list;
+----
+List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) List(Utf8, metadata: {"ARROW:extension:name": "example.first"})
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(make_array(x), make_array(y)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
+SELECT make_array(make_array(y), make_array(x)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(named_struct('v', make_array(x)), named_struct('v', make_array(y))) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT array_append(make_array(x), y) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
+SELECT array_prepend(y, make_array(x)) FROM ext_list;
+
+statement ok
+DROP VIEW ext_list;
 
 
 include ./cleanup.slt.part

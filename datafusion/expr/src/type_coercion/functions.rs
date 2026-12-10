@@ -19,12 +19,13 @@ use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
 };
 use datafusion_common::{
-    Result, exec_err, internal_err, plan_err, types::NativeType, utils::list_ndims,
+    DataFusionError, Result, exec_err, internal_err, plan_err, types::NativeType,
+    utils::list_ndims,
 };
 use datafusion_expr_common::signature::{
     ArrayFunctionArgument, EncodingPreservation, TypeSignatureClass,
 };
-use datafusion_expr_common::type_coercion::binary::type_union_resolution;
+use datafusion_expr_common::type_coercion::binary::try_type_union_resolution;
 use datafusion_expr_common::{
     signature::{ArrayFunctionSignature, FIXED_SIZE_LIST_WILDCARD, TIMEZONE_WILDCARD},
     type_coercion::binary::comparison_coercion,
@@ -139,12 +140,13 @@ pub fn fields_with_udf<F: UDFCoercionExt>(
             if current_field.data_type() == &new_type {
                 return Arc::clone(current_field);
             }
-            let storage_changed =
-                !same_storage_type(current_field.data_type(), &new_type);
-            // An implicit storage conversion has the metadata semantics of a
-            // type-only cast, including when a literal is materialized early.
             let mut field = current_field.as_ref().clone().with_data_type(new_type);
-            if storage_changed {
+            if current_field.data_type().is_null() {
+                // An untyped NULL input contributes no field metadata once coerced.
+                field.metadata_mut().clear();
+            } else if !same_storage_type(current_field.data_type(), field.data_type()) {
+                // An implicit storage conversion has the metadata semantics of a
+                // type-only cast, including when a literal is materialized early.
                 field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
                 field.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
             }
@@ -603,13 +605,20 @@ fn get_valid_types(
             let field = match current_type {
                 DataType::List(field)
                 | DataType::LargeList(field)
-                | DataType::FixedSizeList(field, _) => Some(Arc::new(
-                    field
+                | DataType::FixedSizeList(field, _) => {
+                    let mut rebuilt = field
                         .as_ref()
                         .clone()
                         .with_data_type(element_type.clone())
-                        .with_nullable(nullable),
-                )),
+                        .with_nullable(nullable);
+                    if field.data_type().is_null() {
+                        rebuilt.metadata_mut().clear();
+                    } else if !same_storage_type(field.data_type(), element_type) {
+                        rebuilt.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
+                        rebuilt.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
+                    }
+                    Some(Arc::new(rebuilt))
+                }
                 _ => None,
             };
 
@@ -685,8 +694,13 @@ fn get_valid_types(
 
         debug_assert_eq!(nested_item_nullability.len(), arguments.len());
 
-        let Some(element_type) = type_union_resolution(&element_types) else {
-            return Ok(vec![vec![]]);
+        let element_type = match try_type_union_resolution(&element_types) {
+            Ok(mut types) => match types.pop() {
+                Some(element_type) => element_type,
+                None => return Ok(vec![vec![]]),
+            },
+            Err(DataFusionError::Execution(_)) => return Ok(vec![vec![]]),
+            Err(err) => return Err(err),
         };
 
         if !fixed_size {
@@ -1638,7 +1652,7 @@ mod tests {
             (metadata_only_target, metadata),
             (renamed_target, ordinary.clone()),
             (widened_nullable_target, ordinary.clone()),
-            (promoted_child_target, ordinary),
+            (promoted_child_target, ordinary.clone()),
         ] {
             let udf = TargetUdf {
                 signature: Signature::user_defined(Volatility::Immutable),
@@ -1650,6 +1664,15 @@ mod tests {
                 &Field::new("s", target, false).with_metadata(expected_metadata),
             );
         }
+
+        let untyped_null =
+            Arc::new(Field::new("n", DataType::Null, true).with_metadata(ordinary));
+        let udf = TargetUdf {
+            signature: Signature::user_defined(Volatility::Immutable),
+            target: DataType::Int64,
+        };
+        let coerced = fields_with_udf(std::slice::from_ref(&untyped_null), &udf)?;
+        assert_eq!(coerced[0].as_ref(), &Field::new("n", DataType::Int64, true));
         Ok(())
     }
 

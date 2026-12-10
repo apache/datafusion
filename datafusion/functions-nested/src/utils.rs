@@ -17,6 +17,7 @@ use datafusion_common::cast::{
     as_fixed_size_list_array, as_float64_array, as_generic_list_array,
     as_large_list_array, as_large_list_view_array, as_list_array, as_list_view_array,
 };
+use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::utils::{offset_span, offset_span_len};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 
@@ -146,39 +147,56 @@ impl<I: Iterator<Item = u64>> SetBitCounter<I> {
     }
 }
 
-/// Computes the return type of a function that produces a list with the same
-/// inner field as `array_type`, plus an element that may be null when
-/// `element_nullable` is set.
+/// Returns a list type of the same variant (`List`/`LargeList`) and inner field
+/// name as `array_type`, with inner field nullability widened when
+/// `element_field` is nullable and inner field metadata merged with
+/// `element_field` via [`coerced_fields_metadata`].
 ///
-/// The inner field is carried over from `array_type` verbatim — name, metadata
-/// and all — so that the type promised at planning time is the one the kernel
-/// can actually build. Its nullability is widened when `element_nullable` is
-/// set, because a nullable new element may introduce nulls into a list whose
-/// elements were previously declared non-nullable.
+/// `element_first` controls argument precedence when merging metadata (`true`
+/// for `array_prepend`, `false` for `array_append` and `array_replace*`).
 ///
 /// Types other than `List`/`LargeList` are returned unchanged; callers handle
 /// `Null` themselves and the kernels reject anything else at execution time.
 pub(crate) fn list_type_with_element(
     array_type: &DataType,
-    element_nullable: bool,
-) -> DataType {
+    element_field: &Field,
+    element_first: bool,
+) -> Result<DataType> {
     match array_type {
-        DataType::List(field) => {
-            DataType::List(widen_nullability(field, element_nullable))
-        }
-        DataType::LargeList(field) => {
-            DataType::LargeList(widen_nullability(field, element_nullable))
-        }
-        other => other.clone(),
+        DataType::List(field) => Ok(DataType::List(merge_element_into_list_field(
+            field,
+            element_field,
+            element_first,
+        )?)),
+        DataType::LargeList(field) => Ok(DataType::LargeList(
+            merge_element_into_list_field(field, element_field, element_first)?,
+        )),
+        other => Ok(other.clone()),
     }
 }
 
-fn widen_nullability(field: &FieldRef, nullable: bool) -> FieldRef {
-    if nullable && !field.is_nullable() {
-        Arc::new(field.as_ref().clone().with_nullable(true))
+fn merge_element_into_list_field(
+    list_field: &FieldRef,
+    element_field: &Field,
+    element_first: bool,
+) -> Result<FieldRef> {
+    let fields = if element_first {
+        [element_field, list_field.as_ref()]
     } else {
-        Arc::clone(field)
+        [list_field.as_ref(), element_field]
+    };
+    let metadata = coerced_fields_metadata(fields)?;
+    let nullable = list_field.is_nullable() || element_field.is_nullable();
+    if list_field.is_nullable() == nullable && list_field.metadata() == metadata.inner() {
+        return Ok(Arc::clone(list_field));
     }
+    Ok(Arc::new(
+        list_field
+            .as_ref()
+            .clone()
+            .with_nullable(nullable)
+            .with_metadata(metadata.into_inner()),
+    ))
 }
 
 /// Extracts the inner field of a `List`/`LargeList` type, so that a kernel can

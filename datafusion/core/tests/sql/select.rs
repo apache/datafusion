@@ -774,6 +774,37 @@ async fn test_scalar_constructor_field_metadata() -> Result<()> {
         assert_eq!(batches[0].num_rows(), 1);
     }
 
+    let untyped_null =
+        ScalarAndMetadata::new(ScalarValue::Null, Some(metadata.clone().into()));
+    let untyped_null_df = ctx
+        .sql("SELECT make_array($1, CAST(8 AS BIGINT)) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![untyped_null]))?;
+    let expected_untyped_null = DataType::new_list(DataType::Int64, true);
+    assert_eq!(
+        untyped_null_df.schema().field(0).data_type(),
+        &expected_untyped_null
+    );
+    let batches = untyped_null_df.collect().await?;
+    assert_eq!(batches[0].column(0).data_type(), &expected_untyped_null);
+
+    let typed_null =
+        ScalarAndMetadata::new(ScalarValue::Int32(None), Some(metadata.clone().into()));
+    let typed_null_df = ctx
+        .sql("SELECT make_array($1, CAST(8 AS BIGINT)) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![typed_null]))?;
+    let expected_typed_null = DataType::List(Arc::new(
+        Field::new_list_field(DataType::Int64, true)
+            .with_metadata(Metadata::new().with("origin", "input")),
+    ));
+    assert_eq!(
+        typed_null_df.schema().field(0).data_type(),
+        &expected_typed_null
+    );
+    let batches = typed_null_df.collect().await?;
+    assert_eq!(batches[0].column(0).data_type(), &expected_typed_null);
+
     // Bound parameters become `Expr::Literal` before `TypeCoercion` runs, so
     // Struct literals whose child metadata differs exercise `coerce_scalar_function_argument`.
     let struct_param = |val: i32, child_key: &str, meta: Metadata| {
@@ -952,6 +983,12 @@ async fn test_make_array_constructor_field_metadata_conflict() -> Result<()> {
     let mut diagnostics = Vec::new();
     for expression in [
         "make_array(c0, c1)",
+        "make_array(make_array(c0), make_array(c1))",
+        "make_array(make_array(c1), make_array(c0))",
+        "make_array(named_struct('v', make_array(c0)), named_struct('v', make_array(c1)))",
+        "make_array(make_array(named_struct('v', c0)), make_array(named_struct('v', c1)))",
+        "array_append(make_array(c0), c1)",
+        "array_prepend(c1, make_array(c0))",
         "make_array(named_struct('v', c0), named_struct('v', c1))",
         "make_array(named_struct('v', c0), NULL, named_struct('v', c1))",
         "make_array(named_struct('v', named_struct('w', c0)), named_struct('v', named_struct('w', c1)))",
@@ -989,6 +1026,24 @@ async fn test_make_array_constructor_field_metadata_conflict() -> Result<()> {
         @r"
     make_array(c0, c1)
     => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    make_array(make_array(c0), make_array(c1))
+    => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    make_array(make_array(c1), make_array(c0))
+    => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
+
+    make_array(named_struct('v', make_array(c0)), named_struct('v', make_array(c1)))
+    => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    make_array(make_array(named_struct('v', c0)), make_array(named_struct('v', c1)))
+    => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    array_append(make_array(c0), c1)
+    => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    array_prepend(c1, make_array(c0))
+    => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
 
     make_array(named_struct('v', c0), named_struct('v', c1))
     => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
