@@ -2486,9 +2486,8 @@ impl ConfigOptions {
 
     /// Returns the [`ConfigEntry`] stored within this [`ConfigOptions`]
     ///
-    /// Every key is a full key that [`ConfigOptions::set`] accepts: built-in
-    /// options start with `datafusion.`, and the entries of each registered
-    /// [`ConfigExtension`] start with its [`ConfigExtension::PREFIX`].
+    /// Extension keys start with the extension's [`ConfigExtension::PREFIX`],
+    /// so every key can be passed to [`ConfigOptions::set`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
 
@@ -2518,7 +2517,7 @@ impl ConfigOptions {
         let mut v = Visitor(vec![]);
         self.visit(&mut v, "datafusion", "");
 
-        v.0.extend(self.extensions.entries());
+        v.0.extend(self.extensions.entries_with_full_keys());
         v.0
     }
 
@@ -2637,16 +2636,10 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
 
     /// Returns the [`ConfigEntry`] stored in this [`ExtensionOptions`]
     ///
-    /// Keys should be relative to the extension's [`ConfigExtension::PREFIX`]:
-    /// an extension with the prefix `my_ext` and a field `batch_limit` returns
-    /// the key `batch_limit`. [`ConfigOptions::entries`] and
-    /// [`TableOptions::entries`] add the prefix, so their keys are the full keys
-    /// used with `SET` and [`ConfigOptions::set`].
-    ///
-    /// For compatibility, full keys such as `my_ext.batch_limit` are also
-    /// accepted: a key that already starts with `my_ext.` is not prefixed
-    /// again. A relative key whose first segment is the prefix itself is
-    /// therefore indistinguishable from a full key.
+    /// Keys should be relative to [`ConfigExtension::PREFIX`] (`batch_limit`
+    /// rather than `my_ext.batch_limit`); full keys are also accepted.
+    /// [`ConfigOptions::entries`] and [`TableOptions::entries`] add the prefix
+    /// unless a key already starts with it.
     fn entries(&self) -> Vec<ConfigEntry>;
 }
 
@@ -2686,16 +2679,10 @@ impl Extensions {
         self.0.iter().map(|(k, v)| (*k, &v.0))
     }
 
-    /// Returns the entries of every extension, with full keys.
-    ///
-    /// `prefix.` is added to each key that doesn't already start with it, so
-    /// both relative and full keys from [`ExtensionOptions::entries`] come out
-    /// with the prefix once. The extension registered under
-    /// [`DATAFUSION_FFI_CONFIG_NAMESPACE`] is passed full keys by `set` and
-    /// returns them unchanged, so its keys are not prefixed.
-    fn entries(&self) -> impl Iterator<Item = ConfigEntry> + '_ {
+    fn entries_with_full_keys(&self) -> impl Iterator<Item = ConfigEntry> + '_ {
         self.0.iter().flat_map(|(prefix, extension)| {
             let entries = extension.0.entries();
+            // The FFI extension is passed full keys by `set` and returns them as is
             let is_ffi = *prefix == DATAFUSION_FFI_CONFIG_NAMESPACE;
             entries.into_iter().map(move |mut entry| {
                 let has_prefix = entry
@@ -3024,9 +3011,9 @@ macro_rules! extensions_options {
                 }
 
                 let mut v = Visitor(vec![]);
-                // Keys are relative to the extension's prefix, which
-                // `ConfigOptions::entries` adds. The description is generated
-                // in `ConfigField::visit`, so empty strings are passed here.
+                // The prefix is not used for extensions.
+                // The description is generated in ConfigField::visit.
+                // We can just pass empty strings here.
                 $crate::config::ConfigField::visit(self, &mut v, "", "");
                 v.0
             }
@@ -3305,8 +3292,7 @@ impl TableOptions {
     /// # Returns
     ///
     /// A vector of `ConfigEntry` instances, representing all the configuration options within this `TableOptions`.
-    /// Format options start with `format.`, and the entries of each registered
-    /// [`ConfigExtension`] start with its [`ConfigExtension::PREFIX`].
+    /// Extension keys start with the extension's [`ConfigExtension::PREFIX`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
 
@@ -3336,7 +3322,7 @@ impl TableOptions {
         let mut v = Visitor(vec![]);
         self.visit(&mut v, "format", "");
 
-        v.0.extend(self.extensions.entries());
+        v.0.extend(self.extensions.entries_with_full_keys());
         v.0
     }
 }
@@ -4615,7 +4601,6 @@ mod tests {
 
     extensions_options! {
         struct MacroExtensionConfig {
-            /// Maximum number of batches
             batch_limit: usize, default = 1
         }
     }
@@ -4624,7 +4609,6 @@ mod tests {
         const PREFIX: &'static str = "my_ext";
     }
 
-    /// A hand-written extension whose `entries` return full keys
     #[derive(Default, Debug, Clone)]
     struct FullKeyExtensionConfig {
         region: Option<String>,
@@ -4691,9 +4675,6 @@ mod tests {
         entries
     }
 
-    /// Lists, sets and restores the options of an `extensions_options!`
-    /// extension, which returns relative keys, and of a hand-written extension
-    /// that returns full keys.
     #[test]
     fn extension_options_round_trip_through_entries() {
         let mut config = options_with_extensions();

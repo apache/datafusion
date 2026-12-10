@@ -255,20 +255,26 @@ mod tests {
 
     #[test]
     fn round_trip_ffi_extension_options() {
+        // set up config struct and register extension
         let mut config = ConfigOptions::default();
         let mut ffi_options = FFI_ExtensionOptions::default();
         ffi_options.add_config(&MyConfig::default()).unwrap();
+
         config.extensions.insert(ffi_options);
 
+        // overwrite config default
         config.set("my_config.baz_count", "42").unwrap();
-        let my_config: MyConfig = config
-            .extensions
-            .get::<FFI_ExtensionOptions>()
-            .unwrap()
-            .to_extension()
-            .unwrap();
-        assert!(my_config.foo_to_bar, "set: default value is kept");
-        assert_eq!(my_config.baz_count, 42, "set: value is applied");
+
+        // check config state
+        let returned_ffi_config =
+            config.extensions.get::<FFI_ExtensionOptions>().unwrap();
+        let my_config: MyConfig = returned_ffi_config.to_extension().unwrap();
+
+        // check default value
+        assert!(my_config.foo_to_bar);
+
+        // check overwritten value
+        assert_eq!(my_config.baz_count, 42);
 
         let mut entries: Vec<_> = config
             .entries()

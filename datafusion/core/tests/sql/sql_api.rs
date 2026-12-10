@@ -353,7 +353,6 @@ async fn invalid_wrapped_negation_fails_during_planning() {
 
 extensions_options! {
     struct MyExtension {
-        /// Maximum number of batches
         batch_limit: usize, default = 1
     }
 }
@@ -362,8 +361,6 @@ impl ConfigExtension for MyExtension {
     const PREFIX: &'static str = "my_ext";
 }
 
-/// `SET`, `SHOW` and `information_schema.df_settings` use the full key of an
-/// extension option.
 #[tokio::test]
 async fn extension_option_set_and_show_by_full_key() {
     let config = SessionConfig::new()
