@@ -5220,6 +5220,42 @@ SELECT a + 1 AS d, a + 1 + b AS c FROM (SELECT 1 AS a, 2 AS b) GROUP BY a + 1, a
 ----
 2 4
 
+# Unary plus is an expression. Parentheses and unary minus can form an integer position.
+query I
+SELECT sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y) GROUP BY +(1);
+----
+3
+
+statement error Column in SELECT must be in GROUP BY
+SELECT x, sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y) GROUP BY +1;
+
+query II rowsort
+SELECT x AS k, sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y) GROUP BY -(-1);
+----
+10 1
+20 2
+
+statement error Schema contains duplicate unqualified field name
+SELECT sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y) GROUP BY -(-1);
+
+query II rowsort
+SELECT x, sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y) GROUP BY (1), +(2);
+----
+10 1
+20 2
+
+query I
+SELECT sum(y) FROM (VALUES (10, 1), (20, 2)) t(x, y)
+GROUP BY 1 + 0, CAST(1 AS INTEGER), -(+(-1));
+----
+3
+
+# A literal reached through an alias is still the value of that alias.
+query II
+SELECT sum(y), 1 AS k FROM (VALUES (1), (2)) t(y) GROUP BY k;
+----
+3 1
+
 statement error DataFusion error: Error during planning: Cannot find column with position 4 in SELECT clause. Valid columns: 1 to 3
 SELECT a, b, COUNT(1)
 FROM multiple_ordered_table

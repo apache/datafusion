@@ -13,8 +13,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{
-    Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, ScalarValue,
-    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, plan_err,
+    Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, assert_or_internal_err,
+    exec_datafusion_err, exec_err, internal_err, plan_err,
 };
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
@@ -229,34 +229,19 @@ pub(crate) fn substitute_top_level_aliases_in_sorts(
         .collect()
 }
 
-/// Given an expression that's literal int encoding position, lookup the corresponding expression
-/// in the select_exprs list, if the index is within the bounds and it is indeed a position literal,
-/// otherwise, returns planning error.
-/// If input expression is not an int literal, returns expression as-is.
-pub(crate) fn resolve_positions_to_exprs(
-    expr: Expr,
+/// Resolve a one-based position in the SELECT list.
+pub(crate) fn resolve_position_to_expr(
+    position: i64,
     select_exprs: &[Expr],
 ) -> Result<Expr> {
-    match expr {
-        // sql_expr_to_logical_expr maps number to i64
-        // https://github.com/apache/datafusion/blob/8d175c759e17190980f270b5894348dc4cff9bbf/datafusion/src/sql/planner.rs#L882-L887
-        Expr::Literal(ScalarValue::Int64(Some(position)), _)
-            if position > 0_i64 && position <= select_exprs.len() as i64 =>
-        {
-            let index = (position - 1) as usize;
-            let select_expr = &select_exprs[index];
-            Ok(match select_expr {
-                Expr::Alias(Alias { expr, .. }) => *expr.clone(),
-                _ => select_expr.clone(),
-            })
-        }
-        Expr::Literal(ScalarValue::Int64(Some(position)), _) => plan_err!(
+    if position < 1 || position > select_exprs.len() as i64 {
+        return plan_err!(
             "Cannot find column with position {} in SELECT clause. Valid columns: 1 to {}",
             position,
             select_exprs.len()
-        ),
-        _ => Ok(expr),
+        );
     }
+    Ok(select_exprs[(position - 1) as usize].clone().unalias())
 }
 
 /// Returns true if `expr` references (as a bare unqualified column) any
@@ -781,7 +766,7 @@ mod tests {
     use datafusion_functions_aggregate::expr_fn::count;
 
     use crate::utils::{
-        DedupedProjection, resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
+        DedupedProjection, resolve_position_to_expr, rewrite_recursive_unnest_bottom_up,
     };
     use indexmap::IndexMap;
 
@@ -1174,30 +1159,23 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_positions_to_exprs() -> Result<()> {
+    fn test_resolve_position_to_expr() -> Result<()> {
         let select_exprs = vec![col("c1"), col("c2"), count(lit(1))];
 
         // Assert 1 resolved as first column in select list
-        let resolved = resolve_positions_to_exprs(lit(1i64), &select_exprs)?;
+        let resolved = resolve_position_to_expr(1, &select_exprs)?;
         assert_eq!(resolved, col("c1"));
 
         // Assert error if index out of select clause bounds
-        let resolved = resolve_positions_to_exprs(lit(-1i64), &select_exprs);
+        let resolved = resolve_position_to_expr(-1, &select_exprs);
         assert!(resolved.is_err_and(|e| e.message().contains(
             "Cannot find column with position -1 in SELECT clause. Valid columns: 1 to 3"
         )));
 
-        let resolved = resolve_positions_to_exprs(lit(5i64), &select_exprs);
+        let resolved = resolve_position_to_expr(5, &select_exprs);
         assert!(resolved.is_err_and(|e| e.message().contains(
             "Cannot find column with position 5 in SELECT clause. Valid columns: 1 to 3"
         )));
-
-        // Assert expression returned as-is
-        let resolved = resolve_positions_to_exprs(lit("text"), &select_exprs)?;
-        assert_eq!(resolved, lit("text"));
-
-        let resolved = resolve_positions_to_exprs(col("fake"), &select_exprs)?;
-        assert_eq!(resolved, col("fake"));
 
         Ok(())
     }
