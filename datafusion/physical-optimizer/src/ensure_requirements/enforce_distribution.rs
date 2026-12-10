@@ -35,8 +35,8 @@ use datafusion_expr::logical_plan::{Aggregate, JoinType};
 use datafusion_physical_expr::expressions::{Column, NoOp};
 use datafusion_physical_expr::utils::map_columns_before_projection;
 use datafusion_physical_expr::{
-    EquivalenceProperties, OrderingRequirements, PhysicalExpr, PhysicalExprRef,
-    PhysicalSortExpr, physical_exprs_equal,
+    EquivalenceProperties, LexOrdering, LexRequirement, OrderingRequirements,
+    PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, physical_exprs_equal,
 };
 use datafusion_physical_plan::ExecutionPlanProperties;
 use datafusion_physical_plan::aggregates::{
@@ -872,6 +872,49 @@ pub fn replace_interleave_with_union(
     }
 }
 
+/// Creates an order-preserving repartition of `input`.
+///
+/// When `input` is ordered, `required_ordering` specifies the sort options of
+/// each of its columns, and `input` satisfies it, the repartition merges its
+/// input partitions by exactly that ordering, so that its output satisfies it
+/// too. Otherwise, it merges by the input's output ordering, as
+/// [`RepartitionExec::with_preserve_order`] does.
+///
+/// The input's output ordering combines all orderings of the input, so merging
+/// by it does not satisfy `required_ordering` when another ordering comes
+/// first.
+fn order_preserving_repartition(
+    input: Arc<dyn ExecutionPlan>,
+    partitioning: Partitioning,
+    required_ordering: Option<&OrderingRequirements>,
+) -> Result<RepartitionExec> {
+    let merge_ordering = required_ordering
+        .filter(|_| input.output_ordering().is_some())
+        .and_then(|required| requirement_as_ordering(required.first()));
+    if let Some(ordering) = merge_ordering
+        && input
+            .equivalence_properties()
+            .ordering_satisfy(ordering.iter().cloned())?
+    {
+        return RepartitionExec::try_new(input, partitioning)?
+            .with_preserve_order_by(ordering);
+    }
+    Ok(RepartitionExec::try_new(input, partitioning)?.with_preserve_order())
+}
+
+/// Returns `requirement` as an ordering, or `None` if it leaves a sort
+/// direction open.
+fn requirement_as_ordering(requirement: &LexRequirement) -> Option<LexOrdering> {
+    let exprs = requirement
+        .iter()
+        .map(|req| {
+            req.options
+                .map(|options| PhysicalSortExpr::new(Arc::clone(&req.expr), options))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    LexOrdering::new(exprs)
+}
+
 /// Adds RoundRobin repartition operator to the plan increase parallelism.
 ///
 /// # Arguments
@@ -1652,8 +1695,11 @@ fn enforce_distribution_relationships(
                 (Arc::clone(&orig.plan), orig)
             };
 
-            let repartition =
-                RepartitionExec::try_new(input, partitioning)?.with_preserve_order();
+            let repartition = order_preserving_repartition(
+                input,
+                partitioning,
+                children[child_idx].required_input_ordering.as_ref(),
+            )?;
             let plan = Arc::new(repartition) as _;
             children[child_idx].context =
                 DistributionContext::new(plan, true, vec![original_child]);
@@ -1947,11 +1993,11 @@ pub fn ensure_distribution_with_stats(
                         //   requirements.
                         // - Usage of order preserving variants is not desirable (per the flag
                         //   `config.optimizer.prefer_existing_sort`).
-                        let repartition = RepartitionExec::try_new(
+                        let repartition = order_preserving_repartition(
                             Arc::clone(&child.plan),
                             partitioning,
-                        )?
-                        .with_preserve_order();
+                            required_input_ordering.as_ref(),
+                        )?;
                         let plan = Arc::new(repartition) as _;
                         child = DistributionContext::new(plan, true, vec![child]);
                     }

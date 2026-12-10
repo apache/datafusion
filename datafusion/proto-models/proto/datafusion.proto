@@ -1634,6 +1634,9 @@ message RepartitionExecNode{
   // New partitioning variants are stored in `partitioning`.
   Partitioning partitioning = 5;
   bool preserve_order = 6;
+  // The ordering an order-preserving repartition merges its input partitions
+  // by. Empty means the input's output ordering, as before this field existed.
+  repeated PhysicalSortExprNode merge_ordering = 7;
 }
 
 message Partitioning {

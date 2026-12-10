@@ -59,6 +59,7 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 #[cfg(feature = "proto")]
 use datafusion_physical_expr_common::sort_expr::{
+    optional_ordering_try_from_proto, optional_ordering_try_to_proto,
     sort_exprs_try_from_proto, sort_exprs_try_to_proto,
 };
 #[cfg(feature = "proto")]
@@ -1512,7 +1513,8 @@ impl BatchPartitioner {
 ///
 /// If more than one stream is being repartitioned, the output will be some
 /// arbitrary interleaving (and thus unordered) unless
-/// [`Self::with_preserve_order`] specifies otherwise.
+/// [`Self::with_preserve_order`] or [`Self::with_preserve_order_by`] specifies
+/// otherwise.
 ///
 /// # Batch coalescing
 ///
@@ -1598,6 +1600,11 @@ pub struct RepartitionExec {
     /// Boolean flag to decide whether to preserve ordering. If true means
     /// `SortPreservingRepartitionExec`, false means `RepartitionExec`.
     preserve_order: bool,
+    /// The ordering that an order-preserving repartition merges its input
+    /// partitions by, set by [`Self::with_preserve_order_by`]. `None` merges
+    /// by the input's output ordering. Always `None` when `preserve_order` is
+    /// false.
+    merge_ordering: Option<LexOrdering>,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
     /// Optional override for the batch size used by the output coalescer.
@@ -1768,13 +1775,11 @@ impl ExecutionPlan for RepartitionExec {
                 ..Self::clone(&*self)
             })),
             ChildrenPropertiesMode::Recompute => {
-                let mut repartition = RepartitionExec::try_new(
+                let repartition = RepartitionExec::try_new(
                     children.swap_remove(0),
                     self.partitioning().clone(),
-                )?;
-                if self.preserve_order {
-                    repartition = repartition.with_preserve_order();
-                }
+                )?
+                .with_order_preservation_of(&self)?;
                 Ok(Arc::new(repartition))
             }
         }
@@ -2115,11 +2120,9 @@ impl ExecutionPlan for RepartitionExec {
 
         // Delegate to the child and wrap with a new RepartitionExec
         self.input.try_pushdown_sort(order)?.try_map(|new_input| {
-            let mut new_repartition =
-                RepartitionExec::try_new(new_input, self.partitioning().clone())?;
-            if self.preserve_order {
-                new_repartition = new_repartition.with_preserve_order();
-            }
+            let new_repartition =
+                RepartitionExec::try_new(new_input, self.partitioning().clone())?
+                    .with_order_preservation_of(self)?;
             Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
         })
     }
@@ -2140,10 +2143,8 @@ impl ExecutionPlan for RepartitionExec {
                 };
                 // A different layout needs its own channels, router, and metrics.
                 let mut repartition =
-                    Self::try_new(Arc::clone(&self.input), Range(range))?;
-                if self.preserve_order {
-                    repartition = repartition.with_preserve_order();
-                }
+                    Self::try_new(Arc::clone(&self.input), Range(range))?
+                        .with_order_preservation_of(self)?;
                 repartition.batch_size = self.batch_size;
                 return Ok(Some(Arc::new(repartition)));
             }
@@ -2154,6 +2155,7 @@ impl ExecutionPlan for RepartitionExec {
             state: Arc::clone(&self.state),
             metrics: self.metrics.clone(),
             preserve_order: self.preserve_order,
+            merge_ordering: self.merge_ordering.clone(),
             cache: new_properties.into(),
             batch_size: self.batch_size,
         })))
@@ -2171,6 +2173,7 @@ impl ExecutionPlan for RepartitionExec {
             // Runtime metrics, not part of the plan shape.
             metrics: _,
             preserve_order,
+            merge_ordering,
             // Derived plan properties. The output partitioning lives here (it is
             // the plan's own `partitioning`) and *is* serialized below; the rest
             // is recomputed on decode.
@@ -2190,6 +2193,10 @@ impl ExecutionPlan for RepartitionExec {
                         input: Some(Box::new(input)),
                         partitioning: Some(partitioning),
                         preserve_order: *preserve_order,
+                        merge_ordering: optional_ordering_try_to_proto(
+                            merge_ordering.as_ref(),
+                            &ctx.expr_ctx(),
+                        )?,
                     },
                 )),
             ),
@@ -2213,6 +2220,7 @@ impl RepartitionExec {
             input,
             partitioning,
             preserve_order,
+            merge_ordering,
         } = &**repart;
         let input =
             ctx.decode_required_child(input.as_deref(), "RepartitionExec", "input")?;
@@ -2234,10 +2242,16 @@ impl RepartitionExec {
                 )
             })?;
 
+        let merge_ordering = optional_ordering_try_from_proto(
+            merge_ordering,
+            &ctx.expr_ctx(input_schema.as_ref()),
+        )?;
         let mut repart_exec = RepartitionExec::try_new(input, partitioning)?;
-        if *preserve_order {
-            repart_exec = repart_exec.with_preserve_order();
-        }
+        repart_exec = match (*preserve_order, merge_ordering) {
+            (false, _) => repart_exec,
+            (true, None) => repart_exec.with_preserve_order(),
+            (true, Some(ordering)) => repart_exec.with_preserve_order_by(ordering)?,
+        };
         Ok(Arc::new(repart_exec))
     }
 }
@@ -2250,13 +2264,13 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
-        let preserve_order = false;
-        let cache = Self::compute_properties(&input, partitioning, preserve_order);
+        let cache = Self::compute_properties(&input, partitioning, None);
         Ok(RepartitionExec {
             input,
             state: Default::default(),
             metrics: ExecutionPlanMetricsSet::new(),
-            preserve_order,
+            preserve_order: false,
+            merge_ordering: None,
             cache: Arc::new(cache),
             batch_size: None,
         })
@@ -2270,9 +2284,11 @@ impl RepartitionExec {
         vec![preserve_order || input.output_partitioning().partition_count() <= 1]
     }
 
+    /// `merge_ordering` is the ordering the input partitions are merged by, or
+    /// `None` when the repartition does not preserve order.
     fn eq_properties_helper(
         input: &Arc<dyn ExecutionPlan>,
-        preserve_order: bool,
+        merge_ordering: Option<&LexOrdering>,
     ) -> EquivalenceProperties {
         let mut eq_properties = input.equivalence_properties().clone();
         // Fusing several input partitions keeps only the merge key ordering,
@@ -2283,7 +2299,7 @@ impl RepartitionExec {
             // Clear the constants first: an ordering added while they hold
             // implies orderings that hold only within each input partition.
             eq_properties.clear_per_partition_constants();
-            if preserve_order && let Some(ordering) = input.output_ordering() {
+            if let Some(ordering) = merge_ordering {
                 eq_properties.add_ordering(ordering.clone());
             }
         }
@@ -2294,10 +2310,10 @@ impl RepartitionExec {
     fn compute_properties(
         input: &Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
-        preserve_order: bool,
+        merge_ordering: Option<&LexOrdering>,
     ) -> PlanProperties {
         PlanProperties::new(
-            Self::eq_properties_helper(input, preserve_order),
+            Self::eq_properties_helper(input, merge_ordering),
             partitioning,
             input.pipeline_behavior(),
             input.boundedness(),
@@ -2313,6 +2329,10 @@ impl RepartitionExec {
     ///
     /// If the input is not ordered, or has only one partition, this is a no op,
     /// and the node remains a `RepartitionExec`.
+    ///
+    /// The input partitions are merged by the input's output ordering, which
+    /// combines all orderings the input is known to satisfy. Use
+    /// [`Self::with_preserve_order_by`] when a specific ordering is needed.
     pub fn with_preserve_order(mut self) -> Self {
         self.preserve_order =
                 // If the input isn't ordered, there is no ordering to preserve
@@ -2320,9 +2340,60 @@ impl RepartitionExec {
                 // if there is only one input partition, merging is not required
                 // to maintain order
                 self.input.output_partitioning().partition_count() > 1;
-        let eq_properties = Self::eq_properties_helper(&self.input, self.preserve_order);
+        self.merge_ordering = None;
+        let eq_properties = Self::eq_properties_helper(&self.input, self.sort_exprs());
         Arc::make_mut(&mut self.cache).set_eq_properties(eq_properties);
         self
+    }
+
+    /// Specify that this repartitioning operation should preserve `ordering`
+    /// by merging its input partitions by it. The output then satisfies
+    /// `ordering`, and none of the other orderings of the input.
+    ///
+    /// Unlike [`Self::with_preserve_order`], which merges by all orderings of
+    /// the input combined, this merges by exactly the ordering a parent
+    /// operator needs, even when the input satisfies other orderings as well.
+    ///
+    /// If the input has only one partition, this is a no op, and the node
+    /// remains a `RepartitionExec`.
+    ///
+    /// Returns an error if the input does not satisfy `ordering`.
+    pub fn with_preserve_order_by(mut self, ordering: LexOrdering) -> Result<Self> {
+        if !self
+            .input
+            .equivalence_properties()
+            .ordering_satisfy(ordering.iter().cloned())?
+        {
+            return internal_err!(
+                "RepartitionExec cannot preserve ordering [{ordering}]: its input does not satisfy it"
+            );
+        }
+        self.preserve_order = self.input.output_partitioning().partition_count() > 1;
+        self.merge_ordering = self.preserve_order.then_some(ordering);
+        let eq_properties = Self::eq_properties_helper(&self.input, self.sort_exprs());
+        Arc::make_mut(&mut self.cache).set_eq_properties(eq_properties);
+        Ok(self)
+    }
+
+    /// Preserves order the way `other` does, for a copy of `other` built on a
+    /// new input. A merge ordering that the new input no longer satisfies is
+    /// replaced by the new input's output ordering, as
+    /// [`Self::with_preserve_order`] does.
+    fn with_order_preservation_of(self, other: &Self) -> Result<Self> {
+        if !other.preserve_order {
+            return Ok(self);
+        }
+        match &other.merge_ordering {
+            Some(ordering)
+                if self
+                    .input
+                    .equivalence_properties()
+                    .ordering_satisfy(ordering.iter().cloned())? =>
+            {
+                self.with_preserve_order_by(ordering.clone())
+            }
+            _ => Ok(self.with_preserve_order()),
+        }
     }
 
     /// Override the target batch size used by the output coalescer.
@@ -2343,7 +2414,9 @@ impl RepartitionExec {
     /// Return the sort expressions that are used to merge
     fn sort_exprs(&self) -> Option<&LexOrdering> {
         if self.preserve_order {
-            self.input.output_ordering()
+            self.merge_ordering
+                .as_ref()
+                .or_else(|| self.input.output_ordering())
         } else {
             None
         }
