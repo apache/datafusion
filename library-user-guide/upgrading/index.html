@@ -1113,8 +1113,9 @@ the decoding session’s <code class="docutils literal notranslate"><span class=
 <span class="n">config</span><span class="p">.</span><span class="n">update_extension</span><span class="p">(</span><span class="n">MySink</span><span class="p">::</span><span class="n">register_proto</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
 </pre></div>
 </div>
-<p><a class="reference external" href="https://github.com/apache/datafusion/issues/27941">Issue #27941</a> tracks the
-decoder work.</p>
+<p>See the <a class="reference external" href="https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs"><code class="docutils literal notranslate"><span class="pre">extension_crate</span></code> example</a>
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.</p>
 </section>
 <section id="missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">
 <h3>Missing Parquet null counts from older parquet-rs writers mean zero again<a class="headerlink" href="#missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again" title="Link to this heading">#</a></h3>
