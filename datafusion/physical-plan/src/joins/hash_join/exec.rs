@@ -1080,6 +1080,47 @@ impl HashJoinExec {
         )
     }
 
+    /// Redirects projected build-side join-key columns to read from the
+    /// corresponding probe-side column for inner equi-joins where value
+    /// equality guarantees bit-identical representations.
+    ///
+    /// Gathering from the current probe batch avoids random accesses into the
+    /// full build-side buffer and lets output materialization reuse a single
+    /// probe gather when both key columns are projected. Output schema
+    /// metadata (field names, nullability, custom metadata) is unaffected
+    /// because `self.schema()` is unchanged.
+    fn elide_inner_build_key_columns(&self, column_indices: &mut [ColumnIndex]) {
+        if self.join_type != JoinType::Inner
+            || self.null_equality != NullEquality::NullEqualsNothing
+            || self.null_aware
+        {
+            return;
+        }
+
+        let left_schema = self.left.schema();
+        let right_schema = self.right.schema();
+
+        for ci in column_indices.iter_mut() {
+            if ci.side != JoinSide::Left {
+                continue;
+            }
+            let Some(right_idx) = self.on.iter().find_map(|(left_key, right_key)| {
+                if !is_column_at(left_key, ci.index) {
+                    return None;
+                }
+                let right_col = right_key.downcast_ref::<Column>()?;
+                let left_dt = left_schema.fields().get(ci.index)?.data_type();
+                let right_dt = right_schema.fields().get(right_col.index())?.data_type();
+                (left_dt == right_dt && is_exact_value_equality_type(left_dt))
+                    .then_some(right_col.index())
+            }) else {
+                continue;
+            };
+            ci.side = JoinSide::Right;
+            ci.index = right_idx;
+        }
+    }
+
     /// Maps each output column that is a plain `Column` join key on one side
     /// to the key expression on the other side, as `(to_right, to_left)`.
     ///
@@ -1852,13 +1893,14 @@ impl ExecutionPlan for HashJoinExec {
         let right_stream = self.right.execute(partition, Arc::clone(&context))?;
 
         // update column indices to reflect the projection
-        let column_indices_after_projection = match self.projection.as_ref() {
+        let mut column_indices_after_projection = match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
                 .map(|i| self.column_indices[*i].clone())
                 .collect(),
             None => self.column_indices.clone(),
         };
+        self.elide_inner_build_key_columns(&mut column_indices_after_projection);
 
         let on_right = self
             .on
@@ -2858,6 +2900,37 @@ type KeyTransferMap = HashMap<usize, PhysicalExprRef>;
 fn is_column_at(expr: &PhysicalExprRef, index: usize) -> bool {
     expr.downcast_ref::<Column>()
         .is_some_and(|column| column.index() == index)
+}
+
+/// Returns `true` when equi-join equality between two non-null values of `dt`
+/// guarantees bit-identical Arrow values, making probe-side substitution safe.
+///
+/// Floating-point types are excluded because `-0.0` and `+0.0` compare equal
+/// with distinct bit patterns; variable-length, dictionary, nested, and
+/// interval types are excluded to avoid encoding or representation drift.
+fn is_exact_value_equality_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+            | DataType::Duration(_)
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
 }
 
 /// Marks every parent filter whose columns are all join keys in `key_map` as
@@ -12790,6 +12863,598 @@ mod tests {
             .await
             .unwrap_err();
         assert_contains!(error.to_string(), "Resources exhausted");
+        Ok(())
+    }
+
+    fn single_batch_exec(batch: &RecordBatch) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(TestMemoryExec::try_new_exec(
+            &[vec![batch.clone()]],
+            batch.schema(),
+            None,
+        )?)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn run_elision_join(
+        left: &RecordBatch,
+        right: &RecordBatch,
+        on: JoinOn,
+        filter: Option<JoinFilter>,
+        projection: Option<Vec<usize>>,
+        mode: PartitionMode,
+        null_equality: NullEquality,
+        enable_migration: bool,
+        batch_size: Option<usize>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        let join = HashJoinExec::try_new(
+            single_batch_exec(left)?,
+            single_batch_exec(right)?,
+            on,
+            filter,
+            &JoinType::Inner,
+            projection,
+            mode,
+            null_equality,
+            false,
+        )?;
+        let out_schema = join.schema();
+        let mut config = SessionConfig::default();
+        if let Some(bs) = batch_size {
+            config = config.with_batch_size(bs);
+        }
+        config.options_mut().execution.enable_migration_hash_join = enable_migration;
+        let ctx = Arc::new(TaskContext::default().with_session_config(config));
+        let batches = common::collect(join.execute(0, ctx)?).await?;
+        Ok((out_schema, batches))
+    }
+
+    #[test]
+    fn test_inner_build_key_elision_eligibility_matrix() -> Result<()> {
+        let make_exec = |left_dt: DataType,
+                         right_dt: DataType,
+                         join_type: JoinType,
+                         null_equality: NullEquality,
+                         expr_right_key: bool|
+         -> Result<HashJoinExec> {
+            let left_batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("lk", left_dt, false),
+                Field::new("lv", DataType::Int32, false),
+            ])));
+            let right_batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("rk", right_dt, true),
+                Field::new("rv", DataType::Int32, false),
+            ])));
+            let right_key: PhysicalExprRef = if expr_right_key {
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("rk", 0)),
+                    Operator::Plus,
+                    lit(0i64),
+                ))
+            } else {
+                Arc::new(Column::new("rk", 0))
+            };
+            HashJoinExec::try_new(
+                single_batch_exec(&left_batch)?,
+                single_batch_exec(&right_batch)?,
+                vec![(Arc::new(Column::new("lk", 0)), right_key)],
+                None,
+                &join_type,
+                None,
+                PartitionMode::CollectLeft,
+                null_equality,
+                false,
+            )
+        };
+
+        let left_col0 = ColumnIndex {
+            index: 0,
+            side: JoinSide::Left,
+        };
+        let right_col0 = ColumnIndex {
+            index: 0,
+            side: JoinSide::Right,
+        };
+
+        for dt in [
+            DataType::Boolean,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt64,
+            DataType::Date32,
+            DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Microsecond,
+                Some("UTC".into()),
+            ),
+            DataType::Decimal128(15, 2),
+        ] {
+            let join = make_exec(
+                dt.clone(),
+                dt,
+                JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?;
+            let mut cols = join.column_indices.clone();
+            join.elide_inner_build_key_columns(&mut cols);
+            assert_eq!(cols[0], right_col0);
+            assert_eq!(
+                cols[1],
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left
+                }
+            );
+        }
+
+        for dt in [
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Utf8,
+            DataType::Utf8View,
+            DataType::Binary,
+        ] {
+            let join = make_exec(
+                dt.clone(),
+                dt,
+                JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?;
+            let mut cols = join.column_indices.clone();
+            join.elide_inner_build_key_columns(&mut cols);
+            assert_eq!(cols[0], left_col0);
+        }
+
+        for jt in [
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::RightSemi,
+            JoinType::LeftAnti,
+            JoinType::RightAnti,
+            JoinType::LeftMark,
+            JoinType::RightMark,
+        ] {
+            let join = make_exec(
+                DataType::Int64,
+                DataType::Int64,
+                jt,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?;
+            let before = join.column_indices.clone();
+            let mut after = before.clone();
+            join.elide_inner_build_key_columns(&mut after);
+            assert_eq!(after, before);
+        }
+
+        let ineligible_cases = [
+            (
+                DataType::Int64,
+                DataType::Int64,
+                NullEquality::NullEqualsNull,
+                false,
+            ),
+            (
+                DataType::Int64,
+                DataType::Int64,
+                NullEquality::NullEqualsNothing,
+                true,
+            ),
+            (
+                DataType::Decimal128(10, 2),
+                DataType::Decimal128(18, 2),
+                NullEquality::NullEqualsNothing,
+                false,
+            ),
+            (
+                DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                ),
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+                NullEquality::NullEqualsNothing,
+                false,
+            ),
+        ];
+        for (left_dt, right_dt, null_eq, expr_right) in ineligible_cases {
+            let join =
+                make_exec(left_dt, right_dt, JoinType::Inner, null_eq, expr_right)?;
+            let mut cols = join.column_indices.clone();
+            join.elide_inner_build_key_columns(&mut cols);
+            assert_eq!(cols[0], left_col0);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_float_negative_zero_preserved() -> Result<()> {
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "lk",
+                DataType::Float64,
+                false,
+            )])),
+            vec![Arc::new(Float64Array::from(vec![-0.0f64, 1.5f64]))],
+        )?;
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "rk",
+                DataType::Float64,
+                false,
+            )])),
+            vec![Arc::new(Float64Array::from(vec![0.0f64, 1.5f64]))],
+        )?;
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("lk", 0)),
+            Arc::new(Column::new("rk", 0)),
+        )];
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for enable_migration in [true, false] {
+                let (_, batches) = run_elision_join(
+                    &left_batch,
+                    &right_batch,
+                    on.clone(),
+                    None,
+                    None,
+                    mode,
+                    NullEquality::NullEqualsNothing,
+                    enable_migration,
+                    None,
+                )
+                .await?;
+                let mut neg_zero_found = false;
+                for batch in &batches {
+                    let lk = batch.column(0).as_primitive::<Float64Type>();
+                    let rk = batch.column(1).as_primitive::<Float64Type>();
+                    for i in 0..batch.num_rows() {
+                        if lk.value(i) == 0.0 {
+                            assert_eq!(lk.value(i).to_bits(), (-0.0f64).to_bits());
+                            assert_eq!(rk.value(i).to_bits(), (0.0f64).to_bits());
+                            neg_zero_found = true;
+                        }
+                    }
+                }
+                assert!(neg_zero_found);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_metadata_nullability_and_filter() -> Result<()>
+    {
+        let mut left_meta = HashMap::new();
+        left_meta.insert("origin".to_string(), "left_key".to_string());
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("l_key", DataType::Int64, false)
+                    .with_metadata(left_meta.clone()),
+                Field::new("l_val", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![100, 5, 300])),
+            ],
+        )?;
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("r_key", DataType::Int64, true),
+                Field::new("r_val", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![1, 50, 50, 50, 1])),
+            ],
+        )?;
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l_val", 0)),
+                Operator::Gt,
+                Arc::new(Column::new("r_val", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("l_val", DataType::Int32, false),
+                Field::new("r_val", DataType::Int32, false),
+            ])),
+        );
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("l_key", 0)),
+            Arc::new(Column::new("r_key", 0)),
+        )];
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for enable_migration in [true, false] {
+                let (out_schema, batches) = run_elision_join(
+                    &left_batch,
+                    &right_batch,
+                    on.clone(),
+                    Some(filter.clone()),
+                    Some(vec![0, 1]),
+                    mode,
+                    NullEquality::NullEqualsNothing,
+                    enable_migration,
+                    None,
+                )
+                .await?;
+                assert_eq!(out_schema.field(0).name(), "l_key");
+                assert!(!out_schema.field(0).is_nullable());
+                assert_eq!(out_schema.field(0).metadata(), &left_meta);
+
+                let mut rows: Vec<(i64, i32)> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        assert_eq!(b.schema(), out_schema);
+                        assert!(b.column(0).nulls().is_none());
+                        let keys =
+                            b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                        let vals = b.column(1).as_primitive::<Int32Type>();
+                        (0..b.num_rows()).map(move |i| (keys.value(i), vals.value(i)))
+                    })
+                    .collect();
+                rows.sort_unstable();
+                assert_eq!(rows, vec![(10, 100), (30, 300)]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_null_equals_null_executes_correctly()
+    -> Result<()> {
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("lk", DataType::Int64, true),
+                Field::new("lv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(1)])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )?;
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("rk", DataType::Int64, true),
+                Field::new("rv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(1)])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )?;
+        let (_, batches) = run_elision_join(
+            &left_batch,
+            &right_batch,
+            vec![(
+                Arc::new(Column::new("lk", 0)),
+                Arc::new(Column::new("rk", 0)),
+            )],
+            None,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNull,
+            true,
+            None,
+        )
+        .await?;
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_select_star_composite_keys_reuses_probe_arrays()
+    -> Result<()> {
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("lk1", DataType::Int64, false),
+                Field::new("lk2", DataType::Int32, false),
+                Field::new("lv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int32Array::from(vec![100, 200, 300, 400])),
+            ],
+        )?;
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("rk1", DataType::Int64, true),
+                Field::new("rk2", DataType::Int32, true),
+                Field::new("rv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(1), Some(3), Some(4)])),
+                Arc::new(Int32Array::from(vec![
+                    Some(10),
+                    Some(10),
+                    Some(30),
+                    Some(40),
+                ])),
+                Arc::new(Int32Array::from(vec![9, 1000, 3000, 4000])),
+            ],
+        )?;
+        let on: JoinOn = vec![
+            (
+                Arc::new(Column::new("lk1", 0)),
+                Arc::new(Column::new("rk1", 0)),
+            ),
+            (
+                Arc::new(Column::new("lk2", 1)),
+                Arc::new(Column::new("rk2", 1)),
+            ),
+        ];
+
+        // With `batch_size = 4`, the coalescer's bypass threshold is `4 / 2 = 2`.
+        // The 3 matched rows bypass coalescing directly so `Arc::ptr_eq` verifies
+        // that `execute()` elided both build keys and reused the probe gathers.
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for enable_migration in [true, false] {
+                let (_, batches) = run_elision_join(
+                    &left_batch,
+                    &right_batch,
+                    on.clone(),
+                    None,
+                    None,
+                    mode,
+                    NullEquality::NullEqualsNothing,
+                    enable_migration,
+                    Some(4),
+                )
+                .await?;
+                assert_eq!(batches.len(), 1);
+                let b = &batches[0];
+                assert_eq!(b.num_rows(), 3);
+                assert!(Arc::ptr_eq(b.column(0), b.column(3)));
+                assert!(Arc::ptr_eq(b.column(1), b.column(4)));
+                assert!(b.column(0).nulls().is_none());
+                assert!(b.column(1).nulls().is_none());
+
+                let lk1 = b.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+                let lk2 = b.column(1).as_primitive::<Int32Type>();
+                let lv = b.column(2).as_primitive::<Int32Type>();
+                let rv = b.column(5).as_primitive::<Int32Type>();
+                let mut rows: Vec<_> = (0..b.num_rows())
+                    .map(|i| (lk1.value(i), lk2.value(i), lv.value(i), rv.value(i)))
+                    .collect();
+                rows.sort_unstable();
+                assert_eq!(
+                    rows,
+                    vec![(1, 10, 100, 1000), (3, 30, 300, 3000), (4, 40, 400, 4000)]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_sliced_nullable_boolean_probe_key() -> Result<()>
+    {
+        use arrow::array::BooleanArray;
+
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("lk", DataType::Boolean, false),
+                Field::new("lv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(BooleanArray::from(vec![true, false])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )?;
+
+        // Slice past the leading NULL so the probe Boolean key keeps a non-zero
+        // offset and a retained all-valid NullBuffer (`nulls().is_some()`).
+        let full_rk = BooleanArray::from(vec![None, Some(true), Some(false), Some(true)]);
+        let sliced_rk = full_rk.slice(1, 3);
+        assert!(sliced_rk.nulls().is_some());
+        assert_eq!(sliced_rk.null_count(), 0);
+
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("rk", DataType::Boolean, true),
+                Field::new("rv", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(sliced_rk),
+                Arc::new(Int32Array::from(vec![100, 200, 300])),
+            ],
+        )?;
+        let on: JoinOn = vec![(
+            Arc::new(Column::new("lk", 0)),
+            Arc::new(Column::new("rk", 0)),
+        )];
+
+        for enable_migration in [true, false] {
+            let (_, batches) = run_elision_join(
+                &left_batch,
+                &right_batch,
+                on.clone(),
+                None,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                enable_migration,
+                Some(4),
+            )
+            .await?;
+            assert_eq!(batches.len(), 1);
+            let b = &batches[0];
+            assert_eq!(b.num_rows(), 3);
+            assert!(Arc::ptr_eq(b.column(0), b.column(2)));
+            assert!(b.column(0).nulls().is_none());
+
+            let lk = b.column(0).as_boolean();
+            let lv = b.column(1).as_primitive::<Int32Type>();
+            let rv = b.column(3).as_primitive::<Int32Type>();
+            let mut rows: Vec<_> = (0..b.num_rows())
+                .map(|i| (lk.value(i), lv.value(i), rv.value(i)))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                vec![(false, 20, 200), (true, 10, 100), (true, 10, 300)]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inner_build_key_elision_out_of_range_public_key_returns_err()
+    -> Result<()> {
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("lk", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )?;
+        let right_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )?;
+
+        for enable_migration in [true, false] {
+            let mut join = HashJoinExec::try_new(
+                single_batch_exec(&left_batch)?,
+                single_batch_exec(&right_batch)?,
+                vec![(
+                    Arc::new(Column::new("lk", 0)),
+                    Arc::new(Column::new("rk", 0)),
+                )],
+                None,
+                &JoinType::Inner,
+                Some(vec![0]),
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?;
+            // Public `on` can be mutated after construction; `execute()` must not
+            // panic on out-of-range indices and must let evaluation return an error.
+            join.on[0].1 = Arc::new(Column::new("rk", 99));
+
+            let mut config = SessionConfig::default();
+            config.options_mut().execution.enable_migration_hash_join = enable_migration;
+            let ctx = Arc::new(TaskContext::default().with_session_config(config));
+            let stream = join.execute(0, ctx)?;
+            assert!(common::collect(stream).await.is_err());
+        }
         Ok(())
     }
 }

@@ -45,8 +45,8 @@ use crate::{
     joins::utils::{
         BuildProbeJoinMetrics, ColumnIndex, JoinFilter, JoinHashMapType,
         StatefulStreamResult, adjust_indices_by_join_type, apply_join_filter_to_indices,
-        build_batch_empty_build_side, build_batch_from_indices,
-        need_produce_result_in_final,
+        build_batch_empty_build_side, build_batch_from_indices_with_dedup,
+        compute_duplicate_column_sources, need_produce_result_in_final,
     },
 };
 
@@ -414,6 +414,9 @@ pub(super) struct HashJoinStream {
     join_metrics: BuildProbeJoinMetrics,
     /// Information of index and left / right placement of columns
     column_indices: Vec<ColumnIndex>,
+    /// Precomputed duplicate `(side, index)` map for `column_indices`;
+    /// `None` when every output column is distinct.
+    duplicate_column_sources: Option<Vec<Option<usize>>>,
     /// Defines the null equality for the join.
     null_equality: NullEquality,
     /// State of the stream
@@ -601,6 +604,7 @@ impl HashJoinStream {
         // Create output buffer with coalescing and optional fetch limit.
         let output_buffer =
             LimitedBatchCoalescer::new(Arc::clone(&schema), batch_size, fetch);
+        let duplicate_column_sources = compute_duplicate_column_sources(&column_indices);
 
         Self {
             partition,
@@ -612,6 +616,7 @@ impl HashJoinStream {
             random_state,
             join_metrics,
             column_indices,
+            duplicate_column_sources,
             null_equality,
             state,
             build_side,
@@ -1035,13 +1040,14 @@ impl HashJoinStream {
                 (build_side.left_data.batch(), &state.batch, JoinSide::Left)
             };
 
-        let batch = build_batch_from_indices(
+        let batch = build_batch_from_indices_with_dedup(
             &self.schema,
             build_batch,
             probe_batch,
             &left_indices,
             &right_indices,
             &self.column_indices,
+            self.duplicate_column_sources.as_deref(),
             join_side,
             self.join_type,
             None,
@@ -1176,13 +1182,14 @@ impl HashJoinStream {
         // Push this chunk of final indices to output buffer
         if !left_side.is_empty() {
             let empty_right_batch = RecordBatch::new_empty(self.right.schema());
-            let batch = build_batch_from_indices(
+            let batch = build_batch_from_indices_with_dedup(
                 &self.schema,
                 build_side.left_data.batch(),
                 &empty_right_batch,
                 &left_side,
                 &right_side,
                 &self.column_indices,
+                self.duplicate_column_sources.as_deref(),
                 JoinSide::Left,
                 self.join_type,
                 mark_column.as_ref(),
