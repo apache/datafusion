@@ -1246,7 +1246,6 @@ fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
 /// The column a literal `IN` list tests, its distinct non-null values, and
 /// whether the list holds a NULL. The list must test a bare column and hold
 /// only literals.
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn literal_in_list(
     in_list: &InListExpr,
 ) -> Option<(usize, impl ExactSizeIterator<Item = &ScalarValue>, bool)> {
