@@ -248,6 +248,31 @@ scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.
 
+### `FileMetadataCache` is keyed by object store and path
+
+`FileMetadataCache` is shared by all object stores of a `RuntimeEnv` but was
+keyed only by the file's path, so files with the same path in different stores
+could be served each other's metadata. Its key is now `FileMetadataCacheKey`, the
+store's `ObjectStoreUrl` together with the path:
+
+```diff
+- pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
++ pub type FileMetadataCache = dyn Cache<FileMetadataCacheKey, CachedFileMetadataEntry>;
+```
+
+The store's `ObjectStoreUrl` is now passed along with the cache:
+
+- `CachedParquetFileReaderFactory::new` takes it as a new second argument.
+- `DFParquetMetadata::with_file_metadata_cache` and
+  `ParquetFileReader::with_metadata_cache` take
+  `Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>`.
+- `ObjectStoreRegistry` has a new required method, `get_store_url`, the reverse
+  of `get_store`. A registry that wraps another should forward it. Returning
+  `None` is correct, but disables metadata caching where only the `ObjectStore`
+  is known, such as schema inference.
+- The `metadata_cache` table function in `datafusion-cli` has a new first
+  column, `object_store_url`.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which

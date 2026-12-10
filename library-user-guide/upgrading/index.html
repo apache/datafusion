@@ -681,6 +681,30 @@ scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.</p>
 </section>
+<section id="filemetadatacache-is-keyed-by-object-store-and-path">
+<h3><code class="docutils literal notranslate"><span class="pre">FileMetadataCache</span></code> is keyed by object store and path<a class="headerlink" href="#filemetadatacache-is-keyed-by-object-store-and-path" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">FileMetadataCache</span></code> is shared by all object stores of a <code class="docutils literal notranslate"><span class="pre">RuntimeEnv</span></code> but was
+keyed only by the file’s path, so files with the same path in different stores
+could be served each other’s metadata. Its key is now <code class="docutils literal notranslate"><span class="pre">FileMetadataCacheKey</span></code>, the
+store’s <code class="docutils literal notranslate"><span class="pre">ObjectStoreUrl</span></code> together with the path:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">- pub type FileMetadataCache = dyn Cache&lt;Path, CachedFileMetadataEntry&gt;;</span>
+<span class="gi">+ pub type FileMetadataCache = dyn Cache&lt;FileMetadataCacheKey, CachedFileMetadataEntry&gt;;</span>
+</pre></div>
+</div>
+<p>The store’s <code class="docutils literal notranslate"><span class="pre">ObjectStoreUrl</span></code> is now passed along with the cache:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">CachedParquetFileReaderFactory::new</span></code> takes it as a new second argument.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">DFParquetMetadata::with_file_metadata_cache</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ParquetFileReader::with_metadata_cache</span></code> take
+<code class="docutils literal notranslate"><span class="pre">Option&lt;(Arc&lt;FileMetadataCache&gt;,</span> <span class="pre">ObjectStoreUrl)&gt;</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ObjectStoreRegistry</span></code> has a new required method, <code class="docutils literal notranslate"><span class="pre">get_store_url</span></code>, the reverse
+of <code class="docutils literal notranslate"><span class="pre">get_store</span></code>. A registry that wraps another should forward it. Returning
+<code class="docutils literal notranslate"><span class="pre">None</span></code> is correct, but disables metadata caching where only the <code class="docutils literal notranslate"><span class="pre">ObjectStore</span></code>
+is known, such as schema inference.</p></li>
+<li><p>The <code class="docutils literal notranslate"><span class="pre">metadata_cache</span></code> table function in <code class="docutils literal notranslate"><span class="pre">datafusion-cli</span></code> has a new first
+column, <code class="docutils literal notranslate"><span class="pre">object_store_url</span></code>.</p></li>
+</ul>
+</section>
 <section id="copy-to-ordering">
 <h3><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering<a class="headerlink" href="#copy-to-ordering" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> no longer guarantees preservation of its input’s ordering, which
@@ -1250,6 +1274,7 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pruningpredicate-has-a-statistics-key-type"><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#literalguarantee-moved-to-datafusion-pruning"><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#filemetadatacache-is-keyed-by-object-store-and-path"><code class="docutils literal notranslate"><span class="pre">FileMetadataCache</span></code> is keyed by object store and path</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#set-parses-runtime-byte-sizes-exactly"><code class="docutils literal notranslate"><span class="pre">SET</span></code> parses runtime byte sizes exactly</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitioned-by-column-names-are-normalized-like-other-identifiers"><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers</a></li>
