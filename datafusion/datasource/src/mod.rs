@@ -377,7 +377,7 @@ impl PartitionedFile {
     /// and `false` if all statistics are `Precision::Absent`.
     pub fn has_statistics(&self) -> bool {
         if let Some(stats) = &self.statistics {
-            stats.column_statistics.iter().any(|col_stats| {
+            stats.column_statistics.iter_known().any(|(_, col_stats)| {
                 col_stats.null_count != Precision::Absent
                     || col_stats.max_value != Precision::Absent
                     || col_stats.min_value != Precision::Absent

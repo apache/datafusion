@@ -1767,11 +1767,10 @@ impl AggregateExec {
         }
 
         let schema = self.schema();
-        for (idx, column_stats) in column_statistics
-            .iter_mut()
-            .take(self.group_by().expr.len())
-            .enumerate()
-        {
+        for idx in 0..self.group_by().expr.len() {
+            let Some(column_stats) = column_statistics.get_mut(idx) else {
+                break;
+            };
             let typed_null = ScalarValue::try_from(schema.field(idx).data_type())
                 .unwrap_or(ScalarValue::Null);
             let mut null_bound = Precision::Exact(typed_null);

@@ -2010,9 +2010,8 @@ fn constant_columns_from_stats(
 
     for (idx, column_stats) in statistics
         .column_statistics
-        .iter()
-        .take(file_schema.fields().len())
-        .enumerate()
+        .iter_known()
+        .take_while(|(idx, _)| *idx < file_schema.fields().len())
     {
         let field = file_schema.field(idx);
         if let Some(value) =

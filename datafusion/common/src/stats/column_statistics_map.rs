@@ -206,8 +206,42 @@ impl ColumnStatisticsMap {
 
     /// Returns an iterator over the `(index, statistics)` pairs of the stored
     /// columns, in index order. Columns not visited have unknown statistics.
-    pub fn iter_known(&self) -> impl Iterator<Item = (usize, &ColumnStatistics)> {
+    pub fn iter_known(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (usize, &ColumnStatistics)> {
         self.entries.iter().map(|(i, c)| (*i, c))
+    }
+
+    /// Applies `f` to the statistics of every column and returns the
+    /// results, or `None` if `f` returns `None` for any column.
+    ///
+    /// A column without stored statistics counts as `f` returning `None`, so
+    /// this costs time in the stored columns only. `f` must return `None` for
+    /// unknown statistics.
+    pub fn all_known<'a, T>(
+        &'a self,
+        f: impl FnMut(&'a ColumnStatistics) -> Option<T>,
+    ) -> Option<std::vec::IntoIter<T>> {
+        if self.entries.len() != self.len {
+            return None;
+        }
+        self.entries
+            .iter()
+            .map(|(_, c)| c)
+            .map(f)
+            .collect::<Option<Vec<_>>>()
+            .map(Vec::into_iter)
+    }
+
+    /// Returns an iterator over the `(index, statistics)` pairs of the stored
+    /// columns for update, in index order.
+    ///
+    /// To update a column without stored statistics too, call
+    /// [`Self::get_mut`] for it first: that stores an entry.
+    pub fn iter_known_mut(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = (usize, &mut ColumnStatistics)> {
+        self.entries.iter_mut().map(|(i, c)| (*i, c))
     }
 
     /// Returns an iterator over the statistics of every column for update, in
@@ -574,6 +608,25 @@ mod tests {
         assert_eq!(m.to_vec(), vec![unknown(), col(1), unknown(), col(3)]);
         let mut e = ColumnStatisticsMap::default();
         assert_eq!(e.pop(), None);
+    }
+
+    #[test]
+    fn iter_known_mut_visits_stored_columns() {
+        let mut m = sparse();
+        m.get_mut(2);
+        for (i, c) in m.iter_known_mut() {
+            c.distinct_count = Precision::Exact(i);
+        }
+        assert_eq!(
+            m.iter_known()
+                .map(|(i, c)| (i, c.distinct_count))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, Precision::Exact(1)),
+                (2, Precision::Exact(2)),
+                (4, Precision::Exact(4))
+            ]
+        );
     }
 
     #[test]

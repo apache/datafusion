@@ -701,10 +701,10 @@ fn estimate_join_cardinality(
                 // the existing statistics, which might yield subpar results
                 // (although it is true, esp regarding min/max). For a better
                 // estimation, we need filter selectivity analysis first.
-                column_statistics: left_column_statistics
-                    .into_iter()
-                    .chain(right_column_statistics)
-                    .collect(),
+                column_statistics: {
+                    left_column_statistics.append(right_column_statistics);
+                    left_column_statistics
+                },
             })
         }
 
@@ -839,7 +839,7 @@ fn equijoin_column_indices(
 /// an anti join keeps all of them. Under null-equal joins, null keys can match
 /// and are treated like the rest of the subset.
 fn normalize_semi_anti_join_column_statistics(
-    column_statistics: ColumnStatisticsMap,
+    mut column_statistics: ColumnStatisticsMap,
     input_num_rows: &Precision<usize>,
     output_num_rows: usize,
     join_key_indices: &[usize],
@@ -848,11 +848,14 @@ fn normalize_semi_anti_join_column_statistics(
 ) -> ColumnStatisticsMap {
     let input_num_rows = input_num_rows.get_value().copied().unwrap_or(0);
 
-    column_statistics
-        .into_iter()
-        .enumerate()
-        .map(|(idx, stats)| {
-            let mut stats = stats.to_inexact();
+    // A key column can get a known null count from unknown statistics, so it
+    // gets an entry. Every other column without one stays unknown.
+    for &idx in join_key_indices {
+        column_statistics.get_mut(idx);
+    }
+    for (idx, stats) in column_statistics.iter_known_mut() {
+        *stats = {
+            let mut stats = std::mem::take(stats).to_inexact();
             stats.null_count = if join_key_indices.contains(&idx) {
                 normalize_semi_anti_join_key_null_count(
                     stats.null_count,
@@ -877,8 +880,9 @@ fn normalize_semi_anti_join_column_statistics(
                 scale_subset_count(stats.byte_size, input_num_rows, output_num_rows);
             stats.sum_value = Precision::Absent;
             stats
-        })
-        .collect()
+        };
+    }
+    column_statistics
 }
 
 fn normalize_semi_anti_join_key_null_count(
@@ -978,7 +982,12 @@ fn estimate_join_null_counts(
     null_equality: NullEquality,
     null_matches: Precision<usize>,
 ) {
-    for (idx, column_stats) in column_statistics.iter_mut().enumerate() {
+    // A key column can get a known null count from unknown statistics, so it
+    // gets an entry. Every other column without one stays unknown.
+    for &(key, _) in keys {
+        column_statistics.get_mut(key);
+    }
+    for (idx, column_stats) in column_statistics.iter_known_mut() {
         let null_count = column_stats.null_count;
         let nulls_cannot_match = keys.iter().any(|&(key, opposite_nulls)| {
             key == idx
@@ -1042,11 +1051,8 @@ fn total_byte_size_from_column_statistics(
     column_statistics: &ColumnStatisticsMap,
 ) -> Precision<usize> {
     column_statistics
-        .iter()
-        .map(|stats| stats.byte_size.get_value().copied())
-        .try_fold(0usize, |acc, byte_size| {
-            byte_size.map(|byte_size| acc.saturating_add(byte_size))
-        })
+        .all_known(|stats| stats.byte_size.get_value().copied())
+        .map(|sizes| sizes.fold(0usize, usize::saturating_add))
         .map(Precision::Inexact)
         .unwrap_or(Precision::Absent)
 }

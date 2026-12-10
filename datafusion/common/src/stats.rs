@@ -605,9 +605,8 @@ impl Statistics {
         // otherwise fall back to scaling the original total_byte_size
         let sum_scan_bytes: Option<usize> = self
             .column_statistics
-            .iter()
-            .map(|cs| cs.byte_size.get_value().copied())
-            .try_fold(0usize, |acc, val| val.map(|v| acc + v));
+            .all_known(|cs| cs.byte_size.get_value().copied())
+            .map(|sizes| sizes.sum());
 
         self.total_byte_size = match sum_scan_bytes {
             Some(sum) => Precision::Inexact(sum),

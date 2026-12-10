@@ -572,12 +572,14 @@ impl FilterExec {
         }
         // A fetch only drops rows. A count that is exactly zero stays exact, and
         // so does a column with one value in every row while rows remain.
-        for (column_stats, input) in stats.column_statistics.iter_mut().zip(input_columns)
-        {
+        // `with_fetch` keeps the stored columns, and an unknown input column
+        // stays unknown, so only the stored columns change.
+        for (idx, column_stats) in stats.column_statistics.iter_known_mut() {
+            let input = &input_columns[idx];
             if input.null_count == Precision::Exact(0) {
                 if fetch > 0 && input.is_singleton() {
-                    column_stats.min_value = input.min_value;
-                    column_stats.max_value = input.max_value;
+                    column_stats.min_value = input.min_value.clone();
+                    column_stats.max_value = input.max_value.clone();
                     if input.distinct_count == Precision::Exact(1) {
                         column_stats.distinct_count = input.distinct_count;
                     }
@@ -1808,7 +1810,8 @@ fn null_check_statistics(
         })
     };
     stats.total_byte_size = scale_bytes(stats.total_byte_size);
-    for column_stats in stats.column_statistics.iter_mut() {
+    // `num_rows` is not `Exact(0)` here, so an unknown column stays unknown.
+    for (_, column_stats) in stats.column_statistics.iter_known_mut() {
         column_stats.null_count = cap_at_rows(column_stats.null_count, num_rows);
         column_stats.distinct_count = cap_at_rows(column_stats.distinct_count, num_rows);
         column_stats.byte_size = scale_bytes(column_stats.byte_size);

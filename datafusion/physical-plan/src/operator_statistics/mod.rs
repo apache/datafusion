@@ -599,7 +599,7 @@ fn rescale_null_counts(stats: &mut Statistics, new_num_rows: Precision<usize>) {
     if old_rows == new_num_rows {
         return;
     }
-    for column_stats in stats.column_statistics.iter_mut() {
+    for (_, column_stats) in stats.column_statistics.iter_known_mut() {
         column_stats.null_count = match (
             column_stats.null_count,
             old_rows.get_value(),
@@ -697,7 +697,7 @@ impl StatisticsProvider for FilterStatisticsProvider {
             && filtered_rows < orig_rows
         {
             let selectivity = filtered_rows as f64 / orig_rows as f64;
-            for (idx, col_stat) in stats.column_statistics.iter_mut().enumerate() {
+            for (idx, col_stat) in stats.column_statistics.iter_known_mut() {
                 // Skip the `IS NOT NULL` column, whose values all survive, and
                 // an exact zero, which cannot shrink.
                 if all_values_kept == Some(idx)
