@@ -25,19 +25,26 @@ in the number of known and projected columns, not in the width of the schema.
 Reads by index, `len()`, `iter()`, `push()`, `get()` and `get_mut()` work as
 before. To migrate other code:
 
-| Before                                              | After                                                     |
-| --------------------------------------------------- | --------------------------------------------------------- |
-| `column_statistics: vec![a, b]`                     | `column_statistics: vec![a, b].into()`                    |
-| `column_statistics: Statistics::unknown_column(&s)` | `column_statistics: ColumnStatisticsMap::new_unknown(n)`  |
-| `for c in &mut stats.column_statistics`             | `stats.column_statistics.iter_mut()` or `map_known(...)`  |
-| `stats.column_statistics.as_slice()`                | `stats.column_statistics.to_vec()`                        |
-| `&stats.column_statistics[1..]`                     | `stats.column_statistics.iter().skip(1)`                  |
+| Before                                              | After                                                    |
+| --------------------------------------------------- | -------------------------------------------------------- |
+| `column_statistics: vec![a, b]`                     | `column_statistics: vec![a, b].into()`                   |
+| `column_statistics: Statistics::unknown_column(&s)` | `column_statistics: ColumnStatisticsMap::new_unknown(n)` |
+| `for c in &mut stats.column_statistics`             | `stats.column_statistics.iter_mut()` or `map_known(...)` |
+| `stats.column_statistics.as_slice()`                | `stats.column_statistics.to_vec()`                       |
+| `&stats.column_statistics[1..]`                     | `stats.column_statistics.iter().skip(1)`                 |
 
 `iter_mut()` stores an entry for every column. When a transform keeps an
 unknown column unknown, prefer `map_known`, which visits only stored columns.
 
 `AnalysisContext::try_from_statistics` takes `&ColumnStatisticsMap` instead of
 `&[ColumnStatistics]`.
+
+The protobuf `Statistics` message encodes column statistics sparsely as well.
+New fields `column_count` and `column_stats_indices` give the column count and
+the column index of each `column_stats` entry. A reader still decodes messages
+without these fields as one entry per column. A reader from an older version
+reads a sparse message as one entry per column, which assigns statistics to the
+wrong columns. Upgrade readers before writers.
 
 ### Removed temporary aggregation migration flag
 
