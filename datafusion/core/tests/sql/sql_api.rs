@@ -399,6 +399,19 @@ async fn extension_option_set_and_show_by_full_key() {
         "SHOW: lists the option by its full key"
     );
 
+    let err = ctx
+        .sql("SHOW batch_limit")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect_err("SHOW: bare key is not a variable");
+    assert_eq!(
+        err.strip_backtrace(),
+        "Error during planning: 'batch_limit' is not a variable which can be viewed with 'SHOW'",
+        "SHOW: bare key is rejected like in SET"
+    );
+
     let df_settings = ctx
         .sql(
             "SELECT name, value FROM information_schema.df_settings \

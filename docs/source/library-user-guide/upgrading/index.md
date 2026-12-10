@@ -142,7 +142,8 @@ the values of extensions defined with `extensions_options!` were lost on such a
 round trip.
 
 The same keys appear in `SHOW ALL` and `information_schema.df_settings`, and
-`SHOW my_ext.batch_limit` now finds the option.
+`SHOW my_ext.batch_limit` now finds the option. `SHOW batch_limit` no longer
+does: like `SET`, `SHOW` takes the prefixed key.
 
 `ExtensionOptions::entries` should return keys relative to the extension's
 prefix, as `extensions_options!` and the extensions in DataFusion do.
