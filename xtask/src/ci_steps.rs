@@ -5,7 +5,7 @@
 //! CI steps that can be inspected or run through `cargo xtask`.
 
 use crate::Result;
-use crate::command::{CommandSpec, EnvReader, system_env};
+use crate::command::{CommandError, CommandSpec, EnvReader, system_env};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -107,7 +107,7 @@ pub(crate) fn is_help_arg(arg: &str) -> bool {
     matches!(arg, "help" | "-h" | "--help")
 }
 
-pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
+pub(crate) fn run(root: &Path, args: &[String]) -> std::result::Result<(), CommandError> {
     StepContext::new(root).run(args)
 }
 
@@ -133,7 +133,7 @@ impl StepContext {
         PathBuf::from(path)
     }
 
-    fn run(&self, args: &[String]) -> Result<()> {
+    fn run(&self, args: &[String]) -> std::result::Result<(), CommandError> {
         match args {
             [] => {
                 print!("{}", help());
@@ -144,11 +144,13 @@ impl StepContext {
                 Ok(())
             }
             [step_name, help_arg] if is_help_arg(help_arg) => {
-                print!("{}", step_help(find_step(step_name)?));
+                let step = find_step(step_name).map_err(CommandError::Failed)?;
+                print!("{}", step_help(step));
                 Ok(())
             }
             step_args => {
-                let (action, command) = self.ci_step(step_args)?;
+                let (action, command) =
+                    self.ci_step(step_args).map_err(CommandError::Failed)?;
                 match action {
                     StepAction::Execute => command.execute(),
                     StepAction::Explain => {
