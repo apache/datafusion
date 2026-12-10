@@ -59,8 +59,16 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 harness = false
+name = "cancellation"
+
+[[bench]]
+harness = false
 name = "sql"
 
 [[bench]]
 harness = false
 name = "parquet_pruning_setup_cache"
+
+[[bench]]
+harness = false
+name = "list_files_cache"

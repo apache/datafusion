@@ -10,14 +10,17 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, record_batch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use datafusion_common::pruning::{PrunableStatistics, PruningStatistics};
+use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::Precision;
-use datafusion_common::{Column, ScalarValue, Statistics};
+use datafusion_common::{ScalarValue, Statistics};
 use datafusion_expr::{Expr, col, lit};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::planner::logical2physical;
 use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
-use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::{
+    MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder, PruningStatisticsSource,
+    StatisticsResolver,
+};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
@@ -37,7 +40,8 @@ use crate::RowGroupAccessPlanFilter;
 use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
 use crate::push_decoder::RowGroupPruner;
 use crate::row_group_filter::RowGroupPruningStatistics;
-use crate::{PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics};
+use crate::statistics_expr::ParquetStatisticsResolver;
+use crate::{PagePruningAccessPlanFilterBuilder, ParquetAccessPlan, ParquetFileMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatisticsOrder {
@@ -247,14 +251,19 @@ impl TestFile {
         physical: &Arc<dyn PhysicalExpr>,
         plan: ParquetAccessPlan,
     ) -> ParquetAccessPlan {
-        PagePruningAccessPlanFilter::new(physical, Arc::clone(&self.schema))
-            .prune_plan_with_page_index(
-                plan,
-                &self.schema,
-                self.metadata.file_metadata().schema_descr(),
-                &self.metadata,
-                &metrics(),
-            )
+        PagePruningAccessPlanFilterBuilder::new(
+            physical,
+            &self.schema,
+            self.metadata.file_metadata().schema_descr(),
+        )
+        .build()
+        .prune_plan_with_page_index(
+            plan,
+            &self.schema,
+            self.metadata.file_metadata().schema_descr(),
+            &self.metadata,
+            &metrics(),
+        )
     }
 
     fn matching_rows(
@@ -395,6 +404,7 @@ fn large_string_in_list_preserves_rows_with_untrusted_page_order() {
         let page_filter = crate::opener::build_page_pruning_predicate(
             &physical,
             &file.schema,
+            file.metadata.file_metadata().schema_descr(),
             max_in_list_size,
         );
         assert_eq!(page_filter.filter_number(), 1);
@@ -507,7 +517,6 @@ fn byte_array_order_modern_bounds_and_null_only_groups_remain_usable() {
 fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
     let file = TestFile::new(StatisticsOrder::Deprecated);
     let metadata = file.metadata.file_metadata();
-    let column = Column::from_name("s");
     for data_type in [
         DataType::Utf8,
         DataType::LargeUtf8,
@@ -525,6 +534,12 @@ fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
             arrow_schema: &schema,
             missing_null_counts_as_zero: false,
         };
+        let column = ParquetStatisticsResolver::new(&schema, metadata.schema_descr())
+            .resolve(
+                &(Arc::new(datafusion_physical_expr::expressions::Column::new("s", 0))
+                    as _),
+            )
+            .unwrap();
         for values in [stats.min_values(&column), stats.max_values(&column)] {
             let values = values.unwrap();
             assert!(values.is_null(0));
@@ -661,15 +676,19 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                     &metrics(),
                 );
                 assert_eq!(row_groups.build().should_scan(0), !trusted || deprecated);
-                let pages =
-                    PagePruningAccessPlanFilter::new(&physical, Arc::clone(&schema))
-                        .prune_plan_with_page_index(
-                            ParquetAccessPlan::new_all(1),
-                            &schema,
-                            metadata.file_metadata().schema_descr(),
-                            &metadata,
-                            &metrics(),
-                        );
+                let pages = PagePruningAccessPlanFilterBuilder::new(
+                    &physical,
+                    &schema,
+                    metadata.file_metadata().schema_descr(),
+                )
+                .build()
+                .prune_plan_with_page_index(
+                    ParquetAccessPlan::new_all(1),
+                    &schema,
+                    metadata.file_metadata().schema_descr(),
+                    &metadata,
+                    &metrics(),
+                );
                 // Modern page indexes are independent of legacy row-group
                 // bounds, but still need a recognized footer order.
                 assert_eq!(pages.should_scan(0), !trusted);
@@ -817,13 +836,18 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         &metrics(),
     );
     assert!(row_groups.build().should_scan(0));
-    let pages = PagePruningAccessPlanFilter::new(&physical, Arc::clone(&schema))
-        .prune_plan_with_page_index(
-            ParquetAccessPlan::new_all(1),
-            &schema,
-            metadata.file_metadata().schema_descr(),
-            &metadata,
-            &metrics(),
-        );
+    let pages = PagePruningAccessPlanFilterBuilder::new(
+        &physical,
+        &schema,
+        metadata.file_metadata().schema_descr(),
+    )
+    .build()
+    .prune_plan_with_page_index(
+        ParquetAccessPlan::new_all(1),
+        &schema,
+        metadata.file_metadata().schema_descr(),
+        &metadata,
+        &metrics(),
+    );
     assert!(pages.should_scan(0));
 }
