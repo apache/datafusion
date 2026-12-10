@@ -170,6 +170,55 @@ The trait already required `'static`, which `Any` implies, so existing
 implementations need no changes. `ParquetSource::parquet_file_reader_factory`
 returns the trait object to downcast.
 
+### `PruningPredicate` has a statistics key type
+
+`PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
+type parameter with a default, and the new trait `PruningStatisticsSource` has
+methods with the same names as `PruningStatistics`
+([#27736](https://github.com/apache/datafusion/pull/27736)). Most code compiles
+without changes.
+
+Code that imports both traits must name the trait in a call:
+
+```diff
+-let min = statistics.min_values(&column);
++let min = PruningStatistics::min_values(&statistics, &column);
+```
+
+Code that lets the compiler infer the type of a `PruningPredicate` or a
+`RequiredColumns` from nothing else must name the type.
+
+The type parameter is the statistics key. It lets a statistics source prune
+on expressions that are not columns, such as the fields of a struct. See the
+[`datafusion-pruning` crate documentation] for an overview of statistics keys,
+resolvers and statistics sources.
+
+`LiteralGuarantee` has the same type parameter with the same default, and
+`PruningPredicate::literal_guarantees` returns guarantees with the key type of
+the predicate.
+
+[`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
+
+### `PagePruningAccessPlanFilter::new` is replaced by a builder
+
+`PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
+prune with the statistics of struct fields
+([#27736](https://github.com/apache/datafusion/pull/27736)). Use
+`PagePruningAccessPlanFilterBuilder`, which also takes the Parquet schema of
+the file:
+
+```diff
+-let filter = PagePruningAccessPlanFilter::new(&predicate, schema);
++let filter =
++    PagePruningAccessPlanFilterBuilder::new(&predicate, &schema, parquet_schema)
++        .build();
+```
+
+Build one filter for each file. Before, one filter could prune every file of a
+scan, because it found each column by name in each file. A filter now holds
+leaf column indexes of the file that it was built for. If you use it with a
+file that has another column layout, the filter does not prune that file.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which
@@ -266,6 +315,11 @@ The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
 | `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
 
 `MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+A plan decoder uses `MaterializedCteScan::try_from_encoded` and
+`MaterializedCte::try_from_encoded`. They take the id of the serialized plan,
+give each CTE a new id, and bind its scans to it. A decoded plan therefore
+has different ids than the plan that was encoded.
 
 Build a node with
 `MaterializedCteBuilder`, which allocates the id that binds the scans to the
@@ -644,8 +698,9 @@ let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
 
-[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
-decoder work.
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
 ### Missing Parquet null counts from older parquet-rs writers mean zero again
 
