@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# DeferAggregateJoinKeys moves probe-side aggregate output columns from
+# HashJoinExec::on into JoinFilter when the kept equi-join keys cover all
+# grouping columns of the probe-side AggregateExec. This enables dynamic
+# filter pushdown through AggregateExec onto Parquet scans and avoids
+# redundant hash repartitioning above AggregateExec(FinalPartitioned).
+
+statement ok
+CREATE TABLE build_src(k INT, k2 INT, cost INT, label VARCHAR) AS VALUES
+(1, 10, 100, 'match_tie_a'),
+(1, 10, 100, 'match_tie_b'),
+(1, 10, 150, 'above_min'),
+(2, 20, 200, 'no_match_cost'),
+(3, 30, NULL, 'null_cost'),
+(NULL, 40, 10, 'null_key'),
+(99, 99, 5, 'missing_group');
+
+statement ok
+CREATE TABLE probe_src(k INT, k2 INT, cost INT) AS VALUES
+(1, 10, 100),
+(1, 10, 200),
+(1, 11, 120),
+(2, 20, 180),
+(2, 20, 250),
+(3, 30, NULL),
+(4, 40, 10),
+(5, 50, 20),
+(6, 60, 30),
+(7, 70, 40),
+(8, 80, 50),
+(9, 90, 60),
+(10, 100, 70),
+(11, 110, 80),
+(12, 120, 90),
+(NULL, 40, 10);
+
+statement ok
+CREATE TABLE empty_src(k INT, k2 INT, cost INT) AS SELECT k, k2, cost FROM probe_src WHERE false;
+
+query I
+COPY build_src TO 'test_files/scratch/defer_aggregate_join_keys/build.parquet' STORED AS PARQUET;
+----
+7
+
+query I
+COPY probe_src TO 'test_files/scratch/defer_aggregate_join_keys/probe.parquet' STORED AS PARQUET;
+----
+16
+
+query I
+COPY empty_src TO 'test_files/scratch/defer_aggregate_join_keys/empty.parquet' STORED AS PARQUET;
+----
+0
+
+statement ok
+CREATE EXTERNAL TABLE build_tbl(k INT, k2 INT, cost INT, label VARCHAR)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/defer_aggregate_join_keys/build.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE probe_tbl(k INT, k2 INT, cost INT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/defer_aggregate_join_keys/probe.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE empty_tbl(k INT, k2 INT, cost INT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/defer_aggregate_join_keys/empty.parquet';
+
+# 1. Inner join on (k, min(cost)): min(cost) is deferred to filter and the
+# dynamic filter on k is pushed below AggregateExec onto the Parquet scan.
+query TT
+EXPLAIN SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+logical_plan
+01)LeftSemi Join: b.k = agg.k, b.cost = agg.min_cost
+02)--SubqueryAlias: b
+03)----TableScan: build_tbl projection=[k, cost, label]
+04)--SubqueryAlias: agg
+05)----Projection: probe_tbl.k, min(probe_tbl.cost) AS min_cost
+06)------Aggregate: groupBy=[[probe_tbl.k]], aggr=[[min(probe_tbl.cost)]]
+07)--------TableScan: probe_tbl projection=[k, cost]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(k@0, k@0)], filter=cost@0 = min_cost@1
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/build.parquet]]}, projection=[k, cost, label], file_type=parquet
+03)--ProjectionExec: expr=[k@0 as k, min(probe_tbl.cost)@1 as min_cost]
+04)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+05)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+06)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/probe.parquet]]}, projection=[k, cost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+# Correctness: ties preserved, NULL keys & NULL aggregate values do not match.
+query IIT rowsort
+SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+1 100 match_tie_a
+1 100 match_tie_b
+
+# 2. Partitioned hash join: eliminating the aggregate output from `on` lets
+# EnsureRequirements reuse AggregateExec(FinalPartitioned)'s Hash([k])
+# partitioning, removing the redundant RepartitionExec above AggregateExec,
+# while still pushing DynamicFilter below AggregateExec.
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+query TT
+EXPLAIN SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+logical_plan
+01)LeftSemi Join: b.k = agg.k, b.cost = agg.min_cost
+02)--SubqueryAlias: b
+03)----TableScan: build_tbl projection=[k, cost, label]
+04)--SubqueryAlias: agg
+05)----Projection: probe_tbl.k, min(probe_tbl.cost) AS min_cost
+06)------Aggregate: groupBy=[[probe_tbl.k]], aggr=[[min(probe_tbl.cost)]]
+07)--------TableScan: probe_tbl projection=[k, cost]
+physical_plan
+01)HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(k@0, k@0)], filter=cost@0 = min_cost@1
+02)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/build.parquet]]}, projection=[k, cost, label], file_type=parquet
+04)--ProjectionExec: expr=[k@0 as k, min(probe_tbl.cost)@1 as min_cost]
+05)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+06)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+07)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+08)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/probe.parquet]]}, projection=[k, cost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query IIT rowsort
+SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+1 100 match_tie_a
+1 100 match_tie_b
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
+# 3. LEFT JOIN with HAVING: unmatched left rows (including NULLs and cost
+# mismatches) are preserved with NULL right columns.
+query TII rowsort
+SELECT b.label, agg.min_cost, b.k
+FROM build_tbl b
+LEFT JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+    HAVING min(cost) >= 50
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+above_min NULL 1
+match_tie_a 100 1
+match_tie_b 100 1
+missing_group NULL 99
+no_match_cost NULL 2
+null_cost NULL 3
+null_key NULL NULL
+
+# 4. NOT EXISTS (LeftAnti) against a correlated min-cost subquery.
+query IIT rowsort
+SELECT b.k, b.cost, b.label
+FROM build_tbl b
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT k, min(cost) AS min_cost
+        FROM probe_tbl
+        GROUP BY k
+    ) agg
+    WHERE b.k = agg.k AND b.cost = agg.min_cost
+);
+----
+1 150 above_min
+2 200 no_match_cost
+3 NULL null_cost
+99 5 missing_group
+NULL 10 null_key
+
+# 5. Empty probe table: Inner returns 0 rows, Left preserves all build rows.
+query IIT rowsort
+SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM empty_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+
+query I
+SELECT count(*)
+FROM build_tbl b
+LEFT JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM empty_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+7
+
+# 6. Full group-key coverage guardrail: GROUP BY (k, k2) joined only on (k, min_cost) does
+# NOT cover all grouping keys, so min_cost must remain in `on`.
+query TT
+EXPLAIN SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, k2, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k, k2
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+logical_plan
+01)Projection: b.k, b.cost, b.label
+02)--Inner Join: b.k = agg.k, b.cost = agg.min_cost
+03)----SubqueryAlias: b
+04)------TableScan: build_tbl projection=[k, cost, label]
+05)----SubqueryAlias: agg
+06)------Projection: probe_tbl.k, min(probe_tbl.cost) AS min_cost
+07)--------Aggregate: groupBy=[[probe_tbl.k, probe_tbl.k2]], aggr=[[min(probe_tbl.cost)]]
+08)----------TableScan: probe_tbl projection=[k, k2, cost]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0), (cost@1, min_cost@1)], projection=[k@0, cost@1, label@2]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/build.parquet]]}, projection=[k, cost, label], file_type=parquet
+03)--ProjectionExec: expr=[k@0 as k, min(probe_tbl.cost)@2 as min_cost]
+04)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, k2@1 as k2], aggr=[min(probe_tbl.cost)]
+05)------RepartitionExec: partitioning=Hash([k@0, k2@1], 4), input_partitions=1
+06)--------AggregateExec: mode=Partial, gby=[k@0 as k, k2@1 as k2], aggr=[min(probe_tbl.cost)]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/probe.parquet]]}, projection=[k, k2, cost], file_type=parquet
+
+# 7. Disabling join dynamic filter pushdown disables DeferAggregateJoinKeys.
+statement ok
+SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = false;
+
+query TT
+EXPLAIN SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+logical_plan
+01)LeftSemi Join: b.k = agg.k, b.cost = agg.min_cost
+02)--SubqueryAlias: b
+03)----TableScan: build_tbl projection=[k, cost, label]
+04)--SubqueryAlias: agg
+05)----Projection: probe_tbl.k, min(probe_tbl.cost) AS min_cost
+06)------Aggregate: groupBy=[[probe_tbl.k]], aggr=[[min(probe_tbl.cost)]]
+07)--------TableScan: probe_tbl projection=[k, cost]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(k@0, k@0), (cost@1, min_cost@1)]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/build.parquet]]}, projection=[k, cost, label], file_type=parquet
+03)--ProjectionExec: expr=[k@0 as k, min(probe_tbl.cost)@1 as min_cost]
+04)----AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+05)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+06)--------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[min(probe_tbl.cost)]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/defer_aggregate_join_keys/probe.parquet]]}, projection=[k, cost], file_type=parquet
+
+query IIT rowsort
+SELECT b.k, b.cost, b.label
+FROM build_tbl b
+JOIN (
+    SELECT k, min(cost) AS min_cost
+    FROM probe_tbl
+    GROUP BY k
+) agg ON b.k = agg.k AND b.cost = agg.min_cost;
+----
+1 100 match_tie_a
+1 100 match_tie_b
+
+statement ok
+RESET datafusion.optimizer.enable_join_dynamic_filter_pushdown;
+
+statement ok
+DROP TABLE build_tbl;
+
+statement ok
+DROP TABLE probe_tbl;
+
+statement ok
+DROP TABLE empty_tbl;
+
+statement ok
+DROP TABLE build_src;
+
+statement ok
+DROP TABLE probe_src;
+
+statement ok
+DROP TABLE empty_src;
