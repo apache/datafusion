@@ -19,8 +19,8 @@ pub enum SortOrderPushdownResult<T> {
     ///
     /// When this is returned, the optimizer can safely remove the Sort operator
     /// entirely since the data source guarantees the requested ordering. `inner` may
-    /// have more partitions than the node it replaces, each in the requested order; a
-    /// sort that needed a single partition then becomes a merge of them.
+    /// have a different number of partitions than the node it replaces, and the caller
+    /// must handle that.
     Exact {
         /// The optimized node that provides exact ordering
         inner: T,

@@ -363,10 +363,12 @@ impl ExecutionPlan for CoalescePartitionsExec {
             if self.fetch.is_none() {
                 return Ok(result);
             }
-            // A fetch here would be lost, so the coalesce and the sort above
-            // stay. An exact rewrite then does not pay off: it may buffer a row
-            // group to read it back to front (see
-            // `FileScanConfig::try_pushdown_sort`). Keep the input as it was.
+            // This node's fetch keeps whichever rows arrive first, before the
+            // sort above. Replacing the coalesce with a merge would change which
+            // rows it keeps, so the coalesce and the sort stay. An exact rewrite
+            // then does not pay off: it may buffer a row group to read it back to
+            // front (see `FileScanConfig::try_pushdown_sort`). Keep the input as
+            // it was.
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 

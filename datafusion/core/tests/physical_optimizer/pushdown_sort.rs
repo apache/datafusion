@@ -1904,8 +1904,9 @@ fn test_sort_pushdown_exact_more_partitions_becomes_merge() {
 }
 
 #[test]
-fn test_sort_pushdown_exact_no_partitions_becomes_merge() {
-    // A source can answer with no partitions, for example when it has nothing to read.
+fn test_sort_pushdown_exact_no_partitions_unchanged() {
+    // A source can answer with no partitions, for example when it has nothing to
+    // read. A merge cannot run over no partitions, so the sort stays.
     let a = sort_expr("a", &schema());
     let ordering = LexOrdering::new(vec![a]).unwrap();
     let plan = sort_exec(ordering, splitting_scan(true, 0));
@@ -1919,9 +1920,36 @@ fn test_sort_pushdown_exact_no_partitions_becomes_merge() {
         -   TestScan
       output:
         Ok:
-          - SortPreservingMergeExec: [a@0 ASC]
-          -   BufferExec: capacity=1073741824
-          -     TestScan: requested_ordering=[a@0 ASC]
+          - SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+          -   TestScan
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_exact_no_partitions_under_merge_unchanged() {
+    let a = sort_expr("a", &schema());
+    let ordering = LexOrdering::new(vec![a]).unwrap();
+    let sort = sort_exec_with_fetch_and_preserve_partitioning(
+        ordering.clone(),
+        Some(10),
+        splitting_scan(true, 0),
+    );
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, sort, 10);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortPreservingMergeExec: [a@0 ASC], fetch=10
+        -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+        -     TestScan
+      output:
+        Ok:
+          - SortPreservingMergeExec: [a@0 ASC], fetch=10
+          -   SortExec: TopK(fetch=10), expr=[a@0 ASC], preserve_partitioning=[true]
+          -     TestScan
     "
     );
 }

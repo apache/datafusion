@@ -134,11 +134,13 @@ fn pushdown_sorts(
             match sort_input.try_pushdown_sort(required_ordering)? {
                 // The sort's fetch applies to each partition. With more
                 // partitions it would keep more rows in total, which the merge
-                // only trims back when its own fetch is no larger.
+                // only trims back when its own fetch is no larger. A merge
+                // cannot run over no partitions.
                 SortOrderPushdownResult::Exact { inner }
-                    if inner.output_partitioning().partition_count()
-                        != input_partitions
-                        && !merge_fetch_covers(sort_child.fetch(), spm.fetch()) =>
+                    if inner.output_partitioning().partition_count() == 0
+                        || (inner.output_partitioning().partition_count()
+                            != input_partitions
+                            && !merge_fetch_covers(sort_child.fetch(), spm.fetch())) =>
                 {
                     return Ok(Transformed::no(plan));
                 }
@@ -218,11 +220,15 @@ fn pushdown_sorts(
             SortOrderPushdownResult::Exact { inner }
                 if inner.output_partitioning().partition_count() != input_partitions =>
             {
-                // The source split into more partitions, each in the requested order.
-                // A sort that needed a single partition becomes a merge of them, with
-                // the fetch applied to every partition and to the merge. A sort that
-                // kept its partitions has a parent that relies on them, so leave it.
-                if sort_exec.preserve_partitioning() {
+                // The source answered with a different number of partitions, each in
+                // the requested order. A sort that needed a single partition becomes a
+                // merge of them, with the fetch applied to every partition and to the
+                // merge. Leave a sort that kept its partitions, since its parent relies
+                // on them, and a source with no partitions, since a merge cannot run
+                // over none.
+                if sort_exec.preserve_partitioning()
+                    || inner.output_partitioning().partition_count() == 0
+                {
                     return Ok(Transformed::no(plan));
                 }
                 let inner = match sort_exec.fetch() {
@@ -324,11 +330,11 @@ fn merge_fetch_covers(sort_fetch: Option<usize>, merge_fetch: Option<usize>) -> 
 /// Per-partition capacity of the `BufferExec` that replaces a removed sort.
 ///
 /// When `inner` keeps the partitions of the sort's input, each one gets
-/// `buffer_capacity`, as before. When the source split into more partitions, it
+/// `buffer_capacity`, as before. When the source changed the partition count, it
 /// chose the count, which can be large, and a partition whose rows sort after
 /// another's keeps reading until its buffer is full, so the partitions share
 /// `buffer_capacity` instead of each taking all of it. A partition still buffers
-/// at least one batch, and a source with no partitions gets `buffer_capacity`.
+/// at least one batch.
 fn partition_buffer_capacity(
     buffer_capacity: usize,
     input_partitions: usize,
