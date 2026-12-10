@@ -1128,8 +1128,16 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
     value: &ScalarValue,
     size: usize,
 ) -> Result<ArrayRef> {
-    // values array is one element long (the value)
-    let values_array = value.to_array_of_size(1)?;
+    // The keys of a null scalar are all null, so they never point into the values
+    // array: an empty values array then works, and it avoids materializing a null
+    // value of a type that cannot hold one (e.g. a union without fields, #28161).
+    //
+    // Otherwise, values array is one element long (the value)
+    let values_array = if value.is_null() {
+        value.to_array_of_size(0)?
+    } else {
+        value.to_array_of_size(1)?
+    };
 
     // Create a key array with `size` elements, each of 0
     // Use cache to avoid repeated allocations for the same size
@@ -6380,6 +6388,27 @@ mod tests {
             )
             .build()
             .unwrap();
+    }
+
+    #[test]
+    fn test_to_array_of_size_dictionary_over_union_without_fields() {
+        // A null dictionary over a union without fields has no representable value
+        // for its keys to point at: the all-null keys then sit over an empty values
+        // array instead of panicking (#28161).
+        let no_fields =
+            UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap();
+        let data_type = DataType::Dictionary(
+            Box::new(DataType::Int16),
+            Box::new(DataType::Union(no_fields, UnionMode::Sparse)),
+        );
+        let null = ScalarValue::try_new_null(&data_type).unwrap();
+
+        let array = null.to_array_of_size(3).unwrap();
+        assert_eq!(array.data_type(), &data_type);
+        assert_eq!(array.len(), 3);
+        assert!(array.is_null(0));
+        assert!(array.is_null(1));
+        assert!(array.is_null(2));
     }
 
     #[test]
