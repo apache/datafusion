@@ -251,12 +251,26 @@ impl StepContext {
             .current_dir(&self.root)
             .failure_message("CI test step failed");
 
-        // Setup common requirements
-        for path in ["testing/data", "parquet-testing/data"] {
-            cmd_builder.requires_path(
-                self.root_path(path),
-                "initialize test data with `git submodule update --init --recursive`",
-            );
+        for (name, default_path) in [
+            ("ARROW_TEST_DATA", "testing/data"),
+            ("PARQUET_TEST_DATA", "parquet-testing/data"),
+        ] {
+            let path = (self.env_reader)(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| self.root.join(value.trim()));
+            if let Some(path) = path {
+                // Cargo changes the working directory for each test crate.
+                cmd_builder.env(name, &path).requires_path(
+                    path,
+                    format!("check the directory configured by `{name}`"),
+                );
+            } else {
+                cmd_builder.requires_path(
+                    self.root_path(default_path),
+                    "initialize test data with `git submodule update --init --recursive`",
+                );
+            }
         }
         if variant != "sqlite" {
             cmd_builder.env("RUST_BACKTRACE", "1");
@@ -640,6 +654,70 @@ mod tests {
         StepContext {
             root: PathBuf::from("/workspace"),
             env_reader: test_env,
+        }
+    }
+
+    #[test]
+    fn test_data_overrides_are_resolved_and_passed_to_tests() {
+        let cases: [(EnvReader, &str, &str); 2] = [
+            (
+                |name| match name {
+                    "ARROW_TEST_DATA" => Ok(" /missing/test-data ".into()),
+                    _ => Ok(env!("CARGO_MANIFEST_DIR").into()),
+                },
+                "ARROW_TEST_DATA",
+                "/missing/test-data",
+            ),
+            (
+                |name| match name {
+                    "PARQUET_TEST_DATA" => Ok(" missing/test-data ".into()),
+                    _ => Ok(env!("CARGO_MANIFEST_DIR").into()),
+                },
+                "PARQUET_TEST_DATA",
+                "/workspace/missing/test-data",
+            ),
+        ];
+        for (env_reader, name, path) in cases {
+            let context = StepContext {
+                env_reader,
+                ..context()
+            };
+            let (_, command) = context
+                .ci_step(&args(&["test", "ffi", "--explain"]))
+                .unwrap();
+            let explanation = command.explanation();
+            assert!(explanation.contains(&format!("Requires path `{path}`")));
+            assert!(explanation.contains(&format!("{name}={path}")));
+            assert!(matches!(
+                command.execute(),
+                Err(CommandError::MissingPrerequisite { reason, .. })
+                    if reason.contains(&format!("required path `{path}` does not exist"))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_data_defaults_when_overrides_are_unset_or_empty() {
+        for env_reader in [
+            test_env as EnvReader,
+            |_| Ok(String::new()),
+            |_| Ok(" \t\n".into()),
+        ] {
+            let context = StepContext {
+                env_reader,
+                ..context()
+            };
+            let (_, command) = context
+                .ci_step(&args(&["test", "ffi", "--explain"]))
+                .unwrap();
+            let explanation = command.explanation();
+            for (name, path) in [
+                ("ARROW_TEST_DATA", "/workspace/testing/data"),
+                ("PARQUET_TEST_DATA", "/workspace/parquet-testing/data"),
+            ] {
+                assert!(explanation.contains(&format!("Requires path `{path}`")));
+                assert!(!command.full_command().contains(&format!("{name}=")));
+            }
         }
     }
 
