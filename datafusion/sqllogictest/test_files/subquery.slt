@@ -5308,6 +5308,7 @@ DROP TABLE t27691_i;
 
 statement ok
 DROP TABLE t27691_u;
+
 # Scalar subqueries over the same table function with different arguments
 # must not be planned as one subquery (https://github.com/apache/datafusion/issues/27535)
 query II

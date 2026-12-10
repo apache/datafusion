@@ -15,7 +15,7 @@ use crate::catalog::{
 };
 use crate::datasource::file_format::FileFormatFactory;
 #[cfg(feature = "sql")]
-use crate::datasource::provider_as_source;
+use crate::datasource::{DefaultTableSource, provider_as_source};
 use crate::execution::SessionStateDefaults;
 use crate::execution::context::{EmptySerializerRegistry, FunctionFactory, QueryPlanner};
 use crate::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
@@ -2290,7 +2290,9 @@ impl ContextProvider for SessionContextProvider<'_> {
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(Arc::new(DefaultTableSource::new_table_function(
+            provider, args,
+        )))
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan
