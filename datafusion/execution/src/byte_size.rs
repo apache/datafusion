@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Exact parsing of byte sizes such as `1.5G`.
+//! Exact parsing and formatting of byte sizes such as `1.5G`.
 //!
-//! [`parse_byte_size`] uses integer math only, so it reads sizes such as
-//! `1.5G` and counts above 2^53 exactly.
+//! [`parse_byte_size`] and the crate-private `format_byte_size` use integer
+//! math only, so `parse_byte_size(&format_byte_size(n)) == Ok(n)` holds for
+//! every `u64`.
 
 use std::fmt;
 
@@ -143,6 +144,20 @@ pub fn parse_byte_size(input: &str) -> Result<u64, ParseByteSizeError> {
     Ok(u64::try_from(bytes).map_err(|_| ErrorKind::Overflow)?)
 }
 
+/// Formats a byte count with the largest unit (`G`, `M` or `K`) that divides
+/// it evenly, or as a plain byte count otherwise.
+///
+/// The output is exact: [`parse_byte_size`] returns the same count.
+pub(crate) fn format_byte_size(bytes: u64) -> String {
+    UNITS
+        .iter()
+        .find(|(_, shift)| bytes != 0 && bytes.trailing_zeros() >= *shift)
+        .map_or_else(
+            || bytes.to_string(),
+            |(unit, shift)| format!("{}{unit}", bytes >> shift),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +270,57 @@ mod tests {
                 parse_byte_size(input).unwrap_err().to_string(),
                 want,
                 "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format() {
+        for (bytes, want) in [
+            (0, "0"),
+            (1, "1"),
+            (1023, "1023"),
+            (1024, "1K"),
+            (1025, "1025"),
+            (1536, "1536"),
+            (3 * M / 2, "1536K"),
+            (3 * G / 2, "1536M"),
+            (G, "1G"),
+            (5 * G, "5G"),
+            (u64::MAX, "18446744073709551615"),
+        ] {
+            assert_eq!(format_byte_size(bytes), want, "bytes {bytes}");
+        }
+    }
+
+    #[test]
+    fn round_trip_edge_values() {
+        const P53: u64 = 1 << 53;
+        let mut values = vec![
+            0,
+            1,
+            1023,
+            1024,
+            1025,
+            u64::MAX,
+            u64::MAX - 1,
+            u64::MAX >> 1,
+            (u64::MAX >> 1) + 1,
+            P53 - 1,
+            P53,
+            P53 + 1,
+        ];
+        for unit in [K, M, G] {
+            values.extend([unit - 1, unit, unit + 1, 3 * unit, 1536 * unit]);
+            values.extend([u64::MAX / unit * unit, (u64::MAX / unit - 1) * unit]);
+            values.extend([P53 - unit, P53 + unit, P53 + 3 * unit]);
+        }
+        for bytes in values {
+            let formatted = format_byte_size(bytes);
+            assert_eq!(
+                parse_byte_size(&formatted),
+                Ok(bytes),
+                "bytes {bytes} formatted as {formatted:?}"
             );
         }
     }

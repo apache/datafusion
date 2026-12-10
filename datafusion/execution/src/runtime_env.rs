@@ -5,6 +5,7 @@
 //! Execution [`RuntimeEnv`] environment that manages access to object
 //! store, memory manager, disk manager.
 
+use crate::byte_size::format_byte_size;
 use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
@@ -248,20 +249,6 @@ impl RuntimeEnv {
     /// Returns the current runtime configuration entries
     pub fn config_entries(&self) -> Vec<ConfigEntry> {
         use crate::memory_pool::MemoryLimit;
-
-        /// Convert bytes to a human-readable format
-        fn format_byte_size(size: u64) -> String {
-            const GB: u64 = 1024 * 1024 * 1024;
-            const MB: u64 = 1024 * 1024;
-            const KB: u64 = 1024;
-
-            match size {
-                s if s >= GB => format!("{}G", s / GB),
-                s if s >= MB => format!("{}M", s / MB),
-                s if s >= KB => format!("{}K", s / KB),
-                s => format!("{s}"),
-            }
-        }
 
         fn format_duration(duration: Duration) -> String {
             let total = duration.as_secs();

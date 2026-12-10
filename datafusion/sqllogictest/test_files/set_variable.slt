@@ -1073,7 +1073,7 @@ SET datafusion.runtime.memory_limit = '1.5G'
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1G
+datafusion.runtime.memory_limit 1536M
 
 statement ok
 SET datafusion.runtime.memory_limit = '1536M'
@@ -1081,7 +1081,7 @@ SET datafusion.runtime.memory_limit = '1536M'
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1G
+datafusion.runtime.memory_limit 1536M
 
 statement ok
 SET datafusion.runtime.memory_limit = '1G'
@@ -1097,7 +1097,7 @@ SET datafusion.runtime.memory_limit = '1025'
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1K
+datafusion.runtime.memory_limit 1025
 
 statement ok
 SET datafusion.runtime.memory_limit = '1.0009765625K'
@@ -1105,7 +1105,7 @@ SET datafusion.runtime.memory_limit = '1.0009765625K'
 query TT
 SHOW datafusion.runtime.memory_limit
 ----
-datafusion.runtime.memory_limit 1K
+datafusion.runtime.memory_limit 1025
 
 statement ok
 SET datafusion.runtime.max_temp_directory_size = '2.5M'
@@ -1113,7 +1113,7 @@ SET datafusion.runtime.max_temp_directory_size = '2.5M'
 query TT
 SHOW datafusion.runtime.max_temp_directory_size
 ----
-datafusion.runtime.max_temp_directory_size 2M
+datafusion.runtime.max_temp_directory_size 2560K
 
 statement ok
 SET datafusion.runtime.max_temp_directory_size = '9007199254740993'
@@ -1121,7 +1121,7 @@ SET datafusion.runtime.max_temp_directory_size = '9007199254740993'
 query TT
 SHOW datafusion.runtime.max_temp_directory_size
 ----
-datafusion.runtime.max_temp_directory_size 8388608G
+datafusion.runtime.max_temp_directory_size 9007199254740993
 
 statement ok
 SET datafusion.runtime.memory_limit = '9007199254740993'
