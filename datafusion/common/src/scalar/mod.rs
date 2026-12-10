@@ -1134,7 +1134,7 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
     // an empty values array (a length-0 union is valid).
     let values_array = match value {
         ScalarValue::Union(None, fields, mode) if fields.is_empty() => {
-            new_empty_array(&DataType::Union(fields.clone(), *mode))
+            value.to_array_of_size(0)?
         }
         _ => value.to_array_of_size(1)?,
     };
@@ -4065,6 +4065,18 @@ impl ScalarValue {
                     )
                     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
                     Arc::new(ar)
+                }
+                // A union slot needs a type id, so a null union with no
+                // fields cannot be built for `size > 0`. A zero-length union
+                // is valid and is the only array that represents this null.
+                None if fields.is_empty() => {
+                    if size == 0 {
+                        new_empty_array(&DataType::Union(fields.clone(), *mode))
+                    } else {
+                        return Err(DataFusionError::Plan(format!(
+                            "Cannot create an array of size {size} from a null union with no fields"
+                        )));
+                    }
                 }
                 None => new_null_array(&DataType::Union(fields.clone(), *mode), size),
             },
@@ -10724,6 +10736,23 @@ mod tests {
         let dict_array = as_dictionary_array::<Int16Type>(array.as_ref()).unwrap();
         assert!(dict_array.keys().iter().all(|key| key.is_none()));
         assert_eq!(dict_array.values().len(), 0);
+    }
+
+    #[test]
+    fn null_empty_union_to_array_of_size() {
+        // The same null union with no fields, outside a dictionary: a
+        // zero-length array is valid, any larger size is an error rather than
+        // a panic in `new_null_array`.
+        let no_fields =
+            UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap();
+        let null = ScalarValue::Union(None, no_fields.clone(), UnionMode::Sparse);
+        let array = null.to_array_of_size(0).unwrap();
+        assert_eq!(array.len(), 0);
+        let err = null.to_array_of_size(3).unwrap_err();
+        assert!(
+            err.to_string().contains("null union with no fields"),
+            "{err}"
+        );
     }
 
     #[test]
