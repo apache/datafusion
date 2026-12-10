@@ -88,7 +88,7 @@ sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries o
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
 topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
 push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
-external_aggr:          External aggregation benchmark on TPC-H dataset (SF=1)
+external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
@@ -386,8 +386,7 @@ main() {
                     data_h2o_join "BIG" "PARQUET"
                     ;;
                 external_aggr)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
+                    echo "external_aggr: no external data to generate"
                     ;;
                 sort_pushdown|sort_pushdown_sorted)
                     data_sort_pushdown
@@ -1380,18 +1379,8 @@ run_h2o_window_sorted() {
 
 # Runs the external aggregation benchmark
 run_external_aggr() {
-    # Use TPC-H SF1 dataset
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/external_aggr.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running external aggregation benchmark..."
-
-    # Only parquet is supported.
-    # Since per-operator memory limit is calculated as (total-memory-limit /
-    # number-of-partitions), and by default `--partitions` is set to number of
-    # CPU cores, we set a constant number of partitions to prevent this
-    # benchmark to fail on some machines.
-    debug_run $CARGO_COMMAND --bin external_aggr -- benchmark --partitions 4 --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner external_aggr external_aggr
 }
 
 # Runs the sort pushdown benchmark (without WITH ORDER)
