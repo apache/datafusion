@@ -2461,6 +2461,10 @@ pub struct RepartitionExecNode {
     pub partitioning: ::core::option::Option<Partitioning>,
     #[prost(bool, tag = "6")]
     pub preserve_order: bool,
+    /// The ordering an order-preserving repartition merges its input partitions
+    /// by. Empty means the input's output ordering, as before this field existed.
+    #[prost(message, repeated, tag = "7")]
+    pub merge_ordering: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Partitioning {
