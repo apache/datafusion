@@ -835,7 +835,7 @@ sql_results_file() {
 # flags, not environment variables, so that they show in the trace and do not
 # leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP
 # (unless the caller passes --subgroup), SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
-# ITERATIONS defaults to 5, the count the old dfbench runner used, unless MAX_TIME is set.
+# ITERATIONS defaults to 5 unless MAX_TIME is set.
 run_benchmark_runner() {
     local results_file="${RESULTS_DIR}/$1.json"
     shift
@@ -883,7 +883,7 @@ run_tpch() {
         exit 1
     fi
     FORMAT=$2
-    # The parquet run keeps the dfbench file name so that `compare` matches
+    # The parquet run writes `tpch_sf<N>.json` so that `compare` matches
     # results from older checkouts.
     if [ "$FORMAT" = "parquet" ]; then
         RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
@@ -1325,8 +1325,8 @@ run_h2o() {
     DATA_FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
     RUN_TYPE=${3:-"groupby"}
 
-    # groupby keeps the dfbench file name so that `compare` matches results
-    # from older checkouts.
+    # groupby writes `h2o.json` so that `compare` matches results from older
+    # checkouts.
     if [ "$RUN_TYPE" = "groupby" ]; then
         RESULTS_NAME="h2o"
     else
@@ -1334,7 +1334,7 @@ run_h2o() {
     fi
 
     echo "Running h2o ${RUN_TYPE} benchmark..."
-    # dfbench ran h2o 3 times. Keep that default so the port does not change the measurement.
+    # h2o defaults to 3 iterations, so results stay comparable with older checkouts.
     ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "${RESULTS_NAME}" h2o --subgroup "${RUN_TYPE}" \
       --size "${SIZE}" --format "${DATA_FORMAT}" --path "${DATA_DIR}"
 }

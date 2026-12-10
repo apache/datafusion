@@ -12,3 +12,4 @@ pub mod simulated_object_store;
 pub use memory::{configure_allocator, print_memory_stats};
 pub use options::CommonOpt;
 pub use run::BenchmarkRun;
+pub use sampler::Sampler;
