@@ -185,7 +185,7 @@ enum Requirement {
     },
     Path {
         path: PathBuf,
-        help: &'static str,
+        help: String,
     },
     Command {
         program: &'static str,
@@ -425,11 +425,11 @@ impl CommandSpecBuilder {
     pub(crate) fn requires_path(
         &mut self,
         path: impl AsRef<Path>,
-        help: &'static str,
+        help: impl Into<String>,
     ) -> &mut Self {
         self.requirements.push(Requirement::Path {
             path: path.as_ref().to_path_buf(),
-            help,
+            help: help.into(),
         });
         self
     }
