@@ -8,7 +8,6 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 Run the existing sort pushdown queries through `benchmark_runner`. This suite
 uses the same Parquet files, with queries inlined in each `.benchmark` file.
-The `dfbench` implementation and its commands remain available for comparison.
 
 From `benchmarks/`, prepare data with the existing generators:
 

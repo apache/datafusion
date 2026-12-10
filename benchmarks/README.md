@@ -34,9 +34,8 @@ Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
 [sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
 and how to write a suite.
 
-`cancellation` is a Criterion benchmark, and `sort_pushdown_inexact` still uses
-the older `dfbench` binary. `ITERATIONS`, `MAX_TIME`, `BENCH_SUBGROUP` and the
-lockstep variables have no effect on them.
+`cancellation` is a Criterion benchmark. `ITERATIONS`, `MAX_TIME`,
+`BENCH_SUBGROUP` and the lockstep variables have no effect on it.
 
 ## `bench.sh`
 
@@ -894,6 +893,8 @@ This runs queries against the pre-sorted dataset with the `--sorted-by EventTime
 ## Sort Pushdown
 
 Benchmarks for sort pushdown optimizations on TPC-H lineitem data (SF=1).
+Each variant is a subgroup of the [`sort_pushdown` SQL suite](sql_benchmarks/sort_pushdown/README.md),
+which `bench.sh` runs with `benchmark_runner`.
 
 ### Variants
 
@@ -901,15 +902,15 @@ Benchmarks for sort pushdown optimizations on TPC-H lineitem data (SF=1).
 |-----------|-------------|
 | `sort_pushdown` | Baseline — no `WITH ORDER`, tests standard sort behavior |
 | `sort_pushdown_sorted` | With `WITH ORDER` — tests sort elimination on sorted files |
-| `sort_pushdown_inexact` | Inexact path (`--sorted` DESC) — multi-file with scrambled RGs, tests reverse scan + RG reorder |
+| `sort_pushdown_inexact` | Inexact path (`WITH ORDER`, DESC queries) — multi-file with scrambled RGs, tests reverse scan + RG reorder |
 | `sort_pushdown_inexact_unsorted` | No `WITH ORDER` — same data, tests Unsupported path + RG reorder |
 | `sort_pushdown_inexact_overlap` | Multi-file scrambled RGs — streaming data scenario |
 
 ### Queries
 
 **sort_pushdown / sort_pushdown_sorted** (q1-q8):
-- q1-q4: ASC queries (sort elimination with `--sorted`)
-- q5-q8: DESC LIMIT queries (reverse scan + TopK optimization with `--sorted`)
+- q1-q4: ASC queries (sort elimination with `WITH ORDER`)
+- q5-q8: DESC LIMIT queries (reverse scan + TopK optimization with `WITH ORDER`)
 
 **sort_pushdown_inexact** (q1-q5): DESC LIMIT queries on scrambled data
 - q5: selective `WHERE` (30 narrow `l_orderkey` ranges) that the page index turns into a row selection, plus TopK
