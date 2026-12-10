@@ -639,6 +639,30 @@ resolvers and statistics sources.</p>
 <code class="docutils literal notranslate"><span class="pre">PruningPredicate::literal_guarantees</span></code> returns guarantees with the key type of
 the predicate.</p>
 </section>
+<section id="literalguarantee-moved-to-datafusion-pruning">
+<h3><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code><a class="headerlink" href="#literalguarantee-moved-to-datafusion-pruning" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> and <code class="docutils literal notranslate"><span class="pre">Guarantee</span></code> moved from
+<code class="docutils literal notranslate"><span class="pre">datafusion_physical_expr::utils</span></code> to the <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code> crate. The
+pruning crate is the only user of these types. There is no deprecated
+re-export, because <code class="docutils literal notranslate"><span class="pre">datafusion-physical-expr</span></code> cannot depend on
+<code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code>.</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};</span>
+<span class="gi">+use datafusion_pruning::{Guarantee, LiteralGuarantee};</span>
+</pre></div>
+</div>
+<p>In the <code class="docutils literal notranslate"><span class="pre">datafusion</span></code> crate, the types are at
+<code class="docutils literal notranslate"><span class="pre">datafusion::physical_optimizer::pruning</span></code>.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">column</span></code> field of <code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> is renamed to <code class="docutils literal notranslate"><span class="pre">key</span></code>, because a
+guarantee can be about an expression that is not a column:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-let name = guarantee.column.name();</span>
+<span class="gi">+let name = guarantee.key.name();</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee::analyze_with</span></code> is removed. It was hidden from the
+documentation and was not part of the public API. Use
+<code class="docutils literal notranslate"><span class="pre">LiteralGuarantee::analyze</span></code> for guarantees on columns, or
+<code class="docutils literal notranslate"><span class="pre">PruningPredicate::literal_guarantees</span></code> for guarantees on other expressions.</p>
+</section>
 <section id="pagepruningaccessplanfilter-new-is-replaced-by-a-builder">
 <span id="pagepruningaccessplanfilternew-is-replaced-by-a-builder"></span><h3><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder<a class="headerlink" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter</span></code> is built for one Parquet file, so that it can
@@ -1208,6 +1232,7 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sparkoptions-mapkeydeduppolicy-and-configoptions-spark-removed"><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code>, <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> removed</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetfilereaderfactory-adds-any-as-a-supertrait"><code class="docutils literal notranslate"><span class="pre">ParquetFileReaderFactory</span></code> adds <code class="docutils literal notranslate"><span class="pre">Any</span></code> as a supertrait</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pruningpredicate-has-a-statistics-key-type"><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#literalguarantee-moved-to-datafusion-pruning"><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitioned-by-column-names-are-normalized-like-other-identifiers"><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers</a></li>
