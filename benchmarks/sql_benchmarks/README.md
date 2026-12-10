@@ -20,6 +20,7 @@ in the community:
 | `clickbench`          | ClickBench benchmark                                               |
 | `clickbench extended` | 12 additional, more complex queries against the Clickbench dataset |
 | `clickbench_sorted`   | ClickBench benchmark using a pre-sorted hits file.                 |
+| `dict`                | `GROUP BY` over one or two `Dictionary(Int32, Utf8)` key columns at 5%, 10% and 25% distinct values, with and without nulls. Generated with `range()`, no data needed. |
 | `h2o`                 | The `h2o` benchmark                                                |
 | `hj`                  | Hash join benchmark                                                |
 | `imdb`                | IMDb benchmark                                                     |

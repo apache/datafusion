@@ -1,0 +1,33 @@
+# Shared template for the two-column dict queries. Parameters:
+#   NAME       case name
+#   DISTINCT1  number of distinct values of dict_col
+#   NULLS1     true: dict_col is NULL in every row where row % 7 = 0
+#   DISTINCT2  number of distinct values of dict_col2
+#   NULLS2     true: dict_col2 is NULL in every row where row % 7 = 0
+#
+# dict_one_col.benchmark.template describes the data layout.
+
+name ${NAME}
+group dict
+
+load
+SET datafusion.execution.batch_size = 1000000;
+
+load
+CREATE TABLE test_data AS SELECT arrow_cast(CASE WHEN ${NULLS1} AND value % 7 = 0 THEN NULL ELSE concat('value_', value % ${DISTINCT1}) END, 'Dictionary(Int32, Utf8)') AS dict_col, arrow_cast(CASE WHEN ${NULLS2} AND value % 7 = 0 THEN NULL ELSE concat('value_', value % ${DISTINCT2}) END, 'Dictionary(Int32, Utf8)') AS dict_col2 FROM range(1000000);
+
+load
+RESET datafusion.execution.batch_size;
+
+assert IIII
+SELECT count(*), count(DISTINCT dict_col), count(DISTINCT dict_col2), arrow_typeof(first_value(dict_col)) FROM test_data;
+----
+1000000|${DISTINCT1}|${DISTINCT2}|Dictionary(Int32, Utf8)
+
+expect_plan AggregateExec
+
+run
+SELECT dict_col, dict_col2, COUNT(*) FROM test_data GROUP BY dict_col, dict_col2
+
+cleanup
+DROP TABLE IF EXISTS test_data;
