@@ -216,12 +216,26 @@ pub(super) async fn exec_and_print(
         .build()?
         .parse_statements()?;
     for statement in statements {
-        let stmt = statement.clone();
-        let fut = StatementExecutor::new(statement).execute(ctx, print_options);
-        ctx.execute_statement(&stmt, Box::pin(fut)).await?;
+        ctx.execute_statement(statement, print_options).await?;
     }
 
     Ok(())
+}
+
+/// Default implementation of [`CliSessionContext::execute_statement`].
+///
+/// Plans, executes (including S3 region-detection retries), and prints a single
+/// parsed SQL [`Statement`]. Downstream [`CliSessionContext`] implementations
+/// that override [`CliSessionContext::execute_statement`] can delegate to this
+/// function.
+pub async fn execute_statement(
+    ctx: &(impl CliSessionContext + ?Sized),
+    statement: Statement,
+    print_options: &PrintOptions,
+) -> Result<()> {
+    StatementExecutor::new(statement)
+        .execute(ctx, print_options)
+        .await
 }
 
 /// Executor for SQL statements, including special handling for S3 region detection retry logic
@@ -243,7 +257,7 @@ impl StatementExecutor {
 
     async fn execute(
         self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
@@ -339,7 +353,7 @@ impl StatementExecutor {
 
     async fn create_and_execute_logical_plan(
         mut self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<(datafusion::dataframe::DataFrame, AdjustedPrintOptions)> {
         let adjusted = AdjustedPrintOptions::new(print_options.clone())
@@ -439,7 +453,7 @@ fn config_file_type_from_str(ext: &str) -> Option<ConfigFileType> {
 }
 
 async fn create_plan(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     statement: Statement,
     resolve_region: bool,
 ) -> Result<LogicalPlan, DataFusionError> {
@@ -510,7 +524,7 @@ async fn create_plan(
 /// alteration fails, or if the object store cannot be retrieved and registered
 /// successfully.
 pub(crate) async fn register_object_store_and_config_extensions(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     location: &String,
     options: &HashMap<String, String>,
     format: Option<ConfigFileType>,
@@ -855,14 +869,14 @@ mod tests {
 
             fn execute_statement<'a>(
                 &'a self,
-                statement: &'a Statement,
-                fut: LocalBoxFuture<'a, Result<()>>,
+                statement: Statement,
+                print_options: &'a PrintOptions,
             ) -> LocalBoxFuture<'a, Result<()>> {
                 let events = Arc::clone(&self.events);
                 let start = format!("start({statement})");
                 Box::pin(async move {
                     events.lock().unwrap().push(start);
-                    let res = fut.await;
+                    let res = execute_statement(self, statement, print_options).await;
                     events.lock().unwrap().push("end".to_string());
                     res
                 })

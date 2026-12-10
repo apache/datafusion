@@ -15,7 +15,10 @@ use datafusion::{
 use futures::future::LocalBoxFuture;
 use object_store::ObjectStore;
 
-use crate::object_storage::{AwsOptions, GcpOptions};
+use crate::{
+    object_storage::{AwsOptions, GcpOptions},
+    print_options::PrintOptions,
+};
 
 #[async_trait::async_trait]
 /// The CLI session context trait provides a way to have a session context that can be used with datafusion's CLI code.
@@ -42,37 +45,46 @@ pub trait CliSessionContext {
         plan: LogicalPlan,
     ) -> Result<DataFrame, DataFusionError>;
 
-    /// Called once for each statement, wrapping planning, execution, and
-    /// printing of the results.
+    /// Execute a single parsed SQL [`Statement`], including planning,
+    /// execution, S3 region-detection retries, and printing results.
     ///
-    /// Returns a [`LocalBoxFuture`] rather than taking/returning `Send` futures
-    /// because statement execution and result printing hold non-`Send` state
-    /// across `.await` points. Implementations must drive `fut` to completion
-    /// in the returned future, otherwise the statement will not run.
+    /// The default implementation delegates to [`crate::exec::execute_statement`].
+    /// Downstream implementations can override this to wrap statement execution
+    /// (for example in a `tracing` span) and delegate back to
+    /// [`crate::exec::execute_statement`].
+    ///
+    /// Returns a [`LocalBoxFuture`] because statement execution and result
+    /// printing hold non-`Send` state across `.await` points.
     ///
     /// Statement parsing failures and non-SQL CLI commands (such as `\?`)
     /// happen outside this hook, while SQL-dispatching commands (such as `\d`)
     /// invoke it. Ctrl-C cancellation drops the returned future via
     /// `tokio::select!`, so synchronous cleanup on cancellation belongs in a
-    /// drop guard rather than after `fut.await`.
+    /// drop guard rather than after awaiting [`crate::exec::execute_statement`].
     ///
     /// # Example
     ///
     /// ```ignore
     /// fn execute_statement<'a>(
     ///     &'a self,
-    ///     _statement: &'a Statement,
-    ///     fut: LocalBoxFuture<'a, Result<(), DataFusionError>>,
+    ///     statement: Statement,
+    ///     print_options: &'a PrintOptions,
     /// ) -> LocalBoxFuture<'a, Result<(), DataFusionError>> {
-    ///     fut.instrument(tracing::info_span!("query")).boxed_local()
+    ///     datafusion_cli::exec::execute_statement(self, statement, print_options)
+    ///         .instrument(tracing::info_span!("query"))
+    ///         .boxed_local()
     /// }
     /// ```
     fn execute_statement<'a>(
         &'a self,
-        _statement: &'a Statement,
-        fut: LocalBoxFuture<'a, Result<(), DataFusionError>>,
+        statement: Statement,
+        print_options: &'a PrintOptions,
     ) -> LocalBoxFuture<'a, Result<(), DataFusionError>> {
-        fut
+        Box::pin(crate::exec::execute_statement(
+            self,
+            statement,
+            print_options,
+        ))
     }
 }
 
