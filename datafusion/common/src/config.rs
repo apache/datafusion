@@ -2485,6 +2485,10 @@ impl ConfigOptions {
     }
 
     /// Returns the [`ConfigEntry`] stored within this [`ConfigOptions`]
+    ///
+    /// Every key is a full key that [`ConfigOptions::set`] accepts: built-in
+    /// options start with `datafusion.`, and the entries of each registered
+    /// [`ConfigExtension`] start with its [`ConfigExtension::PREFIX`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
 
@@ -2514,7 +2518,7 @@ impl ConfigOptions {
         let mut v = Visitor(vec![]);
         self.visit(&mut v, "datafusion", "");
 
-        v.0.extend(self.extensions.0.values().flat_map(|e| e.0.entries()));
+        v.0.extend(self.extensions.entries());
         v.0
     }
 
@@ -2632,6 +2636,17 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
     fn set(&mut self, key: &str, value: &str) -> Result<()>;
 
     /// Returns the [`ConfigEntry`] stored in this [`ExtensionOptions`]
+    ///
+    /// Keys should be relative to the extension's [`ConfigExtension::PREFIX`]:
+    /// an extension with the prefix `my_ext` and a field `batch_limit` returns
+    /// the key `batch_limit`. [`ConfigOptions::entries`] and
+    /// [`TableOptions::entries`] add the prefix, so their keys are the full keys
+    /// used with `SET` and [`ConfigOptions::set`].
+    ///
+    /// For compatibility, full keys such as `my_ext.batch_limit` are also
+    /// accepted: a key that already starts with `my_ext.` is not prefixed
+    /// again. A relative key whose first segment is the prefix itself is
+    /// therefore indistinguishable from a full key.
     fn entries(&self) -> Vec<ConfigEntry>;
 }
 
@@ -2669,6 +2684,30 @@ impl Extensions {
         &self,
     ) -> impl Iterator<Item = (&'static str, &Box<dyn ExtensionOptions>)> {
         self.0.iter().map(|(k, v)| (*k, &v.0))
+    }
+
+    /// Returns the entries of every extension, with full keys.
+    ///
+    /// `prefix.` is added to each key that doesn't already start with it, so
+    /// both relative and full keys from [`ExtensionOptions::entries`] come out
+    /// with the prefix once. The extension registered under
+    /// [`DATAFUSION_FFI_CONFIG_NAMESPACE`] is passed full keys by `set` and
+    /// returns them unchanged, so its keys are not prefixed.
+    fn entries(&self) -> impl Iterator<Item = ConfigEntry> + '_ {
+        self.0.iter().flat_map(|(prefix, extension)| {
+            let entries = extension.0.entries();
+            let is_ffi = *prefix == DATAFUSION_FFI_CONFIG_NAMESPACE;
+            entries.into_iter().map(move |mut entry| {
+                let has_prefix = entry
+                    .key
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'));
+                if !is_ffi && !has_prefix {
+                    entry.key = format!("{prefix}.{}", entry.key);
+                }
+                entry
+            })
+        })
     }
 }
 
@@ -2985,9 +3024,9 @@ macro_rules! extensions_options {
                 }
 
                 let mut v = Visitor(vec![]);
-                // The prefix is not used for extensions.
-                // The description is generated in ConfigField::visit.
-                // We can just pass empty strings here.
+                // Keys are relative to the extension's prefix, which
+                // `ConfigOptions::entries` adds. The description is generated
+                // in `ConfigField::visit`, so empty strings are passed here.
                 $crate::config::ConfigField::visit(self, &mut v, "", "");
                 v.0
             }
@@ -3266,6 +3305,8 @@ impl TableOptions {
     /// # Returns
     ///
     /// A vector of `ConfigEntry` instances, representing all the configuration options within this `TableOptions`.
+    /// Format options start with `format.`, and the entries of each registered
+    /// [`ConfigExtension`] start with its [`ConfigExtension::PREFIX`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
 
@@ -3295,7 +3336,7 @@ impl TableOptions {
         let mut v = Visitor(vec![]);
         self.visit(&mut v, "format", "");
 
-        v.0.extend(self.extensions.0.values().flat_map(|e| e.0.entries()));
+        v.0.extend(self.extensions.entries());
         v.0
     }
 }
@@ -4348,8 +4389,8 @@ mod tests {
     #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
     use crate::config::{
-        ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,
-        Extensions, TableOptions,
+        ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ConfigOptions,
+        ExtensionOptions, Extensions, TableOptions,
     };
 
     #[test]
@@ -4538,7 +4579,10 @@ mod tests {
         let mut table_config = TableOptions::new().with_extensions(extension);
         table_config.set_config_format(ConfigFileType::CSV);
         table_config.set("format.delimiter", ";").unwrap();
-        assert_eq!(table_config.csv.delimiter, b';');
+        assert_eq!(
+            table_config.csv.delimiter, b';',
+            "set: format option is applied"
+        );
         table_config.set("test.bootstrap.servers", "asd").unwrap();
         let kafka_config = table_config
             .extensions
@@ -4546,7 +4590,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             kafka_config.properties.get("bootstrap.servers").unwrap(),
-            "asd"
+            "asd",
+            "set: extension option is applied"
+        );
+        assert_eq!(
+            extension_entries(table_config.entries(), TestExtensionConfig::PREFIX),
+            vec![(
+                "test.bootstrap.servers".to_string(),
+                Some("asd".to_string())
+            )],
+            "entries: extension key has the prefix once"
         );
     }
 
@@ -4558,6 +4611,160 @@ mod tests {
         let extensions = table_config.extensions.iter().collect::<Vec<_>>();
         assert_eq!(extensions.len(), 1);
         assert_eq!(extensions[0].0, TestExtensionConfig::PREFIX);
+    }
+
+    extensions_options! {
+        struct MacroExtensionConfig {
+            /// Maximum number of batches
+            batch_limit: usize, default = 1
+        }
+    }
+
+    impl ConfigExtension for MacroExtensionConfig {
+        const PREFIX: &'static str = "my_ext";
+    }
+
+    /// A hand-written extension whose `entries` return full keys
+    #[derive(Default, Debug, Clone)]
+    struct FullKeyExtensionConfig {
+        region: Option<String>,
+    }
+
+    impl ExtensionOptions for FullKeyExtensionConfig {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn cloned(&self) -> Box<dyn ExtensionOptions> {
+            Box::new(self.clone())
+        }
+
+        fn set(&mut self, key: &str, value: &str) -> crate::Result<()> {
+            assert_eq!(key, "region");
+            self.region = Some(value.to_owned());
+            Ok(())
+        }
+
+        fn entries(&self) -> Vec<ConfigEntry> {
+            vec![ConfigEntry {
+                key: format!("{}.region", Self::PREFIX),
+                value: self.region.clone(),
+                description: "",
+            }]
+        }
+    }
+
+    impl ConfigExtension for FullKeyExtensionConfig {
+        const PREFIX: &'static str = "full_key";
+    }
+
+    fn options_with_extensions() -> ConfigOptions {
+        let mut extensions = Extensions::new();
+        extensions.insert(MacroExtensionConfig::default());
+        extensions.insert(FullKeyExtensionConfig::default());
+        ConfigOptions::new().with_extensions(extensions)
+    }
+
+    fn extension_entries(
+        entries: Vec<ConfigEntry>,
+        prefix: &str,
+    ) -> Vec<(String, Option<String>)> {
+        entries
+            .into_iter()
+            .filter(|entry| entry.key.starts_with(&format!("{prefix}.")))
+            .map(|entry| (entry.key, entry.value))
+            .collect()
+    }
+
+    fn non_datafusion_entries(config: &ConfigOptions) -> Vec<(String, Option<String>)> {
+        let mut entries: Vec<_> = config
+            .entries()
+            .into_iter()
+            .filter(|entry| !entry.key.starts_with("datafusion."))
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Lists, sets and restores the options of an `extensions_options!`
+    /// extension, which returns relative keys, and of a hand-written extension
+    /// that returns full keys.
+    #[test]
+    fn extension_options_round_trip_through_entries() {
+        let mut config = options_with_extensions();
+        assert_eq!(
+            non_datafusion_entries(&config),
+            vec![
+                ("full_key.region".to_string(), None),
+                ("my_ext.batch_limit".to_string(), Some("1".to_string())),
+            ],
+            "list: each extension key has the prefix once"
+        );
+
+        let extension = config.extensions.get_mut::<MacroExtensionConfig>().unwrap();
+        ExtensionOptions::set(extension, "batch_limit", "5").unwrap();
+        assert_eq!(
+            config
+                .extensions
+                .get::<MacroExtensionConfig>()
+                .unwrap()
+                .batch_limit,
+            5,
+            "set relative key on the extension: value is applied"
+        );
+
+        config.set("my_ext.batch_limit", "10").unwrap();
+        config.set("full_key.region", "eu-north-1").unwrap();
+        assert_eq!(
+            config
+                .extensions
+                .get::<MacroExtensionConfig>()
+                .unwrap()
+                .batch_limit,
+            10,
+            "set full key on ConfigOptions: value is applied"
+        );
+
+        let entries = non_datafusion_entries(&config);
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "full_key.region".to_string(),
+                    Some("eu-north-1".to_string())
+                ),
+                ("my_ext.batch_limit".to_string(), Some("10".to_string())),
+            ],
+            "list again: entries show the new values"
+        );
+        let mut restored = options_with_extensions();
+        for (key, value) in entries {
+            restored.set(&key, &value.unwrap()).unwrap();
+        }
+        assert_eq!(
+            restored
+                .extensions
+                .get::<MacroExtensionConfig>()
+                .unwrap()
+                .batch_limit,
+            10,
+            "restore: relative-key extension value survives"
+        );
+        assert_eq!(
+            restored
+                .extensions
+                .get::<FullKeyExtensionConfig>()
+                .unwrap()
+                .region
+                .as_deref(),
+            Some("eu-north-1"),
+            "restore: full-key extension value survives"
+        );
     }
 
     #[test]

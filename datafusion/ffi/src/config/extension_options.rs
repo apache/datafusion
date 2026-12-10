@@ -255,25 +255,48 @@ mod tests {
 
     #[test]
     fn round_trip_ffi_extension_options() {
-        // set up config struct and register extension
         let mut config = ConfigOptions::default();
         let mut ffi_options = FFI_ExtensionOptions::default();
         ffi_options.add_config(&MyConfig::default()).unwrap();
-
         config.extensions.insert(ffi_options);
 
-        // overwrite config default
         config.set("my_config.baz_count", "42").unwrap();
+        let my_config: MyConfig = config
+            .extensions
+            .get::<FFI_ExtensionOptions>()
+            .unwrap()
+            .to_extension()
+            .unwrap();
+        assert!(my_config.foo_to_bar, "set: default value is kept");
+        assert_eq!(my_config.baz_count, 42, "set: value is applied");
 
-        // check config state
-        let returned_ffi_config =
-            config.extensions.get::<FFI_ExtensionOptions>().unwrap();
-        let my_config: MyConfig = returned_ffi_config.to_extension().unwrap();
+        let mut entries: Vec<_> = config
+            .entries()
+            .into_iter()
+            .filter(|entry| !entry.key.starts_with("datafusion."))
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("my_config.baz_count".to_string(), Some("42".to_string())),
+                ("my_config.foo_to_bar".to_string(), Some("true".to_string())),
+            ],
+            "list: keys are not prefixed with the FFI namespace"
+        );
 
-        // check default value
-        assert!(my_config.foo_to_bar);
-
-        // check overwritten value
-        assert_eq!(my_config.baz_count, 42);
+        let mut restored = ConfigOptions::default();
+        restored.extensions.insert(FFI_ExtensionOptions::default());
+        for (key, value) in entries {
+            restored.set(&key, &value.unwrap()).unwrap();
+        }
+        let my_config: MyConfig = restored
+            .extensions
+            .get::<FFI_ExtensionOptions>()
+            .unwrap()
+            .to_extension()
+            .unwrap();
+        assert_eq!(my_config.baz_count, 42, "restore: value survives");
     }
 }
