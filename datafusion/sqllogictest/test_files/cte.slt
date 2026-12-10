@@ -323,6 +323,33 @@ x a b
 x b a
 x c d
 
+# transitive closure (g = 'x' makes hashes collide, as above)
+query TTT rowsort
+WITH RECURSIVE
+    edges AS (
+        SELECT arrow_cast(g, 'Utf8') AS g, arrow_cast(s, 'Utf8') AS s, arrow_cast(o, 'Utf8') AS o
+        FROM (VALUES ('x', 'a', 'b'), ('x', 'b', 'c'), ('x', 'c', 'a'), ('x', 'd', 'a')) edges(g, s, o)
+    ),
+    closure AS (
+        SELECT g, s, o FROM edges
+        UNION
+        SELECT closure.g, closure.s, edges.o FROM closure JOIN edges ON closure.o = edges.s
+    )
+SELECT * FROM closure
+----
+x a a
+x a b
+x a c
+x b a
+x b b
+x b c
+x c a
+x c b
+x c c
+x d a
+x d b
+x d c
+
 # setup
 statement ok
 CREATE EXTERNAL TABLE balance STORED as CSV LOCATION '../core/tests/data/recursive_cte/balance.csv' OPTIONS ('format.has_header' 'true');
