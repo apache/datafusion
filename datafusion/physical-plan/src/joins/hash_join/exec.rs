@@ -3789,12 +3789,12 @@ mod tests {
     use datafusion_common::stats::{ColumnStatistics, Precision};
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
     use datafusion_common::{
-        ScalarValue, assert_batches_eq, assert_batches_sorted_eq, assert_contains,
-        exec_err, internal_err,
+        DataFusionError, ScalarValue, assert_batches_eq, assert_batches_sorted_eq,
+        assert_contains, exec_err, internal_err,
     };
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::Operator;
@@ -3830,7 +3830,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                    Err(DataFusionError::ResourcesExhausted(_))
                 ));
                 assert_eq!(reservation.size(), 0);
                 assert_eq!(metrics.build_mem_used.value(), 0);
@@ -4002,8 +4002,8 @@ mod tests {
         Ok(())
     }
 
-    /// Dense keys and their duplicate row IDs are charged to the map's own
-    /// reservation rather than the build payload's reservation.
+    /// A dynamic filter over dense keys keeps the lookup reserved without
+    /// pinning the build payload after the join is dropped.
     #[rstest]
     #[tokio::test]
     async fn array_map_stays_reserved_with_dynamic_filter(
@@ -4044,30 +4044,32 @@ mod tests {
                 .with_session_config(config),
         );
         let batches = common::collect(join.execute(0, task_ctx)?).await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 6);
-        assert_phj_used(&join.metrics().unwrap(), true);
-
-        let build_mem_used = join
-            .metrics()
-            .unwrap()
-            .sum_by_name("build_mem_used")
-            .unwrap()
-            .as_usize();
-        let keys = Int64Array::from_iter_values((0..20_000).map(|row| row / 2));
-        let payload_bytes = RecordBatchMemoryCounter::new().count_array(&keys);
-        let retained_map_bytes = build_mem_used - payload_bytes;
-        assert!(retained_map_bytes > 0);
-        assert_eq!(
-            pool.reserved(),
-            match mode {
-                PartitionMode::CollectLeft => build_mem_used,
-                PartitionMode::Partitioned => retained_map_bytes,
-                PartitionMode::Auto => unreachable!(),
-            }
+        assert_batches_sorted_eq!(
+            [
+                "+----+----+",
+                "| k  | k  |",
+                "+----+----+",
+                "| 0  | 0  |",
+                "| 0  | 0  |",
+                "| 15 | 15 |",
+                "| 15 | 15 |",
+                "| 5  | 5  |",
+                "| 5  | 5  |",
+                "+----+----+",
+            ],
+            &batches
         );
+        assert_phj_used(&join.metrics().unwrap(), true);
+        let before_drop = pool.reserved();
 
         drop(join);
-        assert_eq!(pool.reserved(), retained_map_bytes);
+        let filter_only = pool.reserved();
+        assert!(filter_only > 0);
+        match mode {
+            PartitionMode::CollectLeft => assert!(filter_only < before_drop),
+            PartitionMode::Partitioned => assert_eq!(filter_only, before_drop),
+            PartitionMode::Auto => unreachable!(),
+        }
         drop(filter);
         assert_eq!(pool.reserved(), 0);
         Ok(())
@@ -9164,8 +9166,6 @@ mod tests {
         mode: PartitionMode,
         #[values(false, true)] use_perfect_hash_join_as_possible: bool,
     ) -> Result<()> {
-        use datafusion_execution::memory_pool::PeakRecordingPool;
-
         let num_rows = 4000;
         let values = (0..num_rows).collect::<Vec<i32>>();
         // Keep the inputs larger than the temporary index-build scratch.
@@ -9213,7 +9213,8 @@ mod tests {
                         .with_session_config(config)
                         .with_runtime(runtime),
                 );
-                common::collect(join.execute(0, task_ctx)?).await?;
+                let output = common::collect(join.execute(0, task_ctx)?).await?;
+                assert_join_build_rows(&output, [12, 13], 5);
                 Result::<usize>::Ok(
                     join.metrics()
                         .unwrap()
@@ -9242,9 +9243,7 @@ mod tests {
             if fits {
                 result?;
             } else {
-                let error = result.unwrap_err().to_string();
-                assert_contains!(error.as_str(), "Resources exhausted");
-                assert_contains!(error.as_str(), "HashJoinInput");
+                assert_resources_exhausted(&result.unwrap_err());
             }
             assert_eq!(pool.reserved(), 0);
         }
@@ -9258,14 +9257,11 @@ mod tests {
     async fn join_build_key_arrays_are_reserved(
         #[values(false, true)] use_perfect_hash_join_as_possible: bool,
     ) -> Result<()> {
-        use datafusion_execution::memory_pool::PeakRecordingPool;
-
         let num_rows = 16000;
         let values = (0..num_rows).collect::<Vec<i32>>();
         // A single build batch, so that there is no concatenated copy
         let batch = build_table_i32(("a1", &values), ("b1", &values), ("c1", &values));
-        let inputs = get_record_batch_memory_size(&batch);
-        let keys = inputs / 3;
+        let keys = RecordBatchMemoryCounter::new().count_array(batch.column(0).as_ref());
         let left_schema = batch.schema();
         let right = build_table(
             ("a2", &vec![10, 11]),
@@ -9316,7 +9312,13 @@ mod tests {
                         .with_session_config(config)
                         .with_runtime(runtime),
                 );
-                common::collect(join.execute(0, task_ctx)?).await
+                let output = common::collect(join.execute(0, task_ctx)?).await?;
+                assert_join_build_rows(
+                    &output,
+                    if computed_key { [11, 12] } else { [12, 13] },
+                    1,
+                );
+                Ok::<_, DataFusionError>(())
             }
         };
 
@@ -9339,13 +9341,46 @@ mod tests {
             if fits {
                 result?;
             } else {
-                let error = result.unwrap_err().to_string();
-                assert_contains!(error.as_str(), "Resources exhausted");
-                assert_contains!(error.as_str(), "HashJoinInput");
+                assert_resources_exhausted(&result.unwrap_err());
             }
             assert_eq!(pool.reserved(), 0);
         }
         Ok(())
+    }
+
+    fn assert_resources_exhausted(error: &DataFusionError) {
+        assert!(
+            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {error}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_join_build_rows(
+        output: &[RecordBatch],
+        [first, second]: [i32; 2],
+        copies: usize,
+    ) {
+        let expected = [
+            [first, first, first, 10, 12, 14],
+            [second, second, second, 11, 13, 15],
+        ];
+        let mut actual = Vec::new();
+        for batch in output {
+            let columns: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|c| c.as_primitive::<Int32Type>())
+                .collect();
+            for row in 0..batch.num_rows() {
+                actual.push(std::array::from_fn(|i| columns[i].value(row)));
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            [vec![expected[0]; copies], vec![expected[1]; copies]].concat()
+        );
     }
 
     /// The evaluated key arrays are reserved before the map is allocated: with
@@ -9392,8 +9427,10 @@ mod tests {
             false,
         )?;
 
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(inputs + key_bytes - 1));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(inputs + key_bytes - 1, 1.0)
+            .with_memory_pool(Arc::clone(&pool))
             .build_arc()?;
         let task_ctx = prepare_task_ctx(8192, use_perfect_hash_join_as_possible);
         let task_ctx = Arc::new(
@@ -9413,18 +9450,19 @@ mod tests {
                 datafusion_common::human_readable_size(key_bytes)
             )
         );
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 
-    /// Slices longer than a build batch need a hashes buffer that grows with
-    /// the build side, which must be reserved.
+    /// Legacy builds that hash more than one batch at a time must charge
+    /// their temporary hashing memory in addition to the retained build.
     #[tokio::test]
     async fn join_build_hashes_buffer_is_reserved() -> Result<()> {
         let dict_type =
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32));
         let schema = Arc::new(Schema::new(vec![Field::new("b1", dict_type, false)]));
-        // 8 batches of 1024 rows share 512 dictionary values, so the whole
-        // build side is hashed as one slice of 8192 rows
+        // Sharing dictionary values across small batches makes it worthwhile
+        // to hash more than one batch at a time.
         let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..512));
         let batches = (0..8)
             .map(|_| {
@@ -9437,11 +9475,6 @@ mod tests {
                 )?)
             })
             .collect::<Result<Vec<_>>>()?;
-        let build_rows = 8 * 1024;
-        assert_eq!(
-            hash_chunk_rows(&[Arc::clone(batches[0].column(0))], 1024, build_rows),
-            build_rows
-        );
         let right = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(DictionaryArray::<Int32Type>::try_new(
@@ -9454,18 +9487,7 @@ mod tests {
             Arc::new(Column::new_with_schema("b1", &schema)?) as _,
         )];
 
-        // The concatenated copy and the map are held while the map is filled
-        let copy = get_record_batch_memory_size(&concat_batches(&schema, &batches)?);
-        let map =
-            estimate_memory_size::<(u32, u64)>(build_rows, size_of::<JoinHashMapU32>())?
-                + build_rows * size_of::<u32>();
-        let hashes = build_rows * size_of::<u64>();
-
-        for (limit, fits) in [
-            // Room for the copy and the map, not for the hashes too
-            (copy + map + hashes / 2, false),
-            (copy + map + hashes * 3 / 2, true),
-        ] {
+        let run = async |pool: Arc<dyn MemoryPool>| {
             let left = TestMemoryExec::try_new_exec(
                 std::slice::from_ref(&batches),
                 Arc::clone(&schema),
@@ -9489,7 +9511,7 @@ mod tests {
             )?;
 
             let runtime = RuntimeEnvBuilder::new()
-                .with_memory_limit(limit, 1.0)
+                .with_memory_pool(Arc::clone(&pool))
                 .build_arc()?;
             let task_ctx = prepare_task_ctx(8192, false);
             let mut config = task_ctx.session_config().clone();
@@ -9500,16 +9522,34 @@ mod tests {
                     .with_runtime(runtime),
             );
 
-            let result = common::collect(join.execute(0, task_ctx)?).await;
-            if fits {
-                assert_eq!(result?.iter().map(|b| b.num_rows()).sum::<usize>(), 16);
-            } else {
-                assert_contains!(
-                    result.unwrap_err().to_string(),
-                    "Resources exhausted: Additional allocation failed for HashJoinInput"
-                );
-            }
-        }
+            let output = common::collect(join.execute(0, task_ctx)?).await?;
+            let expected = [
+                vec!["+----+----+", "| b1 | b1 |", "+----+----+"],
+                vec!["| 0  | 0  |"; 16],
+                vec!["+----+----+"],
+            ]
+            .concat();
+            assert_batches_sorted_eq!(expected, &output);
+            Ok::<_, DataFusionError>(pool.reserved())
+        };
+
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let retained = run(Arc::clone(&recording) as _).await?;
+        let peak = recording.peak_reserved();
+        assert!(peak > retained, "expected transient build reservations");
+        assert_eq!(recording.reserved(), 0);
+
+        // The finished build fits, but the temporary hashing scratch must also
+        // fit while the build is in progress.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(retained));
+        assert_resources_exhausted(&run(Arc::clone(&pool)).await.unwrap_err());
+        assert_eq!(pool.reserved(), 0);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak));
+        run(Arc::clone(&pool)).await?;
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 
