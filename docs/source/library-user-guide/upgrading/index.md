@@ -244,9 +244,14 @@ for each call:
 (the Arrow schema). If you use the predicate with a file that has another
 column layout, the predicate does not prune that file.
 
-`PagePruningAccessPlanFilter::prune_plan_with_page_index` ignores its
-`arrow_schema` argument. The filter uses the Arrow schema that
-`PagePruningAccessPlanFilterBuilder::new` got.
+`PagePruningAccessPlanFilter::prune_plan_with_page_index` no longer takes the
+Arrow schema. The filter uses the Arrow schema that
+`PagePruningAccessPlanFilterBuilder::new` got:
+
+```diff
+-filter.prune_plan_with_page_index(plan, &arrow_schema, parquet_schema, &metadata, &metrics);
++filter.prune_plan_with_page_index(plan, parquet_schema, &metadata, &metrics);
+```
 
 ### `COPY TO` ordering
 

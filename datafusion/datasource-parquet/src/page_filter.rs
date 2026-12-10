@@ -14,10 +14,7 @@ use crate::statistics_expr::ParquetStatisticsKey;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
-use arrow::{
-    array::ArrayRef,
-    datatypes::{Schema, SchemaRef},
-};
+use arrow::{array::ArrayRef, datatypes::SchemaRef};
 use datafusion_common::ScalarValue;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatisticsSource};
@@ -223,14 +220,9 @@ impl PagePruningResult {
 impl PagePruningAccessPlanFilter {
     /// Returns an updated [`ParquetAccessPlan`] by applying predicates to the
     /// parquet page index, if any
-    ///
-    /// The filter reads the Arrow schema that
-    /// [`PagePruningAccessPlanFilterBuilder::new`] got, and ignores
-    /// `_arrow_schema`.
     pub fn prune_plan_with_page_index(
         &self,
         access_plan: ParquetAccessPlan,
-        _arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         parquet_metadata: &ParquetMetaData,
         file_metrics: &ParquetFileMetrics,
@@ -969,7 +961,7 @@ impl PruningStatisticsSource<ParquetStatisticsKey> for PagesPruningStatistics<'_
 mod tests {
     use super::*;
     use arrow::array::Int32Array;
-    use arrow::datatypes::{DataType, Field};
+    use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
     use datafusion_expr::Operator;
@@ -1224,12 +1216,11 @@ mod tests {
 
         // Every row of both files matches `a > 5`.
         for names in [["a", "b"], ["b", "a"]] {
-            let (schema, reader) = file_with_columns(names);
+            let (_, reader) = file_with_columns(names);
             let metrics =
                 ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
             let plan = filter.prune_plan_with_page_index(
                 ParquetAccessPlan::new_all(1),
-                &schema,
                 reader.parquet_schema(),
                 reader.metadata(),
                 &metrics,

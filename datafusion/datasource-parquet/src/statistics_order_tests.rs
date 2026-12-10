@@ -265,7 +265,6 @@ impl TestFile {
         .build()
         .prune_plan_with_page_index(
             plan,
-            &self.schema,
             self.metadata.file_metadata().schema_descr(),
             &self.metadata,
             &metrics(),
@@ -418,7 +417,6 @@ fn large_string_in_list_preserves_rows_with_untrusted_page_order() {
         let file_metrics = metrics();
         let pages = page_filter.prune_plan_with_page_index(
             all,
-            &file.schema,
             file.metadata.file_metadata().schema_descr(),
             &file.metadata,
             &file_metrics,
@@ -695,7 +693,6 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                 .build()
                 .prune_plan_with_page_index(
                     ParquetAccessPlan::new_all(1),
-                    &schema,
                     metadata.file_metadata().schema_descr(),
                     &metadata,
                     &metrics(),
@@ -861,7 +858,6 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
     .build()
     .prune_plan_with_page_index(
         ParquetAccessPlan::new_all(1),
-        &schema,
         metadata.file_metadata().schema_descr(),
         &metadata,
         &metrics(),
