@@ -77,6 +77,31 @@ impl StructFunc {
     }
 }
 
+pub(super) fn struct_field(
+    field: &FieldRef,
+    name: impl AsRef<str> + Into<String>,
+) -> FieldRef {
+    if field.is_nullable() && field.name() == name.as_ref() {
+        return Arc::clone(field);
+    }
+    Arc::new(field.as_ref().clone().with_name(name).with_nullable(true))
+}
+
+fn struct_type<T>(
+    args: &[T],
+    make_field: impl Fn(&T, String) -> FieldRef,
+) -> Result<DataType> {
+    if args.is_empty() {
+        return exec_err!("struct requires at least one argument, got 0 instead");
+    }
+    let fields = args
+        .iter()
+        .enumerate()
+        .map(|(pos, arg)| make_field(arg, format!("c{pos}")))
+        .collect();
+    Ok(DataType::Struct(fields))
+}
+
 impl ScalarUDFImpl for StructFunc {
     fn name(&self) -> &str {
         "struct"
@@ -91,30 +116,21 @@ impl ScalarUDFImpl for StructFunc {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.is_empty() {
-            return exec_err!("struct requires at least one argument, got 0 instead");
-        }
-
-        let fields = arg_types
-            .iter()
-            .enumerate()
-            .map(|(pos, dt)| Field::new(format!("c{pos}"), dt.clone(), true))
-            .collect::<Vec<Field>>()
-            .into();
-
-        Ok(DataType::Struct(fields))
+        struct_type(arg_types, |dt, name| {
+            Field::new(name, dt.clone(), true).into()
+        })
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let arg_types = args
-            .arg_fields
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect::<Vec<_>>();
         // The constructed struct row is never NULL: `invoke_with_args` builds
         // the `StructArray` without a null buffer, so the output field is
         // non-nullable and `struct(...) IS NOT NULL` folds to `true`.
-        Ok(Field::new(self.name(), self.return_type(&arg_types)?, false).into())
+        Ok(Field::new(
+            self.name(),
+            struct_type(args.arg_fields, struct_field)?,
+            false,
+        )
+        .into())
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
