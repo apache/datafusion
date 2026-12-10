@@ -13,7 +13,7 @@ use crate::intervals::cp_solver::{ExprIntervalGraph, PropagationResult};
 use crate::utils::collect_columns;
 
 use arrow::datatypes::Schema;
-use datafusion_common::stats::Precision;
+use datafusion_common::stats::{ColumnStatisticsMap, Precision};
 use datafusion_common::{
     ColumnStatistics, Result, ScalarValue, assert_or_internal_err,
     internal_datafusion_err, internal_err,
@@ -50,7 +50,7 @@ impl AnalysisContext {
     /// Create a new analysis context from column statistics.
     pub fn try_from_statistics(
         input_schema: &Schema,
-        statistics: &[ColumnStatistics],
+        statistics: &ColumnStatisticsMap,
     ) -> Result<Self> {
         statistics
             .iter()

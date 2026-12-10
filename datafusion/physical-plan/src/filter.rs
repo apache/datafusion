@@ -42,7 +42,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::stats::Precision;
+use datafusion_common::stats::{ColumnStatisticsMap, Precision};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
@@ -387,7 +387,9 @@ impl FilterExec {
 
         let (selectivity, num_rows, mut column_statistics) = if is_infeasible {
             // Contradictory predicate: no rows survive.
-            let cs = vec![empty_column_statistics(); input_stats.column_statistics.len()];
+            let cs: ColumnStatisticsMap =
+                vec![empty_column_statistics(); input_stats.column_statistics.len()]
+                    .into();
             (0.0, Precision::Exact(0), cs)
         } else {
             let null_rejecting_columns = collect_null_rejecting_columns(predicate);
@@ -458,23 +460,38 @@ impl FilterExec {
                 );
                 (selectivity, filtered_num_rows, cs)
             } else {
-                let mut cs = input_stats.to_inexact().column_statistics;
-                for (idx, col_stat) in cs.iter_mut().enumerate() {
+                let bound = |col_stat: &mut ColumnStatistics| {
                     col_stat.byte_size = scale_byte_size_at_rows(
                         col_stat.byte_size,
                         selectivity,
                         filtered_num_rows,
                     );
-                    col_stat.null_count = if null_rejecting_columns.contains(&idx) {
-                        Precision::Exact(0)
-                    } else {
-                        cap_at_rows(col_stat.null_count, filtered_num_rows)
-                    };
-                    col_stat.distinct_count = if eq_columns.contains(&idx) {
-                        distinct_count_for_singleton_domain(filtered_num_rows)
-                    } else {
-                        cap_at_rows(col_stat.distinct_count, filtered_num_rows)
-                    };
+                    col_stat.null_count =
+                        cap_at_rows(col_stat.null_count, filtered_num_rows);
+                    col_stat.distinct_count =
+                        cap_at_rows(col_stat.distinct_count, filtered_num_rows);
+                };
+                let mut cs = input_stats.to_inexact().column_statistics;
+                if filtered_num_rows == Precision::Exact(0) {
+                    // Zero rows bound every count, unknown columns included.
+                    cs.iter_mut().for_each(bound);
+                } else {
+                    cs = cs.map_known(|mut col_stat| {
+                        bound(&mut col_stat);
+                        col_stat
+                    });
+                }
+                // These bounds also hold for a column with unknown statistics.
+                for &idx in null_rejecting_columns.iter() {
+                    if let Some(col_stat) = cs.get_mut(idx) {
+                        col_stat.null_count = Precision::Exact(0);
+                    }
+                }
+                for &idx in eq_columns.iter() {
+                    if let Some(col_stat) = cs.get_mut(idx) {
+                        col_stat.distinct_count =
+                            distinct_count_for_singleton_domain(filtered_num_rows);
+                    }
                 }
                 (selectivity, filtered_num_rows, cs)
             }
@@ -548,7 +565,9 @@ impl FilterExec {
         let mut stats = stats.with_fetch(Some(bound), 0, 1)?;
         if stats.num_rows == Precision::Exact(0) {
             stats.total_byte_size = Precision::Exact(0);
-            stats.column_statistics.fill(empty_column_statistics());
+            for column_stats in stats.column_statistics.iter_mut() {
+                *column_stats = empty_column_statistics();
+            }
             return Ok(stats);
         }
         // A fetch only drops rows. A count that is exactly zero stays exact, and
@@ -1355,7 +1374,7 @@ fn has_decimal_equality(predicate: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -
 /// column and its statistics carry a positive distinct count.
 fn column_ndv(
     expr: &Arc<dyn PhysicalExpr>,
-    column_statistics: &[ColumnStatistics],
+    column_statistics: &ColumnStatisticsMap,
 ) -> Option<usize> {
     let col = expr.downcast_ref::<Column>()?;
     let stat = column_statistics.get(col.index())?;
@@ -1767,7 +1786,9 @@ fn null_check_statistics(
     stats.num_rows = num_rows;
     if num_rows == Precision::Exact(0) {
         stats.total_byte_size = Precision::Exact(0);
-        stats.column_statistics.fill(empty_column_statistics());
+        for column_stats in stats.column_statistics.iter_mut() {
+            *column_stats = empty_column_statistics();
+        }
         return stats;
     }
 
@@ -1787,7 +1808,7 @@ fn null_check_statistics(
         })
     };
     stats.total_byte_size = scale_bytes(stats.total_byte_size);
-    for column_stats in &mut stats.column_statistics {
+    for column_stats in stats.column_statistics.iter_mut() {
         column_stats.null_count = cap_at_rows(column_stats.null_count, num_rows);
         column_stats.distinct_count = cap_at_rows(column_stats.distinct_count, num_rows);
         column_stats.byte_size = scale_bytes(column_stats.byte_size);
@@ -1895,13 +1916,13 @@ fn distinct_count_for_singleton_domain(
 /// row estimate.
 fn collect_new_statistics(
     schema: &SchemaRef,
-    input_column_stats: &[ColumnStatistics],
+    input_column_stats: &ColumnStatisticsMap,
     analysis_boundaries: Vec<ExprBoundaries>,
     selectivity: f64,
     eq_columns: &HashSet<usize>,
     null_rejecting_columns: &HashSet<usize>,
     filtered_num_rows: Precision<usize>,
-) -> Vec<ColumnStatistics> {
+) -> ColumnStatisticsMap {
     analysis_boundaries
         .into_iter()
         .enumerate()
@@ -2310,7 +2331,7 @@ mod tests {
                 Statistics {
                     num_rows: Precision::Exact(100),
                     total_byte_size: Precision::Exact(800),
-                    column_statistics: vec![column],
+                    column_statistics: vec![column].into(),
                 },
                 schema.clone(),
             ));
@@ -2362,7 +2383,8 @@ mod tests {
                         null_count: Precision::Exact(0),
                         distinct_count: Precision::Exact(100),
                         ..Default::default()
-                    }],
+                    }]
+                    .into(),
                 },
                 schema.clone(),
             ));
@@ -2402,7 +2424,8 @@ mod tests {
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -2431,6 +2454,7 @@ mod tests {
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(25))),
                 ..Default::default()
             }]
+            .into()
         );
 
         Ok(())
@@ -2451,7 +2475,8 @@ mod tests {
                     min_value: Precision::Inexact(decimal(0)),
                     max_value: Precision::Inexact(decimal(10)),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -2481,6 +2506,7 @@ mod tests {
                 max_value: Precision::Inexact(decimal(7)),
                 ..Default::default()
             }]
+            .into()
         );
 
         Ok(())
@@ -2503,7 +2529,8 @@ mod tests {
                 min_value: Precision::Inexact(decimal(100)),
                 max_value: Precision::Inexact(decimal(1000)),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
 
         // a * 2.00 > 5.0000 and a - 2.00 > 5.00
@@ -2633,7 +2660,8 @@ mod tests {
                             a_stats.clone(),
                             b_stats.clone(),
                             c_stats.clone(),
-                        ],
+                        ]
+                        .into(),
                     },
                     schema.clone(),
                 ));
@@ -2699,7 +2727,7 @@ mod tests {
                 Statistics {
                     num_rows: Precision::Inexact(1000),
                     total_byte_size: Precision::Absent,
-                    column_statistics: vec![a_stats],
+                    column_statistics: vec![a_stats].into(),
                 },
                 schema.clone(),
             ));
@@ -2739,7 +2767,8 @@ mod tests {
                         2,
                     )),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -2780,6 +2809,7 @@ mod tests {
                 max_value: Precision::Inexact(ScalarValue::Decimal128(Some(8), 15, 2)),
                 ..Default::default()
             }]
+            .into()
         );
 
         Ok(())
@@ -2797,7 +2827,8 @@ mod tests {
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 total_byte_size: Precision::Absent,
             },
             schema.clone(),
@@ -2829,6 +2860,7 @@ mod tests {
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(25))),
                 ..Default::default()
             }]
+            .into()
         );
 
         Ok(())
@@ -2857,7 +2889,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(50))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
                 total_byte_size: Precision::Absent,
             },
             schema.clone(),
@@ -2908,6 +2941,7 @@ mod tests {
                     ..Default::default()
                 }
             ]
+            .into()
         );
 
         Ok(())
@@ -2969,7 +3003,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Float32(Some(1100.0))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3083,7 +3118,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3108,7 +3144,7 @@ mod tests {
             .compute(input.as_ref(), &StatisticsArgs::new())?
             .column_statistics
             .clone();
-        for col in &mut expected {
+        for col in expected.iter_mut() {
             col.null_count = Precision::Exact(0);
         }
         let filter: Arc<dyn ExecutionPlan> =
@@ -3147,7 +3183,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3192,6 +3229,7 @@ mod tests {
                     byte_size: Precision::Exact(0),
                 },
             ]
+            .into()
         );
 
         Ok(())
@@ -3228,7 +3266,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3283,7 +3322,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3318,6 +3358,7 @@ mod tests {
                     ..Default::default()
                 },
             ]
+            .into()
         );
 
         Ok(())
@@ -3377,7 +3418,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         assert_eq!(*filter_statistics, expected_filter_statistics);
@@ -3435,7 +3477,7 @@ mod tests {
             Statistics {
                 num_rows: Precision::Inexact(1000),
                 total_byte_size: Precision::Inexact(4000),
-                column_statistics: vec![ColumnStatistics::default()],
+                column_statistics: vec![ColumnStatistics::default()].into(),
             },
             schema,
         ));
@@ -3608,7 +3650,8 @@ mod tests {
                     ColumnStatistics::default(),
                     ColumnStatistics::default(),
                     ColumnStatistics::default(),
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3678,7 +3721,8 @@ mod tests {
                         max_value: Precision::Inexact(ScalarValue::Int32(Some(50))),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema,
         ));
@@ -3914,7 +3958,8 @@ mod tests {
                 column_statistics: vec![
                     ColumnStatistics::default(),
                     ColumnStatistics::default(),
-                ],
+                ]
+                .into(),
             },
             schema.clone(),
         ));
@@ -3942,7 +3987,7 @@ mod tests {
         let cases: Vec<(
             &str,
             Vec<Field>,
-            Vec<ColumnStatistics>,
+            ColumnStatisticsMap,
             Arc<dyn PhysicalExpr>,
             Vec<Precision<usize>>,
         )> = vec![
@@ -3952,7 +3997,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("name", 0)),
                     Operator::Eq,
@@ -3966,7 +4012,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("name", 0)),
                     Operator::Eq,
@@ -3982,7 +4029,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("name", 0)),
                     Operator::Eq,
@@ -3998,7 +4046,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Literal::new(ScalarValue::Utf8(Some("hello".to_string())))),
                     Operator::Eq,
@@ -4012,7 +4061,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("name", 0)),
@@ -4045,7 +4095,8 @@ mod tests {
                         distinct_count: Precision::Inexact(80),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("name", 0)),
@@ -4071,7 +4122,8 @@ mod tests {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                     distinct_count: Precision::Inexact(80),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("a", 0)),
                     Operator::Eq,
@@ -4089,7 +4141,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(500),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("ts", 0)),
                     Operator::Eq,
@@ -4106,7 +4159,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("a", 0)),
@@ -4128,7 +4182,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Absent,
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("name", 0)),
                     Operator::Eq,
@@ -4142,7 +4197,8 @@ mod tests {
                 vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(100),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("name", 0)),
@@ -4177,7 +4233,8 @@ mod tests {
                         distinct_count: Precision::Inexact(40),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
                 Arc::new(BinaryExpr::new(
                     Arc::new(BinaryExpr::new(
                         Arc::new(BinaryExpr::new(
@@ -4253,7 +4310,8 @@ mod tests {
                     byte_size: Precision::Exact(0),
                     ..Default::default()
                 },
-            ],
+            ]
+            .into(),
         };
         let predicate = Arc::new(BinaryExpr::new(
             Arc::new(Column::new("a", 0)),
@@ -4288,7 +4346,7 @@ mod tests {
             Statistics {
                 num_rows: Precision::Inexact(1000),
                 total_byte_size: Precision::Inexact(8000),
-                column_statistics: vec![ColumnStatistics::new_unknown(); 2],
+                column_statistics: vec![ColumnStatistics::new_unknown(); 2].into(),
             },
             schema,
         ));
@@ -4331,7 +4389,8 @@ mod tests {
                 column_statistics: vec![ColumnStatistics {
                     byte_size: input_byte_size,
                     ..Default::default()
-                }],
+                }]
+                .into(),
             };
             let predicate = Arc::new(BinaryExpr::new(
                 Arc::new(Column::new("a", 0)),
@@ -4379,7 +4438,8 @@ mod tests {
                         null_count: Precision::Exact(0),
                         byte_size: Precision::Exact(0),
                         ..Default::default()
-                    }],
+                    }]
+                    .into(),
                 },
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("name", 0)),
@@ -4400,7 +4460,8 @@ mod tests {
                         null_count: Precision::Exact(0),
                         byte_size: Precision::Exact(0),
                         ..Default::default()
-                    }],
+                    }]
+                    .into(),
                 },
                 Arc::new(BinaryExpr::new(
                     Arc::new(Column::new("a", 0)),
@@ -4463,7 +4524,8 @@ mod tests {
                         distinct_count: Precision::Inexact(150),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4532,7 +4594,8 @@ mod tests {
                 column_statistics: vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(80),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4568,7 +4631,8 @@ mod tests {
                     max_value: Precision::Inexact(ScalarValue::Int8(Some(100))),
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4602,7 +4666,8 @@ mod tests {
                     max_value: Precision::Inexact(ScalarValue::Int64(Some(1_000_000))),
                     distinct_count: Precision::Inexact(100_000),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4636,7 +4701,8 @@ mod tests {
                     max_value: Precision::Inexact(ScalarValue::Float32(Some(100.0))),
                     distinct_count: Precision::Inexact(50),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4670,7 +4736,8 @@ mod tests {
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(100))),
                     distinct_count: Precision::Inexact(80),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -4715,7 +4782,8 @@ mod tests {
                     )),
                     distinct_count: Precision::Inexact(500),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -5021,7 +5089,8 @@ mod tests {
                     distinct_count: Precision::Inexact(80),
                     byte_size: Precision::Exact(1000),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -5067,7 +5136,8 @@ mod tests {
                     distinct_count: Precision::Inexact(60),
                     byte_size: Precision::Exact(1000),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -5110,7 +5180,8 @@ mod tests {
                     distinct_count: Precision::Inexact(60),
                     byte_size: Precision::Exact(1000),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -5175,7 +5246,8 @@ mod tests {
                         column_statistics: vec![ColumnStatistics {
                             null_count,
                             ..Default::default()
-                        }],
+                        }]
+                        .into(),
                     },
                     schema.clone(),
                 ));
@@ -5224,7 +5296,8 @@ mod tests {
                             byte_size: Exact(400),
                         };
                         2
-                    ],
+                    ]
+                    .into(),
                 },
                 schema.clone(),
             ));
@@ -5290,7 +5363,8 @@ mod tests {
                         byte_size: Exact(400),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
             },
             schema.clone(),
         ));
@@ -5344,7 +5418,7 @@ mod tests {
             Statistics {
                 num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: vec![column],
+                column_statistics: vec![column].into(),
             },
             schema.clone(),
         ));
@@ -5497,7 +5571,7 @@ mod tests {
             Statistics {
                 num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: vec![column],
+                column_statistics: vec![column].into(),
             },
             schema.clone(),
         ));
@@ -5732,7 +5806,8 @@ mod tests {
                     column_statistics: vec![
                         int32_column(1, 100, Precision::Exact(0)),
                         int32_column(1, 10, Precision::Exact(0)),
-                    ],
+                    ]
+                    .into(),
                 },
                 schema.clone(),
             ));
@@ -5764,7 +5839,8 @@ mod tests {
                         distinct_count: Precision::Exact(10),
                         ..Default::default()
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             schema.clone(),
@@ -5800,7 +5876,7 @@ mod tests {
         let input: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
             Statistics {
                 num_rows: Precision::Exact(1000),
-                column_statistics: vec![column; 2],
+                column_statistics: vec![column; 2].into(),
                 ..Default::default()
             },
             schema.clone(),
@@ -5857,7 +5933,8 @@ mod tests {
                             min_value: Exact(ScalarValue::Int32(Some(5))),
                             max_value: Exact(ScalarValue::Int32(Some(5))),
                             ..Default::default()
-                        }],
+                        }]
+                        .into(),
                     },
                     partition,
                 )?;
@@ -5924,7 +6001,8 @@ mod tests {
                 distinct_count: Exact(0),
                 byte_size: Exact(400),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
         let input: Arc<dyn ExecutionPlan> = Arc::new(
             StatisticsExec::new(stats.clone(), schema.clone())
@@ -6077,7 +6155,8 @@ mod tests {
                     distinct_count: Precision::Inexact(60),
                     byte_size: Precision::Exact(1000),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -6114,7 +6193,7 @@ mod tests {
     fn fallback_selectivity_for_columns(
         conjuncts: &[&Arc<dyn PhysicalExpr>],
         schema: &Schema,
-        column_statistics: Vec<ColumnStatistics>,
+        column_statistics: ColumnStatisticsMap,
     ) -> f64 {
         let stats = Statistics {
             column_statistics,
@@ -6138,7 +6217,8 @@ mod tests {
             distinct_count: Precision::Inexact(100),
             ..Default::default()
         }];
-        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
+        let result =
+            fallback_selectivity_for_columns(&[&predicate], &schema, col_stats.into());
         assert!(
             (result - 0.01).abs() < 1e-12,
             "expected 1/100 = 0.01, got {result}"
@@ -6158,7 +6238,8 @@ mod tests {
         .unwrap();
         // Empty column statistics, so getting index 0 will return None
         let col_stats = vec![];
-        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
+        let result =
+            fallback_selectivity_for_columns(&[&predicate], &schema, col_stats.into());
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default selectivity 0.2, got {result}"
@@ -6205,7 +6286,7 @@ mod tests {
         let result = fallback_selectivity_for_columns(
             &split_conjunction(&combined),
             &schema,
-            col_stats,
+            col_stats.into(),
         );
         // default_selectivity applied exactly once: 0.2
         assert!((result - 0.2).abs() < 1e-12, "expected 0.2, got {result}");
@@ -6245,7 +6326,7 @@ mod tests {
         let result = fallback_selectivity_for_columns(
             &split_conjunction(&combined),
             &schema,
-            col_stats,
+            col_stats.into(),
         );
         let expected = (1.0 / 50.0) * 0.2;
         assert!(
@@ -6281,7 +6362,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result_ab = fallback_selectivity_for_columns(&[&pred_ab], &schema, stats_ab);
+        let result_ab =
+            fallback_selectivity_for_columns(&[&pred_ab], &schema, stats_ab.into());
         assert!(
             (result_ab - 1.0 / 200.0).abs() < 1e-12,
             "expected 1/200 (right NDV dominates), got {result_ab}"
@@ -6305,7 +6387,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result_ba = fallback_selectivity_for_columns(&[&pred_ba], &schema, stats_ba);
+        let result_ba =
+            fallback_selectivity_for_columns(&[&pred_ba], &schema, stats_ba.into());
         assert!(
             (result_ba - 1.0 / 500.0).abs() < 1e-12,
             "expected 1/500 (left NDV dominates), got {result_ba}"
@@ -6327,7 +6410,8 @@ mod tests {
                 column_statistics: vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(200),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -6370,7 +6454,8 @@ mod tests {
                 column_statistics: vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(200),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -6419,7 +6504,8 @@ mod tests {
                 column_statistics: vec![ColumnStatistics {
                     distinct_count: Precision::Inexact(200),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
             schema.clone(),
         ));
@@ -6472,7 +6558,8 @@ mod tests {
             distinct_count: Precision::Inexact(80),
             ..Default::default()
         }];
-        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
+        let result =
+            fallback_selectivity_for_columns(&[&predicate], &schema, col_stats.into());
         let expected = 1.0 / 80.0;
         assert!(
             (result - expected).abs() < 1e-12,
@@ -6492,7 +6579,8 @@ mod tests {
             distinct_count: Precision::Exact(0), // ndv == 0 → column_ndv returns None
             ..Default::default()
         }];
-        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
+        let result =
+            fallback_selectivity_for_columns(&[&predicate], &schema, col_stats.into());
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default 0.2 when ndv=0, got {result}"
@@ -6519,7 +6607,8 @@ mod tests {
             ColumnStatistics::new_unknown(), // no NDV
             ColumnStatistics::new_unknown(), // no NDV
         ];
-        let result = fallback_selectivity_for_columns(&[&predicate], &schema, col_stats);
+        let result =
+            fallback_selectivity_for_columns(&[&predicate], &schema, col_stats.into());
         assert!(
             (result - 0.2).abs() < 1e-12,
             "expected default 0.2 when both columns lack NDV, got {result}"

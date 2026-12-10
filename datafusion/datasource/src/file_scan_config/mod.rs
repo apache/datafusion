@@ -2246,7 +2246,8 @@ mod tests {
                                 })
                                 .unwrap_or_default()
                         })
-                        .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()
+                        .into(),
                 });
                 PartitionedFile::new_from_meta(object_meta)
                     .with_partition_values(vec![ScalarValue::from(file.date)])
@@ -2908,7 +2909,8 @@ mod tests {
                     null_count: Precision::Exact(15),
                     ..ColumnStatistics::new_unknown()
                 },
-            ],
+            ]
+            .into(),
         };
 
         // Create a file group with statistics
@@ -3370,7 +3372,8 @@ mod tests {
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ))
     }
@@ -4219,7 +4222,8 @@ mod tests {
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ))
     }
@@ -4301,7 +4305,8 @@ mod tests {
                         column_statistics: vec![ColumnStatistics {
                             null_count: Precision::Exact(num_rows),
                             ..Default::default()
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     }),
                 );

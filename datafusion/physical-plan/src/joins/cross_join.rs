@@ -775,7 +775,8 @@ mod tests {
                     null_count: Precision::Exact(3),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         let right = Statistics {
@@ -788,7 +789,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(20))),
                 null_count: Precision::Exact(2),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);
@@ -827,7 +829,8 @@ mod tests {
                     null_count: Precision::Exact(2 * left_row_count),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -857,7 +860,8 @@ mod tests {
                     null_count: Precision::Exact(3),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         let right = Statistics {
@@ -870,7 +874,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(20))),
                 null_count: Precision::Exact(2),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);
@@ -905,7 +910,8 @@ mod tests {
                     null_count: Precision::Exact(2 * left_row_count),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -926,7 +932,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::UInt32(Some(7))),
                 null_count: Precision::Exact(0),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let right = Statistics {
@@ -939,7 +946,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::UInt32(Some(11))),
                 null_count: Precision::Exact(0),
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = stats_cartesian_product(left, right);

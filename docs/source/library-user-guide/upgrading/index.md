@@ -14,6 +14,31 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### `Statistics::column_statistics` is a `ColumnStatisticsMap`
+
+`Statistics::column_statistics` changes from `Vec<ColumnStatistics>` to the new
+`ColumnStatisticsMap`. The map stores only the columns that have statistics. A
+column without stored statistics reads as `ColumnStatistics::new_unknown()`.
+With this layout, `Statistics::new_unknown` and `Statistics::project` cost time
+in the number of known and projected columns, not in the width of the schema.
+
+Reads by index, `len()`, `iter()`, `push()`, `get()` and `get_mut()` work as
+before. To migrate other code:
+
+| Before                                              | After                                                     |
+| --------------------------------------------------- | --------------------------------------------------------- |
+| `column_statistics: vec![a, b]`                     | `column_statistics: vec![a, b].into()`                    |
+| `column_statistics: Statistics::unknown_column(&s)` | `column_statistics: ColumnStatisticsMap::new_unknown(n)`  |
+| `for c in &mut stats.column_statistics`             | `stats.column_statistics.iter_mut()` or `map_known(...)`  |
+| `stats.column_statistics.as_slice()`                | `stats.column_statistics.to_vec()`                        |
+| `&stats.column_statistics[1..]`                     | `stats.column_statistics.iter().skip(1)`                  |
+
+`iter_mut()` stores an entry for every column. When a transform keeps an
+unknown column unknown, prefer `map_known`, which visits only stored columns.
+
+`AnalysisContext::try_from_statistics` takes `&ColumnStatisticsMap` instead of
+`&[ColumnStatistics]`.
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary

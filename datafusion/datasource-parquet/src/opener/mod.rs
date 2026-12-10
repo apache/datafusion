@@ -2831,7 +2831,8 @@ mod test {
                     byte_size: Precision::Absent,
                 },
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         (statistics, schema)
     }
@@ -2858,7 +2859,8 @@ mod test {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let constants = constant_columns_from_stats(Some(&statistics), &schema);

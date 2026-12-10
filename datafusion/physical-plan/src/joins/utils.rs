@@ -4,6 +4,7 @@
 
 //! Join related functionality used both on logical and physical plans
 
+use datafusion_common::ColumnStatisticsMap;
 use std::cmp::{Ordering, min};
 use std::collections::HashSet;
 use std::fmt::{self, Debug};
@@ -387,7 +388,7 @@ impl<T> Clone for OnceFut<T> {
 struct PartialJoinStatistics {
     pub num_rows: usize,
     pub total_byte_size: Precision<usize>,
-    pub column_statistics: Vec<ColumnStatistics>,
+    pub column_statistics: ColumnStatisticsMap,
 }
 
 /// Estimates the output statistics for a join operation based on input statistics.
@@ -456,7 +457,7 @@ pub(crate) fn estimate_join_statistics(
         None => (
             Precision::Absent,
             Precision::Absent,
-            Statistics::unknown_column(schema),
+            ColumnStatisticsMap::new_unknown(schema.fields().len()),
         ),
     };
     Ok(Statistics {
@@ -605,12 +606,12 @@ fn estimate_join_cardinality(
             let left_keys_stats = Statistics {
                 num_rows: left_stats.num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: left_key_stats,
+                column_statistics: left_key_stats.into(),
             };
             let right_keys_stats = Statistics {
                 num_rows: right_stats.num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: right_key_stats,
+                column_statistics: right_key_stats.into(),
             };
             // For a single null-safe key, every left NULL matches every right
             // NULL. With more keys their correlation is unknown.
@@ -726,12 +727,12 @@ fn estimate_join_cardinality(
             let outer_join_key_stats = Statistics {
                 num_rows: outer_stats.num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: outer_key_stats.clone(),
+                column_statistics: outer_key_stats.clone().into(),
             };
             let inner_join_key_stats = Statistics {
                 num_rows: inner_stats.num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: inner_key_stats.clone(),
+                column_statistics: inner_key_stats.clone().into(),
             };
 
             let semi_cardinality =
@@ -838,13 +839,13 @@ fn equijoin_column_indices(
 /// an anti join keeps all of them. Under null-equal joins, null keys can match
 /// and are treated like the rest of the subset.
 fn normalize_semi_anti_join_column_statistics(
-    column_statistics: Vec<ColumnStatistics>,
+    column_statistics: ColumnStatisticsMap,
     input_num_rows: &Precision<usize>,
     output_num_rows: usize,
     join_key_indices: &[usize],
     is_anti: bool,
     null_equality: NullEquality,
-) -> Vec<ColumnStatistics> {
+) -> ColumnStatisticsMap {
     let input_num_rows = input_num_rows.get_value().copied().unwrap_or(0);
 
     column_statistics
@@ -913,8 +914,8 @@ fn estimate_join_unmatched_rows(
     // other side has any NULLs. This bounds matched input rows, not pairs.
     let matched_nulls = match (
         null_equality,
-        input.column_statistics.as_slice(),
-        other.column_statistics.as_slice(),
+        input.column_statistics.to_vec().as_slice(),
+        other.column_statistics.to_vec().as_slice(),
     ) {
         (NullEquality::NullEqualsNull, [input], [other])
             if other.null_count.get_value().is_some_and(|&count| count > 0) =>
@@ -926,8 +927,8 @@ fn estimate_join_unmatched_rows(
     let matched = estimate_semi_join_cardinality(
         &input.num_rows,
         &other.num_rows,
-        &input.column_statistics,
-        &other.column_statistics,
+        &input.column_statistics.to_vec(),
+        &other.column_statistics.to_vec(),
         null_equality,
     )
     .unwrap_or(inner_rows)
@@ -971,7 +972,7 @@ struct JoinSideRows {
 /// whose opposite key has exactly zero NULLs. Each `keys` entry contains the
 /// column index and the opposite key's input null count.
 fn estimate_join_null_counts(
-    column_statistics: &mut [ColumnStatistics],
+    column_statistics: &mut ColumnStatisticsMap,
     side: &JoinSideRows,
     keys: &[(usize, Precision<usize>)],
     null_equality: NullEquality,
@@ -1038,7 +1039,7 @@ fn scale_subset_count(
 }
 
 fn total_byte_size_from_column_statistics(
-    column_statistics: &[ColumnStatistics],
+    column_statistics: &ColumnStatisticsMap,
 ) -> Precision<usize> {
     column_statistics
         .iter()
@@ -3424,7 +3425,7 @@ mod tests {
 
     fn create_stats(
         num_rows: Option<usize>,
-        column_stats: Vec<ColumnStatistics>,
+        column_stats: ColumnStatisticsMap,
         is_exact: bool,
     ) -> Statistics {
         Statistics {
@@ -3477,10 +3478,11 @@ mod tests {
         let value_stats = create_column_stats(Exact(1), Exact(50), Exact(50), Exact(0));
         let left_stats = create_stats(
             Some(100),
-            vec![key_stats.clone(), value_stats.clone()],
+            vec![key_stats.clone(), value_stats.clone()].into(),
             true,
         );
-        let right_stats = create_stats(Some(100), vec![key_stats, value_stats], true);
+        let right_stats =
+            create_stats(Some(100), vec![key_stats, value_stats].into(), true);
         let on = vec![(
             Arc::new(Column::new("left_key", 0)) as PhysicalExprRef,
             Arc::new(Column::new("right_key", 0)) as PhysicalExprRef,
@@ -3622,9 +3624,13 @@ mod tests {
             sum_value: Absent,
             byte_size: Absent,
         };
-        let left_stats =
-            create_stats(Some(100), vec![key_stats.clone(), decimal_stats], true);
-        let right_stats = create_stats(Some(100), vec![key_stats, integer_stats], true);
+        let left_stats = create_stats(
+            Some(100),
+            vec![key_stats.clone(), decimal_stats].into(),
+            true,
+        );
+        let right_stats =
+            create_stats(Some(100), vec![key_stats, integer_stats].into(), true);
         let on = vec![(
             Arc::new(Column::new("left_key", 0)) as PhysicalExprRef,
             Arc::new(Column::new("right_key", 0)) as PhysicalExprRef,
@@ -3918,12 +3924,12 @@ mod tests {
                     &Statistics {
                         num_rows: Inexact(left_num_rows),
                         total_byte_size: Absent,
-                        column_statistics: left_col_stats.clone(),
+                        column_statistics: left_col_stats.clone().into(),
                     },
                     &Statistics {
                         num_rows: Inexact(right_num_rows),
                         total_byte_size: Absent,
-                        column_statistics: right_col_stats.clone(),
+                        column_statistics: right_col_stats.clone().into(),
                     },
                 ),
                 expected_cardinality.clone()
@@ -3937,8 +3943,8 @@ mod tests {
             )];
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
-                create_stats(Some(left_num_rows), left_col_stats.clone(), false),
-                create_stats(Some(right_num_rows), right_col_stats.clone(), false),
+                create_stats(Some(left_num_rows), left_col_stats.clone().into(), false),
+                create_stats(Some(right_num_rows), right_col_stats.clone().into(), false),
                 &join_on,
                 NullEquality::NullEqualsNothing,
             );
@@ -3948,14 +3954,15 @@ mod tests {
                 expected_cardinality.clone()
             );
             // NULL keys never match, so the key columns hold no NULLs.
-            let expected_column_statistics: Vec<_> = [left_col_stats, right_col_stats]
-                .concat()
-                .into_iter()
-                .map(|mut column_stats| {
-                    column_stats.null_count = Exact(0);
-                    column_stats
-                })
-                .collect();
+            let expected_column_statistics: ColumnStatisticsMap =
+                [left_col_stats, right_col_stats]
+                    .concat()
+                    .into_iter()
+                    .map(|mut column_stats| {
+                        column_stats.null_count = Exact(0);
+                        column_stats
+                    })
+                    .collect();
             assert_eq!(
                 partial_join_stats.map(|s| s.column_statistics),
                 expected_cardinality.map(|_| expected_column_statistics)
@@ -3972,7 +3979,8 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 distinct_count,
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
         let large_row_count = usize::MAX / 2 + 1;
 
@@ -4023,12 +4031,12 @@ mod tests {
                 &Statistics {
                     num_rows: Inexact(400),
                     total_byte_size: Absent,
-                    column_statistics: left_col_stats,
+                    column_statistics: left_col_stats.into(),
                 },
                 &Statistics {
                     num_rows: Inexact(400),
                     total_byte_size: Absent,
-                    column_statistics: right_col_stats,
+                    column_statistics: right_col_stats.into(),
                 },
             ),
             Some(Inexact((400 * 400) / 200))
@@ -4057,12 +4065,12 @@ mod tests {
                 &Statistics {
                     num_rows: Inexact(100),
                     total_byte_size: Absent,
-                    column_statistics: left_col_stats,
+                    column_statistics: left_col_stats.into(),
                 },
                 &Statistics {
                     num_rows: Inexact(100),
                     total_byte_size: Absent,
-                    column_statistics: right_col_stats,
+                    column_statistics: right_col_stats.into(),
                 },
             ),
             Some(Inexact(100))
@@ -4121,8 +4129,8 @@ mod tests {
 
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
-                create_stats(Some(1000), left_col_stats.clone(), false),
-                create_stats(Some(2000), right_col_stats.clone(), false),
+                create_stats(Some(1000), left_col_stats.clone().into(), false),
+                create_stats(Some(2000), right_col_stats.clone().into(), false),
                 &join_on,
                 NullEquality::NullEqualsNothing,
             )
@@ -4131,7 +4139,9 @@ mod tests {
             // `test_join_null_counts` covers the null counts.
             assert_eq!(
                 without_null_counts(partial_join_stats.column_statistics),
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+                [left_col_stats.clone(), right_col_stats.clone()]
+                    .concat()
+                    .into()
             );
         }
 
@@ -4139,9 +4149,9 @@ mod tests {
     }
 
     fn without_null_counts(
-        mut column_statistics: Vec<ColumnStatistics>,
-    ) -> Vec<ColumnStatistics> {
-        for column_stats in &mut column_statistics {
+        mut column_statistics: ColumnStatisticsMap,
+    ) -> ColumnStatisticsMap {
+        for column_stats in column_statistics.iter_mut() {
             column_stats.null_count = Absent;
         }
         column_statistics
@@ -4163,13 +4173,13 @@ mod tests {
         for join_type in [JoinType::Left, JoinType::Right, JoinType::Full] {
             let (left, right) = if join_type == JoinType::Right {
                 (
-                    create_stats(Some(10), vec![column(0)], false),
-                    create_stats(Some(100), vec![column(50)], false),
+                    create_stats(Some(10), vec![column(0)].into(), false),
+                    create_stats(Some(100), vec![column(50)].into(), false),
                 )
             } else {
                 (
-                    create_stats(Some(100), vec![column(50)], false),
-                    create_stats(Some(10), vec![column(0)], false),
+                    create_stats(Some(100), vec![column(50)].into(), false),
+                    create_stats(Some(10), vec![column(0)].into(), false),
                 )
             };
             let stats = estimate_join_cardinality(
@@ -4214,8 +4224,8 @@ mod tests {
         ] {
             let stats = estimate_join_cardinality(
                 &join_type,
-                create_stats(Some(100), vec![column(20)], false),
-                create_stats(Some(10), vec![column(1)], false),
+                create_stats(Some(100), vec![column(20)].into(), false),
+                create_stats(Some(10), vec![column(1)].into(), false),
                 &on,
                 NullEquality::NullEqualsNull,
             )
@@ -4288,20 +4298,22 @@ mod tests {
                 &join_type,
                 create_stats(
                     Some(100),
-                    vec![column(Exact(5)), column(Exact(20)), column(Exact(0))],
+                    vec![column(Exact(5)), column(Exact(20)), column(Exact(0))].into(),
                     true,
                 ),
                 create_stats(
                     Some(100),
-                    vec![column(Exact(20)), column(opposite_nulls)],
+                    vec![column(Exact(20)), column(opposite_nulls)].into(),
                     true,
                 ),
                 &on,
                 NullEquality::NullEqualsNull,
             )
             .unwrap();
-            let null_counts: Vec<_> = stats.column_statistics[1..]
+            let null_counts: Vec<_> = stats
+                .column_statistics
                 .iter()
+                .skip(1)
                 .map(|column| column.null_count)
                 .collect();
             assert_eq!(null_counts, expected, "{join_type} {opposite_nulls:?}");
@@ -4329,7 +4341,8 @@ mod tests {
                         Exact(10),
                         Exact(10),
                         Exact(90),
-                    )],
+                    )]
+                    .into(),
                     true,
                 );
                 let other = create_stats(
@@ -4339,7 +4352,8 @@ mod tests {
                         Absent,
                         Exact(0),
                         Exact(other_rows),
-                    )],
+                    )]
+                    .into(),
                     true,
                 );
                 let (left, right) = if join_type == JoinType::Right {
@@ -4387,8 +4401,12 @@ mod tests {
         )];
         let stats = estimate_join_cardinality(
             &JoinType::Left,
-            create_stats(Some(100), vec![key.clone()], false),
-            create_stats(Some(1), vec![key, ColumnStatistics::new_unknown()], false),
+            create_stats(Some(100), vec![key.clone()].into(), false),
+            create_stats(
+                Some(1),
+                vec![key, ColumnStatistics::new_unknown()].into(),
+                false,
+            ),
             &on,
             NullEquality::NullEqualsNothing,
         )
@@ -4458,8 +4476,8 @@ mod tests {
         for (join_type, null_equality, expected) in cases {
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
-                create_stats(Some(1000), left_col_stats.clone(), false),
-                create_stats(Some(10), right_col_stats.clone(), false),
+                create_stats(Some(1000), left_col_stats.clone().into(), false),
+                create_stats(Some(10), right_col_stats.clone().into(), false),
                 &join_on,
                 null_equality,
             )
@@ -4477,8 +4495,8 @@ mod tests {
         unknown_right_col_stats[1].null_count = Absent;
         let partial_join_stats = estimate_join_cardinality(
             &JoinType::Left,
-            create_stats(Some(1000), left_col_stats, false),
-            create_stats(Some(10), unknown_right_col_stats, false),
+            create_stats(Some(1000), left_col_stats.into(), false),
+            create_stats(Some(10), unknown_right_col_stats.into(), false),
             &join_on,
             NullEqualsNothing,
         )
@@ -4524,16 +4542,16 @@ mod tests {
 
         let stats_ab = estimate_join_cardinality(
             &JoinType::Inner,
-            create_stats(Some(1000), left_col_stats.clone(), false),
-            create_stats(Some(2000), right_col_stats.clone(), false),
+            create_stats(Some(1000), left_col_stats.clone().into(), false),
+            create_stats(Some(2000), right_col_stats.clone().into(), false),
             &join_on_ab,
             NullEquality::NullEqualsNothing,
         )
         .unwrap();
         let stats_ba = estimate_join_cardinality(
             &JoinType::Inner,
-            create_stats(Some(1000), left_col_stats.clone(), false),
-            create_stats(Some(2000), right_col_stats.clone(), false),
+            create_stats(Some(1000), left_col_stats.clone().into(), false),
+            create_stats(Some(2000), right_col_stats.clone().into(), false),
             &join_on_ba,
             NullEquality::NullEqualsNothing,
         )
@@ -4544,7 +4562,7 @@ mod tests {
         assert_eq!(stats_ba.column_statistics, stats_ab.column_statistics);
         assert_eq!(
             without_null_counts(stats_ab.column_statistics),
-            [left_col_stats, right_col_stats].concat()
+            [left_col_stats, right_col_stats].concat().into()
         );
 
         Ok(())
@@ -4606,8 +4624,8 @@ mod tests {
         for (join_type, expected_num_rows) in cases {
             let partial_join_stats = estimate_join_cardinality(
                 &join_type,
-                create_stats(Some(1000), left_col_stats.clone(), true),
-                create_stats(Some(2000), right_col_stats.clone(), true),
+                create_stats(Some(1000), left_col_stats.clone().into(), true),
+                create_stats(Some(2000), right_col_stats.clone().into(), true),
                 &join_on,
                 NullEquality::NullEqualsNothing,
             )
@@ -4615,7 +4633,9 @@ mod tests {
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
             assert_eq!(
                 without_null_counts(partial_join_stats.column_statistics),
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+                [left_col_stats.clone(), right_col_stats.clone()]
+                    .concat()
+                    .into()
             );
         }
 
@@ -4837,12 +4857,12 @@ mod tests {
                 Statistics {
                     num_rows: Inexact(outer_num_rows),
                     total_byte_size: Absent,
-                    column_statistics: outer_col_stats,
+                    column_statistics: outer_col_stats.into(),
                 },
                 Statistics {
                     num_rows: Inexact(inner_num_rows),
                     total_byte_size: Absent,
-                    column_statistics: inner_col_stats,
+                    column_statistics: inner_col_stats.into(),
                 },
                 &join_on,
                 NullEquality::NullEqualsNothing,
@@ -4872,12 +4892,12 @@ mod tests {
             Statistics {
                 num_rows: Absent,
                 total_byte_size: Absent,
-                column_statistics: dummy_column_stats.clone(),
+                column_statistics: dummy_column_stats.clone().into(),
             },
             Statistics {
                 num_rows: Exact(10),
                 total_byte_size: Absent,
-                column_statistics: dummy_column_stats.clone(),
+                column_statistics: dummy_column_stats.clone().into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -4892,12 +4912,12 @@ mod tests {
             Statistics {
                 num_rows: Inexact(500),
                     total_byte_size: Absent,
-                column_statistics: dummy_column_stats.clone(),
+                column_statistics: dummy_column_stats.clone().into(),
             },
             Statistics {
                 num_rows: Absent,
                     total_byte_size: Absent,
-                column_statistics: dummy_column_stats.clone(),
+                column_statistics: dummy_column_stats.clone().into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -4913,12 +4933,12 @@ mod tests {
             Statistics {
                 num_rows: Absent,
                 total_byte_size: Absent,
-                column_statistics: dummy_column_stats.clone(),
+                column_statistics: dummy_column_stats.clone().into(),
             },
             Statistics {
                 num_rows: Absent,
                 total_byte_size: Absent,
-                column_statistics: dummy_column_stats,
+                column_statistics: dummy_column_stats.into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -4957,7 +4977,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(20), Absent),
                     create_column_stats(Absent, Absent, Inexact(40), Absent),
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(200),
@@ -4965,7 +4986,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -4982,7 +5004,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(20), Absent),
                     create_column_stats(Absent, Absent, Inexact(40), Absent),
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(200),
@@ -4990,7 +5013,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5010,7 +5034,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(20), Absent),
                     create_column_stats(Absent, Absent, Inexact(40), Absent),
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(200),
@@ -5018,7 +5043,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
                     create_column_stats(Absent, Absent, Absent, Absent),
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5035,7 +5061,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(20), Absent),
                     create_column_stats(Absent, Absent, Absent, Absent),
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(200),
@@ -5043,7 +5070,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Absent, Absent),
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5064,7 +5092,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(20), Absent),
                     create_column_stats(Absent, Absent, Inexact(40), Inexact(20)),
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(200),
@@ -5072,7 +5101,8 @@ mod tests {
                 column_statistics: vec![
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
                     create_column_stats(Absent, Absent, Inexact(10), Absent),
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5101,7 +5131,8 @@ mod tests {
             column_statistics: vec![
                 create_column_stats(Inexact(1), Inexact(10), Absent, Absent),
                 create_column_stats(Inexact(100), Inexact(200), Absent, Absent),
-            ],
+            ]
+            .into(),
         };
         let right_stats = Statistics {
             num_rows: Inexact(10),
@@ -5109,7 +5140,8 @@ mod tests {
             column_statistics: vec![
                 create_column_stats(Inexact(1), Inexact(10), Absent, Absent),
                 create_column_stats(Inexact(1000), Inexact(2000), Absent, Absent),
-            ],
+            ]
+            .into(),
         };
 
         let left_semi = estimate_join_cardinality(
@@ -5162,7 +5194,8 @@ mod tests {
                         distinct_count: Exact(500_000),
                         byte_size: Exact(3_457_496),
                     },
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(32),
@@ -5172,7 +5205,8 @@ mod tests {
                     Inexact(32),
                     Absent,
                     Absent,
-                )],
+                )]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5216,7 +5250,8 @@ mod tests {
                     Absent,
                     Inexact(100),
                     Exact(20),
-                )],
+                )]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(10),
@@ -5226,7 +5261,8 @@ mod tests {
                     Absent,
                     Inexact(10),
                     Absent,
-                )],
+                )]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNull,
@@ -5267,7 +5303,8 @@ mod tests {
                         distinct_count: Absent,
                         byte_size: Absent,
                     },
-                ],
+                ]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(10),
@@ -5277,7 +5314,8 @@ mod tests {
                     Inexact(10),
                     Absent,
                     Absent,
-                )],
+                )]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5305,7 +5343,8 @@ mod tests {
                     Absent,
                     Inexact(900_000),
                     Exact(100_000),
-                )],
+                )]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(900_000),
@@ -5315,7 +5354,8 @@ mod tests {
                     Absent,
                     Inexact(900_000),
                     Absent,
-                )],
+                )]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
@@ -5344,7 +5384,8 @@ mod tests {
                     Absent,
                     Inexact(100),
                     Exact(20),
-                )],
+                )]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(10),
@@ -5354,7 +5395,8 @@ mod tests {
                     Absent,
                     Inexact(10),
                     Absent,
-                )],
+                )]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNull,
@@ -5385,7 +5427,8 @@ mod tests {
                     Inexact(32),
                     Absent,
                     Absent,
-                )],
+                )]
+                .into(),
             },
             Statistics {
                 num_rows: Inexact(432_187),
@@ -5407,7 +5450,8 @@ mod tests {
                         distinct_count: Exact(500_000),
                         byte_size: Exact(3_457_496),
                     },
-                ],
+                ]
+                .into(),
             },
             &join_on,
             NullEquality::NullEqualsNothing,
