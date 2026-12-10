@@ -734,3 +734,33 @@ query TT
 explain analyze select s['inner']['deep']['x'] from struct_field_nested;
 ----
 Plan with Metrics DataSourceExec: <slt:ignore>metrics=[output_rows=3, <slt:ignore>bytes_scanned=79.0 B<slt:ignore>]
+
+# A map lookup whose key is computed from another column. The scan must
+# still read that column, for both a primitive and a struct result.
+statement ok
+COPY (
+  SELECT id,
+         named_struct(
+           'm', map(['Int32'], [id * 10]),
+           'ms', map(['Int32'], [named_struct('v', id)])
+         ) AS s
+  FROM (VALUES (1::INT), (2::INT)) AS t(id)
+) TO 'test_files/scratch/parquet_nested_schema_pruning/map_computed_key.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE map_computed_key
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_nested_schema_pruning/map_computed_key.parquet';
+
+query I
+SELECT get_field(s, 'm', arrow_typeof(id)) FROM map_computed_key ORDER BY 1;
+----
+10
+20
+
+query ?
+SELECT get_field(s, 'ms', arrow_typeof(id)) FROM map_computed_key ORDER BY 1;
+----
+{v: 1}
+{v: 2}

@@ -478,9 +478,15 @@ impl TreeNodeVisitor<'_> for PushdownChecker<'_> {
                         None => {
                             // Could not resolve field path — fall back to
                             // reading the entire struct root column.
-                            if let Some(recursion) =
-                                self.check_single_column(column.name())
-                            {
+                            let recursion = self.check_single_column(column.name());
+                            // A non-literal key, such as a map lookup by
+                            // `arrow_typeof(id)`, can reference other columns.
+                            // The `Jump` below skips the children, so visit
+                            // the keys here to keep those columns in the scan.
+                            for key in &args[1..] {
+                                key.visit(self)?;
+                            }
+                            if let Some(recursion) = recursion {
                                 return Ok(recursion);
                             }
                         }
