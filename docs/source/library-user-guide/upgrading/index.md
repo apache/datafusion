@@ -160,6 +160,35 @@ the predicate.
 
 [`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
 
+### `LiteralGuarantee` moved to `datafusion-pruning`
+
+`LiteralGuarantee` and `Guarantee` moved from
+`datafusion_physical_expr::utils` to the `datafusion-pruning` crate. The
+pruning crate is the only user of these types. There is no deprecated
+re-export, because `datafusion-physical-expr` cannot depend on
+`datafusion-pruning`.
+
+```diff
+-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
++use datafusion_pruning::{Guarantee, LiteralGuarantee};
+```
+
+In the `datafusion` crate, the types are at
+`datafusion::physical_optimizer::pruning`.
+
+The `column` field of `LiteralGuarantee` is renamed to `key`, because a
+guarantee can be about an expression that is not a column:
+
+```diff
+-let name = guarantee.column.name();
++let name = guarantee.key.name();
+```
+
+`LiteralGuarantee::analyze_with` is removed. It was hidden from the
+documentation and was not part of the public API. Use
+`LiteralGuarantee::analyze` for guarantees on columns, or
+`PruningPredicate::literal_guarantees` for guarantees on other expressions.
+
 ### `PagePruningAccessPlanFilter::new` is replaced by a builder
 
 `PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
@@ -180,6 +209,31 @@ scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.
 
+### `FileMetadataCache` is keyed by object store and path
+
+`FileMetadataCache` is shared by all object stores of a `RuntimeEnv` but was
+keyed only by the file's path, so files with the same path in different stores
+could be served each other's metadata. Its key is now `FileMetadataCacheKey`, the
+store's `ObjectStoreUrl` together with the path:
+
+```diff
+- pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
++ pub type FileMetadataCache = dyn Cache<FileMetadataCacheKey, CachedFileMetadataEntry>;
+```
+
+The store's `ObjectStoreUrl` is now passed along with the cache:
+
+- `CachedParquetFileReaderFactory::new` takes it as a new second argument.
+- `DFParquetMetadata::with_file_metadata_cache` and
+  `ParquetFileReader::with_metadata_cache` take
+  `Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>`.
+- `ObjectStoreRegistry` has a new required method, `get_store_url`, the reverse
+  of `get_store`. A registry that wraps another should forward it. Returning
+  `None` is correct, but disables metadata caching where only the `ObjectStore`
+  is known, such as schema inference.
+- The `metadata_cache` table function in `datafusion-cli` has a new first
+  column, `object_store_url`.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which
@@ -195,6 +249,24 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ```
 
 [#27393]: https://github.com/apache/datafusion/pull/27393
+
+### `SET` parses runtime byte sizes exactly
+
+`SET datafusion.runtime.*` byte size settings, such as
+`datafusion.runtime.memory_limit`, use an exact integer parser ([#28186]).
+
+- `SET` accepts a plain byte count, such as `'1025'`.
+- `SET` rejects inputs that the old `f64` parser accepted: exponents such as
+  `'1e3K'`, a leading `+` such as `'+1K'`, `'NaNK'`, a fraction without a unit
+  such as `'1.5'`, and a `.` without a digit on each side such as `'1.K'` or
+  `'.5K'`. Write `'1000K'`, `'1K'` or `'0.5K'` instead.
+- A value that does not fit in the setting returns an error. Before, it
+  clamped to the largest value.
+
+The error message for an invalid value also changed. It now has the form
+`Invalid value '<value>' for '<setting>': invalid byte size: <reason>`.
+
+[#28186]: https://github.com/apache/datafusion/pull/28186
 
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
@@ -444,6 +516,10 @@ the decoding session's `ProtoDecoderRegistry`. DataFusion rebuilds
 let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
+
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
 [#26824]: https://github.com/apache/datafusion/pull/26824
 [issue #27941]: https://github.com/apache/datafusion/issues/27941

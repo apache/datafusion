@@ -45,6 +45,8 @@ The following related subprojects target end users and have separate documentati
   queries.
 - `DataFusion Comet <https://datafusion.apache.org/comet/>`_ is an accelerator for Apache Spark based on
   DataFusion.
+- `DataFusion Spark <https://github.com/apache/datafusion-spark/>`_ provides Apache Spark-compatible scalar,
+  aggregate, and table functions for DataFusion.
 - `DataFusion Ballista <https://datafusion.apache.org/ballista/>`_ is distributed processing extension for DataFusion.
 
 "Out of the box," DataFusion offers `SQL <https://datafusion.apache.org/user-guide/sql/index.html>`_
@@ -173,3 +175,4 @@ To get started, see
    DataFusion Comet <https://datafusion.apache.org/comet/>
    DataFusion Java <https://datafusion.apache.org/java/>
    DataFusion Python <https://datafusion.apache.org/python/>
+   DataFusion Spark <https://github.com/apache/datafusion-spark/>

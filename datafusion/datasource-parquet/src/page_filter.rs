@@ -969,6 +969,7 @@ impl PruningStatisticsSource<ParquetStatisticsKey> for PagesPruningStatistics<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::statistics_expr::ParquetStatisticsResolver;
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field};
     use arrow::record_batch::RecordBatch;
@@ -976,7 +977,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-    use datafusion_pruning::PruningPredicateBuilder;
+    use datafusion_pruning::{PruningPredicateBuilder, StatisticsResolver};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
         ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
@@ -985,6 +986,57 @@ mod tests {
     use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
+
+    #[test]
+    fn pages_pruning_statistics_answer_only_for_own_key() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props)).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        let options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(writer.into_inner().unwrap()),
+            options,
+        )
+        .unwrap();
+        let resolver = ParquetStatisticsResolver::new(&schema, reader.parquet_schema());
+        let key = |name: &str, index: usize| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
+            resolver.resolve(&column).unwrap()
+        };
+        let (a, b) = (key("a", 0), key("b", 1));
+        let converter = a.statistics_converter(reader.parquet_schema()).unwrap();
+        let stats =
+            PagesPruningStatistics::try_new(0, converter, &a, reader.metadata()).unwrap();
+
+        let ints = |v: Vec<Option<i32>>| Arc::new(Int32Array::from(v)) as ArrayRef;
+        assert_eq!(stats.num_containers(), 2);
+        assert_eq!(stats.min_values(&a), Some(ints(vec![Some(1), Some(4)])));
+        assert_eq!(stats.max_values(&a), Some(ints(vec![Some(2), Some(4)])));
+        assert_eq!(
+            stats.null_counts(&a),
+            Some(Arc::new(arrow::array::UInt64Array::from(vec![0, 1])) as ArrayRef)
+        );
+        assert_eq!(stats.min_values(&b), None);
+        assert_eq!(stats.max_values(&b), None);
+        assert_eq!(stats.null_counts(&b), None);
+    }
 
     thread_local! {
         pub(super) static PAGE_PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
