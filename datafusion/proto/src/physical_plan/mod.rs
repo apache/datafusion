@@ -102,9 +102,11 @@ mod file_scan_config_serde {
     use super::*;
     use arrow::datatypes::{DataType, Field, SchemaRef};
     use datafusion::physical_expr_adapter::{
-        DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        DefaultPhysicalExprAdapterFactory, ExprAdapterDecodeCtx, ExprAdapterEncodeCtx,
+        ExtensionExprAdapterFactoryFromProto, PhysicalExprAdapter,
         PhysicalExprAdapterFactory,
     };
+    use datafusion::prelude::SessionConfig;
     use datafusion_common::{Constraint, Constraints, ScalarValue, Statistics};
     use datafusion_datasource::file::FileSource;
     use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -164,6 +166,46 @@ mod file_scan_config_serde {
             _physical_file_schema: SchemaRef,
         ) -> Result<Arc<dyn PhysicalExprAdapter>> {
             Ok(Arc::new(SerdeTestExprAdapter))
+        }
+    }
+
+    #[derive(Debug)]
+    struct RegisteredTestExprAdapterFactory {
+        tag: u32,
+    }
+
+    impl PhysicalExprAdapterFactory for RegisteredTestExprAdapterFactory {
+        fn create(
+            &self,
+            _logical_file_schema: SchemaRef,
+            _physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(SerdeTestExprAdapter))
+        }
+
+        fn try_to_proto(
+            &self,
+            ctx: &ExprAdapterEncodeCtx<'_>,
+        ) -> Result<Option<protobuf::ExtensionExprAdapterFactoryNode>> {
+            Ok(Some(
+                ctx.extension_node::<Self>(self.tag.to_le_bytes().to_vec()),
+            ))
+        }
+    }
+
+    impl ExtensionExprAdapterFactoryFromProto for RegisteredTestExprAdapterFactory {
+        const NAME: &'static str = "test.RegisteredTestExprAdapterFactory";
+
+        fn try_from_proto(
+            payload: &[u8],
+            _ctx: &ExprAdapterDecodeCtx<'_>,
+        ) -> Result<Arc<dyn PhysicalExprAdapterFactory>> {
+            let Ok(bytes) = payload.try_into() else {
+                return internal_err!("expected 4 tag bytes");
+            };
+            Ok(Arc::new(Self {
+                tag: u32::from_le_bytes(bytes),
+            }))
         }
     }
 
@@ -321,10 +363,14 @@ mod file_scan_config_serde {
 
     impl FileScanSerdeHarness {
         fn new() -> Self {
+            Self::with_session_config(SessionConfig::new())
+        }
+
+        fn with_session_config(config: SessionConfig) -> Self {
             Self {
                 codec: DefaultPhysicalExtensionCodec {},
                 converter: DefaultPhysicalProtoConverter {},
-                task_ctx: TaskContext::default(),
+                task_ctx: TaskContext::default().with_session_config(config),
             }
         }
 
@@ -436,6 +482,7 @@ mod file_scan_config_serde {
             .with_expr_adapter(Some(Arc::new(DefaultPhysicalExprAdapterFactory)))
             .build();
         let encoded = serde.encode(&default_config)?;
+        assert!(encoded.expr_adapter_factory.is_none());
         assert!(serde.decode(&encoded)?.expr_adapter_factory.is_none());
 
         let custom_config = FileScanConfigBuilder::from(test_config(None))
@@ -445,9 +492,42 @@ mod file_scan_config_serde {
             .encode(&custom_config)
             .expect_err("custom expression adapter must not be dropped");
         assert!(
-            err.to_string().contains("expr_adapter_factory"),
+            err.to_string().contains("PhysicalExprAdapterFactory"),
             "unexpected error: {err}"
         );
+
+        let registered_config = FileScanConfigBuilder::from(test_config(None))
+            .with_expr_adapter(Some(Arc::new(RegisteredTestExprAdapterFactory {
+                tag: 123,
+            })))
+            .build();
+        let encoded = serde.encode(&registered_config)?;
+        assert!(encoded.expr_adapter_factory.is_some());
+
+        // Decoding without registration fails with a Plan error.
+        let err = serde
+            .decode(&encoded)
+            .expect_err("unregistered factory must fail");
+        assert!(
+            err.to_string().contains(
+                "No decoder is registered for the extension PhysicalExprAdapterFactory"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Decoding with registration restores the factory.
+        let mut session_config = SessionConfig::new();
+        session_config
+            .update_extension(RegisteredTestExprAdapterFactory::register_proto)?;
+        let registered_serde = FileScanSerdeHarness::with_session_config(session_config);
+        let decoded = registered_serde.decode(&encoded)?;
+        let decoded_factory = decoded
+            .expr_adapter_factory
+            .as_ref()
+            .expect("registered factory must be restored")
+            .downcast_ref::<RegisteredTestExprAdapterFactory>()
+            .expect("restored factory must downcast to concrete type");
+        assert_eq!(decoded_factory.tag, 123);
         Ok(())
     }
 

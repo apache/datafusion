@@ -2527,6 +2527,7 @@ dependencies = [
  "datafusion-functions",
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
+ "datafusion-proto-models",
  "itertools 0.15.0",
 ]
 

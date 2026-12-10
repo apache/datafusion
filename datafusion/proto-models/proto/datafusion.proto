@@ -1345,6 +1345,9 @@ message FileScanExecConf {
   // Whether file processing order must be preserved. Absent payloads retain the
   // legacy behavior of deriving this from output_ordering.
   optional bool preserve_order = 17;
+  // Custom `PhysicalExprAdapterFactory`. Absent means
+  // `DefaultPhysicalExprAdapterFactory`.
+  optional ExtensionExprAdapterFactoryNode expr_adapter_factory = 18;
 }
 
 // Identifies which Arrow IPC format an `ArrowSource` reads.
@@ -1948,6 +1951,11 @@ message ExtensionDataSourceNode {
 }
 
 message ExtensionFileSourceNode {
+  string name = 1;
+  bytes payload = 2;
+}
+
+message ExtensionExprAdapterFactoryNode {
   string name = 1;
   bytes payload = 2;
 }

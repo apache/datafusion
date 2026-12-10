@@ -11,9 +11,16 @@
 
 //! Physical expression schema adaptation utilities for DataFusion
 
+#[cfg(feature = "proto")]
+pub mod proto;
 pub mod rewrite;
 pub mod schema_rewriter;
 
+#[cfg(feature = "proto")]
+pub use proto::{
+    ExprAdapterDecodeCtx, ExprAdapterEncodeCtx, ExtensionExprAdapterFactoryFromProto,
+    ProtoDecoderRegistry, expr_adapter_factory_names,
+};
 pub use schema_rewriter::{
     BatchAdapter, BatchAdapterFactory, DefaultPhysicalExprAdapter,
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
