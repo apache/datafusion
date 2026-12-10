@@ -264,6 +264,24 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 
 [#27393]: https://github.com/apache/datafusion/pull/27393
 
+### `SET` parses runtime byte sizes exactly
+
+`SET datafusion.runtime.*` byte size settings, such as
+`datafusion.runtime.memory_limit`, use an exact integer parser ([#28186]).
+
+- `SET` accepts a plain byte count, such as `'1025'`.
+- `SET` rejects inputs that the old `f64` parser accepted: exponents such as
+  `'1e3K'`, a leading `+` such as `'+1K'`, `'NaNK'`, a fraction without a unit
+  such as `'1.5'`, and a `.` without a digit on each side such as `'1.K'` or
+  `'.5K'`. Write `'1000K'`, `'1K'` or `'0.5K'` instead.
+- A value that does not fit in the setting returns an error. Before, it
+  clamped to the largest value.
+
+The error message for an invalid value also changed. It now has the form
+`Invalid value '<value>' for '<setting>': invalid byte size: <reason>`.
+
+[#28186]: https://github.com/apache/datafusion/pull/28186
+
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
