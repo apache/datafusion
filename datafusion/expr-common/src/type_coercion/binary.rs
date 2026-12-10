@@ -860,7 +860,7 @@ pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType
                 .iter()
                 .filter(|data_type| !data_type.is_null())
                 .collect::<Vec<_>>();
-            reconcile_nested_type(&non_null, &target)?
+            reconcile_nested_type(&non_null, &target, false)?
         }
     };
     Ok(vec![common_type; data_types.len()])
@@ -935,16 +935,29 @@ fn common_struct_type(data_types: &[DataType]) -> Result<Option<DataType>> {
     Ok(Some(DataType::Struct(merge_struct_fields(
         &structs,
         &common_fields,
+        false,
     )?)))
 }
 
-fn reconcile_nested_type(
+/// Reconciles nested `Struct` and `List`-family child field metadata from
+/// `non_null_inputs` onto `target`.
+///
+/// When `preserve_target_nullability` is `true`, `target`'s child nullability
+/// acts as a lower bound even when `non_null_inputs` is a value-contributing
+/// subset of the arguments that determined `target`.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy]
+/// for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn reconcile_nested_type(
     non_null_inputs: &[&DataType],
     target: &DataType,
+    preserve_target_nullability: bool,
 ) -> Result<DataType> {
-    if non_null_inputs.is_empty() {
-        return Ok(target.clone());
-    }
     match target {
         DataType::Struct(target_fields) => {
             let Some(structs) = non_null_inputs
@@ -960,6 +973,7 @@ fn reconcile_nested_type(
             Ok(DataType::Struct(merge_struct_fields(
                 &structs,
                 target_fields,
+                preserve_target_nullability,
             )?))
         }
         DataType::List(target_field)
@@ -970,6 +984,8 @@ fn reconcile_nested_type(
                 .map(|data_type| match data_type {
                     DataType::List(field)
                     | DataType::LargeList(field)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field)
                     | DataType::FixedSizeList(field, _) => Some(field.as_ref()),
                     _ => None,
                 })
@@ -982,10 +998,17 @@ fn reconcile_nested_type(
                 .map(|field| field.data_type())
                 .filter(|data_type| !data_type.is_null())
                 .collect::<Vec<_>>();
-            let item_type =
-                reconcile_nested_type(&non_null_item_types, target_field.data_type())?;
-            let merged_field =
-                merge_coerced_field(&item_fields, target_field.as_ref(), item_type)?;
+            let item_type = reconcile_nested_type(
+                &non_null_item_types,
+                target_field.data_type(),
+                preserve_target_nullability,
+            )?;
+            let merged_field = merge_coerced_field(
+                &item_fields,
+                target_field.as_ref(),
+                item_type,
+                preserve_target_nullability,
+            )?;
             Ok(match target {
                 DataType::List(_) => DataType::List(merged_field),
                 DataType::LargeList(_) => DataType::LargeList(merged_field),
@@ -999,7 +1022,11 @@ fn reconcile_nested_type(
     }
 }
 
-fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fields> {
+fn merge_struct_fields(
+    structs: &[&Fields],
+    common_fields: &Fields,
+    preserve_target_nullability: bool,
+) -> Result<Fields> {
     common_fields
         .iter()
         .enumerate()
@@ -1027,8 +1054,17 @@ fn merge_struct_fields(structs: &[&Fields], common_fields: &Fields) -> Result<Fi
                 .map(|field| field.data_type())
                 .filter(|data_type| !data_type.is_null())
                 .collect::<Vec<_>>();
-            let data_type = reconcile_nested_type(&non_null_types, target.data_type())?;
-            merge_coerced_field(&inputs, target.as_ref(), data_type)
+            let data_type = reconcile_nested_type(
+                &non_null_types,
+                target.data_type(),
+                preserve_target_nullability,
+            )?;
+            merge_coerced_field(
+                &inputs,
+                target.as_ref(),
+                data_type,
+                preserve_target_nullability,
+            )
         })
         .collect()
 }
@@ -1037,6 +1073,7 @@ fn merge_coerced_field(
     inputs: &[&Field],
     target: &Field,
     data_type: DataType,
+    preserve_target_nullability: bool,
 ) -> Result<FieldRef> {
     let coerced = inputs
         .iter()
@@ -1055,7 +1092,12 @@ fn merge_coerced_field(
         })
         .collect::<Vec<_>>();
     let metadata = coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?;
-    let nullable = inputs.iter().any(|field| field.is_nullable());
+    let nullable = if inputs.is_empty() {
+        target.is_nullable()
+    } else {
+        (preserve_target_nullability && target.is_nullable())
+            || inputs.iter().any(|field| field.is_nullable())
+    };
     let field = inputs
         .iter()
         .find(|field| !field.data_type().is_null())

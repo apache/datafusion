@@ -22,12 +22,12 @@ use datafusion_common::utils::{
     base_type, coerced_fixed_size_list_to_list, offset_span_len,
 };
 use datafusion_common::{
-    DataFusionError, Result,
+    Result,
     cast::as_generic_list_array,
-    exec_err, internal_err, plan_datafusion_err, plan_err,
+    exec_err, internal_err, plan_err,
     utils::{list_ndims, take_function_args},
 };
-use datafusion_expr::binary::try_type_union_resolution;
+use datafusion_expr::binary::type_union_resolution;
 use datafusion_expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
     Signature, Volatility,
@@ -124,6 +124,10 @@ impl ScalarUDFImpl for ArrayAppend {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, true])
+    }
 }
 
 make_udf_expr_and_func!(
@@ -214,6 +218,10 @@ impl ScalarUDFImpl for ArrayPrepend {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, true])
     }
 }
 
@@ -343,17 +351,12 @@ fn array_concat_return_type(name: &str, arg_types: &[DataType]) -> Result<DataTy
 
     if max_dims == 1 {
         let element_types: Vec<DataType> = arg_types.iter().map(base_type).collect();
-        let element_type = try_type_union_resolution(&element_types)
-            .map_err(|err| match err {
-                DataFusionError::Execution(_) => plan_datafusion_err!(
-                    "Failed to unify argument types of {name}: [{}]",
-                    arg_types.iter().join(", ")
-                ),
-                err => err,
-            })?
-            .into_iter()
-            .next()
-            .unwrap_or(DataType::Null);
+        let Some(element_type) = type_union_resolution(&element_types) else {
+            return plan_err!(
+                "Failed to unify argument types of {name}: [{}]",
+                arg_types.iter().join(", ")
+            );
+        };
         return Ok(if wrap_with_large_list {
             DataType::new_large_list(element_type, true)
         } else {
@@ -369,15 +372,14 @@ fn array_concat_return_type(name: &str, arg_types: &[DataType]) -> Result<DataTy
         ));
     }
 
-    try_type_union_resolution(&aligned_types)
-        .map(|mut types| types.pop().unwrap_or(DataType::Null))
-        .map_err(|err| match err {
-            DataFusionError::Execution(_) => plan_datafusion_err!(
-                "Failed to unify argument types of {name}: [{}]",
-                arg_types.iter().join(", ")
-            ),
-            err => err,
-        })
+    if let Some(return_type) = type_union_resolution(&aligned_types) {
+        Ok(return_type)
+    } else {
+        plan_err!(
+            "Failed to unify argument types of {name}: [{}]",
+            arg_types.iter().join(", ")
+        )
+    }
 }
 
 fn align_type_dimensions(

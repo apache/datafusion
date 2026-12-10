@@ -988,11 +988,15 @@ async fn test_make_array_constructor_field_metadata_conflict() -> Result<()> {
         "make_array(named_struct('v', make_array(c0)), named_struct('v', make_array(c1)))",
         "make_array(make_array(named_struct('v', c0)), make_array(named_struct('v', c1)))",
         "array_append(make_array(c0), c1)",
+        "array_append(make_array(make_array(c0)), make_array(c1))",
         "array_prepend(c1, make_array(c0))",
+        "array_replace(make_array(c0), c0, c1)",
+        "array_replace(make_array(make_array(c0)), make_array(c0), make_array(c1))",
         "make_array(named_struct('v', c0), named_struct('v', c1))",
         "make_array(named_struct('v', c0), NULL, named_struct('v', c1))",
         "make_array(named_struct('v', named_struct('w', c0)), named_struct('v', named_struct('w', c1)))",
         "make_array(named_struct('v', c0, 'other', 0), named_struct('other', 0, 'v', c1))",
+        "coalesce(make_array(c0), make_array(c1))",
         "coalesce(named_struct('v', c0), named_struct('v', c1))",
         "make_array(with_metadata(named_struct('v', with_metadata(1, 'a', '1')), 'ARROW:extension:name', 'example.first'), with_metadata(named_struct('v', with_metadata(1, 'b', '1')), 'ARROW:extension:name', 'example.second'))",
         "make_array(named_struct('outer', with_metadata(named_struct('v', with_metadata(1, 'a', '1')), 'ARROW:extension:name', 'example.first')), named_struct('outer', with_metadata(named_struct('v', with_metadata(1, 'b', '1')), 'ARROW:extension:name', 'example.second')))",
@@ -1042,8 +1046,17 @@ async fn test_make_array_constructor_field_metadata_conflict() -> Result<()> {
     array_append(make_array(c0), c1)
     => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 
+    array_append(make_array(make_array(c0)), make_array(c1))
+    => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
     array_prepend(c1, make_array(c0))
     => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
+
+    array_replace(make_array(c0), c0, c1)
+    => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    array_replace(make_array(make_array(c0)), make_array(c0), make_array(c1))
+    => Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 
     make_array(named_struct('v', c0), named_struct('v', c1))
     => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
@@ -1056,6 +1069,9 @@ async fn test_make_array_constructor_field_metadata_conflict() -> Result<()> {
 
     make_array(named_struct('v', c0, 'other', 0), named_struct('other', 0, 'v', c1))
     => Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+
+    coalesce(make_array(c0), make_array(c1))
+    => Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 
     coalesce(named_struct('v', c0), named_struct('v', c1))
     => Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'

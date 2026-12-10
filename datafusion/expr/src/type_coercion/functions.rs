@@ -7,7 +7,7 @@ use crate::{
     AggregateUDF, HigherOrderTypeSignature, HigherOrderUDF, ScalarUDF, Signature,
     TypeSignature, ValueOrLambda, WindowUDF,
 };
-use arrow::datatypes::{Field, FieldRef};
+use arrow::datatypes::{Field, FieldRef, Fields};
 use arrow::{
     compute::can_cast_types,
     datatypes::{DataType, TimeUnit},
@@ -19,13 +19,14 @@ use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
 };
 use datafusion_common::{
-    DataFusionError, Result, exec_err, internal_err, plan_err, types::NativeType,
-    utils::list_ndims,
+    Result, exec_err, internal_err, plan_err, types::NativeType, utils::list_ndims,
 };
 use datafusion_expr_common::signature::{
     ArrayFunctionArgument, EncodingPreservation, TypeSignatureClass,
 };
-use datafusion_expr_common::type_coercion::binary::try_type_union_resolution;
+use datafusion_expr_common::type_coercion::binary::{
+    reconcile_nested_type, type_union_resolution,
+};
 use datafusion_expr_common::{
     signature::{ArrayFunctionSignature, FIXED_SIZE_LIST_WILDCARD, TIMEZONE_WILDCARD},
     type_coercion::binary::comparison_coercion,
@@ -45,6 +46,21 @@ pub trait UDFCoercionExt {
     /// Should delegate to [`ScalarUDF::coerce_types`], [`AggregateUDF::coerce_types`]
     /// or [`WindowUDF::coerce_types`].
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>>;
+
+    /// Mask of argument positions whose element metadata contributes to the
+    /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
+    /// function.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        None
+    }
 }
 
 impl UDFCoercionExt for ScalarUDF {
@@ -58,6 +74,10 @@ impl UDFCoercionExt for ScalarUDF {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         self.coerce_types(arg_types)
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        self.inner().array_value_arguments()
     }
 }
 
@@ -565,7 +585,11 @@ fn get_valid_types_with_udf<F: UDFCoercionExt>(
             // a bug in DataFusion, so report it as a planning error. Reporting it
             // as an internal error told users to file a bug report for their own
             // typo, and the caller appends the candidate signatures anyway.
-            if res.is_empty() {
+            if res.is_empty()
+                || (func.array_value_arguments().is_some()
+                    && res.iter().all(Vec::is_empty)
+                    && !errors.is_empty())
+            {
                 return plan_err!(
                     "Function '{}' failed to match any signature, errors: {}",
                     func.name(),
@@ -575,7 +599,12 @@ fn get_valid_types_with_udf<F: UDFCoercionExt>(
                 res
             }
         }
-        _ => get_valid_types(func.name(), signature, current_types)?,
+        _ => get_valid_types_inner(
+            func.name(),
+            signature,
+            current_types,
+            func.array_value_arguments(),
+        )?,
     };
 
     Ok(valid_types)
@@ -587,11 +616,21 @@ fn get_valid_types(
     signature: &TypeSignature,
     current_types: &[DataType],
 ) -> Result<Vec<Vec<DataType>>> {
+    get_valid_types_inner(function_name, signature, current_types, None)
+}
+
+fn get_valid_types_inner(
+    function_name: &str,
+    signature: &TypeSignature,
+    current_types: &[DataType],
+    value_arguments: Option<&[bool]>,
+) -> Result<Vec<Vec<DataType>>> {
     fn array_valid_types(
         function_name: &str,
         current_types: &[DataType],
         arguments: &[ArrayFunctionArgument],
         array_coercion: Option<&ListCoercion>,
+        value_arguments: Option<&[bool]>,
     ) -> Result<Vec<Vec<DataType>>> {
         fn rebuild_array_type(
             current_type: &DataType,
@@ -654,14 +693,24 @@ fn get_valid_types(
         let mut fixed_size = array_coercion != Some(&ListCoercion::FixedSizedListToList);
         let mut list_sizes = Vec::with_capacity(arguments.len());
         let mut element_types = Vec::with_capacity(arguments.len());
+        let mut contributor_types = Vec::with_capacity(arguments.len());
+        let mut first_array_element_type = None;
         let mut nested_item_nullability = Vec::with_capacity(arguments.len());
-        for (argument, current_type) in arguments.iter().zip(current_types.iter()) {
+        for (idx, (argument, current_type)) in
+            arguments.iter().zip(current_types.iter()).enumerate()
+        {
+            let contributes = value_arguments
+                .and_then(|mask| mask.get(idx).copied())
+                .unwrap_or(false);
             match argument {
                 ArrayFunctionArgument::Index | ArrayFunctionArgument::String => {
                     nested_item_nullability.push(None);
                 }
                 ArrayFunctionArgument::Element => {
                     element_types.push(current_type.clone());
+                    if contributes && !current_type.is_null() {
+                        contributor_types.push(current_type);
+                    }
                     nested_item_nullability.push(None);
                 }
                 ArrayFunctionArgument::Array => match current_type {
@@ -670,18 +719,36 @@ fn get_valid_types(
                         nested_item_nullability.push(None);
                     }
                     DataType::List(field) | DataType::ListView(field) => {
-                        element_types.push(field.data_type().clone());
+                        let elem = field.data_type();
+                        element_types.push(elem.clone());
+                        if contributes && !elem.is_null() {
+                            contributor_types.push(elem);
+                        } else if first_array_element_type.is_none() && !elem.is_null() {
+                            first_array_element_type = Some(elem);
+                        }
                         nested_item_nullability.push(Some(field.is_nullable()));
                         fixed_size = false;
                     }
                     DataType::LargeList(field) | DataType::LargeListView(field) => {
-                        element_types.push(field.data_type().clone());
+                        let elem = field.data_type();
+                        element_types.push(elem.clone());
+                        if contributes && !elem.is_null() {
+                            contributor_types.push(elem);
+                        } else if first_array_element_type.is_none() && !elem.is_null() {
+                            first_array_element_type = Some(elem);
+                        }
                         nested_item_nullability.push(Some(field.is_nullable()));
                         large_list = true;
                         fixed_size = false;
                     }
                     DataType::FixedSizeList(field, size) => {
-                        element_types.push(field.data_type().clone());
+                        let elem = field.data_type();
+                        element_types.push(elem.clone());
+                        if contributes && !elem.is_null() {
+                            contributor_types.push(elem);
+                        } else if first_array_element_type.is_none() && !elem.is_null() {
+                            first_array_element_type = Some(elem);
+                        }
                         nested_item_nullability.push(Some(field.is_nullable()));
                         list_sizes.push(*size)
                     }
@@ -694,13 +761,14 @@ fn get_valid_types(
 
         debug_assert_eq!(nested_item_nullability.len(), arguments.len());
 
-        let element_type = match try_type_union_resolution(&element_types) {
-            Ok(mut types) => match types.pop() {
-                Some(element_type) => element_type,
-                None => return Ok(vec![vec![]]),
-            },
-            Err(DataFusionError::Execution(_)) => return Ok(vec![vec![]]),
-            Err(err) => return Err(err),
+        let Some(raw_element_type) = type_union_resolution(&element_types) else {
+            return Ok(vec![vec![]]);
+        };
+        let element_type = if value_arguments.is_some() {
+            reconcile_nested_type(&contributor_types, &raw_element_type, true)?
+        } else {
+            let sources = first_array_element_type.into_iter().collect::<Vec<_>>();
+            reconcile_nested_type(&sources, &raw_element_type, true)?
         };
 
         if !fixed_size {
@@ -1027,6 +1095,7 @@ fn get_valid_types(
                 current_types,
                 arguments,
                 array_coercion.as_ref(),
+                value_arguments,
             )?,
             ArrayFunctionSignature::RecursiveArray => {
                 if current_types.len() != 1 {
@@ -1072,7 +1141,10 @@ fn get_valid_types(
         }
         TypeSignature::OneOf(types) => types
             .iter()
-            .filter_map(|t| get_valid_types(function_name, t, current_types).ok())
+            .filter_map(|t| {
+                get_valid_types_inner(function_name, t, current_types, value_arguments)
+                    .ok()
+            })
             .flatten()
             .collect::<Vec<_>>(),
     };
@@ -1260,6 +1332,53 @@ fn coerced_from<'a>(
             Some(_) => Some(FixedSizeList(Arc::clone(f_into), *size_from)),
             _ => None,
         },
+        (FixedSizeList(f_into, size_into), FixedSizeList(f_from, size_from))
+            if size_into == size_from
+                && (!f_from.is_nullable() || f_into.is_nullable()) =>
+        {
+            if f_into.data_type() == f_from.data_type() {
+                Some(FixedSizeList(Arc::clone(f_into), *size_from))
+            } else {
+                match coerced_from(f_into.data_type(), f_from.data_type()) {
+                    Some(data_type) if &data_type != f_into.data_type() => {
+                        let new_field =
+                            Arc::new(f_into.as_ref().clone().with_data_type(data_type));
+                        Some(FixedSizeList(new_field, *size_from))
+                    }
+                    Some(_) => Some(FixedSizeList(Arc::clone(f_into), *size_from)),
+                    _ => None,
+                }
+            }
+        }
+        (Struct(into_fields), Struct(from_fields))
+            if into_fields.len() == from_fields.len()
+                && into_fields.iter().zip(from_fields.iter()).all(
+                    |(into_field, from_field)| into_field.name() == from_field.name(),
+                ) =>
+        {
+            let fields = into_fields
+                .iter()
+                .zip(from_fields.iter())
+                .map(|(into_field, from_field)| {
+                    if from_field.is_nullable() && !into_field.is_nullable() {
+                        return None;
+                    }
+                    if into_field.data_type() == from_field.data_type() {
+                        return Some(Arc::clone(into_field));
+                    }
+                    let coerced =
+                        coerced_from(into_field.data_type(), from_field.data_type())?;
+                    if &coerced == into_field.data_type() {
+                        Some(Arc::clone(into_field))
+                    } else {
+                        Some(Arc::new(
+                            into_field.as_ref().clone().with_data_type(coerced),
+                        ))
+                    }
+                })
+                .collect::<Option<Fields>>()?;
+            Some(Struct(fields))
+        }
         (Timestamp(unit, Some(tz)), _) if tz.as_ref() == TIMEZONE_WILDCARD => {
             match type_from {
                 Timestamp(_, Some(from_tz)) => {
@@ -2676,6 +2795,150 @@ mod tests {
         assert_contains!(
             err.to_string(),
             "expected a lambda at position 1 but received a value"
+        );
+    }
+
+    #[test]
+    fn test_coerced_from_struct_and_same_length_fixed_size_list() {
+        let meta = arrow::datatypes::Metadata::from([("a".to_string(), "1".to_string())]);
+        let target_struct = DataType::Struct(Fields::from(vec![
+            Field::new("v", DataType::Int64, true).with_metadata(meta.clone()),
+        ]));
+
+        // Plain / non-nullable / promoted child coerces to reconciled Struct target.
+        for valid_source in [
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, false)])),
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int32, false)])),
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Null, true)])),
+        ] {
+            assert_eq!(
+                coerced_from(&target_struct, &valid_source),
+                Some(target_struct.clone()),
+            );
+        }
+
+        // Field rename, nullability narrowing, and non-implicit child casts stay rejected.
+        let non_null_target =
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, false)]));
+        for invalid_source in [
+            DataType::Struct(Fields::from(vec![Field::new(
+                "other",
+                DataType::Int64,
+                false,
+            )])),
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Utf8, false)])),
+        ] {
+            assert_eq!(coerced_from(&target_struct, &invalid_source), None);
+        }
+        assert_eq!(
+            coerced_from(
+                &non_null_target,
+                &DataType::Struct(Fields::from(vec![Field::new(
+                    "v",
+                    DataType::Int64,
+                    true,
+                )])),
+            ),
+            None,
+        );
+
+        // Same-length FixedSizeList accepts metadata/promotion and rejects length or nullability mismatch.
+        let target_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new_list_field(DataType::Int64, true).with_metadata(meta)),
+            2,
+        );
+        let source_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            2,
+        );
+        assert_eq!(
+            coerced_from(&target_fsl, &source_fsl),
+            Some(target_fsl.clone())
+        );
+        let wrong_len_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new_list_field(DataType::Int64, false)),
+            3,
+        );
+        assert_eq!(coerced_from(&target_fsl, &wrong_len_fsl), None);
+    }
+
+    #[test]
+    fn test_one_of_combining_array_signature_preserves_metadata_conflict() {
+        struct CombiningOneOfUdf {
+            signature: Signature,
+        }
+
+        impl UDFCoercionExt for CombiningOneOfUdf {
+            fn name(&self) -> &str {
+                "combining_one_of"
+            }
+
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+
+            fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
+                unimplemented!()
+            }
+
+            fn array_value_arguments(&self) -> Option<&[bool]> {
+                Some(&[true, false, true])
+            }
+        }
+
+        let udf = CombiningOneOfUdf {
+            signature: Signature::one_of(
+                vec![
+                    TypeSignature::ArraySignature(ArrayFunctionSignature::Array {
+                        arguments: vec![
+                            ArrayFunctionArgument::Array,
+                            ArrayFunctionArgument::Index,
+                        ],
+                        array_coercion: Some(ListCoercion::FixedSizedListToList),
+                    }),
+                    TypeSignature::ArraySignature(ArrayFunctionSignature::Array {
+                        arguments: vec![
+                            ArrayFunctionArgument::Array,
+                            ArrayFunctionArgument::Index,
+                            ArrayFunctionArgument::Element,
+                        ],
+                        array_coercion: Some(ListCoercion::FixedSizedListToList),
+                    }),
+                ],
+                Volatility::Immutable,
+            ),
+        };
+
+        let first_inner = Field::new_list_field(DataType::Utf8, true).with_metadata(
+            arrow::datatypes::Metadata::from([(
+                "ARROW:extension:name".to_string(),
+                "example.first".to_string(),
+            )]),
+        );
+        let second_inner = Field::new_list_field(DataType::Utf8, true).with_metadata(
+            arrow::datatypes::Metadata::from([(
+                "ARROW:extension:name".to_string(),
+                "example.second".to_string(),
+            )]),
+        );
+        let args = vec![
+            Arc::new(Field::new(
+                "arr",
+                DataType::new_list(DataType::List(Arc::new(first_inner)), true),
+                true,
+            )),
+            Arc::new(Field::new("len", DataType::Int64, false)),
+            Arc::new(Field::new(
+                "fill",
+                DataType::List(Arc::new(second_inner)),
+                true,
+            )),
+        ];
+
+        let err = fields_with_udf(&args, &udf).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'"
         );
     }
 }

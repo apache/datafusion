@@ -374,12 +374,15 @@ SELECT make_array(
 statement ok
 DROP VIEW t;
 
-# Nested list and array_append/array_prepend preserve compatible extensions and
-# reject conflicting surviving extension names consistently with top-level make_array.
+# Nested list, Struct, array_append/array_prepend, and array_replace preserve
+# compatible extensions and reject conflicting surviving extension names, while
+# comparison and output-preserving array functions do not retype or fail on
+# search needles.
 statement ok
 CREATE VIEW ext_list AS SELECT
   with_metadata('a', 'ARROW:extension:name', 'example.first') AS x,
-  with_metadata('b', 'ARROW:extension:name', 'example.second') AS y;
+  with_metadata('b', 'ARROW:extension:name', 'example.second') AS y,
+  with_metadata('a', 'ARROW:extension:name', 'example.second') AS x_second;
 
 query TTTT
 SELECT
@@ -390,6 +393,71 @@ SELECT
 FROM ext_list;
 ----
 List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) List(Utf8, metadata: {"ARROW:extension:name": "example.first"})
+
+# Explicit storage CAST migration when plain storage values are intended.
+query T?
+SELECT
+  arrow_typeof(make_array(CAST(x AS VARCHAR), CAST(y AS VARCHAR))),
+  make_array(CAST(x AS VARCHAR), CAST(y AS VARCHAR))
+FROM ext_list;
+----
+List(Utf8View) [a, b]
+
+# Struct inputs with child metadata, promotions, and widened child nullability
+# in array_append and array_has, plus same-length FixedSizeList containment.
+query T?T?T?BBB
+SELECT
+  arrow_typeof(array_append(make_array(named_struct('v', with_metadata(1, 'a', '1'))), named_struct('v', 2))),
+  array_append(make_array(named_struct('v', with_metadata(1, 'a', '1'))), named_struct('v', 2)),
+  arrow_typeof(array_append(make_array(named_struct('v', 1)), named_struct('v', with_metadata(2, 'a', '1')))),
+  array_append(make_array(named_struct('v', 1)), named_struct('v', with_metadata(2, 'a', '1'))),
+  arrow_typeof(array_append(make_array(named_struct('v', arrow_cast(1, 'Int32'))), named_struct('v', CAST(NULL AS BIGINT)))),
+  array_append(make_array(named_struct('v', arrow_cast(1, 'Int32'))), named_struct('v', CAST(NULL AS BIGINT))),
+  array_has(make_array(named_struct('v', with_metadata(1, 'a', '1'))), named_struct('v', 1)),
+  array_has(make_array(named_struct('v', 1)), named_struct('v', with_metadata(1, 'a', '1'))),
+  array_has_all(
+    arrow_cast(make_array(with_metadata(1, 'a', '1'), with_metadata(2, 'a', '1')), 'FixedSizeList(2, Int64)'),
+    arrow_cast(make_array(arrow_cast(1, 'Int32'), arrow_cast(2, 'Int32')), 'FixedSizeList(2, Int32)')
+  );
+----
+List(Struct("v": Int64, metadata: {"a": "1"})) [{v: 1}, {v: 2}] List(Struct("v": Int64, metadata: {"a": "1"})) [{v: 1}, {v: 2}] List(Struct("v": Int64)) [{v: 1}, {v: NULL}] true true true
+
+# Comparison-only and output-preserving functions keep source labels and are not
+# retyped or rejected because of a search needle.
+query BBIT?T?T?T?
+SELECT
+  array_has(make_array(x), x_second),
+  array_has(make_array(make_array(x)), make_array(x_second)),
+  array_position(make_array(make_array(x)), make_array(x_second)),
+  arrow_typeof(array_remove(make_array(x), 'z')),
+  array_remove(make_array(x), 'z'),
+  arrow_typeof(array_remove(make_array('a'), x)),
+  array_remove(make_array('a'), x),
+  arrow_typeof(array_remove(make_array(make_array(x)), make_array('z'))),
+  array_remove(make_array(make_array(x)), make_array('z')),
+  arrow_typeof(array_remove(make_array(make_array('a')), make_array(x))),
+  array_remove(make_array(make_array('a')), make_array(x))
+FROM ext_list;
+----
+true true 1 List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[a]] List(List(Utf8)) []
+
+# array_replace propagates replacement value metadata without conflating the
+# search needle (`from`) with the replacement value (`to`).
+query T?T?T?T?T?
+SELECT
+  arrow_typeof(array_replace(make_array('plain'), 'plain', x)),
+  array_replace(make_array('plain'), 'plain', x),
+  arrow_typeof(array_replace(make_array('a'), x, 'c')),
+  array_replace(make_array('a'), x, 'c'),
+  arrow_typeof(array_replace(make_array(make_array('a')), make_array(x), make_array('c'))),
+  array_replace(make_array(make_array('a')), make_array(x), make_array('c')),
+  arrow_typeof(array_replace(make_array(x), x_second, 'c')),
+  array_replace(make_array(x), x_second, 'c'),
+  arrow_typeof(array_replace(make_array(make_array(x)), make_array(x_second), make_array('c'))),
+  array_replace(make_array(make_array(x)), make_array(x_second), make_array('c'))
+FROM ext_list;
+----
+List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [a] List(Utf8) [c] List(List(Utf8)) [[c]] List(Utf8, metadata: {"ARROW:extension:name": "example.first"}) [c] List(List(Utf8, metadata: {"ARROW:extension:name": "example.first"})) [[c]]
 
 statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 SELECT make_array(make_array(x), make_array(y)) FROM ext_list;
@@ -403,8 +471,17 @@ SELECT make_array(named_struct('v', make_array(x)), named_struct('v', make_array
 statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 SELECT array_append(make_array(x), y) FROM ext_list;
 
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT array_append(make_array(make_array(x)), make_array(y)) FROM ext_list;
+
 statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
 SELECT array_prepend(y, make_array(x)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT array_replace(make_array(x), 'a', y) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT array_replace(make_array(make_array(x)), make_array('a'), make_array(y)) FROM ext_list;
 
 statement ok
 DROP VIEW ext_list;

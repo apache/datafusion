@@ -156,6 +156,10 @@ impl ScalarUDFImpl for ArrayReplace {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
+    }
 }
 
 #[user_doc(
@@ -276,6 +280,10 @@ impl ScalarUDFImpl for ArrayReplaceN {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true, false])
+    }
 }
 
 #[user_doc(
@@ -381,6 +389,10 @@ impl ScalarUDFImpl for ArrayReplaceAll {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
     }
 }
 
