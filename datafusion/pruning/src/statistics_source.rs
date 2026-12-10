@@ -159,11 +159,11 @@ impl<S: PruningStatistics + ?Sized> PruningStatisticsSource<Column> for S {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Guarantee;
     use crate::{PruningPredicate, PruningPredicateBuilder};
     use arrow::array::{Int32Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_expr_common::operator::Operator;
-    use datafusion_physical_expr::utils::Guarantee;
 
     /// Column `a` has the bounds `[1, 5]` and `[10, 20]`, and `contained`
     /// rules out the second container for every column.
@@ -412,7 +412,7 @@ mod tests {
         let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.column, Sum);
+        assert_eq!(guarantee.key, Sum);
         assert_eq!(guarantee.guarantee, Guarantee::In);
         assert_eq!(
             guarantee.literals,
@@ -496,7 +496,7 @@ mod tests {
         let [guarantee] = predicate.literal_guarantees() else {
             panic!("expected one guarantee");
         };
-        assert_eq!(guarantee.column, Column::from_name("a"));
+        assert_eq!(guarantee.key, Column::from_name("a"));
         assert_eq!(predicate.literal_columns(), ["a"]);
         assert_eq!(predicate.prune(&ColumnStats).unwrap(), [true, false]);
     }
