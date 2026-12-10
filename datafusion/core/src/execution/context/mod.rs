@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Debug;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ use datafusion_execution::cache::cache_manager::{
 pub use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{
     DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerBuilder,
+};
+use datafusion_execution::memory_pool::{
+    FairSpillPool, MemoryLimit, MemoryPool, TrackConsumersPool,
 };
 use datafusion_execution::registry::SerializerRegistry;
 use datafusion_expr::HigherOrderUDF;
@@ -306,9 +310,9 @@ impl SessionContext {
             let cat = self
                 .catalog(cat_name.as_str())
                 .ok_or_else(|| internal_datafusion_err!("Catalog not found!"))?;
-            for schema_name in cat.schema_names() {
+            for schema_name in cat.schema_names()? {
                 let schema = cat
-                    .schema(schema_name.as_str())
+                    .schema(schema_name.as_str())?
                     .ok_or_else(|| internal_datafusion_err!("Schema not found!"))?;
                 let lister = schema.downcast_ref::<ListingSchemaProvider>();
                 if let Some(lister) = lister {
@@ -1015,7 +1019,7 @@ impl SessionContext {
             }
             _ => return exec_err!("Unable to parse catalog from {schema_name}"),
         };
-        let schema = catalog.schema(schema_name);
+        let schema = catalog.schema(schema_name)?;
 
         match (if_not_exists, schema) {
             (true, Some(_)) => self.return_empty_dataframe(),
@@ -1097,13 +1101,13 @@ impl SessionContext {
         let DropTable {
             name, if_exists, ..
         } = cmd;
-        let result = self
+        let dropped = self
             .find_and_deregister(name.clone(), TableType::Base)
-            .await;
-        match (result, if_exists) {
-            (Ok(true), _) => self.return_empty_dataframe(),
-            (_, true) => self.return_empty_dataframe(),
-            (_, _) => exec_err!("Table '{name}' doesn't exist."),
+            .await?;
+        if dropped || if_exists {
+            self.return_empty_dataframe()
+        } else {
+            exec_err!("Table '{name}' doesn't exist.")
         }
     }
 
@@ -1111,13 +1115,13 @@ impl SessionContext {
         let DropView {
             name, if_exists, ..
         } = cmd;
-        let result = self
+        let dropped = self
             .find_and_deregister(name.clone(), TableType::View)
-            .await;
-        match (result, if_exists) {
-            (Ok(true), _) => self.return_empty_dataframe(),
-            (_, true) => self.return_empty_dataframe(),
-            (_, _) => exec_err!("View '{name}' doesn't exist."),
+            .await?;
+        if dropped || if_exists {
+            self.return_empty_dataframe()
+        } else {
+            exec_err!("View '{name}' doesn't exist.")
         }
     }
 
@@ -1245,7 +1249,31 @@ impl SessionContext {
         builder = match key {
             "memory_limit" => {
                 let memory_limit = Self::parse_capacity_limit(variable, value)?;
-                builder.with_memory_limit(memory_limit, 1.0)
+                if Self::uses_fair_spill_pool(state.runtime_env()) {
+                    builder.with_memory_pool(Self::fair_spill_pool(memory_limit))
+                } else {
+                    builder.with_memory_limit(memory_limit, 1.0)
+                }
+            }
+            "memory_pool" => {
+                let MemoryLimit::Finite(memory_limit) =
+                    state.runtime_env().memory_pool.memory_limit()
+                else {
+                    return plan_err!(
+                        "Cannot set '{variable}' without a memory limit. Set 'datafusion.runtime.memory_limit' first"
+                    );
+                };
+                match value.to_ascii_lowercase().as_str() {
+                    "fair" => {
+                        builder.with_memory_pool(Self::fair_spill_pool(memory_limit))
+                    }
+                    "greedy" => builder.with_memory_limit(memory_limit, 1.0),
+                    _ => {
+                        return plan_err!(
+                            "Invalid value '{value}' for '{variable}'. Expected 'greedy' or 'fair'"
+                        );
+                    }
+                }
             }
             "max_temp_directory_size" => {
                 let directory_size = Self::parse_capacity_limit(variable, value)?;
@@ -1297,6 +1325,13 @@ impl SessionContext {
             "memory_limit" => {
                 builder.memory_pool = None;
             }
+            "memory_pool" => {
+                if let MemoryLimit::Finite(memory_limit) =
+                    state.runtime_env().memory_pool.memory_limit()
+                {
+                    builder = builder.with_memory_limit(memory_limit, 1.0);
+                }
+            }
             "max_temp_directory_size" => {
                 builder =
                     builder.with_max_temp_directory_size(DEFAULT_MAX_TEMP_DIRECTORY_SIZE);
@@ -1331,6 +1366,19 @@ impl SessionContext {
             .build();
 
         Ok(())
+    }
+
+    /// The `datafusion.runtime.memory_pool = 'fair'` pool. It tracks the same
+    /// number of consumers as [`RuntimeEnvBuilder::with_memory_limit`].
+    fn fair_spill_pool(memory_limit: usize) -> Arc<dyn MemoryPool> {
+        Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(memory_limit),
+            NonZeroUsize::new(5).unwrap(),
+        ))
+    }
+
+    fn uses_fair_spill_pool(runtime_env: &RuntimeEnv) -> bool {
+        runtime_env.memory_pool.name() == "fair"
     }
 
     /// Parse memory limit from string to number of bytes
@@ -1523,10 +1571,10 @@ impl SessionContext {
         let maybe_schema = {
             let state = self.state.read();
             let resolved = state.resolve_table_ref(table_ref.clone());
-            state
-                .catalog_list()
-                .catalog(&resolved.catalog)
-                .and_then(|c| c.schema(&resolved.schema))
+            match state.catalog_list().catalog(&resolved.catalog) {
+                Some(catalog) => catalog.schema(&resolved.schema)?,
+                None => None,
+            }
         };
 
         if let Some(schema) = maybe_schema
@@ -2043,11 +2091,10 @@ impl SessionContext {
         let table_ref: TableReference = table_ref.into();
         let table = table_ref.table();
         let table_ref = table_ref.clone();
-        Ok(self
-            .state
+        self.state
             .read()
             .schema_for_ref(table_ref)?
-            .table_exist(table))
+            .table_exist(table)
     }
 
     /// Retrieves a [`DataFrame`] representing a table previously
