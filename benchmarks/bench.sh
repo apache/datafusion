@@ -31,6 +31,9 @@ DATAFUSION_DIR=${DATAFUSION_DIR:-$SCRIPT_DIR/..}
 DATA_DIR=${DATA_DIR:-$SCRIPT_DIR/data}
 CARGO_COMMAND=${CARGO_COMMAND:-"cargo run --release"}
 SQL_CARGO_COMMAND=${SQL_CARGO_COMMAND:-"cargo bench --bench sql"}
+# Derived from SQL_CARGO_COMMAND so that Criterion options in it (for example
+# `-- --save-baseline main`) also apply to the cancellation benchmark.
+CANCELLATION_CARGO_COMMAND=${CANCELLATION_CARGO_COMMAND:-"${SQL_CARGO_COMMAND/--bench sql/--bench cancellation}"}
 SIMULATE_LATENCY=${SIMULATE_LATENCY:-false}
 
 # Build latency arg based on SIMULATE_LATENCY setting
@@ -497,7 +500,7 @@ main() {
                     run_asof_join
                     run_nlj
                     run_hj
-                    run_tpcds
+                    run_tpcds "1"
                     run_smj
                     run_dict 
                     run_null_aware_join
@@ -937,26 +940,16 @@ data_wide_schema() {
 }
 
 # Runs the wide_schema benchmark. Each query has a `subgroup`
-# directive that picks up BENCH_SUBGROUP, so we invoke the framework
-# twice — once with subgroup=wide (the actual workload) and once with
-# subgroup=narrow (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
+# directive that picks up the subgroup, so we run the suite twice: once
+# with subgroup=wide (the actual workload) and once with subgroup=narrow
+# (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
 # hardcode `subgroup wide`, so they're skipped on the narrow pass.
 run_wide_schema() {
     echo "Running wide_schema benchmark (wide subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=wide \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_wide)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_wide wide_schema --subgroup wide --path "${DATA_DIR}"
 
     echo "Running wide_schema benchmark (narrow baseline subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=narrow \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_narrow)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_narrow wide_schema --subgroup narrow --path "${DATA_DIR}"
 }
 
 # Runs the push_down_topk benchmark (ORDER BY ... LIMIT over outer joins).
@@ -964,14 +957,8 @@ run_wide_schema() {
 # `data push_down_topk`) first.
 run_push_down_topk() {
     echo "Running push_down_topk benchmark..."
-
-    debug_run env BENCH_NAME=push_down_topk \
-      BENCH_RESULTS_FILE="$(sql_results_file push_down_topk)" \
-      BENCH_SIZE="1" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner push_down_topk push_down_topk --scale-factor 1 \
+      --path "${DATA_DIR}"
 }
 
 # Runs the predicate_eval benchmark suite: conjunctive (AND) filter-evaluation
@@ -997,13 +984,8 @@ run_push_down_topk() {
 #   PRED_FILL        filler chars per marker = string-column width knob
 run_predicate_eval() {
     echo "Running predicate_eval benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-1000000})..."
-    debug_run env BENCH_NAME=predicate_eval \
-      BENCH_RESULTS_FILE="$(sql_results_file predicate_eval)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      PRED_ROWS="${PRED_ROWS:-1000000}" \
-      ${PRED_FILL:+PRED_FILL="${PRED_FILL}"} \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner predicate_eval predicate_eval --rows "${PRED_ROWS:-1000000}" \
+      ${PRED_FILL:+--fill "${PRED_FILL}"}
 }
 
 # Runs the parquet_row_filter_skip suite: the load SQL COPYs a Parquet file
@@ -1019,13 +1001,9 @@ run_predicate_eval() {
 #   RG_SIZE         parquet row-group size   (default 1_000_000)
 run_parquet_row_filter_skip() {
     echo "Running parquet_row_filter_skip benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-10000000}, rg_size=${RG_SIZE:-1000000})..."
-    debug_run env BENCH_NAME=parquet_row_filter_skip \
-      BENCH_RESULTS_FILE="$(sql_results_file parquet_row_filter_skip)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      PRED_ROWS="${PRED_ROWS:-10000000}" \
-      RG_SIZE="${RG_SIZE:-1000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner parquet_row_filter_skip parquet_row_filter_skip \
+      --rows "${PRED_ROWS:-10000000}" \
+      --rg-size "${RG_SIZE:-1000000}"
 }
 
 # Runs the null_aware_join suite: NOT IN (null-aware) hash joins. The load SQL
@@ -1042,12 +1020,8 @@ run_parquet_row_filter_skip() {
 #   NAJ_LARGE_ROWS   rows per table for the uncorrelated queries (default 1_000_000)
 run_null_aware_join() {
     echo "Running null_aware_join benchmark (rows=${NAJ_ROWS:-10000}, large_rows=${NAJ_LARGE_ROWS:-1000000})..."
-    debug_run env BENCH_NAME=null_aware_join \
-      BENCH_RESULTS_FILE="$(sql_results_file null_aware_join)" \
-      NAJ_ROWS="${NAJ_ROWS:-10000}" \
-      NAJ_LARGE_ROWS="${NAJ_LARGE_ROWS:-1000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner null_aware_join null_aware_join \
+      --rows "${NAJ_ROWS:-10000}" --large-rows "${NAJ_LARGE_ROWS:-1000000}"
 }
 
 # Runs the projection_subquery suite: IN / NOT IN / EXISTS subqueries that sit
@@ -1062,11 +1036,7 @@ run_null_aware_join() {
 #             result files hold the counts for that value)
 run_projection_subquery() {
     echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
-    debug_run env BENCH_NAME=projection_subquery \
-      BENCH_RESULTS_FILE="$(sql_results_file projection_subquery)" \
-      PSQ_ROWS="${PSQ_ROWS:-30000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
 }
 
 # Runs the spill_views suite: sort and GROUP BY queries that spill StringView
@@ -1077,11 +1047,7 @@ run_projection_subquery() {
 #   BENCH_SUBGROUP  run one subgroup (repeated, distinct)
 run_spill_views() {
     echo "Running spill_views benchmark (subgroup=${BENCH_SUBGROUP:-all})..."
-    debug_run env BENCH_NAME=spill_views \
-      BENCH_RESULTS_FILE="$(sql_results_file spill_views)" \
-      ${BENCH_SUBGROUP:+BENCH_SUBGROUP="${BENCH_SUBGROUP}"} \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner spill_views spill_views
 }
 
 # Runs the tpch in memory (needs tpch parquet data)
@@ -1115,11 +1081,8 @@ run_tpcds() {
         exit 1
     fi
 
-    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf$SCALE_FACTOR.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner "tpcds_sf${SCALE_FACTOR}" tpcds --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the compile profile benchmark helper
@@ -1136,12 +1099,11 @@ run_compile_profile() {
     debug_run "${cmd[@]}"
 }
 
-# Runs the cancellation benchmark
+# Runs the cancellation benchmark with Criterion. Criterion keeps the results
+# under target/criterion.
 run_cancellation() {
-    RESULTS_FILE="${RESULTS_DIR}/cancellation.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running cancellation benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- cancellation --iterations 5 --path "${DATA_DIR}/cancellation" -o "${RESULTS_FILE}" ${LATENCY_ARG}
+    debug_run env DATA_DIR="${DATA_DIR}" bash -c "$CANCELLATION_CARGO_COMMAND"
 }
 
 
@@ -1192,36 +1154,31 @@ data_clickbench_partitioned() {
 
 # Runs the clickbench benchmark with a single large parquet file
 run_clickbench_1() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_1.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet"  --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_1 clickbench --partitioning single --path "${DATA_DIR}"
 }
 
  # Runs the clickbench benchmark with the partitioned parquet dataset (100 files)
 run_clickbench_partitioned() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_partitioned.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_partitioned clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
  # Runs the clickbench benchmark with the partitioned parquet files and filter_pushdown enabled
 run_clickbench_pushdown() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_pushdown.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark with pushdown_filters=true, reorder_filters=true..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench --pushdown --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    # benchmark_runner reads session options from the environment (`SessionConfig::from_env`).
+    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
+    DATAFUSION_EXECUTION_PARQUET_REORDER_FILTERS=true \
+    run_benchmark_runner clickbench_pushdown clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
 # Runs the clickbench "extended" benchmark with a single large parquet file
 run_clickbench_extended() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_extended.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) extended benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet" --queries-path "${SCRIPT_DIR}/queries/clickbench/extended" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_extended clickbench_extended --partitioning single --path "${DATA_DIR}"
 }
 
 # Downloads the csv.gz files IMDB datasets from Peter Boncz's homepage(one of the JOB paper authors)
@@ -1331,12 +1288,8 @@ data_imdb() {
 
 # Runs the imdb benchmark
 run_imdb() {
-    IMDB_DIR="${DATA_DIR}/imdb"
-
-    RESULTS_FILE="${RESULTS_DIR}/imdb.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running imdb benchmark..."
-    debug_run $CARGO_COMMAND --bin imdb -- benchmark datafusion --iterations 5 --path "${IMDB_DIR}" --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner imdb imdb --format parquet --path "${DATA_DIR}"
 }
 
 data_h2o() {
@@ -1369,108 +1322,31 @@ data_h2o_join() {
 
 # Runner for h2o groupby benchmark
 run_h2o() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"groupby"}
+    SIZE=$(echo "${1:-SMALL}" | tr '[:upper:]' '[:lower:]')
+    DATA_FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
+    RUN_TYPE=${3:-"groupby"}
 
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o.json"
+    # groupby keeps the dfbench file name so that `compare` matches results
+    # from older checkouts.
+    if [ "$RUN_TYPE" = "groupby" ]; then
+        RESULTS_NAME="h2o"
+    else
+        RESULTS_NAME="h2o_${RUN_TYPE}"
+    fi
 
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o groupby benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            FILE_NAME="G1_1e7_1e7_100_0.${DATA_FORMAT}"  # For small dataset
-            ;;
-        "MEDIUM")
-            FILE_NAME="G1_1e8_1e8_100_0.${DATA_FORMAT}"  # For medium dataset
-            ;;
-        "BIG")
-            FILE_NAME="G1_1e9_1e9_100_0.${DATA_FORMAT}"  # For big dataset
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-     # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    # Run the benchmark using the dynamically constructed file path and query file
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --path "${H2O_DIR}/${FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG} ${LATENCY_ARG}
+    echo "Running h2o ${RUN_TYPE} benchmark..."
+    # dfbench ran h2o 3 times. Keep that default so the port does not change the measurement.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "${RESULTS_NAME}" h2o --subgroup "${RUN_TYPE}" \
+      --size "${SIZE}" --format "${DATA_FORMAT}" --path "${DATA_DIR}"
 }
 
-# Utility function to run h2o join/window benchmark
-h2o_runner() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"join"}
-
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o_${RUN_Type}.json"
-
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o ${RUN_Type} benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            X_TABLE_FILE_NAME="J1_1e7_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e7_1e1_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e7_1e4_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e7_1e7_NA.${DATA_FORMAT}"
-            ;;
-        "MEDIUM")
-            X_TABLE_FILE_NAME="J1_1e8_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e8_1e2_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e8_1e5_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e8_1e8_NA.${DATA_FORMAT}"
-            ;;
-        "BIG")
-            X_TABLE_FILE_NAME="J1_1e9_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e9_1e3_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e9_1e6_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e9_1e9_NA.${DATA_FORMAT}"
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-    # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --join-paths "${H2O_DIR}/${X_TABLE_FILE_NAME},${H2O_DIR}/${SMALL_TABLE_FILE_NAME},${H2O_DIR}/${MEDIUM_TABLE_FILE_NAME},${H2O_DIR}/${LARGE_TABLE_FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG} ${LATENCY_ARG}
-}
-
-# Runners for h2o join benchmark
 run_h2o_join() {
-    h2o_runner "$1" "$2" "join"
+    run_h2o "$1" "$2" "join"
 }
 
-# Runners for h2o join benchmark
+# Runner for h2o window benchmark
 run_h2o_window() {
-    h2o_runner "$1" "$2" "window"
+    run_h2o "$1" "$2" "window"
 }
 
 # Runs the h2o window_sorted subgroup: window Top-N over an input that declares
@@ -1497,13 +1373,9 @@ run_h2o_window_sorted() {
     SIZE=${1:-"small"}
     FILE_TYPE=${2:-"csv"}
     echo "Running h2o window_sorted benchmark (size=${SIZE}, source format=${FILE_TYPE})..."
-    debug_run env BENCH_NAME=h2o \
-      BENCH_RESULTS_FILE="$(sql_results_file h2o_window_sorted_${SIZE}_${FILE_TYPE})" \
-      BENCH_SUBGROUP=window_sorted \
-      H2O_BENCH_SIZE="${SIZE}" \
-      H2O_FILE_TYPE="${FILE_TYPE}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    # Match the 3-iteration default of the other h2o runs.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "h2o_window_sorted_${SIZE}_${FILE_TYPE}" h2o \
+      --subgroup window_sorted --size "${SIZE}" --format "${FILE_TYPE}" --path "${DATA_DIR}"
 }
 
 # Runs the external aggregation benchmark
@@ -1562,18 +1434,14 @@ data_sort_pushdown() {
 }
 
 run_sort_pushdown() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown.json"
     echo "Running sort pushdown benchmark (no WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown sort_pushdown --subgroup baseline --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with WITH ORDER (enables sort elimination)
 run_sort_pushdown_sorted() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_sorted.json"
     echo "Running sort pushdown benchmark (with WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_sorted sort_pushdown --subgroup sorted --path "${DATA_DIR}"
 }
 
 # Generates data for sort pushdown Inexact benchmark.
@@ -1743,22 +1611,16 @@ run_sort_pushdown_inexact() {
 # Tests the Unsupported path in try_pushdown_sort where RG reorder by
 # statistics can still help TopK queries without any file ordering guarantee.
 run_sort_pushdown_inexact_unsorted() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_unsorted.json"
     echo "Running sort pushdown Inexact benchmark (no WITH ORDER, Unsupported path)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_unsorted" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_unsorted sort_pushdown --subgroup inexact_unsorted --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with multi-file scrambled RG order.
 # Simulates streaming data with network delays — multiple files, each with
 # scrambled RGs. Tests both RG-level reorder and TopK stats initialization.
 run_sort_pushdown_inexact_overlap() {
-    OVERLAP_DIR="${DATA_DIR}/sort_pushdown_inexact_overlap"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_overlap.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, streaming data pattern)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${OVERLAP_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_overlap" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_overlap sort_pushdown --subgroup inexact_overlap --path "${DATA_DIR}"
 }
 
 # Runs the sort integration benchmark
@@ -1768,32 +1630,22 @@ run_sort_tpch() {
         echo "Internal error: Scale factor not specified"
         exit 1
     fi
-    TPCH_DIR="${DATA_DIR}/tpch_sf${SCALE_FACTOR}"
-    RESULTS_FILE="${RESULTS_DIR}/sort_tpch${SCALE_FACTOR}.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sort tpch benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner "sort_tpch${SCALE_FACTOR}" sort_tpch --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the sort tpch integration benchmark with limit 100 (topk)
 run_topk_tpch() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/run_topk_tpch.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running topk tpch benchmark..."
-
-    $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" --limit 100 ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner run_topk_tpch sort_tpch --scale-factor 1 --limit true \
+      --path "${DATA_DIR}"
 }
 
 # Runs the sorted sort tpch integration benchmark with limit 100 (topk)
 run_topk_sorted_tpch() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/run_topk_sorted_tpch.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sorted topk tpch benchmark..."
-
-    $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" --sorted --limit 100 ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner run_topk_sorted_tpch sort_tpch --scale-factor 1 --sorted true --limit true \
+      --path "${DATA_DIR}"
 }
 
 # Generates the pre-sorted Parquet inputs for the ASOF join benchmark.
@@ -1835,61 +1687,45 @@ data_asof_join() {
 
 # Runs the ASOF join benchmark
 run_asof_join() {
-    RESULTS_FILE="${RESULTS_DIR}/asof_join.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running ASOF join benchmark..."
-    debug_run $CARGO_COMMAND --bin benchmark_runner -- asof_join --iterations 5 --path "${DATA_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner asof_join asof_join --path "${DATA_DIR}"
 }
 
 # Runs the nlj benchmark
 run_nlj() {
-    RESULTS_FILE="${RESULTS_DIR}/nlj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running nlj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- nlj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner nlj nlj
 }
 
 # Runs the hj benchmark
 run_hj() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf10"
-    RESULTS_FILE="${RESULTS_DIR}/hj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running hj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- hj --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner hj hj --scale-factor 10 --path "${DATA_DIR}"
 }
 
 # Runs the smj benchmark
 run_smj() {
-    RESULTS_FILE="${RESULTS_DIR}/smj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running smj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- smj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner smj smj
 }
 
 # Runs the dict benchmark
 run_dict() {
-    RESULTS_FILE="${RESULTS_DIR}/dict.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running dict benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- dict --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner dict dict
 }
 
 # Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.
 run_grouped_count_distinct() {
-    debug_run env BENCH_NAME=grouped_count_distinct \
-      BENCH_RESULTS_FILE="$(sql_results_file grouped_count_distinct)" \
-      GROUPED_DISTINCT_ROWS="${GROUPED_DISTINCT_ROWS:-4000000}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    echo "Running grouped_count_distinct benchmark..."
+    run_benchmark_runner grouped_count_distinct grouped_count_distinct \
+      --rows "${GROUPED_DISTINCT_ROWS:-4000000}"
 }
 
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.
 run_array_agg_distinct() {
     echo "Running array_agg_distinct benchmark..."
-    debug_run env BENCH_NAME=array_agg_distinct \
-      BENCH_RESULTS_FILE="$(sql_results_file array_agg_distinct)" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"} \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner array_agg_distinct array_agg_distinct
 }
 
 
@@ -2015,23 +1851,14 @@ EOF
 
 # Runs the sorted data benchmark with prefer_existing_sort configuration
 run_clickbench_sorted() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_sorted.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sorted data benchmark with prefer_existing_sort optimization..."
 
     # Ensure sorted data exists
     clickbench_sorted
 
-    # Run benchmark with prefer_existing_sort configuration
-    # This allows DataFusion to optimize away redundant sorts while maintaining parallelism
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench \
-        --iterations 5 \
-        --path "${DATA_DIR}/hits_sorted.parquet" \
-        --queries-path "${SCRIPT_DIR}/queries/clickbench/queries/sorted_data" \
-        --sorted-by "EventTime" \
-        -c datafusion.optimizer.prefer_existing_sort=true \
-        -o "${RESULTS_FILE}" \
-        ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner clickbench_sorted clickbench_sorted \
+        --sort-column EventTime --sort-order ASC \
+        --path "${DATA_DIR}"
 }
 
 
