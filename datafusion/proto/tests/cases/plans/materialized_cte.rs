@@ -179,10 +179,10 @@ async fn materialized_cte_scan_without_its_cte_fails_at_execution() -> Result<()
     Ok(())
 }
 
-/// The decoder binds a scan before it can see the body, so a scan whose
-/// schema does not match the body fails when it is executed.
+/// The decoder sets the body before it decodes the continuation, so a scan
+/// whose schema does not match the body fails at decode.
 #[tokio::test]
-async fn materialized_cte_scan_with_wrong_schema_fails_at_execution() -> Result<()> {
+async fn materialized_cte_scan_with_wrong_schema_fails_at_decode() -> Result<()> {
     let body_schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int64, true)]));
     let scan_schema =
         Arc::new(Schema::new(vec![Field::new("r", DataType::Float64, true)]));
@@ -196,8 +196,7 @@ async fn materialized_cte_scan_with_wrong_schema_fails_at_execution() -> Result<
     let bytes = physical_plan_to_bytes(plan)?;
 
     let ctx = SessionContext::new();
-    let decoded = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref())?;
-    let err = collect(decoded, ctx.task_ctx()).await.unwrap_err();
+    let err = physical_plan_from_bytes(&bytes, ctx.task_ctx().as_ref()).unwrap_err();
     // The `backtrace` feature also strips the "file a bug report" suffix of
     // internal errors, so compare only the message.
     let err = err.strip_backtrace();

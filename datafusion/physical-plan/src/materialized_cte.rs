@@ -763,11 +763,6 @@ impl MaterializedCteExec {
         } = &**cte;
         let body =
             ctx.decode_required_child(body.as_deref(), "MaterializedCteExec", "body")?;
-        let continuation = ctx.decode_required_child(
-            continuation.as_deref(),
-            "MaterializedCteExec",
-            "continuation",
-        )?;
         let buffer = ctx.materialized_cte_buffer(*id, name)?;
         // A second node would replace the body that the scans read. Encoded
         // bytes can cause this, and so can a decode context that is used for
@@ -777,6 +772,13 @@ impl MaterializedCteExec {
                 "Two MaterializedCteExec nodes have the id {id} in one decode context. An encoded plan must have one MaterializedCteExec for each id, and each plan must be decoded with a new decode context"
             );
         }
+        // The scans in the continuation check the body when they are decoded.
+        buffer.set_body(Arc::clone(&body));
+        let continuation = ctx.decode_required_child(
+            continuation.as_deref(),
+            "MaterializedCteExec",
+            "continuation",
+        )?;
         Ok(Arc::new(Self::new(body, continuation, buffer)))
     }
 }
@@ -1026,8 +1028,9 @@ impl ExecutionPlan for MaterializedCteScanExec {
                 self.name
             );
         };
-        // A decoded scan can be bound before its body is decoded, so the
-        // decoder cannot check the schema. The planner checks it when it binds.
+        // A sanity check for scans that no other check covers: `bind`
+        // accepts a buffer without a body, and the decoder checks only the
+        // scans that it decodes after the body.
         if let Some(body) = buffer.body_schema() {
             self.check_body_schema(&body)?;
         }
@@ -1182,6 +1185,11 @@ impl MaterializedCteScanExec {
                 .map(|i| usize_from_wire(*i, "MaterializedCteScanExec", "projection"))
                 .collect::<Result<Vec<_>>>()?;
             scan = scan.with_body_projection(indices)?;
+        }
+        // A scan outside the continuation of its `MaterializedCteExec` is
+        // decoded before the body, or without it. `execute` checks it then.
+        if let Some(body) = buffer.body_schema() {
+            scan.check_body_schema(&body)?;
         }
         Ok(Arc::new(scan.bind(buffer)))
     }
