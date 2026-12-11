@@ -507,7 +507,7 @@ fn expression_type_demo() -> Result<()> {
 /// The codes in this function shows various ways to perform type coercion on expressions:
 /// 1. Using `SessionContext::create_physical_expr`
 /// 2. Using `ExprSimplifier::coerce`
-/// 3. Using `TreeNodeRewriter::rewrite` based on `TypeCoercionRewriter`
+/// 3. Using `TypeCoercionRewriter::coerce_expr`
 /// 4. Using `TreeNode::transform`
 ///
 /// Note, this list may not be complete and there may be other methods to apply type coercion to expressions.
@@ -563,10 +563,7 @@ fn type_coercion_demo() -> Result<()> {
     assert!(physical_expr.evaluate(&batch).is_ok());
 
     // 3. Type coercion with `TypeCoercionRewriter`.
-    let coerced_expr = expr
-        .clone()
-        .rewrite(&mut TypeCoercionRewriter::new(&df_schema))?
-        .data;
+    let coerced_expr = TypeCoercionRewriter::new(&df_schema).coerce_expr(expr.clone())?;
     let physical_expr = datafusion::physical_expr::create_physical_expr(
         &coerced_expr,
         &df_schema,
