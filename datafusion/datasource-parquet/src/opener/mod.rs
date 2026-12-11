@@ -1138,9 +1138,10 @@ impl MetadataLoadedParquetOpen {
         ) {
             // Track binary→string coercions so decoded batches can validate
             // UTF-8. parquet-rs skips validation without a UTF8 annotation.
-            prepared.utf8_validate_fields = Arc::from(
-                binary_to_string_coerced_fields(&original_physical_schema, &merged),
-            );
+            prepared.utf8_validate_fields = Arc::from(binary_to_string_coerced_fields(
+                &original_physical_schema,
+                &merged,
+            ));
             physical_file_schema = Arc::new(merged);
             options = options.with_schema(Arc::clone(&physical_file_schema));
             metadata_dirty = true;

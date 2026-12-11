@@ -148,17 +148,13 @@ async fn binary_as_string_rejects_invalid_utf8() {
 
     // Table schema forces Binary → Utf8View (default view types) the same way
     // `binary_as_string` does when inferring schema.
-    let file_schema = Arc::new(Schema::new(vec![Field::new(
-        "b",
-        DataType::Utf8View,
-        true,
-    )]));
+    let file_schema =
+        Arc::new(Schema::new(vec![Field::new("b", DataType::Utf8View, true)]));
     let mut options = TableParquetOptions::default();
     options.global.binary_as_string = true;
     options.global.schema_force_view_types = true;
-    let source = Arc::new(
-        ParquetSource::new(file_schema).with_table_parquet_options(options),
-    );
+    let source =
+        Arc::new(ParquetSource::new(file_schema).with_table_parquet_options(options));
     let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
         .with_file_group(file_group)
         .build();
@@ -182,23 +178,21 @@ async fn binary_as_string_accepts_valid_utf8() {
     use arrow::array::BinaryArray;
     use datafusion_common::config::TableParquetOptions;
 
-    let binary: ArrayRef =
-        Arc::new(BinaryArray::from_iter_values([b"hello".as_slice(), b"world"]));
+    let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+        b"hello".as_slice(),
+        b"world",
+    ]));
     let batch = RecordBatch::try_from_iter([("b", binary)]).unwrap();
     let (meta, _files) = store_parquet(vec![batch]).unwrap();
     let file_group = meta.into_iter().map(Into::into).collect();
 
-    let file_schema = Arc::new(Schema::new(vec![Field::new(
-        "b",
-        DataType::Utf8View,
-        true,
-    )]));
+    let file_schema =
+        Arc::new(Schema::new(vec![Field::new("b", DataType::Utf8View, true)]));
     let mut options = TableParquetOptions::default();
     options.global.binary_as_string = true;
     options.global.schema_force_view_types = true;
-    let source = Arc::new(
-        ParquetSource::new(file_schema).with_table_parquet_options(options),
-    );
+    let source =
+        Arc::new(ParquetSource::new(file_schema).with_table_parquet_options(options));
     let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
         .with_file_group(file_group)
         .build();
