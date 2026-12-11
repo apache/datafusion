@@ -5,7 +5,7 @@
 
 """Run a baseline and a branch benchmark with interleaved iterations.
 
-Both commands are `dfbench` invocations that accept `--lockstep-in` and
+Both commands are `benchmark_runner` invocations that accept `--lockstep-in` and
 `--lockstep-out`. This script starts both processes, then for each query it
 alternates single iterations between them, in ABBA order:
 
@@ -39,8 +39,8 @@ Each process writes its own results file (pass `-o` in each command), so
 Example:
 
     ./interleave.py --iterations 3 --max-time 30 \\
-        --baseline "../base/target/release/dfbench sort-pushdown ... -o base.json" \\
-        --branch "../target/release/dfbench sort-pushdown ... -o branch.json"
+        --baseline "../base/target/release/benchmark_runner tpch ... -o base.json" \\
+        --branch "../target/release/benchmark_runner tpch ... -o branch.json"
 """
 
 import argparse
@@ -103,7 +103,7 @@ class Side:
 
     def open(self):
         # A blocking open of a FIFO waits forever if the process exits
-        # first (for example a `dfbench` that rejects `--lockstep-in`). So
+        # first (for example a `benchmark_runner` that rejects `--lockstep-in`). So
         # open both without blocking, and poll for the first byte.
         reader = os.open(self.from_proc_path, os.O_RDONLY | os.O_NONBLOCK)
         self.reader = os.fdopen(reader, "r")
