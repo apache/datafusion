@@ -651,8 +651,7 @@ async fn first_value_dictionary_uint16_many_groups() -> Result<()> {
     let ids = Int32Array::from_iter_values(0..N as i32);
     let groups = Int32Array::from_iter_values((0..N as i32).map(|i| i % 40_000));
     let dict_values = StringArray::from(vec!["a", "b", "c"]);
-    let dict_keys =
-        UInt16Array::from_iter_values((0..N).map(|i| (i % 3) as u16));
+    let dict_keys = UInt16Array::from_iter_values((0..N).map(|i| (i % 3) as u16));
     let dict = DictionaryArray::<UInt16Type>::try_new(dict_keys, Arc::new(dict_values))?;
 
     let schema = Arc::new(Schema::new(vec![

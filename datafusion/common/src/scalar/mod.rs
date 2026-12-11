@@ -3344,17 +3344,16 @@ impl ScalarValue {
                 // when only a few distinct values are present (#16550).
                 let dict_type =
                     DataType::Dictionary(key_type.clone(), value_type.clone());
-                match cast_with_options(&values, &dict_type, &DEFAULT_CAST_OPTIONS)
-                {
+                match cast_with_options(&values, &dict_type, &DEFAULT_CAST_OPTIONS) {
                     Ok(array) => array,
                     Err(e) => {
                         // Fall back for value types Arrow cannot pack into a
                         // dictionary (most nested types). Propagate other
                         // cast failures (e.g. too many distinct values for
                         // the key type).
-                        let unsupported = e.to_string().contains(
-                            "Unsupported output type for dictionary packing",
-                        );
+                        let unsupported = e
+                            .to_string()
+                            .contains("Unsupported output type for dictionary packing");
                         if !unsupported {
                             return Err(e.into());
                         }
@@ -3364,19 +3363,12 @@ impl ScalarValue {
                             DataType::Int32 => dict_from_values::<Int32Type>(values)?,
                             DataType::Int64 => dict_from_values::<Int64Type>(values)?,
                             DataType::UInt8 => dict_from_values::<UInt8Type>(values)?,
-                            DataType::UInt16 => {
-                                dict_from_values::<UInt16Type>(values)?
+                            DataType::UInt16 => dict_from_values::<UInt16Type>(values)?,
+                            DataType::UInt32 => dict_from_values::<UInt32Type>(values)?,
+                            DataType::UInt64 => dict_from_values::<UInt64Type>(values)?,
+                            _ => {
+                                unreachable!("Invalid dictionary keys type: {}", key_type)
                             }
-                            DataType::UInt32 => {
-                                dict_from_values::<UInt32Type>(values)?
-                            }
-                            DataType::UInt64 => {
-                                dict_from_values::<UInt64Type>(values)?
-                            }
-                            _ => unreachable!(
-                                "Invalid dictionary keys type: {}",
-                                key_type
-                            ),
                         }
                     }
                 }
