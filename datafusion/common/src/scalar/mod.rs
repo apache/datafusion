@@ -1128,12 +1128,10 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
     value: &ScalarValue,
     size: usize,
 ) -> Result<ArrayRef> {
-    // Values array is one element long, except a null union with no fields:
-    // a slot needs a type id and there is none, so `to_array_of_size(1)`
-    // panics in `new_null_array`. An all-null dictionary is null keys over
-    // an empty values array (a length-0 union is valid).
+    // A union with no fields has no array longer than 0. The keys of a null
+    // scalar are all null, so they can sit over an empty values array.
     let values_array = match value {
-        ScalarValue::Union(None, fields, mode) if fields.is_empty() => {
+        ScalarValue::Union(None, fields, _) if fields.is_empty() => {
             value.to_array_of_size(0)?
         }
         _ => value.to_array_of_size(1)?,
@@ -4066,17 +4064,12 @@ impl ScalarValue {
                     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
                     Arc::new(ar)
                 }
-                // A union slot needs a type id, so a null union with no
-                // fields cannot be built for `size > 0`. A zero-length union
-                // is valid and is the only array that represents this null.
-                None if fields.is_empty() => {
-                    if size == 0 {
-                        new_empty_array(&DataType::Union(fields.clone(), *mode))
-                    } else {
-                        return Err(DataFusionError::Plan(format!(
-                            "Cannot create an array of size {size} from a null union with no fields"
-                        )));
-                    }
+                // Every union slot needs a type id, and a union with no fields
+                // has none, so the only array of this type is the empty one.
+                None if fields.is_empty() && size > 0 => {
+                    return _exec_err!(
+                        "Cannot create an array of size {size} from a null union with no fields"
+                    );
                 }
                 None => new_null_array(&DataType::Union(fields.clone(), *mode), size),
             },
@@ -10718,10 +10711,6 @@ mod tests {
 
     #[test]
     fn null_dict_empty_union_to_array_of_size() {
-        // Repro for a null dictionary whose value type is a union with no
-        // fields: building a one-element values array panics, because a slot
-        // has no type id. The result must be null keys over an empty values
-        // array.
         let no_fields =
             UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap();
         let dict = DataType::Dictionary(
@@ -10740,15 +10729,13 @@ mod tests {
 
     #[test]
     fn null_empty_union_to_array_of_size() {
-        // The same null union with no fields, outside a dictionary: a
-        // zero-length array is valid, any larger size is an error rather than
-        // a panic in `new_null_array`.
         let no_fields =
             UnionFields::try_new(Vec::<i8>::new(), Vec::<Field>::new()).unwrap();
         let null = ScalarValue::Union(None, no_fields.clone(), UnionMode::Sparse);
         let array = null.to_array_of_size(0).unwrap();
         assert_eq!(array.len(), 0);
         let err = null.to_array_of_size(3).unwrap_err();
+        assert!(matches!(&err, DataFusionError::Execution(_)), "{err}");
         assert!(
             err.to_string().contains("null union with no fields"),
             "{err}"
