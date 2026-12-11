@@ -726,9 +726,8 @@ impl<'a> TypeCoercionRewriter<'a> {
 
     fn coerce_typed(&self, expr: Expr) -> Result<(Transformed<Expr>, DataType)> {
         let (coerced, dt) = self.coerce_expr_inner(expr, true)?;
-        let dt = match dt {
-            Some(dt) => dt,
-            None => coerced.data.get_type(self.schema)?,
+        let Some(dt) = dt else {
+            return internal_err!("coerce_expr_inner returned no type");
         };
         Ok((coerced, dt))
     }
@@ -764,6 +763,19 @@ impl<'a> TypeCoercionRewriter<'a> {
                 cast_to_with_type(filter.data, &dt, &DataType::Boolean).map(Box::new)
             })
             .transpose()
+    }
+
+    fn coerce_scalar_function(
+        &self,
+        ScalarFunction { func, args }: ScalarFunction,
+    ) -> Result<ScalarFunction> {
+        let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
+        let args = coerce_scalar_function_arguments_for_signature(
+            args,
+            self.schema,
+            func.as_ref(),
+        )?;
+        Ok(ScalarFunction::new_udf(func, args))
     }
 
     // Coerces `expr` bottom-up and returns its post-coercion `DataType` when
@@ -842,14 +854,12 @@ impl<'a> TypeCoercionRewriter<'a> {
                 let subquery = self.analyze_subquery(subquery)?;
                 let is_tuple =
                     in_subquery_tuple_values(&expr, &subquery.subquery)?.is_some();
-                // A tuple's elements are coerced pairwise below; the tuple's own type
-                // is not needed.
-                let (expr, expr_type) = self.coerce_expr_inner(*expr, !is_tuple)?;
-                match expr.data {
+                match *expr {
                     // Multi-column `(a, b) IN (SELECT x, y ...)`: the tuple is
                     // planned as a `struct` call whose arguments are compared
                     // pairwise with the subquery columns, so coerce each pair.
                     Expr::ScalarFunction(func) if is_tuple => {
+                        let func = self.coerce_scalar_function(func)?;
                         let (expr, subquery) = coerce_multi_column_in_subquery(
                             func,
                             subquery,
@@ -863,12 +873,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                         ))))
                     }
                     expr => {
-                        // `is_tuple` can still be true here for a `ScalarValue::Struct`
-                        // literal, in which case `expr_type` was not requested above.
-                        let expr_type = match expr_type {
-                            Some(dt) => dt,
-                            None => expr.get_type(self.schema)?,
-                        };
+                        let (expr, expr_type) = self.coerce_typed(expr)?;
                         let subquery_type =
                             subquery.subquery.schema().field(0).data_type();
                         let common_type = comparison_coercion_with_session_timezone(
@@ -880,7 +885,11 @@ impl<'a> TypeCoercionRewriter<'a> {
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
                         Ok(boolean(Expr::InSubquery(InSubquery::new(
-                            Box::new(cast_to_with_type(expr, &expr_type, &common_type)?),
+                            Box::new(cast_to_with_type(
+                                expr.data,
+                                &expr_type,
+                                &common_type,
+                            )?),
                             cast_subquery(subquery, &common_type)?,
                             negated,
                         ))))
@@ -1003,7 +1012,9 @@ impl<'a> TypeCoercionRewriter<'a> {
                     case_insensitive,
                 ))))
             }
-            Expr::BinaryExpr(_) => unreachable!(),
+            Expr::BinaryExpr(_) => {
+                internal_err!("BinaryExpr is coerced in coerce_expr_inner")
+            }
             Expr::Between(Between {
                 expr,
                 negated,
@@ -1093,16 +1104,8 @@ impl<'a> TypeCoercionRewriter<'a> {
                     need_type.then_some(result_type),
                 ))
             }
-            Expr::ScalarFunction(ScalarFunction { func, args }) => {
-                let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
-                let new_expr = coerce_scalar_function_arguments_for_signature(
-                    args,
-                    self.schema,
-                    func.as_ref(),
-                )?;
-                typed(Expr::ScalarFunction(ScalarFunction::new_udf(
-                    func, new_expr,
-                )))
+            Expr::ScalarFunction(func) => {
+                typed(Expr::ScalarFunction(self.coerce_scalar_function(func)?))
             }
             Expr::AggregateFunction(expr::AggregateFunction {
                 func,
