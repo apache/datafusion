@@ -23,6 +23,13 @@
 # It is being rolled out incrementally across all workflows.
 # Track progress at https://github.com/apache/datafusion/issues/24487.
 #
+# ## Run the workflow locally
+#
+# cargo xtask ci workflow rust
+#
+# Runs this CI workflow locally. Steps with missing prerequisites are skipped.
+# It is not yet a 1:1 match with CI; see the tracking issue above for progress.
+#
 # # Pushes to `main`
 #
 # Commits reach upstream `main` through the merge queue, which runs this
@@ -44,6 +51,15 @@
 # `if:` that skips them. The merge queue runs every job on the merged result,
 # so it stays the gate. PRs from branches in this repository, and fork PRs to
 # release branches, which have no merge queue, run every job here, as before.
+#
+# # Development notes
+#
+# When adding new test steps:
+# - Define new CI commands in `xtask/src/ci_steps.rs` and invoke them here
+#   with `cargo xtask ci step ...`.
+# - Keep `WORKFLOWS` in `xtask/src/ci_workflows.rs` in sync with job and step
+#   changes so local command can reproduce this workflow with:
+#   `cargo xtask ci workflow rust`
 #
 name: Rust
 
