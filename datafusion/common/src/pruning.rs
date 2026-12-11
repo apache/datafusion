@@ -47,7 +47,7 @@ use crate::{ColumnStatistics, ScalarValue};
 /// ```
 ///
 /// [`PruningPredicate`]: https://docs.rs/datafusion/latest/datafusion/physical_optimizer/pruning/struct.PruningPredicate.html
-pub trait PruningStatistics {
+pub trait PruningStatistics<K = Column> {
     /// Return the minimum values for the named column, if known.
     ///
     /// If the minimum value for a particular container is not known, the
@@ -62,7 +62,7 @@ pub trait PruningStatistics {
     /// the ordering or bound guarantees of arbitrary statistics sources.
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn min_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn min_values(&self, column: &K) -> Option<ArrayRef>;
 
     /// Return the maximum values for the named column, if known.
     ///
@@ -73,7 +73,7 @@ pub trait PruningStatistics {
     /// [`Self::min_values`].
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn max_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn max_values(&self, column: &K) -> Option<ArrayRef>;
 
     /// Return the number of containers (e.g. Row Groups) being pruned with
     /// these statistics.
@@ -91,7 +91,7 @@ pub trait PruningStatistics {
     /// Note: the returned array must contain [`Self::num_containers`] rows
     ///
     /// [`UInt64Array`]: arrow::array::UInt64Array
-    fn null_counts(&self, column: &Column) -> Option<ArrayRef>;
+    fn null_counts(&self, column: &K) -> Option<ArrayRef>;
 
     /// Return the number of rows in each container as an [`UInt64Array`].
     ///
@@ -123,7 +123,7 @@ pub trait PruningStatistics {
     /// Note: the returned array must contain [`Self::num_containers`] rows
     fn contained(
         &self,
-        column: &Column,
+        column: &K,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray>;
 }
