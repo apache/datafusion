@@ -1450,3 +1450,22 @@ SELECT CAST(NULL AS SMALLINT) AS x WHERE false
 UNION ALL
 SELECT CAST(NULL AS BIGINT) AS x WHERE false;
 ----
+
+# UNION where subquery decorrelation changes left branch nullability (LeftMark join)
+# Regression test for https://github.com/apache/datafusion/issues/28242
+statement ok
+CREATE TABLE test_union_exists_nullability (f1 INT);
+
+statement ok
+INSERT INTO test_union_exists_nullability VALUES (1), (2), (3), (NULL);
+
+query B
+(SELECT ((2 IS DISTINCT FROM COALESCE(CAST(-2147483648 AS INT), CAST(NULL AS INT)))
+         AND EXISTS (SELECT 1 AS one, RANK() OVER (PARTITION BY q1_r0.f1) AS w_c1 FROM test_union_exists_nullability AS q1_r0)) AS yes)
+UNION
+(SELECT TRUE AS yes FROM test_union_exists_nullability AS q0_r0 OFFSET 1);
+----
+true
+
+statement ok
+DROP TABLE test_union_exists_nullability;
