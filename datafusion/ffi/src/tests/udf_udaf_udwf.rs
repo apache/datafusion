@@ -176,6 +176,17 @@ impl ScalarUDFImpl for PlacementUDF {
             ),
         }
     }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        // Unlike the default which always folds, fold only a single small
+        // non-null literal or an ascending pair, so the test catches
+        // dropped, reordered, or truncated arguments.
+        match args {
+            [ScalarValue::Int64(Some(v))] => *v < 100,
+            [ScalarValue::Int64(Some(a)), ScalarValue::Int64(Some(b))] => a < b,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) extern "C" fn create_placement_func() -> FFI_ScalarUDF {
