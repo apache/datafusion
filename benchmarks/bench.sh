@@ -31,6 +31,9 @@ DATAFUSION_DIR=${DATAFUSION_DIR:-$SCRIPT_DIR/..}
 DATA_DIR=${DATA_DIR:-$SCRIPT_DIR/data}
 CARGO_COMMAND=${CARGO_COMMAND:-"cargo run --release"}
 SQL_CARGO_COMMAND=${SQL_CARGO_COMMAND:-"cargo bench --bench sql"}
+# Derived from SQL_CARGO_COMMAND so that Criterion options in it (for example
+# `-- --save-baseline main`) also apply to the cancellation benchmark.
+CANCELLATION_CARGO_COMMAND=${CANCELLATION_CARGO_COMMAND:-"${SQL_CARGO_COMMAND/--bench sql/--bench cancellation}"}
 SIMULATE_LATENCY=${SIMULATE_LATENCY:-false}
 
 # Build latency arg based on SIMULATE_LATENCY setting
@@ -85,7 +88,7 @@ sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries o
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
 topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
 push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
-external_aggr:          External aggregation benchmark on TPC-H dataset (SF=1)
+external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
@@ -383,8 +386,7 @@ main() {
                     data_h2o_join "BIG" "PARQUET"
                     ;;
                 external_aggr)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
+                    echo "external_aggr: no external data to generate"
                     ;;
                 sort_pushdown|sort_pushdown_sorted)
                     data_sort_pushdown
@@ -937,26 +939,16 @@ data_wide_schema() {
 }
 
 # Runs the wide_schema benchmark. Each query has a `subgroup`
-# directive that picks up BENCH_SUBGROUP, so we invoke the framework
-# twice — once with subgroup=wide (the actual workload) and once with
-# subgroup=narrow (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
+# directive that picks up the subgroup, so we run the suite twice: once
+# with subgroup=wide (the actual workload) and once with subgroup=narrow
+# (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
 # hardcode `subgroup wide`, so they're skipped on the narrow pass.
 run_wide_schema() {
     echo "Running wide_schema benchmark (wide subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=wide \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_wide)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_wide wide_schema --subgroup wide --path "${DATA_DIR}"
 
     echo "Running wide_schema benchmark (narrow baseline subgroup)..."
-    debug_run env BENCH_NAME=wide_schema BENCH_SUBGROUP=narrow \
-      BENCH_RESULTS_FILE="$(sql_results_file wide_schema_narrow)" \
-      DATA_DIR="${DATA_DIR}" \
-      SIMULATE_LATENCY="${SIMULATE_LATENCY}" \
-      ${QUERY:+BENCH_QUERY="${QUERY}"}  \
-      bash -c "$SQL_CARGO_COMMAND"
+    run_benchmark_runner wide_schema_narrow wide_schema --subgroup narrow --path "${DATA_DIR}"
 }
 
 # Runs the push_down_topk benchmark (ORDER BY ... LIMIT over outer joins).
@@ -1106,12 +1098,11 @@ run_compile_profile() {
     debug_run "${cmd[@]}"
 }
 
-# Runs the cancellation benchmark
+# Runs the cancellation benchmark with Criterion. Criterion keeps the results
+# under target/criterion.
 run_cancellation() {
-    RESULTS_FILE="${RESULTS_DIR}/cancellation.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running cancellation benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- cancellation --iterations 5 --path "${DATA_DIR}/cancellation" -o "${RESULTS_FILE}" ${LATENCY_ARG}
+    debug_run env DATA_DIR="${DATA_DIR}" bash -c "$CANCELLATION_CARGO_COMMAND"
 }
 
 
@@ -1388,18 +1379,8 @@ run_h2o_window_sorted() {
 
 # Runs the external aggregation benchmark
 run_external_aggr() {
-    # Use TPC-H SF1 dataset
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/external_aggr.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running external aggregation benchmark..."
-
-    # Only parquet is supported.
-    # Since per-operator memory limit is calculated as (total-memory-limit /
-    # number-of-partitions), and by default `--partitions` is set to number of
-    # CPU cores, we set a constant number of partitions to prevent this
-    # benchmark to fail on some machines.
-    debug_run $CARGO_COMMAND --bin external_aggr -- benchmark --partitions 4 --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner external_aggr external_aggr
 }
 
 # Runs the sort pushdown benchmark (without WITH ORDER)
@@ -1442,18 +1423,14 @@ data_sort_pushdown() {
 }
 
 run_sort_pushdown() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown.json"
     echo "Running sort pushdown benchmark (no WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown sort_pushdown --subgroup baseline --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with WITH ORDER (enables sort elimination)
 run_sort_pushdown_sorted() {
-    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_sorted.json"
     echo "Running sort pushdown benchmark (with WITH ORDER)..."
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${SORT_PUSHDOWN_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_sorted sort_pushdown --subgroup sorted --path "${DATA_DIR}"
 }
 
 # Generates data for sort pushdown Inexact benchmark.
@@ -1609,36 +1586,27 @@ for file_id in range(n_files):
 }
 
 # Runs the sort pushdown Inexact benchmark (tests RG reorder by statistics).
-# Enables pushdown_filters so TopK's dynamic filter is pushed to the parquet
-# reader for late materialization (only needed for Inexact path).
+# The suite's inexact load file enables pushdown_filters, so TopK's dynamic
+# filter is pushed to the Parquet reader for late materialization.
 run_sort_pushdown_inexact() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, --sorted DESC)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact sort_pushdown --subgroup inexact --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown Inexact benchmark WITHOUT declared ordering.
 # Tests the Unsupported path in try_pushdown_sort where RG reorder by
 # statistics can still help TopK queries without any file ordering guarantee.
 run_sort_pushdown_inexact_unsorted() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_unsorted.json"
     echo "Running sort pushdown Inexact benchmark (no WITH ORDER, Unsupported path)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_unsorted" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_unsorted sort_pushdown --subgroup inexact_unsorted --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown benchmark with multi-file scrambled RG order.
 # Simulates streaming data with network delays — multiple files, each with
 # scrambled RGs. Tests both RG-level reorder and TopK stats initialization.
 run_sort_pushdown_inexact_overlap() {
-    OVERLAP_DIR="${DATA_DIR}/sort_pushdown_inexact_overlap"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact_overlap.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, streaming data pattern)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${OVERLAP_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact_overlap" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact_overlap sort_pushdown --subgroup inexact_overlap --path "${DATA_DIR}"
 }
 
 # Runs the sort integration benchmark
@@ -1729,10 +1697,8 @@ run_smj() {
 
 # Runs the dict benchmark
 run_dict() {
-    RESULTS_FILE="${RESULTS_DIR}/dict.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running dict benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- dict --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner dict dict
 }
 
 # Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.

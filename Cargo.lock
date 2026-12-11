@@ -2576,6 +2576,7 @@ name = "datafusion-physical-plan"
 version = "57.0.0-dev"
 dependencies = [
  "arrow",
+ "arrow-buffer",
  "arrow-data",
  "arrow-ipc",
  "arrow-ord",
@@ -2690,6 +2691,7 @@ dependencies = [
  "datafusion-datasource",
  "datafusion-expr",
  "datafusion-expr-common",
+ "datafusion-functions",
  "datafusion-functions-nested",
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
