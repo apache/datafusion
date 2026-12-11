@@ -620,13 +620,18 @@ returns the trait object to downcast.</p>
 <section id="pruningpredicate-has-a-statistics-key-type">
 <h3><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type<a class="headerlink" href="#pruningpredicate-has-a-statistics-key-type" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code>, <code class="docutils literal notranslate"><span class="pre">RequiredColumns</span></code> and <code class="docutils literal notranslate"><span class="pre">PruningPredicateBuilder</span></code> have a new
-type parameter with a default, and the new trait <code class="docutils literal notranslate"><span class="pre">PruningStatisticsSource</span></code> has
-methods with the same names as <code class="docutils literal notranslate"><span class="pre">PruningStatistics</span></code>
+type parameter with a default
 (<a class="reference external" href="https://github.com/apache/datafusion/pull/27736">#27736</a>). Most code compiles
 without changes.</p>
-<p>Code that imports both traits must name the trait in a call:</p>
-<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-let min = statistics.min_values(&amp;column);</span>
-<span class="gi">+let min = PruningStatistics::min_values(&amp;statistics, &amp;column);</span>
+<p><code class="docutils literal notranslate"><span class="pre">PruningStatistics</span></code> has a new type parameter <code class="docutils literal notranslate"><span class="pre">K</span></code> with the default <code class="docutils literal notranslate"><span class="pre">Column</span></code>. Its
+methods take <code class="docutils literal notranslate"><span class="pre">&amp;K</span></code> instead of <code class="docutils literal notranslate"><span class="pre">&amp;Column</span></code>. Existing implementations of
+<code class="docutils literal notranslate"><span class="pre">PruningStatistics</span></code>, bounds such as <code class="docutils literal notranslate"><span class="pre">T:</span> <span class="pre">PruningStatistics</span></code>, and trait objects
+such as <code class="docutils literal notranslate"><span class="pre">dyn</span> <span class="pre">PruningStatistics</span></code> mean <code class="docutils literal notranslate"><span class="pre">PruningStatistics&lt;Column&gt;</span></code>, so they
+compile without changes.</p>
+<p>A type that implements <code class="docutils literal notranslate"><span class="pre">PruningStatistics</span></code> for more than one key must name the
+key when it calls <code class="docutils literal notranslate"><span class="pre">num_containers</span></code> or <code class="docutils literal notranslate"><span class="pre">row_counts</span></code>, because these methods take
+no key:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">rows</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PruningStatistics</span><span class="p">::</span><span class="o">&lt;</span><span class="n">Column</span><span class="o">&gt;</span><span class="p">::</span><span class="n">row_counts</span><span class="p">(</span><span class="o">&amp;</span><span class="n">statistics</span><span class="p">);</span>
 </pre></div>
 </div>
 <p>Code that lets the compiler infer the type of a <code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> or a

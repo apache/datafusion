@@ -173,16 +173,22 @@ returns the trait object to downcast.
 ### `PruningPredicate` has a statistics key type
 
 `PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
-type parameter with a default, and the new trait `PruningStatisticsSource` has
-methods with the same names as `PruningStatistics`
+type parameter with a default
 ([#27736](https://github.com/apache/datafusion/pull/27736)). Most code compiles
 without changes.
 
-Code that imports both traits must name the trait in a call:
+`PruningStatistics` has a new type parameter `K` with the default `Column`. Its
+methods take `&K` instead of `&Column`. Existing implementations of
+`PruningStatistics`, bounds such as `T: PruningStatistics`, and trait objects
+such as `dyn PruningStatistics` mean `PruningStatistics<Column>`, so they
+compile without changes.
 
-```diff
--let min = statistics.min_values(&column);
-+let min = PruningStatistics::min_values(&statistics, &column);
+A type that implements `PruningStatistics` for more than one key must name the
+key when it calls `num_containers` or `row_counts`, because these methods take
+no key:
+
+```rust,ignore
+let rows = PruningStatistics::<Column>::row_counts(&statistics);
 ```
 
 Code that lets the compiler infer the type of a `PruningPredicate` or a
