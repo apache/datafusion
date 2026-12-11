@@ -911,6 +911,34 @@ impl ListingTable {
             }
         }
 
+        // Prefer the compressed name, as `COPY TO` writes. Tables built with
+        // `ListingOptions::new` or `CsvReadOptions`, or with a location glob
+        // like `*.csv`, only list the plain name, which inserts have always
+        // used.
+        let format = &self.options().format;
+        let plain_ext = format.get_ext();
+        let file_extension = match format
+            .compression_type()
+            .and_then(|c| format.get_ext_with_compression(&c).ok())
+        {
+            Some(compressed_ext) => {
+                let filter = self.options().file_extension.as_str();
+                let table_path = &self.table_paths()[0];
+                let listed = |ext: &str| {
+                    let name = format!("file.{ext}");
+                    name.ends_with(filter)
+                        && table_path
+                            .contains(&table_path.prefix().clone().join(name), true)
+                };
+                if !listed(&compressed_ext) && listed(&plain_ext) {
+                    plain_ext
+                } else {
+                    compressed_ext
+                }
+            }
+            None => plain_ext,
+        };
+
         // Sink related option, apart from format
         let config = FileSinkConfig {
             original_url: String::default(),
@@ -921,7 +949,7 @@ impl ListingTable {
             table_partition_cols: self.options.table_partition_cols.clone(),
             insert_op,
             keep_partition_by_columns,
-            file_extension: self.options().format.get_ext(),
+            file_extension,
             file_output_mode: FileOutputMode::Automatic,
         };
 

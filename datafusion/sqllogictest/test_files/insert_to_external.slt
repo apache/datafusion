@@ -681,6 +681,80 @@ CREATE EXTERNAL TABLE test_column_defaults(
 ) STORED AS parquet
 LOCATION 'test_files/scratch/insert_to_external/external_parquet_table_q7/';
 
+# Inserting into a compressed table names the new files with the compression
+# extension, so a table on a directory that lists `*.csv.gz` sees them.
+query I
+COPY (values (1), (2)) TO 'test_files/scratch/insert_to_external/compressed_csv/'
+STORED AS CSV OPTIONS ('format.compression' 'gzip', 'format.has_header' 'true');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE compressed_csv STORED AS CSV
+LOCATION 'test_files/scratch/insert_to_external/compressed_csv/'
+OPTIONS ('format.compression' 'gzip', 'format.has_header' 'true');
+
+query I
+INSERT INTO compressed_csv VALUES (3);
+----
+1
+
+query I
+SELECT * FROM compressed_csv ORDER BY 1;
+----
+1
+2
+3
+
+statement ok
+drop table compressed_csv
+
+query I
+COPY (values (1), (2)) TO 'test_files/scratch/insert_to_external/compressed_json/'
+STORED AS JSON OPTIONS ('format.compression' 'zstd');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE compressed_json STORED AS JSON
+LOCATION 'test_files/scratch/insert_to_external/compressed_json/'
+OPTIONS ('format.compression' 'zstd');
+
+query I
+INSERT INTO compressed_json VALUES (3);
+----
+1
+
+query I
+SELECT * FROM compressed_json ORDER BY 1;
+----
+1
+2
+3
+
+statement ok
+drop table compressed_json
+
+# A location glob that only matches the plain name keeps that name
+statement ok
+CREATE EXTERNAL TABLE compressed_csv_glob(a int) STORED AS CSV
+LOCATION 'test_files/scratch/insert_to_external/compressed_csv_glob/*.csv'
+OPTIONS ('format.compression' 'gzip', 'format.has_header' 'true');
+
+query I
+INSERT INTO compressed_csv_glob VALUES (1), (2);
+----
+2
+
+query I
+SELECT * FROM compressed_csv_glob ORDER BY 1;
+----
+1
+2
+
+statement ok
+drop table compressed_csv_glob
+
 # Config reset
 
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
