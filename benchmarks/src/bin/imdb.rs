@@ -27,15 +27,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ImdbOpt {
-    #[command(subcommand)]
-    Benchmark(BenchmarkSubCommandOpt),
     Convert(imdb::ConvertOpt),
-}
-
-#[derive(Debug, Subcommand)]
-enum BenchmarkSubCommandOpt {
-    #[command(name = "datafusion")]
-    DataFusionBenchmark(Box<imdb::RunOpt>),
 }
 
 #[tokio::main]
@@ -43,9 +35,6 @@ pub async fn main() -> Result<()> {
     datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     match Cli::parse().command {
-        ImdbOpt::Benchmark(BenchmarkSubCommandOpt::DataFusionBenchmark(opt)) => {
-            Box::pin(opt.run()).await
-        }
         ImdbOpt::Convert(opt) => opt.run().await,
     }
 }
