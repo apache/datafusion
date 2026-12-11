@@ -2568,6 +2568,10 @@ pub struct MaterializedCteNode {
     pub continuation: ::core::option::Option<
         ::prost::alloc::boxed::Box<LogicalPlanNode>,
     >,
+    /// True when the user did not write `AS MATERIALIZED`, so the optimizer may
+    /// inline the CTE.
+    #[prost(bool, tag = "5")]
+    pub automatic: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MaterializedCteScanNode {

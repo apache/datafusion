@@ -1697,6 +1697,9 @@ message MaterializedCteNode {
   string name = 2;
   LogicalPlanNode cte = 3;
   LogicalPlanNode continuation = 4;
+  // True when the user did not write `AS MATERIALIZED`, so the optimizer may
+  // inline the CTE.
+  bool automatic = 5;
 }
 
 message MaterializedCteScanNode {

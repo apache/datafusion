@@ -1435,7 +1435,11 @@ impl AsLogicalPlan for LogicalPlanNode {
                     Arc::new(body),
                     Arc::new(continuation),
                 )
-                .map(|cte| LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)))
+                .map(|cte| {
+                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+                        cte.with_automatic(cte_node.automatic),
+                    ))
+                })
             }
             LogicalPlanType::MaterializedCteScan(scan) => {
                 let schema: DFSchema = convert_required!(scan.schema)?;
@@ -2541,6 +2545,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                             name: cte.name().to_string(),
                             cte: Some(Box::new(body)),
                             continuation: Some(Box::new(continuation)),
+                            automatic: cte.is_automatic(),
                         },
                     ))),
                 })
