@@ -1551,6 +1551,10 @@ message AggregateExecNode {
   PhysicalExprNode dynamic_filter = 13;
   // Output schema preserved by physical optimizer rewrites.
   datafusion_common.Schema schema = 14;
+  // Number of entries in `groups` (one per grouping set). Needed because
+  // `groups` is empty when there are no group expressions, as in
+  // `GROUPING SETS (())`.
+  uint32 num_groups = 15;
 }
 
 message GlobalLimitExecNode {

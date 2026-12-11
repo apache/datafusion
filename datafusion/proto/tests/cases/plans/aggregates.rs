@@ -4,10 +4,11 @@
 
 //! `AggregateExec`.
 
-use super::{roundtrip_test, roundtrip_test_with_context};
+use super::{roundtrip_test, roundtrip_test_and_return, roundtrip_test_with_context};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::kernels::sort::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::logical_expr::Volatility;
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
@@ -16,6 +17,7 @@ use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
+use datafusion::physical_plan::collect;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::expressions::{PhysicalSortExpr, col, lit};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -35,6 +37,7 @@ use datafusion_functions_aggregate::min_max::min_udaf;
 use datafusion_functions_aggregate::nth_value::nth_value_udaf;
 use datafusion_functions_aggregate::string_agg::string_agg_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
+use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
 use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
 use datafusion_proto::protobuf;
 use datafusion_proto::protobuf::PhysicalPlanNode;
@@ -349,4 +352,43 @@ fn roundtrip_aggregate_udaf() -> Result<()> {
         )?),
         &ctx,
     )
+}
+
+/// `GROUPING SETS (())` has one grouping set and no group expressions, so the
+/// flattened `groups` on the wire is empty and the set count must survive on its
+/// own. Losing it made the decoded aggregate return no rows.
+#[tokio::test]
+async fn roundtrip_aggregate_empty_grouping_sets() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t AS VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+
+    for (sql, expected_rows) in [
+        ("SELECT count(*) FROM t", 1),
+        ("SELECT count(*) FROM t GROUP BY GROUPING SETS (())", 1),
+        ("SELECT count(*) FROM t GROUP BY GROUPING SETS ((), ())", 2),
+        (
+            "SELECT count(*) FROM t WHERE column1 > 5 GROUP BY GROUPING SETS (())",
+            1,
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let codec = DefaultPhysicalExtensionCodec {};
+        let proto_converter = DefaultPhysicalProtoConverter {};
+        let decoded =
+            roundtrip_test_and_return(Arc::clone(&plan), &ctx, &codec, &proto_converter)?;
+
+        let expected = collect(plan, ctx.task_ctx()).await?;
+        let actual = collect(decoded, ctx.task_ctx()).await?;
+        let num_rows: usize = actual.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(num_rows, expected_rows, "{sql}");
+        assert_eq!(
+            pretty_format_batches(&expected)?.to_string(),
+            pretty_format_batches(&actual)?.to_string(),
+            "{sql}"
+        );
+    }
+    Ok(())
 }
