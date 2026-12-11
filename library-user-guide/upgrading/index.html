@@ -935,6 +935,25 @@ the decoding session’s <code class="docutils literal notranslate"><span class=
 for a custom expression, plan and file source that serialize, with one
 function that registers all of their decoders.</p>
 </section>
+<section id="typecoercionrewriter-no-longer-implements-treenoderewriter">
+<h3><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code><a class="headerlink" href="#typecoercionrewriter-no-longer-implements-treenoderewriter" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> now coerces expressions via direct recursion to avoid
+repeated subtree walks (<a class="reference external" href="https://github.com/apache/datafusion/pull/28114">#28114</a>), so it no longer implements
+<code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code>. Call <code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter::coerce_expr</span></code> instead of
+<code class="docutils literal notranslate"><span class="pre">TreeNode::rewrite</span></code> or <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter::f_up</span></code>:</p>
+<!-- Not run as a doctest: the "Before" code uses the removed TreeNodeRewriter impl -->
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">coerced</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">expr</span><span class="p">.</span><span class="n">rewrite</span><span class="p">(</span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="n">TypeCoercionRewriter</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="o">&amp;</span><span class="n">schema</span><span class="p">))</span><span class="o">?</span><span class="p">.</span><span class="n">data</span><span class="p">;</span>
+</pre></div>
+</div>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// After</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">coerced</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">TypeCoercionRewriter</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="o">&amp;</span><span class="n">schema</span><span class="p">).</span><span class="n">coerce_expr</span><span class="p">(</span><span class="n">expr</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</pre></div>
+</div>
+<p>Note that <code class="docutils literal notranslate"><span class="pre">coerce_expr</span></code> always coerces the entire expression subtree, whereas
+direct <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter::f_up</span></code> calls previously coerced only the outermost
+node.</p>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1026,6 +1045,7 @@ function that registers all of their decoders.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data"><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#typecoercionrewriter-no-longer-implements-treenoderewriter"><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
