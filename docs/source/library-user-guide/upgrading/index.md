@@ -16,120 +16,100 @@ to the main branch and are awaiting release in this version.
 
 ### Removed temporary aggregation migration flag
 
-The `datafusion.execution.enable_migration_aggregate` flag provided a temporary
-fallback during the aggregation refactor: setting it to `false` selected the old
-implementation if users encountered a bug in the new one. As previously documented,
-the flag and old implementation have now been removed after the 56.0.0 release.
-See [tracking issue #25902](https://github.com/apache/datafusion/issues/25902) for
-background.
+The `datafusion.execution.enable_migration_aggregate` flag and the old
+aggregation implementation it selected have been removed ([#27743]). Remove
+any explicit setting of the flag, including the
+`ExecutionOptions::enable_migration_aggregate` Rust field. No replacement is
+needed: the new implementation was already the default.
 
-Remove any explicit setting of this flag from your configuration, including any
-use of the `ExecutionOptions::enable_migration_aggregate` Rust field. No replacement
-is needed. The new implementation was already enabled by default, so default query
-behavior is unchanged.
+```sql
+-- Remove statements like this one
+SET datafusion.execution.enable_migration_aggregate = false;
+```
+
+[#27743]: https://github.com/apache/datafusion/pull/27743
 
 ### `ParquetSink`s created by `ParquetFormat` no longer retain written file metadata
 
-`ParquetSink` keeps the `ParquetMetaData` of every file it writes so that it can
-be read back with `ParquetSink::written()`. That is unchanged for sinks you
-construct yourself. Retention can now be turned off with
-`ParquetSink::with_retain_written_metadata(false)`, and the sinks that
-`ParquetFormat::create_writer_physical_plan` builds for `COPY` and `INSERT` do
-so: nothing on that path reads the metadata, and keeping it made the memory of a
-statement grow with the number of files written (see [#27026]). If you relied on
-downcasting the sink of such a plan to call `written()`, construct the
-`ParquetSink` yourself instead.
+`COPY` and `INSERT` no longer keep the `ParquetMetaData` of the files they
+write, so that memory does not grow with the number of files written
+([#27027]). If you downcast the sink of such a plan to call `written()`,
+construct the `ParquetSink` yourself instead and don't call
+`ParquetSink::with_retain_written_metadata(false)`.
 
-The retention setting is not part of the protobuf encoding of a `ParquetSink`.
-A sink decoded with `datafusion-proto`, for example on a remote executor of a
-distributed engine, is built with `ParquetSink::new` and retains metadata again,
-even if the sink that was encoded had turned it off.
-
-[#27026]: https://github.com/apache/datafusion/issues/27026
+[#27027]: https://github.com/apache/datafusion/pull/27027
 
 ### Range partitioning accepts equal split points
 
-`datafusion_common::validate_range_split_points` and the logical and physical
-`RangePartitioning` constructors now accept equal adjacent split points.
-Previously, split points had to be strictly ordered; they must now be
-non-decreasing according to the supplied sort options. Equal adjacent split
-points describe empty partitions. Keys equal to a repeated split point go to the
-partition after its last occurrence.
+`datafusion_common::validate_range_split_points` and `RangePartitioning`
+constructors now accept non-decreasing split points instead of requiring
+strictly ordered ones. Equal adjacent split points describe empty partitions
+([#27384]).
 
-Callers that relied on duplicate rejection must additionally reject adjacent
-points that compare equal under those sort options.
+If your code relied on these functions returning an error for duplicate split
+points, check for duplicates yourself before calling them.
 
-### New field `dictionary_read_max_distinct_values` added to `ParquetOptions`
-
-`ParquetOptions` gained `dictionary_read_max_distinct_values: Option<usize>`.
-`Some(cap)` enables dictionary inference and promotes eligible top-level string
-and binary columns only when every data page is dictionary encoded and
-the per-file sum of row-group cardinality upper bounds is at most `cap`. Missing
-NDVs use the non-null row count when available and otherwise use the row count.
-The cap takes precedence over `enable_rle_to_dictionary`. It does not demote a
-dictionary type declared by a file's embedded Arrow schema; a field that is
-dictionary in one file and plain in another is still merged as plain.
-
-Large row-group dictionaries can be slower because each output batch can retain
-the whole dictionary. Benchmark representative data before setting a high cap.
-
-Exhaustive Rust and generated protobuf `ParquetOptions` literals must add this
-field as `None` or use `..Default::default()`. The wire format is compatible.
+[#27384]: https://github.com/apache/datafusion/pull/27384
 
 ### Substrait consumers use explicit scope context
 
-Add a final `&SubstraitConsumerContext` argument to custom relation and expression
-callbacks on `SubstraitConsumer`. Forward it when calling conversion helpers or
-consuming child relations and expressions.
+Custom relation and expression callbacks on `SubstraitConsumer` take a final
+`&SubstraitConsumerContext` argument, which replaces the push and pop scope
+methods ([#26890]). Forward it when calling conversion helpers or consuming
+child relations and expressions:
 
-Remove implementations of `push_outer_schema`, `pop_outer_schema`,
-`get_outer_schema`, `push_lambda_parameters`, `pop_lambda_parameters`, and
-`lambda_variable`, and remove embedded `DefaultSubstraitLambdaConsumer` values.
-Use the context's `get_outer_schema` and `lambda_variable` methods to resolve
-outer references and lambda parameters. To enter a scope, derive a child with
-`context.with_outer_schema(...)` or `context.with_lambda_parameters(...)` and pass
-it to nested conversions. No pop operation is needed; the parent stays unchanged.
+```rust,ignore
+// Before
+async fn consume_filter(&self, rel: &FilterRel) -> Result<LogicalPlan> {
+    let input = self.consume_rel(rel.input.as_deref().unwrap()).await?;
+    // ...
+}
 
-`from_substrait_plan` and `from_substrait_plan_with_consumer` create the root
-context. For a new conversion started directly through a helper, pass
-`&SubstraitConsumerContext::default()`. Nested conversions must receive the current
-context.
+// After
+async fn consume_filter(
+    &self,
+    rel: &FilterRel,
+    context: &SubstraitConsumerContext,
+) -> Result<LogicalPlan> {
+    let input = self.consume_rel(rel.input.as_deref().unwrap(), context).await?;
+    // ...
+}
+```
 
-Custom scoped values can be stored with `context.with_extension(Arc::new(value))`
-and retrieved with `context.get_extension::<MyScope>()`. Pass the returned child
-context to nested conversions. Children inherit values; replacing a value leaves
-parents and siblings unchanged. The values themselves are shared through `Arc`.
+- Remove implementations of `push_outer_schema`, `pop_outer_schema`,
+  `get_outer_schema`, `push_lambda_parameters`, `pop_lambda_parameters`, and
+  `lambda_variable`, and remove embedded `DefaultSubstraitLambdaConsumer` values.
+- Resolve outer references and lambda parameters with the context's
+  `get_outer_schema` and `lambda_variable` methods.
+- To enter a scope, pass `context.with_outer_schema(...)` or
+  `context.with_lambda_parameters(...)` to nested conversions. No pop operation
+  is needed.
+- For a new conversion started directly through a helper, pass
+  `&SubstraitConsumerContext::default()`.
+- Store custom scoped values with `context.with_extension(Arc::new(value))` and
+  read them with `context.get_extension::<MyScope>()`.
 
-Update logical-plan snapshots if needed: generated lambda parameter names are
-local to lexical scopes, so sibling lambdas may reuse names.
+[#26890]: https://github.com/apache/datafusion/pull/26890
 
 ### NULL results of set-monotonic aggregate UDFs
 
 A UDAF that returns `SetMonotonicity::Increasing` or `Decreasing` must return a
-non-NULL result once it has seen a non-NULL input, and must not go back to NULL as
-more inputs are added. Window ordering inference relies on this; see `SetMonotonicity`.
+non-NULL result once it has seen a non-NULL input, and must not go back to NULL
+as more inputs are added, because window ordering inference now relies on this
+([#27439]). See [`SetMonotonicity`] for details.
 
 `AggregateFunctionExpr::get_result_ordering` now describes an ever-expanding
 frame with `NULLS FIRST`. `PlainAggregateWindowExpr::add_equal_orderings` is
-deprecated because it does not check the frame bounds or FILTER predicate;
-inspect the window execution plan's equivalence properties instead.
+deprecated; inspect the window execution plan's equivalence properties instead.
 
-### `GroupClusteringMode::Full` no longer implies sorted input
-
-`AggregateExec` can now select `GroupClusteringMode::Full` when the input's
-equivalence properties declare the complete `GROUP BY` tuple as grouped
-(contiguous within each partition), even if the input is not sorted.
-
-`Full` describes group contiguity only. Code that previously used
-`group_clustering_mode() == GroupClusteringMode::Full` to infer sorted input or
-output should use `properties().output_ordering()` on the input or aggregate
-plan, respectively.
+[#27439]: https://github.com/apache/datafusion/pull/27439
+[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
 
 ### `datafusion-spark` moved to its own repository
 
 The `datafusion-spark` crate is now developed and released in
-[apache/datafusion-spark](https://github.com/apache/datafusion-spark), starting
-with `57.0.0`. The crate name is unchanged.
+[apache/datafusion-spark], starting with `57.0.0` ([#27337]). The crate name is
+unchanged.
 
 `datafusion-cli` no longer has a `--spark` flag. The Spark SQL dialect is still
 available without the Spark function library:
@@ -138,37 +118,164 @@ available without the Spark function library:
 SET datafusion.sql_parser.dialect = 'spark';
 ```
 
-### `SparkOptions`, `MapKeyDedupPolicy`, and `ConfigOptions::spark` removed
-
-`SparkOptions` and `MapKeyDedupPolicy` have been removed from
-`datafusion_common::config`, along with the `ConfigOptions::spark` field and the
-built-in `datafusion.spark.map_key_dedup_policy` key. The
-[datafusion-spark](https://github.com/apache/datafusion-spark) extension now
-defines `SparkOptions` as a `ConfigExtension` with the prefix `spark`.
-
-`SessionStateBuilder::with_spark_features()` registers the extension. To
-register it manually, use
-`SessionConfig::with_option_extension(SparkOptions::default())`. Once
-registered, use the new key:
+`SparkOptions` and `MapKeyDedupPolicy` have also been removed from
+`datafusion_common::config`, along with the `ConfigOptions::spark` field and
+the `datafusion.spark.map_key_dedup_policy` key ([#27371]). Use the key defined
+by the [apache/datafusion-spark] extension instead:
 
 ```sql
 SET spark.map_key_dedup_policy = 'LAST_WIN';
 ```
 
-### `ParquetFileReaderFactory` adds `Any` as a supertrait
+[apache/datafusion-spark]: https://github.com/apache/datafusion-spark
+[#27337]: https://github.com/apache/datafusion/pull/27337
+[#27371]: https://github.com/apache/datafusion/pull/27371
 
-To enable downcasting of `dyn ParquetFileReaderFactory` to concrete factory
-types (via `is::<T>()` / `downcast_ref::<T>()`), the
-`ParquetFileReaderFactory` trait now has `Any` as a supertrait:
+### `PruningPredicate` has a statistics key type
 
-```diff
-- pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static
-+ pub trait ParquetFileReaderFactory: Any + Debug + Send + Sync
+`PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
+type parameter with a default
+([#27736](https://github.com/apache/datafusion/pull/27736)). Most code compiles
+without changes.
+
+`PruningStatistics` has a new type parameter `K` with the default `Column`. Its
+methods take `&K` instead of `&Column`. Existing implementations of
+`PruningStatistics`, bounds such as `T: PruningStatistics`, and trait objects
+such as `dyn PruningStatistics` mean `PruningStatistics<Column>`, so they
+compile without changes.
+
+A type that implements `PruningStatistics` for more than one key must name the
+key when it calls `num_containers` or `row_counts`, because these methods take
+no key:
+
+```rust,ignore
+let rows = PruningStatistics::<Column>::row_counts(&statistics);
 ```
 
-The trait already required `'static`, which `Any` implies, so existing
-implementations need no changes. `ParquetSource::parquet_file_reader_factory`
-returns the trait object to downcast.
+Code that lets the compiler infer the type of a `PruningPredicate` or a
+`RequiredColumns` from nothing else must name the type.
+
+The type parameter is the statistics key. It lets a statistics source prune
+on expressions that are not columns, such as the fields of a struct. See the
+[`datafusion-pruning` crate documentation] for an overview of statistics keys,
+resolvers and statistics sources.
+
+`LiteralGuarantee` has the same type parameter with the same default, and
+`PruningPredicate::literal_guarantees` returns guarantees with the key type of
+the predicate.
+
+[`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
+
+### `LiteralGuarantee` moved to `datafusion-pruning`
+
+`LiteralGuarantee` and `Guarantee` moved from
+`datafusion_physical_expr::utils` to the `datafusion-pruning` crate. The
+pruning crate is the only user of these types. There is no deprecated
+re-export, because `datafusion-physical-expr` cannot depend on
+`datafusion-pruning`.
+
+```diff
+-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
++use datafusion_pruning::{Guarantee, LiteralGuarantee};
+```
+
+In the `datafusion` crate, the types are at
+`datafusion::physical_optimizer::pruning`.
+
+The `column` field of `LiteralGuarantee` is renamed to `key`, because a
+guarantee can be about an expression that is not a column:
+
+```diff
+-let name = guarantee.column.name();
++let name = guarantee.key.name();
+```
+
+`LiteralGuarantee::analyze_with` is removed. It was hidden from the
+documentation and was not part of the public API. Use
+`LiteralGuarantee::analyze` for guarantees on columns, or
+`PruningPredicate::literal_guarantees` for guarantees on other expressions.
+
+### `PagePruningAccessPlanFilter::new` is replaced by a builder
+
+`PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
+prune with the statistics of struct fields
+([#27736](https://github.com/apache/datafusion/pull/27736)). Use
+`PagePruningAccessPlanFilterBuilder`, which also takes the Parquet schema of
+the file:
+
+```diff
+-let filter = PagePruningAccessPlanFilter::new(&predicate, schema);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
++let filter =
++    PagePruningAccessPlanFilterBuilder::new(&predicate, &schema, &parquet_schema)
++        .build();
+```
+
+Build one filter for each file. Before, one filter could prune every file of a
+scan, because it found each column by name in each file. A filter now holds
+leaf column indexes of the file that it was built for. If you use it with a
+file that has another column layout, the filter does not prune that file.
+
+### `RowGroupAccessPlanFilter::prune_by_statistics` takes a `ParquetPruningPredicate`
+
+`RowGroupAccessPlanFilter::prune_by_statistics` and
+`RowGroupAccessPlanFilter::prune_by_statistics_with_metadata` took a
+`PruningPredicate` and built a predicate for the file again on each call. A
+caller that prunes one row group at a time paid for that build on every call.
+
+Both methods now take a `ParquetPruningPredicate`, which you build one time for
+each file with `ParquetPruningPredicate::try_new`, and reuse for every call on
+that file. They no longer take the Arrow schema, because the predicate holds
+it. `try_new` returns `None` if the predicate can never prune:
+
+```diff
+-filter.prune_by_statistics_with_metadata(&arrow_schema, &metadata, &predicate, &metrics);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
++if let Some(predicate) =
++    ParquetPruningPredicate::try_new(expr, &arrow_schema, &parquet_schema, max_in_list_size)?
++{
++    filter.prune_by_statistics_with_metadata(&metadata, &predicate, &metrics);
++}
+```
+
+`prune_by_statistics` changes in the same way: remove the first argument (the
+Arrow schema). If you use the predicate with a file that has another column
+layout, the predicate does not prune that file.
+
+### `PagePruningAccessPlanFilter::prune_plan_with_page_index` no longer takes the Arrow schema
+
+The filter uses the Arrow schema that `PagePruningAccessPlanFilterBuilder::new`
+got:
+
+```diff
+-filter.prune_plan_with_page_index(plan, &arrow_schema, parquet_schema, &metadata, &metrics);
++filter.prune_plan_with_page_index(plan, parquet_schema, &metadata, &metrics);
+```
+
+### `FileMetadataCache` is keyed by object store and path
+
+`FileMetadataCache` is shared by all object stores of a `RuntimeEnv` but was
+keyed only by the file's path, so files with the same path in different stores
+could be served each other's metadata. Its key is now `FileMetadataCacheKey`, the
+store's `ObjectStoreUrl` together with the path:
+
+```diff
+- pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
++ pub type FileMetadataCache = dyn Cache<FileMetadataCacheKey, CachedFileMetadataEntry>;
+```
+
+The store's `ObjectStoreUrl` is now passed along with the cache:
+
+- `CachedParquetFileReaderFactory::new` takes it as a new second argument.
+- `DFParquetMetadata::with_file_metadata_cache` and
+  `ParquetFileReader::with_metadata_cache` take
+  `Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>`.
+- `ObjectStoreRegistry` has a new required method, `get_store_url`, the reverse
+  of `get_store`. A registry that wraps another should forward it. Returning
+  `None` is correct, but disables metadata caching where only the `ObjectStore`
+  is known, such as schema inference.
+- The `metadata_cache` table function in `datafusion-cli` has a new first
+  column, `object_store_url`.
 
 ### `COPY TO` ordering
 
@@ -177,7 +284,7 @@ aligns with the SQL specification ([#27393]). Add an explicit `ORDER BY` when
 output order matters. No extra sort runs if the input is already ordered that
 way.
 
-```txt
+```sql
 -- Before
 COPY (SELECT * FROM t) TO 'ordered.parquet';
 -- After
@@ -186,37 +293,59 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 
 [#27393]: https://github.com/apache/datafusion/pull/27393
 
+### `SET` parses runtime byte sizes exactly
+
+`SET datafusion.runtime.*` byte size settings, such as
+`datafusion.runtime.memory_limit`, use an exact integer parser ([#28186]).
+
+- `SET` accepts a plain byte count, such as `'1025'`.
+- `SET` rejects inputs that the old `f64` parser accepted: exponents such as
+  `'1e3K'`, a leading `+` such as `'+1K'`, `'NaNK'`, a fraction without a unit
+  such as `'1.5'`, and a `.` without a digit on each side such as `'1.K'` or
+  `'.5K'`. Write `'1000K'`, `'1K'` or `'0.5K'` instead.
+- A value that does not fit in the setting returns an error. Before, it
+  clamped to the largest value.
+
+The error message for an invalid value also changed. It now has the form
+`Invalid value '<value>' for '<setting>': invalid byte size: <reason>`.
+
+[#28186]: https://github.com/apache/datafusion/pull/28186
+
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
 `PARTITIONED BY` column names in `COPY TO` and `CREATE EXTERNAL TABLE` are now
-normalized the same way as other SQL identifiers. Unquoted names are lowercased
-when `datafusion.sql_parser.enable_ident_normalization` is enabled (the default),
-and quoted names keep their exact spelling without the quotes. Previously, a
-quoted name such as `"'p'"` kept its quotes, so it did not match the column `'p'`,
-and an unquoted name such as `P` was not lowercased. See
-[#9714](https://github.com/apache/datafusion/issues/9714) for details.
+normalized the same way as other SQL identifiers ([#27808]).
 
-Quote partition column names that contain uppercase letters, for example
-`PARTITIONED BY ("Year")` for a `Year=2024/` directory layout, or
-`COPY t TO ... PARTITIONED BY ("Year")` for a source column named `"Year"`.
+Quote partition column names that contain uppercase letters:
 
-The Rust fields `CopyToStatement::partitioned_by` and
-`CreateExternalTable::table_partition_cols` in `datafusion_sql::parser` changed
-from `Vec<String>` to `Vec<Ident>`. Use `Ident::new("p")` to build an unquoted
-name, or `Ident::with_quote('"', "P")` to build a quoted one.
+```sql
+-- Before
+CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY (Year) LOCATION 'data/';
+-- After
+CREATE EXTERNAL TABLE t STORED AS PARQUET PARTITIONED BY ("Year") LOCATION 'data/';
+```
+
+`CopyToStatement::partitioned_by` and
+`CreateExternalTable::table_partition_cols` in `datafusion_sql::parser` are now
+`Vec<Ident>`. Use `Ident::with_quote('"', name)` to keep a name's exact
+spelling.
+
+[#27808]: https://github.com/apache/datafusion/pull/27808
 
 ### Deprecated `Expr::Wildcard` has been removed
 
-`Expr::Wildcard` has been deprecated since version 46.0.0, and has been removed.
-For counting rows, use `count_all()` or `count_all_window()`.
+`Expr::Wildcard`, deprecated since version 46.0.0, has been removed, including
+from the Protobuf and Substrait serialization ([#27380]). For counting rows,
+use `count_all()` or `count_all_window()`.
 
-It has also been removed from the Protobuf and Substrait based serialization.
+[#27380]: https://github.com/apache/datafusion/pull/27380
 
 ### Statistics must have one `ColumnStatistics` per schema field
 
 Planning now fails with an error if an `ExecutionPlan` or `StatisticsProvider`
 reports a different number of `Statistics::column_statistics` than its schema
-has fields. Before, this could panic or return another column's values.
+has fields ([#25694]). Before, this could panic or return another column's
+values.
 
 Start from `Statistics::new_unknown`, or project a child's statistics with
 `Statistics::project` if the plan changes its columns:
@@ -235,207 +364,29 @@ let statistics = Statistics::new_unknown(&self.schema())
 # }
 ```
 
-### Materialized CTE scans have a projection
-
-`MaterializedCteScan` and `MaterializedCteScanExec` have a `projection`. It gives
-the indexes of the columns of the CTE body that the scan outputs. `None` means all
-the columns. `OptimizeProjections` uses it to remove from the body the columns
-that no scan reads.
-
-A custom optimizer rule that changes the schema of the body of a
-`MaterializedCte` must also change the `projection` of every scan of that CTE,
-because a scan reads the columns of the body by position. Use the methods of
-`MaterializedCte` below, which change the body and the scans together.
-
-The `schema` and `projection` fields of `MaterializedCteScan` are private, so
-that the two always match. Read them with `MaterializedCteScan::schema` and
-`MaterializedCteScan::projection`. Narrow a scan with
-`MaterializedCteScan::with_projection`. To build a physical scan with a
-projection, use `MaterializedCteScanExec::with_body_projection`. It returns an
-error if the projection does not have one index for each column of the scan
-schema.
-
-The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
-56.0.0, are private. Replace the 56.0.0 API as follows:
-
-| 56.0.0                                                                            | 57.0.0                                         |
-| --------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Read a field of `MaterializedCte`                                                 | `id()`, `name()`, `body()`, `continuation()`   |
-| Read a field of `MaterializedCteScan`                                             | `id()`, `name()`, `schema()`                   |
-| `MaterializedCteId::next`, `MaterializedCteScan::new`, `MaterializedCte::try_new` | `MaterializedCteBuilder::new`, `scan`, `build` |
-| `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
-
-`MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
-
-Build a node with
-`MaterializedCteBuilder`, which allocates the id that binds the scans to the
-node:
-
-```rust,ignore
-let builder = MaterializedCteBuilder::new("c", body);
-// One scan for each reference to the CTE.
-let continuation = LogicalPlan::from(builder.scan());
-let plan = LogicalPlan::from(builder.build(continuation)?);
-```
-
-Use these methods to change a node:
-
-| API                                   | What it does                                                                         |
-| ------------------------------------- | ------------------------------------------------------------------------------------ |
-| `MaterializedCte::map_continuation`   | Replaces the continuation with the result of a closure.                              |
-| `MaterializedCte::map_body`           | Replaces the body with the result of a closure. The scans do not change.             |
-| `MaterializedCte::coerce_inputs`      | Replaces the body, gives its new types to the scans, then replaces the continuation. |
-| `MaterializedCte::prune_body_columns` | Removes the body columns that no scan reads. The scans read the new positions.       |
-| `MaterializedCte::map_inputs_mut`     | Calls a closure that changes the body, then the continuation, in place.              |
-| `renumber_materialized_ctes`          | Gives each `MaterializedCte` in a plan, and its scans, a new id.                     |
-
-`map_continuation`, `map_body`, `coerce_inputs` and `prune_body_columns` check
-that the scans have the names and types of the columns that they read from the
-body. A new id does not change a schema.
-
-`map_inputs_mut`, `LogicalPlan::with_new_exprs` and `TreeNode::map_children`
-replace the inputs without this check. A bottom-up rule can change the body
-when it visits a child, and repair the scans when it visits the
-`MaterializedCte`. `LogicalPlan::check_invariants` checks the scans of every
-`MaterializedCte`. The optimizer runs it after each rule in debug builds and
-after all rules in release builds, so a rule that leaves the scans broken fails
-with an error.
-
-A rule that changes the body must keep the scans valid:
-
-| Change to the body                             | What the scans need                                                                                                                                            |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Removes columns that no scan reads             | Nothing if the removed columns come after every read column. Otherwise, remove them with `prune_body_columns`, which remaps the positions that the scans read. |
-| Reorders columns or removes a read column      | New positions. Rebuild the scans with `MaterializedCteBuilder`.                                                                                                |
-| Changes the type of a column that a scan reads | New schemas. Use `coerce_inputs`.                                                                                                                              |
-
-The closure of `coerce_inputs` runs on the body and then on the continuation.
-After the scans get new types, the closure must recompute the schemas of the
-continuation from its leaves, because the plans above a scan keep their old
-schemas until it does.
-
-### Null-aware sort-merge joins add a protobuf field
-
-`SortMergeJoinExec` now supports null-aware (`NOT IN`) semantics for
-uncorrelated, single-key `LeftAnti` joins without a join filter.
-The existing seven-argument `SortMergeJoinExec::try_new` continues
-to create a non-null-aware join. Enable null-aware semantics with
-`.with_null_aware(true)?`:
-
-```rust
-# use std::sync::Arc;
-# use datafusion::arrow::compute::SortOptions;
-# use datafusion::arrow::datatypes::{DataType, Field, Schema};
-# use datafusion::common::{JoinType, NullEquality};
-# use datafusion::error::Result;
-# use datafusion::physical_expr::expressions::Column;
-# use datafusion::physical_plan::ExecutionPlan;
-# use datafusion::physical_plan::empty::EmptyExec;
-# use datafusion::physical_plan::joins::SortMergeJoinExec;
-# use datafusion::physical_plan::joins::utils::JoinOn;
-# fn main() -> Result<()> {
-# let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
-# let left: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-# let right: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-# let on: JoinOn = vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))];
-let exec = SortMergeJoinExec::try_new(
-    left,
-    right,
-    on,
-    None,
-    JoinType::LeftAnti,
-    vec![SortOptions::new(false, true)], // ASC NULLS FIRST
-    NullEquality::NullEqualsNothing,
-)?
-.with_null_aware(true)?;
-# Ok(())
-# }
-```
-
-Both inputs must have a single partition when executed.
-
-The generated protobuf `SortMergeJoinExecNode` type has a new
-`null_aware` field. Exhaustive struct literals must initialize it;
-`false` preserves the previous behavior:
-
-<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
-
-```rust,ignore
-let node = SortMergeJoinExecNode {
-    left,
-    right,
-    on,
-    join_type,
-    filter,
-    sort_options,
-    null_equality,
-    projection,
-    null_aware: false,
-};
-```
-
-A binary protobuf payload without this field decodes with
-`null_aware = false`. A 56.x reader ignores the field and executes a plain
-anti join, which can return incorrect results for a null-aware plan. Upgrade
-all plan readers before sending plans with `null_aware = true`.
+[#25694]: https://github.com/apache/datafusion/pull/25694
 
 ### `aggregate_functional_dependencies` is deprecated
 
-`aggregate_functional_dependencies` is deprecated; use
-`aggregate_functional_dependencies_with_computed_inputs` instead. Its new
-`computed_input_indices: &[Option<Vec<usize>>]` parameter lists, for each GROUP
-BY expression, the input fields that a deterministic computed expression reads,
-or is `None` for a column reference or a volatile expression. A computed
-expression is determined by a key when every field it reads is, so the key
-stays a key of the aggregate output. The deprecated function treats every
-computed expression as not determined.
+Use `aggregate_functional_dependencies_with_computed_inputs` instead
+([#27113]). Its additional `computed_input_indices` argument lists, for each
+`GROUP BY` expression, the input fields that a computed expression reads.
 
-**Migration guide:**
-
-```rust
-# use datafusion::common::{
-#     DFSchema, aggregate_functional_dependencies,
-#     aggregate_functional_dependencies_with_computed_inputs,
-# };
-# let (input_schema, aggr_schema) = (&DFSchema::empty(), &DFSchema::empty());
-# let group_by_input_indices: Vec<Option<usize>> = vec![];
-# let computed_input_indices: Vec<Option<Vec<usize>>> = vec![];
-// Before
-# #[expect(deprecated)]
-let deps = aggregate_functional_dependencies(input_schema, &group_by_input_indices, aggr_schema);
-
-// After
-let deps = aggregate_functional_dependencies_with_computed_inputs(
-    input_schema,
-    &group_by_input_indices,
-    &computed_input_indices,
-    aggr_schema,
-);
-```
-
-See [issue #27112](https://github.com/apache/datafusion/issues/27112) for details.
+[#27113]: https://github.com/apache/datafusion/pull/27113
 
 ### `CreateFunction` argument and return types are `FieldRef`s
 
 `OperateFunctionArg::data_type` is replaced by `OperateFunctionArg::field`, and
-`CreateFunction::return_type` by `CreateFunction::return_field`. Both are now
-`FieldRef`s instead of `DataType`s, so `CREATE FUNCTION` can declare argument
-and return types that need field metadata, such as extension types
-(`CREATE FUNCTION f(id UUID) RETURNS UUID ...`). The argument field is named
-after the argument, or `""` if the argument has no name. The return field has
-the name `""`.
-
-**Migration guide:**
-
-<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
+`CreateFunction::return_type` by `CreateFunction::return_field` ([#27102]).
+Both are now `FieldRef`s instead of `DataType`s, so that `CREATE FUNCTION` can
+declare argument and return types that need field metadata, such as extension
+types.
 
 ```rust,ignore
 // Before
 let arg_types: Vec<DataType> = args.iter().map(|a| a.data_type.clone()).collect();
 let return_type: Option<DataType> = definition.return_type;
 ```
-
-<!-- But can run the after -->
 
 ```rust
 # use datafusion::arrow::datatypes::DataType;
@@ -451,61 +402,28 @@ let return_type: Option<DataType> = definition
 
 `CreateFunction::try_new` takes `Option<FieldRef>` for the return type.
 
-See [issue #18235](https://github.com/apache/datafusion/issues/18235) for details.
-
-### New `match_columns_by_header` field on CSV options
-
-`datafusion_common::config::CsvOptions` and `datafusion::prelude::CsvReadOptions`
-have a new public field, `match_columns_by_header`, which maps CSV file columns
-to the table schema by header name instead of by position. The protobuf
-messages `CsvOptions` and `CsvScanExecNode` gained the same field.
-
-Code that constructs these structs with an exhaustive struct literal must add
-the field or use `..Default::default()`. Builder methods are unaffected:
-
-```rust
-# use datafusion::prelude::CsvReadOptions;
-// 56.0.0
-let options = CsvReadOptions {
-    has_header: true,
-    ..Default::default()
-};
-
-// 57.0.0
-let options = CsvReadOptions::new()
-    .has_header(true)
-    .match_columns_by_header(true);
-```
+[#27102]: https://github.com/apache/datafusion/pull/27102
 
 ### `DataFrame`s built from arrays derive field nullability from the data
 
-`DataFrame::from_columns` and the `dataframe!` macro used to mark every field
-as nullable. They now mark a field as nullable only when its array may contain
-nulls (`Array::is_nullable`); the new `DataFrame::from_arrays` follows the same
-rule. Columns without nulls get a non-nullable schema, which lets the optimizer
-simplify expressions such as `col IS NULL` on them.
+`DataFrame::from_columns` and the `dataframe!` macro now mark a field as
+nullable only when its array may contain nulls (`Array::is_nullable`), instead
+of marking every field as nullable ([#26934]). Update code that expects every
+field of the resulting schema to be nullable.
 
-Row values are unchanged, but schema inspection can differ: code that compares
-the resulting schema against a hand-written one with `nullable: true` for
-every field needs to be updated.
+[#26934]: https://github.com/apache/datafusion/pull/26934
 
 ### `CatalogProvider` and `SchemaProvider` lookup methods now return `Result`
 
-The following methods could not report errors, so implementations backed by a
-remote catalog had to return an empty list, `None`, or `false` when a request
-failed. That was indistinguishable from "no schemas", "schema not found", or
-"table not found". They now return `Result`:
+The following methods now return `Result`, so that implementations backed by a
+remote catalog can report a failed request ([#27644]):
 
-| Trait             | Method           | 56.0.0                            | 57.0.0                                    |
-| ----------------- | ---------------- | --------------------------------- | ----------------------------------------- |
-| `CatalogProvider` | `schema_names()` | `Vec<String>`                     | `Result<Vec<String>>`                     |
-| `CatalogProvider` | `schema()`       | `Option<Arc<dyn SchemaProvider>>` | `Result<Option<Arc<dyn SchemaProvider>>>` |
-| `SchemaProvider`  | `table_names()`  | `Vec<String>`                     | `Result<Vec<String>>`                     |
-| `SchemaProvider`  | `table_exist()`  | `bool`                            | `Result<bool>`                            |
+- `CatalogProvider::schema_names`
+- `CatalogProvider::schema`
+- `SchemaProvider::table_names`
+- `SchemaProvider::table_exist`
 
 Implementations that cannot fail can wrap their existing return value in `Ok`:
-
-<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
 
 ```rust,ignore
 // 56.0.0
@@ -527,8 +445,6 @@ fn table_exist(&self, name: &str) -> Result<bool> {
 ```
 
 Callers need to handle the error, typically with `?`:
-
-<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
 
 ```rust,ignore
 // 56.0.0
@@ -552,18 +468,18 @@ if let Some(schema) = catalog.schema("public")? {
 The FFI wrappers (`FFI_CatalogProvider` and `FFI_SchemaProvider`) carry these
 errors across the FFI boundary instead of dropping them.
 
+[#27644]: https://github.com/apache/datafusion/pull/27644
+
 ### `DataSource`, `FileSource` and `DataSink` serialize only their own state
 
 This change affects you if you serialize physical plans with `datafusion-proto`
-and you have your own `DataSource`, `FileSource` or `DataSink`. See
-[issue #27941](https://github.com/apache/datafusion/issues/27941) for the use
-case and the design.
+and you have your own `DataSource`, `FileSource` or `DataSink` ([#26824]).
+See [issue #27941] for the use case and the design.
 
-**Migration guide:** replace each whole-plan hook with the hook for its level,
-and return only your own state. DataFusion writes the wrappers
-(`DataSourceExec`, `FileScanConfig`, `DataSinkExec`). A type that DataFusion
-does not define uses the `extension` arm, which carries a name and an opaque
-payload.
+Replace each whole-plan hook with the hook for its level, and return only your
+own state. DataFusion writes the wrappers (`DataSourceExec`, `FileScanConfig`,
+`DataSinkExec`). A type that DataFusion does not define uses the `extension`
+arm, which carries a name and an opaque payload.
 
 | Removed                                                    | Replacement                                                    |
 | ---------------------------------------------------------- | -------------------------------------------------------------- |
@@ -644,18 +560,12 @@ let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
 
-[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
-decoder work.
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
-### Missing Parquet null counts from older parquet-rs writers mean zero again
-
-DataFusion 56.0.0 started treating an omitted Parquet `null_count` as unknown.
-parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
-counts, so DataFusion now reads a missing count as zero for files whose
-`created_by` names one of those writers. `IS NULL` row-group pruning,
-`COUNT(column)` from metadata, sort elimination and `NULLS FIRST` TopK pruning
-return for these files without rewriting them. Files from other writers keep
-the 56.0.0 behavior.
+[#26824]: https://github.com/apache/datafusion/pull/26824
+[issue #27941]: https://github.com/apache/datafusion/issues/27941
 
 ## Past Upgrade Guides
 
