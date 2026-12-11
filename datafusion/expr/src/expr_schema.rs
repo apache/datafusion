@@ -78,16 +78,19 @@ pub trait ExprSchemable {
 ///   output field. Callers that wish to have some mix of source and target metadata can use
 ///   Alias or construct an output field themselves (whose metadata will be used directly).
 ///
+/// Nullability:
+/// - Type-only casts keep the source's nullability.
+/// - Explicit target fields are nullable if either the source or the target is nullable.
+///   A NULL input still casts to NULL, so a non-nullable target does not make a nullable
+///   source non-nullable.
+///
 /// For `TryCast`, `force_nullable` is `true` since a failed cast returns NULL.
 fn cast_output_field(
     source_field: &FieldRef,
     target_field: &FieldRef,
     force_nullable: bool,
 ) -> Arc<Field> {
-    // Check if this is a "type-only" cast (target_field == DataType::X.into_nullable_field())
-    let is_type_only = target_field.name().is_empty()
-        && target_field.is_nullable()
-        && target_field.metadata().is_empty();
+    let is_type_only = is_type_only_cast_target(target_field);
 
     let metadata = if is_type_only {
         // Type-only cast: propagate source metadata, stripping extension type keys
@@ -100,15 +103,26 @@ fn cast_output_field(
         target_field.metadata().clone()
     };
 
-    let mut f = source_field
-        .as_ref()
-        .clone()
-        .with_data_type(target_field.data_type().clone())
-        .with_metadata(metadata);
-    if force_nullable {
-        f = f.with_nullable(true);
-    }
-    Arc::new(f)
+    let nullable = source_field.is_nullable()
+        || (!is_type_only && target_field.is_nullable())
+        || force_nullable;
+    Arc::new(
+        source_field
+            .as_ref()
+            .clone()
+            .with_data_type(target_field.data_type().clone())
+            .with_metadata(metadata)
+            .with_nullable(nullable),
+    )
+}
+
+/// Whether a cast to `target_field` is a "type-only" cast, whose target field only
+/// carries a data type (`target_field == DataType::X.into_nullable_field()`), rather
+/// than a cast to an explicit target field.
+fn is_type_only_cast_target(target_field: &Field) -> bool {
+    target_field.name().is_empty()
+        && target_field.is_nullable()
+        && target_field.metadata().is_empty()
 }
 
 fn scalar_arguments_for_fields(
@@ -331,7 +345,8 @@ impl ExprSchemable for Expr {
                         .map_or(Ok(true), |e| e.nullable(input_schema)),
                 })
             }
-            Expr::Cast(Cast { expr, .. }) => expr.nullable(input_schema),
+            Expr::Cast(Cast { expr, field }) => Ok(expr.nullable(input_schema)?
+                || (!is_type_only_cast_target(field) && field.is_nullable())),
             Expr::ScalarFunction(_)
             | Expr::AggregateFunction(_)
             | Expr::WindowFunction(_) => Ok(self.to_field(input_schema)?.1.is_nullable()),
@@ -448,7 +463,9 @@ impl ExprSchemable for Expr {
     /// - **Aliases**: Inherit nullability from the underlying expression (the aliased expression)
     /// - **Binary expressions**: Nullable if either operand is nullable
     /// - **Boolean expressions**: Always non-nullable (IS NULL, EXISTS, etc.)
-    /// - **Cast expressions**: determined by the input expression's nullability rules
+    /// - **Cast expressions**: Type-only casts keep the input expression's nullability;
+    ///   casts with explicit target fields are nullable if either the input or the target
+    ///   field is nullable; `TryCast` is always nullable
     /// - **Function calls**: Based on function nullability rules and input nullability
     ///
     /// ## Metadata Handling
