@@ -610,6 +610,107 @@ mod file_scan_config_serde {
 mod tests {
     use super::*;
 
+    /// A codec that refuses every node with its own message, to test which
+    /// errors a [`ComposedPhysicalExtensionCodec`] reports when no inner codec
+    /// accepts the node.
+    #[derive(Debug)]
+    struct RefusingCodec {
+        message: &'static str,
+    }
+
+    impl PhysicalExtensionCodec for RefusingCodec {
+        fn try_decode(
+            &self,
+            _buf: &[u8],
+            _inputs: &[Arc<dyn ExecutionPlan>],
+            _ctx: &TaskContext,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Err(DataFusionError::Execution(self.message.to_string()))
+        }
+
+        fn try_encode(
+            &self,
+            _node: Arc<dyn ExecutionPlan>,
+            _buf: &mut Vec<u8>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<()> {
+            Err(DataFusionError::Execution(self.message.to_string()))
+        }
+    }
+
+    fn refusing_composed_codec() -> (Arc<EmptyExec>, ComposedPhysicalExtensionCodec) {
+        let node = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let codec = ComposedPhysicalExtensionCodec::new(vec![
+            Arc::new(RefusingCodec {
+                message: "first codec refuses",
+            }),
+            Arc::new(RefusingCodec {
+                message: "second codec refuses",
+            }),
+        ]);
+        (node, codec)
+    }
+
+    #[test]
+    fn composed_codec_reports_the_first_refusing_codec() {
+        let (node, codec) = refusing_composed_codec();
+        let err = codec
+            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .expect_err("both codecs refuse");
+
+        // The most helpful error is the first codec's: the list position is part
+        // of the wire format, so callers cannot reorder to surface it.
+        assert!(err.to_string().contains("first codec refuses"), "{err}");
+    }
+
+    #[test]
+    fn composed_codec_keeps_every_refusing_codec_error() {
+        let (node, codec) = refusing_composed_codec();
+        let err = codec
+            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .expect_err("both codecs refuse");
+
+        let messages: Vec<String> = err.iter().map(|e| e.to_string()).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("first codec refuses"), "{messages:?}");
+        assert!(messages[1].contains("second codec refuses"), "{messages:?}");
+    }
+
+    #[test]
+    fn composed_codec_single_refusal_keeps_its_error() {
+        let node = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let codec = ComposedPhysicalExtensionCodec::new(vec![Arc::new(RefusingCodec {
+            message: "only codec refuses",
+        })]);
+
+        let err = codec
+            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .expect_err("the codec refuses");
+
+        match err {
+            DataFusionError::Execution(message) => {
+                assert_eq!(message, "only codec refuses");
+            }
+            other => panic!("expected the codec's own Execution error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn composed_codec_empty_list_of_codecs() {
+        let node = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let codec = ComposedPhysicalExtensionCodec::new(vec![]);
+
+        let err = codec
+            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .expect_err("no codec to try");
+
+        assert!(
+            err.to_string().contains("Empty list of composed codecs"),
+            "{err}"
+        );
+    }
+
     /// Unit tests for the bytes-only function serde exposed on
     /// [`ExecutionPlanEncodeCtx`] / [`ExecutionPlanDecodeCtx`] and backed by
     /// [`ConverterPlanEncoder`] / [`ConverterPlanDecoder`]. Function-carrying
@@ -1906,7 +2007,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = Vec::new();
         let mut encoder_position = None;
 
         // find the encoder
@@ -1916,16 +2017,22 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
-        let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
-                    "Empty list of composed codecs".to_owned(),
-                )
-            })
+        let encoder_position = encoder_position.ok_or_else(|| match errors.len() {
+            0 => DataFusionError::NotImplemented(
+                "Empty list of composed codecs".to_owned(),
+            ),
+            // A single failing codec keeps its original error.
+            1 => errors.into_iter().next().expect("len checked above"),
+            // Keep every codec's reason: a codec that owns the node type but refuses
+            // this particular instance has no way to tell the user why otherwise.
+            // A codec's list position is part of the wire format, so callers cannot
+            // reorder the list to surface a helpful error. The composed error shows
+            // the first codec's message and carries all of them for `iter()`.
+            _ => DataFusionError::Collection(errors),
         })?;
 
         // encode with encoder position
