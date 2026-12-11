@@ -3865,6 +3865,44 @@ mod test {
     }
 
     #[test]
+    fn in_subquery_struct_literal_tuple() -> Result<()> {
+        use arrow::array::{ArrayRef, Int32Array, StructArray};
+        use arrow::datatypes::Fields;
+        use datafusion_expr::in_subquery;
+
+        let tuple = StructArray::new(
+            Fields::from(vec![
+                Field::new("c0", DataType::Int32, true),
+                Field::new("c1", DataType::Int32, true),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+            ],
+            None,
+        );
+        let subquery = table_scan(
+            Some("s"),
+            &Schema::new(vec![
+                Field::new("x", DataType::Int64, true),
+                Field::new("y", DataType::Int64, true),
+            ]),
+            None,
+        )?
+        .build()?;
+        let plan = LogicalPlan::Filter(Filter::try_new(
+            in_subquery(
+                lit(ScalarValue::Struct(Arc::new(tuple))),
+                Arc::new(subquery),
+            ),
+            empty_with_type(DataType::Int64),
+        )?);
+        // Pairwise coercion for struct literals is tracked in #28250; until
+        // then `InSubquery` falls through to the single-column comparison arm.
+        assert_type_coercion_error(plan, "can't cast to Int64 in InSubquery")
+    }
+
+    #[test]
     fn timestamp_set_comparison_uses_session_timezone() -> Result<()> {
         let outer = empty_with_type(DataType::Timestamp(
             TimeUnit::Second,
