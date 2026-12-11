@@ -1450,3 +1450,53 @@ SELECT CAST(NULL AS SMALLINT) AS x WHERE false
 UNION ALL
 SELECT CAST(NULL AS BIGINT) AS x WHERE false;
 ----
+
+# Regression test for https://github.com/apache/datafusion/issues/28242
+# Decorrelating EXISTS in a UNION branch introduces a LeftMark join with a
+# nullable `mark` column; Union's logical schema must refresh its nullability
+# to stay consistent with UnionExec.
+statement ok
+CREATE TABLE disttable (f1 INT);
+
+statement ok
+INSERT INTO disttable VALUES (1), (2), (3), (NULL);
+
+query B
+(SELECT ((2 IS DISTINCT FROM COALESCE(CAST(-2147483648 AS INT), CAST(NULL AS INT)))
+         AND EXISTS (SELECT 1 AS one, RANK() OVER (PARTITION BY q1_r0.f1) AS w_c1 FROM disttable AS q1_r0)) AS yes)
+UNION
+(SELECT TRUE AS yes FROM disttable AS q0_r0 OFFSET 1);
+----
+true
+
+# Same with EXISTS in the second branch
+query B
+(SELECT TRUE AS yes FROM disttable AS q0_r0 OFFSET 1)
+UNION
+(SELECT ((2 IS DISTINCT FROM COALESCE(CAST(-2147483648 AS INT), CAST(NULL AS INT)))
+         AND EXISTS (SELECT 1 AS one, RANK() OVER (PARTITION BY q1_r0.f1) AS w_c1 FROM disttable AS q1_r0)) AS yes);
+----
+true
+
+# UNION ALL wrapped in DISTINCT / GROUP BY
+query B
+SELECT DISTINCT yes FROM (
+  (SELECT EXISTS (SELECT 1 FROM disttable) AS yes)
+  UNION ALL
+  (SELECT TRUE AS yes FROM disttable)
+);
+----
+true
+
+# Nested EXISTS containing UNION with EXISTS
+query B
+SELECT EXISTS (
+  (SELECT EXISTS (SELECT 1 FROM disttable) AS yes)
+  UNION
+  (SELECT TRUE AS yes)
+);
+----
+true
+
+statement ok
+DROP TABLE disttable;
