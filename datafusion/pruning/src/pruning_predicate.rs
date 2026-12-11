@@ -1658,14 +1658,25 @@ fn build_single_column_expr<R: StatisticsResolver>(
     }
 }
 
-/// Given an expression reference to `expr`, if `expr` is a column expression,
-/// returns a pruning expression in terms of IsNull that will evaluate to true
-/// if the column may contain null, and false if definitely does not
-/// contain null.
-/// If `with_not` is true, build a pruning expression for `col IS NOT NULL`: `col_count != col_null_count`
-/// The pruning expression evaluates to true ONLY if the column definitely CONTAINS
-/// at least one NULL value.  In this case we can know that `IS NOT NULL` can not be true and
-/// thus can prune the row group / value
+/// Given an expression reference to `expr`, returns a pruning expression over
+/// the null count statistics of `expr`, or `None` if it has none.
+///
+/// If `with_not` is false, builds the pruning expression for `expr IS NULL`:
+/// `null_count > 0`. It evaluates to true if the container may hold a null,
+/// and to false if it definitely holds none, so that the container can be
+/// pruned.
+///
+/// If `with_not` is true, builds the pruning expression for `expr IS NOT NULL`:
+/// `null_count != row_count`. It evaluates to true if the container may hold a
+/// non-null value, and to false only if every row is known to be null, so only
+/// then can the container be pruned. A container with an unknown null count is
+/// kept.
+///
+/// `expr` is an expression that the statistics resolver has statistics for, such
+/// as a column. If it has none and is a cast that preserves nulls and cannot
+/// introduce any (see `CastExpr::is_bigger_cast`), the null count of the cast
+/// equals that of its input, so the helper looks through the cast to the
+/// expression beneath.
 fn build_is_null_column_expr<R: StatisticsResolver>(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &PredicateBuildContext<'_, R>,

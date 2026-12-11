@@ -88,7 +88,7 @@ async fn test_topk_io_dynamic_filter_nullable_table_schema() {
         .await;
 
     // The rows come from the same execution as the trace below
-    assert_eq!(ids(&batches), vec![9, 8]);
+    assert_eq!(ids(&batches), vec![Some(9), Some(8)]);
     // Only row group 2 has its data fetched. The page index (a metadata read)
     // covers all three row groups, as in the control test.
     assert_snapshot!(trace, @r"
@@ -148,17 +148,12 @@ fn topk_config(dynamic_filter_pushdown: bool) -> SessionConfig {
     config
 }
 
-/// Returns the values of the `id` (first) column of `batches`
-fn ids(batches: &[RecordBatch]) -> Vec<i32> {
+/// Returns the values of the `id` (first) column of `batches`, with `None` for
+/// a null
+fn ids(batches: &[RecordBatch]) -> Vec<Option<i32>> {
     batches
         .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_primitive::<Int32Type>()
-                .values()
-                .to_vec()
-        })
+        .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().iter())
         .collect()
 }
 
