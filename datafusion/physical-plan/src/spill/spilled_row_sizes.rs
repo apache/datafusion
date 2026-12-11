@@ -20,13 +20,14 @@ use super::VIEW_SIZE_BYTES;
 ///
 /// A row counts its fixed-width values, the offsets and bytes of its
 /// variable-width values, the elements of its nested values, and the values
-/// that the keys of compacted dictionaries reference. Buffers that every row
-/// shares, such as validity bitmaps and the values of other dictionaries, are
-/// not counted. Each view counts the bytes of its value, and each key the
+/// that the keys of compacted dictionaries reference. Booleans and the
+/// validity of columns with nulls count a bit each, and a row rounds its bits
+/// up to a byte. The values of the other dictionaries, which every row shares,
+/// are not counted. Each view counts the bytes of its value, and each key the
 /// value it references, so rows that share bytes are counted as if compaction
 /// copied them, although it can write shared bytes only once.
 pub(crate) struct SpilledRowSizes {
-    /// Bytes that every row takes in the fixed-width columns
+    /// Bits that every row takes in the fixed-width columns
     fixed: usize,
     /// The other columns
     variable: Vec<ColumnSize>,
@@ -47,31 +48,32 @@ impl SpilledRowSizes {
                 compacted_columns.push(index);
             }
             match column.fixed() {
-                Some(width) => fixed += width,
+                Some(bits) => fixed += bits,
                 None => variable.push(column),
             }
         }
-        let max_row = variable.iter().fold(fixed, |bytes, column| {
-            bytes.saturating_add(column.max_row())
-        });
+        let max_row = variable
+            .iter()
+            .fold(fixed, |bits, column| bits.saturating_add(column.max_row()));
         Self {
             fixed,
             variable,
-            max_row,
+            max_row: max_row.div_ceil(8),
             compacted_columns,
         }
     }
 
     /// Returns the size in bytes of row `row`.
     pub(crate) fn row(&self, row: usize) -> usize {
-        self.variable.iter().fold(self.fixed, |bytes, column| {
-            bytes + column.rows(row, row + 1)
-        })
+        self.variable
+            .iter()
+            .fold(self.fixed, |bits, column| bits + column.rows(row, row + 1))
+            .div_ceil(8)
     }
 
     /// Returns the size in bytes of every row, if they all have the same size.
     pub(crate) fn fixed(&self) -> Option<usize> {
-        self.variable.is_empty().then_some(self.fixed)
+        self.variable.is_empty().then_some(self.fixed.div_ceil(8))
     }
 
     /// Returns an upper bound on the size in bytes of any row.
@@ -96,8 +98,10 @@ impl SpilledRowSizes {
 
 /// Size model of one column, see [`SpilledRowSizes`].
 enum ColumnSize {
-    /// Every row takes the same number of bytes.
+    /// Every row takes the same number of bits.
     Fixed(usize),
+    /// A validity bit per row, plus its value.
+    Nullable(Box<ColumnSize>),
     /// An offset per row, plus the bytes between consecutive offsets.
     Bytes(Offsets),
     /// A view per row, plus the bytes of values too long to be inlined.
@@ -108,15 +112,15 @@ enum ColumnSize {
     FixedSizeList(usize, Box<ColumnSize>),
     /// A row of each field.
     Struct(Vec<ColumnSize>),
-    /// A key of the given width per row, plus the value it references unless
-    /// the key is null. Only dictionaries that are compacted are sized this
-    /// way, the others take the bytes of their keys only.
+    /// A key of the given number of bits per row, plus the value it references
+    /// unless the key is null. Only dictionaries that are compacted are sized
+    /// this way, the others take the bits of their keys only.
     Dictionary(usize, ArrayRef, Box<ColumnSize>),
 }
 
 impl ColumnSize {
     fn new(array: &dyn Array) -> Self {
-        match array.data_type() {
+        let size = match array.data_type() {
             DataType::Utf8 => Self::Bytes(array.as_string::<i32>().offsets().into()),
             DataType::LargeUtf8 => Self::Bytes(array.as_string::<i64>().offsets().into()),
             DataType::Binary => Self::Bytes(array.as_binary::<i32>().offsets().into()),
@@ -150,7 +154,7 @@ impl ColumnSize {
                     .collect(),
             ),
             DataType::Dictionary(key, _) => {
-                let width = key.primitive_width().unwrap_or_default();
+                let width = 8 * key.primitive_width().unwrap_or_default();
                 let dictionary = array.as_any_dictionary();
                 if should_compact(dictionary) {
                     Self::Dictionary(
@@ -162,13 +166,22 @@ impl ColumnSize {
                     Self::Fixed(width)
                 }
             }
-            DataType::FixedSizeBinary(size) => Self::Fixed(*size as usize),
-            DataType::Null | DataType::Boolean => Self::Fixed(0),
-            data_type => Self::Fixed(data_type.primitive_width().unwrap_or_else(|| {
-                // Other layouts are spread evenly over their rows
-                let bytes = array.to_data().get_slice_memory_size().unwrap_or_default();
-                bytes / array.len().max(1)
-            })),
+            DataType::FixedSizeBinary(size) => Self::Fixed(8 * *size as usize),
+            DataType::Boolean => Self::Fixed(1),
+            DataType::Null => Self::Fixed(0),
+            data_type => Self::Fixed(
+                8 * data_type.primitive_width().unwrap_or_else(|| {
+                    // Other layouts are spread evenly over their rows
+                    let bytes =
+                        array.to_data().get_slice_memory_size().unwrap_or_default();
+                    bytes / array.len().max(1)
+                }),
+            ),
+        };
+        if array.null_count() > 0 {
+            Self::Nullable(Box::new(size))
+        } else {
+            size
         }
     }
 
@@ -176,17 +189,20 @@ impl ColumnSize {
     fn compacted(&self) -> bool {
         match self {
             Self::Dictionary(_, _, _) => true,
-            Self::List(_, values) | Self::FixedSizeList(_, values) => values.compacted(),
+            Self::Nullable(values)
+            | Self::List(_, values)
+            | Self::FixedSizeList(_, values) => values.compacted(),
             Self::Struct(fields) => fields.iter().any(Self::compacted),
             Self::Fixed(_) | Self::Bytes(_) | Self::Views(_) => false,
         }
     }
 
-    /// Returns the size in bytes of every row, if they all have the same size.
+    /// Returns the size in bits of every row, if they all have the same size.
     fn fixed(&self) -> Option<usize> {
         match self {
-            Self::Fixed(width) => Some(*width),
-            Self::FixedSizeList(size, values) => values.fixed().map(|width| size * width),
+            Self::Fixed(bits) => Some(*bits),
+            Self::Nullable(values) => values.fixed().map(|bits| bits + 1),
+            Self::FixedSizeList(size, values) => values.fixed().map(|bits| size * bits),
             Self::Struct(fields) => fields.iter().map(Self::fixed).sum(),
             Self::Bytes(_)
             | Self::Views(_)
@@ -195,39 +211,50 @@ impl ColumnSize {
         }
     }
 
-    /// Returns an upper bound on the size in bytes of a row.
+    /// Returns an upper bound on the size in bits of a row.
     fn max_row(&self) -> usize {
         match self {
-            Self::Fixed(width) => *width,
-            Self::Bytes(offsets) => offsets.width() + offsets.max_len(),
-            Self::Views(views) => views
-                .iter()
-                .copied()
-                .map(view_bytes)
-                .max()
-                .unwrap_or_default(),
-            Self::List(offsets, values) => offsets
-                .width()
+            Self::Fixed(bits) => *bits,
+            Self::Nullable(values) => values.max_row().saturating_add(1),
+            Self::Bytes(offsets) => {
+                8usize.saturating_mul(offsets.width() + offsets.max_len())
+            }
+            Self::Views(views) => {
+                8 * views
+                    .iter()
+                    .copied()
+                    .map(view_bytes)
+                    .max()
+                    .unwrap_or_default()
+            }
+            Self::List(offsets, values) => (8 * offsets.width())
                 .saturating_add(offsets.max_len().saturating_mul(values.max_row())),
             Self::FixedSizeList(size, values) => size.saturating_mul(values.max_row()),
             Self::Struct(fields) => fields
                 .iter()
-                .fold(0, |bytes, field| bytes.saturating_add(field.max_row())),
+                .fold(0, |bits, field| bits.saturating_add(field.max_row())),
             Self::Dictionary(width, _, values) => width.saturating_add(values.max_row()),
         }
     }
 
-    /// Returns the size in bytes of rows `start..end`.
+    /// Returns the size in bits of rows `start..end`.
     fn rows(&self, start: usize, end: usize) -> usize {
         let num_rows = end - start;
         match self {
-            Self::Fixed(width) => num_rows * width,
+            Self::Fixed(bits) => num_rows * bits,
+            Self::Nullable(values) => num_rows + values.rows(start, end),
             Self::Bytes(offsets) => {
-                num_rows * offsets.width() + offsets.get(end) - offsets.get(start)
+                8 * (num_rows * offsets.width() + offsets.get(end) - offsets.get(start))
             }
-            Self::Views(views) => views[start..end].iter().copied().map(view_bytes).sum(),
+            Self::Views(views) => {
+                8 * views[start..end]
+                    .iter()
+                    .copied()
+                    .map(view_bytes)
+                    .sum::<usize>()
+            }
             Self::List(offsets, values) => {
-                num_rows * offsets.width()
+                8 * num_rows * offsets.width()
                     + values.rows(offsets.get(start), offsets.get(end))
             }
             Self::FixedSizeList(size, values) => values.rows(start * size, end * size),
@@ -235,7 +262,7 @@ impl ColumnSize {
                 fields.iter().map(|field| field.rows(start, end)).sum()
             }
             Self::Dictionary(width, keys, values) => {
-                let value_bytes = downcast_integer_array!(
+                let value_bits = downcast_integer_array!(
                     keys => (start..end)
                         .filter(|&row| keys.is_valid(row))
                         .map(|row| {
@@ -245,7 +272,7 @@ impl ColumnSize {
                         .sum::<usize>(),
                     data_type => unreachable!("dictionary keys of type {data_type}")
                 );
-                num_rows * width + value_bytes
+                num_rows * width + value_bits
             }
         }
     }
@@ -367,15 +394,40 @@ mod tests {
         ));
         let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![true, false]));
         let strings: ArrayRef = Arc::new(StringArray::from(vec!["a", "bbbb"]));
-        // 8 bytes of Int64 and 3 of FixedSizeBinary(3). The bits of booleans
-        // are not counted.
+        // 8 bytes of Int64, 3 of FixedSizeBinary(3) and a bit of Boolean,
+        // rounded up to a byte
         let columns = vec![Arc::clone(&ints), fixed, booleans];
-        assert_eq!(row_sizes(columns.clone()), (vec![11, 11], 11));
-        assert_eq!(SpilledRowSizes::new(&batch(columns)).fixed(), Some(11));
+        assert_eq!(row_sizes(columns.clone()), (vec![12, 12], 12));
+        assert_eq!(SpilledRowSizes::new(&batch(columns)).fixed(), Some(12));
         assert_eq!(
             SpilledRowSizes::new(&batch(vec![ints, strings])).fixed(),
             None
         );
+    }
+
+    #[test]
+    fn booleans_count_a_bit_each() {
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Boolean, false)),
+            OffsetBuffer::from_lengths([16, 0, 9]),
+            Arc::new(BooleanArray::from(vec![true; 25])),
+            None,
+        ));
+        // An offset plus a bit per element, rounded up to a byte
+        assert_eq!(row_sizes(vec![list]), (vec![6, 4, 6], 6));
+    }
+
+    #[test]
+    fn columns_with_nulls_count_a_validity_bit() {
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
+        let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![None, Some(true)]));
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("abc"), None]));
+        // 8 bytes of Int64 and a bit of Boolean, plus a validity bit each
+        let columns = vec![ints, booleans];
+        assert_eq!(row_sizes(columns.clone()), (vec![9, 9], 9));
+        assert_eq!(SpilledRowSizes::new(&batch(columns)).fixed(), Some(9));
+        // A 4 byte offset and the string bytes, plus a validity bit
+        assert_eq!(row_sizes(vec![strings]), (vec![8, 5], 8));
     }
 
     #[test]
@@ -456,11 +508,12 @@ mod tests {
             Arc::new(values),
         ));
         // A 4 byte key, plus the 4 byte offset and the bytes of the value it
-        // references. A null key references none.
-        let long_row = 4 + 4 + 23;
+        // references, and a validity bit that rounds up to a byte. A null key
+        // references none.
+        let long_row = 4 + 4 + 23 + 1;
         assert_eq!(
             row_sizes(vec![Arc::clone(&dictionary)]),
-            (vec![4 + 4 + 2, 4, long_row], long_row)
+            (vec![4 + 4 + 2 + 1, 4 + 1, long_row], long_row)
         );
         let sizes = SpilledRowSizes::new(&batch(vec![dictionary]));
         assert_eq!(sizes.compacted_columns(), [0]);
@@ -519,6 +572,7 @@ mod tests {
             Arc::new(Field::new_list_field(dictionary, true)),
             2,
         ));
-        assert_eq!(row_sizes(vec![list]), (vec![4, 4], 4));
+        // An offset and a validity bit
+        assert_eq!(row_sizes(vec![list]), (vec![5, 5], 5));
     }
 }

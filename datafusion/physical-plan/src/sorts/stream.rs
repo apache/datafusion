@@ -509,7 +509,11 @@ impl FusedIterator for IncrementalSortIterator {}
 mod tests {
     use super::*;
     use crate::memory::MemoryStream;
-    use arrow::array::{ArrayRef, AsArray, DictionaryArray, Int32Array, StringArray};
+    use arrow::array::{
+        ArrayRef, AsArray, BooleanArray, DictionaryArray, Int32Array, ListArray,
+        StringArray,
+    };
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type};
     use arrow_schema::SchemaRef;
     use datafusion_common::DataFusionError;
@@ -717,6 +721,40 @@ mod tests {
         let iter =
             IncrementalSortIterator::new(keys, expressions, 50).with_max_batch_bytes(100);
         assert_eq!(chunk_lens(iter)?, vec![25, 25, 25, 25, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_sort_iterator_counts_boolean_and_validity_bits() -> Result<()> {
+        // Keys 7 down to 0, each with a list of 4096 nullable flags
+        let flags = 4096;
+        let keys: Vec<i32> = (0..8).rev().collect();
+        let values = BooleanArray::from_iter(
+            (0..keys.len() * flags).map(|i| (i % 3 != 0).then_some(i % 2 == 0)),
+        );
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Boolean, true)),
+            OffsetBuffer::from_lengths(vec![flags; keys.len()]),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("key", Arc::new(Int32Array::from(keys)) as ArrayRef),
+            ("flags", Arc::new(lists) as ArrayRef),
+        ])?;
+        let expressions = LexOrdering::new(vec![PhysicalSortExpr::new_default(col(
+            "key",
+            &batch.schema(),
+        )?)])
+        .unwrap();
+
+        // A row takes 4 bytes of key and a 4 byte offset, plus a value bit and
+        // a validity bit per flag, so 2 rows fit in 2100 bytes
+        let chunk_lens = IncrementalSortIterator::new(batch, expressions, 50)
+            .with_max_batch_bytes(2100)
+            .map(|chunk| Ok(chunk?.num_rows()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(chunk_lens, vec![2, 2, 2, 2]);
         Ok(())
     }
 
