@@ -669,6 +669,61 @@ SHOW datafusion.runtime.max_temp_directory_size
 ----
 datafusion.runtime.max_temp_directory_size 10G
 
+# Test SET and SHOW runtime.byte_size_display_unit
+query TT
+SHOW datafusion.runtime.byte_size_display_unit
+----
+datafusion.runtime.byte_size_display_unit auto
+
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '1025'
+
+statement ok
+SET datafusion.runtime.byte_size_display_unit = 'G'
+
+query TT
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.runtime.byte_size_display_unit', 'datafusion.runtime.memory_limit', 'datafusion.runtime.max_temp_directory_size') ORDER BY name
+----
+datafusion.runtime.byte_size_display_unit G
+datafusion.runtime.max_temp_directory_size 0.000000954605638980865478515625G
+datafusion.runtime.memory_limit 0.09765625G
+
+# SET of the SHOW output keeps the exact value
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '0.000000954605638980865478515625G'
+
+statement ok
+SET datafusion.runtime.byte_size_display_unit = 'k'
+
+query TT
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.runtime.byte_size_display_unit', 'datafusion.runtime.memory_limit', 'datafusion.runtime.max_temp_directory_size') ORDER BY name
+----
+datafusion.runtime.byte_size_display_unit K
+datafusion.runtime.max_temp_directory_size 1.0009765625K
+datafusion.runtime.memory_limit 102400K
+
+statement ok
+SET datafusion.runtime.byte_size_display_unit = 'M'
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 0.00097751617431640625M
+
+statement error DataFusion error: Error during planning: Invalid value 'T' for 'datafusion\.runtime\.byte_size_display_unit': invalid byte size display unit 'T', expected auto, K, M or G
+SET datafusion.runtime.byte_size_display_unit = 'T'
+
+statement ok
+RESET datafusion.runtime.byte_size_display_unit
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 1025
+
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '10G'
+
 # Test SET and SHOW runtime.max_spill_merge_fan_in
 statement ok
 SET datafusion.runtime.max_spill_merge_fan_in = '16'
@@ -736,6 +791,7 @@ datafusion.runtime.list_files_cache_limit 0
 query T
 SELECT name FROM information_schema.df_settings WHERE name LIKE 'datafusion.runtime.%' ORDER BY name
 ----
+datafusion.runtime.byte_size_display_unit
 datafusion.runtime.file_statistics_cache_limit
 datafusion.runtime.list_files_cache_limit
 datafusion.runtime.list_files_cache_ttl
