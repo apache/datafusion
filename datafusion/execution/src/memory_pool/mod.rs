@@ -199,15 +199,11 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Infallibly grow the provided `reservation` by `additional` bytes
     ///
-    /// This must always succeed, even if the pool has a limit and granting
-    /// `additional` bytes takes [`Self::reserved`] above it. Implementations
-    /// record the bytes but do not enforce the limit here: for example
-    /// [`GreedyMemoryPool`] and [`FairSpillPool`] only check their limit in
-    /// [`Self::try_grow`].
+    /// Note: This always succeeds, and may cause a pool to go above its limit.
     ///
-    /// The bytes still count toward [`Self::reserved`], so growing past the
-    /// limit causes later [`Self::try_grow`] calls to fail until enough memory
-    /// is returned with [`Self::shrink`].
+    /// Callers should use [`Self::try_grow`] to respect the pool's limit when
+    /// possible. Only use `grow` where the memory is already allocated,
+    /// or the operator has no fallback path.
     fn grow(&self, reservation: &MemoryReservation, additional: usize);
 
     /// Infallibly shrink the provided `reservation` by `shrink` bytes
@@ -215,11 +211,10 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Attempt to grow the provided `reservation` by `additional` bytes
     ///
-    /// Unlike [`Self::grow`], this is where a pool enforces its limit: it
-    /// returns an error if granting `additional` bytes would exceed what the
-    /// pool allows this `reservation` to use.
+    /// Unlike [`Self::grow`], returns an error if granting `additional` bytes
+    /// would exceed what the pool allows this `reservation` to use.
     ///
-    /// On error the `allocation` will not be increased in size
+    /// On error `reservation` will not be increased in size
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
     /// Return the total amount of memory reserved
