@@ -3399,6 +3399,9 @@ fn build_in_memory(
         null_equality,
     )? {
         let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
+        // The estimate covers a duplicate-key chain for every row, which is
+        // only allocated when a key repeats.
+        map_reservation.resize(array_map.size());
 
         array_map_created_count.add(1);
         metrics.build_mem_used.add(array_map.size());
@@ -3889,12 +3892,15 @@ mod tests {
     }
 
     /// Dense keys build an `ArrayMap`, which is charged to the map's own
-    /// reservation in `array_map_key_range` rather than the build's.
+    /// reservation in `array_map_key_range` rather than the build's, and keeps
+    /// only what the map allocated: the duplicate-key chain exists only when a
+    /// key repeats.
     #[rstest]
     #[tokio::test]
     async fn array_map_stays_reserved_with_dynamic_filter(
         #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
         mode: PartitionMode,
+        #[values(false, true)] duplicate_keys: bool,
     ) -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let batch = |keys: Vec<i64>| {
@@ -3906,8 +3912,15 @@ mod tests {
             Arc::new(Column::new_with_schema("k", &schema)?) as _,
             Arc::new(Column::new_with_schema("k", &schema)?) as _,
         )];
+        let num_rows = 20_000;
+        // With duplicates every key appears twice, over half the range.
+        let (keys, distinct_keys): (Vec<i64>, usize) = if duplicate_keys {
+            ((0..num_rows as i64).map(|k| k / 2).collect(), num_rows / 2)
+        } else {
+            ((0..num_rows as i64).collect(), num_rows)
+        };
         let (join, filter) = hash_join_with_dynamic_filter_and_mode(
-            batch((0..20_000).collect())?,
+            batch(keys)?,
             batch(vec![0, 5, 15])?,
             on,
             JoinType::Inner,
@@ -3930,14 +3943,16 @@ mod tests {
                 .with_session_config(config),
         );
         let batches = common::collect(join.execute(0, task_ctx)?).await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+        let matches_per_probe_row = if duplicate_keys { 2 } else { 1 };
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            3 * matches_per_probe_row
+        );
         assert_phj_used(&join.metrics().unwrap(), true);
 
         drop(join);
-        assert_eq!(
-            pool.reserved(),
-            ArrayMap::estimate_memory_size(0, 19_999, 20_000)
-        );
+        let chain = if duplicate_keys { num_rows } else { 0 };
+        assert_eq!(pool.reserved(), (distinct_keys + chain) * size_of::<u32>());
         drop(filter);
         assert_eq!(pool.reserved(), 0);
         Ok(())
