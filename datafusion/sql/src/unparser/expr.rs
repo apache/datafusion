@@ -40,6 +40,7 @@ use datafusion_expr::{
     expr::{Alias, Exists, InList, ScalarFunction, SetQuantifier, Sort, WindowFunction},
 };
 use sqlparser::ast::helpers::attached_token::AttachedToken;
+use sqlparser::dialect::{Dialect as _, GenericDialect, Precedence};
 use sqlparser::tokenizer::Span;
 
 /// Convert a DataFusion [`Expr`] to [`ast::Expr`]
@@ -79,8 +80,11 @@ const LOWEST: &BinaryOperator = &BinaryOperator::Or;
 // comparison ones. BitwiseOr is the lowest of those.
 const IS: &BinaryOperator = &BinaryOperator::BitwiseOr;
 
-// The precedence the SQL parser gives to a prefix `NOT`
-const NOT_PRECEDENCE: u8 = 15;
+/// The value the SQL parser gives to `precedence`. Pretty mode follows the
+/// [`GenericDialect`], whatever the dialect of the unparser.
+fn sql_precedence(precedence: Precedence) -> u8 {
+    GenericDialect {}.prec_value(precedence)
+}
 
 /// The precedence the SQL parser gives to the operator of `expr`, when it is one written
 /// after its first operand, like `IS NULL`, `IN (..)`, `BETWEEN` or `LIKE`.
@@ -95,15 +99,15 @@ fn postfix_precedence(expr: &ast::Expr) -> Option<u8> {
         | ast::Expr::IsUnknown(_)
         | ast::Expr::IsNotUnknown(_)
         | ast::Expr::IsDistinctFrom(_, _)
-        | ast::Expr::IsNotDistinctFrom(_, _) => Some(17),
+        | ast::Expr::IsNotDistinctFrom(_, _) => Some(sql_precedence(Precedence::Is)),
         ast::Expr::Like { .. }
         | ast::Expr::ILike { .. }
         | ast::Expr::SimilarTo { .. }
-        | ast::Expr::RLike { .. } => Some(19),
+        | ast::Expr::RLike { .. } => Some(sql_precedence(Precedence::Like)),
         ast::Expr::InList { .. }
         | ast::Expr::InSubquery { .. }
         | ast::Expr::InUnnest { .. }
-        | ast::Expr::Between { .. } => Some(20),
+        | ast::Expr::Between { .. } => Some(sql_precedence(Precedence::Between)),
         _ => None,
     }
 }
@@ -1068,7 +1072,7 @@ impl Unparser<'_> {
                         ..
                     } => {
                         postfix_precedence(first).is_some_and(|p| left_precedence >= p)
-                            || (right_precedence > NOT_PRECEDENCE
+                            || (right_precedence > sql_precedence(Precedence::UnaryNot)
                                 && matches!(
                                     last.as_ref(),
                                     ast::Expr::UnaryOp {
@@ -1080,9 +1084,22 @@ impl Unparser<'_> {
                     _ => false,
                 };
 
+                // The PostgreSQL dialect binds `||` less tightly than the arithmetic operators,
+                // so a `||` keeps its parenthesis next to one of them: the output is then read
+                // the same way with either precedence.
+                let concat_in_arithmetic = matches!(
+                    nested.as_ref(),
+                    ast::Expr::BinaryOp {
+                        op: BinaryOperator::StringConcat,
+                        ..
+                    }
+                ) && (Self::is_arithmetic(left_op)
+                    || Self::is_arithmetic(right_op));
+
                 if binds_tighter_than_left
                     && inner_precedence >= right_precedence
                     && !exposes_operand
+                    && !concat_in_arithmetic
                 {
                     self.remove_unnecessary_nesting(*nested, left_op, right_op)
                 } else {
@@ -1168,15 +1185,26 @@ impl Unparser<'_> {
         )
     }
 
+    fn is_arithmetic(op: &BinaryOperator) -> bool {
+        matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::DuckIntegerDivide
+                | BinaryOperator::MyIntegerDivide
+        )
+    }
+
     /// The precedence the SQL parser gives to `op`, which is not the one of
     /// [`Operator::precedence`]: the parser has one level for all the comparison operators,
     /// several for the bitwise ones, and binds `||` as tightly as `*`.
-    ///
-    /// The values follow the default of `sqlparser::dialect::Dialect::prec_value`.
     fn sql_op_precedence(&self, op: &BinaryOperator) -> Option<u8> {
         let precedence = match op {
-            BinaryOperator::Or => 5,
-            BinaryOperator::And => 10,
+            BinaryOperator::Or => Precedence::Or,
+            BinaryOperator::And => Precedence::And,
             BinaryOperator::Eq
             | BinaryOperator::NotEq
             | BinaryOperator::Lt
@@ -1191,10 +1219,11 @@ impl Unparser<'_> {
             | BinaryOperator::PGLikeMatch
             | BinaryOperator::PGILikeMatch
             | BinaryOperator::PGNotLikeMatch
-            | BinaryOperator::PGNotILikeMatch => 20,
+            | BinaryOperator::PGNotILikeMatch => Precedence::Eq,
             BinaryOperator::BitwiseOr
             | BinaryOperator::PGOverlap
-            | BinaryOperator::AtArrow
+            | BinaryOperator::QuestionPipe => Precedence::Pipe,
+            BinaryOperator::AtArrow
             | BinaryOperator::ArrowAt
             | BinaryOperator::Arrow
             | BinaryOperator::LongArrow
@@ -1204,22 +1233,21 @@ impl Unparser<'_> {
             | BinaryOperator::HashMinus
             | BinaryOperator::AtQuestion
             | BinaryOperator::Question
-            | BinaryOperator::QuestionAnd
-            | BinaryOperator::QuestionPipe => 21,
+            | BinaryOperator::QuestionAnd => Precedence::PgOther,
             BinaryOperator::BitwiseXor
             | BinaryOperator::PGBitwiseShiftLeft
-            | BinaryOperator::PGBitwiseShiftRight => 22,
-            BinaryOperator::BitwiseAnd => 23,
-            BinaryOperator::Plus | BinaryOperator::Minus => 30,
+            | BinaryOperator::PGBitwiseShiftRight => Precedence::Caret,
+            BinaryOperator::BitwiseAnd => Precedence::Ampersand,
+            BinaryOperator::Plus | BinaryOperator::Minus => Precedence::PlusMinus,
             BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Modulo
             | BinaryOperator::DuckIntegerDivide
             | BinaryOperator::MyIntegerDivide
-            | BinaryOperator::StringConcat => 40,
+            | BinaryOperator::StringConcat => Precedence::MulDivModOp,
             _ => return None,
         };
-        Some(precedence)
+        Some(sql_precedence(precedence))
     }
 
     fn op_to_sql(&self, op: &Operator) -> Result<BinaryOperator> {
