@@ -1508,6 +1508,7 @@ async fn test_delete_rejects_row_caps_before_provider() -> Result<()> {
         .expect_err("aliased LIMIT must be rejected before calling delete_from");
     assert!(provider.captured_filters().is_none());
     assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a LIMIT clause"), "{err}");
 
     // 2. Filter(s.id > 0) -> Limit(1) -> Alias(s) -> Project(t.id AS id) -> Scan(t)
     let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
@@ -1530,6 +1531,7 @@ async fn test_delete_rejects_row_caps_before_provider() -> Result<()> {
         .expect_err("LIMIT over alias must be rejected before calling delete_from");
     assert!(provider.captured_filters().is_none());
     assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a LIMIT clause"), "{err}");
 
     // 3. Sort with fetch
     let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
@@ -1552,6 +1554,7 @@ async fn test_delete_rejects_row_caps_before_provider() -> Result<()> {
         .expect_err("Sort.fetch must be rejected before calling delete_from");
     assert!(provider.captured_filters().is_none());
     assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a Sort fetch limit"), "{err}");
 
     // 4. TableScan with fetch and TableScan with skip
     for (fetch, skip) in [(Some(1), None), (None, Some(1))] {
@@ -1577,6 +1580,7 @@ async fn test_delete_rejects_row_caps_before_provider() -> Result<()> {
             );
         assert!(provider.captured_filters().is_none());
         assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+        assert!(err.to_string().contains("with scan fetch or skip"), "{err}");
     }
     Ok(())
 }
