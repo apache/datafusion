@@ -2802,6 +2802,29 @@ pub struct MaterializedCteScanExecNode {
     /// columns.
     #[prost(message, optional, tag = "5")]
     pub projection: ::core::option::Option<MaterializedCteScanProjection>,
+    /// Set when the scan reports the properties of its CTE body. `partitions`
+    /// is then the partition count of the body.
+    #[prost(message, optional, tag = "6")]
+    pub body_properties: ::core::option::Option<MaterializedCteScanBodyProperties>,
+}
+/// The properties that a MaterializedCteScanExec copied from its CTE body, on
+/// the columns of the scan. Only the output ordering and the hash
+/// partitioning are sent. Other equivalence properties (equivalences,
+/// constants, other orderings) are not sent, so a decoded scan does not
+/// report them.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanBodyProperties {
+    /// Empty when the scan has no output ordering.
+    #[prost(message, repeated, tag = "1")]
+    pub ordering: ::prost::alloc::vec::Vec<PhysicalSortExprNode>,
+    /// Not set when the scan is not hash partitioned.
+    #[prost(message, optional, tag = "2")]
+    pub hash: ::core::option::Option<MaterializedCteScanHash>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanHash {
+    #[prost(message, repeated, tag = "1")]
+    pub hash_expr: ::prost::alloc::vec::Vec<PhysicalExprNode>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MaterializedCteScanProjection {
