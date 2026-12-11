@@ -768,6 +768,95 @@ async fn test_full_join_1k_low_cardinality_filtered() {
     }
 }
 
+// In the tests below, the left (build) side holds 1000 distinct join keys and every
+// right (probe) key is one of them, so each probe row matches exactly one build row.
+// The hash join's probe indices then form runs of the probe batch, which it slices
+// instead of copying when a run covers at least half of the batch.
+
+#[tokio::test]
+async fn test_inner_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Inner,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_left_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Left,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Right,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_full_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Full,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_semi_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::RightSemi,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_anti_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::RightAnti,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
 type JoinFilterBuilder = Box<dyn Fn(Arc<Schema>, Arc<Schema>) -> JoinFilter>;
 
 struct JoinFuzzTestCase {
@@ -1520,20 +1609,59 @@ fn make_staggered_batches_i32_with_key_range(
     with_extra_column: bool,
 ) -> Vec<RecordBatch> {
     let mut rng = rand::rng();
-    let mut input12: Vec<(i32, i32)> = vec![(0, 0); len];
+    let keys = (0..len)
+        .map(|_| {
+            (
+                rng.random_range(0..key_range),
+                rng.random_range(0..key_range),
+            )
+        })
+        .collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Like [`make_staggered_batches_i32`], but with the `len` distinct join keys
+/// `(i / 100, i % 100)` for `i` in `0..len`
+fn make_staggered_batches_i32_unique_keys(
+    len: usize,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let keys = (0..len as i32).map(|i| (i / 100, i % 100)).collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Like [`make_staggered_batches_i32`], but with each join key drawn from the
+/// `key_count` keys of [`make_staggered_batches_i32_unique_keys`]
+fn make_staggered_batches_i32_matching_unique_keys(
+    len: usize,
+    key_count: usize,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let mut rng = rand::rng();
+    let keys = (0..len)
+        .map(|_| {
+            let i = rng.random_range(0..key_count as i32);
+            (i / 100, i % 100)
+        })
+        .collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Randomly sized record batches with the join keys `keys`, sorted, in 'a' and 'b',
+/// and random int32 columns 'x' and, if `with_extra_column`, 'y'
+fn make_staggered_batches_i32_with_keys(
+    mut keys: Vec<(i32, i32)>,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let mut rng = rand::rng();
+    let len = keys.len();
     let mut input3: Vec<i32> = vec![0; len];
     let mut input4: Vec<i32> = vec![0; len];
-    for v in &mut input12 {
-        *v = (
-            rng.random_range(0..key_range),
-            rng.random_range(0..key_range),
-        );
-    }
     rng.fill(&mut input3[..]);
     rng.fill(&mut input4[..]);
-    input12.sort_unstable();
-    let input1 = Int32Array::from_iter_values(input12.clone().into_iter().map(|k| k.0));
-    let input2 = Int32Array::from_iter_values(input12.clone().into_iter().map(|k| k.1));
+    keys.sort_unstable();
+    let input1 = Int32Array::from_iter_values(keys.iter().map(|k| k.0));
+    let input2 = Int32Array::from_iter_values(keys.iter().map(|k| k.1));
     let input3 = Int32Array::from_iter(input3.into_iter().map(|v| {
         // ~10% NULLs in filter column to exercise NULL filter handling
         if rng.random_range(0..10) == 0 {
