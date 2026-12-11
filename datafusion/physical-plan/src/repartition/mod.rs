@@ -46,7 +46,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::transpose;
 use datafusion_common::{
-    ColumnStatistics, DataFusionError, HashMap, SplitPoint, assert_or_internal_err,
+    ColumnStatisticsMap, DataFusionError, HashMap, SplitPoint, assert_or_internal_err,
     internal_datafusion_err, internal_err,
 };
 use datafusion_common::{Result, not_impl_err};
@@ -2004,11 +2004,8 @@ impl ExecutionPlan for RepartitionExec {
                 .unwrap_or(Precision::Absent);
 
             // Make all column stats unknown
-            stats.column_statistics = stats
-                .column_statistics
-                .iter()
-                .map(|_| ColumnStatistics::new_unknown())
-                .collect();
+            stats.column_statistics =
+                ColumnStatisticsMap::new_unknown(stats.column_statistics.len());
 
             Ok(Arc::new(stats))
         } else {

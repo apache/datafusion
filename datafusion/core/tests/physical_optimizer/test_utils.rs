@@ -4,6 +4,7 @@
 
 //! Test utilities for physical optimizer tests
 
+use datafusion_common::ColumnStatisticsMap;
 use std::fmt::{Display, Formatter};
 use std::sync::{Arc, LazyLock};
 
@@ -103,7 +104,7 @@ fn int64_stats() -> ColumnStatistics {
     }
 }
 
-fn column_stats() -> Vec<ColumnStatistics> {
+fn column_stats() -> ColumnStatisticsMap {
     vec![
         int64_stats(), // a
         int64_stats(), // b
@@ -111,6 +112,7 @@ fn column_stats() -> Vec<ColumnStatistics> {
         ColumnStatistics::default(),
         ColumnStatistics::default(),
     ]
+    .into()
 }
 
 /// Create parquet datasource exec using schema from [`schema`].

@@ -6228,7 +6228,8 @@ mod tests {
         let input_stats = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![column_stats(1, 100, 100), column_stats(1, 50, 50)],
+            column_statistics: vec![column_stats(1, 100, 100), column_stats(1, 50, 50)]
+                .into(),
         };
         let left: Arc<dyn ExecutionPlan> =
             Arc::new(StatisticsExec::new(input_stats.clone(), schema.clone()));

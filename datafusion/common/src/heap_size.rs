@@ -700,7 +700,7 @@ mod tests {
         let stats = Statistics {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![col],
+            column_statistics: vec![col].into(),
         };
         assert!(size(&stats) > 0);
     }

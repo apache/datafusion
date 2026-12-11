@@ -978,7 +978,7 @@ mod tests {
             Statistics {
                 num_rows: Precision::Exact(1_000),
                 total_byte_size: Precision::Exact(8_000),
-                column_statistics: vec![ColumnStatistics::new_unknown()],
+                column_statistics: vec![ColumnStatistics::new_unknown()].into(),
             },
             schema.clone(),
         ));
@@ -1003,7 +1003,7 @@ mod tests {
         let input_stats = Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Exact(8_000),
-            column_statistics: vec![ColumnStatistics::new_unknown()],
+            column_statistics: vec![ColumnStatistics::new_unknown()].into(),
         };
         let input = Arc::new(StatisticsExec::new(input_stats.clone(), schema.clone()));
         let sort = [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();

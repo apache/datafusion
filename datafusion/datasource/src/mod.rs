@@ -377,7 +377,7 @@ impl PartitionedFile {
     /// and `false` if all statistics are `Precision::Absent`.
     pub fn has_statistics(&self) -> bool {
         if let Some(stats) = &self.statistics {
-            stats.column_statistics.iter().any(|col_stats| {
+            stats.column_statistics.iter_known().any(|(_, col_stats)| {
                 col_stats.null_count != Precision::Absent
                     || col_stats.max_value != Precision::Absent
                     || col_stats.min_value != Precision::Absent
@@ -496,7 +496,8 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Absent,
-                }],
+                }]
+                .into(),
             })),
             ordering: None,
             extensions: FileExtensions::new(),
@@ -661,7 +662,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         });
 
         // Call with_statistics - should append partition column stats
@@ -711,7 +713,7 @@ mod tests {
         let file_stats = Arc::new(Statistics {
             num_rows: Precision::Exact(2),
             total_byte_size: Precision::Exact(16),
-            column_statistics: vec![],
+            column_statistics: vec![].into(),
         });
 
         let stats = pf.with_statistics(file_stats).statistics.unwrap();

@@ -15,7 +15,7 @@ use crate::utils::collect_columns;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion_common::stats::{ColumnStatistics, Precision};
+use datafusion_common::stats::{ColumnStatistics, ColumnStatisticsMap, Precision};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Result, ScalarValue, Statistics, assert_or_internal_err, internal_datafusion_err,
@@ -651,7 +651,7 @@ impl ProjectionExprs {
     ///                 .with_min_value(Precision::Exact(ScalarValue::Int32(Some(-10))))
     ///                 .with_max_value(Precision::Exact(ScalarValue::Int32(Some(200))))
     ///                 .with_distinct_count(Precision::Exact(25)),
-    ///         ],
+    ///         ].into(),
     ///     };
     ///
     ///     // Create a projection that selects columns c and a (indices 2 and 0)
@@ -723,7 +723,7 @@ impl ProjectionExprs {
         input_schema: Option<&Schema>,
         output_schema: &Schema,
     ) -> Result<Statistics> {
-        let mut column_statistics = Vec::with_capacity(self.exprs.len());
+        let mut column_statistics = ColumnStatisticsMap::default();
 
         for (index, proj_expr) in self.exprs.iter().enumerate() {
             let expr = &proj_expr.expr;
@@ -877,7 +877,7 @@ impl ProjectionExprs {
 #[doc(hidden)]
 pub fn expr_column_statistics(
     expr: &dyn PhysicalExpr,
-    column_stats: &[ColumnStatistics],
+    column_stats: &ColumnStatisticsMap,
     input_schema: Option<&Schema>,
     data_type: &DataType,
 ) -> ColumnStatistics {
@@ -900,7 +900,7 @@ pub fn expr_column_statistics(
 /// [`expression_bounds_statistics`].
 fn project_column_statistics_through_expr(
     expr: &dyn PhysicalExpr,
-    column_stats: &[ColumnStatistics],
+    column_stats: &ColumnStatisticsMap,
     input_schema: Option<&Schema>,
 ) -> ColumnStatistics {
     if let Some(col) = expr.downcast_ref::<Column>() {
@@ -993,7 +993,7 @@ fn project_column_statistics_through_expr(
 /// in SQL comparisons, so they are excluded from derived statistics here.
 fn expression_bounds_statistics(
     expr: &dyn PhysicalExpr,
-    column_stats: &[ColumnStatistics],
+    column_stats: &ColumnStatisticsMap,
     input_schema: Option<&Schema>,
 ) -> ColumnStatistics {
     let input_bounds = expr
@@ -1072,7 +1072,7 @@ fn is_within_extrema(
 }
 
 fn column_statistics_at(
-    column_stats: &[ColumnStatistics],
+    column_stats: &ColumnStatisticsMap,
     index: usize,
 ) -> ColumnStatistics {
     column_stats
@@ -2662,8 +2662,11 @@ pub(crate) mod tests {
                         target.clone(),
                         None,
                     );
-                    let output =
-                        project_column_statistics_through_expr(&expr, &[input], None);
+                    let output = project_column_statistics_through_expr(
+                        &expr,
+                        &vec![input].into(),
+                        None,
+                    );
                     assert_eq!(
                         output,
                         ColumnStatistics {
@@ -2761,7 +2764,8 @@ pub(crate) mod tests {
                     null_count: Precision::Absent,
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -2851,7 +2855,8 @@ pub(crate) mod tests {
                     null_count: Precision::Exact(0),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -2897,7 +2902,8 @@ pub(crate) mod tests {
                     null_count: Precision::Exact(0),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(result, expected);
@@ -3459,11 +3465,12 @@ pub(crate) mod tests {
     fn test_expr_column_statistics_needs_interval_support() {
         let decimal =
             |value| Precision::Exact(ScalarValue::Decimal128(Some(value), 10, 2));
-        let column_stats = vec![
+        let column_stats: ColumnStatisticsMap = vec![
             ColumnStatistics::new_unknown()
                 .with_min_value(decimal(1))
                 .with_max_value(decimal(9)),
-        ];
+        ]
+        .into();
         let sum = BinaryExpr::new(
             Arc::new(Column::new("d", 0)),
             Operator::Plus,
@@ -3551,7 +3558,10 @@ pub(crate) mod tests {
         let output_schema = projection.project_schema(&get_schema())?;
         let output_stats = projection.project_statistics(input_stats, &output_schema)?;
 
-        assert_eq!(output_stats.column_statistics, vec![col0.clone(), col0]);
+        assert_eq!(
+            output_stats.column_statistics,
+            vec![col0.clone(), col0].into()
+        );
         Ok(())
     }
 
@@ -3895,7 +3905,7 @@ pub(crate) mod tests {
             let input_stats = Statistics {
                 num_rows,
                 total_byte_size: Precision::Absent,
-                column_statistics: Statistics::unknown_column(&input_schema),
+                column_statistics: Statistics::unknown_column(&input_schema).into(),
             };
             let output_stats =
                 projection.project_statistics(input_stats, &output_schema)?;

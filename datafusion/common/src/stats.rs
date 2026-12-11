@@ -12,6 +12,9 @@ use crate::error::_plan_err;
 use crate::utils::aggregate::precision_add;
 use arrow::datatypes::{DataType, Schema};
 
+mod column_statistics_map;
+pub use column_statistics_map::{ColumnStatisticsMap, IntoIter, Iter};
+
 /// Represents a value with a degree of certainty. `Precision` is used to
 /// propagate information the precision of statistical values.
 #[derive(Clone, PartialEq, Eq, Default, Copy)]
@@ -364,9 +367,9 @@ pub struct Statistics {
     pub total_byte_size: Precision<usize>,
     /// Statistics on a column level.
     ///
-    /// It must contains a [`ColumnStatistics`] for each field in the schema of
-    /// the table to which the [`Statistics`] refer.
-    pub column_statistics: Vec<ColumnStatistics>,
+    /// Its length must equal the number of fields in the schema of the table
+    /// to which the [`Statistics`] refer.
+    pub column_statistics: ColumnStatisticsMap,
 }
 
 /// Returns `true` when the statistics prove that the input contains no rows.
@@ -404,7 +407,7 @@ impl Default for Statistics {
         Self {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
-            column_statistics: vec![],
+            column_statistics: ColumnStatisticsMap::default(),
         }
     }
 }
@@ -416,7 +419,7 @@ impl Statistics {
         Self {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
-            column_statistics: Statistics::unknown_column(schema),
+            column_statistics: ColumnStatisticsMap::new_unknown(schema.fields().len()),
         }
     }
 
@@ -479,11 +482,7 @@ impl Statistics {
     pub fn to_inexact(mut self) -> Self {
         self.num_rows = self.num_rows.to_inexact();
         self.total_byte_size = self.total_byte_size.to_inexact();
-        self.column_statistics = self
-            .column_statistics
-            .into_iter()
-            .map(|s| s.to_inexact())
-            .collect();
+        self.column_statistics = self.column_statistics.map_known(|s| s.to_inexact());
         self
     }
 
@@ -498,43 +497,9 @@ impl Statistics {
     }
 
     fn project_impl(mut self, projection: Option<&[usize]>) -> Self {
-        let Some(projection) = projection.map(AsRef::as_ref) else {
-            return self;
-        };
-
-        #[expect(clippy::large_enum_variant)]
-        enum Slot {
-            /// The column is taken and put into the specified statistics location
-            Taken(usize),
-            /// The original columns is present
-            Present(ColumnStatistics),
+        if let Some(projection) = projection {
+            self.column_statistics = self.column_statistics.project(projection);
         }
-
-        // Convert to Vec<Slot> so we can avoid copying the statistics
-        let mut columns: Vec<_> = std::mem::replace(
-            &mut self.column_statistics,
-            Vec::with_capacity(projection.len()),
-        )
-        .into_iter()
-        .map(Slot::Present)
-        .collect();
-
-        for idx in projection.iter() {
-            let next_idx = self.column_statistics.len();
-            let slot = std::mem::replace(
-                columns.get_mut(*idx).expect("projection out of bounds"),
-                Slot::Taken(next_idx),
-            );
-            match slot {
-                // The column was there, so just move it
-                Slot::Present(col) => self.column_statistics.push(col),
-                // The column was taken, so copy from the previous location
-                Slot::Taken(prev_idx) => self
-                    .column_statistics
-                    .push(self.column_statistics[prev_idx].clone()),
-            }
-        }
-
         self
     }
 
@@ -618,33 +583,30 @@ impl Statistics {
             }
             _ => None,
         };
-        self.column_statistics = self
-            .column_statistics
-            .into_iter()
-            .map(|cs| {
-                let mut cs = cs.to_inexact();
-                // Scale byte_size by the row ratio
-                cs.byte_size = match (cs.byte_size, ratio) {
-                    (Precision::Exact(n) | Precision::Inexact(n), Some(ratio)) => {
-                        Precision::Inexact((n as f64 * ratio) as usize)
-                    }
-                    _ => Precision::Absent,
-                };
-                // NDV can never exceed the number of rows
-                if let Some(&rows) = self.num_rows.get_value() {
-                    cs.distinct_count = cs.distinct_count.min(&Precision::Inexact(rows));
+        let num_rows = self.num_rows;
+        let columns = std::mem::take(&mut self.column_statistics);
+        self.column_statistics = columns.map_known(|cs| {
+            let mut cs = cs.to_inexact();
+            // Scale byte_size by the row ratio
+            cs.byte_size = match (cs.byte_size, ratio) {
+                (Precision::Exact(n) | Precision::Inexact(n), Some(ratio)) => {
+                    Precision::Inexact((n as f64 * ratio) as usize)
                 }
-                cs
-            })
-            .collect();
+                _ => Precision::Absent,
+            };
+            // NDV can never exceed the number of rows
+            if let Some(&rows) = num_rows.get_value() {
+                cs.distinct_count = cs.distinct_count.min(&Precision::Inexact(rows));
+            }
+            cs
+        });
 
         // Compute total_byte_size as sum of column byte_size values if all are present,
         // otherwise fall back to scaling the original total_byte_size
         let sum_scan_bytes: Option<usize> = self
             .column_statistics
-            .iter()
-            .map(|cs| cs.byte_size.get_value().copied())
-            .try_fold(0usize, |acc, val| val.map(|v| acc + v));
+            .all_known(|cs| cs.byte_size.get_value().copied())
+            .map(|sizes| sizes.sum());
 
         self.total_byte_size = match sum_scan_bytes {
             Some(sum) => Precision::Inexact(sum),
@@ -736,10 +698,10 @@ impl Statistics {
         let num_cols = first.column_statistics.len();
         let mut num_rows = first.num_rows;
         let mut total_byte_size = first.total_byte_size;
-        let mut column_statistics = first.column_statistics.clone();
-        for col_stats in &mut column_statistics {
-            cast_sum_value_to_sum_type_in_place(&mut col_stats.sum_value);
-        }
+        let mut column_statistics = first.column_statistics.clone().map_known(|mut c| {
+            cast_sum_value_to_sum_type_in_place(&mut c.sum_value);
+            c
+        });
 
         // Merge the remaining items in a single pass.
         for (i, stat) in std::iter::once(second).chain(items).enumerate() {
@@ -757,30 +719,33 @@ impl Statistics {
             // Uses precision_add for sum (reuses the lhs accumulator for
             // direct numeric addition), while preserving the NDV update
             // ordering required by estimate_ndv_with_overlap.
-            for (col_stats, item_cs) in
-                column_statistics.iter_mut().zip(&stat.column_statistics)
-            {
-                col_stats.null_count = col_stats.null_count.add(&item_cs.null_count);
+            // Every merge below yields `Absent` when either side is
+            // `Absent`, so a column unknown on either side stays unknown.
+            column_statistics.merge_known_with(
+                &stat.column_statistics,
+                |col_stats, item_cs| {
+                    col_stats.null_count = col_stats.null_count.add(&item_cs.null_count);
 
-                // NDV must be computed before min/max update (needs pre-merge ranges)
-                col_stats.distinct_count = match (
-                    col_stats.distinct_count.get_value(),
-                    item_cs.distinct_count.get_value(),
-                ) {
-                    (Some(&l), Some(&r)) => Precision::Inexact(
-                        estimate_ndv_with_overlap(col_stats, item_cs, l, r)
-                            .unwrap_or_else(|| ndv_fallback.merge(l, r)),
-                    ),
-                    _ => Precision::Absent,
-                };
-                precision_min(&mut col_stats.min_value, &item_cs.min_value);
-                precision_max(&mut col_stats.max_value, &item_cs.max_value);
-                precision_add_for_sum_in_place(
-                    &mut col_stats.sum_value,
-                    &item_cs.sum_value,
-                );
-                col_stats.byte_size = col_stats.byte_size.add(&item_cs.byte_size);
-            }
+                    // NDV must be computed before min/max update (needs pre-merge ranges)
+                    col_stats.distinct_count = match (
+                        col_stats.distinct_count.get_value(),
+                        item_cs.distinct_count.get_value(),
+                    ) {
+                        (Some(&l), Some(&r)) => Precision::Inexact(
+                            estimate_ndv_with_overlap(col_stats, item_cs, l, r)
+                                .unwrap_or_else(|| ndv_fallback.merge(l, r)),
+                        ),
+                        _ => Precision::Absent,
+                    };
+                    precision_min(&mut col_stats.min_value, &item_cs.min_value);
+                    precision_max(&mut col_stats.max_value, &item_cs.max_value);
+                    precision_add_for_sum_in_place(
+                        &mut col_stats.sum_value,
+                        &item_cs.sum_value,
+                    );
+                    col_stats.byte_size = col_stats.byte_size.add(&item_cs.byte_size);
+                },
+            );
         }
 
         Ok(Statistics {
@@ -1622,7 +1587,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Exact(40),
                 },
-            ],
+            ]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -1645,7 +1611,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Exact(60),
                 },
-            ],
+            ]
+            .into(),
         };
 
         let items = vec![stats1, stats2];
@@ -1708,7 +1675,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int32(Some(500))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(40),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -1721,7 +1689,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Inexact(60),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![stats1, stats2];
@@ -2280,7 +2249,8 @@ mod tests {
                     distinct_count: Precision::Exact(75),
                     byte_size: Precision::Exact(8000),
                 },
-            ],
+            ]
+            .into(),
         };
 
         // Apply fetch of 100 rows (10% of original)
@@ -2354,7 +2324,8 @@ mod tests {
                 sum_value: Precision::Inexact(ScalarValue::Int32(Some(5050))),
                 distinct_count: Precision::Inexact(50),
                 byte_size: Precision::Inexact(4000),
-            }],
+            }]
+            .into(),
         };
 
         let result = original_stats.clone().with_fetch(Some(500), 0, 1).unwrap();
@@ -2379,7 +2350,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         let result = original_stats.clone().with_fetch(Some(50), 100, 1).unwrap();
@@ -2397,7 +2368,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Inexact(0),
             total_byte_size: Precision::Inexact(0),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         let result = original_stats.clone().with_fetch(None, 0, 1).unwrap();
@@ -2411,7 +2382,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         let result = original_stats.clone().with_fetch(None, 0, 1).unwrap();
@@ -2426,7 +2397,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         let result = original_stats.clone().with_fetch(None, 0, 1).unwrap();
@@ -2439,7 +2410,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         let result = original_stats.with_fetch(Some(1), 0, 1).unwrap();
@@ -2459,7 +2430,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(1000),
             total_byte_size: Precision::Exact(8000),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         // Skip 200, fetch 300, so we get rows 200-500
@@ -2479,7 +2450,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(1000), // per partition
             total_byte_size: Precision::Exact(8000),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         // Fetch 100 per partition, 4 partitions = 400 total
@@ -2503,7 +2474,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Absent,
-            }],
+            }]
+            .into(),
         };
 
         let result = original_stats.clone().with_fetch(Some(100), 0, 1).unwrap();
@@ -2521,7 +2493,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(100),
             total_byte_size: Precision::Exact(800),
-            column_statistics: vec![col_stats_i64(10)],
+            column_statistics: vec![col_stats_i64(10)].into(),
         };
 
         // Skip 50, fetch 100, but only 50 rows remain
@@ -2547,7 +2519,7 @@ mod tests {
         let original_stats = Statistics {
             num_rows: Precision::Exact(1000),
             total_byte_size: Precision::Exact(8000),
-            column_statistics: vec![original_col_stats.clone()],
+            column_statistics: vec![original_col_stats.clone()].into(),
         };
 
         let result = original_stats.with_fetch(Some(250), 0, 1).unwrap();
@@ -2627,7 +2599,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Exact(8000),
                 },
-            ],
+            ]
+            .into(),
         };
 
         // Apply fetch of 100 rows (10% of original)
@@ -2670,7 +2643,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Absent, // One column has no byte_size
                 },
-            ],
+            ]
+            .into(),
         };
 
         // Apply fetch of 100 rows (10% of original)
@@ -2689,7 +2663,8 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 distinct_count: Precision::Inexact(500),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
 
         let result = stats.with_fetch(Some(10), 0, 1).unwrap();
@@ -2711,7 +2686,8 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 distinct_count: Precision::Inexact(500),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
 
         let result = stats.with_fetch(Some(10), 5, 1).unwrap();
@@ -2733,7 +2709,8 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 distinct_count: Precision::Inexact(500),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
 
         let result = stats.with_fetch(Some(100), 995, 1).unwrap();
@@ -2753,7 +2730,8 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 distinct_count: Precision::Inexact(5),
                 ..Default::default()
-            }],
+            }]
+            .into(),
         };
 
         let result = stats.with_fetch(Some(10), 0, 1).unwrap();
@@ -2791,7 +2769,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Exact(40),
                 },
-            ],
+            ]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -2814,7 +2793,8 @@ mod tests {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Exact(60),
                 },
-            ],
+            ]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2];
@@ -2872,7 +2852,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int32(Some(500))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(40),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -2885,7 +2866,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Inexact(60),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2];
@@ -2946,7 +2928,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int32(Some(500))),
                 distinct_count: Precision::Exact(10),
                 byte_size: Precision::Exact(40),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats];
@@ -2994,7 +2977,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(500))),
                 distinct_count: Precision::Exact(8),
                 byte_size: Precision::Exact(80),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -3007,7 +2991,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(1000))),
                 distinct_count: Precision::Exact(15),
                 byte_size: Precision::Exact(160),
-            }],
+            }]
+            .into(),
         };
 
         let stats3 = Statistics {
@@ -3020,7 +3005,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(2000))),
                 distinct_count: Precision::Exact(25),
                 byte_size: Precision::Exact(240),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2, &stats3];
@@ -3067,7 +3053,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Float64(Some(500.5))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(80),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -3080,7 +3067,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Float64(Some(1000.0))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(80),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2];
@@ -3116,7 +3104,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(100),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -3129,7 +3118,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(100),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2];
@@ -3165,7 +3155,8 @@ mod tests {
                 sum_value: Precision::Inexact(ScalarValue::Int32(Some(500))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Inexact(40),
-            }],
+            }]
+            .into(),
         };
 
         let stats2 = Statistics {
@@ -3178,7 +3169,8 @@ mod tests {
                 sum_value: Precision::Inexact(ScalarValue::Int32(Some(1000))),
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Inexact(60),
-            }],
+            }]
+            .into(),
         };
 
         let items = vec![&stats1, &stats2];

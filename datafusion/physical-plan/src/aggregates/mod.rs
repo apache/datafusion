@@ -129,6 +129,7 @@
 //! See [`PartialReduceHashAggregateStream`] for details.
 #![expect(rustdoc::private_intra_doc_links)]
 
+use datafusion_common::ColumnStatisticsMap;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -1605,7 +1606,8 @@ impl AggregateExec {
         let input_schema = self.input.schema();
         let column_statistics = {
             // self.schema: [<group by exprs>, <aggregate exprs>]
-            let mut column_statistics = Statistics::unknown_column(&self.schema());
+            let mut column_statistics =
+                ColumnStatisticsMap::new_unknown(self.schema().fields().len());
 
             for (idx, (expr, _)) in self.group_by().expr.iter().enumerate() {
                 let key_stats = Self::group_key_statistics(
@@ -1754,10 +1756,10 @@ impl AggregateExec {
     /// that type, as `FilterExec` does for a column with no rows.
     fn nullify_group_columns_for_empty_input(
         &self,
-        mut column_statistics: Vec<ColumnStatistics>,
+        mut column_statistics: ColumnStatisticsMap,
         child_statistics: &Statistics,
         num_rows: &Precision<usize>,
-    ) -> Vec<ColumnStatistics> {
+    ) -> ColumnStatisticsMap {
         let empty_input = child_statistics.num_rows.get_value() == Some(&0);
         let emits_rows = num_rows.get_value().is_some_and(|&rows| rows > 0);
         if !empty_input || !emits_rows {
@@ -1765,11 +1767,10 @@ impl AggregateExec {
         }
 
         let schema = self.schema();
-        for (idx, column_stats) in column_statistics
-            .iter_mut()
-            .take(self.group_by().expr.len())
-            .enumerate()
-        {
+        for idx in 0..self.group_by().expr.len() {
+            let Some(column_stats) = column_statistics.get_mut(idx) else {
+                break;
+            };
             let typed_null = ScalarValue::try_from(schema.field(idx).data_type())
                 .unwrap_or(ScalarValue::Null);
             let mut null_bound = Precision::Exact(typed_null);
@@ -8221,7 +8222,8 @@ mod tests {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         let agg = build_test_aggregate(
             &schema,
@@ -8238,7 +8240,8 @@ mod tests {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         let agg_zero = build_test_aggregate(
             &schema,
@@ -8408,7 +8411,8 @@ mod tests {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -8796,7 +8800,8 @@ mod tests {
                 column_statistics: vec![
                     case.col_a_stats.clone(),
                     case.col_b_stats.clone(),
-                ],
+                ]
+                .into(),
             };
 
             let group_by = simple_group_by(&schema, &case.group_by_cols);
@@ -8833,7 +8838,8 @@ mod tests {
                     ..ColumnStatistics::new_unknown()
                 },
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         let agg = build_test_aggregate(
             &schema,
@@ -8873,7 +8879,8 @@ mod tests {
                     distinct_count: Precision::Exact(50),
                     ..ColumnStatistics::new_unknown()
                 },
-            ],
+            ]
+            .into(),
         };
 
         // CUBE-like grouping set: (a, NULL), (NULL, b), (a, b) — 3 groups
@@ -9000,7 +9007,8 @@ mod tests {
                     distinct_count: Precision::Exact(50),
                     ..ColumnStatistics::new_unknown()
                 },
-            ],
+            ]
+            .into(),
         };
 
         // GROUP BY (a + b) — not a direct column reference
@@ -9043,7 +9051,7 @@ mod tests {
         let input_stats = Statistics {
             num_rows,
             total_byte_size: Precision::Absent,
-            column_statistics: vec![a, ColumnStatistics::new_unknown()],
+            column_statistics: vec![a, ColumnStatistics::new_unknown()].into(),
         };
         let agg = build_test_aggregate_with_mode(
             &schema,
@@ -9083,7 +9091,7 @@ mod tests {
         let input_stats = Statistics {
             num_rows: Precision::Exact(1_000),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![int_bounds(1, 10)],
+            column_statistics: vec![int_bounds(1, 10)].into(),
         };
         let agg = build_test_aggregate(&schema, input_stats, grouping_set, None)?;
         let stats = StatisticsContext::new().compute(&agg, &StatisticsArgs::new())?;
@@ -9106,7 +9114,8 @@ mod tests {
         let input_stats = Statistics {
             num_rows: Precision::Exact(1_000),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown(), int_bounds(1, 10)],
+            column_statistics: vec![ColumnStatistics::new_unknown(), int_bounds(1, 10)]
+                .into(),
         };
         let b_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             col("b", &schema)?,
@@ -9155,7 +9164,8 @@ mod tests {
             column_statistics: vec![
                 ColumnStatistics::new_unknown().with_null_count(Precision::Exact(100)),
                 ColumnStatistics::new_unknown().with_null_count(Precision::Exact(0)),
-            ],
+            ]
+            .into(),
         };
         let aggregate = build_test_aggregate_with_mode(
             &schema,

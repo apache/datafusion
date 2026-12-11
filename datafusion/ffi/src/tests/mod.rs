@@ -215,7 +215,8 @@ pub fn make_test_statistics() -> Statistics {
                 distinct_count: Precision::Absent,
                 byte_size: Precision::Exact(328),
             },
-        ],
+        ]
+        .into(),
     }
 }
 

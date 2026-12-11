@@ -227,7 +227,8 @@ fn fully_defined() -> (Statistics, Schema) {
                     null_count: Precision::Exact(5),
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         },
         Schema::new(vec![
             Field::new("c1", DataType::Int32, false),
@@ -284,7 +285,8 @@ fn string_filter_ctx(
                 null_count: Precision::Exact(200),
                 distinct_count,
                 ..ColumnStatistics::new_unknown()
-            }],
+            }]
+            .into(),
         },
         Schema::new(vec![Field::new("c1", data_type, true)]),
     )

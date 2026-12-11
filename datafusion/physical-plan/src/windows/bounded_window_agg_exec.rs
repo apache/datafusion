@@ -358,7 +358,7 @@ impl BoundedWindowAggExec {
         }
         Ok(Statistics {
             num_rows: statistics.num_rows,
-            column_statistics,
+            column_statistics: column_statistics.into(),
             total_byte_size: Precision::Absent,
         })
     }
