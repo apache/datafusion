@@ -43,10 +43,13 @@ in the community:
 
 # Running Benchmarks
 
-Use `benchmark_runner` to run SQL benchmarks. It reads each suite's `.suite`
-file and exposes the suite's configuration as command-line options. Use the
-`bench.sh` shell script one level above this directory to download or generate
-required data files.
+The easiest way to create the data, run benchmarks and compare branches is the
+`bench.sh` script one level above this directory. See
+[the benchmarks README](../README.md#running-the-benchmarks) for how to use it.
+The rest of this file explains how the runner works and how to write a suite.
+
+`benchmark_runner` reads each suite's `.suite` file and exposes the suite's
+configuration as command-line options:
 
 ```shell
 cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- tpch
@@ -164,7 +167,7 @@ The SQL benchmarking tool uses the following environment variables:
 | BENCH_QUERY           | A query number to run.                                                                                                                                                                                                                                                                                                                                         |
 | BENCH_PERSIST_RESULTS | true/false to persist benchmark results. Results will be persisted in csv format so be cognizant of the size of the results.                                                                                                                                                                                                                                   |
 | BENCH_VALIDATE        | true/false to validate benchmark results against persisted results or result_query's. If both `BENCH_PERSIST_RESULTS` and `BENCH_VALIDATE` are true, persist mode runs and validation is skipped.                                                                                                                                                              |
-| BENCH_RESULTS_FILE    | Criterion runs only: write a results JSON in the `dfbench` `-o` format to this path. Each query records its peak memory pool reservation (`pool_peak_bytes`, only under a memory limit, including one set with `SET datafusion.runtime.memory_limit`) and no timings, which stay with Criterion. `bench.sh` sets it to `results/<name>/criterion/<file>.json`. |
+| BENCH_RESULTS_FILE    | Criterion runs only: write a results JSON in the `benchmark_runner` `-o` format to this path. Each query records its peak memory pool reservation (`pool_peak_bytes`, only under a memory limit, including one set with `SET datafusion.runtime.memory_limit`) and no timings, which stay with Criterion. `bench.sh` sets it to `results/<name>/criterion/<file>.json`. |
 | DATA_DIR              | Root directory for benchmark data loaded by SQL benchmark files. When unset, uses `data` (relative to the benchmarks/ directory).                                                                                                                                                                                                                              |
 | SIMULATE_LATENCY      | Simulate object store latency to mimic remote storage (e.g. S3). Adds random latency in the range 20-200ms to each object store operation.                                                                                                                                                                                                                     |
 | MEM_POOL_TYPE         | The memory pool type to use, should be one of "fair" or "greedy".                                                                                                                                                                                                                                                                                              |
@@ -470,4 +473,11 @@ If you want to add a new query:
 - Create a new directory named for the new benchmark suite.
 - Within there create a `<name>.benchmark` for each individual benchmark.
 - Populate the benchmark with directives as described above. Use the other benchmarks as examples for standardization.
-- No rust files need to be updated to run the new benchmark suite.
+- Add a `<name>/<name>.suite` metadata file (see [Suite metadata](#suite-metadata)) so
+  `benchmark_runner` can find the suite.
+- No Rust files need to be updated to run the new benchmark suite.
+- To run the suite from `bench.sh`, add `data_<name>` and `run_<name>` functions as described in
+  [Writing a new benchmark](../README.md#writing-a-new-benchmark).
+
+There is no single config file for all suite and runner options. Each suite keeps its options in
+its own `.suite` file.
