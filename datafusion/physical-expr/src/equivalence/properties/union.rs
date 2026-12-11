@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::EquivalenceProperties;
 use crate::equivalence::class::AcrossPartitions;
 use crate::equivalence::{EquivalenceGroup, GroupingEquivalenceClass};
-use crate::{ConstExpr, PhysicalSortExpr};
+use crate::{ConstExpr, PhysicalExpr, PhysicalSortExpr};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Result, internal_err};
@@ -134,14 +134,6 @@ pub fn calculate_union(
     Ok(acc)
 }
 
-#[derive(Debug)]
-enum AddedOrdering {
-    /// The ordering was added to the in progress result
-    Yes,
-    /// The ordering was not added
-    No(LexOrdering),
-}
-
 /// Builds valid output orderings of a `UnionExec`
 #[derive(Debug)]
 struct UnionEquivalentOrderingBuilder {
@@ -173,100 +165,53 @@ impl UnionEquivalentOrderingBuilder {
     ) -> Result<()> {
         let constants = source.constants();
         let properties_constants = properties.constants();
+        let source_equalities = source.eq_group();
+        let target_equalities = properties.eq_group();
+        let can_match_aliases = source_equalities.iter().any(|class| class.len() > 1)
+            && target_equalities.iter().any(|class| class.len() > 1);
         for mut ordering in source.oeq_cache.normal_cls.clone() {
-            // Progressively shorten the ordering to search for a satisfied prefix:
             loop {
-                ordering = match self.try_add_ordering(
-                    ordering,
-                    &constants,
-                    properties,
-                    &properties_constants,
-                )? {
-                    AddedOrdering::Yes => break,
-                    AddedOrdering::No(ordering) => {
-                        let mut sort_exprs: Vec<_> = ordering.into();
-                        sort_exprs.pop();
-                        if let Some(ordering) = LexOrdering::new(sort_exprs) {
-                            ordering
-                        } else {
-                            break;
-                        }
+                if properties.ordering_satisfy(ordering.clone())? {
+                    self.orderings.push(ordering);
+                    break;
+                }
+
+                if !constants.is_empty() || can_match_aliases {
+                    let previous_count = self.orderings.len();
+                    self.orderings
+                        .extend(properties.oeq_class.iter().filter_map(|existing| {
+                            Self::common_ordering(
+                                &ordering,
+                                &constants,
+                                source_equalities,
+                                existing,
+                                &properties_constants,
+                                target_equalities,
+                            )
+                        }));
+                    if self.orderings.len() > previous_count {
+                        break;
                     }
+                }
+
+                // Look for a shorter satisfied prefix.
+                if !ordering.truncate(ordering.len() - 1) {
+                    break;
                 }
             }
         }
         Ok(())
     }
 
-    /// Adds `ordering`, potentially augmented with `constants`, if it satisfies
-    /// the given `properties`.
-    ///
-    /// # Returns
-    ///
-    /// An [`AddedOrdering::Yes`] instance if the ordering was added (either
-    /// directly or augmented), or was empty. An [`AddedOrdering::No`] instance
-    /// otherwise.
-    fn try_add_ordering(
-        &mut self,
-        ordering: LexOrdering,
-        constants: &[ConstExpr],
-        properties: &EquivalenceProperties,
-        properties_constants: &[ConstExpr],
-    ) -> Result<AddedOrdering> {
-        if properties.ordering_satisfy(ordering.clone())? {
-            // If the ordering satisfies the target properties, no need to
-            // augment it with constants.
-            self.orderings.push(ordering);
-            Ok(AddedOrdering::Yes)
-        } else if self.try_find_augmented_ordering(
-            &ordering,
-            constants,
-            properties,
-            properties_constants,
-        ) {
-            // Augmented with constants to match the properties.
-            Ok(AddedOrdering::Yes)
-        } else {
-            Ok(AddedOrdering::No(ordering))
-        }
-    }
-
-    /// Attempts to add `constants` to `ordering` to satisfy the properties.
-    /// Returns `true` if augmentation took place, `false` otherwise.
-    fn try_find_augmented_ordering(
-        &mut self,
+    /// Finds a shared prefix, substituting equivalent expressions and inserting
+    /// sort keys that are constant on the other input.
+    fn common_ordering(
         ordering: &LexOrdering,
         constants: &[ConstExpr],
-        properties: &EquivalenceProperties,
-        properties_constants: &[ConstExpr],
-    ) -> bool {
-        let mut result = false;
-        // Can only augment if there are constants.
-        if !constants.is_empty() {
-            // For each equivalent ordering in properties, try and augment
-            // `ordering` with the constants to match `existing_ordering`:
-            for existing_ordering in properties.oeq_class.iter() {
-                if let Some(augmented_ordering) = Self::augment_ordering(
-                    ordering,
-                    constants,
-                    existing_ordering,
-                    properties_constants,
-                ) {
-                    self.orderings.push(augmented_ordering);
-                    result = true;
-                }
-            }
-        }
-        result
-    }
-
-    /// Attempts to augment the ordering with constants to match `existing_ordering`.
-    /// Returns `Some(ordering)` if an augmented ordering was found, `None` otherwise.
-    fn augment_ordering(
-        ordering: &LexOrdering,
-        constants: &[ConstExpr],
+        equalities: &EquivalenceGroup,
         existing_ordering: &LexOrdering,
         existing_constants: &[ConstExpr],
+        existing_equalities: &EquivalenceGroup,
     ) -> Option<LexOrdering> {
         let mut augmented_ordering = vec![];
         let mut sort_exprs = ordering.iter().peekable();
@@ -274,11 +219,12 @@ impl UnionEquivalentOrderingBuilder {
 
         // Walk in parallel down the two orderings, trying to match them up:
         while sort_exprs.peek().is_some() || existing_sort_exprs.peek().is_some() {
-            // If the next expressions are equal, add the next match. Otherwise,
-            // try and match with a constant.
-            if let Some(expr) =
-                advance_if_match(&mut sort_exprs, &mut existing_sort_exprs)
-            {
+            if let Some(expr) = advance_if_match(
+                &mut sort_exprs,
+                equalities,
+                &mut existing_sort_exprs,
+                existing_equalities,
+            ) {
                 augmented_ordering.push(expr);
             } else if let Some(expr) =
                 advance_if_matches_constant(&mut sort_exprs, existing_constants)
@@ -302,18 +248,44 @@ impl UnionEquivalentOrderingBuilder {
     }
 }
 
-/// Advances two iterators in parallel if the next expressions are equal.
-/// Otherwise, the iterators are left unchanged and returns `None`.
+/// Advances both iterators when the next sort keys have the same options and
+/// share an equivalent expression.
 fn advance_if_match<'a>(
-    iter1: &mut Peekable<impl Iterator<Item = &'a PhysicalSortExpr>>,
-    iter2: &mut Peekable<impl Iterator<Item = &'a PhysicalSortExpr>>,
+    lhs: &mut Peekable<impl Iterator<Item = &'a PhysicalSortExpr>>,
+    lhs_equalities: &EquivalenceGroup,
+    rhs: &mut Peekable<impl Iterator<Item = &'a PhysicalSortExpr>>,
+    rhs_equalities: &EquivalenceGroup,
 ) -> Option<PhysicalSortExpr> {
-    let (expr1, expr2) = (iter1.peek()?, iter2.peek()?);
-    if expr1.eq(expr2) {
-        iter1.next();
-        iter2.next().cloned()
+    let (left, right) = (lhs.peek()?, rhs.peek()?);
+    if left.options != right.options {
+        return None;
+    }
+
+    let expr = if left.expr.eq(&right.expr) {
+        &left.expr
     } else {
-        None
+        shared_equivalent_expr(&left.expr, lhs_equalities, &right.expr, rhs_equalities)?
+    };
+    let matched = PhysicalSortExpr::new(Arc::clone(expr), left.options);
+    lhs.next();
+    rhs.next();
+    Some(matched)
+}
+
+fn shared_equivalent_expr<'a>(
+    lhs: &'a Arc<dyn PhysicalExpr>,
+    lhs_equalities: &'a EquivalenceGroup,
+    rhs: &'a Arc<dyn PhysicalExpr>,
+    rhs_equalities: &'a EquivalenceGroup,
+) -> Option<&'a Arc<dyn PhysicalExpr>> {
+    match (
+        lhs_equalities.get_equivalence_class(lhs),
+        rhs_equalities.get_equivalence_class(rhs),
+    ) {
+        (Some(lhs_class), Some(rhs_class)) => lhs_class.intersection(rhs_class).next(),
+        (Some(lhs_class), None) => lhs_class.get(rhs),
+        (None, Some(rhs_class)) => rhs_class.get(lhs),
+        (None, None) => None,
     }
 }
 
@@ -333,7 +305,6 @@ fn advance_if_matches_constant<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PhysicalExpr;
     use crate::equivalence::tests::{create_test_schema, parse_sort_expr};
     use crate::expressions::col;
 
