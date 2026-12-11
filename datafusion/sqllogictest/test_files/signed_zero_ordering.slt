@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# Write the zeros as strings so the fixtures retain both signs.
+query I
+COPY (SELECT * FROM (VALUES ('0.0', '0.0', 1), ('-0.0', '0.0', 2)) AS t(f, peer, day))
+TO 'test_files/scratch/signed_zero_ordering/filter.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES ('-0.0', 1), ('0.0', 2)) AS t(f, day))
+TO 'test_files/scratch/signed_zero_ordering/probe.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1), (1, 2)) AS t(f, day))
+TO 'test_files/scratch/signed_zero_ordering/control.csv' STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros (f DOUBLE NOT NULL, peer DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day) WITH ORDER (peer, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE probe_zeros (f DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (f, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/probe.csv'
+OPTIONS ('format.has_header' 'true');
+
+# Reciprocals expose the sign because the test runner renders both zeros as 0.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+
+# Column-to-column equality cannot transfer the (peer, day) ordering to f.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = peer ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+# Match a zero literal of either sign, including through a Float16 expression.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros
+WHERE arrow_cast(f, 'Float16') = arrow_cast('-0.0', 'Float16')
+ORDER BY arrow_cast(f, 'Float16'), day;
+----
+-Infinity 2
+Infinity 1
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_f32 (f REAL NOT NULL, peer REAL NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.csv'
+OPTIONS ('format.has_header' 'true');
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_f32 WHERE f = CAST(-0.0 AS REAL) ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query RI
+SELECT 1.0 / d.f, p.day FROM filter_zeros d JOIN probe_zeros p ON p.f = d.f
+ORDER BY d.f, p.day;
+----
+-Infinity 1
+-Infinity 2
+Infinity 1
+Infinity 2
+
+query TT
+EXPLAIN SELECT d.f AS dim_f, p.day FROM filter_zeros d JOIN probe_zeros p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+<slt:ignore>physical_plan
+<slt:ignore>SortExec:<slt:ignore>HashJoinExec:<slt:ignore>
+
+statement ok
+CREATE EXTERNAL TABLE filter_int (f INT NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE probe_int (f INT NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (f, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE filter_nonzero (f DOUBLE NOT NULL, day INT NOT NULL)
+STORED AS CSV WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/control.csv'
+OPTIONS ('format.has_header' 'true');
+
+query TT
+EXPLAIN SELECT f, day FROM filter_int WHERE f = 1 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)FilterExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>
+
+query TT
+EXPLAIN SELECT f, day FROM filter_nonzero WHERE f = 1.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)FilterExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>
+
+query TT
+EXPLAIN SELECT d.f AS dim_f, p.day FROM filter_int d JOIN probe_int p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+<slt:ignore>physical_plan
+01)ProjectionExec:<slt:ignore>
+02)--HashJoinExec:<slt:ignore>
+03)----DataSourceExec:<slt:ignore>
+04)----DataSourceExec:<slt:ignore>
+
+# Descending order reverses the order of the two zeros.
+query RI
+SELECT 1.0 / f, day FROM filter_zeros WHERE f = 0.0 ORDER BY f DESC, day;
+----
+Infinity 1
+-Infinity 2
+
+query II
+SELECT f, day FROM filter_int WHERE f = 1 ORDER BY f, day;
+----
+1 1
+1 2
+
+query RI
+SELECT f, day FROM filter_nonzero WHERE f = 1.0 ORDER BY f, day;
+----
+1 1
+1 2
+
+query II
+SELECT d.f AS dim_f, p.day FROM filter_int d JOIN probe_int p ON p.f = d.f
+ORDER BY dim_f, p.day;
+----
+1 1
+1 1
+1 2
+1 2
+
+statement ok
+SET datafusion.execution.target_partitions = 4;

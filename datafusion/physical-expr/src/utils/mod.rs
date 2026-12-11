@@ -12,6 +12,7 @@ use crate::{
 };
 
 use arrow::datatypes::Schema;
+use datafusion_common::float_semantics::equality_implies_sort_tie;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -35,7 +36,8 @@ impl ConstExpr {
     ///
     /// For each equality predicate of the form `lhs = rhs`, if either side is
     /// already known constant according to `input_eqs`, or is a literal, then
-    /// the other side is also constant and will be returned as a [`ConstExpr`].
+    /// the other side is returned as a [`ConstExpr`] when equality guarantees
+    /// it has a single value in the sort comparator.
     ///
     /// Literals are treated as uniform constants across partitions, so
     /// `col = literal` produces a constant for `col` with the literal value.
@@ -71,16 +73,25 @@ impl ConstExpr {
                 let left_const = expr_constant_or_literal(binary.left(), input_eqs);
                 let right_const = expr_constant_or_literal(binary.right(), input_eqs);
 
-                if let Some(left_across) = left_const {
-                    // LEFT is constant, so RIGHT must also be constant.
-                    // Use RIGHT's known across value if available, otherwise
-                    // propagate LEFT's (e.g. Uniform from a literal).
-                    let across = right_const.unwrap_or(left_across);
-                    constants.push(ConstExpr::new(Arc::clone(binary.right()), across));
-                } else if let Some(right_across) = right_const {
-                    // RIGHT is constant, so LEFT must also be constant.
-                    constants
-                        .push(ConstExpr::new(Arc::clone(binary.left()), right_across));
+                let (expr, across) = match (left_const, right_const) {
+                    // With both sides already constant, keep the right side's
+                    // own value. The predicate need not imply bitwise equality.
+                    (Some(_), Some(right)) => {
+                        constants.push(ConstExpr::new(Arc::clone(binary.right()), right));
+                        continue;
+                    }
+                    (Some(left), None) => (binary.right(), left),
+                    (None, Some(right)) => (binary.left(), right),
+                    (None, None) => continue,
+                };
+                let known_value = match &across {
+                    AcrossPartitions::Uniform(value) => value.as_ref(),
+                    AcrossPartitions::Heterogeneous => None,
+                };
+                if expr.data_type(input_eqs.schema()).is_ok_and(|data_type| {
+                    equality_implies_sort_tie(&data_type, known_value)
+                }) {
+                    constants.push(ConstExpr::new(Arc::clone(expr), across));
                 }
             }
         }

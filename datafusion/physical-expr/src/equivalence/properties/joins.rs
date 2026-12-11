@@ -2,10 +2,13 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::sync::Arc;
+
 use super::EquivalenceProperties;
 use crate::{PhysicalExprRef, equivalence::OrderingEquivalenceClass};
 
 use arrow::datatypes::SchemaRef;
+use datafusion_common::float_semantics::equality_implies_sort_tie;
 use datafusion_common::{JoinSide, JoinType, Result};
 
 /// Calculate ordering equivalence properties for the given join operation.
@@ -20,11 +23,23 @@ pub fn join_equivalence_properties(
 ) -> Result<EquivalenceProperties> {
     let left_size = left.schema.fields.len();
     let mut result = EquivalenceProperties::new(join_schema);
+    let mut equivalent_keys = Vec::new();
+    if *join_type == JoinType::Inner {
+        // Matching join keys can differ in the sign of zero and therefore in
+        // sort order. Key comparison itself still uses the original keys.
+        for (lhs, rhs) in on {
+            if equality_implies_sort_tie(&lhs.data_type(&left.schema)?, None)
+                && equality_implies_sort_tie(&rhs.data_type(&right.schema)?, None)
+            {
+                equivalent_keys.push((Arc::clone(lhs), Arc::clone(rhs)));
+            }
+        }
+    }
     result.add_equivalence_group(left.eq_group().join(
         right.eq_group(),
         join_type,
         left_size,
-        on,
+        &equivalent_keys,
     )?)?;
 
     let EquivalenceProperties {
@@ -87,6 +102,48 @@ mod tests {
 
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Fields, Schema};
+
+    #[test]
+    fn join_equality_only_transfers_sort_order_for_keys_that_tie() -> Result<()> {
+        for data_type in [
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
+            DataType::Int32,
+        ] {
+            let left_field = Field::new("build_key", data_type.clone(), false);
+            let right_field = Field::new("probe_key", data_type.clone(), false);
+            let left_schema = Arc::new(Schema::new(vec![left_field.clone()]));
+            let right_schema = Arc::new(Schema::new(vec![right_field.clone()]));
+            let join_schema = Arc::new(Schema::new(vec![left_field, right_field]));
+            let build_key = col("build_key", &left_schema)?;
+            let probe_key = col("probe_key", &right_schema)?;
+            let probe_order =
+                crate::PhysicalSortExpr::new_default(Arc::clone(&probe_key));
+            let properties = join_equivalence_properties(
+                EquivalenceProperties::new(left_schema),
+                EquivalenceProperties::new_with_orderings(right_schema, [[probe_order]]),
+                &JoinType::Inner,
+                Arc::clone(&join_schema),
+                &[false, true],
+                Some(JoinSide::Right),
+                &[(Arc::clone(&build_key), probe_key)],
+            )?;
+
+            assert!(properties.ordering_satisfy([
+                crate::PhysicalSortExpr::new_default(col("probe_key", &join_schema)?,)
+            ])?);
+            assert_eq!(
+                properties.ordering_satisfy([crate::PhysicalSortExpr::new_default(
+                    build_key
+                )])?,
+                data_type == DataType::Int32,
+                "{data_type}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_join_equivalence_properties() -> Result<()> {
