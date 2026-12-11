@@ -482,140 +482,98 @@ in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.</p>
 <section id="removed-temporary-aggregation-migration-flag">
 <h3>Removed temporary aggregation migration flag<a class="headerlink" href="#removed-temporary-aggregation-migration-flag" title="Link to this heading">#</a></h3>
-<p>The <code class="docutils literal notranslate"><span class="pre">datafusion.execution.enable_migration_aggregate</span></code> flag provided a temporary
-fallback during the aggregation refactor: setting it to <code class="docutils literal notranslate"><span class="pre">false</span></code> selected the old
-implementation if users encountered a bug in the new one. As previously documented,
-the flag and old implementation have now been removed after the 56.0.0 release.
-See <a class="reference external" href="https://github.com/apache/datafusion/issues/25902">tracking issue #25902</a> for
-background.</p>
-<p>Remove any explicit setting of this flag from your configuration, including any
-use of the <code class="docutils literal notranslate"><span class="pre">ExecutionOptions::enable_migration_aggregate</span></code> Rust field. No replacement
-is needed. The new implementation was already enabled by default, so default query
-behavior is unchanged.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">datafusion.execution.enable_migration_aggregate</span></code> flag and the old
+aggregation implementation it selected have been removed (<a class="reference external" href="https://github.com/apache/datafusion/pull/27743">#27743</a>). Remove
+any explicit setting of the flag, including the
+<code class="docutils literal notranslate"><span class="pre">ExecutionOptions::enable_migration_aggregate</span></code> Rust field. No replacement is
+needed: the new implementation was already the default.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- Remove statements like this one</span>
+<span class="k">SET</span><span class="w"> </span><span class="n">datafusion</span><span class="p">.</span><span class="n">execution</span><span class="p">.</span><span class="n">enable_migration_aggregate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">false</span><span class="p">;</span>
+</pre></div>
+</div>
 </section>
 <section id="parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata">
 <h3><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata<a class="headerlink" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code> keeps the <code class="docutils literal notranslate"><span class="pre">ParquetMetaData</span></code> of every file it writes so that it can
-be read back with <code class="docutils literal notranslate"><span class="pre">ParquetSink::written()</span></code>. That is unchanged for sinks you
-construct yourself. Retention can now be turned off with
-<code class="docutils literal notranslate"><span class="pre">ParquetSink::with_retain_written_metadata(false)</span></code>, and the sinks that
-<code class="docutils literal notranslate"><span class="pre">ParquetFormat::create_writer_physical_plan</span></code> builds for <code class="docutils literal notranslate"><span class="pre">COPY</span></code> and <code class="docutils literal notranslate"><span class="pre">INSERT</span></code> do
-so: nothing on that path reads the metadata, and keeping it made the memory of a
-statement grow with the number of files written (see <a class="reference external" href="https://github.com/apache/datafusion/issues/27026">#27026</a>). If you relied on
-downcasting the sink of such a plan to call <code class="docutils literal notranslate"><span class="pre">written()</span></code>, construct the
-<code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code> yourself instead.</p>
-<p>The retention setting is not part of the protobuf encoding of a <code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>.
-A sink decoded with <code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code>, for example on a remote executor of a
-distributed engine, is built with <code class="docutils literal notranslate"><span class="pre">ParquetSink::new</span></code> and retains metadata again,
-even if the sink that was encoded had turned it off.</p>
+<p><code class="docutils literal notranslate"><span class="pre">COPY</span></code> and <code class="docutils literal notranslate"><span class="pre">INSERT</span></code> no longer keep the <code class="docutils literal notranslate"><span class="pre">ParquetMetaData</span></code> of the files they
+write, so that memory does not grow with the number of files written
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27027">#27027</a>). If you downcast the sink of such a plan to call <code class="docutils literal notranslate"><span class="pre">written()</span></code>,
+construct the <code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code> yourself instead and don’t call
+<code class="docutils literal notranslate"><span class="pre">ParquetSink::with_retain_written_metadata(false)</span></code>.</p>
 </section>
 <section id="range-partitioning-accepts-equal-split-points">
 <h3>Range partitioning accepts equal split points<a class="headerlink" href="#range-partitioning-accepts-equal-split-points" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">datafusion_common::validate_range_split_points</span></code> and the logical and physical
-<code class="docutils literal notranslate"><span class="pre">RangePartitioning</span></code> constructors now accept equal adjacent split points.
-Previously, split points had to be strictly ordered; they must now be
-non-decreasing according to the supplied sort options. Equal adjacent split
-points describe empty partitions. Keys equal to a repeated split point go to the
-partition after its last occurrence.</p>
-<p>Callers that relied on duplicate rejection must additionally reject adjacent
-points that compare equal under those sort options.</p>
-</section>
-<section id="new-field-dictionary-read-max-distinct-values-added-to-parquetoptions">
-<span id="new-field-dictionary_read_max_distinct_values-added-to-parquetoptions"></span><h3>New field <code class="docutils literal notranslate"><span class="pre">dictionary_read_max_distinct_values</span></code> added to <code class="docutils literal notranslate"><span class="pre">ParquetOptions</span></code><a class="headerlink" href="#new-field-dictionary-read-max-distinct-values-added-to-parquetoptions" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">ParquetOptions</span></code> gained <code class="docutils literal notranslate"><span class="pre">dictionary_read_max_distinct_values:</span> <span class="pre">Option&lt;usize&gt;</span></code>.
-<code class="docutils literal notranslate"><span class="pre">Some(cap)</span></code> enables dictionary inference and promotes eligible top-level string
-and binary columns only when every data page is dictionary encoded and
-the per-file sum of row-group cardinality upper bounds is at most <code class="docutils literal notranslate"><span class="pre">cap</span></code>. Missing
-NDVs use the non-null row count when available and otherwise use the row count.
-The cap takes precedence over <code class="docutils literal notranslate"><span class="pre">enable_rle_to_dictionary</span></code>. It does not demote a
-dictionary type declared by a file’s embedded Arrow schema; a field that is
-dictionary in one file and plain in another is still merged as plain.</p>
-<p>Large row-group dictionaries can be slower because each output batch can retain
-the whole dictionary. Benchmark representative data before setting a high cap.</p>
-<p>Exhaustive Rust and generated protobuf <code class="docutils literal notranslate"><span class="pre">ParquetOptions</span></code> literals must add this
-field as <code class="docutils literal notranslate"><span class="pre">None</span></code> or use <code class="docutils literal notranslate"><span class="pre">..Default::default()</span></code>. The wire format is compatible.</p>
+<p><code class="docutils literal notranslate"><span class="pre">datafusion_common::validate_range_split_points</span></code> and <code class="docutils literal notranslate"><span class="pre">RangePartitioning</span></code>
+constructors now accept non-decreasing split points instead of requiring
+strictly ordered ones. Equal adjacent split points describe empty partitions
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27384">#27384</a>).</p>
+<p>If your code relied on these functions returning an error for duplicate split
+points, check for duplicates yourself before calling them.</p>
 </section>
 <section id="substrait-consumers-use-explicit-scope-context">
 <h3>Substrait consumers use explicit scope context<a class="headerlink" href="#substrait-consumers-use-explicit-scope-context" title="Link to this heading">#</a></h3>
-<p>Add a final <code class="docutils literal notranslate"><span class="pre">&amp;SubstraitConsumerContext</span></code> argument to custom relation and expression
-callbacks on <code class="docutils literal notranslate"><span class="pre">SubstraitConsumer</span></code>. Forward it when calling conversion helpers or
-consuming child relations and expressions.</p>
-<p>Remove implementations of <code class="docutils literal notranslate"><span class="pre">push_outer_schema</span></code>, <code class="docutils literal notranslate"><span class="pre">pop_outer_schema</span></code>,
+<p>Custom relation and expression callbacks on <code class="docutils literal notranslate"><span class="pre">SubstraitConsumer</span></code> take a final
+<code class="docutils literal notranslate"><span class="pre">&amp;SubstraitConsumerContext</span></code> argument, which replaces the push and pop scope
+methods (<a class="reference external" href="https://github.com/apache/datafusion/pull/26890">#26890</a>). Forward it when calling conversion helpers or consuming
+child relations and expressions:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">consume_filter</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">rel</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">FilterRel</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="n">LogicalPlan</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">input</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">consume_rel</span><span class="p">(</span><span class="n">rel</span><span class="p">.</span><span class="n">input</span><span class="p">.</span><span class="n">as_deref</span><span class="p">().</span><span class="n">unwrap</span><span class="p">()).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="c1">// ...</span>
+<span class="p">}</span>
+
+<span class="c1">// After</span>
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">consume_filter</span><span class="p">(</span>
+<span class="w">    </span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span>
+<span class="w">    </span><span class="n">rel</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">FilterRel</span><span class="p">,</span>
+<span class="w">    </span><span class="n">context</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">SubstraitConsumerContext</span><span class="p">,</span>
+<span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="n">LogicalPlan</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">input</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">consume_rel</span><span class="p">(</span><span class="n">rel</span><span class="p">.</span><span class="n">input</span><span class="p">.</span><span class="n">as_deref</span><span class="p">().</span><span class="n">unwrap</span><span class="p">(),</span><span class="w"> </span><span class="n">context</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="c1">// ...</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>Remove implementations of <code class="docutils literal notranslate"><span class="pre">push_outer_schema</span></code>, <code class="docutils literal notranslate"><span class="pre">pop_outer_schema</span></code>,
 <code class="docutils literal notranslate"><span class="pre">get_outer_schema</span></code>, <code class="docutils literal notranslate"><span class="pre">push_lambda_parameters</span></code>, <code class="docutils literal notranslate"><span class="pre">pop_lambda_parameters</span></code>, and
-<code class="docutils literal notranslate"><span class="pre">lambda_variable</span></code>, and remove embedded <code class="docutils literal notranslate"><span class="pre">DefaultSubstraitLambdaConsumer</span></code> values.
-Use the context’s <code class="docutils literal notranslate"><span class="pre">get_outer_schema</span></code> and <code class="docutils literal notranslate"><span class="pre">lambda_variable</span></code> methods to resolve
-outer references and lambda parameters. To enter a scope, derive a child with
-<code class="docutils literal notranslate"><span class="pre">context.with_outer_schema(...)</span></code> or <code class="docutils literal notranslate"><span class="pre">context.with_lambda_parameters(...)</span></code> and pass
-it to nested conversions. No pop operation is needed; the parent stays unchanged.</p>
-<p><code class="docutils literal notranslate"><span class="pre">from_substrait_plan</span></code> and <code class="docutils literal notranslate"><span class="pre">from_substrait_plan_with_consumer</span></code> create the root
-context. For a new conversion started directly through a helper, pass
-<code class="docutils literal notranslate"><span class="pre">&amp;SubstraitConsumerContext::default()</span></code>. Nested conversions must receive the current
-context.</p>
-<p>Custom scoped values can be stored with <code class="docutils literal notranslate"><span class="pre">context.with_extension(Arc::new(value))</span></code>
-and retrieved with <code class="docutils literal notranslate"><span class="pre">context.get_extension::&lt;MyScope&gt;()</span></code>. Pass the returned child
-context to nested conversions. Children inherit values; replacing a value leaves
-parents and siblings unchanged. The values themselves are shared through <code class="docutils literal notranslate"><span class="pre">Arc</span></code>.</p>
-<p>Update logical-plan snapshots if needed: generated lambda parameter names are
-local to lexical scopes, so sibling lambdas may reuse names.</p>
+<code class="docutils literal notranslate"><span class="pre">lambda_variable</span></code>, and remove embedded <code class="docutils literal notranslate"><span class="pre">DefaultSubstraitLambdaConsumer</span></code> values.</p></li>
+<li><p>Resolve outer references and lambda parameters with the context’s
+<code class="docutils literal notranslate"><span class="pre">get_outer_schema</span></code> and <code class="docutils literal notranslate"><span class="pre">lambda_variable</span></code> methods.</p></li>
+<li><p>To enter a scope, pass <code class="docutils literal notranslate"><span class="pre">context.with_outer_schema(...)</span></code> or
+<code class="docutils literal notranslate"><span class="pre">context.with_lambda_parameters(...)</span></code> to nested conversions. No pop operation
+is needed.</p></li>
+<li><p>For a new conversion started directly through a helper, pass
+<code class="docutils literal notranslate"><span class="pre">&amp;SubstraitConsumerContext::default()</span></code>.</p></li>
+<li><p>Store custom scoped values with <code class="docutils literal notranslate"><span class="pre">context.with_extension(Arc::new(value))</span></code> and
+read them with <code class="docutils literal notranslate"><span class="pre">context.get_extension::&lt;MyScope&gt;()</span></code>.</p></li>
+</ul>
 </section>
 <section id="null-results-of-set-monotonic-aggregate-udfs">
 <h3>NULL results of set-monotonic aggregate UDFs<a class="headerlink" href="#null-results-of-set-monotonic-aggregate-udfs" title="Link to this heading">#</a></h3>
 <p>A UDAF that returns <code class="docutils literal notranslate"><span class="pre">SetMonotonicity::Increasing</span></code> or <code class="docutils literal notranslate"><span class="pre">Decreasing</span></code> must return a
-non-NULL result once it has seen a non-NULL input, and must not go back to NULL as
-more inputs are added. Window ordering inference relies on this; see <code class="docutils literal notranslate"><span class="pre">SetMonotonicity</span></code>.</p>
+non-NULL result once it has seen a non-NULL input, and must not go back to NULL
+as more inputs are added, because window ordering inference now relies on this
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27439">#27439</a>). See <a class="reference external" href="https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755"><code class="docutils literal notranslate"><span class="pre">SetMonotonicity</span></code></a> for details.</p>
 <p><code class="docutils literal notranslate"><span class="pre">AggregateFunctionExpr::get_result_ordering</span></code> now describes an ever-expanding
 frame with <code class="docutils literal notranslate"><span class="pre">NULLS</span> <span class="pre">FIRST</span></code>. <code class="docutils literal notranslate"><span class="pre">PlainAggregateWindowExpr::add_equal_orderings</span></code> is
-deprecated because it does not check the frame bounds or FILTER predicate;
-inspect the window execution plan’s equivalence properties instead.</p>
-</section>
-<section id="groupclusteringmode-full-no-longer-implies-sorted-input">
-<span id="groupclusteringmodefull-no-longer-implies-sorted-input"></span><h3><code class="docutils literal notranslate"><span class="pre">GroupClusteringMode::Full</span></code> no longer implies sorted input<a class="headerlink" href="#groupclusteringmode-full-no-longer-implies-sorted-input" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">AggregateExec</span></code> can now select <code class="docutils literal notranslate"><span class="pre">GroupClusteringMode::Full</span></code> when the input’s
-equivalence properties declare the complete <code class="docutils literal notranslate"><span class="pre">GROUP</span> <span class="pre">BY</span></code> tuple as grouped
-(contiguous within each partition), even if the input is not sorted.</p>
-<p><code class="docutils literal notranslate"><span class="pre">Full</span></code> describes group contiguity only. Code that previously used
-<code class="docutils literal notranslate"><span class="pre">group_clustering_mode()</span> <span class="pre">==</span> <span class="pre">GroupClusteringMode::Full</span></code> to infer sorted input or
-output should use <code class="docutils literal notranslate"><span class="pre">properties().output_ordering()</span></code> on the input or aggregate
-plan, respectively.</p>
+deprecated; inspect the window execution plan’s equivalence properties instead.</p>
 </section>
 <section id="datafusion-spark-moved-to-its-own-repository">
 <h3><code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> moved to its own repository<a class="headerlink" href="#datafusion-spark-moved-to-its-own-repository" title="Link to this heading">#</a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> crate is now developed and released in
-<a class="reference external" href="https://github.com/apache/datafusion-spark">apache/datafusion-spark</a>, starting
-with <code class="docutils literal notranslate"><span class="pre">57.0.0</span></code>. The crate name is unchanged.</p>
+<a class="reference external" href="https://github.com/apache/datafusion-spark">apache/datafusion-spark</a>, starting with <code class="docutils literal notranslate"><span class="pre">57.0.0</span></code> (<a class="reference external" href="https://github.com/apache/datafusion/pull/27337">#27337</a>). The crate name is
+unchanged.</p>
 <p><code class="docutils literal notranslate"><span class="pre">datafusion-cli</span></code> no longer has a <code class="docutils literal notranslate"><span class="pre">--spark</span></code> flag. The Spark SQL dialect is still
 available without the Spark function library:</p>
 <div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SET</span><span class="w"> </span><span class="n">datafusion</span><span class="p">.</span><span class="n">sql_parser</span><span class="p">.</span><span class="n">dialect</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">&#39;spark&#39;</span><span class="p">;</span>
 </pre></div>
 </div>
-</section>
-<section id="sparkoptions-mapkeydeduppolicy-and-configoptions-spark-removed">
-<span id="sparkoptions-mapkeydeduppolicy-and-configoptionsspark-removed"></span><h3><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code>, <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> removed<a class="headerlink" href="#sparkoptions-mapkeydeduppolicy-and-configoptions-spark-removed" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code> and <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code> have been removed from
-<code class="docutils literal notranslate"><span class="pre">datafusion_common::config</span></code>, along with the <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> field and the
-built-in <code class="docutils literal notranslate"><span class="pre">datafusion.spark.map_key_dedup_policy</span></code> key. The
-<a class="reference external" href="https://github.com/apache/datafusion-spark">datafusion-spark</a> extension now
-defines <code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code> as a <code class="docutils literal notranslate"><span class="pre">ConfigExtension</span></code> with the prefix <code class="docutils literal notranslate"><span class="pre">spark</span></code>.</p>
-<p><code class="docutils literal notranslate"><span class="pre">SessionStateBuilder::with_spark_features()</span></code> registers the extension. To
-register it manually, use
-<code class="docutils literal notranslate"><span class="pre">SessionConfig::with_option_extension(SparkOptions::default())</span></code>. Once
-registered, use the new key:</p>
+<p><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code> and <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code> have also been removed from
+<code class="docutils literal notranslate"><span class="pre">datafusion_common::config</span></code>, along with the <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> field and
+the <code class="docutils literal notranslate"><span class="pre">datafusion.spark.map_key_dedup_policy</span></code> key (<a class="reference external" href="https://github.com/apache/datafusion/pull/27371">#27371</a>). Use the key defined
+by the <a class="reference external" href="https://github.com/apache/datafusion-spark">apache/datafusion-spark</a> extension instead:</p>
 <div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SET</span><span class="w"> </span><span class="n">spark</span><span class="p">.</span><span class="n">map_key_dedup_policy</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">&#39;LAST_WIN&#39;</span><span class="p">;</span>
 </pre></div>
 </div>
-</section>
-<section id="parquetfilereaderfactory-adds-any-as-a-supertrait">
-<h3><code class="docutils literal notranslate"><span class="pre">ParquetFileReaderFactory</span></code> adds <code class="docutils literal notranslate"><span class="pre">Any</span></code> as a supertrait<a class="headerlink" href="#parquetfilereaderfactory-adds-any-as-a-supertrait" title="Link to this heading">#</a></h3>
-<p>To enable downcasting of <code class="docutils literal notranslate"><span class="pre">dyn</span> <span class="pre">ParquetFileReaderFactory</span></code> to concrete factory
-types (via <code class="docutils literal notranslate"><span class="pre">is::&lt;T&gt;()</span></code> / <code class="docutils literal notranslate"><span class="pre">downcast_ref::&lt;T&gt;()</span></code>), the
-<code class="docutils literal notranslate"><span class="pre">ParquetFileReaderFactory</span></code> trait now has <code class="docutils literal notranslate"><span class="pre">Any</span></code> as a supertrait:</p>
-<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">- pub trait ParquetFileReaderFactory: Debug + Send + Sync + &#39;static</span>
-<span class="gi">+ pub trait ParquetFileReaderFactory: Any + Debug + Send + Sync</span>
-</pre></div>
-</div>
-<p>The trait already required <code class="docutils literal notranslate"><span class="pre">'static</span></code>, which <code class="docutils literal notranslate"><span class="pre">Any</span></code> implies, so existing
-implementations need no changes. <code class="docutils literal notranslate"><span class="pre">ParquetSource::parquet_file_reader_factory</span></code>
-returns the trait object to downcast.</p>
 </section>
 <section id="pruningpredicate-has-a-statistics-key-type">
 <h3><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type<a class="headerlink" href="#pruningpredicate-has-a-statistics-key-type" title="Link to this heading">#</a></h3>
@@ -749,10 +707,10 @@ column, <code class="docutils literal notranslate"><span class="pre">object_stor
 aligns with the SQL specification (<a class="reference external" href="https://github.com/apache/datafusion/pull/27393">#27393</a>). Add an explicit <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> when
 output order matters. No extra sort runs if the input is already ordered that
 way.</p>
-<div class="highlight-txt notranslate"><div class="highlight"><pre><span></span>-- Before
-COPY (SELECT * FROM t) TO &#39;ordered.parquet&#39;;
--- After
-COPY (SELECT * FROM t ORDER BY c1) TO &#39;ordered.parquet&#39;;
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- Before</span>
+<span class="k">COPY</span><span class="w"> </span><span class="p">(</span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="s1">&#39;ordered.parquet&#39;</span><span class="p">;</span>
+<span class="c1">-- After</span>
+<span class="k">COPY</span><span class="w"> </span><span class="p">(</span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="w"> </span><span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">c1</span><span class="p">)</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="s1">&#39;ordered.parquet&#39;</span><span class="p">;</span>
 </pre></div>
 </div>
 </section>
@@ -775,31 +733,31 @@ clamped to the largest value.</p></li>
 <section id="partitioned-by-column-names-are-normalized-like-other-identifiers">
 <h3><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers<a class="headerlink" href="#partitioned-by-column-names-are-normalized-like-other-identifiers" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names in <code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> and <code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">EXTERNAL</span> <span class="pre">TABLE</span></code> are now
-normalized the same way as other SQL identifiers. Unquoted names are lowercased
-when <code class="docutils literal notranslate"><span class="pre">datafusion.sql_parser.enable_ident_normalization</span></code> is enabled (the default),
-and quoted names keep their exact spelling without the quotes. Previously, a
-quoted name such as <code class="docutils literal notranslate"><span class="pre">&quot;'p'&quot;</span></code> kept its quotes, so it did not match the column <code class="docutils literal notranslate"><span class="pre">'p'</span></code>,
-and an unquoted name such as <code class="docutils literal notranslate"><span class="pre">P</span></code> was not lowercased. See
-<a class="reference external" href="https://github.com/apache/datafusion/issues/9714">#9714</a> for details.</p>
-<p>Quote partition column names that contain uppercase letters, for example
-<code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span> <span class="pre">(&quot;Year&quot;)</span></code> for a <code class="docutils literal notranslate"><span class="pre">Year=2024/</span></code> directory layout, or
-<code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">t</span> <span class="pre">TO</span> <span class="pre">...</span> <span class="pre">PARTITIONED</span> <span class="pre">BY</span> <span class="pre">(&quot;Year&quot;)</span></code> for a source column named <code class="docutils literal notranslate"><span class="pre">&quot;Year&quot;</span></code>.</p>
-<p>The Rust fields <code class="docutils literal notranslate"><span class="pre">CopyToStatement::partitioned_by</span></code> and
-<code class="docutils literal notranslate"><span class="pre">CreateExternalTable::table_partition_cols</span></code> in <code class="docutils literal notranslate"><span class="pre">datafusion_sql::parser</span></code> changed
-from <code class="docutils literal notranslate"><span class="pre">Vec&lt;String&gt;</span></code> to <code class="docutils literal notranslate"><span class="pre">Vec&lt;Ident&gt;</span></code>. Use <code class="docutils literal notranslate"><span class="pre">Ident::new(&quot;p&quot;)</span></code> to build an unquoted
-name, or <code class="docutils literal notranslate"><span class="pre">Ident::with_quote('&quot;',</span> <span class="pre">&quot;P&quot;)</span></code> to build a quoted one.</p>
+normalized the same way as other SQL identifiers (<a class="reference external" href="https://github.com/apache/datafusion/pull/27808">#27808</a>).</p>
+<p>Quote partition column names that contain uppercase letters:</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- Before</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">EXTERNAL</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">t</span><span class="w"> </span><span class="n">STORED</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">PARQUET</span><span class="w"> </span><span class="n">PARTITIONED</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="p">(</span><span class="k">Year</span><span class="p">)</span><span class="w"> </span><span class="k">LOCATION</span><span class="w"> </span><span class="s1">&#39;data/&#39;</span><span class="p">;</span>
+<span class="c1">-- After</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">EXTERNAL</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">t</span><span class="w"> </span><span class="n">STORED</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">PARQUET</span><span class="w"> </span><span class="n">PARTITIONED</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="p">(</span><span class="ss">&quot;Year&quot;</span><span class="p">)</span><span class="w"> </span><span class="k">LOCATION</span><span class="w"> </span><span class="s1">&#39;data/&#39;</span><span class="p">;</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">CopyToStatement::partitioned_by</span></code> and
+<code class="docutils literal notranslate"><span class="pre">CreateExternalTable::table_partition_cols</span></code> in <code class="docutils literal notranslate"><span class="pre">datafusion_sql::parser</span></code> are now
+<code class="docutils literal notranslate"><span class="pre">Vec&lt;Ident&gt;</span></code>. Use <code class="docutils literal notranslate"><span class="pre">Ident::with_quote('&quot;',</span> <span class="pre">name)</span></code> to keep a name’s exact
+spelling.</p>
 </section>
 <section id="deprecated-expr-wildcard-has-been-removed">
 <span id="deprecated-exprwildcard-has-been-removed"></span><h3>Deprecated <code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code> has been removed<a class="headerlink" href="#deprecated-expr-wildcard-has-been-removed" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code> has been deprecated since version 46.0.0, and has been removed.
-For counting rows, use <code class="docutils literal notranslate"><span class="pre">count_all()</span></code> or <code class="docutils literal notranslate"><span class="pre">count_all_window()</span></code>.</p>
-<p>It has also been removed from the Protobuf and Substrait based serialization.</p>
+<p><code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code>, deprecated since version 46.0.0, has been removed, including
+from the Protobuf and Substrait serialization (<a class="reference external" href="https://github.com/apache/datafusion/pull/27380">#27380</a>). For counting rows,
+use <code class="docutils literal notranslate"><span class="pre">count_all()</span></code> or <code class="docutils literal notranslate"><span class="pre">count_all_window()</span></code>.</p>
 </section>
 <section id="statistics-must-have-one-columnstatistics-per-schema-field">
 <h3>Statistics must have one <code class="docutils literal notranslate"><span class="pre">ColumnStatistics</span></code> per schema field<a class="headerlink" href="#statistics-must-have-one-columnstatistics-per-schema-field" title="Link to this heading">#</a></h3>
 <p>Planning now fails with an error if an <code class="docutils literal notranslate"><span class="pre">ExecutionPlan</span></code> or <code class="docutils literal notranslate"><span class="pre">StatisticsProvider</span></code>
 reports a different number of <code class="docutils literal notranslate"><span class="pre">Statistics::column_statistics</span></code> than its schema
-has fields. Before, this could panic or return another column’s values.</p>
+has fields (<a class="reference external" href="https://github.com/apache/datafusion/pull/25694">#25694</a>). Before, this could panic or return another column’s
+values.</p>
 <p>Start from <code class="docutils literal notranslate"><span class="pre">Statistics::new_unknown</span></code>, or project a child’s statistics with
 <code class="docutils literal notranslate"><span class="pre">Statistics::project</span></code> if the plan changes its columns:</p>
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">statistics</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Statistics</span><span class="p">::</span><span class="n">new_unknown</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">.</span><span class="n">schema</span><span class="p">())</span>
@@ -807,209 +765,24 @@ has fields. Before, this could panic or return another column’s values.</p>
 </pre></div>
 </div>
 </section>
-<section id="materialized-cte-scans-have-a-projection">
-<h3>Materialized CTE scans have a projection<a class="headerlink" href="#materialized-cte-scans-have-a-projection" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScanExec</span></code> have a <code class="docutils literal notranslate"><span class="pre">projection</span></code>. It gives
-the indexes of the columns of the CTE body that the scan outputs. <code class="docutils literal notranslate"><span class="pre">None</span></code> means all
-the columns. <code class="docutils literal notranslate"><span class="pre">OptimizeProjections</span></code> uses it to remove from the body the columns
-that no scan reads.</p>
-<p>A custom optimizer rule that changes the schema of the body of a
-<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> must also change the <code class="docutils literal notranslate"><span class="pre">projection</span></code> of every scan of that CTE,
-because a scan reads the columns of the body by position. Use the methods of
-<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> below, which change the body and the scans together.</p>
-<p>The <code class="docutils literal notranslate"><span class="pre">schema</span></code> and <code class="docutils literal notranslate"><span class="pre">projection</span></code> fields of <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code> are private, so
-that the two always match. Read them with <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::schema</span></code> and
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::projection</span></code>. Narrow a scan with
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::with_projection</span></code>. To build a physical scan with a
-projection, use <code class="docutils literal notranslate"><span class="pre">MaterializedCteScanExec::with_body_projection</span></code>. It returns an
-error if the projection does not have one index for each column of the scan
-schema.</p>
-<p>The fields of <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code>, which were public in
-56.0.0, are private. Replace the 56.0.0 API as follows:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>56.0.0</p></th>
-<th class="head"><p>57.0.0</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p>Read a field of <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">id()</span></code>, <code class="docutils literal notranslate"><span class="pre">name()</span></code>, <code class="docutils literal notranslate"><span class="pre">body()</span></code>, <code class="docutils literal notranslate"><span class="pre">continuation()</span></code></p></td>
-</tr>
-<tr class="row-odd"><td><p>Read a field of <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">id()</span></code>, <code class="docutils literal notranslate"><span class="pre">name()</span></code>, <code class="docutils literal notranslate"><span class="pre">schema()</span></code></p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCteId::next</span></code>, <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::new</span></code>, <code class="docutils literal notranslate"><span class="pre">MaterializedCte::try_new</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder::new</span></code>, <code class="docutils literal notranslate"><span class="pre">scan</span></code>, <code class="docutils literal notranslate"><span class="pre">build</span></code></p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::with_new_inputs</span></code>, struct update</p></td>
-<td><p>A method in the table below</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::scans</span></code> and <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::find_in</span></code> do not change.</p>
-<p>A plan decoder uses <code class="docutils literal notranslate"><span class="pre">MaterializedCteScan::try_from_encoded</span></code> and
-<code class="docutils literal notranslate"><span class="pre">MaterializedCte::try_from_encoded</span></code>. They take the id of the serialized plan,
-give each CTE a new id, and bind its scans to it. A decoded plan therefore
-has different ids than the plan that was encoded.</p>
-<p>Build a node with
-<code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder</span></code>, which allocates the id that binds the scans to the
-node:</p>
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">builder</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">MaterializedCteBuilder</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="s">&quot;c&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">body</span><span class="p">);</span>
-<span class="c1">// One scan for each reference to the CTE.</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">continuation</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LogicalPlan</span><span class="p">::</span><span class="n">from</span><span class="p">(</span><span class="n">builder</span><span class="p">.</span><span class="n">scan</span><span class="p">());</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LogicalPlan</span><span class="p">::</span><span class="n">from</span><span class="p">(</span><span class="n">builder</span><span class="p">.</span><span class="n">build</span><span class="p">(</span><span class="n">continuation</span><span class="p">)</span><span class="o">?</span><span class="p">);</span>
-</pre></div>
-</div>
-<p>Use these methods to change a node:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>API</p></th>
-<th class="head"><p>What it does</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_continuation</span></code></p></td>
-<td><p>Replaces the continuation with the result of a closure.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_body</span></code></p></td>
-<td><p>Replaces the body with the result of a closure. The scans do not change.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::coerce_inputs</span></code></p></td>
-<td><p>Replaces the body, gives its new types to the scans, then replaces the continuation.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::prune_body_columns</span></code></p></td>
-<td><p>Removes the body columns that no scan reads. The scans read the new positions.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MaterializedCte::map_inputs_mut</span></code></p></td>
-<td><p>Calls a closure that changes the body, then the continuation, in place.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">renumber_materialized_ctes</span></code></p></td>
-<td><p>Gives each <code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code> in a plan, and its scans, a new id.</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p><code class="docutils literal notranslate"><span class="pre">map_continuation</span></code>, <code class="docutils literal notranslate"><span class="pre">map_body</span></code>, <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code> and <code class="docutils literal notranslate"><span class="pre">prune_body_columns</span></code> check
-that the scans have the names and types of the columns that they read from the
-body. A new id does not change a schema.</p>
-<p><code class="docutils literal notranslate"><span class="pre">map_inputs_mut</span></code>, <code class="docutils literal notranslate"><span class="pre">LogicalPlan::with_new_exprs</span></code> and <code class="docutils literal notranslate"><span class="pre">TreeNode::map_children</span></code>
-replace the inputs without this check. A bottom-up rule can change the body
-when it visits a child, and repair the scans when it visits the
-<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code>. <code class="docutils literal notranslate"><span class="pre">LogicalPlan::check_invariants</span></code> checks the scans of every
-<code class="docutils literal notranslate"><span class="pre">MaterializedCte</span></code>. The optimizer runs it after each rule in debug builds and
-after all rules in release builds, so a rule that leaves the scans broken fails
-with an error.</p>
-<p>A rule that changes the body must keep the scans valid:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>Change to the body</p></th>
-<th class="head"><p>What the scans need</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p>Removes columns that no scan reads</p></td>
-<td><p>Nothing if the removed columns come after every read column. Otherwise, remove them with <code class="docutils literal notranslate"><span class="pre">prune_body_columns</span></code>, which remaps the positions that the scans read.</p></td>
-</tr>
-<tr class="row-odd"><td><p>Reorders columns or removes a read column</p></td>
-<td><p>New positions. Rebuild the scans with <code class="docutils literal notranslate"><span class="pre">MaterializedCteBuilder</span></code>.</p></td>
-</tr>
-<tr class="row-even"><td><p>Changes the type of a column that a scan reads</p></td>
-<td><p>New schemas. Use <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code>.</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p>The closure of <code class="docutils literal notranslate"><span class="pre">coerce_inputs</span></code> runs on the body and then on the continuation.
-After the scans get new types, the closure must recompute the schemas of the
-continuation from its leaves, because the plans above a scan keep their old
-schemas until it does.</p>
-</section>
-<section id="null-aware-sort-merge-joins-add-a-protobuf-field">
-<h3>Null-aware sort-merge joins add a protobuf field<a class="headerlink" href="#null-aware-sort-merge-joins-add-a-protobuf-field" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec</span></code> now supports null-aware (<code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">IN</span></code>) semantics for
-uncorrelated, single-key <code class="docutils literal notranslate"><span class="pre">LeftAnti</span></code> joins without a join filter.
-The existing seven-argument <code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec::try_new</span></code> continues
-to create a non-null-aware join. Enable null-aware semantics with
-<code class="docutils literal notranslate"><span class="pre">.with_null_aware(true)?</span></code>:</p>
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">exec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SortMergeJoinExec</span><span class="p">::</span><span class="n">try_new</span><span class="p">(</span>
-<span class="w">    </span><span class="n">left</span><span class="p">,</span>
-<span class="w">    </span><span class="n">right</span><span class="p">,</span>
-<span class="w">    </span><span class="n">on</span><span class="p">,</span>
-<span class="w">    </span><span class="nb">None</span><span class="p">,</span>
-<span class="w">    </span><span class="n">JoinType</span><span class="p">::</span><span class="n">LeftAnti</span><span class="p">,</span>
-<span class="w">    </span><span class="fm">vec!</span><span class="p">[</span><span class="n">SortOptions</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="kc">true</span><span class="p">)],</span><span class="w"> </span><span class="c1">// ASC NULLS FIRST</span>
-<span class="w">    </span><span class="n">NullEquality</span><span class="p">::</span><span class="n">NullEqualsNothing</span><span class="p">,</span>
-<span class="p">)</span><span class="o">?</span>
-<span class="p">.</span><span class="n">with_null_aware</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
-</pre></div>
-</div>
-<p>Both inputs must have a single partition when executed.</p>
-<p>The generated protobuf <code class="docutils literal notranslate"><span class="pre">SortMergeJoinExecNode</span></code> type has a new
-<code class="docutils literal notranslate"><span class="pre">null_aware</span></code> field. Exhaustive struct literals must initialize it;
-<code class="docutils literal notranslate"><span class="pre">false</span></code> preserves the previous behavior:</p>
-<!-- Not run as a doctest: `datafusion-proto` is not a dependency of the `datafusion` crate, which runs the examples on this page -->
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">node</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SortMergeJoinExecNode</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="n">left</span><span class="p">,</span>
-<span class="w">    </span><span class="n">right</span><span class="p">,</span>
-<span class="w">    </span><span class="n">on</span><span class="p">,</span>
-<span class="w">    </span><span class="n">join_type</span><span class="p">,</span>
-<span class="w">    </span><span class="n">filter</span><span class="p">,</span>
-<span class="w">    </span><span class="n">sort_options</span><span class="p">,</span>
-<span class="w">    </span><span class="n">null_equality</span><span class="p">,</span>
-<span class="w">    </span><span class="n">projection</span><span class="p">,</span>
-<span class="w">    </span><span class="n">null_aware</span><span class="p">:</span><span class="w"> </span><span class="nc">false</span><span class="p">,</span>
-<span class="p">};</span>
-</pre></div>
-</div>
-<p>A binary protobuf payload without this field decodes with
-<code class="docutils literal notranslate"><span class="pre">null_aware</span> <span class="pre">=</span> <span class="pre">false</span></code>. A 56.x reader ignores the field and executes a plain
-anti join, which can return incorrect results for a null-aware plan. Upgrade
-all plan readers before sending plans with <code class="docutils literal notranslate"><span class="pre">null_aware</span> <span class="pre">=</span> <span class="pre">true</span></code>.</p>
-</section>
 <section id="aggregate-functional-dependencies-is-deprecated">
 <span id="aggregate_functional_dependencies-is-deprecated"></span><h3><code class="docutils literal notranslate"><span class="pre">aggregate_functional_dependencies</span></code> is deprecated<a class="headerlink" href="#aggregate-functional-dependencies-is-deprecated" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">aggregate_functional_dependencies</span></code> is deprecated; use
-<code class="docutils literal notranslate"><span class="pre">aggregate_functional_dependencies_with_computed_inputs</span></code> instead. Its new
-<code class="docutils literal notranslate"><span class="pre">computed_input_indices:</span> <span class="pre">&amp;[Option&lt;Vec&lt;usize&gt;&gt;]</span></code> parameter lists, for each GROUP
-BY expression, the input fields that a deterministic computed expression reads,
-or is <code class="docutils literal notranslate"><span class="pre">None</span></code> for a column reference or a volatile expression. A computed
-expression is determined by a key when every field it reads is, so the key
-stays a key of the aggregate output. The deprecated function treats every
-computed expression as not determined.</p>
-<p><strong>Migration guide:</strong></p>
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">deps</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">aggregate_functional_dependencies</span><span class="p">(</span><span class="n">input_schema</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">group_by_input_indices</span><span class="p">,</span><span class="w"> </span><span class="n">aggr_schema</span><span class="p">);</span>
-
-<span class="c1">// After</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">deps</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">aggregate_functional_dependencies_with_computed_inputs</span><span class="p">(</span>
-<span class="w">    </span><span class="n">input_schema</span><span class="p">,</span>
-<span class="w">    </span><span class="o">&amp;</span><span class="n">group_by_input_indices</span><span class="p">,</span>
-<span class="w">    </span><span class="o">&amp;</span><span class="n">computed_input_indices</span><span class="p">,</span>
-<span class="w">    </span><span class="n">aggr_schema</span><span class="p">,</span>
-<span class="p">);</span>
-</pre></div>
-</div>
-<p>See <a class="reference external" href="https://github.com/apache/datafusion/issues/27112">issue #27112</a> for details.</p>
+<p>Use <code class="docutils literal notranslate"><span class="pre">aggregate_functional_dependencies_with_computed_inputs</span></code> instead
+(<a class="reference external" href="https://github.com/apache/datafusion/pull/27113">#27113</a>). Its additional <code class="docutils literal notranslate"><span class="pre">computed_input_indices</span></code> argument lists, for each
+<code class="docutils literal notranslate"><span class="pre">GROUP</span> <span class="pre">BY</span></code> expression, the input fields that a computed expression reads.</p>
 </section>
 <section id="createfunction-argument-and-return-types-are-fieldrefs">
 <h3><code class="docutils literal notranslate"><span class="pre">CreateFunction</span></code> argument and return types are <code class="docutils literal notranslate"><span class="pre">FieldRef</span></code>s<a class="headerlink" href="#createfunction-argument-and-return-types-are-fieldrefs" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">OperateFunctionArg::data_type</span></code> is replaced by <code class="docutils literal notranslate"><span class="pre">OperateFunctionArg::field</span></code>, and
-<code class="docutils literal notranslate"><span class="pre">CreateFunction::return_type</span></code> by <code class="docutils literal notranslate"><span class="pre">CreateFunction::return_field</span></code>. Both are now
-<code class="docutils literal notranslate"><span class="pre">FieldRef</span></code>s instead of <code class="docutils literal notranslate"><span class="pre">DataType</span></code>s, so <code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">FUNCTION</span></code> can declare argument
-and return types that need field metadata, such as extension types
-(<code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">FUNCTION</span> <span class="pre">f(id</span> <span class="pre">UUID)</span> <span class="pre">RETURNS</span> <span class="pre">UUID</span> <span class="pre">...</span></code>). The argument field is named
-after the argument, or <code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code> if the argument has no name. The return field has
-the name <code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code>.</p>
-<p><strong>Migration guide:</strong></p>
-<!-- Not run as a doctest: the "Before" code uses fields that were removed and so does not compile -->
+<code class="docutils literal notranslate"><span class="pre">CreateFunction::return_type</span></code> by <code class="docutils literal notranslate"><span class="pre">CreateFunction::return_field</span></code> (<a class="reference external" href="https://github.com/apache/datafusion/pull/27102">#27102</a>).
+Both are now <code class="docutils literal notranslate"><span class="pre">FieldRef</span></code>s instead of <code class="docutils literal notranslate"><span class="pre">DataType</span></code>s, so that <code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">FUNCTION</span></code> can
+declare argument and return types that need field metadata, such as extension
+types.</p>
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// Before</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">arg_types</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">args</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="n">a</span><span class="o">|</span><span class="w"> </span><span class="n">a</span><span class="p">.</span><span class="n">data_type</span><span class="p">.</span><span class="n">clone</span><span class="p">()).</span><span class="n">collect</span><span class="p">();</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">return_type</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">definition</span><span class="p">.</span><span class="n">return_type</span><span class="p">;</span>
 </pre></div>
 </div>
-<!-- But can run the after -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// After</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">arg_types</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">args</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="n">a</span><span class="o">|</span><span class="w"> </span><span class="n">a</span><span class="p">.</span><span class="n">field</span><span class="p">.</span><span class="n">data_type</span><span class="p">().</span><span class="n">clone</span><span class="p">()).</span><span class="n">collect</span><span class="p">();</span>
 <span class="kd">let</span><span class="w"> </span><span class="n">return_type</span><span class="p">:</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">DataType</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">definition</span>
@@ -1018,80 +791,25 @@ the name <code class="docutils literal notranslate"><span class="pre">&quot;&quo
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">CreateFunction::try_new</span></code> takes <code class="docutils literal notranslate"><span class="pre">Option&lt;FieldRef&gt;</span></code> for the return type.</p>
-<p>See <a class="reference external" href="https://github.com/apache/datafusion/issues/18235">issue #18235</a> for details.</p>
-</section>
-<section id="new-match-columns-by-header-field-on-csv-options">
-<span id="new-match_columns_by_header-field-on-csv-options"></span><h3>New <code class="docutils literal notranslate"><span class="pre">match_columns_by_header</span></code> field on CSV options<a class="headerlink" href="#new-match-columns-by-header-field-on-csv-options" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">datafusion_common::config::CsvOptions</span></code> and <code class="docutils literal notranslate"><span class="pre">datafusion::prelude::CsvReadOptions</span></code>
-have a new public field, <code class="docutils literal notranslate"><span class="pre">match_columns_by_header</span></code>, which maps CSV file columns
-to the table schema by header name instead of by position. The protobuf
-messages <code class="docutils literal notranslate"><span class="pre">CsvOptions</span></code> and <code class="docutils literal notranslate"><span class="pre">CsvScanExecNode</span></code> gained the same field.</p>
-<p>Code that constructs these structs with an exhaustive struct literal must add
-the field or use <code class="docutils literal notranslate"><span class="pre">..Default::default()</span></code>. Builder methods are unaffected:</p>
-<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CsvReadOptions</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="n">has_header</span><span class="p">:</span><span class="w"> </span><span class="nc">true</span><span class="p">,</span>
-<span class="w">    </span><span class="o">..</span><span class="nb">Default</span><span class="p">::</span><span class="n">default</span><span class="p">()</span>
-<span class="p">};</span>
-
-<span class="c1">// 57.0.0</span>
-<span class="kd">let</span><span class="w"> </span><span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CsvReadOptions</span><span class="p">::</span><span class="n">new</span><span class="p">()</span>
-<span class="w">    </span><span class="p">.</span><span class="n">has_header</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span>
-<span class="w">    </span><span class="p">.</span><span class="n">match_columns_by_header</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
-</pre></div>
-</div>
 </section>
 <section id="dataframes-built-from-arrays-derive-field-nullability-from-the-data">
 <h3><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data<a class="headerlink" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">DataFrame::from_columns</span></code> and the <code class="docutils literal notranslate"><span class="pre">dataframe!</span></code> macro used to mark every field
-as nullable. They now mark a field as nullable only when its array may contain
-nulls (<code class="docutils literal notranslate"><span class="pre">Array::is_nullable</span></code>); the new <code class="docutils literal notranslate"><span class="pre">DataFrame::from_arrays</span></code> follows the same
-rule. Columns without nulls get a non-nullable schema, which lets the optimizer
-simplify expressions such as <code class="docutils literal notranslate"><span class="pre">col</span> <span class="pre">IS</span> <span class="pre">NULL</span></code> on them.</p>
-<p>Row values are unchanged, but schema inspection can differ: code that compares
-the resulting schema against a hand-written one with <code class="docutils literal notranslate"><span class="pre">nullable:</span> <span class="pre">true</span></code> for
-every field needs to be updated.</p>
+<p><code class="docutils literal notranslate"><span class="pre">DataFrame::from_columns</span></code> and the <code class="docutils literal notranslate"><span class="pre">dataframe!</span></code> macro now mark a field as
+nullable only when its array may contain nulls (<code class="docutils literal notranslate"><span class="pre">Array::is_nullable</span></code>), instead
+of marking every field as nullable (<a class="reference external" href="https://github.com/apache/datafusion/pull/26934">#26934</a>). Update code that expects every
+field of the resulting schema to be nullable.</p>
 </section>
 <section id="catalogprovider-and-schemaprovider-lookup-methods-now-return-result">
 <h3><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code><a class="headerlink" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result" title="Link to this heading">#</a></h3>
-<p>The following methods could not report errors, so implementations backed by a
-remote catalog had to return an empty list, <code class="docutils literal notranslate"><span class="pre">None</span></code>, or <code class="docutils literal notranslate"><span class="pre">false</span></code> when a request
-failed. That was indistinguishable from “no schemas”, “schema not found”, or
-“table not found”. They now return <code class="docutils literal notranslate"><span class="pre">Result</span></code>:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>Trait</p></th>
-<th class="head"><p>Method</p></th>
-<th class="head"><p>56.0.0</p></th>
-<th class="head"><p>57.0.0</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">schema_names()</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Vec&lt;String&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Vec&lt;String&gt;&gt;</span></code></p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">schema()</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Option&lt;Arc&lt;dyn</span> <span class="pre">SchemaProvider&gt;&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Option&lt;Arc&lt;dyn</span> <span class="pre">SchemaProvider&gt;&gt;&gt;</span></code></p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">table_names()</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Vec&lt;String&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;Vec&lt;String&gt;&gt;</span></code></p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">table_exist()</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Result&lt;bool&gt;</span></code></p></td>
-</tr>
-</tbody>
-</table>
-</div>
+<p>The following methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code>, so that implementations backed by a
+remote catalog can report a failed request (<a class="reference external" href="https://github.com/apache/datafusion/pull/27644">#27644</a>):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider::schema_names</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">CatalogProvider::schema</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider::table_names</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SchemaProvider::table_exist</span></code></p></li>
+</ul>
 <p>Implementations that cannot fail can wrap their existing return value in <code class="docutils literal notranslate"><span class="pre">Ok</span></code>:</p>
-<!-- Not run as a doctest: the 56.0.0 code is a trait method with a signature that no longer exists -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
 <span class="k">fn</span><span class="w"> </span><span class="nf">table_exist</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="bp">self</span><span class="p">.</span><span class="n">tables</span><span class="p">.</span><span class="n">contains_key</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
@@ -1105,7 +823,6 @@ failed. That was indistinguishable from “no schemas”, “schema not found”
 </pre></div>
 </div>
 <p>Callers need to handle the error, typically with <code class="docutils literal notranslate"><span class="pre">?</span></code>:</p>
-<!-- Not run as a doctest: the 56.0.0 code does not compile now that the methods return `Result` -->
 <div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// 56.0.0</span>
 <span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">schema</span><span class="p">(</span><span class="s">&quot;public&quot;</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">table</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">schema</span><span class="p">.</span><span class="n">table_names</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
@@ -1124,14 +841,12 @@ errors across the FFI boundary instead of dropping them.</p>
 <section id="datasource-filesource-and-datasink-serialize-only-their-own-state">
 <h3><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state<a class="headerlink" href="#datasource-filesource-and-datasink-serialize-only-their-own-state" title="Link to this heading">#</a></h3>
 <p>This change affects you if you serialize physical plans with <code class="docutils literal notranslate"><span class="pre">datafusion-proto</span></code>
-and you have your own <code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> or <code class="docutils literal notranslate"><span class="pre">DataSink</span></code>. See
-<a class="reference external" href="https://github.com/apache/datafusion/issues/27941">issue #27941</a> for the use
-case and the design.</p>
-<p><strong>Migration guide:</strong> replace each whole-plan hook with the hook for its level,
-and return only your own state. DataFusion writes the wrappers
-(<code class="docutils literal notranslate"><span class="pre">DataSourceExec</span></code>, <code class="docutils literal notranslate"><span class="pre">FileScanConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code>). A type that DataFusion
-does not define uses the <code class="docutils literal notranslate"><span class="pre">extension</span></code> arm, which carries a name and an opaque
-payload.</p>
+and you have your own <code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> or <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> (<a class="reference external" href="https://github.com/apache/datafusion/pull/26824">#26824</a>).
+See <a class="reference external" href="https://github.com/apache/datafusion/issues/27941">issue #27941</a> for the use case and the design.</p>
+<p>Replace each whole-plan hook with the hook for its level, and return only your
+own state. DataFusion writes the wrappers (<code class="docutils literal notranslate"><span class="pre">DataSourceExec</span></code>, <code class="docutils literal notranslate"><span class="pre">FileScanConfig</span></code>,
+<code class="docutils literal notranslate"><span class="pre">DataSinkExec</span></code>). A type that DataFusion does not define uses the <code class="docutils literal notranslate"><span class="pre">extension</span></code>
+arm, which carries a name and an opaque payload.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Removed</p></th>
@@ -1220,16 +935,6 @@ the decoding session’s <code class="docutils literal notranslate"><span class=
 for a custom expression, plan and file source that serialize, with one
 function that registers all of their decoders.</p>
 </section>
-<section id="missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">
-<h3>Missing Parquet null counts from older parquet-rs writers mean zero again<a class="headerlink" href="#missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again" title="Link to this heading">#</a></h3>
-<p>DataFusion 56.0.0 started treating an omitted Parquet <code class="docutils literal notranslate"><span class="pre">null_count</span></code> as unknown.
-parquet-rs before 53.1.0, including DataFusion before 42.1.0, omitted only zero
-counts, so DataFusion now reads a missing count as zero for files whose
-<code class="docutils literal notranslate"><span class="pre">created_by</span></code> names one of those writers. <code class="docutils literal notranslate"><span class="pre">IS</span> <span class="pre">NULL</span></code> row-group pruning,
-<code class="docutils literal notranslate"><span class="pre">COUNT(column)</span></code> from metadata, sort elimination and <code class="docutils literal notranslate"><span class="pre">NULLS</span> <span class="pre">FIRST</span></code> TopK pruning
-return for these files without rewriting them. Files from other writers keep
-the 56.0.0 behavior.</p>
-</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1302,13 +1007,9 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#removed-temporary-aggregation-migration-flag">Removed temporary aggregation migration flag</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetsinks-created-by-parquetformat-no-longer-retain-written-file-metadata"><code class="docutils literal notranslate"><span class="pre">ParquetSink</span></code>s created by <code class="docutils literal notranslate"><span class="pre">ParquetFormat</span></code> no longer retain written file metadata</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#range-partitioning-accepts-equal-split-points">Range partitioning accepts equal split points</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#new-field-dictionary-read-max-distinct-values-added-to-parquetoptions">New field <code class="docutils literal notranslate"><span class="pre">dictionary_read_max_distinct_values</span></code> added to <code class="docutils literal notranslate"><span class="pre">ParquetOptions</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#substrait-consumers-use-explicit-scope-context">Substrait consumers use explicit scope context</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#null-results-of-set-monotonic-aggregate-udfs">NULL results of set-monotonic aggregate UDFs</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#groupclusteringmode-full-no-longer-implies-sorted-input"><code class="docutils literal notranslate"><span class="pre">GroupClusteringMode::Full</span></code> no longer implies sorted input</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datafusion-spark-moved-to-its-own-repository"><code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> moved to its own repository</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sparkoptions-mapkeydeduppolicy-and-configoptions-spark-removed"><code class="docutils literal notranslate"><span class="pre">SparkOptions</span></code>, <code class="docutils literal notranslate"><span class="pre">MapKeyDedupPolicy</span></code>, and <code class="docutils literal notranslate"><span class="pre">ConfigOptions::spark</span></code> removed</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#parquetfilereaderfactory-adds-any-as-a-supertrait"><code class="docutils literal notranslate"><span class="pre">ParquetFileReaderFactory</span></code> adds <code class="docutils literal notranslate"><span class="pre">Any</span></code> as a supertrait</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pruningpredicate-has-a-statistics-key-type"><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#literalguarantee-moved-to-datafusion-pruning"><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
@@ -1320,15 +1021,11 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#partitioned-by-column-names-are-normalized-like-other-identifiers"><code class="docutils literal notranslate"><span class="pre">PARTITIONED</span> <span class="pre">BY</span></code> column names are normalized like other identifiers</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deprecated-expr-wildcard-has-been-removed">Deprecated <code class="docutils literal notranslate"><span class="pre">Expr::Wildcard</span></code> has been removed</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#statistics-must-have-one-columnstatistics-per-schema-field">Statistics must have one <code class="docutils literal notranslate"><span class="pre">ColumnStatistics</span></code> per schema field</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#materialized-cte-scans-have-a-projection">Materialized CTE scans have a projection</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#null-aware-sort-merge-joins-add-a-protobuf-field">Null-aware sort-merge joins add a protobuf field</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#aggregate-functional-dependencies-is-deprecated"><code class="docutils literal notranslate"><span class="pre">aggregate_functional_dependencies</span></code> is deprecated</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#createfunction-argument-and-return-types-are-fieldrefs"><code class="docutils literal notranslate"><span class="pre">CreateFunction</span></code> argument and return types are <code class="docutils literal notranslate"><span class="pre">FieldRef</span></code>s</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#new-match-columns-by-header-field-on-csv-options">New <code class="docutils literal notranslate"><span class="pre">match_columns_by_header</span></code> field on CSV options</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dataframes-built-from-arrays-derive-field-nullability-from-the-data"><code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>s built from arrays derive field nullability from the data</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#missing-parquet-null-counts-from-older-parquet-rs-writers-mean-zero-again">Missing Parquet null counts from older parquet-rs writers mean zero again</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
