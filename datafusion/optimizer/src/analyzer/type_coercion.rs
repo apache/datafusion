@@ -16,7 +16,9 @@ use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::metadata::merge_metadata_for_union;
+use datafusion_common::metadata::{
+    FieldMetadata, has_extension_type_metadata, merge_metadata_for_union,
+};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -1587,11 +1589,7 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
         .into_iter()
         .zip(fields)
         .map(|(expr, (current, coerced))| {
-            coerce_scalar_function_argument(
-                expr,
-                current.data_type(),
-                coerced.data_type(),
-            )
+            coerce_scalar_function_argument(expr, &current, &coerced)
         })
         .collect()
 }
@@ -1614,27 +1612,62 @@ fn coerced_argument_fields<F: UDFCoercionExt>(
 
 fn coerce_scalar_function_argument(
     expr: Expr,
-    current_type: &DataType,
-    data_type: &DataType,
+    current_field: &FieldRef,
+    target_field: &FieldRef,
 ) -> Result<Expr> {
-    if matches!(&expr, Expr::Cast(_) | Expr::TryCast(_)) && current_type == data_type {
+    let data_type = target_field.data_type();
+    if current_field.data_type() == data_type {
         return Ok(expr);
     }
 
-    let Expr::Literal(value, metadata) = expr else {
-        return cast_to_with_type(expr, current_type, data_type);
+    let expr = match expr {
+        Expr::Literal(value, metadata) => {
+            if let Ok(value) = value.cast_to(data_type) {
+                let metadata = if current_field.data_type().is_null() {
+                    None
+                } else {
+                    metadata.map(|_| FieldMetadata::new_from_field(target_field))
+                };
+                return Ok(Expr::Literal(value, metadata));
+            }
+            // A failed value cast remains an expression cast so execution produces the
+            // same error as before. Since it is no longer a literal at the coerced type,
+            // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
+            cast_to_with_type(
+                Expr::Literal(value, metadata),
+                current_field.data_type(),
+                data_type,
+            )?
+        }
+        expr => cast_to_with_type(expr, current_field.data_type(), data_type)?,
     };
 
-    if value.data_type() != *data_type
-        && let Ok(value) = value.cast_to(data_type)
+    let untyped_null_with_metadata =
+        current_field.data_type().is_null() && !current_field.metadata().is_empty();
+    if !has_extension_type_metadata(target_field.metadata())
+        && !untyped_null_with_metadata
     {
-        return Ok(Expr::Literal(value, metadata));
+        return Ok(expr);
     }
 
-    // A failed value cast remains an expression cast so execution produces the
-    // same error as before. Since it is no longer a literal at the coerced type,
-    // it is reported as `None` in `ReturnFieldArgs::scalar_arguments`.
-    cast_to_with_type(Expr::Literal(value, metadata), current_type, data_type)
+    let cast_field =
+        if target_field.name().is_empty() && target_field.metadata().is_empty() {
+            // Prevent `Cast` output field derivation from misclassifying an explicit
+            // empty-metadata target on an untyped NULL source as a type-only cast.
+            Arc::new(target_field.as_ref().clone().with_name("null"))
+        } else {
+            Arc::clone(target_field)
+        };
+
+    Ok(match expr {
+        Expr::Cast(cast) => Expr::Cast(Cast::new_from_field(cast.expr, cast_field)),
+        // `cast_to_with_type` rewrites a scalar subquery's inner projection with a type-only
+        // cast rather than returning `Expr::Cast`, which strips its extension keys.
+        expr @ Expr::ScalarSubquery(_) => {
+            Expr::Cast(Cast::new_from_field(Box::new(expr), cast_field))
+        }
+        expr => expr,
+    })
 }
 
 fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, DataType)> {
@@ -1957,13 +1990,14 @@ mod test {
     use std::sync::Arc;
 
     use arrow::datatypes::DataType::Utf8;
-    use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
+    use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
     use insta::assert_snapshot;
 
     use crate::analyzer::type_coercion::{TypeCoercion, TypeCoercionRewriter};
     use crate::analyzer::{Analyzer, AnalyzerRule};
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
+    use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::{
         DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference,
     };
@@ -3936,6 +3970,213 @@ mod test {
           EmptyRelation: rows=0
         "#,
         )
+    }
+
+    #[test]
+    fn literal_coercion_preserves_metadata_presence() -> Result<()> {
+        use super::Cast;
+        use arrow::array::{Int32Array, Int64Array, StructArray};
+
+        struct TargetUdf {
+            signature: Signature,
+            target: DataType,
+        }
+        impl super::UDFCoercionExt for TargetUdf {
+            fn name(&self) -> &str {
+                "target_udf"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
+                Ok(vec![self.target.clone()])
+            }
+        }
+
+        let extension = Metadata::new()
+            .with("ARROW:extension:name", "example.id")
+            .with("ARROW:extension:metadata", "{}");
+        let int64_udf = TargetUdf {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            target: DataType::Int64,
+        };
+        for (metadata, expected) in [
+            (None, None),
+            (
+                Some(FieldMetadata::new_empty()),
+                Some(FieldMetadata::new_empty()),
+            ),
+            (
+                Some(FieldMetadata::from(extension.clone())),
+                Some(FieldMetadata::new_empty()),
+            ),
+            (
+                Some(FieldMetadata::from(extension.clone().with("origin", "lit"))),
+                Some(FieldMetadata::from(Metadata::new().with("origin", "lit"))),
+            ),
+        ] {
+            let mut coerced = super::coerce_scalar_function_arguments_for_signature(
+                vec![Expr::Literal(ScalarValue::Int32(Some(1)), metadata)],
+                &DFSchema::empty(),
+                &int64_udf,
+            )?;
+            assert_eq!(
+                coerced.pop().unwrap(),
+                Expr::Literal(ScalarValue::Int64(Some(1)), expected),
+            );
+        }
+
+        let ext_and_ordinary = FieldMetadata::from(extension.with("origin", "lit"));
+        let source_struct = ScalarValue::Struct(Arc::new(StructArray::new(
+            vec![
+                Field::new("v", DataType::Int32, true)
+                    .with_metadata(Metadata::new().with("a", "1")),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![Some(7)]))],
+            None,
+        )));
+        let reconciled_field = Field::new("v", DataType::Int32, true)
+            .with_metadata(Metadata::new().with("a", "1").with("b", "1"));
+        let expected_reconciled = ScalarValue::Struct(Arc::new(StructArray::new(
+            vec![reconciled_field.clone()].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(7)]))],
+            None,
+        )));
+        let reconciled_udf = TargetUdf {
+            signature: Signature::user_defined(Volatility::Immutable),
+            target: DataType::Struct(vec![reconciled_field].into()),
+        };
+        let mut coerced = super::coerce_scalar_function_arguments_for_signature(
+            vec![Expr::Literal(
+                source_struct.clone(),
+                Some(ext_and_ordinary.clone()),
+            )],
+            &DFSchema::empty(),
+            &reconciled_udf,
+        )?;
+        assert_eq!(
+            coerced.pop().unwrap(),
+            Expr::Literal(expected_reconciled, Some(ext_and_ordinary.clone())),
+        );
+
+        let promoted_field = Field::new("v", DataType::Int64, true)
+            .with_metadata(Metadata::new().with("a", "1"));
+        let expected_promoted = ScalarValue::Struct(Arc::new(StructArray::new(
+            vec![promoted_field.clone()].into(),
+            vec![Arc::new(Int64Array::from(vec![Some(7)]))],
+            None,
+        )));
+        let promoted_udf = TargetUdf {
+            signature: Signature::user_defined(Volatility::Immutable),
+            target: DataType::Struct(vec![promoted_field].into()),
+        };
+        let mut coerced = super::coerce_scalar_function_arguments_for_signature(
+            vec![Expr::Literal(source_struct, Some(ext_and_ordinary.clone()))],
+            &DFSchema::empty(),
+            &promoted_udf,
+        )?;
+        assert_eq!(
+            coerced.pop().unwrap(),
+            Expr::Literal(
+                expected_promoted,
+                Some(FieldMetadata::from(Metadata::new().with("origin", "lit"))),
+            ),
+        );
+
+        // Untyped NULL drops metadata on coercion, while typed NULL keeps non-extension keys.
+        let mut coerced_untyped_null =
+            super::coerce_scalar_function_arguments_for_signature(
+                vec![Expr::Literal(
+                    ScalarValue::Null,
+                    Some(ext_and_ordinary.clone()),
+                )],
+                &DFSchema::empty(),
+                &int64_udf,
+            )?;
+        assert_eq!(
+            coerced_untyped_null.pop().unwrap(),
+            Expr::Literal(ScalarValue::Int64(None), None),
+        );
+
+        let mut coerced_typed_null =
+            super::coerce_scalar_function_arguments_for_signature(
+                vec![Expr::Literal(
+                    ScalarValue::Int32(None),
+                    Some(ext_and_ordinary),
+                )],
+                &DFSchema::empty(),
+                &int64_udf,
+            )?;
+        assert_eq!(
+            coerced_typed_null.pop().unwrap(),
+            Expr::Literal(
+                ScalarValue::Int64(None),
+                Some(FieldMetadata::from(Metadata::new().with("origin", "lit"))),
+            ),
+        );
+
+        // `cast_to` rewrites a `ScalarSubquery` in place with a type-only inner cast;
+        // `coerce_scalar_function_argument` wraps it in a field-carrying `Cast` so
+        // surviving extension metadata is retained without altering explicit `CAST`s.
+        let subquery_source_field = Field::new(
+            "x",
+            DataType::Struct(
+                vec![
+                    Field::new("v", DataType::Int32, true)
+                        .with_metadata(Metadata::new().with("a", "1")),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_metadata(Metadata::new().with("ARROW:extension:name", "example.pair"));
+        let subquery_schema = Arc::new(DFSchema::from_unqualified_fields(
+            vec![subquery_source_field.clone()].into(),
+            std::collections::HashMap::new(),
+        )?);
+        let subquery_plan = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::clone(&subquery_schema),
+        }));
+        let subquery_expr = Expr::ScalarSubquery(Subquery {
+            subquery: subquery_plan,
+            outer_ref_columns: vec![],
+            spans: Spans::new(),
+        });
+        let mut coerced_subquery = super::coerce_scalar_function_arguments_for_signature(
+            vec![subquery_expr],
+            &DFSchema::empty(),
+            &reconciled_udf,
+        )?;
+        let coerced_subquery = coerced_subquery.pop().unwrap();
+        assert!(matches!(
+            &coerced_subquery,
+            Expr::Cast(Cast { expr, .. }) if matches!(expr.as_ref(), Expr::ScalarSubquery(_))
+        ));
+        assert_eq!(
+            coerced_subquery.to_field(&DFSchema::empty())?.1.metadata(),
+            subquery_source_field.metadata(),
+        );
+
+        let explicit_cast =
+            Expr::Cast(Cast::new(Box::new(col("x")), reconciled_udf.target.clone()));
+        let mut coerced_explicit_cast =
+            super::coerce_scalar_function_arguments_for_signature(
+                vec![explicit_cast.clone()],
+                &subquery_schema,
+                &reconciled_udf,
+            )?;
+        let coerced_explicit_cast = coerced_explicit_cast.pop().unwrap();
+        assert_eq!(coerced_explicit_cast, explicit_cast);
+        assert!(
+            coerced_explicit_cast
+                .to_field(&subquery_schema)?
+                .1
+                .metadata()
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

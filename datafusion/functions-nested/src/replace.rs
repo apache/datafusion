@@ -156,6 +156,10 @@ impl ScalarUDFImpl for ArrayReplace {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
+    }
 }
 
 #[user_doc(
@@ -276,6 +280,10 @@ impl ScalarUDFImpl for ArrayReplaceN {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true, false])
+    }
 }
 
 #[user_doc(
@@ -382,6 +390,10 @@ impl ScalarUDFImpl for ArrayReplaceAll {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, false, true])
+    }
 }
 
 /// Return field shared by `array_replace`, `array_replace_n` and
@@ -398,7 +410,7 @@ fn replace_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
         );
     };
     let data_type =
-        list_type_with_element(array_field.data_type(), to_field.is_nullable());
+        list_type_with_element(array_field.data_type(), to_field.as_ref(), false)?;
     Ok(Arc::new(Field::new(name, data_type, true)))
 }
 

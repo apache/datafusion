@@ -599,6 +599,27 @@ node.
 
 [#28114]: https://github.com/apache/datafusion/pull/28114
 
+### Array constructors reject conflicting Arrow extension types
+
+`make_array`, `array_append`, `array_prepend`, and `array_replace` (between the
+input array and replacement value, including `_n` / `_all` variants) now
+propagate element field metadata and fail during planning when inputs with the
+same storage type carry different `ARROW:extension:name` annotations ([#27502]).
+The same check applies recursively to nested `List`, `LargeList`,
+`FixedSizeList`, and `Struct` fields (including in `coalesce`). Cast inputs to
+their storage type before combining values from different extension types:
+
+```sql
+-- Before: succeeded with List(Utf8) and dropped extension metadata
+SELECT make_array(first_ext, second_ext) FROM t;
+
+-- After: fails during planning with differing values of 'ARROW:extension:name';
+-- cast explicitly when plain storage values are intended
+SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM t;
+```
+
+[#27502]: https://github.com/apache/datafusion/pull/27502
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
