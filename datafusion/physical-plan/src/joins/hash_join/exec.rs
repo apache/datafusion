@@ -64,7 +64,9 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
-use arrow::array::{Array, ArrayData, ArrayRef, BooleanBufferBuilder};
+use arrow::array::{
+    Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, OffsetSizeTrait,
+};
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -3126,17 +3128,69 @@ pub(super) fn new_join_hashmap(
 ///
 /// Concatenating view arrays copies only the views and keeps sharing the data
 /// buffers of the inputs, which are already accounted for.
+///
+/// A sliced list or map keeps its whole values array, but concatenating it
+/// copies only the values its offsets reference, so nested types are estimated
+/// recursively rather than with [`ArrayData::get_slice_memory_size`], which
+/// counts every child in full and would charge a build side made of many
+/// slices of one large list array for that array once per slice.
 fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
+    let nulls = array
+        .nulls()
+        .map(|_| bit_util::ceil(array.len(), 8))
+        .unwrap_or_default();
     match array.data_type() {
         DataType::Utf8View | DataType::BinaryView => {
-            let nulls = array
-                .nulls()
-                .map(|_| bit_util::ceil(array.len(), 8))
-                .unwrap_or_default();
             Ok(array.len() * size_of::<u128>() + nulls)
         }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            estimate_offsets_concat_allocation(map.value_offsets(), map.entries(), nulls)
+        }
+        // Slicing these slices their children as well
+        DataType::FixedSizeList(_, _) => {
+            Ok(nulls + estimate_concat_allocation(array.as_fixed_size_list().values())?)
+        }
+        DataType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .try_fold(nulls, |size, column| {
+                Ok(size + estimate_concat_allocation(column.as_ref())?)
+            }),
         _ => Ok(array.to_data().get_slice_memory_size()?),
     }
+}
+
+/// Estimates the copy of an offsets-based nested array: its offsets, its
+/// nulls, and the range of `values` that `offsets` reference.
+fn estimate_offsets_concat_allocation<O: OffsetSizeTrait>(
+    offsets: &[O],
+    values: &dyn Array,
+    nulls: usize,
+) -> Result<usize> {
+    let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
+        return Ok(nulls);
+    };
+    let start = first.as_usize();
+    let referenced = values.slice(start, last.as_usize() - start);
+    Ok(size_of_val(offsets) + nulls + estimate_concat_allocation(referenced.as_ref())?)
 }
 
 /// Concatenates the build side `batches` into a single batch, keeping
@@ -3671,8 +3725,8 @@ mod tests {
     use arrow::array::{
         Array, ArrayRef, AsArray, BinaryViewArray, Date32Array, DictionaryArray,
         FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
-        ListArray, ListViewArray, StringArray, StringViewArray, StructArray, UInt32Array,
-        UInt64Array,
+        LargeListArray, ListArray, ListViewArray, MapArray, StringArray, StringViewArray,
+        StructArray, UInt32Array, UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Int32Type};
@@ -8961,6 +9015,95 @@ mod tests {
         assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
         assert_eq!(pool.reserved(), reservation.size());
         assert_eq!(batches, vec![batch]);
+        Ok(())
+    }
+
+    /// Slices of one list array share its whole values array, but each copies
+    /// only the values its offsets reference.
+    #[test]
+    fn concat_build_batches_sliced_list_reserves_copied_values() -> Result<()> {
+        let num_batches = 64;
+        let batch_rows = 128;
+        let rows = num_batches * batch_rows;
+        let item = Arc::new(Field::new_list_field(DataType::Int64, false));
+        let values = |len: usize| Arc::new(Int64Array::from_iter_values(0..len as i64));
+        let list_of = |len: usize| {
+            ListArray::new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(8, len)),
+                values(len * 8),
+                None,
+            )
+        };
+        let list = list_of(rows);
+        let large_list = LargeListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
+            values(rows * 8),
+            None,
+        );
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
+            entries,
+            None,
+            false,
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(list.data_type().clone(), false)),
+            2,
+            Arc::new(list_of(rows * 2)),
+            None,
+        );
+        let structs = StructArray::from(vec![(
+            Arc::new(Field::new("l", list.data_type().clone(), false)),
+            Arc::new(list.clone()) as ArrayRef,
+        )]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(list),
+            Arc::new(large_list),
+            Arc::new(map),
+            Arc::new(fixed_size_list),
+            Arc::new(structs),
+        ];
+        let schema = Arc::new(Schema::new(
+            ["l", "ll", "m", "fl", "s"]
+                .into_iter()
+                .zip(&columns)
+                .map(|(name, column)| Field::new(name, column.data_type().clone(), false))
+                .collect::<Vec<_>>(),
+        ));
+        let whole = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let mut batches: Vec<_> = (0..num_batches)
+            .map(|i| whole.slice(i * batch_rows, batch_rows))
+            .collect();
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let inputs = get_record_batch_memory_size(&whole);
+
+        // Room for the inputs and a copy of each column, not for the whole
+        // values array once per slice
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(inputs * 4));
+        let (mut reservation, inputs_reserved) = reserve_inputs(&batches, &pool)?;
+        let expected = concat_batches(&schema, batches.iter())?;
+        let batch = concat_build_batches(
+            &schema,
+            &mut batches,
+            inputs_reserved,
+            &mut reservation,
+            &metrics,
+        )?;
+        assert_eq!(batch, expected);
+        assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
         Ok(())
     }
 
