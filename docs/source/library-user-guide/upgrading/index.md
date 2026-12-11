@@ -14,23 +14,24 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
-### `CoalesceBatchesExec` and the `coalesce_batches` option have been removed
+### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
 
-`CoalesceBatchesExec`, deprecated since 52.0.0, and its protobuf message
-`CoalesceBatchesExecNode` have been removed. DataFusion has not added this
-operator to plans since the deprecation: operators such as `FilterExec`,
-`HashJoinExec` and `RepartitionExec` coalesce their own output.
+Remove any explicit setting of `datafusion.execution.coalesce_batches`
+([#28058]). The option has had no effect since 53.0.0.
 
-To coalesce batches in your own operator, use [`LimitedBatchCoalescer`] or
-arrow's [`BatchCoalescer`]. Serialized physical plans that contain a
-`CoalesceBatchesExecNode` no longer decode.
+```sql
+-- Delete statements like this from your session setup.
+SET datafusion.execution.coalesce_batches = false;
+```
 
-The `datafusion.execution.coalesce_batches` configuration option, along with
-`SessionConfig::with_coalesce_batches` and `SessionConfig::coalesce_batches`,
-has also been removed. The option has had no effect since the optimizer rule
-that read it was removed in 53.0.0. Remove any setting of it from your
-configuration: setting it is now an error.
+In Rust, remove uses of `ExecutionOptions::coalesce_batches`,
+`SessionConfig::with_coalesce_batches`, and `SessionConfig::coalesce_batches`.
+If your custom plan uses `CoalesceBatchesExec`, coalesce batches inside the
+operator with Arrow's [`BatchCoalescer`] or use [`LimitedBatchCoalescer`] to
+enforce a row limit. Regenerate any stored physical plans that contain the
+removed protobuf node `CoalesceBatchesExecNode` before decoding them with 57.0.0.
 
+[#28058]: https://github.com/apache/datafusion/pull/28058
 [`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
 [`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
 
