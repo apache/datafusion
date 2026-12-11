@@ -1087,3 +1087,646 @@ async fn test_delete_aggregate_input_is_rejected() -> Result<()> {
     assert!(err.to_string().contains("Aggregate"), "{err}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_delete_resolves_filter_through_alias_and_projection() -> Result<()> {
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![col("t.id").alias("id")])?
+        .alias("s")?
+        .project(vec![col("s.id").alias("id")])?
+        .filter(col("id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await?;
+
+    assert_eq!(
+        provider.captured_filters(),
+        Some(vec![col("id").eq(lit(1))]),
+        "alias over projection must resolve to target and preserve the filter"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rejects_projected_foreign_restriction_before_provider() -> Result<()>
+{
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let foreign =
+        provider_as_source(Arc::new(MemTable::try_new(test_schema(), vec![vec![]])?));
+    let input = LogicalPlanBuilder::scan("s", foreign, None)?
+        .project(vec![col("s.id").alias("id")])?
+        .filter(col("id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    let result = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await;
+
+    assert!(
+        provider.captured_filters().is_none(),
+        "unresolved restriction must be rejected before invoking delete_from()"
+    );
+    let err = result.expect_err("inlined foreign column must be rejected");
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(
+        err.to_string().contains("references another table"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rebinds_alias_columns_positionally() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )?;
+    let mem_table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])?);
+    let target = provider_as_source(mem_table.clone());
+
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![col("original").alias("id")])?
+        .alias("t")?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+
+    let ctx = SessionContext::new();
+    let exec_plan = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec_plan, ctx.task_ctx()).await?;
+
+    let remaining = ctx.read_table(mem_table)?.collect().await?;
+    let remaining_ids: Vec<i32> = remaining
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(remaining_ids, vec![2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_update_rebinds_alias_columns_positionally() -> Result<()> {
+    let provider = Arc::new(CaptureUpdateProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![col("original").alias("id")])?
+        .alias("t")?
+        .project(vec![
+            col("t.id").alias("id"),
+            (col("t.id") * lit(10)).alias("value"),
+        ])?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Update,
+        Arc::new(input),
+    ));
+
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &SessionContext::new().state())
+        .await?;
+
+    assert_eq!(
+        provider.captured_assignments(),
+        Some(vec![("value".to_string(), col("id") * lit(10))]),
+        "UPDATE assignment must resolve through alias to original id"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_and_update_through_repartition() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![2, 1])),
+        ],
+    )?;
+
+    // DELETE: Filter(t.id=1) -> Alias(t) -> Project(value AS id) -> Repartition -> Project(t.id AS value) -> Scan(t)
+    let delete_table = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![batch.clone()]],
+    )?);
+    let delete_target = provider_as_source(delete_table.clone());
+    let delete_input = LogicalPlanBuilder::scan("t", Arc::clone(&delete_target), None)?
+        .project(vec![col("t.id").alias("value")])?
+        .repartition(datafusion::logical_expr::Partitioning::RoundRobinBatch(2))?
+        .project(vec![col("value").alias("id")])?
+        .alias("t")?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let delete_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        delete_target,
+        WriteOp::Delete,
+        Arc::new(delete_input),
+    ));
+
+    let ctx = SessionContext::new();
+    let exec_delete = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&delete_plan, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec_delete, ctx.task_ctx()).await?;
+
+    let remaining = ctx.read_table(delete_table)?.collect().await?;
+    let remaining_ids: Vec<i32> = remaining
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(remaining_ids, vec![2]);
+
+    // UPDATE: Project(t.id AS id, t.id * 10 AS value) -> Alias(t) -> Project(value AS id) -> Repartition -> Project(t.id AS value) -> Scan(t)
+    let update_table = Arc::new(MemTable::try_new(schema, vec![vec![batch]])?);
+    let update_target = provider_as_source(update_table.clone());
+    let update_input = LogicalPlanBuilder::scan("t", Arc::clone(&update_target), None)?
+        .project(vec![col("t.id").alias("value")])?
+        .repartition(datafusion::logical_expr::Partitioning::RoundRobinBatch(2))?
+        .project(vec![col("value").alias("id")])?
+        .alias("t")?
+        .project(vec![
+            col("t.id").alias("id"),
+            (col("t.id") * lit(10)).alias("value"),
+        ])?
+        .build()?;
+    let update_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        update_target,
+        WriteOp::Update,
+        Arc::new(update_input),
+    ));
+
+    let exec_update = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&update_plan, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec_update, ctx.task_ctx()).await?;
+
+    let updated = ctx
+        .read_table(update_table)?
+        .sort(vec![col("id").sort(true, true)])?
+        .collect()
+        .await?;
+    let updated_values: Vec<(i32, i32)> = updated
+        .iter()
+        .flat_map(|b| {
+            let ids = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values();
+            let vals = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values();
+            ids.iter().copied().zip(vals.iter().copied())
+        })
+        .collect();
+    assert_eq!(updated_values, vec![(1, 10), (2, 20)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rebinds_partial_qualified_alias_and_projection() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )?;
+    let ctx = SessionContext::new();
+
+    // Variant 1: Alias("public.t") with Filter(t.id = 1)
+    let table1 = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![batch.clone()]],
+    )?);
+    let target1 = provider_as_source(table1.clone());
+    let input1 = LogicalPlanBuilder::scan("t", Arc::clone(&target1), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![col("original").alias("id")])?
+        .alias("public.t")?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let plan1 = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target1,
+        WriteOp::Delete,
+        Arc::new(input1),
+    ));
+    let exec1 = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan1, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec1, ctx.task_ctx()).await?;
+    let rem1 = ctx.read_table(table1)?.collect().await?;
+    let ids1: Vec<i32> = rem1
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids1, vec![2]);
+
+    // Variant 2: Projection(original AS public.t.id) with Filter(t.id = 1)
+    let table2 = Arc::new(MemTable::try_new(schema, vec![vec![batch]])?);
+    let target2 = provider_as_source(table2.clone());
+    let input2 = LogicalPlanBuilder::scan("t", Arc::clone(&target2), None)?
+        .project(vec![
+            (col("t.id") - lit(1)).alias_qualified(Some("t"), "id"),
+            col("t.id").alias("original"),
+        ])?
+        .project(vec![
+            col("original").alias_qualified(Some("public.t"), "id"),
+        ])?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let plan2 = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target2,
+        WriteOp::Delete,
+        Arc::new(input2),
+    ));
+    let exec2 = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan2, &ctx.state())
+        .await?;
+    datafusion_physical_plan::collect(exec2, ctx.task_ctx()).await?;
+    let rem2 = ctx.read_table(table2)?.collect().await?;
+    let ids2: Vec<i32> = rem2
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids2, vec![2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rejects_unresolved_or_ambiguous_dml_binding() -> Result<()> {
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let ctx = SessionContext::new();
+
+    // Unresolved column across SubqueryAlias
+    let alias_plan = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .alias("public.t")?
+        .build()?;
+    let unresolved_input =
+        LogicalPlan::Filter(datafusion::logical_expr::Filter::try_new(
+            col("missing.id").eq(lit(1)),
+            Arc::new(alias_plan),
+        )?);
+    let unresolved_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        Arc::clone(&target),
+        WriteOp::Delete,
+        Arc::new(unresolved_input),
+    ));
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&unresolved_plan, &ctx.state())
+        .await
+        .expect_err("unresolved binding must be rejected");
+    assert!(provider.captured_filters().is_none());
+    assert!(err.to_string().contains("No field named"), "{err}");
+
+    // Ambiguous column across Projection (two differently qualified `id` fields, unqualified lookup)
+    let proj_plan = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![
+            col("t.id").alias_qualified(Some("a"), "id"),
+            col("t.value").alias_qualified(Some("b"), "id"),
+        ])?
+        .build()?;
+    let ambiguous_input = LogicalPlan::Filter(datafusion::logical_expr::Filter::try_new(
+        col("id").eq(lit(1)),
+        Arc::new(proj_plan),
+    )?);
+    let ambiguous_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(ambiguous_input),
+    ));
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&ambiguous_plan, &ctx.state())
+        .await
+        .expect_err("ambiguous binding must be rejected");
+    assert!(provider.captured_filters().is_none());
+    assert!(err.to_string().contains("Ambiguous reference"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_rejects_row_caps_before_provider() -> Result<()> {
+    let ctx = SessionContext::new();
+
+    // 1. Filter(s.id > 0) -> Alias(s) -> Limit(1) -> Scan(t)
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .limit(0, Some(1))?
+        .alias("s")?
+        .filter(col("s.id").gt(lit(0)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await
+        .expect_err("aliased LIMIT must be rejected before calling delete_from");
+    assert!(provider.captured_filters().is_none());
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a LIMIT clause"), "{err}");
+
+    // 2. Filter(s.id > 0) -> Limit(1) -> Alias(s) -> Project(t.id AS id) -> Scan(t)
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?
+        .project(vec![col("t.id").alias("id")])?
+        .alias("s")?
+        .limit(0, Some(1))?
+        .filter(col("s.id").gt(lit(0)))?
+        .build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await
+        .expect_err("LIMIT over alias must be rejected before calling delete_from");
+    assert!(provider.captured_filters().is_none());
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a LIMIT clause"), "{err}");
+
+    // 3. Sort with fetch
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let scan = LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?.build()?;
+    let sort_input = LogicalPlan::Sort(datafusion::logical_expr::Sort {
+        expr: vec![col("t.id").sort(true, true)],
+        input: Arc::new(scan),
+        fetch: Some(1),
+    });
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(sort_input),
+    ));
+    let err = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await
+        .expect_err("Sort.fetch must be rejected before calling delete_from");
+    assert!(provider.captured_filters().is_none());
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    assert!(err.to_string().contains("with a Sort fetch limit"), "{err}");
+
+    // 4. TableScan with fetch and TableScan with skip
+    for (fetch, skip) in [(Some(1), None), (None, Some(1))] {
+        let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+        let target = provider_as_source(provider.clone());
+        let mut scan_plan =
+            LogicalPlanBuilder::scan("t", Arc::clone(&target), None)?.build()?;
+        if let LogicalPlan::TableScan(ref mut scan) = scan_plan {
+            scan.fetch = fetch;
+            scan.skip = skip;
+        }
+        let plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            target,
+            WriteOp::Delete,
+            Arc::new(scan_plan),
+        ));
+        let err = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&plan, &ctx.state())
+            .await
+            .expect_err(
+                "TableScan fetch/skip must be rejected before calling delete_from",
+            );
+        assert!(provider.captured_filters().is_none());
+        assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+        assert!(err.to_string().contains("with scan fetch or skip"), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_aliased_empty_relation_no_rows() -> Result<()> {
+    let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let target = provider_as_source(provider.clone());
+    let input = LogicalPlanBuilder::empty(false).alias("s")?.build()?;
+    let plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        target,
+        WriteOp::Delete,
+        Arc::new(input),
+    ));
+
+    let ctx = SessionContext::new();
+    let exec = DefaultPhysicalPlanner::default()
+        .create_physical_plan(&plan, &ctx.state())
+        .await?;
+    let batches = datafusion_physical_plan::collect(exec, ctx.task_ctx()).await?;
+    assert!(provider.captured_filters().is_none());
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dml_rejects_competing_qualifier_bindings_in_both_orders() -> Result<()> {
+    let ctx = SessionContext::new();
+
+    for first_public in [true, false] {
+        let proj_exprs = if first_public {
+            vec![
+                (col("t.id") - lit(1)).alias_qualified(Some("public.t"), "id"),
+                col("t.id").alias_qualified(Some("t"), "id"),
+                col("t.id").alias("base_id"),
+            ]
+        } else {
+            vec![
+                col("t.id").alias_qualified(Some("t"), "id"),
+                (col("t.id") - lit(1)).alias_qualified(Some("public.t"), "id"),
+                col("t.id").alias("base_id"),
+            ]
+        };
+
+        // DELETE with Filter(public.t.id = 1)
+        let del_provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+        let del_target = provider_as_source(del_provider.clone());
+        let del_proj = LogicalPlanBuilder::scan("t", Arc::clone(&del_target), None)?
+            .project(proj_exprs.clone())?
+            .build()?;
+        let del_input = LogicalPlan::Filter(datafusion::logical_expr::Filter::try_new(
+            col("public.t.id").eq(lit(1)),
+            Arc::new(del_proj),
+        )?);
+        let del_plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            del_target,
+            WriteOp::Delete,
+            Arc::new(del_input),
+        ));
+        let err = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&del_plan, &ctx.state())
+            .await
+            .expect_err("competing qualifier bindings in DELETE must be rejected");
+        assert!(del_provider.captured_filters().is_none());
+        assert!(
+            err.to_string().contains("Ambiguous column reference"),
+            "{err}"
+        );
+
+        // UPDATE with assignment referencing public.t.id
+        let upd_provider = Arc::new(CaptureUpdateProvider::new(test_schema()));
+        let upd_target = provider_as_source(upd_provider.clone());
+        let upd_input = LogicalPlanBuilder::scan("t", Arc::clone(&upd_target), None)?
+            .project(proj_exprs)?
+            .project(vec![
+                col("base_id").alias("id"),
+                (col("public.t.id") * lit(10)).alias("value"),
+            ])?
+            .build()?;
+        let upd_plan = LogicalPlan::Dml(DmlStatement::new(
+            "t".into(),
+            upd_target,
+            WriteOp::Update,
+            Arc::new(upd_input),
+        ));
+        let err = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&upd_plan, &ctx.state())
+            .await
+            .expect_err("competing qualifier bindings in UPDATE must be rejected");
+        assert!(upd_provider.captured_assignments().is_none());
+        assert!(
+            err.to_string().contains("Ambiguous column reference"),
+            "{err}"
+        );
+    }
+
+    // Unique partial match ([public.t.id] resolved via t.id) must still succeed for DELETE and UPDATE
+    let del_provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
+    let del_target = provider_as_source(del_provider.clone());
+    let del_input = LogicalPlanBuilder::scan("t", Arc::clone(&del_target), None)?
+        .project(vec![col("t.id").alias_qualified(Some("public.t"), "id")])?
+        .filter(col("t.id").eq(lit(1)))?
+        .build()?;
+    let del_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        del_target,
+        WriteOp::Delete,
+        Arc::new(del_input),
+    ));
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&del_plan, &ctx.state())
+        .await?;
+    assert_eq!(
+        del_provider.captured_filters(),
+        Some(vec![col("id").eq(lit(1))])
+    );
+
+    let upd_provider = Arc::new(CaptureUpdateProvider::new(test_schema()));
+    let upd_target = provider_as_source(upd_provider.clone());
+    let upd_input = LogicalPlanBuilder::scan("t", Arc::clone(&upd_target), None)?
+        .project(vec![col("t.id").alias_qualified(Some("public.t"), "id")])?
+        .project(vec![
+            col("t.id").alias("id"),
+            (col("t.id") * lit(10)).alias("value"),
+        ])?
+        .build()?;
+    let upd_plan = LogicalPlan::Dml(DmlStatement::new(
+        "t".into(),
+        upd_target,
+        WriteOp::Update,
+        Arc::new(upd_input),
+    ));
+    DefaultPhysicalPlanner::default()
+        .create_physical_plan(&upd_plan, &ctx.state())
+        .await?;
+    assert_eq!(
+        upd_provider.captured_assignments(),
+        Some(vec![("value".to_string(), col("id") * lit(10))])
+    );
+    Ok(())
+}
