@@ -41,7 +41,8 @@ use itertools::Itertools;
 /// currently pinned expressions: it is a literal, a constant, pinned, a leaf
 /// that reports itself as a singleton (e.g. an uncorrelated scalar subquery),
 /// or not volatile and computed only from fixed expressions (e.g. `a + 1`
-/// once `a` is pinned).
+/// once `a` is pinned). A column is also fixed once the columns that
+/// functionally determine it are.
 ///
 /// ## Heads
 ///
@@ -144,6 +145,10 @@ pub(super) struct SortKeyWalk<'a> {
     /// The value is either an index into that ordering's sort expressions, or
     /// its length when the ordering is used up.
     head_idxs: Vec<usize>,
+    /// Whether the functional dependency at the same index in
+    /// `props.functional_dependencies` has pinned its dependents. Empty until
+    /// a dependency is checked.
+    applied_dependencies: Vec<bool>,
 }
 
 impl<'a> SortKeyWalk<'a> {
@@ -153,6 +158,7 @@ impl<'a> SortKeyWalk<'a> {
             pinned: HashSet::new(),
             implied: vec![],
             head_idxs: vec![],
+            applied_dependencies: vec![],
         };
         // A normal ordering keeps a constant whose value differs between
         // partitions (see `EquivalenceGroup::normalize_sort_exprs`), and such
@@ -259,12 +265,8 @@ impl<'a> SortKeyWalk<'a> {
     ///
     /// [normal form]: EquivalenceProperties#normal-form
     pub(super) fn pin(&mut self, expr: Arc<dyn PhysicalExpr>) -> Result<()> {
-        match self.props.eq_group.get_equivalence_class(&expr) {
-            Some(class) => self.pinned.extend(class.iter().cloned()),
-            None => {
-                self.pinned.insert(expr);
-            }
-        }
+        self.insert_pinned(expr);
+        self.pin_determined();
         let ordering_count = self.props.oeq_cache.normal_cls.len() + self.implied.len();
         self.head_idxs.resize(ordering_count, 0);
         // Pins do not change below, so after the first round only the
@@ -297,6 +299,63 @@ impl<'a> SortKeyWalk<'a> {
                 return Ok(());
             }
             first = count;
+        }
+    }
+
+    /// Marks `expr`, an expression in [normal form], and the members of its
+    /// equivalence class as pinned.
+    ///
+    /// [normal form]: EquivalenceProperties#normal-form
+    fn insert_pinned(&mut self, expr: Arc<dyn PhysicalExpr>) {
+        match self.props.eq_group.get_equivalence_class(&expr) {
+            Some(class) => self.pinned.extend(class.iter().cloned()),
+            None => {
+                self.pinned.insert(expr);
+            }
+        }
+    }
+
+    /// Pins the columns that the pinned expressions functionally determine,
+    /// until there are no more: if the rows that tie on `x` all have the same
+    /// `y` because `x -> y`, then `y` is fixed once `x` is.
+    fn pin_determined(&mut self) {
+        let props = self.props;
+        if props.functional_dependencies.is_empty() {
+            return;
+        }
+        let column = |idx: usize| {
+            let field = props.schema().fields().get(idx)?;
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
+            Some(props.eq_group.normalize_expr(column))
+        };
+        self.applied_dependencies
+            .resize(props.functional_dependencies.len(), false);
+        loop {
+            let mut found = false;
+            for (idx, dependency) in props.functional_dependencies.iter().enumerate() {
+                // Pins only accumulate, so a dependency that pinned its
+                // dependents once has nothing left to do.
+                if self.applied_dependencies[idx] {
+                    continue;
+                }
+                let determined = dependency
+                    .determinant
+                    .iter()
+                    .all(|&idx| column(idx).is_some_and(|expr| self.is_fixed(&expr)));
+                if !determined {
+                    continue;
+                }
+                self.applied_dependencies[idx] = true;
+                for expr in dependency.dependents.iter().filter_map(|&idx| column(idx)) {
+                    if !self.is_fixed(&expr) {
+                        self.insert_pinned(expr);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return;
+            }
         }
     }
 
