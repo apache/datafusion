@@ -31,6 +31,9 @@ use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+use datafusion_physical_expr_adapter::{
+    ExprAdapterDecodeCtx, ExprAdapterEncodeCtx, ProtoDecoderRegistry,
+};
 use datafusion_physical_expr_common::sort_expr::{
     optional_ordering_try_from_proto, sort_exprs_try_to_proto,
 };
@@ -77,16 +80,12 @@ impl FileScanConfig {
             output_partitioning,
         } = self;
 
-        // Non-default factories are executable behavior with no protobuf
-        // representation; silently replacing one can change scan results.
-        if expr_adapter_factory
+        let encode_ctx = ExprAdapterEncodeCtx::new();
+        let proto_expr_adapter_factory = expr_adapter_factory
             .as_ref()
-            .is_some_and(|factory| !factory.is_equivalent_to_default())
-        {
-            return datafusion_common::not_impl_err!(
-                "FileScanConfig with a non-default expr_adapter_factory cannot be serialized"
-            );
-        }
+            .map(|factory| encode_ctx.encode_factory(factory))
+            .transpose()?
+            .flatten();
 
         let proto_file_groups = file_groups
             .iter()
@@ -163,6 +162,7 @@ impl FileScanConfig {
             output_partitioning: proto_output_partitioning,
             file_compression_type: proto_file_compression_type,
             preserve_order: Some(*preserve_order),
+            expr_adapter_factory: proto_expr_adapter_factory,
         })
     }
 
@@ -198,6 +198,7 @@ impl FileScanConfig {
             output_partitioning,
             file_compression_type,
             preserve_order,
+            expr_adapter_factory,
         } = conf;
 
         let expression_schema = parse_file_scan_schema(proto_schema.as_ref())?;
@@ -306,6 +307,20 @@ impl FileScanConfig {
                 "FileScanConfig: batch_size must be greater than 0"
             );
         }
+        let decoded_expr_adapter_factory = match expr_adapter_factory.as_ref() {
+            Some(node) => {
+                let registry = ctx
+                    .task_ctx()
+                    .session_config()
+                    .get_extension::<ProtoDecoderRegistry>();
+                Some(
+                    ExprAdapterDecodeCtx::new(registry.as_deref())
+                        .decode_factory(Some(node))?,
+                )
+            }
+            None => None,
+        };
+
         let mut config =
             FileScanConfigBuilder::new(decoded_object_store_url, decoded_file_source)
                 .with_file_groups(decoded_file_groups)
@@ -316,6 +331,7 @@ impl FileScanConfig {
                 .with_output_partitioning(decoded_output_partitioning)
                 .with_batch_size(decoded_batch_size)
                 .with_file_compression_type(decoded_file_compression_type)
+                .with_expr_adapter(decoded_expr_adapter_factory)
                 .build();
 
         // Presence distinguishes a new explicit `false` from a legacy payload,

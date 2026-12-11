@@ -2077,6 +2077,10 @@ pub struct FileScanExecConf {
     /// legacy behavior of deriving this from output_ordering.
     #[prost(bool, optional, tag = "17")]
     pub preserve_order: ::core::option::Option<bool>,
+    /// Custom `PhysicalExprAdapterFactory`. Absent means
+    /// `DefaultPhysicalExprAdapterFactory`.
+    #[prost(message, optional, tag = "18")]
+    pub expr_adapter_factory: ::core::option::Option<ExtensionExprAdapterFactoryNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryScanExecNode {
@@ -2959,6 +2963,13 @@ pub struct ExtensionDataSourceNode {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExtensionFileSourceNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExtensionExprAdapterFactoryNode {
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "2")]
