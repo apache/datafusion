@@ -13,15 +13,75 @@ use crate::stats::Precision;
 use crate::{Column, Statistics};
 use crate::{ColumnStatistics, ScalarValue};
 
-/// A source of runtime statistical information to [`PruningPredicate`]s.
+/// Statistics for a set of containers (such as files, row groups or pages),
+/// read by key, for [`PruningPredicate`]s.
+///
+/// # Keys
+///
+/// A key names the statistics of one expression of a predicate. The default
+/// key is a [`Column`], so `PruningStatistics` means
+/// `PruningStatistics<Column>`. A [`StatisticsResolver`] creates the keys of
+/// a predicate, and the predicate passes each key back to these statistics
+/// when it prunes. See the [`datafusion-pruning` crate documentation] for an
+/// overview.
+///
+/// Implement this trait for another key to provide statistics for
+/// expressions other than columns, such as the fields of a struct. One type
+/// can implement it for several keys. Then a caller must name the key for
+/// [`Self::num_containers`] and [`Self::row_counts`], because these methods
+/// take no key.
+///
+/// An implementation for the default key takes a [`Column`]:
+///
+/// ```
+/// # use std::collections::HashSet;
+/// # use std::sync::Arc;
+/// # use arrow::array::{ArrayRef, BooleanArray, Int32Array};
+/// # use datafusion_common::pruning::PruningStatistics;
+/// # use datafusion_common::{Column, ScalarValue};
+/// /// One container, in which column `a` has values from 1 to 5.
+/// struct Stats;
+///
+/// impl PruningStatistics for Stats {
+///     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+///         (column.name == "a").then(|| Arc::new(Int32Array::from(vec![1])) as _)
+///     }
+///     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+///         (column.name == "a").then(|| Arc::new(Int32Array::from(vec![5])) as _)
+///     }
+///     fn num_containers(&self) -> usize {
+///         1
+///     }
+///     fn null_counts(&self, _column: &Column) -> Option<ArrayRef> {
+///         None
+///     }
+///     fn row_counts(&self) -> Option<ArrayRef> {
+///         None
+///     }
+///     fn contained(
+///         &self,
+///         _column: &Column,
+///         _values: &HashSet<ScalarValue>,
+///     ) -> Option<BooleanArray> {
+///         None
+///     }
+/// }
+///
+/// fn containers(statistics: &dyn PruningStatistics) -> usize {
+///     statistics.num_containers()
+/// }
+/// assert_eq!(containers(&Stats), 1);
+/// let max = Stats.max_values(&Column::from_name("a")).unwrap();
+/// assert_eq!(max.as_ref(), &Int32Array::from(vec![5]));
+/// ```
 ///
 /// # Supported Information
 ///
-/// 1. Minimum and maximum values for columns
+/// 1. Minimum and maximum values for keys
 ///
-/// 2. Null counts and row counts for columns
+/// 2. Null counts for keys, and row counts for containers
 ///
-/// 3. Whether the values in a column are contained in a set of literals
+/// 3. Whether the values of a key are contained in a set of literals
 ///
 /// # Vectorized Interface
 ///
@@ -46,25 +106,27 @@ use crate::{ColumnStatistics, ScalarValue};
 /// min_values("X") -> None
 /// ```
 ///
-/// [`PruningPredicate`]: https://docs.rs/datafusion/latest/datafusion/physical_optimizer/pruning/struct.PruningPredicate.html
-pub trait PruningStatistics {
-    /// Return the minimum values for the named column, if known.
+/// [`PruningPredicate`]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/struct.PruningPredicate.html
+/// [`StatisticsResolver`]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/trait.StatisticsResolver.html
+/// [`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
+pub trait PruningStatistics<K = Column> {
+    /// Returns the minimum values of `key`, if known.
     ///
     /// If the minimum value for a particular container is not known, the
     /// returned array should have `null` in that row. If the minimum value is
     /// not known for any row, return `None`.
     ///
     /// Each non-null entry must be a conservative lower bound for all non-null
-    /// values in its container, using Arrow's comparison order for the column
+    /// values in its container, using Arrow's comparison order for the data
     /// type. For strings, this is unsigned lexicographic UTF-8 byte order.
     /// Bounds that cannot satisfy this contract must be reported as unknown.
     /// Pruning relies on providers to uphold this contract; it does not validate
     /// the ordering or bound guarantees of arbitrary statistics sources.
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn min_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn min_values(&self, key: &K) -> Option<ArrayRef>;
 
-    /// Return the maximum values for the named column, if known.
+    /// Returns the maximum values of `key`, if known.
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
     ///
@@ -73,7 +135,7 @@ pub trait PruningStatistics {
     /// [`Self::min_values`].
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn max_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn max_values(&self, key: &K) -> Option<ArrayRef>;
 
     /// Return the number of containers (e.g. Row Groups) being pruned with
     /// these statistics.
@@ -83,7 +145,7 @@ pub trait PruningStatistics {
     /// and [`Self::row_counts`].
     fn num_containers(&self) -> usize;
 
-    /// Return the number of null values for the named column as an
+    /// Returns the number of rows for which `key` is null, as an
     /// [`UInt64Array`]
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
@@ -91,12 +153,12 @@ pub trait PruningStatistics {
     /// Note: the returned array must contain [`Self::num_containers`] rows
     ///
     /// [`UInt64Array`]: arrow::array::UInt64Array
-    fn null_counts(&self, column: &Column) -> Option<ArrayRef>;
+    fn null_counts(&self, key: &K) -> Option<ArrayRef>;
 
     /// Return the number of rows in each container as an [`UInt64Array`].
     ///
-    /// Row counts are container-level (not column-specific) — the value
-    /// is the same regardless of which column is being considered.
+    /// Row counts describe a container, not a key. So the value is the same
+    /// for every key.
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
     ///
@@ -106,26 +168,22 @@ pub trait PruningStatistics {
     fn row_counts(&self) -> Option<ArrayRef>;
 
     /// Returns [`BooleanArray`] where each row represents information known
-    /// about specific literal `values` in a column.
+    /// about specific literal `values` for `key`.
     ///
     /// For example, Parquet Bloom Filters implement this API to communicate
     /// that `values` are known not to be present in a Row Group.
     ///
     /// The returned array has one row for each container, with the following
     /// meanings:
-    /// * `true` if the values in `column`  ONLY contain values from `values`
-    /// * `false` if the values in `column` are NOT ANY of `values`
+    /// * `true` if the values of `key` ONLY contain values from `values`
+    /// * `false` if the values of `key` are NOT ANY of `values`
     /// * `null` if the neither of the above holds or is unknown.
     ///
-    /// If these statistics can not determine column membership for any
+    /// If these statistics can not determine membership for any
     /// container, return `None` (the default).
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn contained(
-        &self,
-        column: &Column,
-        values: &HashSet<ScalarValue>,
-    ) -> Option<BooleanArray>;
+    fn contained(&self, key: &K, values: &HashSet<ScalarValue>) -> Option<BooleanArray>;
 }
 
 /// Prune files based on their partition values.

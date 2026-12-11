@@ -19,7 +19,7 @@ use arrow::datatypes::Schema;
 use datafusion_common::ScalarValue;
 use datafusion_common::parquet_config::RowGroupRangeAssignment;
 use datafusion_datasource::FileRange;
-use datafusion_pruning::{PruningPredicate, PruningStatisticsSource};
+use datafusion_pruning::{PruningPredicate, PruningStatistics};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::ColumnOrder;
 use parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
@@ -576,7 +576,7 @@ impl RowGroupAccessPlanFilter {
 }
 
 /// Wraps a slice of [`RowGroupMetaData`] in a way that implements
-/// [`PruningStatisticsSource`] for [`ParquetStatisticsKey`].
+/// [`PruningStatistics`] for [`ParquetStatisticsKey`].
 ///
 /// Visible to sibling modules so runtime row-group pruners (e.g. the dynamic
 /// TopK pruner in `push_decoder.rs`) can reuse this adapter without
@@ -642,7 +642,7 @@ impl RowGroupPruningStatistics<'_> {
     }
 }
 
-impl PruningStatisticsSource<ParquetStatisticsKey> for RowGroupPruningStatistics<'_> {
+impl PruningStatistics<ParquetStatisticsKey> for RowGroupPruningStatistics<'_> {
     fn min_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(key)?;
         let values = converter.row_group_mins(self.metadata_iter()).ok()?;

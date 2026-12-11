@@ -18,7 +18,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::planner::logical2physical;
 use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
 use datafusion_pruning::{
-    MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder, PruningStatisticsSource,
+    MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder, PruningStatistics,
     StatisticsResolver,
 };
 use parquet::arrow::ArrowWriter;
