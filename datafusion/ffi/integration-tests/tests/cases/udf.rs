@@ -80,7 +80,7 @@ mod tests {
 
     /// Checks planning-property overrides across the FFI boundary.
     #[tokio::test]
-    async fn test_scalar_udf_placement() -> Result<()> {
+    async fn test_scalar_udf_planning_hooks() -> Result<()> {
         let module = get_module()?;
 
         let ffi_placement_func = (module.create_placement_udf)();
