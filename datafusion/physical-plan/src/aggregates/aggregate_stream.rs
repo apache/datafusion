@@ -72,6 +72,13 @@ struct AggregateStreamInner {
 }
 
 impl AggregateStreamInner {
+    /// Drops the input and accumulators and frees their memory reservation.
+    fn release_resources(&mut self) {
+        self.input = Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+        self.accumulators.clear();
+        self.reservation.free();
+    }
+
     /// # Examples
     /// - Example 1
     ///   Accumulators: min(c1)
@@ -340,11 +347,10 @@ impl AggregateStream {
 
         let reservation = MemoryConsumer::new(format!("AggregateStream[{partition}]"))
             .register(context.memory_pool());
-        // Accumulators that allocate their state at construction are invisible to the
-        // per-batch size deltas in `aggregate_batch`, so charge their initial sizes up
-        // front (mirroring `GroupsAccumulatorAdapter`, which charges `state.size()` when
-        // it creates each accumulator).
-        reservation.try_grow(accumulators.iter().map(|accum| accum.size()).sum())?;
+        // Charge the accumulators' initial sizes up front (mirroring
+        // `GroupsAccumulatorAdapter`, which charges `state.size()` when it creates
+        // each accumulator).
+        reservation.try_grow(accumulators_size(&accumulators))?;
 
         // Enable dynamic filter if:
         // 1. AggregateExec did the check and ensure it supports the dynamic filter
@@ -390,7 +396,6 @@ impl AggregateStream {
                         // Partial states can own the entire input. Reserve the batch
                         // before merging it, then transfer that reservation to the
                         // accumulator's state below.
-                        let previous_size = this.reservation.size();
                         let batch_memory =
                             if this.mode.input_mode() == AggregateInputMode::Partial {
                                 incoming_state_batch_reservation_bytes(&batch)
@@ -401,6 +406,7 @@ impl AggregateStream {
                             && let Err(e) = this.reservation.try_grow(batch_memory)
                         {
                             this.finished = true;
+                            this.release_resources();
                             return Some((Err(e), this));
                         }
                         let result = {
@@ -417,16 +423,13 @@ impl AggregateStream {
                             )
                         };
 
-                        let result = result.and_then(|allocated| {
-                            this.maybe_update_dyn_filter()?;
-                            Ok(allocated)
-                        });
+                        let result = result.and_then(|()| this.maybe_update_dyn_filter());
+                        drop(batch);
 
                         // Once the batch is merged, its buffers are either part of
                         // the accumulator state or no longer retained.
-                        match result.and_then(|allocated| {
-                            this.reservation.try_resize(previous_size + allocated)
-                        }) {
+                        let size = accumulators_size(&this.accumulators);
+                        match result.and_then(|()| this.reservation.try_resize(size)) {
                             Ok(_) => continue,
                             Err(e) => Err(e),
                         }
@@ -434,9 +437,6 @@ impl AggregateStream {
                     Some(Err(e)) => Err(e),
                     None => {
                         this.finished = true;
-                        // Release the input pipeline's resources before finalization.
-                        let input_schema = this.input.schema();
-                        this.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
                         let timer = this.baseline_metrics.elapsed_compute().timer();
                         let result = finalize_aggregation_with_metrics(
                             &mut this.accumulators,
@@ -457,6 +457,7 @@ impl AggregateStream {
                 };
 
                 this.finished = true;
+                this.release_resources();
                 return Some((result, this));
             }
         });
@@ -490,9 +491,11 @@ impl RecordBatchStream for AggregateStream {
     }
 }
 
+fn accumulators_size(accumulators: &[AccumulatorItem]) -> usize {
+    accumulators.iter().map(|accum| accum.size()).sum()
+}
+
 /// Perform group-by aggregation for the given [`RecordBatch`].
-///
-/// If successful, this returns the additional number of bytes that were allocated during this process.
 ///
 /// TODO: Make this a member function
 fn aggregate_batch(
@@ -503,9 +506,7 @@ fn aggregate_batch(
     filters: &mut [Option<AggregateFilter>],
     aggregate_argument_metrics: &AggregateArgumentMetrics,
     aggregate_accumulator_metrics: &AggregateAccumulatorMetrics,
-) -> Result<usize> {
-    let mut allocated = 0usize;
-
+) -> Result<()> {
     // 1.1 iterate accumulators and respective expressions together
     // 1.2 select the rows passing the aggregate FILTER, if any (only the
     //     columns the arguments read are copied)
@@ -538,8 +539,7 @@ fn aggregate_batch(
             })?;
 
             // 1.4
-            let size_pre = accum.size();
-            let res = match mode.input_mode() {
+            match mode.input_mode() {
                 AggregateInputMode::Raw => aggregate_accumulator_metrics.time(
                     index,
                     AccumulatorPhase::Update,
@@ -550,13 +550,8 @@ fn aggregate_batch(
                     AccumulatorPhase::Merge,
                     || accum.merge_batch(&values),
                 ),
-            };
-            let size_post = accum.size();
-            allocated += size_post.saturating_sub(size_pre);
-            res
-        })?;
-
-    Ok(allocated)
+            }
+        })
 }
 
 fn accumulator_phases(mode: &AggregateMode) -> &'static [AccumulatorPhase] {
@@ -621,8 +616,10 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion_common::{DataFusionError, assert_contains};
+    use datafusion_execution::memory_pool::{
+        FairSpillPool, GreedyMemoryPool, MemoryPool,
+    };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::{
         array_agg::array_agg_udaf,
@@ -1298,6 +1295,105 @@ mod tests {
             .build_arc()?;
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
         collect(plan, context).await?;
+        Ok(())
+    }
+
+    fn ungrouped(
+        mode: AggregateMode,
+        udaf: Arc<datafusion_expr::AggregateUDF>,
+        schema: &SchemaRef,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let builder = AggregateExprBuilder::new(udaf, vec![col("v", schema)?]);
+        let aggr = vec![Arc::new(
+            builder.schema(Arc::clone(schema)).alias("a").build()?,
+        )];
+        let (groups, schema) = (PhysicalGroupBy::default(), input.schema());
+        let exec = AggregateExec::try_new(mode, groups, aggr, vec![None], input, schema)?;
+        Ok(Arc::new(exec))
+    }
+
+    /// Returns the only result of `plan`, checking that nothing is left reserved.
+    async fn run_in(
+        plan: Arc<dyn ExecutionPlan>,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<RecordBatch> {
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool));
+        let context = TaskContext::default().with_runtime(runtime.build_arc()?);
+        let mut stream = plan.execute(0, Arc::new(context))?;
+        let result = stream.next().await.expect("one result");
+        assert_eq!(pool.reserved(), 0);
+        result
+    }
+
+    /// The reservation follows shrinking `max` state instead of ratcheting past 1 MB.
+    #[tokio::test]
+    async fn aggregate_reservation_shrinks_with_state() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let values = (0..8).map(|i| format!("{i}{}", "x".repeat(450_000 * (1 - i % 2))));
+        let values = Arc::new(StringArray::from_iter_values(values));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
+        let batches: Vec<_> = (0..8).map(|i| batch.slice(i, 1)).collect();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let plan = ungrouped(AggregateMode::Single, max_udaf(), &schema, input)?;
+        let greedy: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        for pool in [greedy, Arc::new(FairSpillPool::new(1024 * 1024))] {
+            let out = run_in(Arc::clone(&plan), pool).await?;
+            assert_eq!(out.column(0).as_string::<i32>().value(0), "7");
+        }
+        Ok(())
+    }
+
+    /// `Partial`, `PartialReduce`, and `Final` leave nothing reserved with their output or an error.
+    #[tokio::test]
+    async fn aggregate_frees_reservation_with_output_and_on_error() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let array_agg = |mode, input| ungrouped(mode, array_agg_udaf(), &schema, input);
+        let partial = |data| -> Result<Arc<dyn ExecutionPlan>> {
+            let input = TestMemoryExec::try_new_exec(&[data], Arc::clone(&schema), None)?;
+            array_agg(AggregateMode::Partial, input)
+        };
+        let pool = |kb: usize| Arc::new(GreedyMemoryPool::new(kb * 1024));
+        let values = Arc::new(Int64Array::from(vec![1_i64; 131_072]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
+
+        // Final over Partial: non-empty input
+        let out = run_in(
+            array_agg(AggregateMode::Final, partial(vec![batch.clone()])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert!(out.column(0).is_valid(0));
+        assert_eq!(out.column(0).as_list::<i32>().value(0).len(), 131_072);
+
+        // Final over Partial: empty input
+        let empty_out = run_in(
+            array_agg(AggregateMode::Final, partial(vec![])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert!(empty_out.column(0).is_null(0));
+
+        // PartialReduce over Partial: output path
+        let reduced = run_in(
+            array_agg(AggregateMode::PartialReduce, partial(vec![batch.clone()])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert_eq!(reduced.num_rows(), 1);
+
+        // Error paths: Final from state batch, Final from Partial input, and PartialReduce
+        let state = run_in(partial(vec![batch.clone()])?, pool(1536)).await?;
+        let state_exec: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[vec![state.clone()]], state.schema(), None)?;
+        for (mode, input) in [
+            (AggregateMode::Final, state_exec),
+            (AggregateMode::Final, partial(vec![batch.clone()])?),
+            (AggregateMode::PartialReduce, partial(vec![batch])?),
+        ] {
+            let err = run_in(array_agg(mode, input)?, pool(64)).await;
+            assert_contains!(err.unwrap_err().to_string(), "Resources exhausted");
+        }
         Ok(())
     }
 }
