@@ -31,7 +31,8 @@ use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, resources_err,
 };
 use datafusion_proto::physical_plan::{
-    AsExecutionPlan, DefaultPhysicalExtensionCodec, PhysicalExtensionCodec,
+    AsExecutionPlan, ComposedPhysicalExtensionCodec, DefaultPhysicalExtensionCodec,
+    DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
@@ -369,7 +370,7 @@ impl PhysicalExtensionCodec for ExhaustedCodec {
         _buf: &mut Vec<u8>,
         _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
-        internal_err!("ExhaustedCodec does not encode")
+        resources_err!("the encode buffer pool is empty")
     }
 }
 
@@ -420,6 +421,46 @@ fn extension_of(node: &PhysicalPlanNode) -> &PhysicalExtensionNode {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn composed_codec_reports_each_encode_failure() {
+    let codec = ComposedPhysicalExtensionCodec::new(vec![
+        Arc::new(ExhaustedCodec {}),
+        Arc::new(DefaultPhysicalExtensionCodec {}),
+    ]);
+    let plan = Arc::new(LegacyExec { child: child() });
+
+    let message = encode(plan, &codec).unwrap_err().to_string();
+    datafusion_common::assert_contains!(
+        message.as_str(),
+        "codec 0: Resources exhausted: the encode buffer pool is empty"
+    );
+    datafusion_common::assert_contains!(
+        message.as_str(),
+        "caused by\nThis feature is not implemented: PhysicalExtensionCodec is not provided"
+    );
+}
+
+#[test]
+fn composed_codec_preserves_the_last_encode_failure_as_cause() {
+    let codec = ComposedPhysicalExtensionCodec::new(vec![
+        Arc::new(DefaultPhysicalExtensionCodec {}),
+        Arc::new(ExhaustedCodec {}),
+    ]);
+    let err = codec
+        .try_encode(child(), &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+        .unwrap_err();
+
+    assert!(
+        matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "{err}"
+    );
+    datafusion_common::assert_contains!(
+        err.to_string(),
+        "codec 0: This feature is not implemented: PhysicalExtensionCodec is not provided\n\
+         caused by\nResources exhausted: the encode buffer pool is empty"
+    );
+}
 
 #[test]
 fn extension_plan_round_trips_with_no_codec_at_all() -> Result<()> {

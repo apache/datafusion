@@ -114,7 +114,7 @@ impl Xtask {
                 Ok(())
             }
             [ci, step, step_args @ ..] if ci == "ci" && step == "step" => {
-                ci_steps::run(&self.root, step_args)
+                ci_steps::run(&self.root, step_args).map_err(|error| error.to_string())
             }
             _ => Err(format!("unknown command\n\n{}", ci_steps::help())),
         }

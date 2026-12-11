@@ -14,11 +14,32 @@ use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(crate) type EnvReader = fn(&str) -> Result<String>;
+
+/// Distinguishes unmet prerequisites before launch from command failures.
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    MissingPrerequisite {
+        context: &'static str,
+        reason: String,
+    },
+    Failed(String),
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrerequisite { context, reason } => {
+                write!(f, "{context}: {reason}")
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
 
 /// Access to environment inputs required while resolving a command.
 struct HostEnvironment {
@@ -394,12 +415,14 @@ impl CommandSpec {
         lines.join("\n")
     }
 
-    pub(crate) fn execute(self) -> Result<()> {
-        self.validate_requirements()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+    pub(crate) fn execute(self) -> std::result::Result<(), CommandError> {
         let env = self
-            .resolve_env()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+            .validate_requirements()
+            .and_then(|()| self.resolve_env())
+            .map_err(|reason| CommandError::MissingPrerequisite {
+                context: self.failure_message,
+                reason,
+            })?;
         println!("+ {}", self.render_command(&env));
 
         let status = Command::new(&self.program)
@@ -410,12 +433,17 @@ impl CommandSpec {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+            .map_err(|error| {
+                CommandError::Failed(format!("{}: {error}", self.failure_message))
+            })?;
 
         if status.success() {
             Ok(())
         } else {
-            Err(format!("{}: {status}", self.failure_message))
+            Err(CommandError::Failed(format!(
+                "{}: {status}",
+                self.failure_message
+            )))
         }
     }
 
@@ -655,7 +683,7 @@ tool
         let command = builder.build().unwrap();
 
         assert_eq!(
-            command.execute().unwrap_err(),
+            command.execute().unwrap_err().to_string(),
             "tool failed: required executable `datafusion-xtask-command-that-does-not-exist` was not found in PATH; install the test tool"
         );
     }
@@ -667,7 +695,7 @@ tool
         let command = builder.build().unwrap();
 
         assert_eq!(
-            command.execute().unwrap_err(),
+            command.execute().unwrap_err().to_string(),
             "tool failed: missing `HOST`"
         );
     }
