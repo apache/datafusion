@@ -2765,10 +2765,16 @@ fn extract_dml_filters(
     input.apply(|node| {
         match node {
             LogicalPlan::Filter(filter) => {
+                let inner_aliases = collect_nested_projection_aliases(&filter.input)?;
                 // Split AND predicates into individual expressions
                 for predicate in split_conjunction(&filter.predicate) {
-                    if predicate_is_on_target_multi(predicate, allowed_refs)? {
-                        filters.push(predicate.clone());
+                    let resolved = if inner_aliases.is_empty() {
+                        predicate.clone()
+                    } else {
+                        inline_projection_aliases(predicate.clone(), &inner_aliases)?
+                    };
+                    if predicate_is_on_target_multi(&resolved, allowed_refs)? {
+                        filters.push(resolved);
                     }
                 }
             }
@@ -2895,45 +2901,112 @@ fn strip_column_qualifiers(expr: Expr) -> Result<Expr> {
 /// over the source table. This function extracts column name and expression pairs
 /// from the projection. Column qualifiers are stripped from the expressions.
 ///
+/// Collect alias definitions from nested [`LogicalPlan::Projection`] nodes
+/// (such as synthetic `__common_expr_*` columns introduced by
+/// `CommonSubexprEliminate`), composed from innermost to outermost.
+fn collect_nested_projection_aliases(
+    plan: &LogicalPlan,
+) -> Result<HashMap<String, Expr>> {
+    let mut projections = Vec::new();
+    let mut cur = plan;
+    loop {
+        match cur {
+            LogicalPlan::Projection(p) => {
+                projections.push(p);
+                cur = &p.input;
+            }
+            LogicalPlan::Filter(f) => cur = &f.input,
+            LogicalPlan::SubqueryAlias(a) => cur = &a.input,
+            _ => break,
+        }
+    }
+
+    let mut aliases: HashMap<String, Expr> = HashMap::new();
+    for proj in projections.into_iter().rev() {
+        let mut next_aliases = HashMap::new();
+        for expr in &proj.expr {
+            if let Expr::Alias(alias) = expr {
+                let resolved = if aliases.is_empty() {
+                    (*alias.expr).clone()
+                } else {
+                    inline_projection_aliases((*alias.expr).clone(), &aliases)?
+                };
+                if !is_identity_assignment(&resolved, &alias.name) {
+                    next_aliases.insert(alias.name.clone(), resolved);
+                }
+            }
+        }
+        aliases.extend(next_aliases);
+    }
+    Ok(aliases)
+}
+
+/// Inline column references that correspond to aliases defined by an inner
+/// projection (e.g. `__common_expr_1`).
+fn inline_projection_aliases(
+    expr: Expr,
+    aliases: &HashMap<String, Expr>,
+) -> Result<Expr> {
+    if aliases.is_empty() {
+        return Ok(expr);
+    }
+    expr.transform(|e| {
+        if let Expr::Column(col) = &e
+            && col.relation.is_none()
+            && let Some(replacement) = aliases.get(&col.name)
+        {
+            return Ok(Transformed::yes(replacement.clone()));
+        }
+        Ok(Transformed::no(e))
+    })
+    .map(|t| t.data)
+}
+
+fn extract_assignments_from_projection(
+    projection: &Projection,
+    assignments: &mut Vec<(String, Expr)>,
+) -> Result<()> {
+    let inner_aliases = collect_nested_projection_aliases(&projection.input)?;
+    for expr in &projection.expr {
+        if let Expr::Alias(alias) = expr {
+            // The alias name is the column name being updated
+            // The inner expression is the new value
+            let column_name = alias.name.clone();
+            let resolved_expr = if inner_aliases.is_empty() {
+                (*alias.expr).clone()
+            } else {
+                inline_projection_aliases((*alias.expr).clone(), &inner_aliases)?
+            };
+            // Only include if it's not just a column reference to itself
+            // (those are columns that aren't being updated)
+            if !is_identity_assignment(&resolved_expr, &column_name) {
+                // Strip qualifiers from the assignment expression
+                let stripped_expr = strip_column_qualifiers(resolved_expr)?;
+                assignments.push((column_name, stripped_expr));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_update_assignments(input: &Arc<LogicalPlan>) -> Result<Vec<(String, Expr)>> {
     // The UPDATE input plan structure is:
     // Projection(updated columns as expressions with aliases)
-    //   Filter(optional WHERE clause)
-    //     TableScan
+    //   [Projection(optional CSE synthetic columns)]
+    //     Filter(optional WHERE clause)
+    //       TableScan
     //
     // Each projected expression has an alias matching the column name
     let mut assignments = Vec::new();
 
     // Find the top-level projection
     if let LogicalPlan::Projection(projection) = input.as_ref() {
-        for expr in &projection.expr {
-            if let Expr::Alias(alias) = expr {
-                // The alias name is the column name being updated
-                // The inner expression is the new value
-                let column_name = alias.name.clone();
-                // Only include if it's not just a column reference to itself
-                // (those are columns that aren't being updated)
-                if !is_identity_assignment(&alias.expr, &column_name) {
-                    // Strip qualifiers from the assignment expression
-                    let stripped_expr = strip_column_qualifiers((*alias.expr).clone())?;
-                    assignments.push((column_name, stripped_expr));
-                }
-            }
-        }
+        extract_assignments_from_projection(projection, &mut assignments)?;
     } else {
         // Try to find projection deeper in the plan
         input.apply(|node| {
             if let LogicalPlan::Projection(projection) = node {
-                for expr in &projection.expr {
-                    if let Expr::Alias(alias) = expr {
-                        let column_name = alias.name.clone();
-                        if !is_identity_assignment(&alias.expr, &column_name) {
-                            let stripped_expr =
-                                strip_column_qualifiers((*alias.expr).clone())?;
-                            assignments.push((column_name, stripped_expr));
-                        }
-                    }
-                }
+                extract_assignments_from_projection(projection, &mut assignments)?;
                 return Ok(TreeNodeRecursion::Stop);
             }
             Ok(TreeNodeRecursion::Continue)

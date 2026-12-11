@@ -475,3 +475,41 @@ DROP TABLE test_update_unopt;
 
 statement ok
 RESET datafusion.optimizer.max_passes;
+
+# UPDATE with table alias and COALESCE / CSE (__common_expr_1)
+# Regression test for https://github.com/apache/datafusion/issues/28241
+statement ok
+CREATE TABLE test_update_cse (f1 INT);
+
+statement ok
+INSERT INTO test_update_cse VALUES (1), (2), (3), (NULL);
+
+query I
+UPDATE test_update_cse AS u0 SET f1 = (COALESCE(u0.f1, 0) + 1);
+----
+4
+
+query I rowsort
+SELECT f1 FROM test_update_cse;
+----
+1
+2
+3
+4
+
+# UPDATE with repeated expression in WHERE clause triggering CSE
+query I
+UPDATE test_update_cse AS u0 SET f1 = (COALESCE(u0.f1, 0) * 10) WHERE COALESCE(u0.f1, 0) > 1 AND COALESCE(u0.f1, 0) < 4;
+----
+2
+
+query I rowsort
+SELECT f1 FROM test_update_cse;
+----
+1
+20
+30
+4
+
+statement ok
+DROP TABLE test_update_cse;
