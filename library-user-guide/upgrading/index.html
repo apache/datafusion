@@ -676,8 +676,9 @@ prune with the statistics of struct fields
 <code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilterBuilder</span></code>, which also takes the Parquet schema of
 the file:</p>
 <div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-let filter = PagePruningAccessPlanFilter::new(&amp;predicate, schema);</span>
+<span class="gi">+let parquet_schema = metadata.file_metadata().schema_descr_ptr();</span>
 <span class="gi">+let filter =</span>
-<span class="gi">+    PagePruningAccessPlanFilterBuilder::new(&amp;predicate, &amp;schema, parquet_schema)</span>
+<span class="gi">+    PagePruningAccessPlanFilterBuilder::new(&amp;predicate, &amp;schema, &amp;parquet_schema)</span>
 <span class="gi">+        .build();</span>
 </pre></div>
 </div>
@@ -685,6 +686,38 @@ the file:</p>
 scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.</p>
+</section>
+<section id="rowgroupaccessplanfilter-prune-by-statistics-takes-a-parquetpruningpredicate">
+<span id="rowgroupaccessplanfilterprune_by_statistics-takes-a-parquetpruningpredicate"></span><h3><code class="docutils literal notranslate"><span class="pre">RowGroupAccessPlanFilter::prune_by_statistics</span></code> takes a <code class="docutils literal notranslate"><span class="pre">ParquetPruningPredicate</span></code><a class="headerlink" href="#rowgroupaccessplanfilter-prune-by-statistics-takes-a-parquetpruningpredicate" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">RowGroupAccessPlanFilter::prune_by_statistics</span></code> and
+<code class="docutils literal notranslate"><span class="pre">RowGroupAccessPlanFilter::prune_by_statistics_with_metadata</span></code> took a
+<code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> and built a predicate for the file again on each call. A
+caller that prunes one row group at a time paid for that build on every call.</p>
+<p>Both methods now take a <code class="docutils literal notranslate"><span class="pre">ParquetPruningPredicate</span></code>, which you build one time for
+each file with <code class="docutils literal notranslate"><span class="pre">ParquetPruningPredicate::try_new</span></code>, and reuse for every call on
+that file. They no longer take the Arrow schema, because the predicate holds
+it. <code class="docutils literal notranslate"><span class="pre">try_new</span></code> returns <code class="docutils literal notranslate"><span class="pre">None</span></code> if the predicate can never prune:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-filter.prune_by_statistics_with_metadata(&amp;arrow_schema, &amp;metadata, &amp;predicate, &amp;metrics);</span>
+<span class="gi">+let parquet_schema = metadata.file_metadata().schema_descr_ptr();</span>
+<span class="gi">+if let Some(predicate) =</span>
+<span class="gi">+    ParquetPruningPredicate::try_new(expr, &amp;arrow_schema, &amp;parquet_schema, max_in_list_size)?</span>
+<span class="gi">+{</span>
+<span class="gi">+    filter.prune_by_statistics_with_metadata(&amp;metadata, &amp;predicate, &amp;metrics);</span>
+<span class="gi">+}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">prune_by_statistics</span></code> changes in the same way: remove the first argument (the
+Arrow schema). If you use the predicate with a file that has another column
+layout, the predicate does not prune that file.</p>
+</section>
+<section id="pagepruningaccessplanfilter-prune-plan-with-page-index-no-longer-takes-the-arrow-schema">
+<span id="pagepruningaccessplanfilterprune_plan_with_page_index-no-longer-takes-the-arrow-schema"></span><h3><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::prune_plan_with_page_index</span></code> no longer takes the Arrow schema<a class="headerlink" href="#pagepruningaccessplanfilter-prune-plan-with-page-index-no-longer-takes-the-arrow-schema" title="Link to this heading">#</a></h3>
+<p>The filter uses the Arrow schema that <code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilterBuilder::new</span></code>
+got:</p>
+<div class="highlight-diff notranslate"><div class="highlight"><pre><span></span><span class="gd">-filter.prune_plan_with_page_index(plan, &amp;arrow_schema, parquet_schema, &amp;metadata, &amp;metrics);</span>
+<span class="gi">+filter.prune_plan_with_page_index(plan, parquet_schema, &amp;metadata, &amp;metrics);</span>
+</pre></div>
+</div>
 </section>
 <section id="filemetadatacache-is-keyed-by-object-store-and-path">
 <h3><code class="docutils literal notranslate"><span class="pre">FileMetadataCache</span></code> is keyed by object store and path<a class="headerlink" href="#filemetadatacache-is-keyed-by-object-store-and-path" title="Link to this heading">#</a></h3>
@@ -1279,6 +1312,8 @@ the 56.0.0 behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pruningpredicate-has-a-statistics-key-type"><code class="docutils literal notranslate"><span class="pre">PruningPredicate</span></code> has a statistics key type</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#literalguarantee-moved-to-datafusion-pruning"><code class="docutils literal notranslate"><span class="pre">LiteralGuarantee</span></code> moved to <code class="docutils literal notranslate"><span class="pre">datafusion-pruning</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-new-is-replaced-by-a-builder"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::new</span></code> is replaced by a builder</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rowgroupaccessplanfilter-prune-by-statistics-takes-a-parquetpruningpredicate"><code class="docutils literal notranslate"><span class="pre">RowGroupAccessPlanFilter::prune_by_statistics</span></code> takes a <code class="docutils literal notranslate"><span class="pre">ParquetPruningPredicate</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pagepruningaccessplanfilter-prune-plan-with-page-index-no-longer-takes-the-arrow-schema"><code class="docutils literal notranslate"><span class="pre">PagePruningAccessPlanFilter::prune_plan_with_page_index</span></code> no longer takes the Arrow schema</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#filemetadatacache-is-keyed-by-object-store-and-path"><code class="docutils literal notranslate"><span class="pre">FileMetadataCache</span></code> is keyed by object store and path</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#copy-to-ordering"><code class="docutils literal notranslate"><span class="pre">COPY</span> <span class="pre">TO</span></code> ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#set-parses-runtime-byte-sizes-exactly"><code class="docutils literal notranslate"><span class="pre">SET</span></code> parses runtime byte sizes exactly</a></li>

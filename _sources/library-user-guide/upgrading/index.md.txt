@@ -244,8 +244,9 @@ the file:
 
 ```diff
 -let filter = PagePruningAccessPlanFilter::new(&predicate, schema);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
 +let filter =
-+    PagePruningAccessPlanFilterBuilder::new(&predicate, &schema, parquet_schema)
++    PagePruningAccessPlanFilterBuilder::new(&predicate, &schema, &parquet_schema)
 +        .build();
 ```
 
@@ -253,6 +254,42 @@ Build one filter for each file. Before, one filter could prune every file of a
 scan, because it found each column by name in each file. A filter now holds
 leaf column indexes of the file that it was built for. If you use it with a
 file that has another column layout, the filter does not prune that file.
+
+### `RowGroupAccessPlanFilter::prune_by_statistics` takes a `ParquetPruningPredicate`
+
+`RowGroupAccessPlanFilter::prune_by_statistics` and
+`RowGroupAccessPlanFilter::prune_by_statistics_with_metadata` took a
+`PruningPredicate` and built a predicate for the file again on each call. A
+caller that prunes one row group at a time paid for that build on every call.
+
+Both methods now take a `ParquetPruningPredicate`, which you build one time for
+each file with `ParquetPruningPredicate::try_new`, and reuse for every call on
+that file. They no longer take the Arrow schema, because the predicate holds
+it. `try_new` returns `None` if the predicate can never prune:
+
+```diff
+-filter.prune_by_statistics_with_metadata(&arrow_schema, &metadata, &predicate, &metrics);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
++if let Some(predicate) =
++    ParquetPruningPredicate::try_new(expr, &arrow_schema, &parquet_schema, max_in_list_size)?
++{
++    filter.prune_by_statistics_with_metadata(&metadata, &predicate, &metrics);
++}
+```
+
+`prune_by_statistics` changes in the same way: remove the first argument (the
+Arrow schema). If you use the predicate with a file that has another column
+layout, the predicate does not prune that file.
+
+### `PagePruningAccessPlanFilter::prune_plan_with_page_index` no longer takes the Arrow schema
+
+The filter uses the Arrow schema that `PagePruningAccessPlanFilterBuilder::new`
+got:
+
+```diff
+-filter.prune_plan_with_page_index(plan, &arrow_schema, parquet_schema, &metadata, &metrics);
++filter.prune_plan_with_page_index(plan, parquet_schema, &metadata, &metrics);
+```
 
 ### `FileMetadataCache` is keyed by object store and path
 
