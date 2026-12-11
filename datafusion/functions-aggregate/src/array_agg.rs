@@ -297,17 +297,17 @@ impl ArrayAggAccumulator {
         })
     }
 
-    // Each ArrayRef might be just a reference to a bigger array, and many
-    // ArrayRefs here might be referencing exactly the same array, so if we
-    // were to call `arr.get_array_memory_size()`, we would be double-counting
-    // the same underlying data many times.
-    //
-    // Instead, we do an approximation by estimating how much memory each
-    // ArrayRef would occupy if its underlying data was fully owned by this
-    // accumulator.
-    //
-    // Note that this is just an estimation, but the reality is that this
-    // accumulator might not own any data.
+    /// Each ArrayRef might be just a reference to a bigger array, and many
+    /// ArrayRefs here might be referencing exactly the same array, so if we
+    /// were to call `arr.get_array_memory_size()`, we would be double-counting
+    /// the same underlying data many times.
+    ///
+    /// Instead, we do an approximation by estimating how much memory each
+    /// ArrayRef would occupy if its underlying data was fully owned by this
+    /// accumulator.
+    ///
+    /// Note that this is just an estimation, but the reality is that this
+    /// accumulator might not own any data.
     fn value_size(value: &ArrayRef) -> usize {
         value.to_data().get_slice_memory_size().unwrap_or_default()
     }

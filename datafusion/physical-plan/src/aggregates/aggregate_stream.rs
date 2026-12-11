@@ -437,9 +437,6 @@ impl AggregateStream {
                     Some(Err(e)) => Err(e),
                     None => {
                         this.finished = true;
-                        // Release the input pipeline's resources before finalization.
-                        let input_schema = this.input.schema();
-                        this.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
                         let timer = this.baseline_metrics.elapsed_compute().timer();
                         let result = finalize_aggregation_with_metrics(
                             &mut this.accumulators,
@@ -620,8 +617,9 @@ mod tests {
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion_common::{DataFusionError, assert_contains};
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
-    use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
+    use datafusion_execution::memory_pool::{
+        FairSpillPool, GreedyMemoryPool, MemoryPool,
+    };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::{
         array_agg::array_agg_udaf,
@@ -1346,28 +1344,54 @@ mod tests {
         Ok(())
     }
 
-    /// `Partial` and `Final` leave nothing reserved with their output or an error.
+    /// `Partial`, `PartialReduce`, and `Final` leave nothing reserved with their output or an error.
     #[tokio::test]
     async fn aggregate_frees_reservation_with_output_and_on_error() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let array_agg = |mode, input| ungrouped(mode, array_agg_udaf(), &schema, input);
-        let partial = |data| {
-            let input = TestMemoryExec::try_new_exec(&[data], Arc::clone(&schema), None);
-            array_agg(AggregateMode::Partial, input?)
+        let partial = |data| -> Result<Arc<dyn ExecutionPlan>> {
+            let input = TestMemoryExec::try_new_exec(&[data], Arc::clone(&schema), None)?;
+            array_agg(AggregateMode::Partial, input)
         };
         let pool = |kb: usize| Arc::new(GreedyMemoryPool::new(kb * 1024));
         let values = Arc::new(Int64Array::from(vec![1_i64; 131_072]));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
-        for (batches, rows) in [(vec![batch.clone()], 131_072), (vec![], 0)] {
-            let plan = array_agg(AggregateMode::Final, partial(batches)?)?;
-            let out = run_in(plan, pool(1536)).await?;
-            assert_eq!(out.column(0).as_list::<i32>().value(0).len(), rows);
-        }
+
+        // Final over Partial: non-empty input
+        let out = run_in(
+            array_agg(AggregateMode::Final, partial(vec![batch.clone()])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert!(out.column(0).is_valid(0));
+        assert_eq!(out.column(0).as_list::<i32>().value(0).len(), 131_072);
+
+        // Final over Partial: empty input
+        let empty_out = run_in(
+            array_agg(AggregateMode::Final, partial(vec![])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert!(empty_out.column(0).is_null(0));
+
+        // PartialReduce over Partial: output path
+        let reduced = run_in(
+            array_agg(AggregateMode::PartialReduce, partial(vec![batch.clone()])?)?,
+            pool(1536),
+        )
+        .await?;
+        assert_eq!(reduced.num_rows(), 1);
+
+        // Error paths: Final from state batch, Final from Partial input, and PartialReduce
         let state = run_in(partial(vec![batch.clone()])?, pool(1536)).await?;
-        let state =
+        let state_exec: Arc<dyn ExecutionPlan> =
             TestMemoryExec::try_new_exec(&[vec![state.clone()]], state.schema(), None)?;
-        for input in [state as _, partial(vec![batch])?] {
-            let err = run_in(array_agg(AggregateMode::Final, input)?, pool(64)).await;
+        for (mode, input) in [
+            (AggregateMode::Final, state_exec),
+            (AggregateMode::Final, partial(vec![batch.clone()])?),
+            (AggregateMode::PartialReduce, partial(vec![batch])?),
+        ] {
+            let err = run_in(array_agg(mode, input)?, pool(64)).await;
             assert_contains!(err.unwrap_err().to_string(), "Resources exhausted");
         }
         Ok(())
