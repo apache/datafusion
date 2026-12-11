@@ -27,7 +27,7 @@ SET datafusion.execution.coalesce_batches = false;
 In Rust, remove uses of `ExecutionOptions::coalesce_batches`,
 `SessionConfig::with_coalesce_batches`, and `SessionConfig::coalesce_batches`.
 If your plan used `CoalesceBatchesExec`, coalesce batches inside your operators
-using [`BatchCoalescer`] or [`LimitedBatchCoalescer`]. 
+using [`BatchCoalescer`] or [`LimitedBatchCoalescer`].
 
 [#28058]: https://github.com/apache/datafusion/pull/28058
 [`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
