@@ -460,11 +460,11 @@ jobs:
           save-if: ${{ github.ref_name == 'main' }}
           shared-key: "amd-ci"
       - name: Run tests (excluding doctests and datafusion-cli)
-        run: cargo xtask ci step test workspace
+        run: cargo xtask ci step test workspace --coverage
       - name: Run SQLLogicTests with coverage
         env:
           RUST_BACKTRACE: 1
-        run: cargo xtask ci step test slt-coverage
+        run: cargo xtask ci step test slt --coverage
       - parallel:
           - name: Verify Working Directory Clean
             run: git diff --exit-code
