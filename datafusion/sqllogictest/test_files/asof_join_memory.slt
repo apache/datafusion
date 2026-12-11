@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# An ASOF join whose right input is larger than the memory limit. With one
+# left partition, the join reads the right input as a stream and holds only a
+# few right batches at a time, instead of collecting all of it in memory.
+
+statement ok
+SET datafusion.execution.target_partitions = 1
+
+# 200,000 right rows, about 4.8 MB, in 10 key groups. They are generated in ts
+# order, so a sort by (k, ts) runs under the join.
+statement ok
+CREATE VIEW asof_right AS
+SELECT value % 10 AS k, value AS ts, value AS payload
+FROM generate_series(1, 200000);
+
+# 1,000 left rows spread across the whole right input. They fit in one output
+# batch, so their pending rows would point into every right batch unless the
+# join copies them out as it reads the right input.
+statement ok
+CREATE VIEW asof_left AS
+SELECT value % 10 AS k, value * 200 AS ts
+FROM generate_series(1, 1000);
+
+statement ok
+SET datafusion.explain.physical_plan_only = true
+
+query TT
+EXPLAIN SELECT count(*), count(r.payload), sum(r.payload)
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.k = r.k
+----
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*), count(r.payload)@1 as count(r.payload), sum(r.payload)@2 as sum(r.payload)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1)), count(r.payload), sum(r.payload)]
+03)----AsOfJoinExec: on=[(k = k)], match=[ts >= ts], projection=[payload@4]
+04)------SortExec: expr=[k@0 ASC, ts@1 ASC], preserve_partitioning=[false]
+05)--------ProjectionExec: expr=[value@0 % 10 as k, value@0 * 200 as ts]
+06)----------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=1000, batch_size=8192]
+07)------SortExec: expr=[k@0 ASC, ts@1 ASC], preserve_partitioning=[false]
+08)--------ProjectionExec: expr=[value@0 % 10 as k, value@0 as ts, value@0 as payload]
+09)----------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=200000, batch_size=8192]
+
+statement ok
+SET datafusion.explain.physical_plan_only = false
+
+# By default each sort reserves 10 MB up front for sorting before it spills,
+# which alone is more than the limit below.
+statement ok
+SET datafusion.execution.sort_spill_reservation_bytes = 0
+
+# Well under the 4.8 MB right input, which broadcasting would collect.
+statement ok
+SET datafusion.runtime.memory_limit = '3M'
+
+query III
+SELECT count(*), count(r.payload), sum(r.payload)
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.k = r.k
+----
+1000 1000 100095500
+
+# One BIGINT fits in the pool. A full 8192-row output buffer would need 64 KiB.
+statement ok
+SET datafusion.runtime.memory_limit = '32K'
+
+query I
+SELECT r.payload
+FROM (VALUES (1::BIGINT)) l(ts)
+ASOF JOIN (VALUES (1::BIGINT, 2::BIGINT)) r(ts, payload)
+MATCH_CONDITION (l.ts >= r.ts)
+----
+2
+
+# Each match takes one struct from a different right batch. Buffering those
+# slices keeps the backing arrays of earlier batches alive.
+statement ok
+SET datafusion.execution.batch_size = 256
+
+statement ok
+SET datafusion.runtime.memory_limit = '64K'
+
+query I
+SELECT count(DISTINCT r.payload)
+FROM generate_series(100, 65124, 512) l
+ASOF JOIN (
+    SELECT value AS ts, named_struct('v', value + 1) AS payload
+    FROM generate_series(0, 65535)
+) r MATCH_CONDITION (l.value >= r.ts)
+----
+128
+
+# Restore settings to slt runner defaults
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+RESET datafusion.execution.batch_size
+
+statement ok
+RESET datafusion.execution.sort_spill_reservation_bytes
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema
+
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+statement ok
+DROP VIEW asof_left;
+
+statement ok
+DROP VIEW asof_right;
