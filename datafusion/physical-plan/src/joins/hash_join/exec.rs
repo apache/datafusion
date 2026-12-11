@@ -3145,16 +3145,23 @@ fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
         }
         DataType::List(_) => {
             let list = array.as_list::<i32>();
-            estimate_offsets_concat_allocation(list.value_offsets(), list.values(), nulls)
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
         }
         DataType::LargeList(_) => {
             let list = array.as_list::<i64>();
-            estimate_offsets_concat_allocation(list.value_offsets(), list.values(), nulls)
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
         }
         DataType::Map(_, _) => {
             let map = array.as_map();
-            let entries: ArrayRef = Arc::new(map.entries().clone());
-            estimate_offsets_concat_allocation(map.value_offsets(), &entries, nulls)
+            estimate_offsets_concat_allocation(map.value_offsets(), map.entries(), nulls)
         }
         // Slicing these slices their children as well
         DataType::FixedSizeList(_, _) => {
@@ -3175,7 +3182,7 @@ fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
 /// nulls, and the range of `values` that `offsets` reference.
 fn estimate_offsets_concat_allocation<O: OffsetSizeTrait>(
     offsets: &[O],
-    values: &ArrayRef,
+    values: &dyn Array,
     nulls: usize,
 ) -> Result<usize> {
     let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
@@ -3718,8 +3725,8 @@ mod tests {
     use arrow::array::{
         Array, ArrayRef, AsArray, BinaryViewArray, Date32Array, DictionaryArray,
         FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
-        ListArray, ListViewArray, StringArray, StringViewArray, StructArray, UInt32Array,
-        UInt64Array,
+        LargeListArray, ListArray, ListViewArray, MapArray, StringArray, StringViewArray,
+        StructArray, UInt32Array, UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Int32Type};
@@ -9019,24 +9026,64 @@ mod tests {
         let batch_rows = 128;
         let rows = num_batches * batch_rows;
         let item = Arc::new(Field::new_list_field(DataType::Int64, false));
-        let list = ListArray::new(
+        let values = |len: usize| Arc::new(Int64Array::from_iter_values(0..len as i64));
+        let list_of = |len: usize| {
+            ListArray::new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(8, len)),
+                values(len * 8),
+                None,
+            )
+        };
+        let list = list_of(rows);
+        let large_list = LargeListArray::new(
             Arc::clone(&item),
             OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
-            Arc::new(Int64Array::from_iter_values(0..(rows * 8) as i64)),
+            values(rows * 8),
+            None,
+        );
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
+            entries,
+            None,
+            false,
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(list.data_type().clone(), false)),
+            2,
+            Arc::new(list_of(rows * 2)),
             None,
         );
         let structs = StructArray::from(vec![(
             Arc::new(Field::new("l", list.data_type().clone(), false)),
             Arc::new(list.clone()) as ArrayRef,
         )]);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("l", list.data_type().clone(), false),
-            Field::new("s", structs.data_type().clone(), false),
-        ]));
-        let whole = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(list), Arc::new(structs)],
-        )?;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(list),
+            Arc::new(large_list),
+            Arc::new(map),
+            Arc::new(fixed_size_list),
+            Arc::new(structs),
+        ];
+        let schema = Arc::new(Schema::new(
+            ["l", "ll", "m", "fl", "s"]
+                .into_iter()
+                .zip(&columns)
+                .map(|(name, column)| Field::new(name, column.data_type().clone(), false))
+                .collect::<Vec<_>>(),
+        ));
+        let whole = RecordBatch::try_new(Arc::clone(&schema), columns)?;
         let mut batches: Vec<_> = (0..num_batches)
             .map(|i| whole.slice(i * batch_rows, batch_rows))
             .collect();
