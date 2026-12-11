@@ -1854,6 +1854,25 @@ message MaterializedCteScanExecNode {
   // The columns of the body that the scan outputs. Not set means all the
   // columns.
   MaterializedCteScanProjection projection = 5;
+  // Set when the scan reports the properties of its CTE body. `partitions`
+  // is then the partition count of the body.
+  MaterializedCteScanBodyProperties body_properties = 6;
+}
+
+// The properties that a MaterializedCteScanExec copied from its CTE body, on
+// the columns of the scan. Only the output ordering and the hash
+// partitioning are sent. Other equivalence properties (equivalences,
+// constants, other orderings) are not sent, so a decoded scan does not
+// report them.
+message MaterializedCteScanBodyProperties {
+  // Empty when the scan has no output ordering.
+  repeated PhysicalSortExprNode ordering = 1;
+  // Not set when the scan is not hash partitioned.
+  MaterializedCteScanHash hash = 2;
+}
+
+message MaterializedCteScanHash {
+  repeated PhysicalExprNode hash_expr = 1;
 }
 
 message MaterializedCteScanProjection {

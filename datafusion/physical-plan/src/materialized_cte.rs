@@ -1226,7 +1226,7 @@ impl ExecutionPlan for MaterializedCteScanExec {
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
-        _ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
         use datafusion_common::utils::usize_to_wire;
         use datafusion_proto_models::protobuf;
@@ -1248,10 +1248,7 @@ impl ExecutionPlan for MaterializedCteScanExec {
             // The wire format carries the partition count of `cache`, which
             // equals `partitions` unless the scan mirrors the body.
             partitions: _,
-            // The body properties are not serialized: a decoded scan reports
-            // unknown ordering and partitioning. It replays the same body
-            // partitions, because it keeps the partition count.
-            mirrors_body: _,
+            mirrors_body,
             projection,
             cache,
         } = self;
@@ -1260,6 +1257,31 @@ impl ExecutionPlan for MaterializedCteScanExec {
             "MaterializedCteScanExec",
             "partitions",
         )?;
+        let body_properties = if *mirrors_body {
+            let ordering = cache
+                .output_ordering()
+                .into_iter()
+                .flatten()
+                .map(|sort_expr| {
+                    Ok(protobuf::PhysicalSortExprNode {
+                        expr: Some(Box::new(ctx.encode_expr(&sort_expr.expr)?)),
+                        asc: !sort_expr.options.descending,
+                        nulls_first: sort_expr.options.nulls_first,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let hash = match &cache.partitioning {
+                Partitioning::Hash(exprs, _) => Some(ctx.encode_expressions(exprs)?),
+                _ => None,
+            };
+            Some(protobuf::MaterializedCteScanBodyProperties {
+                ordering,
+                hash: hash
+                    .map(|hash_expr| protobuf::MaterializedCteScanHash { hash_expr }),
+            })
+        } else {
+            None
+        };
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(
                 protobuf::physical_plan_node::PhysicalPlanType::MaterializedCteScan(
@@ -1273,6 +1295,7 @@ impl ExecutionPlan for MaterializedCteScanExec {
                                 indices: indices.iter().map(|i| *i as u64).collect(),
                             }
                         }),
+                        body_properties,
                     },
                 ),
             ),
@@ -1310,6 +1333,7 @@ impl MaterializedCteScanExec {
             schema,
             partitions,
             projection,
+            body_properties,
         } = scan;
         let schema = schema.as_ref().ok_or_else(|| {
             datafusion_common::internal_datafusion_err!(
@@ -1334,7 +1358,45 @@ impl MaterializedCteScanExec {
         if let Some(body) = buffer.body_schema() {
             scan.check_body_schema(&body)?;
         }
-        Ok(Arc::new(scan.bind(buffer)))
+        let mut scan = scan.bind(buffer);
+        if let Some(properties) = body_properties {
+            // The claim of the sender, rebuilt without the body. `execute`
+            // checks it against the body.
+            let protobuf::MaterializedCteScanBodyProperties { ordering, hash } =
+                properties;
+            let ordering = ordering
+                .iter()
+                .map(|sort_expr| {
+                    let expr = sort_expr.expr.as_deref().ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "MaterializedCteScanExec ordering is missing an expression"
+                        )
+                    })?;
+                    Ok(datafusion_physical_expr::PhysicalSortExpr {
+                        expr: ctx.decode_expr(expr, scan.schema.as_ref())?,
+                        options: arrow::compute::SortOptions {
+                            descending: !sort_expr.asc,
+                            nulls_first: sort_expr.nulls_first,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut eq_properties = EquivalenceProperties::new(Arc::clone(&scan.schema));
+            eq_properties.add_ordering(ordering);
+            let partitioning = match hash {
+                Some(hash) => Partitioning::Hash(
+                    hash.hash_expr
+                        .iter()
+                        .map(|expr| ctx.decode_expr(expr, scan.schema.as_ref()))
+                        .collect::<Result<Vec<_>>>()?,
+                    partitions,
+                ),
+                None => Partitioning::UnknownPartitioning(partitions),
+            };
+            scan.cache = Arc::new(Self::compute_properties(eq_properties, partitioning));
+            scan.mirrors_body = true;
+        }
+        Ok(Arc::new(scan))
     }
 }
 
