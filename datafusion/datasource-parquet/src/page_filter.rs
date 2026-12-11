@@ -22,7 +22,7 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
-use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatisticsSource};
+use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatistics};
 
 use log::{debug, trace};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
@@ -800,7 +800,7 @@ fn prune_pages_in_one_row_group(
     Some((RowSelection::from(vec), values))
 }
 
-/// Implement [`PruningStatisticsSource`] for one leaf column's [`PageIndexProvider`]
+/// Implement [`PruningStatistics`] for one leaf column's [`PageIndexProvider`]
 #[derive(Debug)]
 struct PagesPruningStatistics<'a> {
     row_group_index: usize,
@@ -890,7 +890,7 @@ impl<'a> PagesPruningStatistics<'a> {
         Some(vec)
     }
 }
-impl PruningStatisticsSource<ParquetStatisticsKey> for PagesPruningStatistics<'_> {
+impl PruningStatistics<ParquetStatisticsKey> for PagesPruningStatistics<'_> {
     fn min_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         if !self.trusted_min_max || key != self.key {
             return None;
