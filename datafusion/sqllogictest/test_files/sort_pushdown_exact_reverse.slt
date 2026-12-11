@@ -622,6 +622,104 @@ SET datafusion.execution.target_partitions = 1;
 statement ok
 RESET datafusion.optimizer.repartition_sorts;
 
+# Test 20: RIGHT SEMI JOIN pushes the sort into the probe scan and keeps fetch on HashJoinExec.
+statement ok
+CREATE TABLE join_dim(category VARCHAR) AS VALUES ('a');
+
+query TT
+EXPLAIN SELECT single_file.* FROM join_dim RIGHT SEMI JOIN single_file
+ON join_dim.category = single_file.category
+ORDER BY single_file.id DESC LIMIT 3;
+----
+logical_plan
+01)Sort: single_file.id DESC NULLS FIRST, fetch=3
+02)--RightSemi Join: join_dim.category = single_file.category
+03)----TableScan: join_dim projection=[category]
+04)----TableScan: single_file projection=[id, category]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(category@0, category@1)], fetch=3
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], output_ordering=[id@0 DESC], file_type=parquet, predicate=DynamicFilter [ empty ], reverse_row_groups=true, reverse_rows=true, dynamic_rg_pruning=eligible
+
+query IT
+SELECT single_file.* FROM join_dim RIGHT SEMI JOIN single_file
+ON join_dim.category = single_file.category
+ORDER BY single_file.id DESC LIMIT 3;
+----
+9 a
+7 a
+5 a
+
+# Test 21: INNER JOIN pushes the sort into the probe scan with probe-side column offset.
+query TT
+EXPLAIN SELECT join_dim.category, single_file.id FROM join_dim INNER JOIN single_file
+ON join_dim.category = single_file.category
+ORDER BY single_file.id DESC LIMIT 3;
+----
+logical_plan
+01)Sort: single_file.id DESC NULLS FIRST, fetch=3
+02)--Projection: join_dim.category, single_file.id
+03)----Inner Join: join_dim.category = single_file.category
+04)------TableScan: join_dim projection=[category]
+05)------TableScan: single_file projection=[id, category]
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(category@0, category@1)], projection=[category@0, id@1], fetch=3
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], output_ordering=[id@0 DESC], file_type=parquet, predicate=DynamicFilter [ empty ], reverse_row_groups=true, reverse_rows=true, dynamic_rg_pruning=eligible
+
+query TI
+SELECT join_dim.category, single_file.id FROM join_dim INNER JOIN single_file
+ON join_dim.category = single_file.category
+ORDER BY single_file.id DESC LIMIT 3;
+----
+a 9
+a 7
+a 5
+
+# Test 22: UNION ALL + RIGHT ANTI JOIN pushes the ordering all the way to both scans.
+statement ok
+CREATE TABLE join_overrides(id INT) AS VALUES (10), (8);
+
+query TT
+EXPLAIN SELECT u.id, u.category
+FROM join_overrides RIGHT ANTI JOIN (
+    SELECT * FROM single_file
+    UNION ALL
+    SELECT * FROM multi_file
+) u ON join_overrides.id = u.id
+ORDER BY u.id DESC LIMIT 4;
+----
+logical_plan
+01)Sort: u.id DESC NULLS FIRST, fetch=4
+02)--RightAnti Join: join_overrides.id = u.id
+03)----TableScan: join_overrides projection=[id]
+04)----SubqueryAlias: u
+05)------Union
+06)--------TableScan: single_file projection=[id, category]
+07)--------TableScan: multi_file projection=[id, category]
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=4
+02)--BufferExec: capacity=1073741824
+03)----HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], fetch=4
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)------UnionExec
+06)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
+07)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet]]}, projection=[id, category], output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
+
+query IT
+SELECT u.id, u.category
+FROM join_overrides RIGHT ANTI JOIN (
+    SELECT * FROM single_file
+    UNION ALL
+    SELECT * FROM multi_file
+) u ON join_overrides.id = u.id
+ORDER BY u.id DESC LIMIT 4;
+----
+9 a
+9 a
+7 a
+7 a
+
 # Cleanup
 statement ok
 RESET datafusion.execution.parquet.enable_exact_reverse_scan;
