@@ -600,12 +600,14 @@ impl ScalarUDFImpl for ForeignScalarUDF {
                 df_result!(result)
             });
 
-        // The trait method is infallible, so fall back to its default.
+        // The trait method is infallible. Not folding is the conservative
+        // choice: the call is then evaluated at runtime, and a UDF that would
+        // have vetoed folding is never folded.
         result.unwrap_or_else(|error| {
             log::warn!(
-                "Unable to check scalar UDF constant evaluation over FFI: {error}"
+                "Unable to check scalar UDF constant evaluation over FFI, deferring evaluation to runtime: {error}"
             );
-            true
+            false
         })
     }
 }
@@ -667,9 +669,14 @@ mod tests {
         }
 
         fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
-            // Fold only a single small non-null literal, unlike the default
-            // which always folds.
-            matches!(args, [ScalarValue::Int64(Some(v))] if *v < 100)
+            // Unlike the default which always folds, fold only a single small
+            // non-null literal or an ascending pair, so the test catches
+            // dropped, reordered, or truncated arguments.
+            match args {
+                [ScalarValue::Int64(Some(v))] => *v < 100,
+                [ScalarValue::Int64(Some(a)), ScalarValue::Int64(Some(b))] => a < b,
+                _ => false,
+            }
         }
 
         fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
@@ -869,8 +876,38 @@ mod tests {
             assert!(!udf.should_evaluate_const(&[&large]));
             assert!(!udf.should_evaluate_const(&[&null]));
             assert!(!udf.should_evaluate_const(&[]));
+            assert!(udf.should_evaluate_const(&[&small, &large]));
+            assert!(!udf.should_evaluate_const(&[&large, &small]));
             assert!(!udf.should_evaluate_const(&[&small, &small]));
+            assert!(!udf.should_evaluate_const(&[&small, &large, &large]));
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_udf_should_evaluate_const_error_skips_folding() -> Result<()> {
+        unsafe extern "C" fn failing_should_evaluate_const(
+            _udf: &FFI_ScalarUDF,
+            _args: SVec<WrappedArray>,
+        ) -> FFI_Result<bool> {
+            FFI_Result::Err("should_evaluate_const failed".into())
+        }
+
+        // The default implementation always folds, so a `false` here can only
+        // come from the error fallback.
+        let original_udf = Arc::new(ScalarUDF::from(
+            datafusion::functions::math::abs::AbsFunc::new(),
+        ));
+        let mut ffi_udf = FFI_ScalarUDF::from(original_udf);
+        // Construct directly, since cloning the FFI struct would restore the
+        // original function pointer.
+        let foreign_udf = ForeignScalarUDF::new(ffi_udf.clone());
+        assert!(foreign_udf.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
+
+        ffi_udf.should_evaluate_const = failing_should_evaluate_const;
+        let foreign_udf = ForeignScalarUDF::new(ffi_udf);
+        assert!(!foreign_udf.should_evaluate_const(&[&ScalarValue::Int64(Some(1))]));
 
         Ok(())
     }

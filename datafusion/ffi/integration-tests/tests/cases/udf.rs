@@ -81,7 +81,7 @@ mod tests {
 
     /// Checks planning-property overrides across the FFI boundary.
     #[tokio::test]
-    async fn test_scalar_udf_placement() -> Result<()> {
+    async fn test_scalar_udf_planning_hooks() -> Result<()> {
         let module = get_module()?;
 
         let ffi_placement_func = (module.create_placement_udf)();
@@ -129,6 +129,14 @@ mod tests {
         assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(Some(100))]));
         assert!(!foreign_func.should_evaluate_const(&[&ScalarValue::Int64(None)]));
         assert!(!foreign_func.should_evaluate_const(&[]));
+        assert!(foreign_func.should_evaluate_const(&[
+            &ScalarValue::Int64(Some(1)),
+            &ScalarValue::Int64(Some(100))
+        ]));
+        assert!(!foreign_func.should_evaluate_const(&[
+            &ScalarValue::Int64(Some(100)),
+            &ScalarValue::Int64(Some(1))
+        ]));
 
         Ok(())
     }
