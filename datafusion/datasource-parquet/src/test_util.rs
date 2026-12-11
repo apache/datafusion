@@ -4,7 +4,30 @@
 
 //! Test helpers shared across the Parquet datasource crate.
 
+use std::sync::Arc;
+
+use crate::ParquetPruningPredicate;
 use crate::row_group_filter::RowGroupAccessPlanFilter;
+use arrow::datatypes::Schema;
+use datafusion_pruning::PruningPredicate;
+use parquet::schema::types::SchemaDescriptor;
+
+/// Builds the predicate of `predicate` again, for the file with these
+/// schemas. Panics if the predicate can never prune.
+pub(crate) fn bind_to_file(
+    predicate: &PruningPredicate,
+    arrow_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+) -> ParquetPruningPredicate {
+    ParquetPruningPredicate::try_new(
+        Arc::clone(predicate.orig_expr()),
+        &Arc::new(arrow_schema.clone()),
+        &Arc::new(parquet_schema.clone()),
+        predicate.max_in_list_size(),
+    )
+    .unwrap()
+    .expect("the predicate can prune")
+}
 
 /// What row groups are expected to be left after pruning.
 #[derive(Debug)]

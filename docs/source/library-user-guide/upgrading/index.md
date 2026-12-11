@@ -170,6 +170,152 @@ The trait already required `'static`, which `Any` implies, so existing
 implementations need no changes. `ParquetSource::parquet_file_reader_factory`
 returns the trait object to downcast.
 
+### `PruningPredicate` has a statistics key type
+
+`PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
+type parameter with a default
+([#27736](https://github.com/apache/datafusion/pull/27736)). Most code compiles
+without changes.
+
+`PruningStatistics` has a new type parameter `K` with the default `Column`. Its
+methods take `&K` instead of `&Column`. Existing implementations of
+`PruningStatistics`, bounds such as `T: PruningStatistics`, and trait objects
+such as `dyn PruningStatistics` mean `PruningStatistics<Column>`, so they
+compile without changes.
+
+A type that implements `PruningStatistics` for more than one key must name the
+key when it calls `num_containers` or `row_counts`, because these methods take
+no key:
+
+```rust,ignore
+let rows = PruningStatistics::<Column>::row_counts(&statistics);
+```
+
+Code that lets the compiler infer the type of a `PruningPredicate` or a
+`RequiredColumns` from nothing else must name the type.
+
+The type parameter is the statistics key. It lets a statistics source prune
+on expressions that are not columns, such as the fields of a struct. See the
+[`datafusion-pruning` crate documentation] for an overview of statistics keys,
+resolvers and statistics sources.
+
+`LiteralGuarantee` has the same type parameter with the same default, and
+`PruningPredicate::literal_guarantees` returns guarantees with the key type of
+the predicate.
+
+[`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
+
+### `LiteralGuarantee` moved to `datafusion-pruning`
+
+`LiteralGuarantee` and `Guarantee` moved from
+`datafusion_physical_expr::utils` to the `datafusion-pruning` crate. The
+pruning crate is the only user of these types. There is no deprecated
+re-export, because `datafusion-physical-expr` cannot depend on
+`datafusion-pruning`.
+
+```diff
+-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
++use datafusion_pruning::{Guarantee, LiteralGuarantee};
+```
+
+In the `datafusion` crate, the types are at
+`datafusion::physical_optimizer::pruning`.
+
+The `column` field of `LiteralGuarantee` is renamed to `key`, because a
+guarantee can be about an expression that is not a column:
+
+```diff
+-let name = guarantee.column.name();
++let name = guarantee.key.name();
+```
+
+`LiteralGuarantee::analyze_with` is removed. It was hidden from the
+documentation and was not part of the public API. Use
+`LiteralGuarantee::analyze` for guarantees on columns, or
+`PruningPredicate::literal_guarantees` for guarantees on other expressions.
+
+### `PagePruningAccessPlanFilter::new` is replaced by a builder
+
+`PagePruningAccessPlanFilter` is built for one Parquet file, so that it can
+prune with the statistics of struct fields
+([#27736](https://github.com/apache/datafusion/pull/27736)). Use
+`PagePruningAccessPlanFilterBuilder`, which also takes the Parquet schema of
+the file:
+
+```diff
+-let filter = PagePruningAccessPlanFilter::new(&predicate, schema);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
++let filter =
++    PagePruningAccessPlanFilterBuilder::new(&predicate, &schema, &parquet_schema)
++        .build();
+```
+
+Build one filter for each file. Before, one filter could prune every file of a
+scan, because it found each column by name in each file. A filter now holds
+leaf column indexes of the file that it was built for. If you use it with a
+file that has another column layout, the filter does not prune that file.
+
+### `RowGroupAccessPlanFilter::prune_by_statistics` takes a `ParquetPruningPredicate`
+
+`RowGroupAccessPlanFilter::prune_by_statistics` and
+`RowGroupAccessPlanFilter::prune_by_statistics_with_metadata` took a
+`PruningPredicate` and built a predicate for the file again on each call. A
+caller that prunes one row group at a time paid for that build on every call.
+
+Both methods now take a `ParquetPruningPredicate`, which you build one time for
+each file with `ParquetPruningPredicate::try_new`, and reuse for every call on
+that file. They no longer take the Arrow schema, because the predicate holds
+it. `try_new` returns `None` if the predicate can never prune:
+
+```diff
+-filter.prune_by_statistics_with_metadata(&arrow_schema, &metadata, &predicate, &metrics);
++let parquet_schema = metadata.file_metadata().schema_descr_ptr();
++if let Some(predicate) =
++    ParquetPruningPredicate::try_new(expr, &arrow_schema, &parquet_schema, max_in_list_size)?
++{
++    filter.prune_by_statistics_with_metadata(&metadata, &predicate, &metrics);
++}
+```
+
+`prune_by_statistics` changes in the same way: remove the first argument (the
+Arrow schema). If you use the predicate with a file that has another column
+layout, the predicate does not prune that file.
+
+### `PagePruningAccessPlanFilter::prune_plan_with_page_index` no longer takes the Arrow schema
+
+The filter uses the Arrow schema that `PagePruningAccessPlanFilterBuilder::new`
+got:
+
+```diff
+-filter.prune_plan_with_page_index(plan, &arrow_schema, parquet_schema, &metadata, &metrics);
++filter.prune_plan_with_page_index(plan, parquet_schema, &metadata, &metrics);
+```
+
+### `FileMetadataCache` is keyed by object store and path
+
+`FileMetadataCache` is shared by all object stores of a `RuntimeEnv` but was
+keyed only by the file's path, so files with the same path in different stores
+could be served each other's metadata. Its key is now `FileMetadataCacheKey`, the
+store's `ObjectStoreUrl` together with the path:
+
+```diff
+- pub type FileMetadataCache = dyn Cache<Path, CachedFileMetadataEntry>;
++ pub type FileMetadataCache = dyn Cache<FileMetadataCacheKey, CachedFileMetadataEntry>;
+```
+
+The store's `ObjectStoreUrl` is now passed along with the cache:
+
+- `CachedParquetFileReaderFactory::new` takes it as a new second argument.
+- `DFParquetMetadata::with_file_metadata_cache` and
+  `ParquetFileReader::with_metadata_cache` take
+  `Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>`.
+- `ObjectStoreRegistry` has a new required method, `get_store_url`, the reverse
+  of `get_store`. A registry that wraps another should forward it. Returning
+  `None` is correct, but disables metadata caching where only the `ObjectStore`
+  is known, such as schema inference.
+- The `metadata_cache` table function in `datafusion-cli` has a new first
+  column, `object_store_url`.
+
 ### `COPY TO` ordering
 
 `COPY TO` no longer guarantees preservation of its input's ordering, which
@@ -185,6 +331,24 @@ COPY (SELECT * FROM t ORDER BY c1) TO 'ordered.parquet';
 ```
 
 [#27393]: https://github.com/apache/datafusion/pull/27393
+
+### `SET` parses runtime byte sizes exactly
+
+`SET datafusion.runtime.*` byte size settings, such as
+`datafusion.runtime.memory_limit`, use an exact integer parser ([#28186]).
+
+- `SET` accepts a plain byte count, such as `'1025'`.
+- `SET` rejects inputs that the old `f64` parser accepted: exponents such as
+  `'1e3K'`, a leading `+` such as `'+1K'`, `'NaNK'`, a fraction without a unit
+  such as `'1.5'`, and a `.` without a digit on each side such as `'1.K'` or
+  `'.5K'`. Write `'1000K'`, `'1K'` or `'0.5K'` instead.
+- A value that does not fit in the setting returns an error. Before, it
+  clamped to the largest value.
+
+The error message for an invalid value also changed. It now has the form
+`Invalid value '<value>' for '<setting>': invalid byte size: <reason>`.
+
+[#28186]: https://github.com/apache/datafusion/pull/28186
 
 ### `PARTITIONED BY` column names are normalized like other identifiers
 
@@ -266,6 +430,11 @@ The fields of `MaterializedCte` and `MaterializedCteScan`, which were public in
 | `MaterializedCte::with_new_inputs`, struct update                                 | A method in the table below                    |
 
 `MaterializedCte::scans` and `MaterializedCteScan::find_in` do not change.
+
+A plan decoder uses `MaterializedCteScan::try_from_encoded` and
+`MaterializedCte::try_from_encoded`. They take the id of the serialized plan,
+give each CTE a new id, and bind its scans to it. A decoded plan therefore
+has different ids than the plan that was encoded.
 
 Build a node with
 `MaterializedCteBuilder`, which allocates the id that binds the scans to the
@@ -644,8 +813,9 @@ let mut config = SessionConfig::new();
 config.update_extension(MySink::register_proto)?;
 ```
 
-[Issue #27941](https://github.com/apache/datafusion/issues/27941) tracks the
-decoder work.
+See the [`extension_crate` example](https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/proto/extension_crate.rs)
+for a custom expression, plan and file source that serialize, with one
+function that registers all of their decoders.
 
 ### Missing Parquet null counts from older parquet-rs writers mean zero again
 
