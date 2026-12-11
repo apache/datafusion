@@ -96,8 +96,13 @@ pub async fn exec_from_files(
 ) -> Result<()> {
     let files = files
         .into_iter()
-        .map(|file_path| File::open(file_path).unwrap())
-        .collect::<Vec<_>>();
+        .map(|file_path| {
+            File::open(&file_path).map_err(|err| {
+                DataFusionError::from(err)
+                    .context(format!("Failed to open SQL file '{file_path}'"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     for file in files {
         let mut reader = BufReader::new(file);
