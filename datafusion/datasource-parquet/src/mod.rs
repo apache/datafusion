@@ -24,6 +24,7 @@ mod page_filter;
 mod projection_read_plan;
 mod pruning;
 mod push_decoder;
+mod read_ahead;
 mod reader;
 mod row_filter;
 mod row_group_filter;
