@@ -186,23 +186,28 @@ fn projects_literal(input: &LogicalPlan, column: usize) -> bool {
     }
 }
 
+/// Builds a single n-ary [`Union`] over all `inputs`.
+///
+/// Building a chain of 2-input unions instead would leave `OptimizeUnions` to flatten it
+/// again, which costs time quadratic in the number of inputs on wide unions.
 fn union_plans(
     inputs: Vec<LogicalPlan>,
     is_all: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
-    let mut inputs = inputs.into_iter();
-    let Some(first) = inputs.next() else {
-        return substrait_err!("Set operation requires at least two inputs");
-    };
-    let mut union_builder = Ok(LogicalPlanBuilder::from(first));
-    for input in inputs {
-        union_builder = if is_all {
-            union_builder?.union(input)
-        } else {
-            union_builder?.union_distinct(input)
-        };
+    let mut inputs = inputs.into_iter().map(Arc::new).collect::<Vec<_>>();
+    match inputs.len() {
+        0 => substrait_err!("Set operation requires at least two inputs"),
+        // the secondary side of a 2-input INTERSECT is a single relation
+        1 => Ok(Arc::unwrap_or_clone(inputs.remove(0))),
+        _ => {
+            let union = LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?);
+            if is_all {
+                Ok(union)
+            } else {
+                LogicalPlanBuilder::from(union).distinct()?.build()
+            }
+        }
     }
-    union_builder?.build()
 }
 
 fn intersect_plans(
