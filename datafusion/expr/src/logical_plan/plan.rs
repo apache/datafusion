@@ -823,7 +823,42 @@ impl LogicalPlan {
             LogicalPlan::Union(Union { inputs, schema }) => {
                 let first_input_schema = inputs[0].schema();
                 if schema.fields().len() == first_input_schema.fields().len() {
-                    // If inputs are not pruned do not change schema
+                    // Preserve existing field names, qualifiers, types, and metadata when
+                    // inputs are not pruned, but update field nullability if any input
+                    // became nullable or non-nullable after a rewrite (e.g., subquery
+                    // decorrelation introducing a nullable `LeftMark` mark column).
+                    let needs_nullability_update = (0..schema.fields().len()).any(|i| {
+                        let input_nullable = inputs
+                            .iter()
+                            .any(|input| input.schema().field(i).is_nullable());
+                        input_nullable != schema.field(i).is_nullable()
+                    });
+                    let schema = if needs_nullability_update {
+                        let qualified_fields = schema
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (qualifier, field))| {
+                                let input_nullable = inputs
+                                    .iter()
+                                    .any(|input| input.schema().field(i).is_nullable());
+                                (
+                                    qualifier.cloned(),
+                                    Arc::new(
+                                        field
+                                            .as_ref()
+                                            .clone()
+                                            .with_nullable(input_nullable),
+                                    ),
+                                )
+                            })
+                            .collect();
+                        DFSchemaRef::new(DFSchema::new_with_metadata(
+                            qualified_fields,
+                            schema.metadata().clone(),
+                        )?)
+                    } else {
+                        schema
+                    };
                     Ok(LogicalPlan::Union(Union { inputs, schema }))
                 } else {
                     // A note on `Union`s constructed via `try_new_by_name`:
