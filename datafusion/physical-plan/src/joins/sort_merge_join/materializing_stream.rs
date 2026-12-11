@@ -44,6 +44,7 @@ use arrow::compute::{
 use arrow::datatypes::ArrowNativeType;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatchOptions;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::cast::{as_boolean_array, as_uint64_array};
 use datafusion_common::instant::Instant;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
@@ -3215,18 +3216,17 @@ fn output_columns(
         .collect()
 }
 
-/// Encodes the dictionary `columns` again with just the values of the rows at
-/// which `passed` is set, the others becoming null: an outer join's placeholders,
-/// the first pair of each row whose pairs all failed, and their buffered values.
+/// Nulls the rows of the dictionary `columns` at which `passed` is not set, and
+/// drops the values that only those rows used: an outer join's placeholders,
+/// the first pair of each row whose pairs all failed.
 fn keep_passed_dictionary_values(
     columns: &mut [ArrayRef],
     passed: &BooleanArray,
 ) -> Result<()> {
     for column in columns {
-        if let DataType::Dictionary(_, values) = column.data_type() {
+        if matches!(column.data_type(), DataType::Dictionary(..)) {
             let nulled = compute::nullif(column.as_ref(), &compute::not(passed)?)?;
-            *column =
-                compute::cast(&compute::cast(&nulled, values)?, column.data_type())?;
+            *column = garbage_collect_any_dictionary(nulled.as_any_dictionary())?;
         }
     }
     Ok(())

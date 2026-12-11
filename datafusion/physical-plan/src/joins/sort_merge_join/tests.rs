@@ -5863,7 +5863,8 @@ async fn join_left_keeps_nulls_of_passing_null_joined_pair() -> Result<()> {
 /// A Left join stages its pairs for the deferred filter in batches whose
 /// dictionaries merge, so a buffered dictionary keeps only the values of the
 /// pairs that passed. Here 129 rows each fail with their own buffered batch,
-/// whose `Int8` dictionaries hold more values in all than the keys can address.
+/// whose `Int8` dictionaries hold more values in all than the keys can address,
+/// of strings and of booleans, which no cast packs into a dictionary.
 #[tokio::test]
 async fn join_left_stages_dictionary_values_of_passing_pairs() -> Result<()> {
     let keys: Vec<i32> = (0..129).collect();
@@ -5871,13 +5872,22 @@ async fn join_left_stages_dictionary_values_of_passing_pairs() -> Result<()> {
     let right = build_table_from_batches(
         keys.iter()
             .map(|&key| {
-                let payload = DictionaryArray::<Int8Type>::new(
-                    Int8Array::from(vec![0; 4]),
-                    Arc::new(StringArray::from(vec![format!("payload-{key}")])),
-                );
+                let dictionary = |values: ArrayRef| -> ArrayRef {
+                    Arc::new(DictionaryArray::<Int8Type>::new(
+                        Int8Array::from(vec![0; 4]),
+                        values,
+                    ))
+                };
                 RecordBatch::try_from_iter([
                     ("a2", Arc::new(Int32Array::from(vec![key; 4])) as ArrayRef),
-                    ("d2", Arc::new(payload) as ArrayRef),
+                    (
+                        "d2",
+                        dictionary(Arc::new(StringArray::from(vec![format!("v{key}")]))),
+                    ),
+                    (
+                        "e2",
+                        dictionary(Arc::new(BooleanArray::from(vec![key % 2 == 0]))),
+                    ),
                 ])
             })
             .collect::<Result<_, _>>()?,
@@ -5898,11 +5908,13 @@ async fn join_left_stages_dictionary_values_of_passing_pairs() -> Result<()> {
     );
     let batches = common::collect(join.execute(0, task_ctx)?).await?;
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 129);
-    assert!(
-        batches
-            .iter()
-            .all(|b| b.column(4).null_count() == b.num_rows())
-    );
+    for column in [4, 5] {
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.column(column).null_count() == b.num_rows())
+        );
+    }
     Ok(())
 }
 
