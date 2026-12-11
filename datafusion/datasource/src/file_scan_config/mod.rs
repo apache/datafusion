@@ -345,24 +345,6 @@ impl FileScanConfigBuilder {
         self.file_source.table_schema().table_schema()
     }
 
-    /// Set the columns on which to project the data. Indexes that are higher than the
-    /// number of columns of `file_schema` refer to `table_partition_cols`.
-    ///
-    /// # Deprecated
-    /// Use [`Self::with_projection_indices`] instead. This method will be removed in a future release.
-    #[deprecated(since = "51.0.0", note = "Use with_projection_indices instead")]
-    pub fn with_projection(self, indices: Option<Vec<usize>>) -> Self {
-        match self.clone().with_projection_indices(indices) {
-            Ok(builder) => builder,
-            Err(e) => {
-                warn!(
-                    "Failed to push down projection in FileScanConfigBuilder::with_projection: {e}"
-                );
-                self
-            }
-        }
-    }
-
     /// Set the columns on which to project the data using column indices.
     ///
     /// This method attempts to push down the projection to the underlying file

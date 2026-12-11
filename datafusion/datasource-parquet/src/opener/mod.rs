@@ -15,7 +15,10 @@ use crate::access_plan::PreparedAccessPlan;
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::page_filter::{
+    PagePruningAccessPlanFilter, PagePruningAccessPlanFilterBuilder,
+};
+use crate::pruning::ParquetPruningPredicate;
 use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner, RowGroupReverser,
@@ -59,7 +62,7 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
 };
-use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::FilePruner;
 
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::config::EncryptionFactoryOptions;
@@ -74,7 +77,6 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, MaskRunIter,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::arrow::parquet_column;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
 
@@ -515,7 +517,7 @@ struct MetadataLoadedParquetOpen {
 /// specialized for the files specific schema.
 struct FiltersPreparedParquetOpen {
     loaded: MetadataLoadedParquetOpen,
-    pruning_predicate: Option<Arc<PruningPredicate>>,
+    pruning_predicate: Option<Arc<ParquetPruningPredicate>>,
     page_pruning_predicate: Option<Arc<PagePruningAccessPlanFilter>>,
 }
 
@@ -1225,22 +1227,37 @@ impl MetadataLoadedParquetOpen {
         }
 
         // Build predicates for this specific file
-        let pruning_predicate = build_pruning_predicates(
-            prepared.predicate.as_ref(),
-            &physical_file_schema,
-            &prepared.predicate_creation_errors,
-            prepared.max_in_list_size,
-        );
+        let parquet_schema = &reader_metadata
+            .metadata()
+            .file_metadata()
+            .schema_descr_ptr();
+        let pruning_predicate = prepared.predicate.as_ref().and_then(|predicate| {
+            match ParquetPruningPredicate::try_new(
+                Arc::clone(predicate),
+                &physical_file_schema,
+                parquet_schema,
+                prepared.max_in_list_size,
+            ) {
+                Ok(pp) => pp.map(Arc::new),
+                Err(e) => {
+                    debug!("Could not create pruning predicate for: {e}");
+                    prepared.predicate_creation_errors.add(1);
+                    None
+                }
+            }
+        });
 
         // Only build page pruning predicate if page index is enabled
         let page_pruning_predicate = if prepared.enable_page_index {
             prepared.predicate.as_ref().and_then(|predicate| {
-                let p = build_page_pruning_predicate(
+                let p = PagePruningAccessPlanFilterBuilder::new(
                     predicate,
                     &physical_file_schema,
-                    prepared.max_in_list_size,
-                );
-                (p.filter_number() > 0).then_some(p)
+                    parquet_schema,
+                )
+                .with_max_in_list_size(prepared.max_in_list_size)
+                .build();
+                (p.filter_number() > 0).then(|| Arc::new(p))
             })
         } else {
             None
@@ -1319,7 +1336,6 @@ impl FiltersPreparedParquetOpen {
         if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
             if prepared.enable_row_group_stats_pruning {
                 row_groups.prune_by_statistics_with_metadata(
-                    &prepared.physical_file_schema,
                     &file_metadata,
                     predicate,
                     &prepared.file_metrics,
@@ -1455,19 +1471,16 @@ impl RowGroupsPrunedParquetOpen {
         //
         // Note: offsets are recorded in the footer, so we can determine if a
         // page index exists before attempting to read it.
-        let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
-        let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-        Ok(page_pruning_predicate.predicate_column_names().any(|name| {
-            let Some((leaf_idx, _)) = parquet_column(parquet_schema, arrow_schema, name)
-            else {
-                return false;
-            };
-            row_groups.row_group_indexes().any(|rg_idx| {
-                let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
-                column.column_index_offset().is_some()
-                    && column.offset_index_offset().is_some()
-            })
-        }))
+        Ok(page_pruning_predicate
+            .leaf_indexes()
+            .into_iter()
+            .any(|leaf_idx| {
+                row_groups.row_group_indexes().any(|rg_idx| {
+                    let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
+                    column.column_index_offset().is_some()
+                        && column.offset_index_offset().is_some()
+                })
+            }))
     }
 
     /// Load the page index if pruning requires it and metadata did not include it.
@@ -1523,21 +1536,21 @@ impl RowGroupsPrunedParquetOpen {
                 reader_metadata,
             );
 
-            let parquet_columns = predicate
-                .literal_columns()
+            // The leaf column of each key with a literal guarantee.
+            // Keys that read the same leaf share its Bloom filter.
+            let parquet_schema = builder.parquet_schema();
+            let mut bloom_filter_leaves = vec![];
+            for guarantee in predicate.predicate().literal_guarantees() {
+                let leaf = guarantee.key.leaf();
+                if !bloom_filter_leaves.contains(&leaf) {
+                    bloom_filter_leaves.push(leaf);
+                }
+            }
+            let parquet_columns = bloom_filter_leaves
                 .into_iter()
-                .filter_map(|column_name| {
-                    let (column_idx, _) = parquet_column(
-                        builder.parquet_schema(),
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        builder.parquet_schema().column(column_idx).physical_type(),
-                        builder.parquet_schema().column(column_idx).type_length(),
-                    ))
+                .map(|leaf| {
+                    let descr = parquet_schema.column(leaf);
+                    (leaf, descr.physical_type(), descr.type_length())
                 })
                 .collect::<Vec<_>>();
 
@@ -1550,12 +1563,10 @@ impl RowGroupsPrunedParquetOpen {
                     continue;
                 }
                 let mut bloom_filter_stats =
-                    BloomFilterStatistics::with_capacity(parquet_columns.len());
+                    BloomFilterStatistics::with_leaf_capacity(parquet_columns.len());
                 let mut pruned = false;
 
-                for (column_name, column_idx, physical_type, type_length) in
-                    &parquet_columns
-                {
+                for (column_idx, physical_type, type_length) in &parquet_columns {
                     let bf: Sbbf = match builder
                         .get_row_group_column_bloom_filter(idx, *column_idx)
                         .await
@@ -1569,8 +1580,8 @@ impl RowGroupsPrunedParquetOpen {
                         }
                     };
 
-                    bloom_filter_stats.insert(
-                        column_name.clone(),
+                    bloom_filter_stats.insert_leaf(
+                        *column_idx,
                         bf,
                         *physical_type,
                         *type_length,
@@ -1650,7 +1661,6 @@ impl RowGroupsPrunedParquetOpen {
             let page_pruning_result = page_pruning_predicate
                 .prune_plan_with_page_index_and_metrics(
                     access_plan,
-                    &prepared.physical_file_schema,
                     reader_metadata.parquet_schema(),
                     file_metadata.as_ref(),
                     &prepared.file_metrics,
@@ -2091,35 +2101,6 @@ fn create_initial_plan(
     }
 }
 
-/// Build a page pruning predicate from an optional predicate expression.
-/// If the predicate is None or the predicate cannot be converted to a page pruning
-/// predicate, return None.
-pub(crate) fn build_page_pruning_predicate(
-    predicate: &Arc<dyn PhysicalExpr>,
-    file_schema: &SchemaRef,
-    max_in_list_size: usize,
-) -> Arc<PagePruningAccessPlanFilter> {
-    Arc::new(PagePruningAccessPlanFilter::new_with_max_in_list_size(
-        predicate,
-        file_schema,
-        max_in_list_size,
-    ))
-}
-
-pub(crate) fn build_pruning_predicates(
-    predicate: Option<&Arc<dyn PhysicalExpr>>,
-    file_schema: &SchemaRef,
-    predicate_creation_errors: &Count,
-    max_in_list_size: usize,
-) -> Option<Arc<PruningPredicate>> {
-    let predicate = predicate.as_ref()?;
-    PruningPredicateBuilder::new()
-        .with_file_schema(Arc::clone(file_schema))
-        .with_error_counter(predicate_creation_errors)
-        .with_max_in_list_size(max_in_list_size)
-        .build(Arc::clone(predicate))
-}
-
 /// Returns a `ArrowReaderMetadata` with the page index loaded, loading
 /// it from the underlying `AsyncFileReader` if necessary.
 async fn load_page_index<T: AsyncFileReader>(
@@ -2201,7 +2182,7 @@ mod test {
     use datafusion_datasource::morsel::{Morsel, Morselizer};
     use datafusion_datasource::{PartitionedFile, TableSchema, TableSchemaBuilder};
     use datafusion_execution::cache::cache_manager::{
-        CachedFileMetadataEntry, FileMetadataCache,
+        CachedFileMetadataEntry, FileMetadataCache, FileMetadataCacheKey,
     };
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::memory_pool::GreedyMemoryPool;
@@ -2430,7 +2411,14 @@ mod test {
         );
         let page_pruning_predicate = predicate.map(|expr| {
             let predicate = logical2physical(&expr, &arrow_schema);
-            build_page_pruning_predicate(&predicate, &arrow_schema, MAX_IN_LIST_SIZE)
+            Arc::new(
+                PagePruningAccessPlanFilterBuilder::new(
+                    &predicate,
+                    &arrow_schema,
+                    &metadata.file_metadata().schema_descr_ptr(),
+                )
+                .build(),
+            )
         });
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -4246,6 +4234,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&cache),
                 ),
             ))
@@ -4298,7 +4287,10 @@ mod test {
         .await;
         let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
         let original = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
-            .with_file_metadata_cache(Some(Arc::clone(&cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .with_page_index_policy(Some(PageIndexPolicy::Optional))
             .fetch_metadata()
             .await
@@ -4314,6 +4306,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&cache),
                 ),
             ))
@@ -4343,7 +4336,11 @@ mod test {
                 prepared.loaded.reader_metadata.metadata()
             ));
         }
-        let cached = cache.get(&file.object_meta.location).unwrap();
+        let key = FileMetadataCacheKey::new(
+            &ObjectStoreUrl::local_filesystem(),
+            file.object_meta.location.clone(),
+        );
+        let cached = cache.get(&key).unwrap();
         let cached = cached
             .file_metadata
             .as_any()
@@ -4441,6 +4438,7 @@ mod test {
                 .with_parquet_file_reader_factory(Arc::new(
                     CachedParquetFileReaderFactory::new(
                         Arc::clone(&store),
+                        ObjectStoreUrl::local_filesystem(),
                         Arc::clone(&cache),
                     ),
                 ))
@@ -4470,7 +4468,7 @@ mod test {
             };
             assert_eq!(pruning_metrics.pruned(), 2);
             assert!(
-                cache.get(&file.object_meta.location).is_none(),
+                cache.is_empty(),
                 "encrypted metadata must not enter the shared cache"
             );
         }
@@ -5704,10 +5702,12 @@ mod test {
     #[tokio::test]
     async fn test_page_index_skipped_with_cached_reader_factory() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let metadata_cache: Arc<FileMetadataCache> =
-            Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(
-                64 * 1024 * 1024,
-            ));
+        let metadata_cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::<
+            FileMetadataCacheKey,
+            CachedFileMetadataEntry,
+        >::new(
+            64 * 1024 * 1024
+        ));
         let values: Vec<i32> = (1..=100).collect();
         let batch = record_batch!((
             "a",
@@ -5745,6 +5745,7 @@ mod test {
             .with_parquet_file_reader_factory(Arc::new(
                 CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    ObjectStoreUrl::local_filesystem(),
                     Arc::clone(&metadata_cache),
                 ),
             ))
@@ -5756,7 +5757,10 @@ mod test {
         assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
 
         let cached = metadata_cache
-            .get(&Path::from("test.parquet"))
+            .get(&FileMetadataCacheKey::new(
+                &ObjectStoreUrl::local_filesystem(),
+                Path::from("test.parquet"),
+            ))
             .expect("metadata cache should contain the file");
         let extra_info = cached.file_metadata.extra_info();
         let page_index_cached = extra_info.get("page_index").map(String::as_str);
