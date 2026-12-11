@@ -367,6 +367,7 @@ mod tests {
     use datafusion_physical_expr_common::metrics::{
         ExecutionPlanMetricsSet, SpillMetrics,
     };
+    use futures::StreamExt;
 
     /// Merges a spill file of five 1000 byte rows, one per batch, with a spill
     /// file of 1000 small rows in batches of 100.
@@ -467,6 +468,125 @@ mod tests {
         let narrow_only = &rows[last_wide + 1..rows.len() - 1];
         assert!(narrow_only.len() > 5, "{rows:?}");
         assert!(narrow_only.iter().all(|&rows| rows == 100), "{rows:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_max_batch_bytes_charges_each_row_its_own_size() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let spill_manager = SpillManager::new(
+            Arc::new(TaskContext::default()).runtime_env(),
+            SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            Arc::clone(&schema),
+        );
+        // Each spill file holds a 2000 byte row among 127 rows of a byte, and
+        // the eight wide rows sort next to each other
+        let sorted_spill_files = (0..8)
+            .map(|file| {
+                let keys = (0..128).map(|row| row * 8 + file);
+                let values =
+                    (0..128).map(|row| "x".repeat(if row == 0 { 2000 } else { 1 }));
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(keys)),
+                        Arc::new(StringArray::from_iter_values(values)),
+                    ],
+                )?;
+                Ok(SortedSpillFile {
+                    file: spill_manager
+                        .spill_record_batch_and_finish(
+                            std::slice::from_ref(&batch),
+                            "test",
+                        )?
+                        .unwrap(),
+                    max_record_batch_memory: batch.get_array_memory_size(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sort: LexOrdering =
+            [PhysicalSortExpr::new_default(col("key", &schema)?)].into();
+        let merged = StreamingMergeBuilder::new()
+            .with_schema(Arc::clone(&schema))
+            .with_expressions(&sort)
+            .with_metrics(BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0))
+            .with_batch_size(100)
+            .with_max_batch_bytes(Some(4096))
+            .with_bypass_mempool()
+            .with_sorted_spill_files(sorted_spill_files)
+            .with_spill_manager(spill_manager)
+            .build()?;
+        let batches = collect(merged).await?;
+
+        let keys: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(keys, (0..1024).collect::<Vec<_>>());
+        // Two wide rows with their keys and offsets fit 4096 bytes, a third does not
+        let value_bytes: Vec<usize> = batches
+            .iter()
+            .map(|batch| batch.column(1).as_string::<i32>().value_data().len())
+            .collect();
+        assert_eq!(value_bytes[..4], [4000, 4000, 4000, 4008]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_max_batch_bytes_releases_the_row_sizes_of_finished_inputs() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        // Two rows take more than 1000 bytes, so the first is a batch of its own
+        let [first, second] = [0, 1].map(|key| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![key])),
+                    Arc::new(StringArray::from(vec!["x".repeat(600)])),
+                ],
+            )
+            .unwrap()
+        });
+        let first_offsets = first
+            .column(1)
+            .as_string::<i32>()
+            .offsets()
+            .inner()
+            .inner()
+            .clone();
+        let streams = Vec::from([first, second].map(|batch| {
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter([Ok(batch)]),
+            )) as SendableRecordBatchStream
+        }));
+        let sort: LexOrdering =
+            [PhysicalSortExpr::new_default(col("key", &schema)?)].into();
+        let mut merged = StreamingMergeBuilder::new()
+            .with_streams(streams)
+            .with_schema(Arc::clone(&schema))
+            .with_expressions(&sort)
+            .with_metrics(BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0))
+            .with_batch_size(100)
+            .with_max_batch_bytes(Some(1000))
+            .with_bypass_mempool()
+            .build()?;
+
+        // The first input has ended by the time its row is emitted
+        assert_eq!(merged.next().await.unwrap()?.num_rows(), 1);
+        assert_eq!(first_offsets.strong_count(), 1);
         Ok(())
     }
 
