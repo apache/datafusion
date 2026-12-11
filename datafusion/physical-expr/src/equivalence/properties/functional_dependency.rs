@@ -17,6 +17,12 @@ use datafusion_common::{Constraint, HashMap};
 /// Any two rows that have the same values (NULLs included) in every
 /// `determinant` column also have the same values in every `dependents`
 /// column.
+///
+/// "Same" is the equality that [`EquivalenceProperties`] already uses for
+/// equivalent columns, under which `+0.0` and `-0.0` are equal. An ordering on
+/// a column that a join key equates with another therefore does not order the
+/// two zeros either, and a dependency inherits that: it does not distinguish
+/// them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FunctionalDependency {
     pub(super) determinant: Vec<usize>,
