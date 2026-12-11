@@ -145,6 +145,10 @@ pub(super) struct SortKeyWalk<'a> {
     /// The value is either an index into that ordering's sort expressions, or
     /// its length when the ordering is used up.
     head_idxs: Vec<usize>,
+    /// Whether the functional dependency at the same index in
+    /// `props.functional_dependencies` has pinned its dependents. Empty until
+    /// a dependency is checked.
+    applied_dependencies: Vec<bool>,
 }
 
 impl<'a> SortKeyWalk<'a> {
@@ -154,6 +158,7 @@ impl<'a> SortKeyWalk<'a> {
             pinned: HashSet::new(),
             implied: vec![],
             head_idxs: vec![],
+            applied_dependencies: vec![],
         };
         // A normal ordering keeps a constant whose value differs between
         // partitions (see `EquivalenceGroup::normalize_sort_exprs`), and such
@@ -323,9 +328,16 @@ impl<'a> SortKeyWalk<'a> {
             let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
             Some(props.eq_group.normalize_expr(column))
         };
+        self.applied_dependencies
+            .resize(props.functional_dependencies.len(), false);
         loop {
             let mut found = false;
-            for dependency in &props.functional_dependencies {
+            for (idx, dependency) in props.functional_dependencies.iter().enumerate() {
+                // Pins only accumulate, so a dependency that pinned its
+                // dependents once has nothing left to do.
+                if self.applied_dependencies[idx] {
+                    continue;
+                }
                 let determined = dependency
                     .determinant
                     .iter()
@@ -333,6 +345,7 @@ impl<'a> SortKeyWalk<'a> {
                 if !determined {
                     continue;
                 }
+                self.applied_dependencies[idx] = true;
                 for expr in dependency.dependents.iter().filter_map(|&idx| column(idx)) {
                     if !self.is_fixed(&expr) {
                         self.insert_pinned(expr);
