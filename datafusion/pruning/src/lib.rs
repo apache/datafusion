@@ -12,7 +12,7 @@
 //! | Pruning predicate | [`PruningPredicate`]        | The predicate, rewritten to read statistics instead of values    |
 //! | Statistics key    | The type parameter `K`      | Names the statistics of one expression of the predicate          |
 //! | Resolver          | [`StatisticsResolver`]      | Decides which expressions have statistics, and gives each a key  |
-//! | Statistics source | [`PruningStatisticsSource`] | Returns the statistics of a key, one value for each container    |
+//! | Statistics source | [`PruningStatistics`]       | Returns the statistics of a key, one value for each container    |
 //!
 //! A statistics key is the link between the predicate and the source. The
 //! resolver creates a key when the builder builds the predicate. The
@@ -44,7 +44,7 @@
 //! |----------|-----------------------------------------------------------------|
 //! | Key      | [`Column`](datafusion_common::Column)                           |
 //! | Resolver | [`ColumnResolver`]                                              |
-//! | Source   | Any [`PruningStatistics`], which takes a column in each method  |
+//! | Source   | Any [`PruningStatistics`], whose key defaults to a column       |
 //!
 //! [`PruningPredicate::try_new`] and [`PruningPredicateBuilder::new`] use
 //! these defaults, so code that prunes with column statistics needs none of
@@ -61,8 +61,8 @@
 //! 2. Implement [`StatisticsResolver`] with that key, and give it to
 //!    [`PruningPredicateBuilder::with_resolver`]. The builder returns a
 //!    `PruningPredicate<K>`.
-//! 3. Implement [`PruningStatisticsSource<K>`](PruningStatisticsSource) for
-//!    the source, and give it to [`PruningPredicate::prune`].
+//! 3. Implement [`PruningStatistics<K>`](PruningStatistics) for the source,
+//!    and give it to [`PruningPredicate::prune`].
 //!
 //! See [`StatisticsResolver`] for the contract of a resolver.
 
@@ -83,6 +83,4 @@ pub use pruning_predicate::{
     MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,
     PruningStatistics, RequiredColumns, UnhandledPredicateHook, build_pruning_predicate,
 };
-pub use statistics_source::{
-    ColumnResolver, PruningStatisticsSource, StatisticsResolver,
-};
+pub use statistics_source::{ColumnResolver, StatisticsResolver};

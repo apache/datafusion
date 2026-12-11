@@ -12,7 +12,6 @@ use crate::statistics_expr::ParquetStatisticsKey;
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
-use datafusion_pruning::PruningStatisticsSource;
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::data_type::Decimal;
@@ -272,7 +271,7 @@ impl PruningStatistics for BloomFilterStatistics {
     }
 }
 
-impl PruningStatisticsSource<ParquetStatisticsKey> for BloomFilterStatistics {
+impl PruningStatistics<ParquetStatisticsKey> for BloomFilterStatistics {
     fn min_values(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
         None
     }

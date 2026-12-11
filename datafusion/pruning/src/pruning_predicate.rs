@@ -26,7 +26,7 @@ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
-use crate::{ColumnResolver, PruningStatisticsSource, StatisticsResolver};
+use crate::{ColumnResolver, StatisticsResolver};
 use crate::{Guarantee, LiteralGuarantee};
 use datafusion_common::error::Result;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
@@ -455,7 +455,7 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
     ///
     /// The predicate stores the key that `resolver` returns for an
     /// expression. [`PruningPredicate::prune`] then takes a
-    /// [`PruningStatisticsSource`] for that key type, and passes the key
+    /// [`PruningStatistics`] for that key type, and passes the key
     /// to it. See [`StatisticsResolver`] for the rules.
     pub fn with_resolver<R2: StatisticsResolver>(
         self,
@@ -752,7 +752,7 @@ impl<K> PruningPredicate<K> {
     /// simplified version `b`. See [`ExprSimplifier`] to simplify expressions.
     ///
     /// [`ExprSimplifier`]: https://docs.rs/datafusion/latest/datafusion/optimizer/simplify_expressions/struct.ExprSimplifier.html
-    pub fn prune<S: PruningStatisticsSource<K> + ?Sized>(
+    pub fn prune<S: PruningStatistics<K> + ?Sized>(
         &self,
         statistics: &S,
     ) -> Result<Vec<bool>>
@@ -829,7 +829,7 @@ impl<K> PruningPredicate<K> {
     /// expression is guaranteed to be `null` or `false`.
     ///
     /// [`Self::prune`] checks each guarantee with
-    /// [`PruningStatisticsSource::contained`]. [`LiteralGuarantee::key`]
+    /// [`PruningStatistics::contained`]. [`LiteralGuarantee::key`]
     /// holds the key that `prune` passes to `contained`.
     pub fn literal_guarantees(&self) -> &[LiteralGuarantee<K>] {
         &self.literal_guarantees
@@ -1254,7 +1254,7 @@ impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
 /// -------+--------
 ///   5    | 1000
 /// ```
-fn build_statistics_record_batch<K, S: PruningStatisticsSource<K> + ?Sized>(
+fn build_statistics_record_batch<K, S: PruningStatistics<K> + ?Sized>(
     statistics: &S,
     required_columns: &RequiredColumns<K>,
 ) -> Result<RecordBatch>
