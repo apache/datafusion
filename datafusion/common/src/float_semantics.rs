@@ -26,6 +26,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::ScalarValue;
 use arrow::array::{Array, ArrayRef, AsArray, make_array};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type,
@@ -185,6 +186,31 @@ where
         Err(arr) => arr.unary::<_, T>(normalize_float), // needed to copy
     };
     Arc::new(normalized)
+}
+
+/// Whether SQL equality implies a tie in the sort comparator for this type.
+///
+/// A known scalar operand can rule out the signed-zero ambiguity. Unknown
+/// float values, including floats inside a nested or encoded type, cannot.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn equality_implies_sort_tie(
+    data_type: &DataType,
+    known_value: Option<&ScalarValue>,
+) -> bool {
+    match (data_type, known_value) {
+        (DataType::Float16, Some(ScalarValue::Float16(Some(value)))) => {
+            *value != f16::ZERO
+        }
+        (DataType::Float32, Some(ScalarValue::Float32(Some(value)))) => *value != 0.0,
+        (DataType::Float64, Some(ScalarValue::Float64(Some(value)))) => *value != 0.0,
+        _ => !has_float_leaf(data_type),
+    }
 }
 
 /// Whether `data_type` is a float or contains a float at any depth of its

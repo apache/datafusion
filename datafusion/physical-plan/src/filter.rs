@@ -42,6 +42,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::float_semantics::equality_implies_sort_tie;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
@@ -603,20 +604,35 @@ impl FilterExec {
         let mut eq_properties = input.equivalence_properties().clone();
         let (equal_pairs, _) = collect_columns_from_predicate_inner(predicate);
         for (lhs, rhs) in equal_pairs {
-            eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?
+            let literal = lhs
+                .downcast_ref::<Literal>()
+                .or_else(|| rhs.downcast_ref::<Literal>())
+                .map(Literal::value);
+            if equality_implies_sort_tie(&lhs.data_type(&schema)?, literal)
+                && equality_implies_sort_tie(&rhs.data_type(&schema)?, literal)
+            {
+                eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?;
+            }
         }
         // Add the columns that have only one viable value (singleton) after
         // filtering to constants.
-        let constants = collect_columns(predicate)
-            .into_iter()
-            .filter(|column| stats.column_statistics[column.index()].is_singleton())
-            .map(|column| {
-                let value = stats.column_statistics[column.index()]
-                    .min_value
-                    .get_value();
-                let expr = Arc::new(column) as _;
-                ConstExpr::new(expr, AcrossPartitions::Uniform(value.cloned()))
-            });
+        let constants = collect_columns(predicate).into_iter().filter_map(|column| {
+            let column_stats = &stats.column_statistics[column.index()];
+            let value = column_stats.min_value.get_value();
+            // Predicate interval analysis can report a singleton zero
+            // even when rows with both signs pass the filter.
+            (column_stats.is_singleton()
+                && equality_implies_sort_tie(
+                    schema.field(column.index()).data_type(),
+                    value,
+                ))
+            .then(|| {
+                ConstExpr::new(
+                    Arc::new(column),
+                    AcrossPartitions::Uniform(value.cloned()),
+                )
+            })
+        });
         // This is for statistics
         eq_properties.add_constants(constants)?;
         // This is for logical constant (for example: a = '1', then a could be marked as a constant)
@@ -3445,6 +3461,39 @@ mod tests {
             StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Inexact(400));
         assert_eq!(statistics.total_byte_size, Precision::Inexact(1600));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_equality_to_zero_only_proves_an_integer_constant() -> Result<()> {
+        for data_type in [
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Int32,
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "key",
+                data_type.clone(),
+                false,
+            )]));
+            let key = col("key", &schema)?;
+            let zero = lit(ScalarValue::new_zero(&data_type)?);
+            let predicate =
+                Arc::new(BinaryExpr::new(Arc::clone(&key), Operator::Eq, zero));
+            let filter =
+                FilterExec::try_new(predicate, Arc::new(EmptyExec::new(schema)))?;
+
+            assert_eq!(
+                filter
+                    .properties()
+                    .equivalence_properties()
+                    .is_expr_constant(&key)
+                    .is_some(),
+                data_type == DataType::Int32,
+                "{data_type}"
+            );
+        }
         Ok(())
     }
 
