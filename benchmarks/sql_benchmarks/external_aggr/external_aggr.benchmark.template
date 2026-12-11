@@ -1,0 +1,39 @@
+# Shared template for the external_aggr suite. Each qNN.benchmark includes
+# this template with parameters:
+#   QPAD      zero-padded query id
+#   QUERY     the measured aggregation
+#   EXPECTED  the result of QUERY, asserted before measuring
+#   LIMIT     datafusion.runtime.memory_limit: the per-file default, or
+#             EXTERNAL_AGGR_LIMIT when set
+#   POOL      datafusion.runtime.memory_pool, from EXTERNAL_AGGR_POOL
+#
+# The load script builds `lineitem` in memory before init/settings.sql sets the
+# memory limit, so building the data never runs under the limit. load and init pin
+# target_partitions = 4, as the binary did, so the per-partition limit does not
+# depend on the core count.
+
+load sql_benchmarks/external_aggr/init/load.sql
+
+init sql_benchmarks/external_aggr/init/settings.sql
+
+name Q${QPAD}
+group external_aggr
+
+# Guard against silent config no-ops: the query must run under the chosen pool.
+# The memory limit is not checked here, because SHOW rounds it down to whole
+# units (1024M shows as 1G). An invalid limit makes the SET fail instead.
+assert II
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.execution.target_partitions', 'datafusion.runtime.memory_pool') ORDER BY name;
+----
+datafusion.execution.target_partitions|4
+datafusion.runtime.memory_pool|${POOL}
+
+assert I
+${QUERY};
+----
+${EXPECTED}
+
+run
+${QUERY};
+
+cleanup sql_benchmarks/external_aggr/init/cleanup.sql

@@ -391,3 +391,89 @@ SELECT 1 SIMILAR TO 'a';
 # a non-string pattern is rejected by the analyzer
 query error There isn't a common type to coerce Utf8 and Int64 in SIMILAR TO expression
 SELECT 'a' SIMILAR TO 1;
+
+# Mixed UInt64 and Int64 operands coerce to Decimal128(20, 0), whose result
+# type depends on the operator (Decimal128(24, 4) for `/`, Decimal128(21, 0)
+# for `+`/`-`). Enclosing expressions must coerce against that result type.
+statement ok
+CREATE TABLE mixed_int (u BIGINT UNSIGNED, i BIGINT) AS VALUES (3, 2), (10, 0);
+
+query RT
+SELECT
+  CASE WHEN i = 0 THEN 0 ELSE u / i END AS ratio,
+  arrow_typeof(CASE WHEN i = 0 THEN 0 ELSE u / i END) AS ty
+FROM mixed_int
+ORDER BY u;
+----
+1.5000 Decimal128(24, 4)
+0.0000 Decimal128(24, 4)
+
+query R
+SELECT SUM(CASE WHEN i = 0 THEN 0 ELSE u / i END) FROM mixed_int;
+----
+1.5000
+
+query B
+SELECT (u + 1) > 5 FROM mixed_int ORDER BY u;
+----
+false
+true
+
+query B
+SELECT (u / i) IN (1.5, 2.0) FROM mixed_int WHERE i > 0;
+----
+true
+
+query IR
+SELECT l.u, r.k
+FROM mixed_int l
+LEFT JOIN (VALUES (1.5::DECIMAL(24, 4))) r(k)
+  ON (CASE WHEN l.i = 0 THEN 0 ELSE l.u / l.i END) = r.k
+ORDER BY l.u;
+----
+3 1.5000
+10 NULL
+
+query B
+SELECT (row_number() OVER (ORDER BY u) - 1) > 0 FROM mixed_int;
+----
+false
+true
+
+statement ok
+DROP TABLE mixed_int;
+
+# Date64 - Date32 coerces to Date64 - Date64, whose result type is Int64
+query BB
+SELECT
+  (arrow_cast(DATE '2024-01-10', 'Date64') - DATE '2024-01-05') IN (5, 10),
+  (arrow_cast(DATE '2024-01-10', 'Date64') - DATE '2024-01-05') BETWEEN 1 AND 10;
+----
+true true
+
+query IT
+SELECT
+  CASE WHEN true THEN arrow_cast(DATE '2024-01-10', 'Date64') - DATE '2024-01-05' ELSE 0 END,
+  arrow_typeof(CASE WHEN true THEN arrow_cast(DATE '2024-01-10', 'Date64') - DATE '2024-01-05' ELSE 0 END);
+----
+5 Int64
+
+# Untyped parents (IS [NOT] NULL) must not eagerly evaluate a child UDF's
+# return type during type coercion, before SimplifyExpressions folds constant
+# arguments such as `'Int' || '64'`.
+statement ok
+CREATE TABLE arrow_cast_t (a INT) AS VALUES (1), (NULL);
+
+query I
+SELECT a FROM arrow_cast_t WHERE arrow_cast(a, 'Int' || '64') IS NOT NULL;
+----
+1
+
+query B
+SELECT arrow_cast(a, 'Int' || '64') IS NULL FROM arrow_cast_t ORDER BY a NULLS LAST;
+----
+false
+true
+
+statement ok
+DROP TABLE arrow_cast_t;

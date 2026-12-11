@@ -26,7 +26,8 @@ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
-use crate::{ColumnResolver, PruningStatisticsSource, StatisticsResolver};
+use crate::{ColumnResolver, StatisticsResolver};
+use crate::{Guarantee, LiteralGuarantee};
 use datafusion_common::error::Result;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
 use datafusion_common::{_internal_datafusion_err, assert_eq_or_internal_err};
@@ -36,7 +37,6 @@ use datafusion_common::{
 };
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
@@ -455,7 +455,7 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
     ///
     /// The predicate stores the key that `resolver` returns for an
     /// expression. [`PruningPredicate::prune`] then takes a
-    /// [`PruningStatisticsSource`] for that key type, and passes the key
+    /// [`PruningStatistics`] for that key type, and passes the key
     /// to it. See [`StatisticsResolver`] for the rules.
     pub fn with_resolver<R2: StatisticsResolver>(
         self,
@@ -591,7 +591,7 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         let predicate_expr =
             PhysicalExprSimplifier::new(&predicate_schema).simplify(predicate_expr)?;
         let literal_guarantees =
-            LiteralGuarantee::analyze_with(&predicate, |expr| ctx.resolve(expr));
+            LiteralGuarantee::analyze_with_resolver(&predicate, &self.resolver);
 
         Ok(PruningPredicate {
             schema: file_schema,
@@ -729,7 +729,7 @@ impl PruningPredicate {
         let mut seen = HashSet::with_capacity(self.literal_guarantees.len());
         self.literal_guarantees
             .iter()
-            .map(|guarantee| guarantee.column.name())
+            .map(|guarantee| guarantee.key.name())
             // avoid duplicates
             .filter(|name| seen.insert(*name))
             .map(|s| s.to_string())
@@ -752,7 +752,7 @@ impl<K> PruningPredicate<K> {
     /// simplified version `b`. See [`ExprSimplifier`] to simplify expressions.
     ///
     /// [`ExprSimplifier`]: https://docs.rs/datafusion/latest/datafusion/optimizer/simplify_expressions/struct.ExprSimplifier.html
-    pub fn prune<S: PruningStatisticsSource<K> + ?Sized>(
+    pub fn prune<S: PruningStatistics<K> + ?Sized>(
         &self,
         statistics: &S,
     ) -> Result<Vec<bool>>
@@ -764,7 +764,7 @@ impl<K> PruningPredicate<K> {
         // Try to prove the predicate can't be true for the containers based on
         // literal guarantees
         for LiteralGuarantee {
-            column: key,
+            key,
             guarantee,
             literals,
         } in &self.literal_guarantees
@@ -829,7 +829,7 @@ impl<K> PruningPredicate<K> {
     /// expression is guaranteed to be `null` or `false`.
     ///
     /// [`Self::prune`] checks each guarantee with
-    /// [`PruningStatisticsSource::contained`]. [`LiteralGuarantee::column`]
+    /// [`PruningStatistics::contained`]. [`LiteralGuarantee::key`]
     /// holds the key that `prune` passes to `contained`.
     pub fn literal_guarantees(&self) -> &[LiteralGuarantee<K>] {
         &self.literal_guarantees
@@ -1254,7 +1254,7 @@ impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
 /// -------+--------
 ///   5    | 1000
 /// ```
-fn build_statistics_record_batch<K, S: PruningStatisticsSource<K> + ?Sized>(
+fn build_statistics_record_batch<K, S: PruningStatistics<K> + ?Sized>(
     statistics: &S,
     required_columns: &RequiredColumns<K>,
 ) -> Result<RecordBatch>
