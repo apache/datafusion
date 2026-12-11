@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::helpers::partition_dir_value;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_catalog::Session;
 use datafusion_common::plan_err;
@@ -313,18 +314,20 @@ impl ListingOptions {
             );
         }
 
-        let inferred = self.infer_partitions(state, table_path).await?;
-
-        // no partitioned files found on disk
-        if inferred.is_empty() {
-            return Ok(());
-        }
-
         let table_partition_names = self
             .table_partition_cols
             .iter()
             .map(|(col_name, _)| col_name.clone())
             .collect_vec();
+
+        let inferred = self
+            .infer_partitions_for(state, table_path, &table_partition_names)
+            .await?;
+
+        // no partitioned files found on disk
+        if inferred.is_empty() {
+            return Ok(());
+        }
 
         if inferred.len() < table_partition_names.len() {
             return plan_err!(
@@ -356,6 +359,18 @@ impl ListingOptions {
         state: &dyn Session,
         table_path: &ListingTableUrl,
     ) -> datafusion_common::Result<Vec<String>> {
+        self.infer_partitions_for(state, table_path, &[]).await
+    }
+
+    /// Like [`Self::infer_partitions`], but reads a directory at position `i`
+    /// as column `declared[i]` when it is that column's `name=value` directory.
+    /// Column names may contain `=`, so this can't be decided from the path alone.
+    async fn infer_partitions_for(
+        &self,
+        state: &dyn Session,
+        table_path: &ListingTableUrl,
+        declared: &[String],
+    ) -> datafusion_common::Result<Vec<String>> {
         let store = state.runtime_env().object_store(table_path)?;
 
         // only use 10 files for inference
@@ -385,7 +400,11 @@ impl ListingOptions {
                     // Partitions are expected to follow the format "column_name=value", so we
                     // should ignore any path part that cannot be parsed into the expected format
                     .filter(|s| s.contains('='))
-                    .map(|s| s.split('=').take(1).collect())
+                    .enumerate()
+                    .map(|(i, s)| match declared.get(i) {
+                        Some(col) if partition_dir_value(s, col).is_some() => col.clone(),
+                        _ => s.split('=').take(1).collect(),
+                    })
                     .collect_vec()
             })
             .collect_vec();
