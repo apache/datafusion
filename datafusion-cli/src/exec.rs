@@ -216,12 +216,26 @@ pub(super) async fn exec_and_print(
         .build()?
         .parse_statements()?;
     for statement in statements {
-        StatementExecutor::new(statement)
-            .execute(ctx, print_options)
-            .await?;
+        ctx.execute_statement(statement, print_options).await?;
     }
 
     Ok(())
+}
+
+/// Default implementation of [`CliSessionContext::execute_statement`].
+///
+/// Plans, executes (including S3 region-detection retries), and prints a single
+/// parsed SQL [`Statement`]. Downstream [`CliSessionContext`] implementations
+/// that override [`CliSessionContext::execute_statement`] can delegate to this
+/// function.
+pub async fn execute_statement(
+    ctx: &(impl CliSessionContext + ?Sized),
+    statement: Statement,
+    print_options: &PrintOptions,
+) -> Result<()> {
+    StatementExecutor::new(statement)
+        .execute(ctx, print_options)
+        .await
 }
 
 /// Executor for SQL statements, including special handling for S3 region detection retry logic
@@ -243,7 +257,7 @@ impl StatementExecutor {
 
     async fn execute(
         self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
@@ -339,7 +353,7 @@ impl StatementExecutor {
 
     async fn create_and_execute_logical_plan(
         mut self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<(datafusion::dataframe::DataFrame, AdjustedPrintOptions)> {
         let adjusted = AdjustedPrintOptions::new(print_options.clone())
@@ -439,7 +453,7 @@ fn config_file_type_from_str(ext: &str) -> Option<ConfigFileType> {
 }
 
 async fn create_plan(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     statement: Statement,
     resolve_region: bool,
 ) -> Result<LogicalPlan, DataFusionError> {
@@ -510,7 +524,7 @@ async fn create_plan(
 /// alteration fails, or if the object store cannot be retrieved and registered
 /// successfully.
 pub(crate) async fn register_object_store_and_config_extensions(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     location: &String,
     options: &HashMap<String, String>,
     format: Option<ConfigFileType>,
@@ -797,6 +811,132 @@ mod tests {
             "CREATE EXTERNAL TABLE test STORED AS CSV LOCATION '{location}' OPTIONS('format.has_header' 'true')"
         );
         create_external_table_test(location, &sql).await.unwrap();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_statement_wraps_whole_statement() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        use arrow::array::AsArray;
+        use arrow::datatypes::{DataType, Int64Type};
+        use datafusion::execution::{TaskContext, context::SessionState};
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+        use futures::future::LocalBoxFuture;
+        use object_store::ObjectStore;
+
+        use crate::object_storage::instrumented::InstrumentedObjectStoreRegistry;
+        use crate::print_options::TargetWidth;
+
+        struct RecordingContext {
+            inner: SessionContext,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CliSessionContext for RecordingContext {
+            fn task_ctx(&self) -> Arc<TaskContext> {
+                self.inner.task_ctx()
+            }
+
+            fn session_state(&self) -> SessionState {
+                self.inner.state()
+            }
+
+            fn register_object_store(
+                &self,
+                url: &Url,
+                object_store: Arc<dyn ObjectStore>,
+            ) -> Option<Arc<dyn ObjectStore + 'static>> {
+                self.inner.register_object_store(url, object_store)
+            }
+
+            fn register_table_options_extension_from_scheme(&self, scheme: &str) {
+                CliSessionContext::register_table_options_extension_from_scheme(
+                    &self.inner,
+                    scheme,
+                );
+            }
+
+            async fn execute_logical_plan(
+                &self,
+                plan: LogicalPlan,
+            ) -> Result<datafusion::dataframe::DataFrame> {
+                self.events.lock().unwrap().push("logical_plan".to_string());
+                self.inner.execute_logical_plan(plan).await
+            }
+
+            fn execute_statement<'a>(
+                &'a self,
+                statement: Statement,
+                print_options: &'a PrintOptions,
+            ) -> LocalBoxFuture<'a, Result<()>> {
+                let events = Arc::clone(&self.events);
+                let start = format!("start({statement})");
+                Box::pin(async move {
+                    events.lock().unwrap().push(start);
+                    let res = execute_statement(self, statement, print_options).await;
+                    events.lock().unwrap().push("end".to_string());
+                    res
+                })
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let udf_events = Arc::clone(&events);
+        let record_udf = create_udf(
+            "record",
+            vec![DataType::Int64],
+            DataType::Int64,
+            // Keep Volatile so constant folding cannot evaluate `record(n)` during planning.
+            Volatility::Volatile,
+            Arc::new(move |args: &[ColumnarValue]| {
+                let array = args[0].to_array(1)?;
+                let mut log = udf_events.lock().unwrap();
+                for v in array.as_primitive::<Int64Type>().iter().flatten() {
+                    log.push(format!("eval({v})"));
+                }
+                Ok(args[0].clone())
+            }),
+        );
+
+        let inner = SessionContext::new();
+        inner.register_udf(record_udf);
+
+        let ctx = RecordingContext {
+            inner,
+            events: Arc::clone(&events),
+        };
+        let print_options = PrintOptions {
+            format: PrintFormat::Table,
+            quiet: true,
+            maxrows: MaxRows::Unlimited,
+            target_width: TargetWidth::Unlimited,
+            color: false,
+            instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
+        };
+
+        exec_and_print(
+            &ctx,
+            &print_options,
+            "SELECT record(1); SELECT record(2);".to_string(),
+        )
+        .await?;
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "start(SELECT record(1))",
+                "logical_plan",
+                "eval(1)",
+                "end",
+                "start(SELECT record(2))",
+                "logical_plan",
+                "eval(2)",
+                "end",
+            ]
+        );
 
         Ok(())
     }
