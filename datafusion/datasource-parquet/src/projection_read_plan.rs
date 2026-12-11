@@ -367,6 +367,11 @@ impl<'schema> PushdownChecker<'schema> {
     /// 1. The data type is a list variant (List, LargeList, or FixedSizeList)
     /// 2. The expression contains supported list predicates (e.g., array_has_all)
     fn is_nested_type_supported(&self, data_type: &DataType) -> bool {
+        // A projection reads every leaf under a struct-valued `get_field`
+        // path. Row filters still require a primitive result.
+        if self.collect_cast_accesses && matches!(data_type, DataType::Struct(_)) {
+            return true;
+        }
         let is_list = matches!(
             data_type,
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
@@ -473,9 +478,15 @@ impl TreeNodeVisitor<'_> for PushdownChecker<'_> {
                         None => {
                             // Could not resolve field path — fall back to
                             // reading the entire struct root column.
-                            if let Some(recursion) =
-                                self.check_single_column(column.name())
-                            {
+                            let recursion = self.check_single_column(column.name());
+                            // A non-literal key, such as a map lookup by
+                            // `arrow_typeof(id)`, can reference other columns.
+                            // The `Jump` below skips the children, so visit
+                            // the keys here to keep those columns in the scan.
+                            for key in &args[1..] {
+                                key.visit(self)?;
+                            }
+                            if let Some(recursion) = recursion {
                                 return Ok(recursion);
                             }
                         }

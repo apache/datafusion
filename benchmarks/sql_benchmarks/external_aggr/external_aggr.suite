@@ -1,0 +1,18 @@
+description = "SQL counterpart of the external_aggr benchmark binary: DISTINCT aggregations that run under a memory limit and spill. The data is generated with range(), so the suite needs no data step. The init script sets datafusion.runtime.memory_limit and datafusion.runtime.memory_pool, so every query spills in any environment. The queries and memory limits match the binary's defaults: q01-q03 run Q1 at 64M, 32M and 16M, and q04-q08 run Q2 at 512M, 256M, 128M, 64M and 32M. Choose the pool with --pool. Set EXTERNAL_AGGR_LIMIT to run every query under one limit instead."
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[options]]
+name = "pool"
+env = "EXTERNAL_AGGR_POOL"
+default = "fair"
+values = ["fair", "greedy"]
+help = "Sets datafusion.runtime.memory_pool for the measured query."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- external_aggr"
+description = "Run every query and memory limit under the fair pool."
+
+[[examples]]
+command = "EXTERNAL_AGGR_LIMIT=64M cargo run --release --bin benchmark_runner -- external_aggr --pool greedy"
+description = "Run all queries under the greedy pool with a 64M limit."

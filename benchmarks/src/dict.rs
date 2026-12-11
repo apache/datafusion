@@ -477,7 +477,9 @@ impl RunOpt {
             let row_count =
                 Self::execute_query_without_result_buffering(&sql, ctx).await?;
             let elapsed = start.elapsed();
-            sampler.record(elapsed);
+            if !sampler.record(elapsed) {
+                continue;
+            }
             println!(
                 "Query '{}' iteration {i} returned {row_count} rows in {elapsed:?}",
                 query.name
@@ -695,6 +697,8 @@ mod tests {
                 max_time: None,
                 target_precision: 0.02,
                 max_iterations: 1000,
+                lockstep_in: None,
+                lockstep_out: None,
                 partitions: Some(1),
                 batch_size: None,
                 mem_pool_type: "fair".to_string(),

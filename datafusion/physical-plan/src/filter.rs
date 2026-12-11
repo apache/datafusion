@@ -28,6 +28,7 @@ use crate::projection::{
     EmbeddedProjection, ProjectionExec, ProjectionExpr, make_with_child,
     try_embed_projection, update_expr,
 };
+use crate::sort_pushdown::SortOrderPushdownResult;
 use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
@@ -61,6 +62,7 @@ use datafusion_physical_expr::{
 };
 
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use futures::stream::{Stream, StreamExt};
 use log::trace;
 
@@ -1006,6 +1008,46 @@ impl ExecutionPlan for FilterExec {
         }))
     }
 
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if self.fetch.is_some() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let child_order = match &self.projection {
+            None => order.to_vec(),
+            Some(projection) => {
+                // Remap parent output column indices back to child input column indices
+                let remapper = FilterRemapper::with_column_mapping(
+                    self.input.schema(),
+                    projection.iter().copied().enumerate().collect(),
+                );
+                let mut child_order = Vec::with_capacity(order.len());
+                for sort_expr in order {
+                    let Some(expr) = remapper.try_remap(&sort_expr.expr)? else {
+                        return Ok(SortOrderPushdownResult::Unsupported);
+                    };
+                    child_order.push(PhysicalSortExpr {
+                        expr,
+                        options: sort_expr.options,
+                    });
+                }
+                child_order
+            }
+        };
+
+        self.input
+            .try_pushdown_sort(&child_order)?
+            .try_map(|new_input| {
+                let new_filter = FilterExecBuilder::from(self)
+                    .with_input(new_input)
+                    .build()?;
+                Ok(Arc::new(new_filter) as Arc<dyn ExecutionPlan>)
+            })
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
@@ -1204,7 +1246,6 @@ fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
 /// The column a literal `IN` list tests, its distinct non-null values, and
 /// whether the list holds a NULL. The list must test a bare column and hold
 /// only literals.
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn literal_in_list(
     in_list: &InListExpr,
 ) -> Option<(usize, impl ExactSizeIterator<Item = &ScalarValue>, bool)> {
@@ -2090,16 +2131,6 @@ impl RecordBatchStream for FilterExecStream {
 }
 
 /// Return the equals Column-Pairs and Non-equals Column-Pairs
-#[deprecated(
-    since = "51.0.0",
-    note = "This function will be internal in the future"
-)]
-pub fn collect_columns_from_predicate(
-    predicate: &'_ Arc<dyn PhysicalExpr>,
-) -> EqualAndNonEqual<'_> {
-    collect_columns_from_predicate_inner(predicate)
-}
-
 fn collect_columns_from_predicate_inner(
     predicate: &'_ Arc<dyn PhysicalExpr>,
 ) -> EqualAndNonEqual<'_> {

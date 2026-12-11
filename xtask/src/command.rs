@@ -14,11 +14,32 @@ use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(crate) type EnvReader = fn(&str) -> Result<String>;
+
+/// Distinguishes unmet prerequisites before launch from command failures.
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    MissingPrerequisite {
+        context: &'static str,
+        reason: String,
+    },
+    Failed(String),
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrerequisite { context, reason } => {
+                write!(f, "{context}: {reason}")
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
 
 /// Access to environment inputs required while resolving a command.
 struct HostEnvironment {
@@ -158,8 +179,23 @@ impl EnvValue {
 ///
 /// `--explain` lists this prerequisite even when the tool is missing.
 enum Requirement {
-    Executable { name: OsString, help: &'static str },
-    Path { path: PathBuf, help: &'static str },
+    Executable {
+        name: OsString,
+        help: &'static str,
+    },
+    Path {
+        path: PathBuf,
+        help: String,
+    },
+    Command {
+        program: &'static str,
+        args: &'static [&'static str],
+        help: &'static str,
+    },
+    RustTool {
+        name: &'static str,
+        help: &'static str,
+    },
 }
 
 impl Requirement {
@@ -171,10 +207,20 @@ impl Requirement {
             Self::Path { path, help } => {
                 format!("path `{}` ({help})", path.display())
             }
+            Self::Command {
+                program,
+                args,
+                help,
+            } => {
+                format!("successful `{program} {}` ({help})", args.join(" "))
+            }
+            Self::RustTool { name, help } => {
+                format!("Rust tool `{name}` in the active toolchain ({help})")
+            }
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, current_dir: &Path) -> Result<()> {
         match self {
             Self::Executable { name, help } if !executable_exists(name) => Err(format!(
                 "required executable `{}` was not found in PATH; {help}",
@@ -184,7 +230,77 @@ impl Requirement {
                 "required path `{}` does not exist; {help}",
                 path.display()
             )),
+            Self::Command {
+                program,
+                args,
+                help,
+            } => probe_command(program, args, current_dir)
+                .map(|_| ())
+                .map_err(|error| format!("{error}; {help}")),
+            Self::RustTool { name, help } => {
+                let libdir =
+                    probe_command("rustc", &["--print", "target-libdir"], current_dir)
+                        .map_err(|error| format!("{error}; {help}"))?;
+                let tool = Path::new(libdir.trim()).parent().map(|dir| {
+                    dir.join("bin")
+                        .join(format!("{name}{}", env::consts::EXE_SUFFIX))
+                });
+                if tool.as_deref().is_some_and(is_executable_file) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "required Rust tool `{name}` is missing from the active toolchain; {help}"
+                    ))
+                }
+            }
             _ => Ok(()),
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "xtask is a host-only tool with no DataFusion dependencies"
+)]
+fn probe_command(program: &str, args: &[&str], current_dir: &Path) -> Result<String> {
+    use std::time::{Duration, Instant};
+
+    let label = format!("{program} {}", args.join(" "));
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(current_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            format!("prerequisite check `{label}` could not start: {error}")
+        })?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("prerequisite check `{label}` failed: {status}"));
+                }
+                let output = child.wait_with_output().map_err(|error| {
+                    format!("could not read prerequisite check `{label}`: {error}")
+                })?;
+                return String::from_utf8(output.stdout).map_err(|error| {
+                    format!("invalid output from prerequisite check `{label}`: {error}")
+                });
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(error) => format!("prerequisite check `{label}` failed: {error}"),
+                    _ => format!("prerequisite check `{label}` timed out after 10s"),
+                });
+            }
         }
     }
 }
@@ -309,12 +425,38 @@ impl CommandSpecBuilder {
     pub(crate) fn requires_path(
         &mut self,
         path: impl AsRef<Path>,
-        help: &'static str,
+        help: impl Into<String>,
     ) -> &mut Self {
         self.requirements.push(Requirement::Path {
             path: path.as_ref().to_path_buf(),
+            help: help.into(),
+        });
+        self
+    }
+
+    /// Requires a successful, read-only probe before launching the command.
+    /// Probe output must be small enough to fit in a pipe buffer.
+    pub(crate) fn requires_command(
+        &mut self,
+        program: &'static str,
+        args: &'static [&'static str],
+        help: &'static str,
+    ) -> &mut Self {
+        self.requirements.push(Requirement::Command {
+            program,
+            args,
             help,
         });
+        self
+    }
+
+    /// Requires a bundled executable from the active Rust toolchain.
+    pub(crate) fn requires_rust_tool(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+    ) -> &mut Self {
+        self.requirements.push(Requirement::RustTool { name, help });
         self
     }
 
@@ -394,12 +536,14 @@ impl CommandSpec {
         lines.join("\n")
     }
 
-    pub(crate) fn execute(self) -> Result<()> {
-        self.validate_requirements()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+    pub(crate) fn execute(self) -> std::result::Result<(), CommandError> {
         let env = self
-            .resolve_env()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+            .validate_requirements()
+            .and_then(|()| self.resolve_env())
+            .map_err(|reason| CommandError::MissingPrerequisite {
+                context: self.failure_message,
+                reason,
+            })?;
         println!("+ {}", self.render_command(&env));
 
         let status = Command::new(&self.program)
@@ -410,12 +554,17 @@ impl CommandSpec {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .map_err(|error| format!("{}: {error}", self.failure_message))?;
+            .map_err(|error| {
+                CommandError::Failed(format!("{}: {error}", self.failure_message))
+            })?;
 
         if status.success() {
             Ok(())
         } else {
-            Err(format!("{}: {status}", self.failure_message))
+            Err(CommandError::Failed(format!(
+                "{}: {status}",
+                self.failure_message
+            )))
         }
     }
 
@@ -450,7 +599,7 @@ impl CommandSpec {
 
     fn validate_requirements(&self) -> Result<()> {
         for requirement in &self.requirements {
-            requirement.validate()?;
+            requirement.validate(&self.current_dir)?;
         }
         Ok(())
     }
@@ -655,7 +804,7 @@ tool
         let command = builder.build().unwrap();
 
         assert_eq!(
-            command.execute().unwrap_err(),
+            command.execute().unwrap_err().to_string(),
             "tool failed: required executable `datafusion-xtask-command-that-does-not-exist` was not found in PATH; install the test tool"
         );
     }
@@ -667,7 +816,7 @@ tool
         let command = builder.build().unwrap();
 
         assert_eq!(
-            command.execute().unwrap_err(),
+            command.execute().unwrap_err().to_string(),
             "tool failed: missing `HOST`"
         );
     }

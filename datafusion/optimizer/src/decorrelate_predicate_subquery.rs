@@ -1322,7 +1322,7 @@ fn build_join_with_count_bug(
         .map(Expr::from)
         .collect();
 
-    let mut expr_rewrite = TypeCoercionRewriter::new(joined.schema());
+    let expr_rewrite = TypeCoercionRewriter::new(joined.schema());
 
     // EXISTS is true by default (the groupless aggregate always
     // produces a row), unless one of two cases holds:
@@ -1353,13 +1353,12 @@ fn build_join_with_count_bug(
                     Ok(Transformed::no(e))
                 })
                 .data()
-                .and_then(|simplified| simplified.rewrite(&mut expr_rewrite).data())?;
+                .and_then(|simplified| expr_rewrite.coerce_expr(simplified))?;
 
-            when(indicator_col.is_null(), unmatched_having_default.is_true())
+            let expr = when(indicator_col.is_null(), unmatched_having_default.is_true())
                 .when(having_arm, lit(false))
-                .otherwise(lit(true))?
-                .rewrite(&mut expr_rewrite)
-                .data()?
+                .otherwise(lit(true))?;
+            expr_rewrite.coerce_expr(expr)?
         }
         None => lit(true),
     };

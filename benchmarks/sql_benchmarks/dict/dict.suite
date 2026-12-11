@@ -1,0 +1,11 @@
+description = "GROUP BY over dictionary-encoded (Dictionary(Int32, Utf8)) string keys: one or two key columns, 5%, 10% or 25% distinct values, with and without nulls. Each query builds a 1M-row in-memory table in one batch, so each column has one shared dictionary."
+
+query_pattern = "q{QUERY_ID_PADDED}.benchmark"
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- dict"
+description = "Run all dict queries."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- dict --query 6 --iterations 5 --output /tmp/dict.json"
+description = "Run the first two-column GROUP BY query five times and write comparable JSON results."

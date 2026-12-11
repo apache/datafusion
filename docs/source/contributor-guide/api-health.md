@@ -120,8 +120,22 @@ semantics.
 
 When a change requires DataFusion users to modify their code as part of an
 upgrade, please consider documenting it in the version-specific [Upgrade Guide].
+If an API's deprecation message already tells users which API to use, there is
+no need for a separate upgrade guide entry.
 
-[upgrade guide]: ../library-user-guide/upgrading/index.rst
+The upgrade guide is for existing users who need to change their code to
+upgrade. It is not the place to highlight new features. In general, a change
+that does not require existing users to do anything does not need an entry.
+
+Each upgrade guide entry should explain what users need to change, give a
+simple example, and link to the PR or issue that made the change. Link to
+existing documentation for details it already covers. Keep any background to
+at most one sentence.
+
+For an example, see the DataFusion 57 entry on [`COPY TO` ordering].
+
+[`COPY TO` ordering]: https://github.com/apache/datafusion/blob/95b8866d71d1755114cfebfe8c61ece01dcf9bf7/docs/source/library-user-guide/upgrading/index.md#copy-to-ordering
+[upgrade guide]: ../library-user-guide/upgrading/index.md
 
 ## Deprecation Guidelines
 

@@ -23,8 +23,9 @@ workspace = true
 [features]
 ci = []
 default = ["mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys", "libmimalloc-sys/extended"]
 snmalloc = ["snmalloc-rs"]
-mimalloc_extended = ["libmimalloc-sys/extended"]
+mimalloc_extended = ["mimalloc"]
 
 [dependencies]
 arrow = { workspace = true }
@@ -58,8 +59,16 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 harness = false
+name = "cancellation"
+
+[[bench]]
+harness = false
 name = "sql"
 
 [[bench]]
 harness = false
 name = "parquet_pruning_setup_cache"
+
+[[bench]]
+harness = false
+name = "list_files_cache"

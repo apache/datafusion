@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-mod guarantee;
-pub use guarantee::{Guarantee, LiteralGuarantee};
-
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -287,6 +284,10 @@ pub fn collect_columns(expr: &Arc<dyn PhysicalExpr>) -> HashSet<Column> {
 /// the provided [`Schema`].
 ///
 /// This can be useful when attempting to map an expression onto a different schema.
+/// A column whose index already points at a field with its name is kept as is,
+/// so an expression that already matches `schema` is returned unchanged.
+/// If `schema` has duplicate names, such a column keeps its index. Any other
+/// column resolves to the first field with its name.
 ///
 /// # Errors
 ///
@@ -298,6 +299,13 @@ pub fn reassign_expr_columns(
 ) -> Result<Arc<dyn PhysicalExpr>> {
     expr.transform_down(|expr| {
         if let Some(column) = expr.downcast_ref::<Column>() {
+            if schema
+                .fields()
+                .get(column.index())
+                .is_some_and(|f| f.name() == column.name())
+            {
+                return Ok(Transformed::no(expr));
+            }
             let index = schema.index_of(column.name())?;
 
             return Ok(Transformed::yes(Arc::new(Column::new(
@@ -583,6 +591,40 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(actual.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_reassign_expr_columns_keeps_columns_in_place() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let in_place: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let actual = reassign_expr_columns(Arc::clone(&in_place), &schema).unwrap();
+        assert!(Arc::ptr_eq(&actual, &in_place));
+
+        let err =
+            reassign_expr_columns(Arc::new(Column::new("typo", 0)), &schema).unwrap_err();
+        assert!(err.to_string().contains("typo"), "{err}");
+    }
+
+    /// With a duplicated name, a column whose index already names a matching
+    /// field keeps that index. `index_of` would return the first match and
+    /// silently switch the expression to a different column.
+    #[test]
+    fn test_reassign_expr_columns_duplicate_names() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let second: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 1));
+        let actual = reassign_expr_columns(Arc::clone(&second), &schema).unwrap();
+        assert!(Arc::ptr_eq(&actual, &second));
+
+        // An index that does not name a matching field resolves to the first match.
+        let out_of_range: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 5));
+        let actual = reassign_expr_columns(out_of_range, &schema).unwrap();
+        assert_eq!(actual.downcast_ref::<Column>(), Some(&Column::new("a", 0)));
     }
 
     #[test]

@@ -13,6 +13,12 @@ use datafusion_catalog::memory::MemorySourceConfig;
 use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
 };
+use datafusion_datasource::file::{FileSource, decode_extension_file_source};
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
+use datafusion_datasource::source::{
+    DataSource, DataSourceExec, decode_extension_data_source,
+};
 use datafusion_datasource_arrow::source::ArrowSource;
 #[cfg(feature = "avro")]
 use datafusion_datasource_avro::source::AvroSource;
@@ -49,6 +55,10 @@ use datafusion_physical_plan::joins::{
     PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::materialized_cte::{
+    DecodedMaterializedCteBuffers, MaterializedCteBuffer, MaterializedCteExec,
+    MaterializedCteScanExec,
+};
 use datafusion_physical_plan::memory::LazyMemoryExec;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -71,7 +81,9 @@ use prost::bytes::BufMut;
 use crate::physical_plan::from_proto::parse_physical_expr_with_converter;
 use crate::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use crate::protobuf::physical_plan_node::PhysicalPlanType;
-use crate::protobuf::{self, proto_error};
+use crate::protobuf::{
+    self, data_sink_node::SinkType, file_source_node::FileSourceType, proto_error,
+};
 
 pub mod from_proto;
 pub mod to_proto;
@@ -1027,11 +1039,19 @@ mod tests {
 /// This bundles the stable per-call inputs for deserialization and the
 /// per-scope `ScalarSubqueryResults` handle needed while reconstructing
 /// `ScalarSubqueryExpr` nodes inside a `ScalarSubqueryExec` input plan.
+///
+/// It also holds the buffers that bind each decoded `MaterializedCteScanExec`
+/// to the decoded `MaterializedCteExec` with the same id. Create one root
+/// context for one plan and pass it (or a context derived from it) to every
+/// nested decode call. A scan that is decoded with a different root context
+/// than its `MaterializedCteExec` is not bound to it, and fails when it is
+/// executed.
 #[derive(Clone)]
 pub struct PhysicalPlanDecodeContext<'a> {
     task_ctx: &'a TaskContext,
     codec: &'a dyn PhysicalExtensionCodec,
     scalar_subquery_results: Option<ScalarSubqueryResults>,
+    materialized_cte_buffers: Arc<DecodedMaterializedCteBuffers>,
 }
 
 impl<'a> PhysicalPlanDecodeContext<'a> {
@@ -1041,6 +1061,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx,
             codec,
             scalar_subquery_results: None,
+            materialized_cte_buffers: Arc::default(),
         }
     }
 
@@ -1070,6 +1091,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx: self.task_ctx,
             codec: self.codec,
             scalar_subquery_results: Some(scalar_subquery_results),
+            materialized_cte_buffers: Arc::clone(&self.materialized_cte_buffers),
         }
     }
 }
@@ -1190,6 +1212,7 @@ pub trait PhysicalPlanNodeExt: Sized {
         self.try_into_physical_plan_with_context(&decode_ctx, proto_converter)
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn try_into_physical_plan_with_context(
         &self,
         ctx: &PhysicalPlanDecodeContext<'_>,
@@ -1219,38 +1242,8 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Filter(_) => {
                 FilterExec::try_from_proto(self.node(), &decode_ctx)
             }
-            PhysicalPlanType::CsvScan(_) => {
-                CsvSource::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::JsonScan(_) => {
-                JsonSource::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ParquetScan(_) => {
-                #[cfg(feature = "parquet")]
-                {
-                    ParquetSource::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "parquet"))]
-                not_impl_err!(
-                    "Unable to process a Parquet PhysicalPlan when the `parquet` feature is not enabled"
-                )
-            }
-            PhysicalPlanType::AvroScan(_) => {
-                #[cfg(feature = "avro")]
-                {
-                    AvroSource::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "avro"))]
-                not_impl_err!(
-                    "Unable to process an Avro PhysicalPlan when the `avro` feature is not enabled"
-                )
-            }
-            PhysicalPlanType::MemoryScan(_) => {
-                MemorySourceConfig::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ArrowScan(_) => {
-                ArrowSource::try_from_proto(self.node(), &decode_ctx)
-            }
+            PhysicalPlanType::DataSource(node) => decode_data_source(node, &decode_ctx),
+            PhysicalPlanType::DataSink(node) => decode_data_sink(node, &decode_ctx),
             #[expect(
                 deprecated,
                 reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
@@ -1312,20 +1305,6 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Analyze(_) => {
                 AnalyzeExec::try_from_proto(self.node(), &decode_ctx)
             }
-            PhysicalPlanType::JsonSink(_) => {
-                JsonSink::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::CsvSink(_) => {
-                CsvSink::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ParquetSink(_) => {
-                #[cfg(feature = "parquet")]
-                {
-                    ParquetSink::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "parquet"))]
-                not_impl_err!("ParquetSink requires the `parquet` feature")
-            }
             PhysicalPlanType::Unnest(_) => {
                 UnnestExec::try_from_proto(self.node(), &decode_ctx)
             }
@@ -1353,9 +1332,16 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::PiecewiseMergeJoin(_) => {
                 PiecewiseMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
             }
+            PhysicalPlanType::MaterializedCte(_) => {
+                MaterializedCteExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::MaterializedCteScan(_) => {
+                MaterializedCteScanExec::try_from_proto(self.node(), &decode_ctx)
+            }
         }
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn try_from_physical_plan_with_converter(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
@@ -1694,9 +1680,10 @@ pub trait PhysicalProtoConverterExtension {
 }
 
 /// DataEncoderTuple captures the position of the encoder
-/// in the codec list that was used to encode the data and actual encoded data
+/// in the codec list that was used to encode the data and actual encoded data.
+/// Both composed codecs write it, so their payloads share one layout.
 #[derive(Clone, PartialEq, prost::Message)]
-struct DataEncoderTuple {
+pub(crate) struct DataEncoderTuple {
     /// The position of encoder used to encode data
     /// (to be used for decoding)
     #[prost(uint32, tag = 1)]
@@ -1919,7 +1906,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = vec![];
         let mut encoder_position = None;
 
         // find the encoder
@@ -1929,16 +1916,32 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
         let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
+            let Some(last_error) = errors.pop() else {
+                return DataFusionError::NotImplemented(
                     "Empty list of composed codecs".to_owned(),
-                )
-            })
+                );
+            };
+            if errors.is_empty() {
+                return last_error;
+            }
+
+            let failures = errors
+                .iter()
+                .enumerate()
+                .map(|(position, err)| {
+                    format!("codec {position}: {}", err.strip_backtrace())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            last_error.context(format!(
+                "None of the {} composed codecs could encode the input\n{failures}",
+                errors.len() + 1
+            ))
         })?;
 
         // encode with encoder position
@@ -2148,4 +2151,239 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
                 .or_else(|_| self.ctx.codec().try_decode_udwf(name, &[])),
         }
     }
+
+    // The buffers live in the root decode context, so a scan and its
+    // `MaterializedCteExec` get the same buffer wherever they are in the plan.
+    fn materialized_cte_buffer(
+        &self,
+        encoded_id: u64,
+        name: &str,
+    ) -> Result<Arc<MaterializedCteBuffer>> {
+        Ok(self.ctx.materialized_cte_buffers.buffer(encoded_id, name))
+    }
+}
+
+/// Borrow a required message field, or fail with a protobuf error naming it.
+fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'a T> {
+    field.ok_or_else(|| {
+        proto_error(format!("{message} is missing required field '{name}'"))
+    })
+}
+
+/// The error for an `extension` arm whose name has no registered decoder.
+///
+/// Lists what is registered, because the usual cause is a session configured
+/// on the writing side but not on the reading one.
+fn unregistered_extension_err(
+    kind: &str,
+    name: &str,
+    mut registered: Vec<&str>,
+) -> DataFusionError {
+    registered.sort_unstable();
+    let registered = if registered.is_empty() {
+        "none".to_string()
+    } else {
+        registered.join(", ")
+    };
+    DataFusionError::Plan(format!(
+        "No decoder is registered for the extension {kind} '{name}'. Register \
+         it in the ProtoDecoderRegistry attached to the decoding session's \
+         SessionConfig. Registered extension {kind} names: {registered}"
+    ))
+}
+
+/// Decode a `DataSourceExecNode`, dispatching on the source type.
+fn decode_data_source(
+    node: &protobuf::DataSourceExecNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use protobuf::data_source_node::SourceType;
+
+    let source = node
+        .source
+        .as_ref()
+        .and_then(|source| source.source_type.as_ref())
+        .ok_or_else(|| proto_error("DataSourceExecNode is missing its source"))?;
+    match source {
+        SourceType::File(scan) => {
+            let base = scan
+                .base
+                .as_ref()
+                .ok_or_else(|| proto_error("FileScanNode is missing its base"))?;
+            let file_source = scan
+                .source
+                .as_ref()
+                .and_then(|source| source.file_source_type.as_ref())
+                .ok_or_else(|| proto_error("FileScanNode is missing its source"))?;
+            decode_file_scan(base, file_source, ctx)
+        }
+        SourceType::Memory(node) => Ok(DataSourceExec::from_data_source(
+            MemorySourceConfig::try_from_proto_source(node, ctx)?,
+        )),
+        SourceType::Extension(ext) => {
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_source(registry, &ext.name, &ext.payload, ctx)
+            });
+            match decoded {
+                Some(source) => Ok(Arc::new(DataSourceExec::new(source?))),
+                None => Err(unregistered_extension_err(
+                    "DataSource",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSource>().collect())
+                        .unwrap_or_default(),
+                )),
+            }
+        }
+    }
+}
+
+/// Decode a file scan from its shared config and format-specific source.
+fn decode_file_scan(
+    base: &protobuf::FileScanExecConf,
+    source: &FileSourceType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let file_source = match source {
+        #[cfg(feature = "parquet")]
+        FileSourceType::Parquet(node) => {
+            ParquetSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileSourceType::Parquet(_) => {
+            return not_impl_err!(
+                "Unable to process a Parquet PhysicalPlan when the `parquet` feature is not enabled"
+            );
+        }
+        FileSourceType::Csv(node) => {
+            CsvSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        FileSourceType::Json(node) => {
+            JsonSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(feature = "avro")]
+        FileSourceType::Avro(node) => {
+            AvroSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(not(feature = "avro"))]
+        FileSourceType::Avro(_) => {
+            return not_impl_err!(
+                "Unable to process an Avro PhysicalPlan when the `avro` feature is not enabled"
+            );
+        }
+        FileSourceType::Arrow(node) => {
+            ArrowSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        FileSourceType::Extension(ext) => {
+            let table_schema = FileScanConfig::parse_table_schema_from_proto(base)?;
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_file_source(
+                    registry,
+                    &ext.name,
+                    &ext.payload,
+                    &table_schema,
+                    ctx,
+                )
+            });
+            match decoded {
+                Some(source) => source?,
+                None => {
+                    return Err(unregistered_extension_err(
+                        "FileSource",
+                        &ext.name,
+                        registry
+                            .as_deref()
+                            .map(|registry| registry.names::<dyn FileSource>().collect())
+                            .unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+    };
+    Ok(DataSourceExec::from_data_source(
+        FileScanConfig::try_from_proto(base, ctx, file_source)?,
+    ))
+}
+
+/// Decode a `DataSinkExecNode`, dispatching on the built-in sink types.
+fn decode_data_sink(
+    node: &protobuf::DataSinkExecNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let protobuf::DataSinkExecNode {
+        input,
+        sink,
+        sort_order,
+    } = node;
+    // Report a missing input before a missing sink.
+    let input = required(input.as_deref(), "DataSinkExecNode", "input")?;
+    let sink = sink
+        .as_ref()
+        .and_then(|sink| sink.sink_type.as_ref())
+        .ok_or_else(|| proto_error("DataSinkExecNode is missing its sink"))?;
+    build_data_sink(
+        Some(input),
+        decode_sink_type(sink, ctx)?,
+        sort_order.as_ref(),
+        ctx,
+    )
+}
+
+/// Decode a `DataSinkNode` into its sink.
+fn decode_sink_type(
+    sink: &SinkType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn DataSink>> {
+    Ok(match sink {
+        SinkType::Json(sink) => Arc::new(JsonSink::try_from(sink)?),
+        SinkType::Csv(sink) => Arc::new(CsvSink::try_from(sink)?),
+        #[cfg(feature = "parquet")]
+        SinkType::Parquet(sink) => Arc::new(ParquetSink::try_from(sink)?),
+        #[cfg(not(feature = "parquet"))]
+        SinkType::Parquet(_) => {
+            return not_impl_err!("ParquetSink requires the `parquet` feature");
+        }
+        SinkType::Extension(ext) => {
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_sink(registry, &ext.name, &ext.payload, ctx)
+            });
+            return match decoded {
+                Some(sink) => sink,
+                None => Err(unregistered_extension_err(
+                    "DataSink",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSink>().collect())
+                        .unwrap_or_default(),
+                )),
+            };
+        }
+    })
+}
+
+/// Wrap a decoded sink in a `DataSinkExec` over its decoded input.
+fn build_data_sink(
+    input: Option<&protobuf::PhysicalPlanNode>,
+    sink: Arc<dyn DataSink>,
+    sort_order: Option<&protobuf::PhysicalSortExprNodeCollection>,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let input = ctx.decode_required_child(input, "DataSinkExecNode", "input")?;
+    let sort_order =
+        DataSinkExec::decode_sort_order(sort_order, ctx, input.schema().as_ref())?;
+    Ok(Arc::new(DataSinkExec::new(input, sink, sort_order)))
 }

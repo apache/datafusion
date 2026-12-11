@@ -29,7 +29,7 @@ const BENCHMARKS_PATH_1: &str = "../../benchmarks/";
 const BENCHMARKS_PATH_2: &str = "./benchmarks/";
 const CLICKBENCH_DATA_PATH: &str = "data/hits_partitioned/";
 
-/// Create a logical plan from the specified sql (parse + analyze only, NO optimization)
+/// Create a logical plan from the specified sql (parse + SQL planning only, NO analysis or optimization)
 fn logical_plan(ctx: &SessionContext, rt: &Runtime, sql: &str) {
     black_box(rt.block_on(ctx.sql(sql)).unwrap());
 }
@@ -739,13 +739,13 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // ==========================================================================
-    // Optimizer-focused benchmarks
-    // These benchmarks are designed to stress the logical optimizer with
-    // varying plan sizes, expression counts, and node type distributions.
+    // Logical planning benchmarks (parse + SQL-to-logical-plan only)
+    // These stress SQL planning across varying plan sizes, expression counts,
+    // and query shapes; see the `optimizer_*` section below for logical
+    // optimizer benchmarks.
     // ==========================================================================
 
     // --- Deep join trees (many plan nodes, few expressions) ---
-    // Tests optimizer traversal cost as plan node count grows.
     // Each join adds ~3 nodes (Join, TableScan, CrossJoin/Filter).
 
     // Register additional tables for join benchmarks
@@ -810,8 +810,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // --- Wide expressions (few plan nodes, many expressions) ---
-    // Tests expression processing overhead in optimizer rules like
-    // SimplifyExpressions, CommonSubexprEliminate, OptimizeProjections.
 
     // Many WHERE clauses (filter expressions)
     {
@@ -902,7 +900,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     }
 
     // --- Mixed: deep plan + wide expressions ---
-    // This is the worst case for optimizer: many nodes AND many expressions.
 
     c.bench_function("logical_join_4_with_agg_and_filter", |b| {
         b.iter(|| {
@@ -947,8 +944,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- Subqueries (trigger decorrelation rules) ---
-    // Tests rules like DecorrelatePredicateSubquery, ScalarSubqueryToJoin.
+    // --- Subqueries ---
 
     c.bench_function("logical_correlated_subquery_exists", |b| {
         b.iter(|| {
@@ -996,7 +992,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- UNION queries (test OptimizeUnions, PropagateEmptyRelation) ---
+    // --- UNION queries ---
 
     c.bench_function("logical_union_4_branches", |b| {
         b.iter(|| {
@@ -1028,7 +1024,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- DISTINCT (test ReplaceDistinctWithAggregate) ---
+    // --- DISTINCT ---
 
     c.bench_function("logical_distinct_many_columns", |b| {
         let cols: Vec<String> = (0..50).map(|i| format!("a{i}")).collect();

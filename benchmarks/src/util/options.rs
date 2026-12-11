@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args;
+use datafusion::execution::byte_size::parse_byte_size;
 use datafusion::{
     execution::{
         disk_manager::DiskManagerBuilder,
@@ -20,7 +21,7 @@ use datafusion::{
 use datafusion_common::{DataFusionError, Result};
 use object_store::local::LocalFileSystem;
 
-use super::sampler::Sampler;
+use super::sampler::{Lockstep, Sampler};
 use super::simulated_object_store::{
     BYTES_PER_SECOND, MAX_CONNECTIONS, SimulatedObjectStore,
 };
@@ -29,12 +30,14 @@ use super::simulated_object_store::{
 // shows up in help files)
 #[derive(Debug, Args, Clone)]
 pub struct CommonOpt {
-    /// Number of iterations of each test run. With --max-time, the minimum number of iterations
+    /// Number of recorded iterations of each test run, after one discarded warm-up iteration.
+    /// With --max-time, the minimum number of iterations
     #[arg(short = 'i', long = "iterations", default_value = "3", env)]
     pub iterations: usize,
 
     /// Run each query adaptively for up to this many seconds: keep iterating after --iterations
-    /// until the median converges to --target-precision or --max-iterations is reached
+    /// until the median converges to --target-precision or --max-iterations is reached. The budget
+    /// does not include the warm-up iteration
     #[arg(long = "max-time", env)]
     pub max_time: Option<f64>,
 
@@ -79,6 +82,15 @@ pub struct CommonOpt {
     /// [`crate::util::simulated_object_store`].
     #[arg(long = "simulate-latency", env)]
     pub simulate_latency: bool,
+
+    /// FIFO that an orchestrator such as `benchmarks/interleave.py` writes `run` / `stop` to.
+    /// Requires --lockstep-out. The orchestrator then decides every iteration
+    #[arg(long = "lockstep-in", requires = "lockstep_out")]
+    pub lockstep_in: Option<PathBuf>,
+
+    /// FIFO that this process reports `ready` / `elapsed` to. Requires --lockstep-in
+    #[arg(long = "lockstep-out", requires = "lockstep_in")]
+    pub lockstep_out: Option<PathBuf>,
 }
 
 /// Session configuration overrides shared by query benchmarks.
@@ -126,6 +138,9 @@ impl QueryOpt {
 impl CommonOpt {
     /// Returns the [`Sampler`] that controls the iteration loop of one query.
     pub fn sampler(&self) -> Sampler {
+        if let (Some(input), Some(output)) = (&self.lockstep_in, &self.lockstep_out) {
+            return Sampler::lockstep(Lockstep::global(input, output));
+        }
         match self.max_time {
             None => Sampler::fixed(self.iterations),
             Some(secs) => Sampler::adaptive(
@@ -217,28 +232,13 @@ impl CommonOpt {
     }
 }
 
-/// Parse capacity limit from string to number of bytes by allowing units: K, M and G.
-/// Supports formats like '1.5G' -> 1610612736, '100M' -> 104857600
+/// Parses a capacity limit such as `1.5G`, `100M` or `1025` into a number of
+/// bytes with [`parse_byte_size`].
 fn parse_capacity_limit(limit: &str) -> Result<usize, String> {
-    if limit.trim().is_empty() {
-        return Err("Capacity limit cannot be empty".to_string());
-    }
-    let (number, unit) = limit.split_at(limit.len() - 1);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("Failed to parse number from capacity limit '{limit}'"))?;
-    if number.is_sign_negative() || number.is_infinite() {
-        return Err("Limit value should be positive finite number".to_string());
-    }
-
-    match unit {
-        "K" => Ok((number * 1024.0) as usize),
-        "M" => Ok((number * 1024.0 * 1024.0) as usize),
-        "G" => Ok((number * 1024.0 * 1024.0 * 1024.0) as usize),
-        _ => Err(format!(
-            "Unsupported unit '{unit}' in capacity limit '{limit}'. Unit must be one of: 'K', 'M', 'G'"
-        )),
-    }
+    let bytes = parse_byte_size(limit)
+        .map_err(|e| format!("Invalid capacity limit '{limit}': {e}"))?;
+    usize::try_from(bytes)
+        .map_err(|_| format!("Invalid capacity limit '{limit}': the value is too large"))
 }
 
 #[cfg(test)]
@@ -373,6 +373,8 @@ mod tests {
             max_time: None,
             target_precision: 0.02,
             max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: None,
             batch_size: None,
             mem_pool_type: "fair".to_string(),
@@ -407,6 +409,7 @@ mod tests {
         assert_eq!(parse_capacity_limit("100K").unwrap(), 102400);
         assert_eq!(parse_capacity_limit("1.5M").unwrap(), 1572864);
         assert_eq!(parse_capacity_limit("2G").unwrap(), 2147483648);
+        assert_eq!(parse_capacity_limit("1025").unwrap(), 1025);
 
         // Test invalid unit
         assert!(parse_capacity_limit("500X").is_err());
@@ -422,5 +425,10 @@ mod tests {
 
         // Test negative infinite number
         assert!(parse_capacity_limit("-infM").is_err());
+
+        assert_eq!(
+            parse_capacity_limit("500X").unwrap_err(),
+            "Invalid capacity limit '500X': invalid byte size: unsupported unit 'X', expected K, M or G"
+        );
     }
 }

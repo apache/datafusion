@@ -1,0 +1,6 @@
+template sql_benchmarks/dict/dict_two_col.benchmark.template
+NAME=q06_group_by_two_utf8_card5_no_nulls
+DISTINCT1=50000
+NULLS1=false
+DISTINCT2=100000
+NULLS2=true
