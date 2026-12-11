@@ -456,21 +456,6 @@ impl SessionConfig {
         self.options.execution.batch_size.get()
     }
 
-    /// Set [`coalesce_batches`]
-    ///
-    /// [`coalesce_batches`]: datafusion_common::config::ExecutionOptions::coalesce_batches
-    pub fn with_coalesce_batches(mut self, enabled: bool) -> Self {
-        self.options_mut().execution.coalesce_batches = enabled;
-        self
-    }
-
-    /// Get [`coalesce_batches`]
-    ///
-    /// [`coalesce_batches`]: datafusion_common::config::ExecutionOptions::coalesce_batches
-    pub fn coalesce_batches(&self) -> bool {
-        self.options.execution.coalesce_batches
-    }
-
     /// Set [`enable_round_robin_repartition`]
     ///
     /// [`enable_round_robin_repartition`]: datafusion_common::config::OptimizerOptions::enable_round_robin_repartition

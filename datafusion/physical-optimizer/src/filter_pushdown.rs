@@ -51,11 +51,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
-/// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │  filters = [ id=1]   │
 /// └──────────────────────┘
@@ -77,11 +72,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///           │
-///           ▼
-/// ┌──────────────────────┐
 /// │    DataSourceExec    │
 /// │    projection = *    │
 /// │   filters = [ id=1]  │
@@ -95,11 +85,6 @@ use itertools::{Itertools, izip};
 /// creates a new column that the filter depends on.
 ///
 /// ```text
-/// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
 /// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │    filters =         │
@@ -126,11 +111,6 @@ use itertools::{Itertools, izip};
 ///
 /// ```text
 /// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///             │
-///             ▼
-/// ┌──────────────────────┐
 /// │      FilterExec      │
 /// │    filters =         │
 /// │     [cost>50]        │
@@ -154,11 +134,6 @@ use itertools::{Itertools, izip};
 /// instead of `cost > 50`:
 ///
 /// ```text
-/// ┌──────────────────────┐
-/// │ CoalesceBatchesExec  │
-/// └──────────────────────┘
-///            │
-///            ▼
 /// ┌──────────────────────┐
 /// │    ProjectionExec    │
 /// │ cost = price * 1.2   │

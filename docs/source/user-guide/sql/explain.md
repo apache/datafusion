@@ -51,9 +51,6 @@ to see the high level structure of the plan
 |               | │      FinalPartitioned     │ |
 |               | └─────────────┬─────────────┘ |
 |               | ┌─────────────┴─────────────┐ |
-|               | │    CoalesceBatchesExec    │ |
-|               | └─────────────┬─────────────┘ |
-|               | ┌─────────────┴─────────────┐ |
 |               | │      RepartitionExec      │ |
 |               | │    --------------------   │ |
 |               | │   input_partition_count:  │ |
@@ -103,10 +100,9 @@ Elapsed 0.004 seconds.
 |               |     TableScan: t projection=[x, b]                                            |
 | physical_plan | ProjectionExec: expr=[sum(t.x)@1 as sum(t.x)]                                 |
 |               |   AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[sum(t.x)]       |
-|               |     CoalesceBatchesExec: target_batch_size=8192                               |
-|               |       RepartitionExec: partitioning=Hash([b@0], 16), input_partitions=1       |
-|               |         AggregateExec: mode=Partial, gby=[b@1 as b], aggr=[sum(t.x)]          |
-|               |           DataSourceExec: partitions=1, partition_sizes=[1]                   |
+|               |     RepartitionExec: partitioning=Hash([b@0], 16), input_partitions=1         |
+|               |       AggregateExec: mode=Partial, gby=[b@1 as b], aggr=[sum(t.x)]            |
+|               |         DataSourceExec: partitions=1, partition_sizes=[1]                     |
 |               |                                                                               |
 +---------------+-------------------------------------------------------------------------------+
 2 row(s) fetched.
@@ -227,11 +223,10 @@ EXPLAIN ANALYZE SELECT SUM(x) FROM table GROUP BY b;
 | Plan with Metrics | CoalescePartitionsExec, metrics=[]                                                                                                                        |
 |                   |   ProjectionExec: expr=[SUM(table.x)@1 as SUM(x)], metrics=[]                                                                                             |
 |                   |     HashAggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[SUM(x)], metrics=[outputRows=2]                                                       |
-|                   |       CoalesceBatchesExec: target_batch_size=4096, metrics=[]                                                                                             |
-|                   |         RepartitionExec: partitioning=Hash([Column { name: "b", index: 0 }], 16), metrics=[sendTime=839560, fetchTime=122528525, repartitionTime=5327877] |
-|                   |           HashAggregateExec: mode=Partial, gby=[b@1 as b], aggr=[SUM(x)], metrics=[outputRows=2]                                                          |
-|                   |             RepartitionExec: partitioning=RoundRobinBatch(16), metrics=[fetchTime=5660489, repartitionTime=0, sendTime=8012]                              |
-|                   |               DataSourceExec: file_groups={1 group: [[/tmp/table.csv]]}, has_header=false, metrics=[]                                                        |
+|                   |       RepartitionExec: partitioning=Hash([Column { name: "b", index: 0 }], 16), metrics=[sendTime=839560, fetchTime=122528525, repartitionTime=5327877]   |
+|                   |         HashAggregateExec: mode=Partial, gby=[b@1 as b], aggr=[SUM(x)], metrics=[outputRows=2]                                                            |
+|                   |           RepartitionExec: partitioning=RoundRobinBatch(16), metrics=[fetchTime=5660489, repartitionTime=0, sendTime=8012]                                |
+|                   |             DataSourceExec: file_groups={1 group: [[/tmp/table.csv]]}, has_header=false, metrics=[]                                                          |
 +-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------+
 ```
 
