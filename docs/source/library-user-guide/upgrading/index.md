@@ -834,12 +834,23 @@ repeated subtree walks ([#28114]), so it no longer implements
 `TreeNodeRewriter`. Call `TypeCoercionRewriter::coerce_expr` instead of
 `TreeNode::rewrite` or `TreeNodeRewriter::f_up`:
 
-```rust
+<!-- Not run as a doctest: the "Before" code uses the removed TreeNodeRewriter impl -->
+
+```rust,ignore
 // Before
 let coerced = expr.rewrite(&mut TypeCoercionRewriter::new(&schema))?.data;
+```
 
+```rust
+# use datafusion::common::DFSchema;
+# use datafusion::error::Result;
+# use datafusion::logical_expr::Expr;
+# use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+# fn example(expr: Expr, schema: DFSchema) -> Result<Expr> {
 // After
 let coerced = TypeCoercionRewriter::new(&schema).coerce_expr(expr)?;
+# Ok(coerced)
+# }
 ```
 
 Note that `coerce_expr` always coerces the entire expression subtree, whereas
