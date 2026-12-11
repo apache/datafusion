@@ -9,17 +9,12 @@ use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
 use crate::metadata::has_untrusted_min_max_order;
-use crate::pruning::{
-    ParquetPruningPredicate, build_inverted_predicate, parquet_predicate_builder,
-};
+use crate::pruning::{ParquetPruningPredicate, single_key};
 use crate::statistics_expr::ParquetStatisticsKey;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
-use arrow::{
-    array::ArrayRef,
-    datatypes::{Schema, SchemaRef},
-};
+use arrow::{array::ArrayRef, datatypes::SchemaRef};
 use datafusion_common::ScalarValue;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatistics};
@@ -28,7 +23,7 @@ use log::{debug, trace};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use parquet::file::page_index::offset_index::PageLocation;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 use parquet::{
     arrow::arrow_reader::{RowSelection, RowSelector},
     file::metadata::{ParquetMetaData, RowGroupMetaData},
@@ -126,7 +121,7 @@ pub struct PagePruningAccessPlanFilter {
 pub struct PagePruningAccessPlanFilterBuilder<'a> {
     predicate: &'a Arc<dyn PhysicalExpr>,
     arrow_schema: &'a SchemaRef,
-    parquet_schema: &'a SchemaDescriptor,
+    parquet_schema: &'a SchemaDescPtr,
     max_in_list_size: usize,
 }
 
@@ -136,7 +131,7 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
     pub fn new(
         predicate: &'a Arc<dyn PhysicalExpr>,
         arrow_schema: &'a SchemaRef,
-        parquet_schema: &'a SchemaDescriptor,
+        parquet_schema: &'a SchemaDescPtr,
     ) -> Self {
         Self {
             predicate,
@@ -162,26 +157,26 @@ impl<'a> PagePruningAccessPlanFilterBuilder<'a> {
         let mut all_predicates_supported = true;
 
         for predicate in split_conjunction(self.predicate) {
-            let pp =
-                match parquet_predicate_builder(self.arrow_schema, self.parquet_schema)
-                    .with_max_in_list_size(self.max_in_list_size)
-                    .try_build(Arc::clone(predicate))
-                {
-                    Ok(pp) => pp,
-                    Err(e) => {
-                        debug!("Ignoring error creating page pruning predicate: {e}");
-                        all_predicates_supported = false;
-                        continue;
-                    }
-                };
+            let pp = match ParquetPruningPredicate::try_new(
+                Arc::clone(predicate),
+                self.arrow_schema,
+                self.parquet_schema,
+                self.max_in_list_size,
+            ) {
+                Ok(Some(pp)) => pp,
+                Ok(None) => {
+                    debug!("Ignoring always true page pruning predicate: {predicate}");
+                    all_predicates_supported = false;
+                    continue;
+                }
+                Err(e) => {
+                    debug!("Ignoring error creating page pruning predicate: {e}");
+                    all_predicates_supported = false;
+                    continue;
+                }
+            };
 
-            if pp.always_true() {
-                debug!("Ignoring always true page pruning predicate: {predicate}");
-                all_predicates_supported = false;
-                continue;
-            }
-
-            if single_key(&pp).is_none() {
+            if pp.single_key().is_none() {
                 debug!("Ignoring multi-column page pruning predicate: {predicate}");
                 all_predicates_supported = false;
                 continue;
@@ -227,14 +222,12 @@ impl PagePruningAccessPlanFilter {
     pub fn prune_plan_with_page_index(
         &self,
         access_plan: ParquetAccessPlan,
-        arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         parquet_metadata: &ParquetMetaData,
         file_metrics: &ParquetFileMetrics,
     ) -> ParquetAccessPlan {
         self.prune_plan_with_page_index_and_metrics(
             access_plan,
-            arrow_schema,
             parquet_schema,
             parquet_metadata,
             file_metrics,
@@ -248,7 +241,6 @@ impl PagePruningAccessPlanFilter {
     pub(crate) fn prune_plan_with_page_index_and_metrics(
         &self,
         mut access_plan: ParquetAccessPlan,
-        arrow_schema: &Schema,
         parquet_schema: &SchemaDescriptor,
         parquet_metadata: &ParquetMetaData,
         file_metrics: &ParquetFileMetrics,
@@ -270,7 +262,10 @@ impl PagePruningAccessPlanFilter {
         // Build inverse predicates only for unordered LIMIT queries. Ordinary
         // page pruning does not need them.
         let inverted_predicates = if limit.is_some() && self.all_predicates_supported {
-            inverted_predicates(predicates, arrow_schema, parquet_schema)
+            predicates
+                .iter()
+                .map(ParquetPruningPredicate::single_key_inverse)
+                .collect::<Option<Vec<_>>>()
         } else {
             None
         };
@@ -356,38 +351,9 @@ impl PagePruningAccessPlanFilter {
     pub(crate) fn leaf_indexes(&self) -> Vec<usize> {
         self.predicates
             .iter()
-            .filter_map(|predicate| Some(single_key(predicate)?.leaf()))
+            .filter_map(|predicate| Some(predicate.single_key()?.leaf()))
             .collect()
     }
-}
-
-/// Returns the inverse of each predicate, see
-/// [`PruningPredicateBuilder::try_build_inverse`](datafusion_pruning::PruningPredicateBuilder::try_build_inverse). Returns `None` if page
-/// pruning cannot use the inverse of every predicate.
-fn inverted_predicates(
-    predicates: &[ParquetPruningPredicate],
-    arrow_schema: &Schema,
-    parquet_schema: &SchemaDescriptor,
-) -> Option<Vec<ParquetPruningPredicate>> {
-    predicates
-        .iter()
-        .map(|predicate| {
-            let inverted =
-                build_inverted_predicate(predicate, arrow_schema, parquet_schema)?;
-            single_key(&inverted).is_some().then_some(inverted)
-        })
-        .collect()
-}
-
-/// Returns the key of every statistic that `predicate` reads. Returns `None`
-/// if the predicate reads the statistics of several keys, or of none.
-///
-/// The pages of each leaf column have their own row boundaries. So page
-/// pruning can evaluate a predicate only on the pages of one leaf column.
-fn single_key<K: PartialEq>(predicate: &PruningPredicate<K>) -> Option<&K> {
-    let mut keys = predicate.required_columns().keys();
-    let first = keys.next()?;
-    keys.all(|key| key == first).then_some(first)
 }
 
 fn update_selection(
@@ -590,6 +556,7 @@ impl<'a> PagePruner<'a> {
         self.matched_pages_in_group.extend(0..total_pages_in_group);
 
         for predicate in predicates {
+            let predicate = predicate.predicate();
             let selection = self.prune_pages_for_predicate(row_group_index, predicate);
 
             let Some((selection, pages)) = selection else {
@@ -673,7 +640,7 @@ impl<'a> PagePruner<'a> {
     fn fully_matched_selection(
         &self,
         row_group_index: usize,
-        inverted_predicates: &[ParquetPruningPredicate],
+        inverted_predicates: &[&PruningPredicate<ParquetStatisticsKey>],
     ) -> Option<RowSelection> {
         let mut fully_matched_selection = None;
 
@@ -703,7 +670,7 @@ impl<'a> PagePruner<'a> {
     fn prune_pages_for_predicate(
         &self,
         row_group_index: usize,
-        predicate: &ParquetPruningPredicate,
+        predicate: &PruningPredicate<ParquetStatisticsKey>,
     ) -> Option<(RowSelection, Vec<bool>)> {
         #[cfg(test)]
         tests::PAGE_PREDICATE_CALLS.set(tests::PAGE_PREDICATE_CALLS.get() + 1);
@@ -735,7 +702,7 @@ impl<'a> PagePruner<'a> {
 /// page information is not present.
 fn prune_pages_in_one_row_group(
     row_group_index: usize,
-    pruning_predicate: &ParquetPruningPredicate,
+    pruning_predicate: &PruningPredicate<ParquetStatisticsKey>,
     key: &ParquetStatisticsKey,
     converter: StatisticsConverter<'_>,
     parquet_metadata: &ParquetMetaData,
@@ -971,7 +938,7 @@ mod tests {
     use super::*;
     use crate::statistics_expr::ParquetStatisticsResolver;
     use arrow::array::Int32Array;
-    use arrow::datatypes::{DataType, Field};
+    use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
     use datafusion_expr::Operator;
@@ -1099,7 +1066,7 @@ mod tests {
             let filter = PagePruningAccessPlanFilterBuilder::new(
                 &expr,
                 &schema,
-                reader.parquet_schema(),
+                &reader.metadata().file_metadata().schema_descr_ptr(),
             )
             .build();
             {
@@ -1120,7 +1087,6 @@ mod tests {
                 PAGE_PREDICATE_CALLS.set(0);
                 let result = filter.prune_plan_with_page_index_and_metrics(
                     plan,
-                    &schema,
                     reader.parquet_schema(),
                     reader.metadata(),
                     &metrics,
@@ -1272,18 +1238,17 @@ mod tests {
         let filter = PagePruningAccessPlanFilterBuilder::new(
             &expr,
             &schema,
-            reader.parquet_schema(),
+            &reader.metadata().file_metadata().schema_descr_ptr(),
         )
         .build();
 
         // Every row of both files matches `a > 5`.
         for names in [["a", "b"], ["b", "a"]] {
-            let (schema, reader) = file_with_columns(names);
+            let (_, reader) = file_with_columns(names);
             let metrics =
                 ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new());
             let plan = filter.prune_plan_with_page_index(
                 ParquetAccessPlan::new_all(1),
-                &schema,
                 reader.parquet_schema(),
                 reader.metadata(),
                 &metrics,
