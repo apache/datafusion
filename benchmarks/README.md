@@ -981,16 +981,29 @@ cargo run --release --bin benchmark_runner -- asof_join --subgroup lateral --res
   within key `k`.
 - **Q16** skews Q12's requests toward key 11. It gets 57,376 requests
   while each of the other 255 keys gets 32.
+- **Q17** uses 256 intervals per key. Each spans 85 integers.
+- **Q18** repeats one interval per key that accepts every observation.
+- **Q19** changes the interval from `[0, 256)` to `[-128, 128)` for
+  requests after time 16,184.
 
 Validation checks the request count, match count, and sums of the matched
 timestamps and values. To see how many rows enter the join, add `--debug`
 and read `output_rows` on the second child of `AsOfJoinExec` in the physical
-plan with metrics. The runner rounds large counts. Q12, Q13, Q14 and Q16
-use `bound` to search the 16,384 observations directly. Pairing each
-observation with every distinct upper bound it satisfies would send
-2,088,960 rows (`2.09 M`) into the join. Q15 uses both bounds to filter
-observations for each requested key and sends 503 rows into the join.
-Each final aggregate returns one row.
+plan with metrics. The runner rounds large counts. All eight queries use
+`bound` to search 16,384 observations. Pairing observations with distinct
+eligible limits would send 2,088,960 rows into Q13. For the two-sided
+intervals it would send 503 rows into Q15 and 1,158,720 into Q17.
+
+The planner cannot tell those distributions apart from the input counts.
+For intervals on one reading, each partition keeps a winner for its
+current key. An interval change can require another scan of the buffered
+observations. Once the cumulative cost of these scans would exceed the
+estimated cost of sorting that key group, the partition builds an
+index. Check `candidate_mem_used` and `interval_sort_mem_used` on
+`AsOfJoinExec`. Q15 and Q18 repeat one interval. Q19 changes it once
+late in the scan. Q17 changes it often enough to build the index.
+The direct plan keeps the complete right input, even when few
+observations qualify.
 
 ## Nested Loop Join
 

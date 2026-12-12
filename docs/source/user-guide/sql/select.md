@@ -486,6 +486,33 @@ excludes `3`. It gets time `7`. The second needs `v <= 3` and gets time
 limit or in the reading prevents a match. For lower limits, the largest
 limit wins and a strict comparison still wins a tie.
 
+A request can also set both ends of an interval on the same reading.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, NULL, 5), (2, 11, 3, 5), (3, 12, 3, 5), (4, 13, 1, 3)
+) l(id, ts, lo, hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (8, 3), (9, 2)) i(ts, v)
+  WHERE l.lo <= i.v AND i.v < l.hi
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The first request has no match. The next two require `[3, 5)`, so the
+reading at time `8` wins. The last request changes the interval to
+`[1, 3)` and gets the reading at time `9`.
+
+Within each key group, a partition keeps one winner while the effective
+interval stays the same. A change in either endpoint or its strictness
+can make an earlier reading eligible. The partition can revisit buffered
+observations even after the right scan ends. This includes readings the
+previous interval rejected. Once the cumulative cost of rescanning would
+exceed the estimated cost of sorting the whole key group, the partition
+builds an index. The index grows with the number of distinct readings in
+the group. Building it also takes temporary space for one position per
+non-NULL reading.
+
 A rename can expose the same reading at two levels of a subquery.
 Here the inner query applies the cap and the outer query applies the
 cutoff. Both compare twice the original value.
@@ -583,8 +610,7 @@ through aliases, safe projections and safe filters. A scan may read
 multiple files and partitions. Other providers must guarantee a bounded
 scan whose rows are independent of the current request.
 
-A mix of upper and lower limits, bounds on different readings or a
-right-side `LIMIT` can require the
+Bounds on different readings or a right-side `LIMIT` can require the
 [correlated subquery](subqueries.md#correlated-subqueries) rewrite to
 evaluate the right input for distinct tuples of captured values. That
 rewrite can use `VALUES` and in-memory snapshots. The planner rejects

@@ -973,6 +973,16 @@ async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
         [7, 9]
     );
     assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+    calls.lock().unwrap().clear();
+    let interval = "SELECT r.ts FROM (VALUES (10,1,4), (11,1,3)) l(ts,lo,hi)
+        ASOF JOIN LATERAL (
+            SELECT i.ts FROM obs i WHERE l.lo <= i.v AND i.v < l.hi
+        ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.ts";
+    assert_eq!(
+        first_column(&ctx.sql(interval).await?.collect().await?)?,
+        [9, 7]
+    );
+    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
     Ok(())
 }
 
@@ -1001,10 +1011,6 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
         using,
         left_only,
         "SELECT ts FROM obs",
-        "SELECT r.ts FROM (VALUES (10,1,4)) l(ts,lo,hi)
-            ASOF JOIN LATERAL (
-                SELECT i.ts FROM obs i WHERE l.lo <= i.v AND i.v < l.hi
-            ) r MATCH_CONDITION (l.ts >= r.ts)",
         "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
             ASOF JOIN LATERAL (
                 SELECT s.ts FROM (
@@ -1054,23 +1060,32 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
             })
             .data()
     };
-    let err = ctx
-        .state()
-        .optimize(&add_bound(Operator::LtEq)?)
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("requires a bounded, decorrelatable plan"),
-        "{err}"
-    );
-    assert!(calls.lock().unwrap().is_empty());
-    let combined = ctx.state().optimize(&add_bound(Operator::GtEq)?)?;
-    assert!(combined.exists(|node| Ok(
-        matches!(node, LogicalPlan::AsOfJoin(join) if join.bounds.len() == 2)
-    ))?);
-    let plan = ctx.state().create_physical_plan(&combined).await?;
-    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
-    assert_eq!(first_column(&rows)?, [7, 7]);
-    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+    for (op, expected) in [
+        (Operator::GtEq, vec![Some(7), Some(7)]),
+        (Operator::LtEq, vec![None, Some(9)]),
+    ] {
+        let combined = ctx.state().optimize(&add_bound(op)?)?;
+        assert!(combined.exists(|node| Ok(
+            matches!(node, LogicalPlan::AsOfJoin(join) if join.bounds.len() == 2)
+        ))?);
+        assert!(calls.lock().unwrap().is_empty());
+        let plan = ctx.state().create_physical_plan(&combined).await?;
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        let mut actual = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+        calls.lock().unwrap().clear();
+    }
     Ok(())
 }

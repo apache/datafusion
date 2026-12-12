@@ -1,0 +1,8 @@
+# One interval per key accepts every non-NULL reading.
+template sql_benchmarks/asof_join/lateral.benchmark.template
+QUERY_NUMBER=18
+REQUEST_ID=value
+UPPER_V=256
+LOWER_V=0
+PREDICATE=i.v >= l.lower_v AND i.v < l.upper_v
+KEY_EQUALITY=ON l.k = r.k

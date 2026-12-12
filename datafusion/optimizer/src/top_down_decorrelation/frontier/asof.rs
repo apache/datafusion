@@ -540,10 +540,7 @@ impl Frontier<'_> {
             join.join_constraint,
         )?;
         result.bounds = bounds;
-        if matches!(
-            result.bound_shape()?,
-            AsOfBoundShape::MultipleColumns | AsOfBoundShape::Interval(_)
-        ) {
+        if matches!(result.bound_shape()?, AsOfBoundShape::MultipleColumns) {
             return Ok(None);
         }
         self.join_output(

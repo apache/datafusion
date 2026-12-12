@@ -38,23 +38,28 @@ limits, lower limits and two-sided intervals on one column. These helpers
 are internal to DataFusion.
 
 Both builders and the native binary and JSON readers accept intervals.
-For example, a newer 2 can replace an older 3 under an upper limit of 5.
-Only 3 qualifies for `3 <= value AND value < 5`, so the executor must
-keep both values. Within each equality group, it indexes the distinct
-readings and records the last time-eligible row for each. The greatest
-scan position in the requested range wins, even when the join scans
-timestamps in descending order.
+With top-down decorrelation enabled, the optimizer can search both bounds
+on the same reading directly. Bounds on different readings still require
+a separate rewrite over distinct request values. The
+[supported direct comparison types](../../user-guide/sql/select.md#asof-join-lateral)
+are unchanged.
+
+A newer 2 can replace an older 3 under an upper limit of 5. Only 3
+qualifies for `3 <= value AND value < 5`. While the interval stays the
+same, each partition keeps just the latest qualifying row for its current
+key. When an endpoint or its strictness changes, a partition can revisit
+earlier rows that failed the previous interval. If another scan would
+bring the cumulative cost above the estimated cost of sorting that key
+group, the partition indexes its distinct readings.
+The greatest eligible scan position in the new interval wins, even when
+timestamps run in descending order.
 
 The memory pool charges the shared right batches and cached keys once.
-Each interval search reserves its left input buffers, temporary space for
-sorting the readings and an index for the current group. Sorting releases
-its space when the index is ready. Advancing to another group releases
-the index.
-
-For a correlated interval, the SQL optimizer still needs a valid rewrite
-over distinct request values.
-The [supported direct comparison types](../../user-guide/sql/select.md#asof-join-lateral)
-are unchanged.
+Each partition reserves its retained left buffers, including the request
+that supplies the current interval. A change of interval releases that
+request reference. Building an index requires temporary sorting space.
+The sort releases its space when the index is ready. Moving to another
+group releases the index.
 
 Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
 handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep

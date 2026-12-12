@@ -83,7 +83,14 @@ impl AnalyzerRule for TopDownDecorrelation {
         "top_down_decorrelation"
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        if let LogicalPlan::Analyze(mut analyze) = plan {
+            // Admission and binding ownership belong to the query being measured.
+            analyze.input =
+                Arc::new(self.analyze(Arc::unwrap_or_clone(analyze.input), config)?);
+            return Ok(LogicalPlan::Analyze(analyze));
+        }
         let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
         let pruned = table_functions::lower_lateral_expansions(pruned)?;
         let pruned = consumer::prune_unused_exists_payloads(pruned)?;

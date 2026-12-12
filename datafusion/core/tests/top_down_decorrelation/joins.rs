@@ -222,50 +222,62 @@ async fn volatile_on_runs_once_on_each_eligible_candidate() -> DFResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn lateral_asof_restricts_candidates_by_both_keys() -> DFResult<()> {
-    use datafusion::physical_plan::{collect, joins::AsOfJoinExec};
+fn asof_input_rows(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> DFResult<Vec<Option<usize>>> {
+    use datafusion::physical_plan::joins::AsOfJoinExec;
 
-    let ctx = enabled();
-    let plan = ctx
-        .sql(
-            "SELECT l.id, r.ts
-             FROM (VALUES (1, 10, 0, 3, 0, 4), (1, 10, 0, 3, 0, 4),
-                          (2, 10, 1, 3, 2, 6), (3, 10, 0, NULL, 0, 4),
-                          (4, 10, 0, 3, 0, NULL)) l(id, ts, k, g, lo, hi)
-             ASOF JOIN LATERAL (
-               SELECT i.ts, i.g AS grp, i.k
-               FROM (VALUES (0, 3, 7, 1), (0, 3, 9, 4), (1, 3, 8, 3),
-                            (1, 2, 10, 3), (0, NULL, 6, 1)) i(k, g, ts, v)
-               WHERE i.v >= l.lo AND i.v < l.hi
-             ) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k AND l.g = r.grp",
-        )
-        .await?
-        .create_physical_plan()
-        .await?;
-    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-    datafusion::assert_batches_sorted_eq!(
-        [
-            "+----+----+",
-            "| id | ts |",
-            "+----+----+",
-            "| 1  | 7  |",
-            "| 1  | 7  |",
-            "| 2  | 8  |",
-            "| 3  |    |",
-            "| 4  |    |",
-            "+----+----+",
-        ],
-        &batches
-    );
-    let mut candidates = None;
+    let mut counts = vec![];
     plan.apply(|node| {
         if node.downcast_ref::<AsOfJoinExec>().is_some() {
-            candidates = node.children()[1].metrics().unwrap().output_rows();
+            counts.push(node.children()[1].metrics().unwrap().output_rows());
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    assert_eq!(candidates, Some(2));
+    Ok(counts)
+}
+
+#[tokio::test]
+async fn lateral_asof_restricts_candidates_by_both_keys() -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled();
+    for (upper_reading, expected_input_rows) in [("v", 5), ("other", 2)] {
+        let plan = ctx
+            .sql(&format!(
+                "SELECT l.id, r.ts
+                 FROM (VALUES (1, 10, 0, 3, 0, 4), (1, 10, 0, 3, 0, 4),
+                              (2, 10, 1, 3, 2, 6), (3, 10, 0, NULL, 0, 4),
+                              (4, 10, 0, 3, 0, NULL)) l(id, ts, k, g, lo, hi)
+                 ASOF JOIN LATERAL (
+                   SELECT i.ts, i.g AS grp, i.k
+                   FROM (VALUES (0, 3, 7, 1, 1), (0, 3, 9, 4, 4), (1, 3, 8, 3, 3),
+                                (1, 2, 10, 3, 3), (0, NULL, 6, 1, 1)) i(k, g, ts, v, other)
+                   WHERE i.v >= l.lo AND i.{upper_reading} < l.hi
+                 ) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k AND l.g = r.grp",
+            ))
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 1  | 7  |",
+                "| 2  | 8  |",
+                "| 3  |    |",
+                "| 4  |    |",
+                "+----+----+",
+            ],
+            &batches
+        );
+        // The direct search reads all five observations. With two different
+        // columns the keyed domain admits only the two eligible pairs.
+        assert_eq!(asof_input_rows(&plan)?, [Some(expected_input_rows)]);
+    }
     Ok(())
 }
 
@@ -466,26 +478,24 @@ async fn legacy_asof_rejects_direct_lateral_capture_of_its_left_input() -> DFRes
     let mut config = SessionConfig::new();
     config.options_mut().optimizer.enable_top_down_decorrelation = false;
     let ctx = SessionContext::new_with_config(config);
-    let result = ctx
-        .sql(
-            "SELECT l.ts, r.ts FROM (VALUES (1)) l(ts)
+    let sql = "SELECT l.ts, r.ts FROM (VALUES (1)) l(ts)
               ASOF JOIN LATERAL (SELECT ts FROM (VALUES (1)) q(ts) WHERE q.ts = l.ts) r
-              MATCH_CONDITION (l.ts >= r.ts)",
-        )
-        .await;
-    let error = result.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("ASOF JOIN does not support a correlated LATERAL right operand"),
-        "{error}"
-    );
+              MATCH_CONDITION (l.ts >= r.ts)";
+    for prefix in ["", "EXPLAIN ANALYZE "] {
+        let error = ctx.sql(&format!("{prefix}{sql}")).await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "ASOF JOIN does not support a correlated LATERAL right operand"
+            ),
+            "{error}"
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn lateral_asof_reads_each_observation_once_for_256_limits() -> DFResult<()> {
-    use datafusion::physical_plan::{collect, joins::AsOfJoinExec};
+    use datafusion::physical_plan::collect;
 
     let ctx = enabled();
     ctx.sql(
@@ -519,15 +529,90 @@ async fn lateral_asof_reads_each_observation_once_for_256_limits() -> DFResult<(
             ],
             &batches
         );
-        let mut candidates = None;
-        plan.apply(|node| {
-            if node.downcast_ref::<AsOfJoinExec>().is_some() {
-                candidates = node.children()[1].metrics().unwrap().output_rows();
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        assert_eq!(candidates, Some(2), "{sql}");
+        assert_eq!(asof_input_rows(&plan)?, [Some(2)], "{sql}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_interval_keeps_one_copy_of_each_observation() -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled();
+    ctx.sql(
+        "CREATE TABLE requests AS
+         SELECT value AS hi, value - 85 AS lo, 256 AS ts FROM range(256)",
+    )
+    .await?;
+    ctx.sql(
+        "CREATE TABLE observations AS SELECT value AS ts, value AS v FROM range(256)",
+    )
+    .await?;
+    for predicate in ["i.v < l.hi AND i.v >= l.lo", "l.lo <= i.v AND l.hi > i.v"] {
+        let sql = format!(
+            "SELECT count(*) AS requests, count(r.ts) AS matches, sum(r.ts) AS total
+             FROM requests l ASOF JOIN LATERAL (
+                 SELECT i.ts FROM observations i WHERE {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+----------+---------+-------+",
+                "| requests | matches | total |",
+                "+----------+---------+-------+",
+                "| 256      | 255     | 32385 |",
+                "+----------+---------+-------+"
+            ],
+            &batches
+        );
+        assert_eq!(asof_input_rows(&plan)?, [Some(256)], "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_analyze_lateral_asof() -> DFResult<()> {
+    use datafusion::common::test_util::batches_to_string;
+
+    let ctx = enabled();
+    let sql = "SELECT l.id, r.ts
+         FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, hi)
+         ASOF JOIN LATERAL (
+           SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+           WHERE i.v < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts)";
+    let rows = ctx.sql(sql).await?.collect().await?;
+    assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    let analyze = ctx.sql(&format!("EXPLAIN ANALYZE VERBOSE {sql}")).await?;
+    let schema = analyze.schema().as_arrow().clone();
+    let result = analyze.collect().await?;
+    assert_eq!(result[0].schema().as_ref(), &schema);
+    let text = batches_to_string(&result);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("AsOfJoinExec:") && line.contains("output_rows=2")),
+        "{text}"
+    );
+    assert!(text.contains("Plan with Full Metrics"), "{text}");
+    let scalar = "SELECT (SELECT max(v) FROM (VALUES (1), (2)) i(v) WHERE i.v = l.id)
+                  FROM (VALUES (1), (2)) l(id)";
+    let result = ctx
+        .sql(&format!("EXPLAIN ANALYZE {scalar}"))
+        .await?
+        .collect()
+        .await?;
+    assert!(batches_to_string(&result).contains("output_rows=2"));
+    let unsupported = sql.replace("i.v < l.hi", "i.v < l.hi + random()");
+    let expected = ctx.sql(&unsupported).await?.collect().await.unwrap_err();
+    let actual = ctx
+        .sql(&format!("EXPLAIN ANALYZE {unsupported}"))
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(actual.strip_backtrace(), expected.strip_backtrace());
     Ok(())
 }
 
@@ -737,8 +822,6 @@ async fn lateral_asof_keeps_mixed_and_disjunctive_filters_in_the_domain() -> DFR
         "i.v + l.hi < l.hi + l.hi",
         "i.v < l.hi OR i.v = 1",
         "i.v < l.hi AND i.ts <= l.ts",
-        "i.v < l.hi AND i.v >= l.lo",
-        "l.lo <= i.v AND l.hi > i.v",
     ] {
         let sql = format!(
             "SELECT l.id, r.ts FROM (VALUES (1, 10, 3, 1), (2, 10, 5, 2)) l(id, ts, hi, lo)

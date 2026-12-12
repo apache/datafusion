@@ -126,4 +126,5 @@ the right table.
   [scalar subqueries](subqueries.md#scalar-subqueries).
 - Queries outside the pass's supported forms may use the existing optimizer or
   receive a planning error. `EXPLAIN` shows the resulting plan after the option
-  is enabled. Plan representations and node names can change.
+  is enabled. `EXPLAIN ANALYZE` runs the same rewrite on the query it measures.
+  Plan representations and node names can change.

@@ -3,5 +3,6 @@ template sql_benchmarks/asof_join/lateral.benchmark.template
 QUERY_NUMBER=13
 REQUEST_ID=value
 UPPER_V=id / 256
+LOWER_V=k - 8
 PREDICATE=i.v < l.upper_v
 KEY_EQUALITY=ON l.k = r.k

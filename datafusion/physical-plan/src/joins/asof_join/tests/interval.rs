@@ -112,7 +112,7 @@ async fn asof_interval_lookahead_defers_key_errors() -> Result<()> {
     )?;
     let col = |name, index| Arc::new(PhysicalColumn::new(name, index));
     for time in [10, 14] {
-        let left = requests(&[(1, time, Some(3), Some(5))])?;
+        let left = requests(&[(1, 8, Some(1), Some(2)), (1, time, Some(3), Some(5))])?;
         let key = Arc::new(CastExpr::new(col("key", 0), DataType::Int64, None));
         let join = AsOfJoinExec::try_new(
             TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?,
@@ -127,7 +127,10 @@ async fn asof_interval_lookahead_defers_key_errors() -> Result<()> {
         ]))?;
         let result = collect(Arc::new(join), Arc::new(TaskContext::default())).await;
         if time == 10 {
-            assert_eq!(result?[0].column(0).as_primitive::<Int64Type>().value(0), 3);
+            let batches = result?;
+            let values = batches[0].column(0).as_primitive::<Int64Type>();
+            assert!(values.is_null(0));
+            assert_eq!(values.value(1), 3);
         } else {
             assert!(result.unwrap_err().to_string().contains("invalid"));
         }
@@ -221,8 +224,82 @@ async fn asof_intervals_match_a_scan_in_both_directions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn asof_interval_changes_strictness_after_right_eof() -> Result<()> {
+    let left = requests(&[
+        (1, 10, None, Some(5)),
+        (1, 11, Some(3), Some(3)),
+        (1, 12, Some(3), Some(3)),
+        (1, 13, Some(3), Some(4)),
+    ])?;
+    let batches = (0..left.num_rows()).map(|i| left.slice(i, 1)).collect();
+    let right = ordered_input(&[
+        (Some(1), Some(6), Some(3)),
+        (Some(1), Some(7), Some(2)),
+        (Some(1), Some(8), Some(1)),
+        (Some(1), Some(9), None),
+    ])?;
+    let col = |name, index| Arc::new(PhysicalColumn::new(name, index));
+    let join = AsOfJoinExec::try_new(
+        TestMemoryExec::try_new_exec(&[batches], left.schema(), None)?,
+        right,
+        vec![(col("key", 0), col("key", 0))],
+        AsOfMatchExpr::new(col("ts", 1), Operator::GtEq, col("ts", 1)),
+        Some(vec![5]),
+    )?
+    .with_bounds(Arc::from([
+        AsOfMatchExpr::new(col("lo", 2), Operator::LtEq, col("v", 2)),
+        AsOfMatchExpr::new(col("lo", 2), Operator::GtEq, col("v", 2)),
+        AsOfMatchExpr::new(col("hi", 3), Operator::Gt, col("v", 2)),
+    ]))?;
+    let batches = collect(Arc::new(join), Arc::new(TaskContext::default())).await?;
+    assert_eq!(
+        batches[0].column(0).as_primitive::<Int64Type>(),
+        &Int64Array::from(vec![None, None, None, Some(6)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_interval_skips_an_index_for_a_short_prefix() -> Result<()> {
+    let probes = requests(&[
+        (1, 0, Some(1), Some(2)),
+        (1, 0, Some(0), Some(1)),
+        (1, 1, Some(1), Some(2)),
+        (1, 1, Some(0), Some(1)),
+    ])?;
+    let right = ordered_input(
+        &(0..1024)
+            .map(|i| (Some(1), Some(i), Some(i)))
+            .collect::<Vec<_>>(),
+    )?;
+    let join = interval_join(
+        TestMemoryExec::try_new_exec(&[vec![probes.clone()]], probes.schema(), None)?,
+        right,
+        [Operator::GtEq, Operator::LtEq, Operator::Gt],
+    )?;
+    let batches =
+        collect(Arc::clone(&join) as _, Arc::new(TaskContext::default())).await?;
+    assert_eq!(
+        batches[0].column(1).as_primitive::<Int64Type>(),
+        &Int64Array::from(vec![None, Some(0), Some(1), Some(0)])
+    );
+    let metrics = join.metrics().unwrap();
+    assert_eq!(
+        metrics
+            .sum_by_name("interval_sort_mem_used")
+            .unwrap()
+            .as_usize(),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn asof_interval_reservations_follow_the_group() -> Result<()> {
-    let probes = requests(&[(1, 128, Some(0), Some(10)), (2, 128, Some(0), Some(10))])?;
+    let mut rows = vec![(1, 128, Some(0), Some(10)), (1, 129, Some(0), Some(10))];
+    rows.extend((30..38).map(|i| (1, 100 + i, Some(i), Some(i + 10))));
+    rows.push((2, 138, Some(0), Some(10)));
+    let probes = requests(&rows)?;
     let left =
         TestMemoryExec::try_new_exec(&[vec![probes.clone()]], probes.schema(), None)?;
     let right = ordered_input(
@@ -249,6 +326,21 @@ async fn asof_interval_reservations_follow_the_group() -> Result<()> {
     let peak = |name| metrics.sum_by_name(name).unwrap().as_usize();
     let build = peak("build_mem_used");
     let cursor = RecordBatchMemoryCounter::new().count_batch(&probes);
+    assert_eq!(peak("candidate_mem_used"), 0);
+    assert_eq!(peak("interval_sort_mem_used"), 0);
+    let repeated = stream.try_next().await?.unwrap();
+    assert_eq!(repeated.column(1).as_primitive::<Int64Type>().value(0), 9);
+    assert_eq!(peak("candidate_mem_used"), 0);
+    // Seven scans of 128 rows cost 128 * log2(128). The eighth change
+    // should build the index, even though the right cursor is at EOF.
+    for expected in 39..=46 {
+        assert_eq!(peak("candidate_mem_used"), 0);
+        let changed = stream.try_next().await?.unwrap();
+        assert_eq!(
+            changed.column(1).as_primitive::<Int64Type>().value(0),
+            expected
+        );
+    }
     let scratch = peak("interval_sort_mem_used");
     let index = peak("candidate_mem_used");
     assert_eq!(peak("cursor_mem_used"), cursor);
@@ -265,9 +357,16 @@ async fn asof_interval_reservations_follow_the_group() -> Result<()> {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_limit(build + cursor + budget, 1.0)
             .build_arc()?;
-        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_runtime(runtime)
+                .with_session_config(SessionConfig::new().with_batch_size(1)),
+        );
         let plan = join()?;
         let mut stream = plan.execute(0, Arc::clone(&context))?;
+        for _ in 0..9 {
+            assert!(stream.try_next().await?.is_some());
+        }
         let err = stream.try_next().await.unwrap_err();
         assert!(err.to_string().contains("AsOfJoinCandidates"), "{err}");
         let retained = plan
@@ -280,6 +379,52 @@ async fn asof_interval_reservations_follow_the_group() -> Result<()> {
         drop((plan, stream));
         assert_eq!(context.memory_pool().reserved(), 0);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_interval_releases_the_saved_request() -> Result<()> {
+    let batches = vec![
+        requests(&[(1, 20, Some(1), Some(3)), (1, 21, Some(2), Some(4))])?,
+        requests(&[(1, 22, Some(2), Some(4))])?,
+        requests(&[(1, 23, Some(1), Some(3))])?,
+        requests(&[(2, 24, Some(1), Some(3))])?,
+    ];
+    let mut counter = RecordBatchMemoryCounter::new();
+    let a = counter.count_batch(&batches[0]);
+    let b = counter.count_batch(&batches[1]);
+    let c = counter.count_batch(&batches[2]);
+    let d = counter.count_batch(&batches[3]);
+    let schema = batches[0].schema();
+    let right = ordered_input(
+        &(0..16)
+            .map(|i| (Some(1), Some(i), Some(i)))
+            .collect::<Vec<_>>(),
+    )?;
+    let join = interval_join(
+        TestMemoryExec::try_new_exec(&[batches], schema, None)?,
+        right,
+        [Operator::GtEq, Operator::LtEq, Operator::Gt],
+    )?;
+    let ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(1)),
+    );
+    let mut stream = join.execute(0, Arc::clone(&ctx))?;
+    // The third request repeats the interval from the first batch. Changing
+    // the interval or moving to the next group releases the saved batch.
+    for retained in [a, a, a + b, c, d] {
+        assert!(stream.try_next().await?.is_some());
+        let build = join
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .unwrap()
+            .as_usize();
+        assert_eq!(ctx.memory_pool().reserved(), build + retained);
+    }
+    drop((stream, join));
+    assert_eq!(ctx.memory_pool().reserved(), 0);
     Ok(())
 }
 
