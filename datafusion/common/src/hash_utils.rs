@@ -368,6 +368,11 @@ fn hash_prim_with_nulls<N, S, const REHASH: bool>(
     let (hash_chunks, hash_tail) = hashes.as_chunks_mut::<64>();
     let rows = value_chunks.iter().zip(hash_chunks.iter_mut());
     for ((values, hashes), valid) in rows.zip(chunks.iter()) {
+        // Skipped before the count, which is a multi-instruction sequence on
+        // targets without POPCNT, such as the default x86-64
+        if valid == 0 {
+            continue;
+        }
         if valid.count_ones() < MIN_VALID_FOR_DENSE {
             hash_prim_valid::<_, _, REHASH>(values, hashes, valid, state);
             continue;
@@ -3107,7 +3112,7 @@ mod tests {
     #[cfg(not(feature = "force_hash_collisions"))]
     fn hash_array_primitive_with_nulls() {
         for len in [1, 63, 64, 65, 127, 128, 129, 200] {
-            let patterns: [&dyn Fn(usize) -> bool; 5] = [
+            let patterns: [&dyn Fn(usize) -> bool; 6] = [
                 // One null
                 &|i| i != len / 2,
                 // Exactly `MIN_VALID_FOR_DENSE` valid rows in every 64 rows, the
@@ -3116,6 +3121,9 @@ mod tests {
                 &|i| i % 3 != 0,
                 // A run of nulls longer than one 64-row chunk
                 &|i| !(1..70).contains(&i),
+                // Whole 64-row chunks that are all null, between chunks that
+                // are all valid
+                &|i| i % 128 >= 64,
                 &|_| false,
             ];
             for valid in patterns {
