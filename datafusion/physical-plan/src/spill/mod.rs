@@ -325,11 +325,16 @@ impl SpillReaderStream {
         schema: SchemaRef,
         spill_file: Arc<dyn SpillFile>,
         max_record_batch_memory: Option<usize>,
+        spill_read_validation: bool,
     ) -> Result<Self> {
         let byte_stream = spill_file.read_stream()?;
-        // DataFusion controls what it writes so it can trust its own IPC output,
-        // matching the behavior of the previous StreamReader-based implementation.
-        let decoder = unsafe { StreamDecoder::new().with_skip_validation(true) };
+        let decoder = if spill_read_validation {
+            StreamDecoder::new()
+        } else {
+            // SAFETY: This mode assumes the spill backend returns the same
+            // valid IPC bytes that DataFusion wrote.
+            unsafe { StreamDecoder::new().with_skip_validation(true) }
+        };
         Ok(Self {
             schema,
             decoder,
@@ -1505,6 +1510,33 @@ mod tests {
         let batches = collect(stream).await?;
         assert_eq!(batches.len(), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_validated_spill_round_trip() -> Result<()> {
+        let batch = build_table_i32(
+            ("a", &vec![1, 2, 3]),
+            ("b", &vec![4, 5, 6]),
+            ("c", &vec![7, 8, 9]),
+        );
+        let manager = SpillManager::new(
+            Arc::new(RuntimeEnv::default()),
+            SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            batch.schema(),
+        )
+        .with_spill_read_validation(true);
+        let spill = manager
+            .spill_record_batch_and_finish(
+                std::slice::from_ref(&batch),
+                "validated read",
+            )?
+            .unwrap();
+
+        let buffered = manager.read_spill_as_stream(Arc::clone(&spill), None)?;
+        let unbuffered = manager.read_spill_as_stream_unbuffered(spill, None)?;
+        assert_eq!(collect(buffered).await?, vec![batch.clone()]);
+        assert_eq!(collect(unbuffered).await?, vec![batch]);
         Ok(())
     }
 

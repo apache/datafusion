@@ -379,7 +379,8 @@ async fn buffer_body(
         SpillMetrics::new(&metrics, 0),
         body.schema(),
     )
-    .with_compression_type(context.session_config().spill_compression());
+    .with_compression_type(context.session_config().spill_compression())
+    .with_spill_read_validation(context.session_config().spill_read_validation());
     let buffered_rows = MetricBuilder::new(&metrics).global_counter("buffered_rows");
 
     let mut join_set = JoinSet::new();
