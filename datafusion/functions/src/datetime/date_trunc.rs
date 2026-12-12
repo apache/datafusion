@@ -1113,6 +1113,13 @@ const DAYS_EPOCH_SHIFT: i64 = 719_468;
 /// Days in a 400 year era of the proleptic Gregorian calendar.
 const DAYS_PER_ERA: i64 = 146_097;
 
+/// Eras (400,000 years) added to the day and year counts divided below, and
+/// taken off the quotients, so that the counts are positive for every date
+/// chrono can represent (years -262,143 to 262,142). Euclidean division gives
+/// the same result either way, but a count the compiler knows is positive
+/// divides without a sign correction.
+const ERA_OFFSET: i64 = 1_000;
+
 /// Splits a day count relative to the Unix epoch into a proleptic Gregorian
 /// year, month (1-12) and day of month (1-31).
 ///
@@ -1120,8 +1127,8 @@ const DAYS_PER_ERA: i64 = 146_097;
 /// derivation of the constants and the March-based year used below:
 /// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + DAYS_EPOCH_SHIFT;
-    let era = z.div_euclid(DAYS_PER_ERA);
+    let z = days + DAYS_EPOCH_SHIFT + ERA_OFFSET * DAYS_PER_ERA;
+    let era = z.div_euclid(DAYS_PER_ERA) - ERA_OFFSET;
     let day_of_era = z.rem_euclid(DAYS_PER_ERA);
     let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524
         - day_of_era / 146_096)
@@ -1147,8 +1154,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// derivation of the constants and the March-based year used below:
 /// <https://howardhinnant.github.io/date_algorithms.html#days_from_civil>
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
+    let year = year - i64::from(month <= 2) + ERA_OFFSET * 400;
+    let era = year.div_euclid(400) - ERA_OFFSET;
     let year_of_era = year.rem_euclid(400);
     let month_index = if month > 2 { month - 3 } else { month + 9 };
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
@@ -1203,6 +1210,10 @@ fn _date_trunc_coarse_without_tz<T: ArrowTimestampType>(
     let truncate_to = |unit: i64| value.checked_sub(value.rem_euclid(unit));
     let days = || value.div_euclid(per_day);
     let from_days = |days: i64| days.checked_mul(per_day);
+    // The callers pass only timestamps chrono can represent. Checking again
+    // here tells the compiler the range of the calendar arithmetic, which
+    // then divides without sign corrections (see `ERA_OFFSET`).
+    let calendar_days = || chrono_can_represent::<T>(value).then(days);
 
     match granularity {
         // Sub-second granularities are applied by the caller.
@@ -1219,16 +1230,16 @@ fn _date_trunc_coarse_without_tz<T: ArrowTimestampType>(
                 .filter(|&value| chrono_can_represent::<T>(value))
         }
         DatePart::Month => {
-            let days = days();
+            let days = calendar_days()?;
             let (_, _, day_of_month) = civil_from_days(days);
             from_days(days - (day_of_month - 1))
         }
         DatePart::Quarter => {
-            let (year, month, _) = civil_from_days(days());
+            let (year, month, _) = civil_from_days(calendar_days()?);
             from_days(days_from_civil(year, 1 + 3 * ((month - 1) / 3), 1))
         }
         DatePart::Year => {
-            let (year, _, _) = civil_from_days(days());
+            let (year, _, _) = civil_from_days(calendar_days()?);
             from_days(days_from_civil(year, 1, 1))
         }
         _ => unreachable!("unsupported date_trunc granularity"),
@@ -1362,7 +1373,6 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
     tz: Tz,
     spans: &UtcOffsetSpans,
 ) -> Result<PrimitiveArray<T>> {
-    let per_second = const { units_per_second(T::UNIT) };
     // Sorted input stays in one span for long runs, so look it up only on a
     // change. The initial span contains no instant.
     let span = Cell::new(UtcOffsetSpan {
@@ -1372,6 +1382,11 @@ fn date_trunc_coarse_with_spans<T: ArrowTimestampType>(
     });
     let last_chrono_result = Cell::new(None::<(i32, i64, i64)>);
     array.try_unary(|value| {
+        // Bound here rather than outside: the closure is not inlined into the
+        // loop, so a captured `per_second` is read from memory, and dividing
+        // by it takes a hardware division and a branch on the remainder's
+        // sign.
+        let per_second = const { units_per_second(T::UNIT) };
         // Where chrono cannot represent the input, its local time or the
         // result, the chrono path reports the error.
         if !chrono_can_represent::<T>(value) {
