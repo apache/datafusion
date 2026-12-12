@@ -14,6 +14,7 @@ aggregate.slt
 aggregate_memory_spill.slt
 aggregates_topk.slt
 alias.slt
+approx_top_k.slt
 array/array_all.slt
 array/array_any_match.slt
 array/array_append.slt
