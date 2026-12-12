@@ -475,13 +475,9 @@ mod tests {
     use crate::test::*;
     use crate::{Optimizer, OptimizerContext};
     use arrow::datatypes::{DataType, Field, Schema};
-    use chrono::{DateTime, Utc};
-    use datafusion_common::alias::AliasGenerator;
-    use datafusion_common::config::ConfigOptions;
     use datafusion_expr::ExprFunctionExt;
     use datafusion_expr::expr::GroupingSet;
     use datafusion_expr::function::AccumulatorArgs;
-    use datafusion_expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
     use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
     use datafusion_expr::{
         lit,
@@ -599,46 +595,14 @@ mod tests {
         table_scan(Some("test"), &schema, None)?.build()
     }
 
-    /// An [`OptimizerConfig`] that resolves functions the way a session does.
-    /// The rule needs `count` and `sum` from the registry to rewrite a
-    /// non-distinct `count`.
-    #[derive(Debug)]
-    struct RegistryOptimizerContext {
-        inner: OptimizerContext,
-        registry: MemoryFunctionRegistry,
-    }
-
-    impl RegistryOptimizerContext {
-        fn new() -> Self {
-            let mut registry = MemoryFunctionRegistry::new();
-            registry.register_udaf(count_udaf()).unwrap();
-            registry.register_udaf(sum_udaf()).unwrap();
-            // Keep logical-plan snapshots independent of the available CPUs.
-            let mut options = OptimizerContext::new().options();
-            Arc::make_mut(&mut options).execution.target_partitions = 4;
-            Self {
-                inner: OptimizerContext::new_with_config_options(options),
-                registry,
-            }
-        }
-    }
-
-    impl OptimizerConfig for RegistryOptimizerContext {
-        fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
-            self.inner.query_execution_start_time()
-        }
-
-        fn alias_generator(&self) -> &Arc<AliasGenerator> {
-            self.inner.alias_generator()
-        }
-
-        fn options(&self) -> Arc<ConfigOptions> {
-            self.inner.options()
-        }
-
-        fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
-            Some(&self.registry)
-        }
+    /// A context that resolves functions the way a session does. The rule
+    /// needs `count` and `sum` from the registry to rewrite a non-distinct
+    /// `count`.
+    fn registry_context() -> RegistryOptimizerContext {
+        let mut options = (*OptimizerContext::new().options()).clone();
+        // Keep logical-plan snapshots independent of the available CPUs.
+        options.execution.target_partitions = 4;
+        RegistryOptimizerContext::new(options, [count_udaf(), sum_udaf()])
     }
 
     macro_rules! assert_optimized_plan_equal {
@@ -650,7 +614,7 @@ mod tests {
                 Arc::new(SingleDistinctToGroupBy::new());
             let optimizer = Optimizer::with_rules(vec![rule]);
             let optimized_plan = optimizer
-                .optimize($plan, &RegistryOptimizerContext::new(), |_, _| {})
+                .optimize($plan, &registry_context(), |_, _| {})
                 .expect("failed to optimize plan");
             insta::assert_snapshot!(optimized_plan.display_indent_schema(), @ $expected);
 
@@ -1368,7 +1332,7 @@ mod tests {
             Arc::new(SingleDistinctToGroupBy::new());
         let optimizer = Optimizer::with_rules(vec![rule]);
         let optimized_plan = optimizer
-            .optimize(plan.clone(), &RegistryOptimizerContext::new(), |_, _| {})
+            .optimize(plan.clone(), &registry_context(), |_, _| {})
             .expect("failed to optimize plan");
 
         assert_eq!(plan.schema().as_ref(), optimized_plan.schema().as_ref());

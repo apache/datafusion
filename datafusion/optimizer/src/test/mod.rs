@@ -4,15 +4,63 @@
 
 use crate::analyzer::{Analyzer, AnalyzerRule};
 use crate::optimizer::Optimizer;
-use crate::{OptimizerContext, OptimizerRule};
+use crate::{OptimizerConfig, OptimizerContext, OptimizerRule};
 use arrow::datatypes::{DataType, Field, Schema};
+use chrono::{DateTime, Utc};
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, assert_contains};
-use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, logical_plan::table_scan};
+use datafusion_expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
+use datafusion_expr::{
+    AggregateUDF, LogicalPlan, LogicalPlanBuilder, logical_plan::table_scan,
+};
 use std::sync::Arc;
 
 pub mod udfs;
 pub mod user_defined;
+
+/// An [`OptimizerConfig`] with a function registry, for rules that look up
+/// functions such as `max`. [`OptimizerContext`] provides no registry.
+#[derive(Debug)]
+pub struct RegistryOptimizerContext {
+    inner: OptimizerContext,
+    registry: MemoryFunctionRegistry,
+}
+
+impl RegistryOptimizerContext {
+    /// A context with `options` whose registry holds exactly `udafs`.
+    pub fn new(
+        options: ConfigOptions,
+        udafs: impl IntoIterator<Item = Arc<AggregateUDF>>,
+    ) -> Self {
+        let mut registry = MemoryFunctionRegistry::new();
+        for udaf in udafs {
+            registry.register_udaf(udaf).unwrap();
+        }
+        Self {
+            inner: OptimizerContext::new_with_config_options(Arc::new(options)),
+            registry,
+        }
+    }
+}
+
+impl OptimizerConfig for RegistryOptimizerContext {
+    fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
+        self.inner.query_execution_start_time()
+    }
+
+    fn alias_generator(&self) -> &Arc<AliasGenerator> {
+        self.inner.alias_generator()
+    }
+
+    fn options(&self) -> Arc<ConfigOptions> {
+        self.inner.options()
+    }
+
+    fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
+        Some(&self.registry)
+    }
+}
 
 pub fn test_table_scan_fields() -> Vec<Field> {
     vec![

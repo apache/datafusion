@@ -295,101 +295,22 @@ fn unalias(mut expr: &Expr) -> &Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OptimizerContext;
     use crate::test::*;
 
-    use std::collections::HashSet;
-
-    use chrono::{DateTime, Utc};
-    use datafusion_common::DataFusionError;
-    use datafusion_common::alias::AliasGenerator;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::WindowFunctionDefinition;
     use datafusion_expr::col;
     use datafusion_expr::expr::WindowFunction;
-    use datafusion_expr::planner::ExprPlanner;
-    use datafusion_expr::registry::FunctionRegistry;
-    use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
 
-    /// A minimal [`FunctionRegistry`] that only knows `first_value` (all the
-    /// rewrite needs). `OptimizerContext` provides no registry on its own.
-    struct TestRegistry;
-
-    impl FunctionRegistry for TestRegistry {
-        fn udfs(&self) -> HashSet<String> {
-            HashSet::new()
-        }
-        fn higher_order_function_names(&self) -> HashSet<String> {
-            HashSet::new()
-        }
-        fn udafs(&self) -> HashSet<String> {
-            HashSet::new()
-        }
-        fn udwfs(&self) -> HashSet<String> {
-            HashSet::new()
-        }
-        fn udf(&self, name: &str) -> Result<Arc<ScalarUDF>> {
-            Err(DataFusionError::Plan(format!("udf {name} not found")))
-        }
-        fn higher_order_function(&self, name: &str) -> Result<Arc<HigherOrderUDF>> {
-            Err(DataFusionError::Plan(format!(
-                "higher order fn {name} not found"
-            )))
-        }
-        fn udaf(&self, name: &str) -> Result<Arc<AggregateUDF>> {
-            match name {
-                "first_value" => {
-                    Ok(datafusion_functions_aggregate::first_last::first_value_udaf())
-                }
-                _ => Err(DataFusionError::Plan(format!("udaf {name} not found"))),
-            }
-        }
-        fn udwf(&self, name: &str) -> Result<Arc<WindowUDF>> {
-            Err(DataFusionError::Plan(format!("udwf {name} not found")))
-        }
-        fn expr_planners(&self) -> Vec<Arc<dyn ExprPlanner>> {
-            vec![]
-        }
-    }
-
-    /// Wraps [`OptimizerContext`] to supply the [`TestRegistry`] and to toggle
-    /// the `enable_row_number_to_aggregate` gate.
-    struct TestConfig {
-        inner: OptimizerContext,
-        registry: TestRegistry,
-        options: Arc<ConfigOptions>,
-    }
-
-    impl TestConfig {
-        /// Config with the rewrite gate enabled (what most tests exercise).
-        fn new() -> Self {
-            Self::with_gate(true)
-        }
-
-        fn with_gate(enable: bool) -> Self {
-            let mut options = ConfigOptions::default();
-            options.optimizer.enable_row_number_to_aggregate = enable;
-            Self {
-                inner: OptimizerContext::new(),
-                registry: TestRegistry,
-                options: Arc::new(options),
-            }
-        }
-    }
-
-    impl OptimizerConfig for TestConfig {
-        fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
-            self.inner.query_execution_start_time()
-        }
-        fn alias_generator(&self) -> &Arc<AliasGenerator> {
-            self.inner.alias_generator()
-        }
-        fn options(&self) -> Arc<ConfigOptions> {
-            Arc::clone(&self.options)
-        }
-        fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
-            Some(&self.registry)
-        }
+    /// `first_value` in the registry (all the rewrite needs), and the
+    /// `enable_row_number_to_aggregate` gate set to `enable`.
+    fn test_config(enable: bool) -> RegistryOptimizerContext {
+        let mut options = ConfigOptions::default();
+        options.optimizer.enable_row_number_to_aggregate = enable;
+        RegistryOptimizerContext::new(
+            options,
+            [datafusion_functions_aggregate::first_last::first_value_udaf()],
+        )
     }
 
     /// Build a `row_number()` window expr with the given PARTITION BY / ORDER BY.
@@ -452,7 +373,7 @@ mod tests {
     }
 
     fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        ReplaceFilterTop1::new().rewrite(plan, &TestConfig::new())
+        ReplaceFilterTop1::new().rewrite(plan, &test_config(true))
     }
 
     // ---------- rewrite fires ----------
@@ -627,8 +548,7 @@ Projection: test.c, test.a, test.b, UInt64(1) AS rn
         // Same "top-1" shape that fires above, but with the config gate off
         // (the default) the rule must be a no-op.
         let plan = top1_plan(vec![col("a")], |rn| rn.eq(lit(1u64)))?;
-        let optimized =
-            ReplaceFilterTop1::new().rewrite(plan, &TestConfig::with_gate(false))?;
+        let optimized = ReplaceFilterTop1::new().rewrite(plan, &test_config(false))?;
         assert!(!optimized.transformed);
         Ok(())
     }

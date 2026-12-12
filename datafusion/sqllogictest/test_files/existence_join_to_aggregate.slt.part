@@ -1,0 +1,527 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Queries for existence_join_to_aggregate.slt, which includes this file once
+# with the rule off and once with it on. Both runs must return the same rows.
+
+# case 00: semi <
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+
+# case 01: semi <= at an equal value
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a <= r.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+5 1
+
+# case 02: semi >, decided by min
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a > r.b) ORDER BY a, p;
+----
+5 1
+7 2
+
+# case 03: semi >= at an equal value
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a >= r.b) ORDER BY a, p;
+----
+3 0
+3 0
+5 1
+7 2
+
+# case 04: semi with the inner column on the left
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.b > l.a) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+
+# case 05: anti <: NULL keys are kept
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+5 1
+7 2
+NULL 0
+
+# case 06: anti >=
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.a >= r.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+NULL 0
+
+# case 07: semi against an empty table
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r_empty WHERE l.a < r_empty.b) ORDER BY a, p;
+----
+
+# case 08: anti against an empty table keeps every row
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r_empty WHERE l.a < r_empty.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+5 1
+7 2
+NULL 0
+
+# case 09: semi against all-NULL keys
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r_null WHERE l.a < r_null.b) ORDER BY a, p;
+----
+
+# case 10: anti against all-NULL keys keeps every row
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r_null WHERE l.a < r_null.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+5 1
+7 2
+NULL 0
+
+# case 11: mark under OR
+query II
+SELECT a, p FROM l WHERE l.p = 2 OR EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+1 0
+1 NULL
+3 0
+3 0
+7 2
+
+# case 12: NOT EXISTS under OR
+query II
+SELECT a, p FROM l WHERE l.p = 2 OR NOT EXISTS (SELECT 1 FROM r WHERE l.a < r.b) ORDER BY a, p;
+----
+5 1
+7 2
+NULL 0
+
+# case 13: mark in the SELECT list is never NULL
+query IIB
+SELECT a, p, EXISTS (SELECT 1 FROM r WHERE l.a < r.b) AS e FROM l ORDER BY a, p, e;
+----
+1 0 true
+1 NULL true
+3 0 true
+3 0 true
+5 1 false
+7 2 false
+NULL 0 false
+
+# case 14: mark in the SELECT list against an empty table
+query IIB
+SELECT a, p, EXISTS (SELECT 1 FROM r_empty WHERE l.a < r_empty.b) AS e FROM l ORDER BY a, p, e;
+----
+1 0 false
+1 NULL false
+3 0 false
+3 0 false
+5 1 false
+7 2 false
+NULL 0 false
+
+# case 15: left-only conjunct, semi
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b) ORDER BY a, p;
+----
+1 0
+3 0
+3 0
+
+# case 16: left-only conjunct, anti: rows failing it, or NULL in it, are kept
+query II
+SELECT a, p FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b) ORDER BY a, p;
+----
+1 NULL
+5 1
+7 2
+NULL 0
+
+# case 17: left-only conjunct, mark
+query IIB
+SELECT a, p, EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b) AS e FROM l ORDER BY a, p, e;
+----
+1 0 true
+1 NULL false
+3 0 true
+3 0 true
+5 1 false
+7 2 false
+NULL 0 false
+
+# case 18: right-only conjunct in an explicit semi join filters the aggregate input
+query II
+SELECT a, p FROM l LEFT SEMI JOIN r ON l.a < r.b AND r.c > 0 ORDER BY a, p;
+----
+1 0
+1 NULL
+
+# case 19: right-only conjunct in an explicit anti join
+query II
+SELECT a, p FROM l LEFT ANTI JOIN r ON l.a < r.b AND r.c > 0 ORDER BY a, p;
+----
+3 0
+3 0
+5 1
+7 2
+NULL 0
+
+# case 20: self join
+query I
+SELECT a FROM l l1 WHERE EXISTS (SELECT 1 FROM l l2 WHERE l1.a < l2.a) ORDER BY a;
+----
+1
+1
+3
+3
+5
+
+# case 21: float: -0.0 equals 0.0
+query R
+SELECT x FROM f WHERE EXISTS (SELECT 1 FROM f_zero WHERE f.x > f_zero.y) ORDER BY x;
+----
+1
+Infinity
+NaN
+
+# case 22: float: -0.0 equals 0.0, >=
+query R
+SELECT x FROM f WHERE EXISTS (SELECT 1 FROM f_zero WHERE f.x >= f_zero.y) ORDER BY x;
+----
+0
+0
+1
+Infinity
+NaN
+
+# case 23: float: NaN is the largest value
+query R
+SELECT x FROM f WHERE EXISTS (SELECT 1 FROM f_nan WHERE f.x < f_nan.y) ORDER BY x;
+----
+-Infinity
+-1
+0
+0
+1
+Infinity
+
+# case 24: float: NaN, anti
+query R
+SELECT x FROM f WHERE NOT EXISTS (SELECT 1 FROM f_nan WHERE f.x >= f_nan.y) ORDER BY x;
+----
+-Infinity
+-1
+0
+0
+NULL
+
+# case 25: not rewritten: list keys with a NULL element
+query I
+SELECT count(*) FROM ll WHERE EXISTS (SELECT 1 FROM lr WHERE ll.a < lr.b);
+----
+1
+
+# case 26: not rewritten: list keys with a NULL element, anti
+query I
+SELECT count(*) FROM ll WHERE NOT EXISTS (SELECT 1 FROM lr WHERE ll.a < lr.b);
+----
+0
+
+# case 27: not rewritten: struct keys with a NULL field
+query I
+SELECT count(*) FROM sl WHERE EXISTS (SELECT 1 FROM sr WHERE sl.a < sr.b);
+----
+1
+
+# case 28: not rewritten: struct keys with a NULL field, anti
+query I
+SELECT count(*) FROM sl WHERE NOT EXISTS (SELECT 1 FROM sr WHERE sl.a < sr.b);
+----
+0
+
+# case 29: not rewritten: two comparisons under AND
+query II
+SELECT a, p FROM l WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b AND l.p < r.c) ORDER BY a, p;
+----
+1 0
+
+# case 30: not rewritten: run-end encoded keys, which have no min/max accumulator
+query ?
+SELECT v FROM ree_l WHERE EXISTS (SELECT 1 FROM ree_r WHERE ree_l.v < ree_r.v) ORDER BY v;
+----
+1
+1
+
+# case 31: not rewritten: run-end encoded keys, anti
+query ?
+SELECT v FROM ree_l WHERE NOT EXISTS (SELECT 1 FROM ree_r WHERE ree_l.v > ree_r.v) ORDER BY v;
+----
+1
+1
+
+# case 32: not rewritten: an inner side that fails on a row the join never reads
+query I
+SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE l_one.a < 10 / r_bad.b);
+----
+1
+
+# case 33: not rewritten: a narrowing cast that fails on a row the join never reads
+query I
+SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE l_one.a < CAST(r_bad.w AS INT));
+----
+1
+
+# case 34: not rewritten: a predicate on r alone in the ON clause that fails
+query I
+SELECT count(*) FROM l_one LEFT SEMI JOIN r_bad ON l_one.a < r_bad.c AND 10 / r_bad.b > 0;
+----
+1
+
+# case 35: not rewritten: a predicate inside the plan of r that fails
+query I
+SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE 10 / r_bad.b > 0 AND l_one.a < r_bad.c);
+----
+1
+
+# case 36: as case 35 with an empty l, for which the join never reads r
+query I
+SELECT count(*) FROM l_empty WHERE EXISTS (SELECT 1 FROM r_bad WHERE 10 / r_bad.b > 0 AND l_empty.a < r_bad.c);
+----
+0
+
+# case 37: key type utf8, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.utf8 <= kr.utf8);
+----
+2 4
+
+# case 38: key type utf8, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.utf8 > kr.utf8);
+----
+2 1
+
+# case 39: key type large_utf8, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.large_utf8 <= kr.large_utf8);
+----
+2 4
+
+# case 40: key type large_utf8, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.large_utf8 > kr.large_utf8);
+----
+2 1
+
+# case 41: key type utf8_view, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.utf8_view <= kr.utf8_view);
+----
+2 4
+
+# case 42: key type utf8_view, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.utf8_view > kr.utf8_view);
+----
+2 1
+
+# case 43: key type bin, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.bin <= kr.bin);
+----
+2 4
+
+# case 44: key type bin, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.bin > kr.bin);
+----
+2 1
+
+# case 45: key type large_bin, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.large_bin <= kr.large_bin);
+----
+2 4
+
+# case 46: key type large_bin, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.large_bin > kr.large_bin);
+----
+2 1
+
+# case 47: key type bin_view, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.bin_view <= kr.bin_view);
+----
+2 4
+
+# case 48: key type bin_view, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.bin_view > kr.bin_view);
+----
+2 1
+
+# case 49: key type fsb, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.fsb <= kr.fsb);
+----
+2 4
+
+# case 50: key type fsb, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.fsb > kr.fsb);
+----
+2 1
+
+# case 51: key type bool, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.bool <= kr.bool);
+----
+3 9
+
+# case 52: key type bool, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.bool > kr.bool);
+----
+2 1
+
+# case 53: key type dec128, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.dec128 <= kr.dec128);
+----
+2 4
+
+# case 54: key type dec128, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.dec128 > kr.dec128);
+----
+2 1
+
+# case 55: key type dec256, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.dec256 <= kr.dec256);
+----
+2 4
+
+# case 56: key type dec256, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.dec256 > kr.dec256);
+----
+2 1
+
+# case 57: key type date32, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.date32 <= kr.date32);
+----
+2 4
+
+# case 58: key type date32, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.date32 > kr.date32);
+----
+2 1
+
+# case 59: key type date64, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.date64 <= kr.date64);
+----
+2 4
+
+# case 60: key type date64, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.date64 > kr.date64);
+----
+2 1
+
+# case 61: key type ts_tz, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.ts_tz <= kr.ts_tz);
+----
+2 4
+
+# case 62: key type ts_tz, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.ts_tz > kr.ts_tz);
+----
+2 1
+
+# case 63: key type time64, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.time64 <= kr.time64);
+----
+2 4
+
+# case 64: key type time64, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.time64 > kr.time64);
+----
+2 1
+
+# case 65: key type duration, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.duration <= kr.duration);
+----
+2 4
+
+# case 66: key type duration, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.duration > kr.duration);
+----
+2 1
+
+# case 67: key type iv_mdn, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.iv_mdn <= kr.iv_mdn);
+----
+2 4
+
+# case 68: key type iv_mdn, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.iv_mdn > kr.iv_mdn);
+----
+2 1
+
+# case 69: key type iv_ym, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.iv_ym <= kr.iv_ym);
+----
+2 4
+
+# case 70: key type iv_ym, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.iv_ym > kr.iv_ym);
+----
+2 1
+
+# case 71: key type iv_dt, semi <=, decided by max
+query II
+SELECT count(*), sum(i) FROM kl WHERE EXISTS (SELECT 1 FROM kr WHERE kl.iv_dt <= kr.iv_dt);
+----
+2 4
+
+# case 72: key type iv_dt, anti >, decided by min
+query II
+SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.iv_dt > kr.iv_dt);
+----
+2 1

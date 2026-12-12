@@ -1668,6 +1668,18 @@ config_namespace! {
         /// payloads onto the slow per-group accumulator path.
         pub enable_row_number_to_aggregate: bool, default = false
 
+        /// When set to true, the optimizer will rewrite a semi, anti or mark join whose
+        /// filter compares the two inputs with a single range predicate, such as the
+        /// join an `EXISTS (SELECT 1 FROM r WHERE l.a < r.b)` subquery decorrelates to,
+        /// into a filter over the outer input against the `max` (or `min`) of the inner
+        /// input: `l.a < (SELECT max(b) FROM r)`. The inner input is aggregated instead
+        /// of joined, and for a semi join the outer input can prune on the filter.
+        /// Disabled by default because the rewrite can be slower when the outer input
+        /// is small, every row of it matches, and the inner input is large: the join
+        /// stops reading the inner input once every outer row has matched, while the
+        /// aggregate reads all of it.
+        pub enable_existence_join_to_aggregate: bool, default = false
+
         /// When set to true, the optimizer will push TopK (Sort with fetch)
         /// below hash repartition when the partition key is a prefix of the
         /// sort key, reducing data volume before the shuffle.
