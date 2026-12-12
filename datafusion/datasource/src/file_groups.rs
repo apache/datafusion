@@ -359,8 +359,10 @@ impl FileGroupPartitioner {
 ///
 /// Partition column statistics are derived from the individual file partition values:
 /// - `min` / `max` = minimum / maximum partition value across all files in the group.
-///   Only files whose counts prove them empty or all-null are skipped (see #26748);
-///   bounds may stay absent when the counts cannot rule out non-null values.
+///   When merging multiple files, only files whose counts prove them empty or all-null
+///   are skipped (see #26748); bounds may stay absent when the counts cannot rule out
+///   non-null values. A single-file group keeps that file's statistics unchanged, so an
+///   empty file may still carry bounds derived from its partition value.
 /// - `null_count` = the number of rows in files with a null partition value
 ///
 /// This allows query optimizers to prune entire file groups based on partition bounds.
