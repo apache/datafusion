@@ -347,7 +347,9 @@ fn cast_list_view_column<O: arrow::array::OffsetSizeTrait>(
     cast_options: &CastOptions,
 ) -> Result<ArrayRef> {
     let source_list = source_col.as_list_view::<O>();
-    let compacted_values = compact_list_view_values(source_list)?;
+    let compacted_values = compact_list_view_values(source_list, |values, indices| {
+        Ok(take(values, indices, None)?)
+    })?;
     let (offsets, sizes, values) = match compacted_values.as_ref() {
         Some((offsets, sizes, values)) => (offsets, sizes, values),
         None => (
@@ -383,8 +385,18 @@ type CompactedListView<O> = (ScalarBuffer<O>, ScalarBuffer<O>, ArrayRef);
 /// ListView ranges may overlap or appear in any order, so selecting each row
 /// independently could duplicate a large number of child values. Merging the
 /// ranges first preserves sharing while excluding unreachable values.
-fn compact_list_view_values<O: arrow::array::OffsetSizeTrait>(
+/// `select` gathers the child rows from those merged ranges.
+/// Returns `None` when all child values are reachable.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn compact_list_view_values<O: arrow::array::OffsetSizeTrait>(
     list: &GenericListViewArray<O>,
+    select: impl FnOnce(&dyn Array, &UInt64Array) -> Result<ArrayRef>,
 ) -> Result<Option<CompactedListView<O>>> {
     let mut dense_end = 0;
     let mut is_dense = true;
@@ -464,7 +476,7 @@ fn compact_list_view_values<O: arrow::array::OffsetSizeTrait>(
             .iter()
             .flat_map(|&(start, end)| (start..end).map(|index| index as u64)),
     );
-    let values = take(list.values(), &child_indices, None)?;
+    let values = select(list.values().as_ref(), &child_indices)?;
     Ok(Some((offsets.into(), sizes.into(), values)))
 }
 

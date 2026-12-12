@@ -180,14 +180,14 @@ fn try_convert_aggregate_if_better(
                         .map(|e| e.reverse().into())
                         .collect::<Vec<_>>(),
                 ))? {
-                    // Converting to reverse enables more efficient execution
-                    // given the existing ordering (if possible):
-                    aggr_expr
-                        .reverse_expr()
-                        .map(Arc::new)
-                        .unwrap_or(aggr_expr)
-                        .with_beneficial_ordering(true)?
-                        .map(Arc::new)
+                    // Use reversed ordering only if the aggregate supports reversal.
+                    // If the aggregate cannot be reversed, it must sort its input.
+                    match aggr_expr.reverse_expr() {
+                        Some(reversed) => Arc::new(reversed)
+                            .with_beneficial_ordering(true)?
+                            .map(Arc::new),
+                        None => aggr_expr.with_beneficial_ordering(false)?.map(Arc::new),
+                    }
                 } else {
                     // There is no beneficial ordering present -- aggregation
                     // will still work albeit in a less efficient mode.
@@ -195,12 +195,121 @@ fn try_convert_aggregate_if_better(
                 }
                 .ok_or_else(|| {
                     plan_datafusion_err!(
-                    "Expects an aggregate expression that can benefit from input ordering"
-                )
+                        "Expects an aggregate expression that can benefit from input ordering"
+                    )
                 })
             } else {
                 Ok(aggr_expr)
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::compute::SortOptions;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_expr::function::AccumulatorArgs;
+    use datafusion_expr::utils::AggregateOrderSensitivity;
+    use datafusion_expr::{
+        Accumulator, AggregateUDF, AggregateUDFImpl, ReversedUDAF, Signature, Volatility,
+    };
+    use datafusion_physical_expr::PhysicalSortExpr;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::col;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct OrderSensitiveAggregate {
+        signature: Signature,
+        supports_reversal: bool,
+        beneficial_ordering: bool,
+    }
+
+    impl AggregateUDFImpl for OrderSensitiveAggregate {
+        fn name(&self) -> &str {
+            "order_sensitive_aggregate"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+            unimplemented!("optimizer test does not execute the aggregate")
+        }
+
+        fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+            AggregateOrderSensitivity::SoftRequirement
+        }
+
+        fn reverse_expr(&self) -> ReversedUDAF {
+            if self.supports_reversal {
+                ReversedUDAF::Reversed(Arc::new(AggregateUDF::new_from_impl(
+                    self.clone(),
+                )))
+            } else {
+                ReversedUDAF::NotSupported
+            }
+        }
+
+        fn with_beneficial_ordering(
+            self: Arc<Self>,
+            beneficial_ordering: bool,
+        ) -> Result<Option<Arc<dyn AggregateUDFImpl>>> {
+            Ok(Some(Arc::new(Self {
+                beneficial_ordering,
+                ..self.as_ref().clone()
+            })))
+        }
+    }
+
+    #[test]
+    fn reverse_input_is_beneficial_only_when_aggregate_supports_reversal() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let x = col("x", &schema)?;
+        let requested =
+            PhysicalSortExpr::new(Arc::clone(&x), SortOptions::new(false, false));
+        let input_ordering = requested.reverse();
+        let properties = EquivalenceProperties::new_with_orderings(
+            Arc::clone(&schema),
+            [[input_ordering.clone()]],
+        );
+
+        for supports_reversal in [false, true] {
+            let udf = AggregateUDF::new_from_impl(OrderSensitiveAggregate {
+                signature: Signature::exact(vec![DataType::Int32], Volatility::Immutable),
+                supports_reversal,
+                // Start with the opposite flag to verify the optimizer updates it.
+                beneficial_ordering: !supports_reversal,
+            });
+            let expr = AggregateExprBuilder::new(Arc::new(udf), vec![Arc::clone(&x)])
+                .schema(Arc::clone(&schema))
+                .alias("result")
+                .order_by(vec![requested.clone()])
+                .build()?;
+
+            let optimized =
+                try_convert_aggregate_if_better(vec![Arc::new(expr)], &[], &properties)?;
+            let expr = &optimized[0];
+            let udf = expr
+                .fun()
+                .inner()
+                .downcast_ref::<OrderSensitiveAggregate>()
+                .unwrap();
+            assert_eq!(udf.beneficial_ordering, supports_reversal);
+            assert_eq!(expr.is_reversed(), supports_reversal);
+            let expected = if supports_reversal {
+                &input_ordering
+            } else {
+                &requested
+            };
+            assert_eq!(expr.order_bys(), std::slice::from_ref(expected));
+        }
+        Ok(())
+    }
 }
