@@ -1173,3 +1173,40 @@ NULL
 
 statement ok
 DROP TABLE struct_with_map;
+
+# date_trunc in a pushed down filter on a timestamp beyond the nanosecond range
+# https://github.com/apache/datafusion/issues/28045
+statement ok
+COPY (
+  SELECT arrow_cast(253402300799000, 'Timestamp(Millisecond, None)') AS x
+) TO 'test_files/scratch/parquet_filter_pushdown/date_trunc_beyond_nanos/1.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE date_trunc_beyond_nanos STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_filter_pushdown/date_trunc_beyond_nanos/';
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = true;
+
+query P
+SELECT x FROM date_trunc_beyond_nanos
+WHERE date_trunc('day', x) > TIMESTAMP '2262-04-11 23:47:16';
+----
+9999-12-31T23:59:59
+
+query P
+SELECT x FROM date_trunc_beyond_nanos
+WHERE date_trunc('month', x) < TIMESTAMP '2262-04-11 23:47:16';
+----
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+query P
+SELECT x FROM date_trunc_beyond_nanos
+WHERE date_trunc('month', x) > TIMESTAMP '2262-04-11 23:47:16';
+----
+9999-12-31T23:59:59
+
+statement ok
+DROP TABLE date_trunc_beyond_nanos;
