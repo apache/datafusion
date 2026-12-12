@@ -97,6 +97,26 @@ impl JoinHashMapType for PruningJoinHashMap {
         contain_hashes(&self.map, hash_values)
     }
 
+    fn is_chained(&self) -> bool {
+        self.map.len() != self.next.len()
+    }
+
+    // Chain links count pruned rows, which only `get_matched_indices` is told about
+    fn chain_heads(&self, _hash_values: &[u64], _heads: &mut Vec<u64>) {
+        unimplemented!("PruningJoinHashMap chains are walked with get_matched_indices")
+    }
+
+    fn next_in_chains(
+        &self,
+        _rows: &[u32],
+        _per_row: usize,
+        _next: &mut [u64],
+        _input_indices: &mut Vec<u32>,
+        _match_indices: &mut Vec<u64>,
+    ) {
+        unimplemented!("PruningJoinHashMap chains are walked with get_matched_indices")
+    }
+
     fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

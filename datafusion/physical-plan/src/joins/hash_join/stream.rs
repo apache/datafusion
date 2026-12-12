@@ -547,6 +547,135 @@ pub(super) fn lookup_join_hashmap(
     Ok((build_indices, probe_indices, next_offset))
 }
 
+/// Probe rows of a `RightSemi`, `RightAnti` or `RightMark` join, among at most
+/// `batch_size` rows from `start`, that have a build row whose keys match and
+/// that passes `filter`.
+///
+/// A row's chain is walked only up to the first such build row. Each round
+/// checks at most `batch_size` candidates, shared among the rows still
+/// unresolved, and a row's share starts at one and doubles every round, so a
+/// row whose first candidate passes costs one check and a long chain of
+/// rejected candidates takes few rounds.
+///
+/// Returns the matched probe rows in order, the offset of the rows left, and
+/// how many of the probed rows have their hash in the map.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn lookup_first_match(
+    map: &Map,
+    build_batch: &RecordBatch,
+    build_side_values: &[ArrayRef],
+    probe_batch: &RecordBatch,
+    probe_side_values: &[ArrayRef],
+    null_equality: NullEquality,
+    hashes_buffer: &[u64],
+    valid_keys: Option<&NullBuffer>,
+    filter: Option<&JoinFilter>,
+    join_type: JoinType,
+    batch_size: usize,
+    start: usize,
+    probe_indices_buffer: &mut Vec<u32>,
+    build_indices_buffer: &mut Vec<u64>,
+) -> Result<(UInt32Array, Option<ProbeOffset>, usize)> {
+    let num_rows = probe_batch.num_rows();
+    let len = batch_size.max(1).min(num_rows - start);
+    // Probe indices below are relative to `start`
+    let probe_batch = probe_batch.slice(start, len);
+    let probe_side_values: Vec<ArrayRef> = probe_side_values
+        .iter()
+        .map(|values| values.slice(start, len))
+        .collect();
+    // Per row: the next build row of its chain, 1-based, 0 once the chain is
+    // exhausted or the row matched
+    let mut next = Vec::with_capacity(len);
+    match map {
+        Map::HashMap(map) => {
+            map.chain_heads(&hashes_buffer[start..start + len], &mut next)
+        }
+        Map::ArrayMap(map) => map.chain_heads(&probe_side_values[0], &mut next)?,
+    }
+    let mut unresolved: Vec<u32> = (0..len as u32)
+        .filter(|&row| {
+            next[row as usize] != 0
+                && valid_keys.is_none_or(|keys| keys.is_valid(start + row as usize))
+        })
+        .collect();
+    // A chain holds only build rows of one hash, so this counts the key
+    // matches unless two keys share a hash
+    let hash_matched_rows = unresolved.len();
+    let mut matched = vec![false; len];
+    let mut key_comparator = None;
+    let mut share = 1;
+    while !unresolved.is_empty() {
+        let per_row = share.min(batch_size / unresolved.len()).max(1);
+        share = per_row * 2;
+        match map {
+            Map::HashMap(map) => map.next_in_chains(
+                &unresolved,
+                per_row,
+                &mut next,
+                probe_indices_buffer,
+                build_indices_buffer,
+            ),
+            Map::ArrayMap(map) => map.next_in_chains(
+                &unresolved,
+                per_row,
+                &mut next,
+                probe_indices_buffer,
+                build_indices_buffer,
+            ),
+        }
+        let build_candidates = UInt64Array::from(std::mem::take(build_indices_buffer));
+        let probe_candidates = UInt32Array::from(std::mem::take(probe_indices_buffer));
+        // The array map is indexed by key value, so its candidates need no key check
+        let (build_indices, probe_indices) = match map {
+            Map::HashMap(_) => equal_rows_arr_with_normalized_left(
+                &build_candidates,
+                &probe_candidates,
+                build_side_values,
+                &probe_side_values,
+                null_equality,
+                &mut key_comparator,
+            )?,
+            Map::ArrayMap(_) => (build_candidates.clone(), probe_candidates.clone()),
+        };
+        let probe_indices = match filter {
+            Some(filter) => {
+                apply_join_filter_to_indices(
+                    build_batch,
+                    &probe_batch,
+                    build_indices,
+                    probe_indices,
+                    filter,
+                    JoinSide::Left,
+                    None,
+                    join_type,
+                )?
+                .1
+            }
+            None => {
+                drop(build_indices);
+                probe_indices
+            }
+        };
+        for &row in probe_indices.values() {
+            matched[row as usize] = true;
+            next[row as usize] = 0;
+        }
+        // Reuse the candidate buffers once no index array refers to them
+        drop(probe_indices);
+        *build_indices_buffer = build_candidates.into_parts().1.into();
+        *probe_indices_buffer = probe_candidates.into_parts().1.into();
+        unresolved.retain(|&row| next[row as usize] != 0);
+    }
+    let probe_indices = UInt32Array::from_iter_values(
+        (0..len)
+            .filter(|&row| matched[row])
+            .map(|row| (start + row) as u32),
+    );
+    let next_offset = (start + len < num_rows).then_some(AtRow { row: start + len });
+    Ok((probe_indices, next_offset, hash_matched_rows))
+}
+
 /// Counts the number of distinct elements in the input array.
 ///
 /// The input array must be sorted (e.g., `[0, 1, 1, 2, 2, ...]`) and contain no null values.
@@ -909,66 +1038,105 @@ impl HashJoinStream {
         // space once this chunk's output batch is built.
         let mut array_map_buffers = None;
 
-        // get the matched by join keys indices
-        let (left_indices, right_indices, next_offset) = match build_side.left_data.map()
-        {
-            Map::HashMap(map) => lookup_join_hashmap(
-                map.as_ref(),
+        // A probe row of these joins needs one passing build row, so stop at it
+        // when repeated build keys give a row several candidates
+        let first_match = matches!(
+            self.join_type,
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+        ) && match build_side.left_data.map() {
+            Map::HashMap(map) => map.is_chained(),
+            Map::ArrayMap(map) => map.is_chained(),
+        };
+
+        let (left_indices, right_indices, next_offset) = if first_match {
+            let AtRow { row: start } = state.offset else {
+                return internal_err!("first-match lookup cannot resume mid-chain");
+            };
+            let (right_indices, next_offset, hash_matched_rows) = lookup_first_match(
+                build_side.left_data.map(),
+                build_side.left_data.batch(),
                 build_side.left_data.values(),
+                &state.batch,
                 &state.values,
                 self.null_equality,
                 &self.hashes_buffer,
                 state.valid_keys.as_ref(),
+                self.filter.as_ref(),
+                self.join_type,
                 self.batch_size,
-                state.offset,
+                start,
                 &mut self.probe_indices_buffer,
                 &mut self.build_indices_buffer,
-                &mut state.key_comparator,
-            )?,
-            Map::ArrayMap(array_map) => {
-                let next_offset = array_map.get_matched_indices_with_limit_offset(
-                    &state.values,
-                    self.batch_size,
-                    state.offset,
-                    &mut self.probe_indices_buffer,
-                    &mut self.build_indices_buffer,
-                )?;
-                let build_indices: UInt64Array =
-                    std::mem::take(&mut self.build_indices_buffer).into();
-                let probe_indices: UInt32Array =
-                    std::mem::take(&mut self.probe_indices_buffer).into();
-                array_map_buffers = Some((
-                    build_indices.values().clone(),
-                    probe_indices.values().clone(),
-                ));
-                (build_indices, probe_indices, next_offset)
-            }
-        };
-
-        let matched_probe_rows = state.count_new_matched_probe_rows(&right_indices);
-
-        self.join_metrics
-            .probe_hit_rate
-            .add_part(matched_probe_rows);
-
-        self.join_metrics.avg_fanout.add_part(left_indices.len());
-
-        self.join_metrics.avg_fanout.add_total(matched_probe_rows);
-
-        // apply join filter if exists
-        let (left_indices, right_indices) = if let Some(filter) = &self.filter {
-            apply_join_filter_to_indices(
-                build_side.left_data.batch(),
-                &state.batch,
-                left_indices,
-                right_indices,
-                filter,
-                JoinSide::Left,
-                None,
-                self.join_type,
-            )?
+            )?;
+            // A chain is walked only to the first match, so the fanout is unknown
+            self.join_metrics.probe_hit_rate.add_part(hash_matched_rows);
+            // These join types never read the build indices
+            (UInt64Array::new_null(0), right_indices, next_offset)
         } else {
-            (left_indices, right_indices)
+            // get the matched by join keys indices
+            let (left_indices, right_indices, next_offset) =
+                match build_side.left_data.map() {
+                    Map::HashMap(map) => lookup_join_hashmap(
+                        map.as_ref(),
+                        build_side.left_data.values(),
+                        &state.values,
+                        self.null_equality,
+                        &self.hashes_buffer,
+                        state.valid_keys.as_ref(),
+                        self.batch_size,
+                        state.offset,
+                        &mut self.probe_indices_buffer,
+                        &mut self.build_indices_buffer,
+                        &mut state.key_comparator,
+                    )?,
+                    Map::ArrayMap(array_map) => {
+                        let next_offset = array_map
+                            .get_matched_indices_with_limit_offset(
+                                &state.values,
+                                self.batch_size,
+                                state.offset,
+                                &mut self.probe_indices_buffer,
+                                &mut self.build_indices_buffer,
+                            )?;
+                        let build_indices: UInt64Array =
+                            std::mem::take(&mut self.build_indices_buffer).into();
+                        let probe_indices: UInt32Array =
+                            std::mem::take(&mut self.probe_indices_buffer).into();
+                        array_map_buffers = Some((
+                            build_indices.values().clone(),
+                            probe_indices.values().clone(),
+                        ));
+                        (build_indices, probe_indices, next_offset)
+                    }
+                };
+
+            let matched_probe_rows = state.count_new_matched_probe_rows(&right_indices);
+
+            self.join_metrics
+                .probe_hit_rate
+                .add_part(matched_probe_rows);
+
+            self.join_metrics.avg_fanout.add_part(left_indices.len());
+
+            self.join_metrics.avg_fanout.add_total(matched_probe_rows);
+
+            // apply join filter if exists
+            let (left_indices, right_indices) = if let Some(filter) = &self.filter {
+                apply_join_filter_to_indices(
+                    build_side.left_data.batch(),
+                    &state.batch,
+                    left_indices,
+                    right_indices,
+                    filter,
+                    JoinSide::Left,
+                    None,
+                    self.join_type,
+                )?
+            } else {
+                (left_indices, right_indices)
+            };
+
+            (left_indices, right_indices, next_offset)
         };
 
         // mark joined left-side indices as visited, if required by join type
@@ -996,9 +1164,13 @@ impl HashJoinStream {
         // if any rows have been joined -- get last joined probe-side (right) row
         // it's important that index counts as "joined" after hash collisions checks
         // and join filters applied.
-        let last_joined_right_idx = match right_indices.len() {
-            0 => None,
-            n => Some(right_indices.value(n - 1) as usize),
+        let last_joined_right_idx = match next_offset {
+            // The first-match lookup resolves every row before the next offset
+            Some(AtRow { row }) if first_match => row.checked_sub(1),
+            _ => match right_indices.len() {
+                0 => None,
+                n => Some(right_indices.value(n - 1) as usize),
+            },
         };
 
         // Calculate range and perform alignment.

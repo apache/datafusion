@@ -32,11 +32,13 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use datafusion_common::{JoinType, NullEquality};
+use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_execution::TaskContext;
-use datafusion_physical_expr::expressions::col;
+use datafusion_expr::Operator;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, col};
 use datafusion_physical_plan::collect;
-use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode, utils::JoinOn};
+use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter, JoinOn};
+use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::test::TestMemoryExec;
 use tokio::runtime::Runtime;
 
@@ -100,6 +102,41 @@ fn do_hash_join(
     join_type: JoinType,
     rt: &Runtime,
 ) -> usize {
+    do_hash_join_with_filter(left, right, join_type, None, rt)
+}
+
+/// A join filter `left.data <op> right.data`.
+fn data_filter(op: Operator) -> JoinFilter {
+    JoinFilter::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("left_data", 0)),
+            op,
+            Arc::new(Column::new("right_data", 1)),
+        )),
+        vec![
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("left_data", DataType::Int32, false),
+            Field::new("right_data", DataType::Int32, false),
+        ])),
+    )
+}
+
+fn do_hash_join_with_filter(
+    left: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    right: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    join_type: JoinType,
+    filter: Option<JoinFilter>,
+    rt: &Runtime,
+) -> usize {
     let on: JoinOn = vec![(
         col("key", &left.schema()).unwrap(),
         col("key", &right.schema()).unwrap(),
@@ -108,7 +145,7 @@ fn do_hash_join(
         left,
         right,
         on,
-        None,
+        filter,
         &join_type,
         None,
         PartitionMode::CollectLeft,
@@ -274,6 +311,77 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
                     let left = make_exec(&left_batches, &s);
                     let right = make_exec(&right_batches, &s);
                     do_hash_join(left, right, JoinType::RightSemi, &rt)
+                })
+            },
+        );
+    }
+
+    // =========================================================================
+    // RightSemi/RightAnti Join with a join filter
+    // =========================================================================
+
+    // Fanout 10 (100K build rows over 10K keys), every probe row matches 10
+    // build rows by key. `<>` passes on nearly every candidate; `=` passes on
+    // one candidate for 10% of probe rows and rejects all ten for the rest.
+    {
+        let fanout_keys = 10_000;
+        let left_batches = build_batches(build_rows, fanout_keys, 0, &s);
+        let right_batches = build_batches(probe_rows, fanout_keys, 0, &s);
+        for (name, join_type, op) in [
+            (
+                "right_semi_fanout10_filter_ne",
+                JoinType::RightSemi,
+                Operator::NotEq,
+            ),
+            (
+                "right_anti_fanout10_filter_ne",
+                JoinType::RightAnti,
+                Operator::NotEq,
+            ),
+            (
+                "right_semi_fanout10_filter_eq",
+                JoinType::RightSemi,
+                Operator::Eq,
+            ),
+            (
+                "right_anti_fanout10_filter_eq",
+                JoinType::RightAnti,
+                Operator::Eq,
+            ),
+        ] {
+            group.bench_function(BenchmarkId::new(name, probe_rows), |b| {
+                b.iter(|| {
+                    let left = make_exec(&left_batches, &s);
+                    let right = make_exec(&right_batches, &s);
+                    do_hash_join_with_filter(
+                        left,
+                        right,
+                        join_type,
+                        Some(data_filter(op)),
+                        &rt,
+                    )
+                })
+            });
+        }
+    }
+
+    // Unique build keys, 100% hit rate, `<>` filter
+    {
+        let left_batches = build_batches(build_rows, build_rows, 0, &s);
+        let right_batches = build_batches(probe_rows, build_rows, 0, &s);
+        group.bench_function(
+            BenchmarkId::new("right_semi_unique_filter_ne", probe_rows),
+            |b| {
+                b.iter(|| {
+                    let left = make_exec(&left_batches, &s);
+                    let right = make_exec(&right_batches, &s);
+                    do_hash_join_with_filter(
+                        left,
+                        right,
+                        JoinType::RightSemi,
+                        Some(data_filter(Operator::NotEq)),
+                        &rt,
+                    )
                 })
             },
         );

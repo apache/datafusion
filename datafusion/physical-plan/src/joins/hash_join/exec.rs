@@ -3658,7 +3658,7 @@ mod tests {
     use crate::coalesce_partitions::CoalescePartitionsExec;
     use crate::execution_plan::Boundedness;
     use crate::filter::FilterExecBuilder;
-    use crate::joins::hash_join::stream::lookup_join_hashmap;
+    use crate::joins::hash_join::stream::{lookup_first_match, lookup_join_hashmap};
     use crate::statistics::StatisticsContext;
     use crate::test::{TestMemoryExec, assert_join_metrics, exec::StatisticsExec};
     use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions};
@@ -3675,6 +3675,7 @@ mod tests {
         UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow::compute::kernels::cmp::gt;
     use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Int32Type};
     use datafusion_common::hash_utils::create_hashes;
     use datafusion_common::stats::{ColumnStatistics, Precision};
@@ -3688,10 +3689,11 @@ mod tests {
         GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion_expr::Operator;
+    use datafusion_expr::{ColumnarValue, Operator, Volatility, create_udf};
     use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
     use datafusion_physical_expr::{
-        EquivalenceProperties, PhysicalSortExpr, RangePartitioning, SplitPoint,
+        EquivalenceProperties, PhysicalSortExpr, RangePartitioning, ScalarFunctionExpr,
+        SplitPoint,
     };
     use datafusion_physical_expr_common::metrics::MetricValue;
     use futures::StreamExt;
@@ -7697,6 +7699,289 @@ mod tests {
         Ok(())
     }
 
+    // For probe key 5, the only build row that passes the filter is the last of its five key matches
+    #[apply(hash_join_exec_configs)]
+    #[tokio::test]
+    async fn join_right_existence_with_filter_past_first_key_match(
+        batch_size: usize,
+        use_perfect_hash_join_as_possible: bool,
+    ) -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2, 3, 4, 9, 1, 2]),
+            ("b1", &vec![5, 5, 5, 5, 5, 6, 6]),
+            ("c1", &vec![0, 0, 0, 0, 0, 0, 0]),
+        );
+        let right = build_table(
+            ("a2", &vec![8, 7, 0, 5]),
+            ("b1", &vec![5, 6, 6, 7]),
+            ("c2", &vec![1, 2, 3, 4]),
+        );
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        // a1 > a2
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("a1", 0)),
+                Operator::Gt,
+                Arc::new(Column::new("a2", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("a1", DataType::Int32, true),
+                Field::new("a2", DataType::Int32, true),
+            ])),
+        );
+
+        let cases: [(JoinType, &[&str]); 3] = [
+            (
+                JoinType::RightSemi,
+                &[
+                    "+----+----+----+",
+                    "| a2 | b1 | c2 |",
+                    "+----+----+----+",
+                    "| 0  | 6  | 3  |",
+                    "| 8  | 5  | 1  |",
+                    "+----+----+----+",
+                ],
+            ),
+            (
+                JoinType::RightAnti,
+                &[
+                    "+----+----+----+",
+                    "| a2 | b1 | c2 |",
+                    "+----+----+----+",
+                    "| 5  | 7  | 4  |",
+                    "| 7  | 6  | 2  |",
+                    "+----+----+----+",
+                ],
+            ),
+            (
+                JoinType::RightMark,
+                &[
+                    "+----+----+----+-------+",
+                    "| a2 | b1 | c2 | mark  |",
+                    "+----+----+----+-------+",
+                    "| 0  | 6  | 3  | true  |",
+                    "| 5  | 7  | 4  | false |",
+                    "| 7  | 6  | 2  | false |",
+                    "| 8  | 5  | 1  | true  |",
+                    "+----+----+----+-------+",
+                ],
+            ),
+        ];
+        for (join_type, expected) in cases {
+            let task_ctx =
+                prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+            let join = join_with_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                filter.clone(),
+                &join_type,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let batches = common::collect(join.execute(0, task_ctx)?).await?;
+            assert_batches_sorted_eq!(expected, &batches);
+            assert_phj_used(&join.metrics().unwrap(), use_perfect_hash_join_as_possible);
+        }
+
+        Ok(())
+    }
+
+    /// A join filter `a1 > a2` that records the number of rows of each evaluation
+    fn recording_filter(evaluations: Arc<Mutex<Vec<usize>>>) -> Result<JoinFilter> {
+        let greater = create_udf(
+            "recording_gt",
+            vec![DataType::Int32, DataType::Int32],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(move |args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                evaluations.lock().push(arrays[0].len());
+                Ok(ColumnarValue::Array(Arc::new(gt(&arrays[0], &arrays[1])?)))
+            }),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a1", DataType::Int32, true),
+            Field::new("a2", DataType::Int32, true),
+        ]));
+        let expression = ScalarFunctionExpr::try_new(
+            Arc::new(greater),
+            vec![
+                Arc::new(Column::new("a1", 0)),
+                Arc::new(Column::new("a2", 1)),
+            ],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?;
+        Ok(JoinFilter::new(
+            Arc::new(expression),
+            vec![
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Right,
+                },
+            ],
+            schema,
+        ))
+    }
+
+    // One probe row with 1000 key matches, which all fail the filter for `a2 = 1` and all pass
+    // it for `a2 = -1`
+    #[rstest]
+    #[tokio::test]
+    async fn join_right_existence_walks_long_chain_in_growing_rounds(
+        #[values(true, false)] use_perfect_hash_join_as_possible: bool,
+    ) -> Result<()> {
+        let batch_size = 64;
+        let left = build_table(
+            ("a1", &vec![0; 1000]),
+            ("b1", &vec![5; 1000]),
+            ("c1", &(0..1000).collect::<Vec<_>>()),
+        );
+        for (a2, join_type, output_rows) in [
+            (1, JoinType::RightSemi, 0),
+            (1, JoinType::RightAnti, 1),
+            (1, JoinType::RightMark, 1),
+            (-1, JoinType::RightSemi, 1),
+            (-1, JoinType::RightAnti, 0),
+            (-1, JoinType::RightMark, 1),
+        ] {
+            let right =
+                build_table(("a2", &vec![a2]), ("b1", &vec![5]), ("c2", &vec![0]));
+            let on = vec![(
+                Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+                Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+            )];
+            let evaluations = Arc::new(Mutex::new(Vec::new()));
+            let join = join_with_filter(
+                Arc::clone(&left),
+                right,
+                on,
+                recording_filter(Arc::clone(&evaluations))?,
+                &join_type,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let task_ctx =
+                prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+            let batches = common::collect(join.execute(0, task_ctx)?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                output_rows
+            );
+            let evaluations = evaluations.lock();
+            if a2 == 1 {
+                assert!(
+                    evaluations.len()
+                        <= 1000_usize.div_ceil(batch_size) + batch_size.ilog2() as usize,
+                    "{join_type}: {evaluations:?}"
+                );
+                assert!(
+                    evaluations.iter().all(|rows| *rows <= batch_size),
+                    "{join_type}: {evaluations:?}"
+                );
+            } else {
+                assert_eq!(*evaluations, [1], "{join_type}");
+            }
+            assert_phj_used(&join.metrics().unwrap(), use_perfect_hash_join_as_possible);
+        }
+        Ok(())
+    }
+
+    // 100 probe rows: 80 match both build rows by key, one of which passes the filter for
+    // `a2 < 2`, and 20 match no key
+    #[rstest]
+    #[tokio::test]
+    async fn join_right_existence_probes_wide_batch_in_slices(
+        #[values(true, false)] use_perfect_hash_join_as_possible: bool,
+    ) -> Result<()> {
+        let batch_size = 16;
+        let left = build_table(
+            ("a1", &vec![0, 2]),
+            ("b1", &vec![5, 5]),
+            ("c1", &vec![0, 0]),
+        );
+        let right = build_table(
+            ("a2", &(0..100).map(|i| i % 3).collect::<Vec<_>>()),
+            (
+                "b1",
+                &(0..100).map(|i| if i < 80 { 5 } else { 7 }).collect(),
+            ),
+            ("c2", &(0..100).collect::<Vec<_>>()),
+        );
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        for (join_type, output_rows) in [
+            (JoinType::RightSemi, 54),
+            (JoinType::RightAnti, 46),
+            (JoinType::RightMark, 100),
+        ] {
+            let evaluations = Arc::new(Mutex::new(Vec::new()));
+            let join = join_with_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                recording_filter(Arc::clone(&evaluations))?,
+                &join_type,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let task_ctx =
+                prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+            let batches = common::collect(join.execute(0, task_ctx)?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                output_rows
+            );
+            assert!(
+                batches.iter().all(|batch| batch.num_rows() <= batch_size),
+                "{join_type}"
+            );
+            assert!(
+                evaluations.lock().iter().all(|rows| *rows <= batch_size),
+                "{join_type}: {:?}",
+                evaluations.lock()
+            );
+            let metrics = join.metrics().unwrap();
+            assert_ratio_metric(&metrics, "probe_hit_rate", 80, 100);
+            assert_ratio_metric(&metrics, "avg_fanout", 0, 0);
+            assert_phj_used(&metrics, use_perfect_hash_join_as_possible);
+
+            // A fetch met in the first slice leaves the other rows unprobed
+            let join = join_with_filter(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                recording_filter(Arc::new(Mutex::new(Vec::new())))?,
+                &join_type,
+                NullEquality::NullEqualsNothing,
+            )?
+            .with_fetch(Some(1))
+            .unwrap();
+            let task_ctx =
+                prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+            common::collect(join.execute(0, task_ctx)?).await?;
+            assert_ratio_metric(&join.metrics().unwrap(), "probe_hit_rate", 16, 100);
+        }
+        Ok(())
+    }
+
     #[apply(hash_join_exec_configs)]
     #[tokio::test]
     async fn partitioned_join_right_mark(
@@ -7877,6 +8162,90 @@ mod tests {
         assert_eq!(left_ids, l);
         assert_eq!(right_ids, r);
 
+        Ok(())
+    }
+
+    // Probe key 20 collides with build key 10, which heads its hash chain
+    #[test]
+    fn join_right_existence_walks_past_hash_collision() -> Result<()> {
+        let mut hashmap_left = HashTable::with_capacity(4);
+        let left = build_table_i32(
+            ("a", &vec![10, 20]),
+            ("x", &vec![100, 200]),
+            ("y", &vec![200, 300]),
+        );
+
+        let random_state = RandomState::with_seed(0);
+        let hashes_buff = &mut vec![0; left.num_rows()];
+        let hashes = create_hashes([&left.columns()[0]], &random_state, hashes_buff)?;
+        hashmap_left.insert_unique(hashes[0], (hashes[0], 1), |(h, _)| *h);
+        hashmap_left.insert_unique(hashes[1], (hashes[1], 1), |(h, _)| *h);
+        let map = Map::HashMap(Box::new(JoinHashMapU64::new(hashmap_left, vec![2, 0])));
+
+        let right = build_table_i32(
+            ("a", &vec![10, 20]),
+            ("b", &vec![0, 0]),
+            ("c", &vec![30, 40]),
+        );
+        let mut hashes_buffer = vec![0; right.num_rows()];
+        create_hashes([&right.columns()[0]], &random_state, &mut hashes_buffer)?;
+
+        let (probe, next_offset, hash_matched_rows) = lookup_first_match(
+            &map,
+            &left,
+            &[Arc::clone(left.column(0))],
+            &right,
+            &[Arc::clone(right.column(0))],
+            NullEquality::NullEqualsNothing,
+            &hashes_buffer,
+            None,
+            None,
+            JoinType::RightSemi,
+            8192,
+            0,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )?;
+        assert_eq!(probe, UInt32Array::from(vec![0, 1]));
+        assert_eq!(next_offset, None);
+        assert_eq!(hash_matched_rows, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn join_right_existence_reuses_index_buffers() -> Result<()> {
+        let left = build_table_i32(
+            ("a", &vec![1, 1]),
+            ("x", &vec![100, 200]),
+            ("y", &vec![200, 300]),
+        );
+        let map = Map::ArrayMap(ArrayMap::try_new(left.column(0), 1, 1)?);
+        let right = build_table_i32(("a", &vec![1]), ("b", &vec![0]), ("c", &vec![30]));
+
+        let mut probe_indices_buffer = Vec::with_capacity(16);
+        let mut build_indices_buffer = Vec::with_capacity(16);
+        let buffers = (probe_indices_buffer.as_ptr(), build_indices_buffer.as_ptr());
+        let (probe, _, _) = lookup_first_match(
+            &map,
+            &left,
+            &[Arc::clone(left.column(0))],
+            &right,
+            &[Arc::clone(right.column(0))],
+            NullEquality::NullEqualsNothing,
+            &[0],
+            None,
+            None,
+            JoinType::RightSemi,
+            16,
+            0,
+            &mut probe_indices_buffer,
+            &mut build_indices_buffer,
+        )?;
+        assert_eq!(probe, UInt32Array::from(vec![0]));
+        assert_eq!(
+            (probe_indices_buffer.as_ptr(), build_indices_buffer.as_ptr()),
+            buffers
+        );
         Ok(())
     }
 
