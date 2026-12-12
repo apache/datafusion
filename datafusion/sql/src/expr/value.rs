@@ -55,6 +55,34 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
+    /// Parentheses and unary minus can form a signed integer position in GROUP BY.
+    /// Unary plus and arithmetic remain ordinary expressions even if they lower to a literal.
+    pub(crate) fn group_by_position(&self, mut expr: &SQLExpr) -> Result<Option<i64>> {
+        let mut negative = false;
+        loop {
+            match expr {
+                SQLExpr::Nested(inner) => expr = inner,
+                SQLExpr::UnaryOp {
+                    op: UnaryOperator::Minus,
+                    expr: inner,
+                } => {
+                    negative = !negative;
+                    expr = inner;
+                }
+                SQLExpr::Value(ValueWithSpan {
+                    value: Value::Number(n, _),
+                    ..
+                }) => {
+                    return Ok(match self.parse_sql_number(n, negative)?.as_literal() {
+                        Some(ScalarValue::Int64(n)) => *n,
+                        _ => None,
+                    });
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// Parse number in sql string, convert to Expr::Literal
     pub(super) fn parse_sql_number(
         &self,
