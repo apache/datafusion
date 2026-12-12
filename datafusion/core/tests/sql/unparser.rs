@@ -26,9 +26,13 @@ use std::fs::ReadDir;
 use std::future::Future;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::Result;
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date64Array, Int32Array, ListArray, RecordBatch,
+    TimestampMillisecondArray,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::{
@@ -38,7 +42,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionContext, lit};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, col, table_scan};
 use datafusion_sql::unparser::dialect::{
     BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
 };
@@ -932,6 +936,110 @@ async fn optimized_filter_after_projection() -> Result<()> {
         sql,
         "SELECT * FROM (SELECT `t`.`a`, rand() AS `x` FROM `t`) AS `derived_projection` WHERE (`x` > CAST(`derived_projection`.`a` AS DOUBLE))"
     );
+
+    Ok(())
+}
+
+/// A projected null list literal must keep its element type when unparsed,
+/// so the generated SQL can be planned and executed again with `array_dims`.
+#[tokio::test]
+async fn unparse_projected_null_list_literal_preserves_type() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (a INT) AS VALUES (1)")
+        .await?
+        .collect()
+        .await?;
+
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let list_type =
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+    let plan = table_scan(Some("t"), &schema, None)?
+        .project(vec![
+            col("t.a"),
+            Expr::Literal(ScalarValue::try_new_null(&list_type)?, None).alias("l"),
+        ])?
+        .build()?;
+
+    let unparsed = plan_to_sql(&plan)?.to_string();
+    assert_eq!(unparsed, "SELECT t.a, CAST(NULL AS INTEGER[]) AS l FROM t");
+
+    // `array_dims` only plans when `l` keeps its list type. A bare `NULL`
+    // replans as the `Null` type and `array_dims` then fails when executed.
+    let df = ctx
+        .sql(&format!("SELECT array_dims(l) AS d FROM ({unparsed})"))
+        .await?;
+    let batches = df.collect().await?;
+    let d = batches[0].column(0);
+    assert_eq!(d.len(), 1);
+    assert!(d.is_null(0));
+
+    Ok(())
+}
+
+/// A typed null list branch must not coerce a temporal list column to
+/// nanoseconds. `CAST(NULL AS DATETIME[])` used to replan as
+/// `List<Timestamp(ns)>`, which overflows dates past 2262; the null cast is now
+/// only emitted for types that parse back unchanged.
+#[tokio::test]
+async fn unparse_temporal_null_list_case_preserves_type() -> Result<()> {
+    check_temporal_null_list(
+        DataType::Date64,
+        Arc::new(Date64Array::from(vec![16725225600000_i64])),
+    )
+    .await?;
+    check_temporal_null_list(
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        Arc::new(TimestampMillisecondArray::from(vec![16725225600000_i64])),
+    )
+    .await
+}
+
+/// Builds `t(a, l)` with `l` holding 2500-01-01 for `a = 0` and a null list for
+/// `a = 1`, then round-trips `CASE WHEN a > 0 THEN NULL ELSE l END`.
+async fn check_temporal_null_list(
+    element_type: DataType,
+    values: ArrayRef,
+) -> Result<()> {
+    let list_type =
+        DataType::List(Arc::new(Field::new_list_field(element_type.clone(), true)));
+    let list = ListArray::try_new(
+        Arc::new(Field::new_list_field(element_type, true)),
+        OffsetBuffer::new(vec![0_i32, 0, 1].into()),
+        values,
+        Some(NullBuffer::from(vec![false, true])),
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("l", list_type.clone(), true),
+        ])),
+        vec![Arc::new(Int32Array::from(vec![1, 0])), Arc::new(list)],
+    )?;
+
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", batch)?;
+    let plan = ctx
+        .sql("SELECT a, CASE WHEN a > 0 THEN NULL ELSE l END AS c FROM t ORDER BY a")
+        .await?
+        .into_optimized_plan()?;
+    let unparsed = plan_to_sql(&plan)?.to_string();
+    assert!(unparsed.contains("THEN NULL"), "{unparsed}");
+    assert!(!unparsed.contains("CAST(NULL AS"), "{unparsed}");
+
+    let df = ctx.sql(&unparsed).await?;
+    assert_eq!(
+        df.schema().field_with_unqualified_name("c")?.data_type(),
+        &list_type,
+        "unexpected result type for {unparsed}"
+    );
+    let batches = df.collect().await?;
+    let c = batches[0].column(1).as_list::<i32>();
+    assert_eq!(c.len(), 2);
+    // a = 0 takes the non-null branch and keeps its value.
+    assert!(!c.is_null(0));
+    assert_eq!(c.value(0).len(), 1);
+    // a = 1 takes the typed null branch.
+    assert!(c.is_null(1));
 
     Ok(())
 }
