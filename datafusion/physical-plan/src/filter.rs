@@ -1922,6 +1922,7 @@ fn collect_new_statistics(
                     let typed_null = ScalarValue::try_from(schema.field(idx).data_type())
                         .unwrap_or(ScalarValue::Null);
                     return ColumnStatistics {
+                        distinct_count_upper_bound: None,
                         null_count: Precision::Exact(0),
                         max_value: Precision::Exact(typed_null.clone()),
                         min_value: Precision::Exact(typed_null.clone()),
@@ -1956,6 +1957,8 @@ fn collect_new_statistics(
                     filtered_num_rows,
                 );
                 ColumnStatistics {
+                    distinct_count_upper_bound: input_column_stats[idx]
+                        .distinct_count_upper_bound,
                     null_count: capped_null_count,
                     max_value,
                     min_value,
@@ -3166,6 +3169,7 @@ mod tests {
             statistics.column_statistics,
             vec![
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     min_value: Precision::Exact(ScalarValue::Int32(None)),
                     max_value: Precision::Exact(ScalarValue::Int32(None)),
                     sum_value: Precision::Exact(ScalarValue::Int32(None)),
@@ -3174,6 +3178,7 @@ mod tests {
                     byte_size: Precision::Exact(0),
                 },
                 ColumnStatistics {
+                    distinct_count_upper_bound: None,
                     min_value: Precision::Exact(ScalarValue::Int32(None)),
                     max_value: Precision::Exact(ScalarValue::Int32(None)),
                     sum_value: Precision::Exact(ScalarValue::Int32(None)),
@@ -3361,6 +3366,7 @@ mod tests {
             column_statistics: vec![ColumnStatistics {
                 // `a <= 10` rejects nulls, so `a` has no surviving nulls even
                 // though the input statistics are entirely unknown.
+                distinct_count_upper_bound: None,
                 null_count: Precision::Exact(0),
                 min_value: Precision::Absent,
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(10))),
@@ -5206,6 +5212,7 @@ mod tests {
                     total_byte_size: Exact(800),
                     column_statistics: vec![
                         ColumnStatistics {
+                            distinct_count_upper_bound: None,
                             null_count: Exact(30),
                             distinct_count: Exact(50),
                             min_value: Exact(ScalarValue::Int32(Some(1))),

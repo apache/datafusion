@@ -1208,18 +1208,18 @@ mod tests {
                 (
                     path_1,
                     CacheEntryInfo {
+                        size_bytes: cached_value_1.size(),
                         value: cached_value_1,
                         hits: 0,
-                        size_bytes: 373,
                         expires: None,
                     }
                 ),
                 (
                     path_2,
                     CacheEntryInfo {
+                        size_bytes: cached_value_2.size(),
                         value: cached_value_2,
                         hits: 0,
-                        size_bytes: 373,
                         expires: None,
                     }
                 ),
@@ -1329,7 +1329,7 @@ mod tests {
         cache.put(&path_1, value_fits.clone());
 
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.memory_used(), 1514);
+        assert_eq!(cache.memory_used(), path_1.size() + value_fits.size());
 
         // now add an entry which is over the limit and make sure the old stale entry is removed
         let stale_entry = cache.put(&path_1, value_too_large.clone());
@@ -1350,6 +1350,7 @@ mod tests {
         let list_array = ListArray::new(field, offsets, Arc::new(values), None);
 
         let column_statistics = ColumnStatistics {
+            distinct_count_upper_bound: None,
             null_count: Precision::Exact(1),
             max_value: Precision::Exact(ScalarValue::List(Arc::new(list_array.clone()))),
             min_value: Precision::Exact(ScalarValue::List(Arc::new(list_array.clone()))),
