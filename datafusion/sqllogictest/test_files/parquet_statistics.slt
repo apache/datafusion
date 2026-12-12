@@ -542,3 +542,26 @@ RESET datafusion.explain.physical_plan_only;
 
 statement ok
 RESET datafusion.explain.show_statistics;
+
+# Regression test for #28043: a filter that negates the type's minimum value
+# must not fail when the file statistics contain that value
+query I
+COPY (SELECT arrow_cast(column1, 'Int32') AS x FROM (VALUES (-2147483648), (5)))
+TO 'test_files/scratch/parquet_statistics/negate_min/0.parquet'
+STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE negate_min
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/negate_min/';
+
+query I rowsort
+SELECT x FROM negate_min WHERE -x < 55;
+----
+-2147483648
+5
+
+statement ok
+DROP TABLE negate_min;
