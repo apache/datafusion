@@ -134,6 +134,7 @@ Here are some active projects using DataFusion:
 - [Synnada](https://synnada.ai/) Streaming-first framework for data products
 - [Vortex](https://vortex.dev/) An extensible, state of the art columnar file format
 - [Telemetry](https://telemetry.sh/) Structured logging made easy ([DataFusion use](https://telemetry.sh/docs/discussion-topics/datafusion-sql-reference))
+- [TimeFusion](https://github.com/monoscope-tech/timefusion) Stores observability data as Delta Lake tables on S3-compatible storage and serves it over the PostgreSQL wire protocol; the storage engine behind [Monoscope](https://github.com/monoscope-tech/monoscope)
 - [Xorq](https://github.com/xorq-labs/xorq/) Xorq is a multi-engine batch transformation framework built on Ibis, DataFusion and Arrow
 - [Infino](https://github.com/infino-ai/infino) Fast retrieval engine for SQL, full-text search, and vector search over Parquet on object storage
 
