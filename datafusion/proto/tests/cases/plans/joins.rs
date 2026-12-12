@@ -187,7 +187,6 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
     reject(|node| node.bounds.clear());
     reject(|node| node.bounds.truncate(1));
     reject(|node| node.bounds[1].op = 99);
-    reject(|node| node.bounds[1].op = protobuf::AsOfMatchOperator::Gt.into());
     reject(|node| node.bounds[1].right = None);
     reject(|node| {
         node.bounds[1].right = node.join.as_ref().unwrap().right_match_expr.clone()
@@ -201,6 +200,16 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
         };
         column.index = 5;
     });
+    let mut interval = proto;
+    let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
+        &mut interval.physical_plan_type
+    else {
+        unreachable!();
+    };
+    node.bounds[1].op = protobuf::AsOfMatchOperator::Gt.into();
+    let restored = physical_plan_from_bytes(&interval.encode_to_vec(), &ctx.task_ctx())?;
+    let bytes = physical_plan_to_bytes(restored)?;
+    assert_eq!(protobuf::PhysicalPlanNode::decode(bytes).unwrap(), interval);
     Ok(())
 }
 

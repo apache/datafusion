@@ -37,12 +37,22 @@ on different right columns. `AsOfJoin::bound_shape` distinguishes upper
 limits, lower limits and two-sided intervals on one column. These helpers
 are internal to DataFusion.
 
-A logical plan can carry an interval through a native round trip.
-`AsOfJoinExec::with_bounds` rejects intervals because the direct search
-can discard a row that satisfies both endpoints. For example, a newer
-value of 2 can replace an older 3 under an upper limit of 5, but only 3
-qualifies for `3 <= value AND value < 5`. For a correlated interval, the
-SQL optimizer still needs a valid rewrite over distinct request values.
+Both builders and the native binary and JSON readers accept intervals.
+For example, a newer 2 can replace an older 3 under an upper limit of 5.
+Only 3 qualifies for `3 <= value AND value < 5`, so the executor must
+keep both values. Within each equality group, it indexes the distinct
+readings and records the last time-eligible row for each. The greatest
+scan position in the requested range wins, even when the join scans
+timestamps in descending order.
+
+The memory pool charges the shared right batches and cached keys once.
+Each interval search reserves its left input buffers, temporary space for
+sorting the readings and an index for the current group. Sorting releases
+its space when the index is ready. Advancing to another group releases
+the index.
+
+For a correlated interval, the SQL optimizer still needs a valid rewrite
+over distinct request values.
 The [supported direct comparison types](../../user-guide/sql/select.md#asof-join-lateral)
 are unchanged.
 
@@ -50,7 +60,8 @@ Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
 handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep
 logical tag 35 and physical tag 41. One bound keeps tags 41 and 48.
 Several bounds use tags 42 and 49. Upgrade readers before sending these
-plans. Older readers reject the new variants.
+plans. Older readers reject the new variants. Readers with support for
+several limits in only one direction still reject two-sided intervals.
 
 ### ASOF right input errors
 

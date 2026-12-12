@@ -4315,25 +4315,55 @@ async fn roundtrip_asof_join() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_lateral_asof_interval() -> Result<()> {
     use Operator::{Gt, GtEq, Lt, LtEq};
+    use datafusion::physical_plan::collect;
     use datafusion_common::tree_node::{Transformed, TreeNode};
     use datafusion_expr::AsOfBoundShape;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 
     let mut config = SessionConfig::new();
     config.options_mut().optimizer.enable_top_down_decorrelation = true;
     let ctx = SessionContext::new_with_config(config);
-    for (predicate, ops) in [
-        ("i.v <= l.a AND l.b > i.v", [GtEq, Gt]),
-        ("l.b > i.v AND i.v <= l.a", [Gt, GtEq]),
-        ("i.v >= l.a AND l.b < i.v", [LtEq, Lt]),
-        ("l.b < i.v AND i.v >= l.a", [Lt, LtEq]),
+    for (predicate, ops, interval_predicate) in [
+        (
+            "i.v <= l.a AND l.b > i.v",
+            [GtEq, Gt],
+            "i.v <= l.a AND l.b < i.v",
+        ),
+        (
+            "l.b > i.v AND i.v <= l.a",
+            [Gt, GtEq],
+            "l.b > i.v AND i.v >= l.a",
+        ),
+        (
+            "i.v >= l.a AND l.b < i.v",
+            [LtEq, Lt],
+            "i.v >= l.a AND l.b > i.v",
+        ),
+        (
+            "l.b < i.v AND i.v >= l.a",
+            [Lt, LtEq],
+            "l.b < i.v AND i.v <= l.a",
+        ),
+        (
+            "i.v >= l.a AND l.b <= i.v",
+            [LtEq, LtEq],
+            "i.v >= l.a AND l.b >= i.v",
+        ),
     ] {
         let sql = format!(
-            "SELECT l.id, r.ts FROM (VALUES (1,10,2,2), (2,10,3,NULL)) l(id,ts,a,b)
+            "SELECT l.id, r.ts FROM (VALUES
+               (1,10,3,5), (2,10,5,3), (3,10,3,3), (4,10,3,NULL), (5,10,NULL,5)
+             ) l(id,ts,a,b)
              ASOF JOIN LATERAL (
                SELECT i.ts FROM (VALUES (7,1),(8,3),(9,2)) i(ts,v)
                WHERE {predicate}
-             ) r MATCH_CONDITION (l.ts >= r.ts)"
+             ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id"
         );
+        let expected = ctx
+            .sql(&sql.replace(predicate, interval_predicate))
+            .await?
+            .collect()
+            .await?;
         let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
         let interval = plan.transform_up(|node| {
             let LogicalPlan::AsOfJoin(join) = node else {
@@ -4369,12 +4399,32 @@ async fn roundtrip_lateral_asof_interval() -> Result<()> {
             let json = logical_plan_to_json(&plan)?;
             assert_eq!(logical_plan_from_json(&json, &ctx.task_ctx())?, plan);
         }
-        let err = ctx
-            .state()
-            .create_physical_plan(&decoded)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("interval bounds"), "{err}");
+        let physical = ctx.state().create_physical_plan(&decoded).await?;
+        let bytes = physical_plan_to_bytes(Arc::clone(&physical))?;
+        let binary = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        #[cfg(feature = "json")]
+        let json = {
+            use datafusion_proto::bytes::{
+                physical_plan_from_json, physical_plan_to_json,
+            };
+            physical_plan_from_json(
+                &physical_plan_to_json(Arc::clone(&physical))?,
+                &ctx.task_ctx(),
+            )?
+        };
+        for restored in [
+            binary,
+            #[cfg(feature = "json")]
+            json,
+        ] {
+            assert_eq!(restored.schema(), physical.schema());
+            let actual = collect(restored, ctx.task_ctx()).await?;
+            assert_eq!(
+                pretty_format_batches(&actual)?.to_string(),
+                pretty_format_batches(&expected)?.to_string(),
+                "{interval_predicate}"
+            );
+        }
     }
     Ok(())
 }
