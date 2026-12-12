@@ -599,6 +599,22 @@ node.
 
 [#28114]: https://github.com/apache/datafusion/pull/28114
 
+### Decimal `avg` rounds instead of truncating
+
+`avg` over decimals now rounds its result to the output scale, half away from
+zero, instead of truncating it ([#27786]). Update expected results that relied
+on truncation. Only the last digit of an inexact average changes.
+
+```txt
+SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2)))) AS t(x);
+-- Before
+1.666666
+-- After
+1.666667
+```
+
+[#27786]: https://github.com/apache/datafusion/pull/27786
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
