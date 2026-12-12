@@ -49,6 +49,12 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Whether the target supports DataFusion's `arrow_cast` and `named_struct`
+    /// for literals whose Arrow type has no exact SQL spelling.
+    fn supports_datafusion_literals(&self) -> bool {
+        false
+    }
+
     /// Whether array literals should be rendered with the `ARRAY[...]` keyword.
     fn use_array_keyword_for_array_literals(&self) -> bool {
         false
@@ -415,6 +421,10 @@ impl Dialect for DefaultDialect {
     }
 
     fn supports_materialized_cte(&self) -> bool {
+        true
+    }
+
+    fn supports_datafusion_literals(&self) -> bool {
         true
     }
 

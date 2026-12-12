@@ -40,7 +40,7 @@ use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider}
 use datafusion_common::Column;
 use datafusion_expr::Expr;
 use datafusion_sql::unparser::dialect::{
-    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
+    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect,
 };
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
@@ -329,9 +329,13 @@ async fn optimized_duckdb_unparse_preserves_derived_table_scope() -> Result<()> 
 
     assert!(!sql.contains(r#""o"."__common_expr_1""#));
     assert!(!sql.contains(r#""o"."__common_expr_2""#));
-    assert!(sql.contains(
-        r#"ON "oi"."order_id" = "o"."order_id" INNER JOIN (SELECT "p"."product_id""#
-    ));
+    assert!(
+        sql.contains(
+            r#"ON "oi"."order_id" = "o"."order_id" INNER JOIN (SELECT "p"."product_id""#
+        ),
+        "{sql}\n{}",
+        plan.display_indent()
+    );
 
     Ok(())
 }
@@ -1463,6 +1467,44 @@ async fn materialized_cte_preserves_both_sides_of_a_pair() -> Result<()> {
 }
 
 #[tokio::test]
+async fn materialized_cte_distinguishes_projected_readers() -> Result<()> {
+    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, col};
+    let ctx = join_context().await?;
+    let pairs = ctx
+        .sql(
+            "SELECT l.v, l.k, r.v, r.k FROM (VALUES (1, 7), (2, 8)) l(k, v)
+         JOIN (VALUES (1, 9), (2, 0)) r(k, v) ON l.k = r.k",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let cte = MaterializedCteBuilder::new("pairs", pairs);
+    let values = LogicalPlan::from(cte.scan().with_projection(&[2, 0])?);
+    let keys = LogicalPlan::from(cte.scan().with_projection(&[1, 3])?);
+    let output = LogicalPlanBuilder::from(values)
+        .cross_join(keys)?
+        .project([col("l.v").alias("lv"), col("r.v").alias("rv"), col("r.k")])?
+        .build()?;
+    let plan = LogicalPlan::from(cte.build(output)?);
+    let sql = plan_to_sql(&plan)?.to_string();
+    let df = ctx.sql(&sql).await?;
+    assert_eq!(df.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+---+",
+            "| lv | rv | k |",
+            "+----+----+---+",
+            "| 7  | 9  | 1 |",
+            "| 7  | 9  | 2 |",
+            "| 8  | 0  | 1 |",
+            "| 8  | 0  | 2 |",
+            "+----+----+---+"
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn materialized_cte_keeps_group_keys_before_aggregates() -> Result<()> {
     use datafusion_expr::{MaterializedCteBuilder, col};
     let ctx = SessionContext::new();
@@ -1535,6 +1577,14 @@ async fn join_context() -> Result<SessionContext> {
 
 async fn assert_join_roundtrip(sql: &str, expected: &[&str]) -> Result<()> {
     let ctx = join_context().await?;
+    assert_join_roundtrip_in(&ctx, sql, expected).await
+}
+
+async fn assert_join_roundtrip_in(
+    ctx: &SessionContext,
+    sql: &str,
+    expected: &[&str],
+) -> Result<()> {
     let state = ctx.state();
     let original = state.create_logical_plan(sql).await?;
     let optimized = state.optimize(&original)?;
@@ -1554,6 +1604,448 @@ async fn assert_join_roundtrip(sql: &str, expected: &[&str]) -> Result<()> {
         assert_eq!(rows, expected.join("\n"), "{query}");
     }
     Ok(())
+}
+
+async fn assert_lateral_projection(columns: &str, expected: &[&str]) -> Result<()> {
+    let query = format!(
+        "SELECT {columns} FROM (VALUES (1,5), (2,7), (3,5)) l(id,k)
+         CROSS JOIN LATERAL (
+            SELECT i.k, i.id FROM (VALUES (5,91), (7,92)) i(k,id) WHERE i.k = l.k
+         ) r ORDER BY l.id"
+    );
+    assert_join_roundtrip(&query, expected).await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_reordered() -> Result<()> {
+    assert_lateral_projection(
+        "r.k, l.id, l.k, r.id",
+        &[
+            "+---+----+---+----+",
+            "| k | id | k | id |",
+            "+---+----+---+----+",
+            "| 5 | 1  | 5 | 91 |",
+            "| 7 | 2  | 7 | 92 |",
+            "| 5 | 3  | 5 | 91 |",
+            "+---+----+---+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_retained_join() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT r.k, l.id, l.k, r.id FROM (VALUES (1,5), (2,7), (3,5)) l(id,k)
+         CROSS JOIN LATERAL (
+            SELECT i.k, i.id FROM (VALUES (5,91), (7,92)) i(k,id) WHERE i.k = l.k
+         ) r
+         WHERE EXISTS (SELECT 1 FROM (VALUES (5)) i(k) WHERE i.k = l.k)
+         ORDER BY l.id",
+        &[
+            "+---+----+---+----+",
+            "| k | id | k | id |",
+            "+---+----+---+----+",
+            "| 5 | 1  | 5 | 91 |",
+            "| 5 | 3  | 5 | 91 |",
+            "+---+----+---+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_user_alias() -> Result<()> {
+    assert_lateral_projection(
+        "l.id, r.id, l.k AS c0",
+        &[
+            "+----+----+----+",
+            "| id | id | c0 |",
+            "+----+----+----+",
+            "| 1  | 91 | 5  |",
+            "| 2  | 92 | 7  |",
+            "| 3  | 91 | 5  |",
+            "+----+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_explicit_aliases() -> Result<()> {
+    assert_lateral_projection(
+        "l.id AS left_id, r.id AS right_id",
+        &[
+            "+---------+----------+",
+            "| left_id | right_id |",
+            "+---------+----------+",
+            "| 1       | 91       |",
+            "| 2       | 92       |",
+            "| 3       | 91       |",
+            "+---------+----------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_empty_asof() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT r.ts, l.k, l.ts, r.k FROM (VALUES (8,1)) l(ts,k)
+         ASOF JOIN LATERAL (
+            SELECT i.k, i.ts FROM (VALUES (4,2)) i(ts,k) WHERE i.k < l.k
+         ) r MATCH_CONDITION (l.ts >= r.ts) WHERE false",
+        &["++", "++"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_permutations() -> Result<()> {
+    let ctx = join_context().await?;
+    let state = ctx.state();
+    let source = "FROM (VALUES (1,5),(1,5),(2,NULL),(3,7)) __input_1(id,k)
+        LEFT JOIN LATERAL (
+            SELECT i.k, i.id FROM (VALUES (5,91),(7,92)) i(k,id)
+            WHERE i.k = __input_1.k
+        ) __cte_1 ON true";
+    for columns in ["__cte_1.id", "__input_1.id", "__input_1.k AS c0"]
+        .into_iter()
+        .permutations(3)
+    {
+        for filter in ["", "WHERE __input_1.id > 0", "WHERE false"] {
+            let query = format!(
+                "SELECT {}, __cte_1.id AS c1 {source} {filter} ORDER BY __input_1.id",
+                columns.join(", ")
+            );
+            let original = state.create_logical_plan(&query).await?;
+            let optimized = state.optimize(&original)?;
+            let native = ctx.sql(&query).await?.collect().await?;
+            for plan in [&original, &optimized] {
+                let sql = plan_to_sql(plan)?.to_string();
+                let df = ctx.sql(&sql).await?;
+                assert_eq!(
+                    df.schema().as_arrow(),
+                    original.schema().as_arrow(),
+                    "{sql}"
+                );
+                assert_eq!(df.collect().await?, native, "{sql}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_filtered_pair() -> Result<()> {
+    use datafusion_expr::{LogicalPlanBuilder, col};
+    let ctx = join_context().await?;
+    let pair = ctx
+        .sql(
+            "SELECT l.id, l.k, r.id, r.k
+         FROM (VALUES (1,5), (2,7)) l(id,k)
+         JOIN (VALUES (5,91), (7,92)) r(k,id) ON l.k = r.k",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let plan = LogicalPlanBuilder::from(pair)
+        .filter(col("l.id").gt(lit(1_i64)))?
+        .project([col("r.id"), col("l.id"), col("l.k").alias("c0")])?
+        .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    let df = ctx.sql(&sql).await?;
+    assert_eq!(df.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+----+",
+            "| id | id | c0 |",
+            "+----+----+----+",
+            "| 92 | 2  | 7  |",
+            "+----+----+----+"
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_projected_lateral_owner() -> Result<()> {
+    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col};
+    let ctx = join_context().await?;
+    let sql = "SELECT l.id, r.id FROM (VALUES (1,5), (2,7)) l(id,k)
+        CROSS JOIN LATERAL (
+            SELECT i.id FROM (VALUES (5,91), (7,92)) i(k,id) WHERE i.k = l.k
+        ) r";
+    let LogicalPlan::Projection(mut output) = ctx.sql(sql).await?.into_unoptimized_plan()
+    else {
+        panic!("expected the query projection");
+    };
+    let LogicalPlan::Join(mut join) = Arc::unwrap_or_clone(output.input) else {
+        panic!("expected the lateral join");
+    };
+    join.left = Arc::new(
+        LogicalPlanBuilder::from(join.left)
+            .project([col("l.id"), col("l.k")])?
+            .build()?,
+    );
+    output.input = Arc::new(LogicalPlan::Join(join));
+    let plan = LogicalPlan::Projection(output);
+    let sql = plan_to_sql(&plan)?.to_string();
+    let df = ctx.sql(&sql).await?;
+    assert_eq!(df.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| id | id |",
+            "+----+----+",
+            "| 1  | 91 |",
+            "| 2  | 92 |",
+            "+----+----+"
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_public_fields_metadata() -> Result<()> {
+    use arrow::array::Int64Array;
+    let ctx = join_context().await?;
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false).with_metadata([("origin", "request")]),
+        Field::new("k", DataType::Int64, false),
+    ]);
+    ctx.register_batch(
+        "requests",
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![5, 7])),
+            ],
+        )?,
+    )?;
+    let sql = "SELECT r.id, l.id FROM requests l
+        CROSS JOIN LATERAL (
+            SELECT i.id FROM (VALUES (5,91),(7,92)) i(k,id) WHERE i.k = l.k
+        ) r ORDER BY l.id";
+    assert_eq!(
+        ctx.sql(sql).await?.schema().field(1).metadata()["origin"],
+        "request"
+    );
+    assert_join_roundtrip_in(
+        &ctx,
+        sql,
+        &[
+            "+----+----+",
+            "| id | id |",
+            "+----+----+",
+            "| 91 | 1  |",
+            "| 92 | 2  |",
+            "+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_hidden_bounds() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql(
+        "CREATE TABLE requests AS SELECT * FROM (VALUES
+         (1,10,6,7), (1,10,6,7), (2,10,6,6), (3,10,4,NULL)) l(id,ts,a,b)",
+    )
+    .await?;
+    ctx.sql(
+        "CREATE TABLE readings AS SELECT * FROM (VALUES
+         (7,2,92,3), (9,3,93,2)) i(ts,v,id,unused)",
+    )
+    .await?;
+    let sql = "SELECT l.id, r.t, r.id AS matched FROM requests l
+         ASOF JOIN LATERAL (
+            SELECT s.id, s.t FROM (
+                SELECT i.ts AS t, i.id, i.v AS price FROM readings i WHERE i.v * 2 <= l.a
+            ) s WHERE s.price * 2 < l.b
+         ) r MATCH_CONDITION (l.ts >= r.t) ORDER BY l.id";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let rendered = plan_to_sql(&plan)?.to_string();
+    assert!(!rendered.contains("unused"), "{rendered}");
+    assert_join_roundtrip_in(
+        &ctx,
+        sql,
+        &[
+            "+----+---+---------+",
+            "| id | t | matched |",
+            "+----+---+---------+",
+            "| 1  | 9 | 93      |",
+            "| 1  | 9 | 93      |",
+            "| 2  | 7 | 92      |",
+            "| 3  |   |         |",
+            "+----+---+---------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_same_name() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE readings AS SELECT * FROM (VALUES (7,2), (9,3)) i(ts,v)")
+        .await?;
+    // Reading the scan's v instead of the projected v would select time 9.
+    assert_join_roundtrip_in(
+        &ctx,
+        "SELECT l.id, r.ts FROM (VALUES (1,10,6)) l(id,ts,hi)
+         ASOF JOIN LATERAL (
+            SELECT i.ts, i.v * 2 AS v FROM readings i WHERE i.v * 2 < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts)",
+        &[
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_empty_right() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT l.id, r.ts, r.tag FROM (VALUES (1,10,2), (2,10,4)) l(id,ts,hi)
+         ASOF JOIN LATERAL (
+            SELECT i.ts, CAST(NULL AS INT[]) AS tag FROM (VALUES (7,1), (9,3)) i(ts,v)
+            WHERE false AND i.v < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id",
+        &[
+            "+----+----+-----+",
+            "| id | ts | tag |",
+            "+----+----+-----+",
+            "| 1  |    |     |",
+            "| 2  |    |     |",
+            "+----+----+-----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_projection_inputs() -> Result<()> {
+    use datafusion_expr::{JoinType, col, table_scan};
+
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE readings AS SELECT * FROM (VALUES (7,2), (9,3)) i(ts,v)")
+        .await?;
+    let schema = ctx.table("readings").await?.schema().as_arrow().clone();
+    let projected = table_scan(Some("readings"), &schema, Some(vec![0, 1]))?
+        .project([col("ts"), (col("v") * lit(2_i64)).alias("v")])?;
+    let named = projected.clone().alias("i")?;
+    let joined = table_scan(Some("readings"), &schema, Some(vec![0, 1]))?
+        .alias("l")?
+        .join(
+            named.clone().build()?,
+            JoinType::Inner,
+            (vec!["l.ts"], vec!["i.ts"]),
+            None,
+        )?
+        .project([col("i.ts"), col("i.v")])?;
+    for (input, key) in [
+        (projected, "v"),
+        (named.clone().alias("r")?, "r.v"),
+        (named.project([col("i.v"), col("i.ts")])?.alias("r")?, "r.v"),
+        (joined, "i.v"),
+    ] {
+        let plan = input.filter(col(key).lt(lit(6_i64)))?.build()?;
+        let sql = plan_to_sql(&plan)?.to_string();
+        let df = ctx.sql(&sql).await?;
+        assert_eq!(df.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+        let rows = df.select_columns(&["ts"])?.collect().await?;
+        datafusion::assert_batches_eq!(
+            ["+----+", "| ts |", "+----+", "| 7  |", "+----+"],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_empty_arrow_types() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql(
+        r#"CREATE TABLE readings AS SELECT 7 AS ts, 2 AS v,
+        arrow_cast(NULL, 'Struct("part": List(Int32))') AS payload,
+        arrow_cast(NULL, 'BinaryView') AS data, arrow_cast(NULL, 'Timestamp(ms)') AS stamp,
+        named_struct('part', 5) AS required"#,
+    )
+    .await?;
+    assert_join_roundtrip_in(
+        &ctx,
+        "SELECT l.id, r.payload, r.data, r.stamp, r.required FROM (VALUES (1,10,2)) l(id,ts,hi)
+         ASOF JOIN LATERAL (
+            SELECT * FROM readings i WHERE false AND i.v < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts)",
+        &[
+            "+----+---------+------+-------+----------+",
+            "| id | payload | data | stamp | required |",
+            "+----+---------+------+-------+----------+",
+            "| 1  |         |      |       |          |",
+            "+----+---------+------+-------+----------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_struct_key() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    assert_join_roundtrip_in(
+        &ctx,
+        r#"SELECT o.id FROM (VALUES
+            (named_struct('part', CAST(NULL AS BIGINT)), 1),
+            (named_struct('part', 5), 2),
+            (arrow_cast(NULL, 'Struct("part": Int64)'), 3)) o(k, id)
+        WHERE EXISTS (SELECT 1 FROM (VALUES
+            (named_struct('part', CAST(NULL AS BIGINT)))) i(k) WHERE i.k = o.k)"#,
+        &["+----+", "| id |", "+----+", "| 1  |", "+----+"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_empty_join() -> Result<()> {
+    use datafusion_expr::{EmptyRelation, LogicalPlan, LogicalPlanBuilder, col};
+
+    let ctx = SessionContext::new();
+    let pair = ctx.state().create_logical_plan(
+        "SELECT a.v, b.v FROM (VALUES (CAST(1 AS INT))) a(v) CROSS JOIN (VALUES (2)) b(v)",
+    ).await?;
+    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::clone(pair.schema()),
+    }))
+    .project([col("b.v").alias("x"), col("a.v").alias("y")])?
+    .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    let df = ctx.sql(&sql).await?;
+    assert_eq!(df.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    assert_eq!(df.count().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_derived_fields_empty_left() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT l.id, r.ts FROM (
+            SELECT * FROM (VALUES (1,10,2), (2,10,4)) t(id,ts,hi) WHERE false
+         ) l ASOF JOIN LATERAL (
+            SELECT i.ts FROM (VALUES (7,1), (9,3)) i(ts,v) WHERE i.v < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts)",
+        &["++", "++"],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1646,6 +2138,29 @@ async fn roundtrip_join_sibling_projections() -> Result<()> {
             None,
         )?;
     }
+    let siblings = plan.clone().project([col("c.v"), col("b.v")])?.build()?;
+    let sql = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&siblings)?
+        .to_string();
+    let df = ctx.sql(&sql).await?;
+    assert_eq!(
+        df.schema().as_arrow(),
+        siblings.schema().as_arrow(),
+        "{sql}"
+    );
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| v  | v  |",
+            "+----+----+",
+            "| 85 | 27 |",
+            "| 85 | 27 |",
+            "| 9  | 9  |",
+            "+----+----+"
+        ],
+        &df.collect().await?
+    );
+
     let tested = state
         .create_logical_plan("SELECT d.v FROM (VALUES (27)) d(v)")
         .await?;

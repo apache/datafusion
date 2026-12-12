@@ -13,7 +13,9 @@ use datafusion_expr::expr::{Alias, UNNEST_COLUMN_PREFIX};
 use datafusion_expr::{Expr, LogicalPlan, Projection, Sort, SortExpr};
 use sqlparser::ast::Ident;
 
-/// Normalize the schema of a union plan to remove qualifiers from the schema fields and sort expressions.
+/// Normalize sort inputs before binding the columns visible to each SELECT.
+/// A sort key omitted from the output can remove a projection boundary.
+/// UNION erases qualifiers in both the output and its sort expressions.
 ///
 /// DataFusion will return an error if two columns in the schema have the same name with no table qualifiers.
 /// There are certain types of UNION queries that can result in having two columns with the same name, and the
@@ -40,10 +42,16 @@ use sqlparser::ast::Ident;
 /// ```
 ///
 /// Which would result in a SQL error, as `table1.foo` is not a valid reference in the context of the UNION.
-pub(super) fn normalize_union_schema(plan: &LogicalPlan) -> Result<LogicalPlan> {
+pub(super) fn normalize_sort_inputs(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
 
     let transformed_plan = plan.transform_up(|plan| match plan {
+        LogicalPlan::Projection(ref p) => {
+            Ok(match rewrite_plan_for_sort_on_non_projected_fields(p) {
+                Some(rewritten) => Transformed::yes(rewritten),
+                None => Transformed::no(plan),
+            })
+        }
         LogicalPlan::Union(mut union) => {
             let schema = Arc::unwrap_or_clone(union.schema);
             let schema = schema.strip_qualifiers();
@@ -170,9 +178,7 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
 ///       TableScan: j2
 ///
 /// This prevents the original plan generate query with derived table but missing alias.
-pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
-    p: &Projection,
-) -> Option<LogicalPlan> {
+fn rewrite_plan_for_sort_on_non_projected_fields(p: &Projection) -> Option<LogicalPlan> {
     let LogicalPlan::Sort(sort) = p.input.as_ref() else {
         return None;
     };
@@ -282,7 +288,8 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
             }
         }
 
-        inner_p.expr.clone_from(&new_exprs);
+        inner_p.expr = new_exprs;
+        inner_p.schema = Arc::clone(&p.schema);
         sort.input = Arc::new(LogicalPlan::Projection(inner_p));
 
         Some(LogicalPlan::Sort(sort))

@@ -9,6 +9,7 @@ mod cte;
 mod expr;
 mod plan;
 mod rewrite;
+mod scope;
 mod utils;
 
 use self::dialect::{DefaultDialect, Dialect};
@@ -49,9 +50,12 @@ pub struct Unparser<'a> {
     dialect: &'a dyn Dialect,
     pretty: bool,
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
-    names: Option<Arc<cte::PlanNames>>,
+    names: Option<Arc<scope::PlanNames>>,
     ctes: HashSet<MaterializedCteId>,
-    inputs: cte::SelectInputs,
+    inputs: scope::SelectInputs,
+    outer_inputs: Vec<scope::SelectInputs>,
+    next_alias: usize,
+    positional_output: bool,
     outer_aggregates: Option<Arc<HashMap<usize, SqlAggregateBinding>>>,
 }
 
@@ -64,11 +68,20 @@ impl<'a> Unparser<'a> {
             outer_aggregates: None,
             names: None,
             ctes: HashSet::new(),
-            inputs: cte::SelectInputs::default(),
+            inputs: scope::SelectInputs::default(),
+            outer_inputs: vec![],
+            next_alias: 0,
+            positional_output: false,
         }
     }
 
-    fn scoped(&self) -> Self {
+    fn correlated_query(&self) -> Self {
+        let mut nested = self.same_query();
+        nested.outer_inputs.push(std::mem::take(&mut nested.inputs));
+        nested
+    }
+
+    fn same_query(&self) -> Self {
         Self {
             dialect: self.dialect,
             pretty: self.pretty,
@@ -76,7 +89,10 @@ impl<'a> Unparser<'a> {
             outer_aggregates: self.outer_aggregates.clone(),
             names: self.names.clone(),
             ctes: self.ctes.clone(),
-            inputs: self.inputs.nested(),
+            inputs: self.inputs.clone(),
+            outer_inputs: self.outer_inputs.clone(),
+            next_alias: self.next_alias,
+            positional_output: self.positional_output,
         }
     }
 

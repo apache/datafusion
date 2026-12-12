@@ -1888,6 +1888,72 @@ where
 }
 
 #[test]
+fn derived_fields_filter_reads_projection_output() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("v", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+    ]);
+    let input = table_scan(Some("readings"), &schema, Some(vec![0, 1]))?
+        .project([col("ts"), (col("v") * lit(2_i64)).alias("v")])?
+        .alias("r")?
+        .filter(col("r.v").lt(lit(6_i64)))?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&input)?,
+        @"SELECT * FROM (SELECT readings.ts, (readings.v * 2) AS v FROM readings) AS r WHERE (r.v < 6)"
+    );
+    Ok(())
+}
+
+#[test]
+fn derived_fields_typed_empty() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("price", DataType::Decimal128(10, 2), true),
+    ]);
+    let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::try_from(schema)?),
+    });
+    assert_snapshot!(
+        plan_to_sql(&empty)?,
+        @"SELECT CAST(NULL AS BIGINT) AS ts, CAST(NULL AS DECIMAL(10,2)) AS price LIMIT 0"
+    );
+    let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(
+            "payload",
+            DataType::BinaryView,
+            true,
+        )]))?),
+    });
+    let postgres = Unparser::new(&UnparserPostgreSqlDialect {});
+    let err = postgres.plan_to_sql(&empty).unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Unsupported DataType: conversion: BinaryView"
+    );
+    Ok(())
+}
+
+#[test]
+fn derived_fields_struct_target() -> Result<()> {
+    use datafusion_common::ScalarValue;
+
+    let ty = DataType::Struct(vec![Field::new("part", DataType::Int64, true)].into());
+    let literal = lit(ScalarValue::new_default(&ty)?);
+    assert_snapshot!(expr_to_sql(&literal)?, @"named_struct('part', CAST(0 AS BIGINT))");
+    let postgres = Unparser::new(&UnparserPostgreSqlDialect {});
+    let err = postgres.expr_to_sql(&literal).unwrap_err();
+    assert_contains!(err.to_string(), "Unsupported scalar: Struct");
+
+    let ty = DataType::Struct(vec![Field::new("part", DataType::Int64, false)].into());
+    let err = expr_to_sql(&lit(ScalarValue::new_default(&ty)?)).unwrap_err();
+    assert_contains!(err.to_string(), "named_struct requires nullable fields");
+    Ok(())
+}
+
+#[test]
 fn test_table_scan_alias() -> Result<()> {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Utf8, false),

@@ -1128,5 +1128,39 @@ ORDER BY l.id;
 3 8
 4 9
 
+# Both limits use v, which the lateral query omits. USING still needs k
+# even though the same key appears first under a different name.
+statement ok
+CREATE TABLE readings AS
+SELECT * FROM (VALUES (7,1,3), (9,1,2), (6,2,4), (9,2,2)) i(ts,k,v);
+
+query III
+SELECT l.id, r.ts, r.key_copy FROM (VALUES
+  (1,10,1,true,3,5), (2,10,2,false,3,5), (3,10,2,NULL,3,5), (4,10,2,true,2,5)
+) l(id,ts,k,active,lo,hi)
+ASOF JOIN LATERAL (
+  SELECT i.k AS key_copy, i.k, i.ts FROM readings i
+  WHERE i.k = l.k AND l.active AND i.v < l.hi AND i.v >= l.lo
+) r MATCH_CONDITION (l.ts >= r.ts) USING (k)
+ORDER BY l.id;
+----
+1 7 1
+2 NULL NULL
+3 NULL NULL
+4 9 2
+
+query II
+SELECT l.id, r.ts FROM (VALUES (1,10,2), (2,10,4)) l(id,ts,hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM readings i WHERE false AND i.v < l.hi
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 NULL
+2 NULL
+
+statement ok
+DROP TABLE readings;
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

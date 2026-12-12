@@ -110,6 +110,41 @@ If the optimizer needs a binding relation, it rejects the Parquet scan.
 See [ASOF execution](select.md#asof-join) for when the join starts reading
 the right table.
 
+## Reconstructing a lateral comparison
+
+Suppose the readings at times `7` and `9` have values `2` and `3`. A request
+at time `10` with a limit of `6` must match time `7` in this query.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT l.id, r.ts
+FROM (VALUES (1, 10, 6)) AS l(id, ts, hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v * 2 AS v
+  FROM (VALUES (7, 2), (9, 3)) AS i(ts, v)
+  WHERE i.v * 2 < l.hi
+) AS r MATCH_CONDITION (l.ts >= r.ts);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The optimized join can compare the limit with the projected `v`.
+When `plan_to_sql` reconstructs the query, it puts that projection inside
+the lateral input so the filter sees `4` and `6`. Reading the original
+`v` instead would let both readings through and return time `9`.
+
+The request and the reading can both supply a column named `id`.
+For a projection such as `SELECT r.id, l.id, l.hi AS c0`, the reconstructed
+query must keep both values in that order. Each input keeps its own
+qualifier. Names that the unparser assigns to intermediate columns stay
+inside the query.
+
+Even when the optimizer knows there are no readings, SQL must resolve the
+time and comparison columns before it can run the join. A typed projection
+with `LIMIT 0` supplies those columns and no rows. An empty right input
+leaves each request with a `NULL` time. An empty left input returns no rows.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding
