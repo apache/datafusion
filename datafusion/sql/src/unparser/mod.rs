@@ -73,13 +73,14 @@ impl<'a> Unparser<'a> {
     /// ((a + 4) > 5)
     /// ```
     ///
-    /// This method removes parenthesis using to the precedence rules of
-    /// DataFusion. If the output is reparsed, the resulting [`Expr`] produces
-    /// same value as the original in DataFusion, but with a potentially
+    /// This method removes the parentheses that are not needed when the output is
+    /// parsed with sqlparser's [`GenericDialect`]. Parsed that way, the resulting
+    /// [`Expr`] produces the same value as the original, but with a potentially
     /// different order of operations.
     ///
-    /// Note that this setting may create invalid SQL for other SQL query
-    /// engines with different precedence rules
+    /// Note that other dialects have different precedence rules, so the output may
+    /// change meaning when it is parsed with one of them, including by DataFusion
+    /// when `datafusion.sql_parser.dialect` is not the generic one.
     ///
     /// # Example
     /// ```
@@ -92,6 +93,7 @@ impl<'a> Unparser<'a> {
     /// ```
     ///
     /// [`Expr`]: datafusion_expr::Expr
+    /// [`GenericDialect`]: sqlparser::dialect::GenericDialect
     pub fn with_pretty(mut self, pretty: bool) -> Self {
         self.pretty = pretty;
         self
