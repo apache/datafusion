@@ -13,7 +13,6 @@ mod utils;
 
 use self::dialect::{DefaultDialect, Dialect};
 use crate::unparser::extension_unparser::UserDefinedLogicalNodeUnparser;
-use datafusion_common::Column;
 use datafusion_expr::MaterializedCteId;
 use datafusion_expr::expr::SqlAggregateBinding;
 pub use expr::expr_to_sql;
@@ -52,7 +51,7 @@ pub struct Unparser<'a> {
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
     names: Option<Arc<cte::PlanNames>>,
     ctes: HashSet<MaterializedCteId>,
-    reader_columns: HashMap<Column, Column>,
+    inputs: cte::SelectInputs,
     outer_aggregates: Option<Arc<HashMap<usize, SqlAggregateBinding>>>,
 }
 
@@ -65,7 +64,7 @@ impl<'a> Unparser<'a> {
             outer_aggregates: None,
             names: None,
             ctes: HashSet::new(),
-            reader_columns: HashMap::new(),
+            inputs: cte::SelectInputs::default(),
         }
     }
 
@@ -77,7 +76,7 @@ impl<'a> Unparser<'a> {
             outer_aggregates: self.outer_aggregates.clone(),
             names: self.names.clone(),
             ctes: self.ctes.clone(),
-            reader_columns: HashMap::new(),
+            inputs: self.inputs.nested(),
         }
     }
 

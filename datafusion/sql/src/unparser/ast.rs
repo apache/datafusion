@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    self, LimitClause, OrderByKind, SelectFlavor, visit_expressions_mut,
+    self, LimitClause, OrderByKind, SelectFlavor, VisitMut, VisitorMut,
 };
 
 #[derive(Clone)]
@@ -288,33 +288,46 @@ impl SelectBuilder {
         self
     }
 
-    /// Replaces the selection with a new value.
-    ///
-    /// This function is used to replace a specific expression within the selection.
-    /// Unlike the `selection` method which combines existing and new selections with AND,
-    /// this method searches for and replaces occurrences of a specific expression.
-    ///
-    /// This method is primarily used to modify LEFT MARK JOIN expressions.
-    /// When processing a LEFT MARK JOIN, we need to replace the placeholder expression
-    /// with the actual join condition in the selection clause.
-    ///
-    /// # Arguments
-    ///
-    /// * `existing_expr` - The expression to replace
-    /// * `value` - The new expression to set as the selection
+    /// Replace a mark column with its membership test in this SELECT.
     pub fn replace_mark(
         &mut self,
         existing_expr: &ast::Expr,
         value: &ast::Expr,
     ) -> &mut Self {
-        if let Some(selection) = &mut self.selection {
-            let _ = visit_expressions_mut(selection, |expr| {
-                if expr == existing_expr {
-                    *expr = value.clone();
-                }
-                ControlFlow::<()>::Continue(())
-            });
+        struct ReplaceMark<'a> {
+            mark: &'a ast::Expr,
+            value: &'a ast::Expr,
+            depth: usize,
         }
+
+        impl VisitorMut for ReplaceMark<'_> {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+                self.depth += 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+                self.depth -= 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+                if self.depth == 0 && expr == self.mark {
+                    *expr = self.value.clone();
+                }
+                ControlFlow::Continue(())
+            }
+        }
+
+        let mut visitor = ReplaceMark {
+            mark: existing_expr,
+            value,
+            depth: 0,
+        };
+        let _ = self.projection.visit(&mut visitor);
+        let _ = self.selection.visit(&mut visitor);
         self
     }
 

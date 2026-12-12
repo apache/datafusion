@@ -115,7 +115,7 @@ impl Unparser<'_> {
         })
     }
 
-    fn distinct_from_to_sql(
+    pub(super) fn distinct_from_to_sql(
         &self,
         left: ast::Expr,
         right: ast::Expr,
@@ -911,7 +911,7 @@ impl Unparser<'_> {
     }
 
     pub fn col_to_sql(&self, col: &Column) -> Result<ast::Expr> {
-        let col = self.reader_columns.get(col).unwrap_or(col);
+        let col = self.inputs.columns.get(col).unwrap_or(col);
         let name = self.column_alias_to_sql(&col.name)?;
         if let Some(table_ref) = &col.relation {
             let qualifiers = if self.dialect.full_qualified_col() {

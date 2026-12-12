@@ -608,6 +608,33 @@ the PostgreSQL unparser emit `AS MATERIALIZED`. Other dialects must opt in to
 that syntax. Some optimized plans still contain operators that the unparser
 cannot express in SQL.
 
+A correlated set operation makes two different comparisons. In the query
+below, `s.k = o.k` selects rows for one request. If either key is NULL,
+the row fails that test. Then `INTERSECT` compares the selected values
+with the right set. It treats two NULLs as equal.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, t.v
+FROM (VALUES (1, 1), (2, 2), (3, 1), (4, 3)) AS o(id, k)
+CROSS JOIN LATERAL (
+  SELECT s.v FROM (VALUES (1, NULL), (1, NULL), (2, 2), (3, 3)) AS s(k, v)
+  WHERE s.k = o.k
+  INTERSECT
+  SELECT j.v FROM (VALUES (2), (NULL)) AS j(v)
+) AS t
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Requests 1 and 3 each return one NULL. They share a key, but each request
+has its own result. Request 2 returns 2. Replacing `INTERSECT` with `EXCEPT`
+returns only request 4, with value 3. With `EXCEPT ALL`, requests 1 and 3
+also return one NULL each because the right side removes only one of the
+two copies.
+
 A bounded correlated recursive CTE runs a separate sequence of working
 tables for each binding. A binding with an empty seed never enters the recursive
 term. A binding whose working table becomes empty also stops, even if another

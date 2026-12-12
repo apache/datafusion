@@ -5049,3 +5049,62 @@ fn materialized_cte_reads_by_position_and_identity() -> Result<()> {
     assert_contains!(error.to_string(), "AS MATERIALIZED");
     Ok(())
 }
+
+#[test]
+fn join_key_null_equality() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+    let render = |kind, equality| -> Result<_> {
+        let left = table_scan(Some("l"), &schema, None)?;
+        let right = table_scan(Some("r"), &schema, None)?.build()?;
+        let plan = left
+            .join_detailed(right, kind, (vec!["l.k"], vec!["r.k"]), None, equality)?
+            .project([col("l.k")])?
+            .build()?;
+        plan_to_sql(&plan)
+    };
+    assert_snapshot!(
+        render(JoinType::Inner, NullEquality::NullEqualsNothing)?,
+        @"SELECT l.k FROM l INNER JOIN r ON l.k = r.k"
+    );
+    assert_snapshot!(
+        render(JoinType::Inner, NullEquality::NullEqualsNull)?,
+        @"SELECT l.k FROM l INNER JOIN r ON (l.k IS NOT DISTINCT FROM r.k)"
+    );
+    assert_snapshot!(
+        render(JoinType::LeftSemi, NullEquality::NullEqualsNull)?,
+        @"SELECT l.k FROM l WHERE EXISTS (SELECT 1 FROM r WHERE (l.k IS NOT DISTINCT FROM r.k))"
+    );
+    Ok(())
+}
+
+#[test]
+fn null_aware_membership_scope() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+    ]);
+    let left = table_scan(Some("l"), &schema, None)?;
+    let right = table_scan(Some("r"), &schema, None)?.build()?;
+    let plan = left
+        .join_detailed_with_options(
+            right,
+            JoinType::LeftAnti,
+            (vec!["l.v", "l.k"], vec!["r.v", "r.k"]),
+            None,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
+        .build()?;
+    assert_contains!(
+        plan_to_sql(&plan).unwrap_err().to_string(),
+        "membership keys"
+    );
+    let LogicalPlan::Join(join) = plan else {
+        unreachable!()
+    };
+    let plan = LogicalPlan::Join(join.with_null_aware_value_keys(1));
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT l.k, l.v FROM l WHERE l.v NOT IN (SELECT r.v FROM r WHERE (l.k = r.k))");
+    Ok(())
+}

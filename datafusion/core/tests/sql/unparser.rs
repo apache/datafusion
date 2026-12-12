@@ -1523,3 +1523,251 @@ async fn optimized_correlated_join_distinguishes_equal_field_names() -> Result<(
     );
     Ok(())
 }
+
+async fn join_context() -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    Ok(ctx)
+}
+
+async fn assert_join_roundtrip(sql: &str, expected: &[&str]) -> Result<()> {
+    let ctx = join_context().await?;
+    let state = ctx.state();
+    let original = state.create_logical_plan(sql).await?;
+    let optimized = state.optimize(&original)?;
+    for (query, source) in [
+        (sql.to_owned(), &original),
+        (plan_to_sql(&original)?.to_string(), &original),
+        (plan_to_sql(&optimized)?.to_string(), &optimized),
+    ] {
+        let df = ctx.sql(&query).await?;
+        assert_eq!(
+            df.schema().as_arrow(),
+            source.schema().as_arrow(),
+            "{query}"
+        );
+        let result = df.collect().await?;
+        let rows = arrow::util::pretty::pretty_format_batches(&result)?.to_string();
+        assert_eq!(rows, expected.join("\n"), "{query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_join_nullable_asof_bucket() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT l.id, r.ts FROM (VALUES (1,8,NULL,2), (2,8,2,2), (1,8,NULL,2)) l(id,ts,bucket,lim)
+         ASOF JOIN LATERAL (
+            SELECT i.ts FROM (VALUES (6,NULL,1), (7,2,1)) i(ts,bucket,v)
+            WHERE i.bucket IS NOT DISTINCT FROM l.bucket AND i.v < l.lim
+         ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id",
+        &["+----+----+", "| id | ts |", "+----+----+", "| 1  | 6  |", "| 1  | 6  |", "| 2  | 7  |", "+----+----+"],
+    ).await
+}
+
+#[tokio::test]
+async fn roundtrip_join_set_inputs() -> Result<()> {
+    for (operation, expected) in [
+        ("INTERSECT", &["| 1  |   |", "| 1  |   |", "| 2  | 7 |"][..]),
+        ("INTERSECT ALL", &["| 1  |   |", "| 1  |   |", "| 2  | 7 |"]),
+        ("EXCEPT", &["| 3  | 8 |"]),
+        ("EXCEPT ALL", &["| 1  |   |", "| 1  |   |", "| 3  | 8 |"]),
+    ] {
+        let sql = format!(
+            "SELECT o.id, t.v FROM (VALUES (1,1), (1,1), (2,2), (3,3), (4,NULL)) o(id,k)
+             CROSS JOIN LATERAL (
+                SELECT s.v FROM (VALUES (1,NULL),(1,NULL),(2,7),(3,8),(NULL,9)) s(k,v)
+                WHERE s.k = o.k
+                {operation}
+                SELECT j.v FROM (VALUES (NULL,1),(7,2),(19,3),(9,NULL)) j(v,k)
+                WHERE j.k = o.k
+             ) t ORDER BY o.id"
+        );
+        let mut rows = vec!["+----+---+", "| id | v |", "+----+---+"];
+        rows.extend_from_slice(expected);
+        rows.push("+----+---+");
+        assert_join_roundtrip(&sql, &rows).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_join_scalar_source() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT (SELECT COUNT(o.k)) AS n FROM (VALUES (1), (NULL), (2)) o(k)",
+        &["+---+", "| n |", "+---+", "| 2 |", "+---+"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_join_marks_in_projection() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.k, 1 NOT IN (
+             SELECT i.v FROM (VALUES (1, NULL), (2, 1)) i(k, v) WHERE i.k = o.k
+         ) AS absent FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k",
+        &[
+            "+---+--------+",
+            "| k | absent |",
+            "+---+--------+",
+            "| 1 |        |",
+            "| 2 | false  |",
+            "| 3 | true   |",
+            "+---+--------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_join_sibling_projections() -> Result<()> {
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, col};
+
+    let ctx = SessionContext::new();
+    let state = ctx.state();
+    let mut plan = LogicalPlanBuilder::from(
+        state
+            .create_logical_plan("SELECT * FROM (VALUES (1), (2), (1)) a(k)")
+            .await?,
+    );
+    for (name, value) in [("b", 27), ("c", 85)] {
+        let input = state
+            .create_logical_plan(&format!(
+                "SELECT {name}.v, {name}.k FROM (VALUES (1,{value}),(2,9)) {name}(k,v)"
+            ))
+            .await?;
+        plan = plan.join(
+            input,
+            JoinType::Inner,
+            (vec!["a.k"], vec![format!("{name}.k")]),
+            None,
+        )?;
+    }
+    let tested = state
+        .create_logical_plan("SELECT d.v FROM (VALUES (27)) d(v)")
+        .await?;
+    let plan = plan
+        .join(tested, JoinType::LeftSemi, (vec!["b.v"], vec!["d.v"]), None)?
+        .project([col("b.v").alias("x"), col("c.v").alias("y")])?
+        .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    let result = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| x  | y  |",
+            "+----+----+",
+            "| 27 | 85 |",
+            "| 27 | 85 |",
+            "+----+----+"
+        ],
+        &result
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_join_shared_projections() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.id, t.lx, t.ry
+         FROM (VALUES (1, 10), (2, 20), (3, 20), (4, NULL)) o(id, k)
+         LEFT JOIN LATERAL (
+           WITH shared(x, y) AS MATERIALIZED (
+             SELECT o.k, o.k + 1 WHERE o.k IS NOT NULL
+           )
+           SELECT l.x AS lx, r.y AS ry FROM shared l CROSS JOIN shared r
+         ) t ON TRUE
+         ORDER BY o.id",
+        &[
+            "+----+----+----+",
+            "| id | lx | ry |",
+            "+----+----+----+",
+            "| 1  | 10 | 11 |",
+            "| 2  | 20 | 21 |",
+            "| 3  | 20 | 21 |",
+            "| 4  |    |    |",
+            "+----+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_join_nested_marks() -> Result<()> {
+    let ctx = join_context().await?;
+    let state = ctx.state();
+    let member = "o.k IN (SELECT i.v FROM (VALUES (1,1), (2,NULL), (3,7)) i(k,v)
+                           WHERE i.k = o.k)";
+    let present = "EXISTS (SELECT 1 FROM (VALUES (1), (3)) j(k) WHERE j.k = o.k)";
+    let requests = "(VALUES (1,1), (2,2), (3,3), (4,2), (5,NULL)) o(id,k)";
+    for (select, expected) in [
+        (
+            format!("({member}) AS mem, {present} AS present"),
+            [
+                "+----+-------+---------+",
+                "| id | mem   | present |",
+                "+----+-------+---------+",
+                "| 1  | true  | true    |",
+                "| 2  |       | false   |",
+                "| 3  | false | true    |",
+                "| 4  |       | false   |",
+                "| 5  | false | false   |",
+                "+----+-------+---------+",
+            ],
+        ),
+        (
+            format!("{present} AS present, ({member}) AS mem"),
+            [
+                "+----+---------+-------+",
+                "| id | present | mem   |",
+                "+----+---------+-------+",
+                "| 1  | true    | true  |",
+                "| 2  | false   |       |",
+                "| 3  | true    | false |",
+                "| 4  | false   |       |",
+                "| 5  | false   | false |",
+                "+----+---------+-------+",
+            ],
+        ),
+        (
+            format!(
+                "CASE WHEN {member} THEN 2 WHEN {present} THEN 1 ELSE 0 END AS weight"
+            ),
+            [
+                "+----+--------+",
+                "| id | weight |",
+                "+----+--------+",
+                "| 1  | 2      |",
+                "| 2  | 0      |",
+                "| 3  | 1      |",
+                "| 4  | 0      |",
+                "| 5  | 0      |",
+                "+----+--------+",
+            ],
+        ),
+    ] {
+        let sql = format!("SELECT o.id, {select} FROM {requests} ORDER BY o.id");
+        let original = state.create_logical_plan(&sql).await?;
+        let optimized = state.optimize(&original)?;
+        // The optimizer conservatively marks every mark column nullable.
+        // SQL EXISTS has a non-nullable result in either reconstruction.
+        for query in [
+            sql,
+            plan_to_sql(&original)?.to_string(),
+            plan_to_sql(&optimized)?.to_string(),
+        ] {
+            let df = ctx.sql(&query).await?;
+            assert_eq!(
+                df.schema().as_arrow(),
+                original.schema().as_arrow(),
+                "{query}"
+            );
+            let result = df.collect().await?;
+            datafusion::assert_batches_eq!(expected, &result);
+        }
+    }
+    Ok(())
+}

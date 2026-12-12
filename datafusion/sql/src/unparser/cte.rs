@@ -9,15 +9,16 @@ use super::ast::{
 use super::rewrite::subquery_alias_inner_query_and_columns;
 use super::{Unparser, dialect::Dialect};
 use datafusion_common::{
-    Column, DFSchema, Result, TableReference, internal_datafusion_err, not_impl_err,
-    tree_node::{TreeNode, TreeNodeRecursion},
+    Column, DFSchema, DFSchemaRef, Result, TableReference, internal_datafusion_err,
+    not_impl_err, tree_node::TreeNodeRecursion,
 };
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
+    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
     MaterializedCtePlan, MaterializedCteScan,
 };
 use sqlparser::ast::{self, helpers::attached_token::AttachedToken};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct CteNames {
     table: String,
@@ -28,6 +29,8 @@ struct CteNames {
 pub(super) struct PlanNames {
     ctes: HashMap<MaterializedCteId, CteNames>,
     pub(super) columns: HashMap<String, String>,
+    relations: HashSet<String>,
+    marks: HashMap<Column, String>,
 }
 
 impl PlanNames {
@@ -35,11 +38,12 @@ impl PlanNames {
         matches!(
             node,
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
-        ) || node
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| dialect.is_reserved_column_name(field.name()))
+        ) || matches!(node, LogicalPlan::Join(j) if Unparser::existence_inputs(j).is_some())
+            || node
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| dialect.is_reserved_column_name(field.name()))
     }
 
     pub(super) fn new(plan: &LogicalPlan, dialect: &dyn Dialect) -> Result<Self> {
@@ -48,8 +52,17 @@ impl PlanNames {
         let mut producers = vec![];
         let mut fields = HashSet::new();
         let mut reserved = vec![];
+        let mut marks = vec![];
         plan.apply_with_subqueries(|node| {
             match node {
+                LogicalPlan::Join(join)
+                    if matches!(
+                        join.join_type,
+                        JoinType::LeftMark | JoinType::RightMark
+                    ) =>
+                {
+                    marks.push(join.schema.columns().pop().unwrap());
+                }
                 LogicalPlan::TableScan(scan) => {
                     relations.insert(scan.table_name.table().to_owned());
                 }
@@ -83,11 +96,39 @@ impl PlanNames {
 
         // Replanning rejects the optimizer's private column names. Each
         // reference must use the same spelling as its defining projection.
-        let available = (1..)
+        let mut available = (1..)
             .map(|n| format!("__column_{n}"))
             .filter(|name| !fields.contains(name));
-        names.columns.extend(reserved.into_iter().zip(available));
+        names
+            .columns
+            .extend(reserved.into_iter().zip(available.by_ref()));
+        names.marks.extend(marks.into_iter().zip(available));
+        names.relations = relations;
         Ok(names)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SelectInputs {
+    pub(super) columns: HashMap<Column, Column>,
+    derived: Vec<(DFSchemaRef, ast::TableAlias)>,
+    projected_marks: HashSet<Column>,
+    next_alias: usize,
+}
+
+impl SelectInputs {
+    pub(super) fn nested(&self) -> Self {
+        // A correlated child can still reference an outer alias.
+        Self {
+            next_alias: self.next_alias,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn alias(&self, schema: &DFSchemaRef) -> Option<&ast::TableAlias> {
+        self.derived
+            .iter()
+            .find_map(|(input, alias)| Arc::ptr_eq(input, schema).then_some(alias))
     }
 }
 
@@ -99,60 +140,173 @@ fn has_multiple_qualifiers(scan: &MaterializedCteScan) -> bool {
 }
 
 impl Unparser<'_> {
-    // An optimized join can materialize both l.v and r.v. A SQL reader has
-    // one table name, so references in its SELECT must use the producer slots.
-    pub(super) fn bind_reader_columns(&mut self, plan: &LogicalPlan) -> Result<()> {
-        if self.ctes.is_empty() {
-            return Ok(());
-        }
-        let mut bindings = HashMap::new();
-        plan.apply(|node| {
-            match node {
-                LogicalPlan::SubqueryAlias(_)
-                | LogicalPlan::Subquery(_)
-                | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => {
-                    return Ok(TreeNodeRecursion::Jump);
-                }
-                LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
-                    if has_multiple_qualifiers(scan) =>
+    // SELECT expressions are built before FROM. Follow only inputs that
+    // stay in this SELECT. A derived query binds its own inputs.
+    pub(super) fn bind_input_columns(&mut self, plan: &LogicalPlan) -> Result<()> {
+        self.bind_select_inputs(plan, false)
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn bind_select_inputs(&mut self, plan: &LogicalPlan, projected: bool) -> Result<()> {
+        match plan {
+            LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Subquery(_)
+            | LogicalPlan::Union(_) => (),
+            LogicalPlan::Projection(projection) if projected => {
+                let mut names = HashSet::new();
+                if projection
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|field| !names.insert(field.name()))
                 {
-                    let name = self.reader_name(scan)?;
-                    let table = TableReference::bare(name.table.clone());
-                    for (index, column) in scan.schema().columns().into_iter().enumerate()
-                    {
-                        let slot = scan.projection().map_or(index, |slots| slots[index]);
-                        bindings.insert(
-                            column,
-                            Column::new(Some(table.clone()), name.columns[slot].clone()),
+                    self.bind_derived_input(&projection.schema)?;
+                }
+            }
+            LogicalPlan::Projection(projection) => {
+                if let Some(names) = &self.names
+                    && !names.marks.is_empty()
+                {
+                    for expr in &projection.expr {
+                        self.inputs.projected_marks.extend(
+                            expr.column_refs()
+                                .into_iter()
+                                .filter(|column| names.marks.contains_key(*column))
+                                .cloned(),
                         );
                     }
                 }
-                _ => (),
+                self.bind_select_inputs(&projection.input, true)?;
             }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        self.reader_columns = bindings;
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                self.bind_select_inputs(cte.continuation(), projected)?;
+            }
+            LogicalPlan::Join(join) => {
+                // A projected mark is already evaluated. Inlining its EXISTS
+                // inside a conditional expression changes when it runs.
+                if matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark)
+                    && self
+                        .inputs
+                        .projected_marks
+                        .contains(&join.schema.columns().pop().unwrap())
+                {
+                    self.bind_derived_input(&join.schema)?;
+                } else if let Some((retained, _)) = Self::existence_inputs(join) {
+                    self.bind_existence_input(retained, projected)?;
+                } else {
+                    for input in [&join.left, &join.right] {
+                        let input = Self::unwrap_qualified_passthrough_join_projection(
+                            Arc::clone(input),
+                        );
+                        if let LogicalPlan::Projection(p) = input.as_ref()
+                            && p.schema.iter().any(|(q, _)| q.is_some())
+                        {
+                            self.bind_derived_input(&p.schema)?;
+                        } else {
+                            self.bind_select_inputs(&input, true)?;
+                        }
+                    }
+                }
+            }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
+                if has_multiple_qualifiers(scan) =>
+            {
+                let name = self
+                    .names
+                    .as_ref()
+                    .and_then(|names| names.ctes.get(&scan.id()))
+                    .ok_or_else(|| {
+                        internal_datafusion_err!("Missing materialized CTE name")
+                    })?;
+                let table = TableReference::bare(name.table.clone());
+                for (index, column) in scan.schema().columns().into_iter().enumerate() {
+                    let slot = scan.projection().map_or(index, |slots| slots[index]);
+                    self.inputs.columns.insert(
+                        column,
+                        Column::new(Some(table.clone()), name.columns[slot].clone()),
+                    );
+                }
+            }
+            _ => {
+                if let [input] = plan.inputs().as_slice() {
+                    self.bind_select_inputs(input, projected)?;
+                }
+            }
+        }
         Ok(())
     }
 
-    pub(super) fn reader_select_item(
+    pub(super) fn bind_existence_input(
+        &mut self,
+        input: &LogicalPlan,
+        projected: bool,
+    ) -> Result<()> {
+        if Self::derive_existence_input(input) {
+            self.bind_derived_input(input.schema())
+        } else {
+            self.bind_select_inputs(input, projected)
+        }
+    }
+
+    fn bind_derived_input(&mut self, schema: &DFSchemaRef) -> Result<()> {
+        let names = self
+            .names
+            .as_ref()
+            .ok_or_else(|| internal_datafusion_err!("Missing join input names"))?;
+        let alias = loop {
+            self.inputs.next_alias += 1;
+            let alias = format!("__input_{}", self.inputs.next_alias);
+            if !names.relations.contains(&alias) {
+                break alias;
+            }
+        };
+        let table = TableReference::bare(alias.clone());
+        let mut slots = vec![];
+        for (slot, column) in schema.columns().into_iter().enumerate() {
+            let field = if self.dialect.supports_column_alias_in_table_alias() {
+                let field = format!("c{slot}");
+                slots.push(self.column_alias_to_sql(&field)?);
+                field
+            } else if schema.fields_with_unqualified_name(&column.name).len() == 1 {
+                column.name.clone()
+            } else {
+                return not_impl_err!(
+                    "This dialect cannot disambiguate duplicate join input names"
+                );
+            };
+            self.inputs
+                .columns
+                .insert(column, Column::new(Some(table.clone()), field));
+        }
+        self.inputs
+            .derived
+            .push((Arc::clone(schema), self.new_table_alias(alias, slots)));
+        Ok(())
+    }
+
+    pub(super) fn input_select_item(
         &self,
         expr: &Expr,
         output: &DFSchema,
     ) -> Result<ast::SelectItem> {
         if let Expr::Column(column) = expr
-            && let Some(slot) = self.reader_columns.get(column)
+            && let Some(slot) = self
+                .inputs
+                .columns
+                .get(column)
+                .map(|slot| &slot.name)
+                .or_else(|| self.names.as_ref()?.marks.get(column))
         {
-            // Removing qualifiers must not turn two different fields into
-            // two aliases for the same SQL column name.
-            let name = if output.fields_with_unqualified_name(&column.name).len() > 1 {
-                &slot.name
+            // Replacing a qualified mark with a predicate removes its table
+            // name. Two different predicates can then both be called "mark".
+            let alias = if output.fields_with_unqualified_name(&column.name).len() > 1 {
+                slot
             } else {
                 &column.name
             };
             return Ok(ast::SelectItem::ExprWithAlias {
                 expr: self.col_to_sql(column)?,
-                alias: self.column_alias_to_sql(name)?,
+                alias: self.column_alias_to_sql(alias)?,
             });
         }
         self.select_item_to_sql(expr)
@@ -218,7 +372,7 @@ impl Unparser<'_> {
             materialized: Some(ast::CteAsMaterialized::Materialized),
             closing_paren_token: AttachedToken::empty(),
         });
-        scoped.bind_reader_columns(cte.continuation())?;
+        scoped.inputs.clone_from(&self.inputs);
         scoped.select_to_sql_recursively(cte.continuation(), query, select, relation)
     }
 
@@ -253,7 +407,7 @@ impl Unparser<'_> {
                     .columns()
                     .into_iter()
                     .map(|column| {
-                        self.reader_select_item(&Expr::Column(column), scan.schema())
+                        self.input_select_item(&Expr::Column(column), scan.schema())
                     })
                     .collect::<Result<Vec<_>>>()?;
                 select.projection(columns);

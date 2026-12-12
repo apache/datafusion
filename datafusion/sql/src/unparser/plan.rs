@@ -31,7 +31,7 @@ use crate::unparser::{
 use crate::utils::UNNEST_PLACEHOLDER;
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
+    Column, DFSchema, DataFusionError, NullEquality, Result, ScalarValue, TableReference,
     assert_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     utils::combine_limit,
@@ -42,10 +42,10 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion_expr::{
-    Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, JoinConstraint,
-    JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, Projection,
-    SkipType, Sort, SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window,
-    expr::Alias,
+    Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, Join,
+    JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan,
+    Operator, Projection, SkipType, Sort, SortExpr, TableScan, Unnest,
+    UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{
@@ -302,7 +302,12 @@ impl Unparser<'_> {
             Ok(TreeNodeRecursion::Continue)
         })?;
         check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
-        if !outer_aggregates.is_empty() || needs_names || !self.ctes.is_empty() {
+        let mut normalized = normalize_union_schema(plan)?;
+        if !self.dialect.supports_qualify() {
+            normalized = rewrite_qualify(normalized)?;
+        }
+        let plan = &normalized;
+        if !outer_aggregates.is_empty() || needs_names || self.names.is_some() {
             let mut scoped = self.scoped();
             if needs_names {
                 scoped.names =
@@ -313,18 +318,15 @@ impl Unparser<'_> {
                 // original expression lets the binder recover its owner.
                 scoped.outer_aggregates = Some(Arc::new(outer_aggregates));
             }
-            scoped.bind_reader_columns(plan)?;
+            if scoped.names.is_some() {
+                scoped.bind_input_columns(plan)?;
+            }
             return scoped.render_plan(plan);
         }
         self.render_plan(plan)
     }
 
     fn render_plan(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
-        let mut plan = normalize_union_schema(plan)?;
-        if !self.dialect.supports_qualify() {
-            plan = rewrite_qualify(plan)?;
-        }
-
         match plan {
             LogicalPlan::Projection(_)
             | LogicalPlan::Filter(_)
@@ -343,11 +345,11 @@ impl Unparser<'_> {
             | LogicalPlan::Statement(_)
             | LogicalPlan::Values(_)
             | LogicalPlan::MaterializedCte(_)
-            | LogicalPlan::Distinct(_) => self.select_to_sql_statement(&plan),
-            LogicalPlan::Dml(_) => self.dml_to_sql(&plan),
-            LogicalPlan::Extension(ref extension) => {
+            | LogicalPlan::Distinct(_) => self.select_to_sql_statement(plan),
+            LogicalPlan::Dml(_) => self.dml_to_sql(plan),
+            LogicalPlan::Extension(extension) => {
                 if extension.node.as_any().is::<SetOperation>() {
-                    self.select_to_sql_statement(&plan)
+                    self.select_to_sql_statement(plan)
                 } else {
                     self.extension_to_statement(extension.node.as_ref())
                 }
@@ -455,6 +457,42 @@ impl Unparser<'_> {
                 rows,
             }));
         }
+        if let LogicalPlan::Join(join) = plan
+            && let LogicalPlan::Distinct(Distinct::All(left)) = join.left.as_ref()
+            && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+            && join.filter.is_none()
+            && !join.null_aware
+            && join.null_equality == NullEquality::NullEqualsNull
+            && join.on.len() == left.schema().fields().len()
+            && join.on.len() == join.right.schema().fields().len()
+            && join
+                .on
+                .iter()
+                .zip(
+                    left.schema()
+                        .columns()
+                        .into_iter()
+                        .zip(join.right.schema().columns()),
+                )
+                .all(|((l, r), (lc, rc))| {
+                    *l == Expr::Column(lc) && *r == Expr::Column(rc)
+                })
+        {
+            // All columns participate positionally in DISTINCT membership.
+            // Restoring the set operator avoids adding an EXISTS scope
+            // between either operand and its enclosing lateral query.
+            let op = if join.join_type == JoinType::LeftAnti {
+                ast::SetOperator::Except
+            } else {
+                ast::SetOperator::Intersect
+            };
+            return self.set_operation_sql(
+                left,
+                &join.right,
+                op,
+                ast::SetQuantifier::None,
+            );
+        }
         let mut select_builder = SelectBuilder::default();
         select_builder.push_from(TableWithJoinsBuilder::default());
         let mut relation_builder = RelationBuilder::default();
@@ -486,6 +524,27 @@ impl Unparser<'_> {
         // table. The enclosing SELECT can still be deep in a chain of readers.
         let select = crate::stack::maybe_grow(|| select_builder.into_select())?;
         Ok(SetExpr::Select(Box::new(select)))
+    }
+
+    fn set_operation_sql(
+        &self,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        op: ast::SetOperator,
+        set_quantifier: ast::SetQuantifier,
+    ) -> Result<SetExpr> {
+        let render_input = |input| {
+            let ast::Statement::Query(query) = self.plan_to_sql(input)? else {
+                return internal_err!("Expected a query as a set-operation input");
+            };
+            Ok(Box::new(SetExpr::Query(query)))
+        };
+        Ok(SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left: render_input(left)?,
+            right: render_input(right)?,
+        })
     }
 
     /// Reconstructs a SELECT SQL statement from a logical plan by
@@ -621,7 +680,7 @@ impl Unparser<'_> {
                         {
                             return Ok(self.build_flatten_value_select_item(alias, None));
                         }
-                        self.reader_select_item(e, &p.schema)
+                        self.input_select_item(e, &p.schema)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 select.projection(items);
@@ -1026,6 +1085,185 @@ impl Unparser<'_> {
         self.project_window_output(&window_expr, select, None)
     }
 
+    pub(super) fn existence_inputs(join: &Join) -> Option<(&LogicalPlan, &LogicalPlan)> {
+        match join.join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                Some((&join.left, &join.right))
+            }
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                Some((&join.right, &join.left))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn derive_existence_input(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::TableScan(scan) => scan.fetch.is_some() || scan.skip.is_some(),
+            LogicalPlan::EmptyRelation(empty)
+                if empty.produce_one_row && empty.schema.fields().is_empty() =>
+            {
+                false
+            }
+            LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => false,
+            LogicalPlan::Projection(p)
+                if matches!(p.input.as_ref(), LogicalPlan::TableScan(_))
+                    && Self::is_qualified_passthrough_projection(p) =>
+            {
+                false
+            }
+            LogicalPlan::Join(join) if Self::existence_inputs(join).is_some() => false,
+            _ => true,
+        }
+    }
+
+    fn existence_input_to_sql(
+        &self,
+        input: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        let Some(alias) = self.inputs.alias(input.schema()) else {
+            // A passthrough has no SQL scope of its own. The owning SELECT
+            // already projects its columns, while the predicate may need more.
+            let input = match input {
+                LogicalPlan::Projection(p) => p.input.as_ref(),
+                input => input,
+            };
+            return self.select_to_sql_recursively(input, query, select, relation);
+        };
+        let projected;
+        let input = if matches!(input, LogicalPlan::Join(j) if Self::existence_inputs(j).is_none())
+            || matches!(input, LogicalPlan::Aggregate(_))
+        {
+            projected = LogicalPlanBuilder::from(input.clone())
+                .project(input.schema().columns())?
+                .build()?;
+            &projected
+        } else {
+            input
+        };
+        self.derive(input, relation, Some(alias.clone()), false)
+    }
+
+    #[inline(never)]
+    fn existence_join_to_sql(
+        &self,
+        join: &Join,
+        retained: &LogicalPlan,
+        tested: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // Nested marks replace references in the enclosing SELECT. Installing
+        // its projection afterwards would discard the child's substitution.
+        if !select.already_projected() {
+            let items = join
+                .schema
+                .columns()
+                .into_iter()
+                .map(|col| self.input_select_item(&Expr::Column(col), &join.schema))
+                .collect::<Result<Vec<_>>>()?;
+            select.projection(items);
+        }
+        self.existence_input_to_sql(retained, query, select, relation)?;
+
+        // The same unqualified binding can occur on both sides. Resolve
+        // each key against its own input before combining the predicates.
+        let mut inner = self.scoped();
+        inner.bind_existence_input(tested, false)?;
+        let mut subquery = Some(QueryBuilder::default());
+        let mut body = SelectBuilder::default();
+        body.push_from(TableWithJoinsBuilder::default());
+        let mut source = RelationBuilder::default();
+        inner.existence_input_to_sql(tested, &mut subquery, &mut body, &mut source)?;
+        let mut from = body.pop_from().unwrap();
+        from.relation(source);
+        body.push_from(from);
+
+        let retained_is_left = matches!(
+            join.join_type,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
+        );
+        let (left, right) = if retained_is_left {
+            (self, &inner)
+        } else {
+            (&inner, self)
+        };
+        let negated = matches!(join.join_type, JoinType::LeftAnti | JoinType::RightAnti);
+        let value_keys = if join.null_aware {
+            if join.on.is_empty()
+                || join.null_equality != NullEquality::NullEqualsNothing
+                || join.null_aware_value_keys > join.on.len()
+                || (join.null_aware_value_keys == 0 && join.on.len() != 1)
+            {
+                return not_impl_err!("Cannot identify null-aware membership keys");
+            }
+            join.null_aware_value_keys.max(1)
+        } else {
+            0
+        };
+        if let Some(filter) = &join.filter {
+            let mut both = self.scoped();
+            both.inputs.columns.clone_from(&self.inputs.columns);
+            both.inputs.columns.extend(inner.inputs.columns.clone());
+            body.selection(Some(both.expr_to_sql(filter)?));
+        }
+        let mut values = vec![];
+        let mut items = vec![];
+        for (index, (l, r)) in join.on.iter().enumerate() {
+            let l = left.expr_to_sql(l)?;
+            let r = right.expr_to_sql(r)?;
+            if index < value_keys {
+                let (outer, inner) = if retained_is_left { (l, r) } else { (r, l) };
+                values.push(outer);
+                items.push(ast::SelectItem::UnnamedExpr(inner));
+            } else {
+                let key = self.join_key_to_sql(l, r, join.null_equality)?;
+                body.selection(Some(
+                    if join.null_equality == NullEquality::NullEqualsNothing {
+                        ast::Expr::Nested(Box::new(key))
+                    } else {
+                        key
+                    },
+                ));
+            }
+        }
+        if items.is_empty() {
+            items.push(ast::SelectItem::UnnamedExpr(ast::Expr::value(
+                ast::Value::Number("1".into(), false),
+            )));
+        }
+        body.projection(items);
+        let mut subquery = subquery.unwrap();
+        subquery.body(Box::new(SetExpr::Select(Box::new(body.into_select()?))));
+        let subquery = Box::new(subquery.into_query()?);
+        let predicate = if values.is_empty() {
+            ast::Expr::Exists { subquery, negated }
+        } else {
+            let expr = if values.len() == 1 {
+                values.pop().unwrap()
+            } else {
+                ast::Expr::Tuple(values)
+            };
+            ast::Expr::InSubquery {
+                expr: Box::new(expr),
+                subquery,
+                negated,
+            }
+        };
+        if matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark) {
+            let mark = join.schema.columns().pop().unwrap();
+            select.replace_mark(&self.col_to_sql(&mark)?, &predicate);
+        } else {
+            select.selection(Some(predicate));
+        }
+        Ok(())
+    }
+
     fn extract_join_input_table_scan_filters(
         plan: &Arc<LogicalPlan>,
         table_scan_filters: &mut Vec<Expr>,
@@ -1128,6 +1366,9 @@ impl Unparser<'_> {
                 };
                 // Projection can be top-level plan for derived table
                 if select.already_projected() {
+                    if let Some(alias) = self.inputs.alias(&p.schema) {
+                        return self.derive(plan, relation, Some(alias.clone()), false);
+                    }
                     return self.derive_with_dialect_alias(
                         "derived_projection",
                         plan,
@@ -1678,16 +1919,52 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(input, query, select, relation)
             }
             LogicalPlan::Join(join) => {
-                let mut table_scan_filters = vec![];
-                let (left_plan, right_plan) = match join.join_type {
-                    JoinType::RightSemi | JoinType::RightAnti => {
-                        (&join.right, &join.left)
+                if let Some((retained, tested)) = Self::existence_inputs(join) {
+                    if let Some(alias) = self.inputs.alias(&join.schema) {
+                        return self.derive(plan, relation, Some(alias.clone()), false);
                     }
-                    _ => (&join.left, &join.right),
-                };
-                // If there's an outer projection plan, it will already set up the projection.
-                // In that case, we don't need to worry about setting up the projection here.
-                // The outer projection plan will handle projecting the correct columns.
+                    return self.existence_join_to_sql(
+                        join, retained, tested, query, select, relation,
+                    );
+                }
+
+                let (left_plan, right_plan) = (&join.left, &join.right);
+                if join.join_type == JoinType::Inner
+                    && join.on.is_empty()
+                    && join.filter.is_none()
+                {
+                    // A SELECT without FROM contributes one empty tuple. It
+                    // cannot anchor a SQL join, but it is the product identity.
+                    for (input, other) in
+                        [(left_plan, right_plan), (right_plan, left_plan)]
+                    {
+                        if matches!(input.as_ref(), LogicalPlan::EmptyRelation(empty)
+                            if empty.produce_one_row && empty.schema.fields().is_empty())
+                        {
+                            return self.select_to_sql_recursively(
+                                other, query, select, relation,
+                            );
+                        }
+                    }
+                }
+                let mut table_scan_filters = vec![];
+                if !select.already_projected()
+                    && !join.schema.fields().is_empty()
+                    && [left_plan, right_plan].iter().any(|input| {
+                        self.inputs.alias(input.schema()).is_some()
+                            || matches!(input.as_ref(), LogicalPlan::MaterializedCte(_))
+                    })
+                {
+                    let items = join
+                        .schema
+                        .columns()
+                        .into_iter()
+                        .map(|column| {
+                            self.input_select_item(&Expr::Column(column), &join.schema)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    select.projection(items);
+                }
                 let already_projected = select.already_projected();
 
                 let left_plan = Self::extract_join_input_table_scan_filters(
@@ -1748,6 +2025,7 @@ impl Unparser<'_> {
                     join.join_constraint,
                     &join.on,
                     join_filters.as_ref(),
+                    join.null_equality,
                 )?;
 
                 let right_projection: Option<Vec<ast::SelectItem>> = if !already_projected
@@ -1757,102 +2035,32 @@ impl Unparser<'_> {
                     None
                 };
 
-                match join.join_type {
-                    JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::LeftMark
-                    | JoinType::RightSemi
-                    | JoinType::RightAnti
-                    | JoinType::RightMark => {
-                        let mut query_builder = QueryBuilder::default();
-                        let mut from = TableWithJoinsBuilder::default();
-                        let mut exists_select: SelectBuilder = SelectBuilder::default();
-                        from.relation(right_relation);
-                        exists_select.push_from(from);
-                        if let Some(filter) = &join.filter {
-                            exists_select.selection(Some(self.expr_to_sql(filter)?));
-                        }
-                        for (left, right) in &join.on {
-                            exists_select.selection(Some(
-                                self.expr_to_sql(&left.clone().eq(right.clone()))?,
-                            ));
-                        }
-                        exists_select.projection(vec![ast::SelectItem::UnnamedExpr(
-                            ast::Expr::value(ast::Value::Number("1".to_string(), false)),
-                        )]);
-                        query_builder.body(Box::new(SetExpr::Select(Box::new(
-                            exists_select.into_select()?,
-                        ))));
+                let Ok(Some(relation)) = right_relation.into_table_factor() else {
+                    return internal_err!("Failed to build right relation");
+                };
+                let ast_join = ast::Join {
+                    relation,
+                    global: false,
+                    join_operator: self
+                        .join_operator_to_sql(join.join_type, join_constraint)?,
+                };
+                let mut from = select.pop_from().unwrap();
+                from.push_join(ast_join);
+                select.push_from(from);
+                if !already_projected {
+                    let Some(left_projection) = left_projection else {
+                        return internal_err!("Left projection is missing");
+                    };
 
-                        let negated = match join.join_type {
-                            JoinType::LeftSemi
-                            | JoinType::RightSemi
-                            | JoinType::LeftMark
-                            | JoinType::RightMark => false,
-                            JoinType::LeftAnti | JoinType::RightAnti => true,
-                            _ => unreachable!(),
-                        };
-                        let exists_expr = ast::Expr::Exists {
-                            subquery: Box::new(query_builder.into_query()?),
-                            negated,
-                        };
+                    let Some(right_projection) = right_projection else {
+                        return internal_err!("Right projection is missing");
+                    };
 
-                        match join.join_type {
-                            JoinType::LeftMark | JoinType::RightMark => {
-                                let source_schema =
-                                    if join.join_type == JoinType::LeftMark {
-                                        right_plan.schema()
-                                    } else {
-                                        left_plan.schema()
-                                    };
-                                let (table_ref, _) = source_schema.qualified_field(0);
-                                let column = self.col_to_sql(&Column::new(
-                                    table_ref.cloned(),
-                                    "mark",
-                                ))?;
-                                select.replace_mark(&column, &exists_expr);
-                            }
-                            _ => {
-                                select.selection(Some(exists_expr));
-                            }
-                        }
-                        if let Some(projection) = left_projection {
-                            select.projection(projection);
-                        }
-                    }
-                    JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::Right
-                    | JoinType::Full => {
-                        let Ok(Some(relation)) = right_relation.into_table_factor()
-                        else {
-                            return internal_err!("Failed to build right relation");
-                        };
-                        let ast_join = ast::Join {
-                            relation,
-                            global: false,
-                            join_operator: self
-                                .join_operator_to_sql(join.join_type, join_constraint)?,
-                        };
-                        let mut from = select.pop_from().unwrap();
-                        from.push_join(ast_join);
-                        select.push_from(from);
-                        if !already_projected {
-                            let Some(left_projection) = left_projection else {
-                                return internal_err!("Left projection is missing");
-                            };
-
-                            let Some(right_projection) = right_projection else {
-                                return internal_err!("Right projection is missing");
-                            };
-
-                            let projection = left_projection
-                                .into_iter()
-                                .chain(right_projection)
-                                .collect();
-                            select.projection(projection);
-                        }
-                    }
+                    let projection = left_projection
+                        .into_iter()
+                        .chain(right_projection)
+                        .collect();
+                    select.projection(projection);
                 }
 
                 Ok(())
@@ -2099,23 +2307,9 @@ impl Unparser<'_> {
                             vec![],
                         );
                     }
-                    let render_input = |input| {
-                        let ast::Statement::Query(query) =
-                            self.select_to_sql_statement(input)?
-                        else {
-                            return internal_err!(
-                                "Expected a query as a set-operation input"
-                            );
-                        };
-                        Ok(Box::new(SetExpr::Query(query)))
-                    };
                     let (left, right) = set.sides();
-                    let body = SetExpr::SetOperation {
-                        op,
-                        set_quantifier: ast::SetQuantifier::All,
-                        left: render_input(left)?,
-                        right: render_input(right)?,
-                    };
+                    let body =
+                        self.set_operation_sql(left, right, op, ast::SetQuantifier::All)?;
                     query.as_mut().unwrap().body(Box::new(body));
                     return Ok(());
                 }
@@ -2402,8 +2596,12 @@ impl Unparser<'_> {
         let Ok(Some(relation)) = right_relation.into_table_factor() else {
             return internal_err!("Failed to build ASOF right relation");
         };
-        let constraint =
-            self.join_constraint_to_sql(join.join_constraint, &join.on, None)?;
+        let constraint = self.join_constraint_to_sql(
+            join.join_constraint,
+            &join.on,
+            None,
+            NullEquality::NullEqualsNothing,
+        )?;
         let match_condition = self.expr_to_sql(&Expr::BinaryExpr(BinaryExpr::new(
             Box::new(join.match_condition.left.clone()),
             join.match_condition.op,
@@ -2734,6 +2932,8 @@ impl Unparser<'_> {
         matches!(
             plan,
             LogicalPlan::Aggregate(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::AsOfJoin(_)
                 | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
                 | LogicalPlan::Window(_)
                 | LogicalPlan::Sort(_)
@@ -2819,7 +3019,7 @@ impl Unparser<'_> {
             .all(|expr| matches!(expr, Expr::Column(column) if column.relation.is_some()))
     }
 
-    fn unwrap_qualified_passthrough_join_projection(
+    pub(super) fn unwrap_qualified_passthrough_join_projection(
         plan: Arc<LogicalPlan>,
     ) -> Arc<LogicalPlan> {
         if let LogicalPlan::Projection(projection) = plan.as_ref()
@@ -3208,78 +3408,69 @@ impl Unparser<'_> {
         Some(ast::JoinConstraint::Using(object_names))
     }
 
-    /// Convert a join constraint and associated conditions and filter to a SQL AST node
+    fn join_key_to_sql(
+        &self,
+        left: ast::Expr,
+        right: ast::Expr,
+        equality: NullEquality,
+    ) -> Result<ast::Expr> {
+        // IS predicates bind more weakly than equality. Without the
+        // parentheses, a NULL flag can be compared with the value itself.
+        let operand = |expr| match expr {
+            ast::Expr::IsNull(_)
+            | ast::Expr::IsNotNull(_)
+            | ast::Expr::IsTrue(_)
+            | ast::Expr::IsNotTrue(_)
+            | ast::Expr::IsFalse(_)
+            | ast::Expr::IsNotFalse(_)
+            | ast::Expr::IsUnknown(_)
+            | ast::Expr::IsNotUnknown(_) => ast::Expr::Nested(Box::new(expr)),
+            _ => expr,
+        };
+        let (left, right) = (operand(left), operand(right));
+        match equality {
+            NullEquality::NullEqualsNothing => {
+                Ok(self.binary_op_to_sql(left, right, ast::BinaryOperator::Eq))
+            }
+            NullEquality::NullEqualsNull => self.distinct_from_to_sql(left, right, false),
+        }
+    }
+
     fn join_constraint_to_sql(
         &self,
         constraint: JoinConstraint,
         conditions: &[(Expr, Expr)],
         filter: Option<&Expr>,
+        equality: NullEquality,
     ) -> Result<ast::JoinConstraint> {
-        match (constraint, conditions, filter) {
-            // No constraints
-            (JoinConstraint::On | JoinConstraint::Using, [], None) => {
-                Ok(ast::JoinConstraint::None)
-            }
-
-            (JoinConstraint::Using, conditions, None) => {
-                match self.join_using_to_sql(conditions) {
-                    Some(using) => Ok(using),
-                    // As above, this should not be reachable from parsed SQL,
-                    // but a user could create this; we "downgrade" to ON.
-                    None => self.join_conditions_to_sql_on(conditions, None),
-                }
-            }
-
-            // Two cases here:
-            // 1. Straightforward ON case, with possible equi-join conditions
-            //    and additional filters
-            // 2. USING with additional filters; we "downgrade" to ON, because
-            //    you can't use USING with arbitrary filters. (This should not
-            //    be accessible from parsed SQL, but may have been a
-            //    custom-built JOIN by a user.)
-            (JoinConstraint::On | JoinConstraint::Using, conditions, filter) => {
-                self.join_conditions_to_sql_on(conditions, filter)
-            }
+        if constraint == JoinConstraint::Using
+            && !conditions.is_empty()
+            && filter.is_none()
+            && equality == NullEquality::NullEqualsNothing
+            && let Some(using) = self.join_using_to_sql(conditions)
+        {
+            return Ok(using);
         }
-    }
-
-    // Convert a list of equi0join conditions and an optional filter to a SQL ON
-    // AST node, with the equi-join conditions and the filter merged into a
-    // single conditional expression
-    fn join_conditions_to_sql_on(
-        &self,
-        join_conditions: &[(Expr, Expr)],
-        filter: Option<&Expr>,
-    ) -> Result<ast::JoinConstraint> {
-        let mut condition = None;
-        // AND the join conditions together to create the overall condition
-        for (left, right) in join_conditions {
-            // Parse left and right
-            let l = self.expr_to_sql(left)?;
-            let r = self.expr_to_sql(right)?;
-            let e = self.binary_op_to_sql(l, r, ast::BinaryOperator::Eq);
-            condition = match condition {
-                Some(expr) => Some(self.and_op_to_sql(expr, e)),
-                None => Some(e),
-            };
+        let mut predicate = None;
+        for (left, right) in conditions {
+            let key = self.join_key_to_sql(
+                self.expr_to_sql(left)?,
+                self.expr_to_sql(right)?,
+                equality,
+            )?;
+            predicate = Some(match predicate {
+                Some(expr) => self.and_op_to_sql(expr, key),
+                None => key,
+            });
         }
-
-        // Then AND the non-equijoin filter condition as well
-        condition = match (condition, filter) {
-            (Some(expr), Some(filter)) => {
-                Some(self.and_op_to_sql(expr, self.expr_to_sql(filter)?))
-            }
-            (Some(expr), None) => Some(expr),
-            (None, Some(filter)) => Some(self.expr_to_sql(filter)?),
-            (None, None) => None,
-        };
-
-        let constraint = match condition {
-            Some(filter) => ast::JoinConstraint::On(filter),
-            None => ast::JoinConstraint::None,
-        };
-
-        Ok(constraint)
+        if let Some(filter) = filter {
+            let filter = self.expr_to_sql(filter)?;
+            predicate = Some(match predicate {
+                Some(expr) => self.and_op_to_sql(expr, filter),
+                None => filter,
+            });
+        }
+        Ok(predicate.map_or(ast::JoinConstraint::None, ast::JoinConstraint::On))
     }
 
     fn and_op_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
