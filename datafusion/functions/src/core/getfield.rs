@@ -5,13 +5,14 @@
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::{Array, cast::AsArray};
-use arrow::compute::take;
+use arrow::compute::{can_cast_types, take};
 use arrow::datatypes::{DataType, Field, FieldRef};
 
 use datafusion_common::cast::{as_map_array, as_struct_array};
 use datafusion_common::utils::apply_parent_nulls;
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_datafusion_err,
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::ExprSimplifyResult;
@@ -23,7 +24,7 @@ use datafusion_macros::user_doc;
 
 use super::named_struct::NamedStructFunc;
 use super::r#struct::StructFunc;
-use crate::utils::map_lookup;
+use crate::utils::{is_valid_map_lookup_key, map_lookup};
 
 #[user_doc(
     doc_section(label = "Other Functions"),
@@ -317,8 +318,15 @@ impl ScalarUDFImpl for GetFieldFunc {
                 DataType::Map(map_field, _) => {
                     match map_field.data_type() {
                         DataType::Struct(fields)
-                            if let [_, value_field] = &fields[..] =>
+                            if let [key_field, value_field] = &fields[..] =>
                         {
+                            let key_type = args.arg_fields[i].data_type();
+                            if !is_valid_map_lookup_key(key_field.data_type(), key_type) {
+                                return plan_err!(
+                                    "The key type {key_type} does not match the map key type {}",
+                                    key_field.data_type()
+                                );
+                            }
                             // Arrow's MapArray is essentially a ListArray of structs with two columns. They are
                             // often named "key", and "value", but we don't require any specific naming here;
                             // instead, we assume that the second column is the "value" column both here and in
@@ -517,8 +525,27 @@ impl ScalarUDFImpl for GetFieldFunc {
                 arg_types.len()
             );
         }
-        // Accept types as-is, validation happens in return_field_from_args
-        Ok(arg_types.to_vec())
+        // Cast map lookup keys to the map's key type, as `map_extract` does.
+        // Other arguments are validated in return_field_from_args.
+        let mut coerced = arg_types.to_vec();
+        let mut current = &arg_types[0];
+        for key in &mut coerced[1..] {
+            let DataType::Map(map_field, _) = current else {
+                break;
+            };
+            let DataType::Struct(fields) = map_field.data_type() else {
+                break;
+            };
+            let [key_field, value_field] = &fields[..] else {
+                break;
+            };
+            let key_type = key_field.data_type();
+            if !is_valid_map_lookup_key(key_type, key) && can_cast_types(key, key_type) {
+                *key = key_type.clone();
+            }
+            current = value_field.data_type();
+        }
+        Ok(coerced)
     }
 
     fn documentation(&self) -> Option<&Documentation> {
