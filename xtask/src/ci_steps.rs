@@ -41,9 +41,9 @@ static CI_STEPS: &[StepInfo] = &[
     },
     StepInfo {
         command: "test",
-        help_usage: "test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]",
-        help_examples: &["test cli", "test workspace"],
-        help_description: "Run a CI test suite",
+        help_usage: "test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]",
+        help_examples: &["test cli", "test workspace", "test slt --coverage"],
+        help_description: "Run a CI test suite (--coverage is supported for workspace and slt)",
         runner: StepContext::run_test,
     },
 ];
@@ -241,8 +241,15 @@ impl StepContext {
 
     /// Implementation for `cargo xtask ci step test [args]`
     fn run_test(&self, args: &[String]) -> StepResult<CommandSpec> {
-        let [variant] = args else {
-            return Err(StepError::Usage);
+        let (variant, coverage) = match args {
+            [variant] => (variant.as_str(), false),
+            [variant, flag]
+                if matches!(variant.as_str(), "workspace" | "slt")
+                    && flag == "--coverage" =>
+            {
+                (variant.as_str(), true)
+            }
+            _ => return Err(StepError::Usage),
         };
 
         let mut cmd_builder = CommandSpec::builder(self.env_reader);
@@ -276,10 +283,10 @@ impl StepContext {
             cmd_builder.env("RUST_BACKTRACE", "1");
         }
 
-        match variant.as_str() {
-            "workspace" | "slt-coverage" => {
+        match variant {
+            "workspace" | "slt" => {
                 cmd_builder.args([
-                    "llvm-cov",
+                    if coverage { "llvm-cov" } else { "test" },
                     "--profile",
                     "ci",
                     "--exclude",
@@ -290,33 +297,33 @@ impl StepContext {
                     "datafusion-cli",
                     "--workspace",
                 ]);
-                let output_path = if variant == "slt-coverage" {
+                let output_path = if variant == "slt" {
                     cmd_builder.args(["--test", "sqllogictests"]);
                     "target/codecov-slt.json"
                 } else {
                     cmd_builder.args(["--lib", "--tests", "--bins"]);
                     "target/codecov.json"
                 };
-                cmd_builder
-                    .args([
-                        "--features",
-                        "serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait",
-                        "--codecov",
-                        "--output-path",
-                        output_path,
-                    ])
-                    .requires_executable(
-                        "cargo-llvm-cov",
-                        "install it with `cargo install cargo-llvm-cov --locked`",
-                    )
-                    .requires_rust_tool(
-                        "llvm-cov",
-                        "install it with `rustup component add llvm-tools-preview`",
-                    )
-                    .requires_rust_tool(
-                        "llvm-profdata",
-                        "install it with `rustup component add llvm-tools-preview`",
-                    );
+                cmd_builder.args([
+                    "--features",
+                    "serde,avro,json,backtrace,integration-tests,parquet_encryption,substrait",
+                ]);
+                if coverage {
+                    cmd_builder
+                        .args(["--codecov", "--output-path", output_path])
+                        .requires_executable(
+                            "cargo-llvm-cov",
+                            "install it with `cargo install cargo-llvm-cov --locked`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-cov",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        )
+                        .requires_rust_tool(
+                            "llvm-profdata",
+                            "install it with `rustup component add llvm-tools-preview`",
+                        );
+                }
             }
             "cli" => {
                 cmd_builder.doc(
@@ -636,7 +643,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt-coverage|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--explain]";
+    const TEST_USAGE: &str = "usage: cargo xtask ci step test <workspace|slt|cli|doctest|ffi|microbenchmarks|benchmark-plan|benchmark-sqllogic|postgres|substrait|substrait-optimized|unparser|extended|fuzz|fuzz-legacy|hash-collisions|sqlite> [--coverage] [--explain]";
 
     fn args(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
@@ -875,7 +882,7 @@ cargo check \
                 },
             },
             Cmd {
-                command: &["test", "workspace"],
+                command: &["test", "workspace", "--coverage"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
 # Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
@@ -901,7 +908,7 @@ cargo llvm-cov \
                 },
             },
             Cmd {
-                command: &["test", "slt-coverage"],
+                command: &["test", "slt", "--coverage"],
                 expected: |actual| {
                     insta::assert_snapshot!(actual, @r"
 # Requires path `/workspace/testing/data` (initialize test data with `git submodule update --init --recursive`)
