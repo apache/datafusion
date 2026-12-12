@@ -6848,6 +6848,19 @@ FROM (
 2 2
 3 3
 
+# Timestamp ordering column: an offset past the representable range is
+# unbounded within the partition rather than an error.
+query PII
+SELECT a,
+  COUNT(*) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND INTERVAL '1000000' DAY FOLLOWING),
+  COUNT(*) OVER (ORDER BY a RANGE BETWEEN INTERVAL '1000000' DAY PRECEDING AND CURRENT ROW)
+FROM (VALUES (arrow_cast('2024-01-01T00:00:00', 'Timestamp(Nanosecond, None)')),
+             (arrow_cast('2024-01-02T00:00:00', 'Timestamp(Nanosecond, None)'))) t(a)
+ORDER BY a
+----
+2024-01-01T00:00:00 2 1
+2024-01-02T00:00:00 1 2
+
 ############################################################################
 # RANGE frame with DECIMAL ORDER BY: decimal arithmetic widens the result
 # precision (e.g. Decimal(10,0) ± Decimal(10,0) → Decimal(11,0)), which
@@ -7421,6 +7434,87 @@ FROM (VALUES (arrow_cast('01:00:00', 'Time64(Microsecond)'))) t(x)
 query error DataFusion error: type_coercion\ncaused by\nError during planning: RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type Time64\(µs\)
 SELECT COUNT(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND INTERVAL '1' HOUR FOLLOWING)
 FROM (VALUES (arrow_cast('01:00:00', 'Time64(Microsecond)'))) t(x)
+
+# RANGE frames with offsets over a dictionary-encoded ORDER BY key compute the
+# same bounds as over the plain value type.
+statement ok
+CREATE TABLE range_dict_base(o INT, v INT) AS VALUES (10,1),(10,2),(20,4),(30,8),(NULL,16);
+
+statement ok
+CREATE TABLE range_dict AS SELECT arrow_cast(o, 'Dictionary(Int16, Int32)') AS o, v FROM range_dict_base;
+
+query ?I
+SELECT o, SUM(v) OVER (ORDER BY o RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM range_dict ORDER BY o;
+----
+10 3
+10 3
+20 7
+30 12
+NULL 16
+
+query ?I
+SELECT o, COUNT(*) OVER (ORDER BY o RANGE BETWEEN 0 FOLLOWING AND 0 FOLLOWING) FROM range_dict ORDER BY o;
+----
+10 2
+10 2
+20 1
+30 1
+NULL 1
+
+query ?I
+SELECT o, SUM(v) OVER (ORDER BY o DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM range_dict ORDER BY o DESC;
+----
+NULL 16
+30 8
+20 12
+10 7
+10 7
+
+statement ok
+DROP TABLE range_dict;
+
+statement ok
+DROP TABLE range_dict_base;
+
+# Unsigned values: subtracting past zero saturates to zero.
+query ?I
+SELECT o, SUM(v) OVER (ORDER BY o DESC RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING)
+FROM (VALUES (arrow_cast(arrow_cast(20, 'UInt32'), 'Dictionary(Int8, UInt32)'), 1),
+             (arrow_cast(arrow_cast(5, 'UInt32'), 'Dictionary(Int8, UInt32)'), 2),
+             (arrow_cast(arrow_cast(3, 'UInt32'), 'Dictionary(Int8, UInt32)'), 4),
+             (arrow_cast(arrow_cast(1, 'UInt32'), 'Dictionary(Int8, UInt32)'), 8)) t(o, v)
+ORDER BY o DESC
+----
+20 1
+5 14
+3 12
+1 8
+
+query ?I
+SELECT o, COUNT(*) OVER (ORDER BY o RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW)
+FROM (VALUES (arrow_cast(arrow_cast(1.00, 'Decimal128(10, 2)'), 'Dictionary(Int32, Decimal128(10, 2))')),
+             (arrow_cast(arrow_cast(1.50, 'Decimal128(10, 2)'), 'Dictionary(Int32, Decimal128(10, 2))')),
+             (arrow_cast(arrow_cast(2.00, 'Decimal128(10, 2)'), 'Dictionary(Int32, Decimal128(10, 2))')),
+             (arrow_cast(arrow_cast(3.25, 'Decimal128(10, 2)'), 'Dictionary(Int32, Decimal128(10, 2))'))) t(o)
+ORDER BY o
+----
+1.00 1
+1.50 2
+2.00 2
+3.25 1
+
+query ?I
+SELECT o, COUNT(*) OVER (ORDER BY o RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW)
+FROM (VALUES (arrow_cast(arrow_cast('2024-01-01T00:00:00', 'Timestamp(Nanosecond, None)'), 'Dictionary(Int32, Timestamp(Nanosecond, None))')),
+             (arrow_cast(arrow_cast('2024-01-02T00:00:00', 'Timestamp(Nanosecond, None)'), 'Dictionary(Int32, Timestamp(Nanosecond, None))')),
+             (arrow_cast(arrow_cast('2024-01-02T12:00:00', 'Timestamp(Nanosecond, None)'), 'Dictionary(Int32, Timestamp(Nanosecond, None))')),
+             (arrow_cast(arrow_cast('2024-01-05T00:00:00', 'Timestamp(Nanosecond, None)'), 'Dictionary(Int32, Timestamp(Nanosecond, None))'))) t(o)
+ORDER BY o
+----
+2024-01-01T00:00:00 1
+2024-01-02T00:00:00 2
+2024-01-02T12:00:00 2
+2024-01-05T00:00:00 1
 
 # Unsupported RANGE ORDER BY types are rejected during planning.
 query error Error during planning: RANGE window frames are not supported for ORDER BY type Struct

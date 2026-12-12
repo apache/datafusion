@@ -13,10 +13,11 @@ use arrow::{
     array::ArrayRef,
     compute::{SortOptions, concat, concat_batches},
     datatypes::{DataType, SchemaRef},
+    error::ArrowError,
     record_batch::RecordBatch,
 };
 use datafusion_common::{
-    Result, ScalarValue, internal_datafusion_err, internal_err,
+    DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
     utils::{compare_rows, get_row_at_idx, search_in_slice},
 };
 
@@ -573,10 +574,17 @@ impl WindowFrameStateRange {
                 if value.is_null() {
                     continue;
                 }
+                // The offset has the dictionary's value type. Keep the wrapper so
+                // the target still compares against the column's rows.
+                let value = match value {
+                    ScalarValue::Dictionary(_, inner) => inner.as_mut(),
+                    value => value,
+                };
                 let target = if SEARCH_SIDE == is_descending {
                     match value.add_checked(delta) {
                         Ok(v) => v,
-                        Err(_) => return Ok(unbounded_edge),
+                        Err(e) if is_out_of_range(&e) => return Ok(unbounded_edge),
+                        Err(e) => return Err(e),
                     }
                 } else if value.is_unsigned() && *value < *delta {
                     // NOTE: This gets a polymorphic zero without having long coercion code for ScalarValue.
@@ -586,7 +594,8 @@ impl WindowFrameStateRange {
                 } else {
                     match value.sub_checked(delta) {
                         Ok(v) => v,
-                        Err(_) => return Ok(unbounded_edge),
+                        Err(e) if is_out_of_range(&e) => return Ok(unbounded_edge),
+                        Err(e) => return Err(e),
                     }
                 };
                 *value = target;
@@ -598,6 +607,18 @@ impl WindowFrameStateRange {
         };
         search_in_slice(range_columns, &end_range, compare_fn, search_start, length)
     }
+}
+
+/// Whether `add_checked`/`sub_checked` failed because the result left the
+/// type's range. Arrow reports date/timestamp overflow as `ComputeError`.
+fn is_out_of_range(e: &DataFusionError) -> bool {
+    matches!(
+        e.find_root(),
+        DataFusionError::ArrowError(e, _) if matches!(
+            e.as_ref(),
+            ArrowError::ArithmeticOverflow(_) | ArrowError::ComputeError(_)
+        )
+    )
 }
 
 // In GROUPS mode, rows with duplicate sorting values are grouped together.
