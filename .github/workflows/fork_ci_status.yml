@@ -5,13 +5,13 @@
 # # Fork CI status
 #
 # A pull request from a fork to `main` runs `rust.yml` on the fork. This
-# workflow mirrors that run as one `Rust (fork)` check on the pull request, so
-# reviewers see the result without opening the fork. It never checks out or
+# workflow publishes a `Rust (fork)` commit status so reviewers can see the
+# result without opening the fork. It never checks out or
 # runs code from the pull request: on `workflow_run` of
-# `pull_request_signal.yml` it reads the fork's public run list and creates the
-# check, and on a schedule it updates the active or missing runs of recently
+# `pull_request_signal.yml` it reads the fork's public run list and publishes the
+# status, and on a schedule it updates the active or missing runs of recently
 # updated pull requests plus a rotating slice of all open pull requests. The
-# check is informational. The merge queue runs the full workflow on the merged
+# status is informational. The merge queue runs the full workflow on the merged
 # result and stays the gate.
 #
 # See docs/source/contributor-guide/index.md, "Pull Requests from Forks".
@@ -32,7 +32,7 @@ on:
 
 permissions:
   actions: read
-  checks: write
+  statuses: write
   contents: read
   pull-requests: read
 
@@ -57,13 +57,13 @@ jobs:
           sparse-checkout: ci/scripts
           persist-credentials: false
 
-      - name: Create or update the check
+      - name: Publish the fork CI status
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
           UPDATE_HOURS: ${{ inputs.hours || 6 }}
         with:
           script: |
-            const CHECK = 'Rust (fork)';
+            const STATUS = 'Rust (fork)';
             const WORKFLOW = 'rust.yml';
             const upstream = { owner: context.repo.owner, repo: context.repo.repo };
             const GUIDE = 'https://datafusion.apache.org/contributor-guide/#pull-requests-from-forks';
@@ -71,94 +71,54 @@ jobs:
             // or a late run on a quiet pull request is mirrored within hours.
             const SWEEP_SIZE = 25;
 
-            // A check run accepts a fixed set of conclusions; a workflow run can
-            // report others, such as startup_failure.
-            const CONCLUSIONS = new Set([
-              'action_required', 'cancelled', 'failure', 'neutral',
-              'skipped', 'stale', 'success', 'timed_out',
-            ]);
-            const conclusionOf = (run) =>
-              CONCLUSIONS.has(run.conclusion) ? run.conclusion : 'failure';
-            const statusOf = (run) => {
-              if (run.status === 'completed') return 'completed';
-              return run.status === 'in_progress' ? 'in_progress' : 'queued';
-            };
             const isForkPrToMain = (pr) =>
               Boolean(pr.head.repo) && pr.head.repo.fork === true && pr.base.ref === 'main';
 
-            const HOW_UPDATED =
-              'Active or missing runs on recently updated pull requests are checked every 15 minutes. ' +
-              'Completed runs and older pull requests are checked by a rotating sweep, which can take a few hours. ' +
-              'The merge queue runs the full workflow on the merged result before this pull request merges.';
+            // Commit statuses appear in the PR summary independently of Actions
+            // check suites.
+            const runPayload = (run) => ({
+              state: run.status !== 'completed' ? 'pending' :
+                run.conclusion === 'success' ? 'success' : 'failure',
+              description: `Fork Rust run: ${run.conclusion || run.status}`,
+              target_url: run.html_url,
+            });
 
-            // The check for a run. `text` is read back by the scheduled update.
-            const runPayload = (fork, sha, run) => {
-              const status = statusOf(run);
-              return {
-                status,
-                ...(status === 'completed' ? { conclusion: conclusionOf(run) } : {}),
-                details_url: run.html_url,
-                output: {
-                  title: `Fork run ${status === 'completed' ? run.conclusion : status}`,
-                  summary: [
-                    `[Rust workflow run on ${fork.owner}/${fork.repo}](${run.html_url}) for this commit.`,
-                    '',
-                    'If the fork run failed for reasons unrelated to this pull request, rerun it on the fork.',
-                    HOW_UPDATED,
-                  ].join('\n'),
-                  text: JSON.stringify({
-                    owner: fork.owner,
-                    repo: fork.repo,
-                    head_sha: sha,
-                    run_id: run.id,
-                    run_attempt: run.run_attempt,
-                  }),
-                },
-              };
-            };
+            const missingPayload = (state) => ({
+              state: 'error',
+              description: state?.startsWith('disabled')
+                ? 'Enable Actions on the fork and run Rust CI'
+                : state
+                  ? 'No fork run found. On your fork, open Actions → Rust → Run workflow.'
+                  : 'Could not read the fork workflow. Check the Actions tab on your fork.',
+              target_url: GUIDE,
+            });
 
-            // The check when the fork has no run for the commit. The workflow's
-            // state on the fork says whether workflows are enabled there; a
-            // push that changes only documentation or Markdown does not start
-            // rust.yml even when they are. The scheduled update keeps looking
-            // for a run in every case.
-            const missingPayload = (fork, sha, state) => {
-              const disabled = typeof state === 'string' && state.startsWith('disabled');
-              const active = state === 'active';
-              const advice = disabled
-                ? [
-                    '1. Enable workflows on your fork: open its **Actions** tab and confirm the prompt.',
-                    '2. Push again. A push that changes only documentation or Markdown does not start',
-                    '   the Rust workflow.',
-                  ]
-                : active
-                  ? [
-                      'A push that changes only documentation or Markdown does not start the Rust',
-                      'workflow, and a run can take a moment to appear. This check keeps looking for one.',
-                    ]
-                  : [
-                      'GitHub reports no Rust workflow on the fork, which usually means workflows are not',
-                      'enabled there. Enable them on the fork\'s **Actions** tab and push again. A push that',
-                      'changes only documentation or Markdown does not start the Rust workflow.',
-                    ];
-              return {
-                status: 'completed',
-                conclusion: disabled ? 'action_required' : active ? 'skipped' : 'neutral',
-                output: {
-                  title: disabled ? 'Workflows are disabled on the fork' : 'No fork run for this commit',
-                  summary: [
-                    `No Rust workflow run was found on ${fork.owner}/${fork.repo} for ${sha}.`,
-                    '',
-                    ...advice,
-                    '',
-                    HOW_UPDATED,
-                    '',
-                    `See ${GUIDE}`,
-                  ].join('\n'),
-                  text: JSON.stringify({ owner: fork.owner, repo: fork.repo, head_sha: sha, run_id: null }),
-                },
-              };
-            };
+            // Match the ignored push paths in rust.yml. Check both paths of a
+            // rename, since moving a Rust file into docs still changes Rust code.
+            const ignoredPath = (path) =>
+              path.startsWith('docs/') || path.endsWith('.md') ||
+              path.startsWith('.github/ISSUE_TEMPLATE/') ||
+              path === '.github/pull_request_template.md';
+
+            async function missingStatus(pr, fork) {
+              const { data: files, headers } = await github.rest.pulls.listFiles({
+                ...upstream,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              if (
+                files.length > 0 && !headers.link?.includes('rel="next"') &&
+                files.every((file) => ignoredPath(file.filename) &&
+                  (!file.previous_filename || ignoredPath(file.previous_filename)))
+              ) {
+                return {
+                  state: 'success',
+                  description: 'Fork Rust CI is skipped for documentation-only changes',
+                  target_url: GUIDE,
+                };
+              }
+              return missingPayload(await workflowState(fork));
+            }
 
             // The fork creates its run a few seconds after the push.
             async function findRun(fork, sha, attempts) {
@@ -175,8 +135,9 @@ jobs:
                   const run = data.workflow_runs[0];
                   if (run) return run;
                 } catch (error) {
-                  // 404 when the fork has Actions disabled or lacks the workflow.
+                  // 404 can mean Actions are disabled or the workflow is absent.
                   core.info(`No run list for ${fork.owner}/${fork.repo}: ${error.message}`);
+                  if (error.status !== 404 && attempt + 1 === attempts) return undefined;
                 }
                 if (attempt + 1 < attempts) {
                   await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -201,31 +162,62 @@ jobs:
               }
             }
 
-            async function createCheck(pr, attempts) {
-              const fork = { owner: pr.head.repo.owner.login, repo: pr.head.repo.name };
-              const sha = pr.head.sha;
-              const run = await findRun(fork, sha, attempts);
-              const payload = run
-                ? runPayload(fork, sha, run)
-                : missingPayload(fork, sha, await workflowState(fork));
-              // The commit can already have the check. A pull request of the
-              // same branch to a release branch, or a reopened pull request,
-              // signals it again, and the scheduled update can create the check
-              // while this run waits for the fork run. So look for it only now,
-              // and update it instead of adding a second one.
-              const { data } = await github.rest.checks.listForRef({
+            async function currentStatus(sha) {
+              const { data } = await github.rest.repos.getCombinedStatusForRef({
                 ...upstream,
                 ref: sha,
-                check_name: CHECK,
-                per_page: 1,
               });
-              const [existing] = data.check_runs;
-              if (existing) {
-                await github.rest.checks.update({ ...upstream, check_run_id: existing.id, ...payload });
-              } else {
-                await github.rest.checks.create({ ...upstream, name: CHECK, head_sha: sha, ...payload });
+              return data.statuses.find((status) => status.context === STATUS);
+            }
+
+            async function publishStatus(sha, previous, payload) {
+              if (
+                previous?.state === payload.state &&
+                previous.description === payload.description &&
+                previous.target_url === payload.target_url
+              ) {
+                return;
               }
-              core.info(`${existing ? 'Updated' : 'Created'} ${CHECK} for ${sha}: ${payload.conclusion || payload.status}`);
+              await github.rest.repos.createStatus({
+                ...upstream,
+                sha,
+                context: STATUS,
+                ...payload,
+              });
+              core.info(`Published ${STATUS} for ${sha}: ${payload.state}`);
+            }
+
+            async function syncStatus(pr, includeCompleted = true, attempts = 1) {
+              const fork = { owner: pr.head.repo.owner.login, repo: pr.head.repo.name };
+              const sha = pr.head.sha;
+              // Notification can overlap a sweep while it waits for the fork.
+              // Read the existing status after that wait.
+              let previous;
+              if (attempts === 1) {
+                previous = await currentStatus(sha);
+                if (
+                  !includeCompleted && previous &&
+                  previous.state !== 'pending' && previous.target_url !== GUIDE
+                ) {
+                  return;
+                }
+              }
+              const run = await findRun(fork, sha, attempts);
+              if (attempts > 1) previous = await currentStatus(sha);
+              if (run === undefined) {
+                if (!previous) {
+                  await publishStatus(sha, previous, {
+                    state: 'pending',
+                    description: 'Waiting to read the fork Rust run',
+                    target_url: GUIDE,
+                  });
+                }
+                return;
+              }
+              const payload = run
+                ? runPayload(run)
+                : await missingStatus(pr, fork);
+              await publishStatus(sha, previous, payload);
             }
 
             async function notify() {
@@ -238,7 +230,7 @@ jobs:
                 base: 'main',
               });
               // A run for an older commit finds nothing, and the scheduled
-              // update creates the check of the new head.
+              // update publishes the status for the new head.
               const pr = pulls.find(
                 (pull) => pull.head.sha === context.payload.workflow_run.head_sha
               );
@@ -246,49 +238,7 @@ jobs:
                 core.info('No open pull request to main at this commit; nothing to mirror.');
                 return;
               }
-              await createCheck(pr, 12);
-            }
-
-            // Discover the latest run again, since a manual run can replace the
-            // recorded run, and the fork can delete old runs.
-            async function syncCheck(pr, includeCompleted = true) {
-              const { data } = await github.rest.checks.listForRef({
-                ...upstream,
-                ref: pr.head.sha,
-                check_name: CHECK,
-                per_page: 5,
-              });
-              const check = data.check_runs[0];
-              if (!check) {
-                // Recover if the initial notification failed before creating a check.
-                await createCheck(pr, 1);
-                return;
-              }
-              if (!check.output || !check.output.text) return;
-              let params;
-              try {
-                params = JSON.parse(check.output.text);
-              } catch {
-                return;
-              }
-              // Completed runs only need the rotating sweep to discover reruns.
-              // A completed check with no run must keep looking for a late run.
-              if (!includeCompleted && check.status === 'completed' && params.run_id) return;
-              const fork = { owner: pr.head.repo.owner.login, repo: pr.head.repo.name };
-              const sha = pr.head.sha;
-              const run = await findRun(fork, sha, 1);
-              if (!run) return;
-              const payload = runPayload(fork, sha, run);
-              if (
-                payload.status === check.status &&
-                (payload.conclusion || null) === check.conclusion &&
-                run.id === params.run_id &&
-                run.run_attempt === params.run_attempt
-              ) {
-                return;
-              }
-              await github.rest.checks.update({ ...upstream, check_run_id: check.id, ...payload });
-              core.info(`#${pr.number}: ${check.status}/${check.conclusion} -> ${payload.status}/${payload.conclusion || ''}`);
+              await syncStatus(pr, true, 12);
             }
 
             const listing = { ...upstream, state: 'open', sort: 'updated', direction: 'desc' };
@@ -326,7 +276,7 @@ jobs:
                     break;
                   }
                   seen.add(pr.number);
-                  if (isForkPrToMain(pr)) await syncCheck(pr, sweepNumbers.has(pr.number));
+                  if (isForkPrToMain(pr)) await syncStatus(pr, sweepNumbers.has(pr.number));
                 }
                 if (stale) break;
               }
@@ -335,7 +285,7 @@ jobs:
               // A fork rerun does not update the upstream pull request.
               for (const pr of slice) {
                 if (seen.has(pr.number) || !isForkPrToMain(pr)) continue;
-                await syncCheck(pr);
+                await syncStatus(pr);
               }
             }
 

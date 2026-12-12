@@ -71,66 +71,61 @@ const run = (id, event = "push", conclusion = "success", run_attempt = 1) => ({
   status: "completed",
   html_url: `https://github.com/contributor/datafusion/actions/runs/${id}`,
 });
-const checkFor = (run) => ({
-  id: 10,
-  status: run.status,
-  conclusion: run.conclusion,
-  output: {
-    text: JSON.stringify({
-      owner: "contributor",
-      repo: "datafusion",
-      head_sha: sha,
-      run_id: run.id,
-      run_attempt: run.run_attempt,
-    }),
-  },
+const statusFor = (run, state = run.conclusion) => ({
+  context: "Rust (fork)",
+  state,
+  description: `Fork Rust run: ${run.conclusion || run.status}`,
+  target_url: run.html_url,
 });
 
 async function execute({
-  check,
+  previous,
   runs = [],
-  recordedRun,
+  runListError,
   event = "schedule",
   workflowState = "active",
+  files = [{ filename: "datafusion/core/src/lib.rs" }],
+  filesLink,
   recentPrs = [pr],
   slice = [pr],
   openPrs = [pr],
   triggeringRun = workflowRun,
   // Created by another run, such as the sweep, while this run looks for the
   // fork run.
-  checkCreatedMeanwhile,
+  statusPublishedMeanwhile,
   calls = [],
 }) {
   const writes = [];
   const github = {
     rest: {
-      checks: {
-        listForRef: async () => {
-          calls.push("checks.listForRef");
-          return { data: { check_runs: check ? [check] : [] } };
+      repos: {
+        getCombinedStatusForRef: async ({ owner, repo, ref }) => {
+          calls.push("repos.getCombinedStatusForRef");
+          assert.equal(owner, "apache");
+          assert.equal(repo, "datafusion");
+          assert.equal(ref, sha);
+          return { data: { statuses: previous ? [previous] : [] } };
         },
-        create: async (payload) =>
-          writes.push({ method: "create", ...payload }),
-        update: async (payload) =>
-          writes.push({ method: "update", ...payload }),
+        createStatus: async (payload) => writes.push(payload),
       },
       actions: {
         listWorkflowRuns: async (params) => {
           calls.push("actions.listWorkflowRuns");
-          check = checkCreatedMeanwhile ?? check;
+          previous = statusPublishedMeanwhile ?? previous;
           assert.equal(params.owner, "contributor");
           assert.equal(params.repo, "datafusion");
           assert.equal(params.workflow_id, "rust.yml");
           assert.equal(params.head_sha, sha);
+          if (runListError) throw runListError;
           return { data: { workflow_runs: runs } };
-        },
-        getWorkflowRun: async () => {
-          if (!recordedRun) throw new Error("Not Found");
-          return { data: recordedRun };
         },
         getWorkflow: async () => ({ data: { state: workflowState } }),
       },
       pulls: {
+        listFiles: async ({ pull_number }) => {
+          assert.equal(pull_number, pr.number);
+          return { data: files, headers: { link: filesLink } };
+        },
         list: async ({ per_page, head, base }) => {
           if (head) {
             calls.push("pulls.list");
@@ -163,14 +158,21 @@ async function execute({
   return writes;
 }
 
-function assertRun(write, method, expected) {
-  assert.equal(write.method, method);
-  assert.equal(write.status, expected.status);
-  assert.equal(write.conclusion, expected.conclusion);
-  assert.equal(write.details_url, expected.html_url);
-  assert.equal(JSON.parse(write.output.text).run_id, expected.id);
-  assert.equal(JSON.parse(write.output.text).run_attempt, expected.run_attempt);
+function assertRun(write, expected, state = expected.conclusion) {
+  assert.deepEqual(write, {
+    owner: "apache",
+    repo: "datafusion",
+    sha,
+    ...statusFor(expected, state),
+  });
 }
+
+test("notification publishes a failed fork run as a failed PR commit status", async () => {
+  const failure = run(1, "push", "failure");
+  const writes = await execute({ event: "workflow_run", runs: [failure] });
+  assert.equal(writes.length, 1);
+  assertRun(writes[0], failure);
+});
 
 test("notification selects a newer manual run instead of a push run", async () => {
   const latest = run(2, "workflow_dispatch");
@@ -179,7 +181,7 @@ test("notification selects a newer manual run instead of a push run", async () =
     runs: [latest, run(1)],
   });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "create", latest);
+  assertRun(writes[0], latest);
 });
 
 test("notification mirrors the pull request to main when a newer one targets a release branch", async () => {
@@ -191,33 +193,31 @@ test("notification mirrors the pull request to main when a newer one targets a r
     runs: [latest],
   });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "create", latest);
+  assertRun(writes[0], latest);
 });
 
-test("notification updates the check a commit already has instead of adding one", async () => {
+test("notification leaves an identical commit status alone", async () => {
   // A pull request of the same branch to a release branch signals the commit
   // of the pull request to main.
   const release = { ...pr, number: 2, base: { ref: "branch-55" } };
   const latest = run(2, "workflow_dispatch");
   const writes = await execute({
     event: "workflow_run",
-    check: checkFor(run(1)),
+    previous: statusFor(latest),
     openPrs: [release, pr],
     runs: [latest],
   });
-  assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assert.deepEqual(writes, []);
 });
 
-test("notification updates a check created while it looked for the fork run", async () => {
+test("notification leaves a matching status published while it looked for the fork run", async () => {
   const latest = run(2);
   const writes = await execute({
     event: "workflow_run",
-    checkCreatedMeanwhile: checkFor(run(1)),
+    statusPublishedMeanwhile: statusFor(latest),
     runs: [latest],
   });
-  assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assert.deepEqual(writes, []);
 });
 
 test("notification skips a commit that is no longer a pull request head", async () => {
@@ -302,62 +302,94 @@ for (const conclusion of ["cancelled", "failure"]) {
     const previous = run(1, "push", conclusion);
     const latest = run(2, "workflow_dispatch");
     const writes = await execute({
-      check: checkFor(previous),
-      recordedRun: previous,
+      previous: statusFor(previous, "failure"),
       runs: [latest, previous],
     });
     assert.equal(writes.length, 1);
-    assertRun(writes[0], "update", latest);
+    assertRun(writes[0], latest);
   });
 }
 
 test("sweep recovers when the recorded run was deleted", async () => {
   const latest = run(2, "workflow_dispatch");
-  const writes = await execute({ check: checkFor(run(1)), runs: [latest] });
+  const writes = await execute({ previous: statusFor(run(1)), runs: [latest] });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assertRun(writes[0], latest);
 });
 
-test("sweep creates a missing check from the PR head", async () => {
+test("sweep publishes a missing status on the PR head", async () => {
   const latest = run(2);
   const writes = await execute({ runs: [latest] });
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].head_sha, sha);
-  assertRun(writes[0], "create", latest);
+  assert.equal(writes[0].sha, sha);
+  assertRun(writes[0], latest);
 });
 
-for (const [state, conclusion] of [
-  ["active", "skipped"],
-  ["disabled_fork", "action_required"],
+for (const [state, description] of [
+  ["active", "No fork run found. On your fork, open Actions → Rust → Run workflow."],
+  ["disabled_fork", "Enable Actions on the fork and run Rust CI"],
+  [null, "Could not read the fork workflow. Check the Actions tab on your fork."],
 ]) {
-  test(`sweep creates a missing check when the workflow is ${state} and has no run`, async () => {
+  test(`sweep reports a missing fork run when the workflow state is ${state}`, async () => {
     const writes = await execute({ workflowState: state });
     assert.equal(writes.length, 1);
-    assert.equal(writes[0].method, "create");
-    assert.equal(writes[0].head_sha, sha);
-    assert.equal(writes[0].conclusion, conclusion);
-    assert.equal(JSON.parse(writes[0].output.text).run_id, null);
+    assert.equal(writes[0].sha, sha);
+    assert.equal(writes[0].state, "error");
+    assert.equal(writes[0].description, description);
   });
 }
+
+test("sweep reports a documentation-only PR as skipped", async () => {
+  const files = [{ filename: "docs/example.toml" }, { filename: "README.md" }];
+  const [status] = await execute({ files });
+  assert.equal(status.state, "success");
+  assert.match(status.description, /skipped/);
+});
+
+test("sweep does not skip a rename from Rust to documentation", async () => {
+  const files = [{ filename: "docs/example.md", previous_filename: "src/lib.rs" }];
+  const [status] = await execute({ files });
+  assert.equal(status.state, "error");
+});
+
+test("sweep does not skip when an uninspected page may contain Rust changes", async () => {
+  const [status] = await execute({
+    files: [{ filename: "README.md" }],
+    filesLink: '<https://api.github.com/repos/apache/datafusion/pulls/1/files?page=2>; rel="next"',
+  });
+  assert.equal(status.state, "error");
+});
+
+test("sweep preserves the current result when GitHub cannot list runs", async () => {
+  const runListError = Object.assign(new Error("Service Unavailable"), { status: 503 });
+  const previous = statusFor(run(1));
+  assert.deepEqual(await execute({ previous, runListError }), []);
+  const [status] = await execute({ runListError });
+  assert.equal(status.state, "pending");
+});
+
+test("sweep clears stale success when the last fork run is deleted", async () => {
+  const writes = await execute({ previous: statusFor(run(1)) });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].state, "error");
+});
 
 test("sweep picks up a rerun of the same workflow run", async () => {
   const previous = run(1, "push", "failure");
   const latest = run(1, "push", "success", 2);
   const writes = await execute({
-    check: checkFor(previous),
-    recordedRun: latest,
+    previous: statusFor(previous),
     runs: [latest],
   });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assertRun(writes[0], latest);
 });
 
-test("sweep does not rewrite an unchanged check", async () => {
+test("sweep does not rewrite an unchanged status", async () => {
   const latest = run(1);
   assert.deepEqual(
     await execute({
-      check: checkFor(latest),
-      recordedRun: latest,
+      previous: statusFor(latest),
       runs: [latest],
     }),
     []
@@ -365,17 +397,17 @@ test("sweep does not rewrite an unchanged check", async () => {
 });
 
 for (const conclusion of ["success", "failure", "cancelled"]) {
-  test(`recent completed ${conclusion} checks wait for their sweep slice`, async () => {
+  test(`recent completed ${conclusion} statuses wait for their sweep slice`, async () => {
     const calls = [];
     const previous = run(1, "push", conclusion);
     const writes = await execute({
-      check: checkFor(previous),
+      previous: statusFor(previous, conclusion === "success" ? "success" : "failure"),
       runs: [run(2, "workflow_dispatch")],
       slice: [],
       calls,
     });
     assert.deepEqual(writes, []);
-    assert.deepEqual(calls, ["checks.listForRef"]);
+    assert.deepEqual(calls, ["repos.getCombinedStatusForRef"]);
   });
 }
 
@@ -383,13 +415,13 @@ test("the sweep finds a rerun on a recently updated completed PR", async () => {
   const calls = [];
   const latest = run(2, "workflow_dispatch");
   const writes = await execute({
-    check: checkFor(run(1)),
+    previous: statusFor(run(1)),
     runs: [latest],
     calls,
   });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
-  assert.deepEqual(calls, ["checks.listForRef", "actions.listWorkflowRuns"]);
+  assertRun(writes[0], latest);
+  assert.deepEqual(calls, ["repos.getCombinedStatusForRef", "actions.listWorkflowRuns"]);
 });
 
 test("the sweep still checks completed runs on older PRs", async () => {
@@ -399,13 +431,13 @@ test("the sweep still checks completed runs on older PRs", async () => {
   };
   const latest = run(2, "workflow_dispatch");
   const writes = await execute({
-    check: checkFor(run(1)),
+    previous: statusFor(run(1)),
     runs: [latest],
     recentPrs: [oldPr],
     slice: [oldPr],
   });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assertRun(writes[0], latest);
 });
 
 for (const status of ["queued", "in_progress"]) {
@@ -413,35 +445,35 @@ for (const status of ["queued", "in_progress"]) {
     const previous = { ...run(1), status, conclusion: null };
     const latest = run(1);
     const writes = await execute({
-      check: checkFor(previous),
+      previous: statusFor(previous, "pending"),
       runs: [latest],
       slice: [],
     });
     assert.equal(writes.length, 1);
-    assertRun(writes[0], "update", latest);
+    assertRun(writes[0], latest);
   });
 }
 
-test("recent checks with no fork run keep looking outside the sweep slice", async () => {
-  const missing = checkFor(run(null, "push", "skipped"));
+test("the sweep still looks for late runs outside the sweep slice", async () => {
+  const [missing] = await execute({ runs: [] });
   const latest = run(2);
-  const writes = await execute({ check: missing, runs: [latest], slice: [] });
+  const writes = await execute({ previous: missing, runs: [latest], slice: [] });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "update", latest);
+  assertRun(writes[0], latest);
 });
 
-test("recent missing checks are recovered outside the sweep slice", async () => {
+test("recent missing statuses are published outside the sweep slice", async () => {
   const latest = run(2);
   const writes = await execute({ runs: [latest], slice: [] });
   assert.equal(writes.length, 1);
-  assertRun(writes[0], "create", latest);
+  assertRun(writes[0], latest);
 });
 
 test("a recent active PR in the sweep slice is only polled once", async () => {
   const calls = [];
   const active = { ...run(1), status: "in_progress", conclusion: null };
-  await execute({ check: checkFor(active), runs: [active], calls });
-  assert.deepEqual(calls, ["checks.listForRef", "actions.listWorkflowRuns"]);
+  await execute({ previous: statusFor(active, "pending"), runs: [active], calls });
+  assert.deepEqual(calls, ["repos.getCombinedStatusForRef", "actions.listWorkflowRuns"]);
 });
 
 // The workflow expressions use string lookups, format() and &&/||, whose
