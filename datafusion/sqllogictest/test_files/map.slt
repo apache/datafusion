@@ -48,6 +48,11 @@ SELECT * FROM data ORDER by ints['bytes'] DESC LIMIT 10;
 {bytes: 47342} {host: 110.222.38.8, method: HEAD, protocol: HTTP/2.0, referer: https://we.com/controller/setup, request: /do-not-access/needs-work, status: 301, user-identifier: ahmadajmi} 06/Oct/2023:17:53:59
 {bytes: 47238} {host: 241.134.69.76, method: POST, protocol: HTTP/2.0, referer: https://up.de/do-not-access/needs-work, request: /controller/setup, status: 503, user-identifier: ahmadajmi} 06/Oct/2023:17:53:58
 
+query ?
+SELECT map_entries(ints) FROM data ORDER BY ints['bytes'] DESC LIMIT 1;
+----
+[{key: bytes, value: 49960}]
+
 query I
 SELECT COUNT(*) FROM data;
 ----
@@ -804,6 +809,12 @@ select map_extract(column1, 1), map_extract(column1, 5), map_extract(column1, 7)
 
 # Tests for map_entries
 
+query ?T
+SELECT map_entries(m), arrow_typeof(map_entries(m))
+FROM (SELECT arrow_cast(MAP {'a': 1}, 'Map("entries": non-null Struct("keys": non-null Utf8, "values": non-null Int64), unsorted)') AS m);
+----
+[{key: a, value: 1}] List(non-null Struct("key": non-null Utf8, "value": Int64))
+
 query ?
 SELECT map_entries(MAP { 'a': 1, 'b': 3 });
 ----
@@ -1361,6 +1372,12 @@ SELECT keys, arrow_field(keys)['data_type'],
 FROM map_accessors_metadata_output;
 ----
 [00010203040506070809000102030506, 00010203040506070809000102030507] List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}) [1, NULL] List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})
+
+query ?T
+SELECT map_entries(m), arrow_field(map_entries(m))['data_type']
+FROM map_metadata_output;
+----
+[{key: 00010203040506070809000102030506, value: 1}, {key: 00010203040506070809000102030507, value: NULL}] List(non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}))
 
 statement ok
 DROP TABLE map_accessors_metadata_output;
