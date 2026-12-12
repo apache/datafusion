@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+##########
+## Ceil Preimage Tests
+##
+## Tests for ceil function preimage optimization:
+## ceil(col) = N matches col in (N - 1, N], which is rewritten as the half-open
+## range col >= next_up(N - 1) AND col < next_up(N)
+##
+## Uses representative types only (Float64, Int32, Decimal128).
+## Unit tests cover all type variants. The rewritten plans for other operators,
+## IN lists, IS [NOT] DISTINCT FROM and volatile arguments are shared with floor
+## and covered in floor_preimage.slt.
+##########
+
+# Setup: Single table with representative types.
+# float_val and decimal_val hold both ends of (N - 1, N] for the queried N
+# plus the values just inside and just outside, so an off-by-one at either
+# bound changes the result.
+statement ok
+CREATE TABLE test_data (
+    id INT,
+    float_val DOUBLE,
+    int_val INT,
+    decimal_val DECIMAL(10,2)
+) AS VALUES
+    (1, 4.0,   100, 99.00),
+    (2, 4.5,   101, 99.01),
+    (3, 5.0,   99,  100.00),
+    (4, 5.5,   -5,  100.01),
+    (5, 6.0,   0,   101.00),
+    (6, NULL,  NULL, NULL);
+
+##########
+## Data Correctness Tests
+##########
+
+# Float64: ceil(x) = 5 matches values in (4.0, 5.0]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) = arrow_cast(5, 'Float64');
+----
+2
+3
+
+# Int32: ceil(x) = 100 matches values in (99, 100]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(int_val) = 100;
+----
+1
+
+# Decimal128: ceil(x) = 100 matches values in (99.00, 100.00]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(decimal_val) = arrow_cast(100, 'Decimal128(9,0)');
+----
+2
+3
+
+# Non-integer literal (empty result - ceil returns integers)
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) = arrow_cast(5.5, 'Float64');
+----
+
+# ceil(col) = 2^53 + 4: the row equal to N must be kept. Here N - 1 rounds back
+# to N, so rewriting would produce an empty range that drops it.
+query I rowsort
+SELECT id FROM (VALUES
+    (1, arrow_cast(9007199254740994, 'Float64')),
+    (2, arrow_cast(9007199254740996, 'Float64')),
+    (3, arrow_cast(9007199254740998, 'Float64'))
+) AS t(id, v)
+WHERE ceil(v) = 9007199254740996;
+----
+2
+
+# ceil(col) = -0.0 matches the same rows as ceil(col) = 0.0, including both zeros
+query I rowsort
+SELECT id FROM (VALUES
+    (1, CAST('-0.75' AS DOUBLE)),
+    (2, CAST('-0.0' AS DOUBLE)),
+    (3, CAST('0.0' AS DOUBLE)),
+    (4, CAST('-1.0' AS DOUBLE)),
+    (5, CAST('0.25' AS DOUBLE))
+) AS t(id, v)
+WHERE ceil(v) = CAST('-0.0' AS DOUBLE);
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM (VALUES
+    (1, CAST('-0.75' AS FLOAT)),
+    (2, CAST('-0.0' AS FLOAT)),
+    (3, CAST('0.0' AS FLOAT)),
+    (4, CAST('-1.0' AS FLOAT)),
+    (5, CAST('0.25' AS FLOAT))
+) AS t(id, v)
+WHERE ceil(v) = CAST('-0.0' AS FLOAT);
+----
+1
+2
+3
+
+# Other operators each rely on a single bound, so the boundary rows check
+# the lower bound (< and >=) and the upper bound (> and <=) separately.
+
+# Not equals: ceil(x) <> 5 matches values outside (4.0, 5.0]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) <> arrow_cast(5, 'Float64');
+----
+1
+4
+5
+
+# Greater than: ceil(x) > 5 matches values in (5.0, inf)
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) > arrow_cast(5, 'Float64');
+----
+4
+5
+
+# Less than: ceil(x) < 5 matches values in (-inf, 4.0]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) < arrow_cast(5, 'Float64');
+----
+1
+
+# Greater than or equal: ceil(x) >= 5 matches values in (4.0, inf)
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) >= arrow_cast(5, 'Float64');
+----
+2
+3
+4
+5
+
+# Less than or equal: ceil(x) <= 5 matches values in (-inf, 5.0]
+query I rowsort
+SELECT id FROM test_data WHERE ceil(float_val) <= arrow_cast(5, 'Float64');
+----
+1
+2
+3
+
+##########
+## EXPLAIN Tests - Plan Optimization
+##########
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+# Float64 - ceil(col) = N transforms to col >= next_up(N-1) AND col < next_up(N)
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(float_val) = arrow_cast(5, 'Float64');
+----
+logical_plan
+01)Filter: test_data.float_val >= Float64(4.000000000000001) AND test_data.float_val < Float64(5.000000000000001)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Int32 - transformed (coerced to Float64)
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(int_val) = 100;
+----
+logical_plan
+01)Projection: test_data.id, test_data.float_val, test_data.int_val, test_data.decimal_val
+02)--Filter: __common_expr_3 >= Float64(99.00000000000001) AND __common_expr_3 < Float64(100.00000000000001)
+03)----Projection: CAST(test_data.int_val AS Float64) AS __common_expr_3, test_data.id, test_data.float_val, test_data.int_val, test_data.decimal_val
+04)------TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Decimal128 - bounds are one unit (0.01) above N-1 and N
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(decimal_val) = arrow_cast(100, 'Decimal128(10,2)');
+----
+logical_plan
+01)Filter: test_data.decimal_val >= Decimal128(99.01,10,2) AND test_data.decimal_val < Decimal128(100.01,10,2)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Non-optimizable: non-integer literal (original predicate preserved)
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(float_val) = arrow_cast(5.5, 'Float64');
+----
+logical_plan
+01)Filter: ceil(test_data.float_val) = Float64(5.5)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Large float literal (2^53 + 2): n - 1 rounds down, so the rewrite is still exact
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(float_val) = 9007199254740994;
+----
+logical_plan
+01)Filter: test_data.float_val >= Float64(9007199254740994) AND test_data.float_val < Float64(9007199254740996)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Non-optimizable: large float literal (2^53 + 4) where n - 1 rounds back to n,
+# so preimage returns None instead of an empty range
+query TT
+EXPLAIN SELECT * FROM test_data WHERE ceil(float_val) = 9007199254740996;
+----
+logical_plan
+01)Filter: ceil(test_data.float_val) = Float64(9007199254740996)
+02)--TableScan: test_data projection=[id, float_val, int_val, decimal_val]
+
+# Config reset
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+##########
+## Cleanup
+##########
+
+statement ok
+DROP TABLE test_data;

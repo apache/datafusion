@@ -720,7 +720,7 @@ logical_plan
 02)--Inner Join: t1.a = t2.x
 03)----TableScan: t1 projection=[a]
 04)----Projection: t2.x
-05)------Filter: ceil(CAST(t2.y AS Float64)) > Float64(150)
+05)------Filter: CAST(t2.y AS Float64) >= Float64(150.00000000000003)
 06)--------TableScan: t2 projection=[x, y]
 
 query I rowsort

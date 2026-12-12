@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, PrimitiveArray};
+use arrow::compute::{DecimalCast, rescale_decimal};
 use arrow::datatypes::{
     ArrowNativeTypeOp, DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION,
     DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, DecimalType,
@@ -131,4 +132,58 @@ where
     } else {
         quotient
     }
+}
+
+/// Shared first step of the floor/ceil preimage on decimal types, whose
+/// argument and literal may have different precision and scale.
+///
+/// Returns `(base, one)`: the literal and the value `1`, both as raw values at
+/// the argument's own scale. Callers build their bounds from these.
+///
+/// Returns None if:
+/// - The literal has a fractional part at its own scale
+/// - Rescaling the literal or `1` to the argument's scale would overflow
+/// - `1` is not representable at the argument's scale
+pub(super) fn decimal_preimage_base<D: DecimalType>(
+    lit_value: D::Native,
+    lit_precision: u8,
+    lit_scale: i8,
+    arg_precision: u8,
+    arg_scale: i8,
+) -> Option<(D::Native, D::Native)>
+where
+    D::Native: DecimalCast + ArrowNativeTypeOp + std::ops::Rem<Output = D::Native>,
+{
+    if lit_scale > 0 {
+        let lit_factor: D::Native =
+            rescale_decimal::<D, D>(D::Native::ONE, 1, 0, lit_precision, lit_scale)?;
+        if lit_value % lit_factor != D::Native::ZERO {
+            // The literal has a fractional part at its own scale
+            return None;
+        }
+    }
+
+    // Rescale the literal's (integer) value into the argument's own scale.
+    let base: D::Native = rescale_decimal::<D, D>(
+        lit_value,
+        lit_precision,
+        lit_scale,
+        arg_precision,
+        arg_scale,
+    )?;
+
+    // Use rescale_decimal to compute "1" at the argument's scale (avoids manual pow)
+    let one_scaled: D::Native = rescale_decimal::<D, D>(
+        D::Native::ONE, // value = 1
+        1,              // input_precision = 1
+        0,              // input_scale = 0 (integer)
+        arg_precision,  // output_precision
+        arg_scale,      // output_scale
+    )?;
+
+    if one_scaled.is_zero() {
+        // Avoid building zero-scale empty interval
+        return None;
+    }
+    Some((base, one_scaled))
 }
