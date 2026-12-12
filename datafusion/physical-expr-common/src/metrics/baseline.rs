@@ -190,6 +190,25 @@ impl BaselineMetrics {
         self.output_rows.add(num_rows);
     }
 
+    /// Record the rows and memory of a materialized batch whose contents will
+    /// be emitted downstream as one or more zero-copy slices.
+    ///
+    /// Slices share the materialized batch's buffers, so recording each slice
+    /// with [`RecordOutput::record_output`] would count those buffers once per
+    /// slice. Instead, call this once on the materialized batch, and for each
+    /// emitted slice only call [`Self::record_output_batch`].
+    pub fn record_output_bytes(&self, batch: &RecordBatch) {
+        self.output_rows.add(batch.num_rows());
+        self.output_bytes.add(get_record_batch_memory_size(batch));
+    }
+
+    /// Increment only the total output batch count
+    ///
+    /// Useful in conjunction with [`Self::record_output_bytes`]
+    pub fn record_output_batch(&self) {
+        self.output_batches.add(1);
+    }
+
     /// If not previously recorded `done()`, record
     pub fn try_done(&self) {
         if self.end_time.value().is_none() {

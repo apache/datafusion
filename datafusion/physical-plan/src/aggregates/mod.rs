@@ -10401,7 +10401,236 @@ mod tests {
 
         let current_expr = dyn_filter.filter.current()?;
         assert_eq!(format!("{current_expr}"), format!("{}", lit(true)));
+        Ok(())
+    }
 
+    /// A `fn(&StreamType) -> bool` recognising one [`StreamType`] variant, so
+    /// each `output_bytes` case can name the stream it expects.
+    macro_rules! is_stream {
+        ($variant:ident) => {
+            (|stream| matches!(stream, StreamType::$variant(_)))
+                as fn(&StreamType) -> bool
+        };
+    }
+
+    /// Asserts the aggregate's output metrics match what its consumer received,
+    /// for a consumer that retains batches and one that drops them.
+    ///
+    /// Retaining every batch keeps all buffer addresses alive, so a
+    /// [`RecordBatchMemoryCounter`] over them is the exact deduplicated size
+    /// emitted. Dropping each batch on arrival, as a real downstream operator
+    /// does, must report that same size.
+    ///
+    /// Returns the number of output batches.
+    ///
+    /// [`RecordBatchMemoryCounter`]: datafusion_common::utils::memory::RecordBatchMemoryCounter
+    async fn assert_exact_output_metrics(
+        new_aggregate: impl Fn() -> Result<Arc<AggregateExec>>,
+        is_expected_stream: impl Fn(&StreamType) -> bool,
+        batch_size: usize,
+        expect_sliced: bool,
+        expected_rows: usize,
+        label: &str,
+    ) -> Result<usize> {
+        use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+
+        let assert_metrics =
+            |aggregate: &AggregateExec, bytes: usize, batches: usize, label: &str| {
+                let sum_metric = |pick: fn(&MetricValue) -> bool| {
+                    aggregate
+                        .metrics()
+                        .unwrap()
+                        .sum(|m| pick(m.value()))
+                        .unwrap()
+                        .as_usize()
+                };
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputBytes(_))),
+                    bytes,
+                    "{label}: output_bytes"
+                );
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputBatches(_))),
+                    batches,
+                    "{label}: output_batches"
+                );
+                assert_eq!(
+                    sum_metric(|v| matches!(v, MetricValue::OutputRows(_))),
+                    expected_rows,
+                    "{label}: output_rows"
+                );
+            };
+
+        let start_stream = |task_ctx: &Arc<TaskContext>, label: &str| {
+            let aggregate = new_aggregate()?;
+            let stream = aggregate.execute_typed(0, task_ctx)?;
+            assert!(is_expected_stream(&stream), "{label}: unexpected stream");
+            Ok::<_, DataFusionError>((aggregate, SendableRecordBatchStream::from(stream)))
+        };
+
+        let task_ctx = new_hash_ctx(batch_size);
+
+        let (aggregate, stream) = start_stream(&task_ctx, label)?;
+        let retained = collect(stream).await?;
+        assert_eq!(
+            retained.iter().any(|b| b.num_rows() == batch_size),
+            expect_sliced,
+            "{label}: sliced output"
+        );
+        assert_eq!(
+            retained.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected_rows,
+            "{label}: rows received"
+        );
+        let mut ground_truth = RecordBatchMemoryCounter::new();
+        for batch in &retained {
+            ground_truth.count_batch(batch);
+        }
+        let expected_bytes = ground_truth.memory_usage();
+        let output_batches = retained.len();
+        assert_metrics(
+            &aggregate,
+            expected_bytes,
+            output_batches,
+            &format!("{label}, retained consumer"),
+        );
+        drop(retained);
+
+        let (aggregate, mut stream) = start_stream(&task_ctx, label)?;
+        let mut dropped_batches = 0usize;
+        while let Some(batch) = stream.next().await {
+            batch?;
+            dropped_batches += 1;
+        }
+        assert_eq!(dropped_batches, output_batches, "{label}: batches received");
+        assert_metrics(
+            &aggregate,
+            expected_bytes,
+            output_batches,
+            &format!("{label}, dropping consumer"),
+        );
+
+        Ok(output_batches)
+    }
+
+    /// Regression test for the aggregate's `output_bytes` metric, over every
+    /// stream an aggregate can take.
+    #[rstest::rstest]
+    #[case::clustered_partial(AggregateMode::Partial, true, is_stream!(ClusteredPartialAggregate))]
+    #[case::clustered_final(AggregateMode::Final, true, is_stream!(ClusteredFinalAggregate))]
+    #[case::clustered_single(AggregateMode::Single, true, is_stream!(ClusteredSingleAggregate))]
+    #[case::partial_hash(AggregateMode::Partial, false, is_stream!(PartialHash))]
+    #[case::partial_reduce_hash(AggregateMode::PartialReduce, false, is_stream!(PartialReduceHash))]
+    #[case::final_hash(AggregateMode::Final, false, is_stream!(FinalHash))]
+    #[case::single_hash(AggregateMode::Single, false, is_stream!(SingleHash))]
+    #[tokio::test]
+    async fn output_bytes_metric_is_exact(
+        #[case] mode: AggregateMode,
+        #[case] sorted: bool,
+        #[case] is_expected_stream: fn(&StreamType) -> bool,
+        #[values(8192, 100)] batch_size: usize,
+    ) -> Result<()> {
+        // A key range larger than the default `batch_size`, so every mode
+        // slices its emits at production settings rather than only at the
+        // lowered `batch_size`, over enough ranges to give the sorted modes
+        // many independently allocated emits.
+        const BATCHES: i64 = 50;
+        const KEYS_PER_BATCH: i64 = 10240;
+        const GROUPS: i64 = BATCHES * KEYS_PER_BATCH;
+
+        // Sorted input emits one key range at a time; unordered input holds
+        // every group open and emits all of them at once.
+        let (clustering, emit_rows) = if sorted {
+            (GroupClusteringMode::Full, KEYS_PER_BATCH)
+        } else {
+            (GroupClusteringMode::None, GROUPS)
+        };
+
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            col("key", &output_schema)?,
+            "key".to_string(),
+        )]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value", &output_schema)?])
+                .schema(Arc::clone(&output_schema))
+                .alias("COUNT(value)")
+                .build()?,
+        )];
+        // Stages that consume partial state read `count`'s state schema, which
+        // for `count` is a non-null `Int64` like the raw input column.
+        let input_schema = if mode.input_mode() == AggregateInputMode::Partial {
+            Arc::new(create_schema(
+                &output_schema,
+                &group_by,
+                &aggr_expr,
+                AggregateMode::Partial,
+            )?)
+        } else {
+            Arc::clone(&output_schema)
+        };
+
+        let input_batches = (0..BATCHES)
+            .map(|batch| {
+                let start = batch * KEYS_PER_BATCH;
+                RecordBatch::try_new(
+                    Arc::clone(&input_schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            start..start + KEYS_PER_BATCH,
+                        )),
+                        Arc::new(Int64Array::from(vec![1i64; KEYS_PER_BATCH as usize])),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input: Arc<dyn ExecutionPlan> = if sorted {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+                Column::new("key", 0),
+            ))])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input)))
+        } else {
+            TestMemoryExec::try_new_exec(
+                &[input_batches],
+                Arc::clone(&input_schema),
+                None,
+            )?
+        };
+
+        let new_aggregate = || -> Result<Arc<AggregateExec>> {
+            Ok(Arc::new(AggregateExec::try_new(
+                mode,
+                group_by.clone(),
+                aggr_expr.clone(),
+                vec![None],
+                Arc::clone(&input),
+                Arc::clone(&output_schema),
+            )?))
+        };
+        assert_eq!(new_aggregate()?.group_clustering_mode(), &clustering);
+
+        let output_batches = assert_exact_output_metrics(
+            &new_aggregate,
+            is_expected_stream,
+            batch_size,
+            batch_size < emit_rows as usize,
+            GROUPS as usize,
+            &format!("{mode:?}, sorted={sorted}, batch_size={batch_size}"),
+        )
+        .await?;
+        if sorted {
+            assert!(output_batches > 1, "test needs many separate emits");
+        }
         Ok(())
     }
 }

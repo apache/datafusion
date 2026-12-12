@@ -156,6 +156,10 @@ pub fn get_record_batch_memory_size(batch: &RecordBatch) -> usize {
 ///
 /// This counter only adds. Use [`RecordBatchMemoryTracker`] when batches are
 /// dropped one at a time and their memory must be released.
+///
+/// Every counted batch must stay alive while the counter is in use: buffers are
+/// identified by address, so a dropped batch's address can be reused by a new
+/// allocation, which this counter then skips and undercounts.
 #[derive(Debug, Default)]
 pub struct RecordBatchMemoryCounter {
     /// Start addresses of `Buffer`s that have already been counted (instead of
