@@ -16,8 +16,11 @@ use arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_err,
     metadata::FieldMetadata,
-    nested_struct::{requires_nested_struct_cast, validate_data_type_compatibility},
-    tree_node::{Transformed, TransformedResult, TreeNode},
+    nested_struct::{
+        requires_nested_struct_cast, validate_data_type_compatibility,
+        validate_struct_compatibility,
+    },
+    tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
 };
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::PhysicalExprSimplifier;
@@ -317,9 +320,45 @@ impl PhysicalExprAdapter for DefaultPhysicalExprAdapter {
             logical_file_schema: Arc::clone(&self.logical_file_schema),
             physical_file_schema: Arc::clone(&self.physical_file_schema),
             generated_struct_casts: HashMap::new(),
+            deferred_validations: HashMap::new(),
         };
-        expr.transform(|expr| rewriter.rewrite_expr(Arc::clone(&expr)))
-            .data()
+        let rewritten = expr
+            .transform(|expr| rewriter.rewrite_expr(Arc::clone(&expr)))
+            .data()?;
+        rewriter.validate_deferred(&rewritten)?;
+        Ok(rewritten)
+    }
+}
+
+/// A Struct cast compatibility check that runs only if the expression it
+/// belongs to survives the rewrite.
+#[derive(Clone)]
+struct DeferredValidation {
+    column: String,
+    // The column's whole types, named in the error.
+    physical_type: DataType,
+    logical_type: DataType,
+    // The types actually checked, narrowed to the path a get_field reads.
+    source_type: DataType,
+    target_type: DataType,
+}
+
+impl DeferredValidation {
+    fn validate(&self) -> Result<()> {
+        self.with_context(validate_data_type_compatibility(
+            &self.column,
+            &self.source_type,
+            &self.target_type,
+        ))
+    }
+
+    fn with_context(&self, result: Result<()>) -> Result<()> {
+        result.map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Cannot cast column '{}' from '{}' (physical data type) to '{}' (logical data type): {e}",
+                self.column, self.physical_type, self.logical_type
+            ))
+        })
     }
 }
 
@@ -333,6 +372,10 @@ struct DefaultPhysicalExprAdapterRewriter {
     // pointer-address reuse. Keeping provenance here avoids adding markers to
     // expression types or threading it through rewrite results.
     generated_struct_casts: HashMap<*const (), Arc<dyn PhysicalExpr>>,
+    // Validating a whole Struct cast is wasted when get_field narrows it to
+    // one path, so it runs after the rewrite, only for expressions still in
+    // the tree. Keyed and kept alive like `generated_struct_casts`.
+    deferred_validations: HashMap<*const (), (Arc<dyn PhysicalExpr>, DeferredValidation)>,
 }
 
 /// Outcome of walking a `get_field` key path through nested struct fields.
@@ -435,6 +478,7 @@ impl DefaultPhysicalExprAdapterRewriter {
         }
 
         if let Some(transformed) = self.try_narrow_struct_cast(&expr)? {
+            self.defer_narrowed_validation(&expr, &transformed)?;
             // A narrowed Struct cast may be accessed by another get_field.
             self.record_generated_struct_cast(&transformed);
             return Ok(Transformed::yes(transformed));
@@ -457,6 +501,105 @@ impl DefaultPhysicalExprAdapterRewriter {
             self.generated_struct_casts
                 .insert(Arc::as_ptr(expr).cast::<()>(), Arc::clone(expr));
         }
+    }
+
+    fn defer_validation(
+        &mut self,
+        expr: &Arc<dyn PhysicalExpr>,
+        validation: DeferredValidation,
+    ) {
+        self.deferred_validations.insert(
+            Arc::as_ptr(expr).cast::<()>(),
+            (Arc::clone(expr), validation),
+        );
+    }
+
+    /// Moves the deferred check of a narrowed cast to the narrowed
+    /// expression, restricted to the field path the `get_field` reads.
+    fn defer_narrowed_validation(
+        &mut self,
+        get_field: &Arc<dyn PhysicalExpr>,
+        narrowed: &Arc<dyn PhysicalExpr>,
+    ) -> Result<()> {
+        let Some(source) = get_field.children().first().map(|c| Arc::clone(c)) else {
+            return Ok(());
+        };
+        let Some((_, parent)) = self
+            .deferred_validations
+            .get(&Arc::as_ptr(&source).cast::<()>())
+        else {
+            return Ok(());
+        };
+        let parent = parent.clone();
+        let Some(cast) = source.downcast_ref::<CastExpr>() else {
+            return Ok(());
+        };
+        let field_path: Vec<&str> = get_field.children()[1..]
+            .iter()
+            .filter_map(|key| {
+                key.downcast_ref::<Literal>()
+                    .and_then(|lit| lit.value().try_as_str().flatten())
+            })
+            .collect();
+
+        let source_type = cast.expr().data_type(&self.physical_file_schema)?;
+        if narrowed.downcast_ref::<Literal>().is_some() {
+            // The path is missing from the file, so the access reads as null.
+            // Like the whole-struct check, only the first missing key's
+            // nullability matters. An empty source skips the overlap check.
+            let (DataType::Struct(logical), DataType::Struct(physical)) =
+                (cast.target_field().data_type(), &source_type)
+            else {
+                return Ok(());
+            };
+            let (mut logical, mut physical) = (logical, physical);
+            for key in &field_path {
+                let Some((_, logical_field)) = logical.find(key) else {
+                    return Ok(());
+                };
+                let Some((_, physical_field)) = physical.find(key) else {
+                    return parent.with_context(validate_struct_compatibility(
+                        &[],
+                        &[Arc::clone(logical_field)],
+                    ));
+                };
+                match (logical_field.data_type(), physical_field.data_type()) {
+                    (DataType::Struct(l), DataType::Struct(p)) => {
+                        logical = l;
+                        physical = p;
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            return Ok(());
+        }
+
+        let validation = match retain_field_path(cast.target_field(), &field_path) {
+            Some(target) => DeferredValidation {
+                source_type,
+                target_type: target.data_type().clone(),
+                ..parent
+            },
+            None => parent,
+        };
+        self.defer_validation(narrowed, validation);
+        Ok(())
+    }
+
+    fn validate_deferred(&self, rewritten: &Arc<dyn PhysicalExpr>) -> Result<()> {
+        if self.deferred_validations.is_empty() {
+            return Ok(());
+        }
+        rewritten.apply(|node| {
+            if let Some((_, validation)) = self
+                .deferred_validations
+                .get(&Arc::as_ptr(node).cast::<()>())
+            {
+                validation.validate()?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
     }
 
     /// Rewrite `get_field(cast(s AS Struct<..>), 'f')` into
@@ -718,7 +861,7 @@ impl DefaultPhysicalExprAdapterRewriter {
     }
 
     fn rewrite_column(
-        &self,
+        &mut self,
         expr: Arc<dyn PhysicalExpr>,
         column: &Column,
     ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
@@ -779,25 +922,27 @@ impl DefaultPhysicalExprAdapterRewriter {
         // TODO: add optimization to move the cast from the column to literal expressions in the case of `col = 123`
         // since that's much cheaper to evaluate.
         // See https://github.com/apache/datafusion/issues/15780#issuecomment-2824716928
-        validate_data_type_compatibility(
-            resolved_column.name(),
-            physical_field.data_type(),
-            logical_field.data_type(),
-        )
-        .map_err(|e| {
-            DataFusionError::Execution(format!(
-                "Cannot cast column '{}' from '{}' (physical data type) to '{}' (logical data type): {e}",
-                resolved_column.name(),
-                physical_field.data_type(),
-                logical_field.data_type()
-            ))
-        })?;
-
-        Ok(Transformed::yes(Arc::new(CastExpr::new_with_target_field(
+        let validation = DeferredValidation {
+            column: resolved_column.name().to_string(),
+            physical_type: physical_field.data_type().clone(),
+            logical_type: logical_field.data_type().clone(),
+            source_type: physical_field.data_type().clone(),
+            target_type: logical_field.data_type().clone(),
+        };
+        let cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
             Arc::new(resolved_column),
             Arc::new(logical_field.clone()),
             None,
-        ))))
+        ));
+        if matches!(
+            (physical_field.data_type(), logical_field.data_type()),
+            (DataType::Struct(_), DataType::Struct(_))
+        ) {
+            self.defer_validation(&cast, validation);
+        } else {
+            validation.validate()?;
+        }
+        Ok(Transformed::yes(cast))
     }
 
     /// Resolves a logical column to the corresponding physical column and field.
@@ -1816,6 +1961,7 @@ mod tests {
             logical_file_schema: Arc::new(logical_schema),
             physical_file_schema: Arc::new(physical_schema),
             generated_struct_casts: HashMap::new(),
+            deferred_validations: HashMap::new(),
         };
 
         // Test that when a field exists in physical schema, it returns None
@@ -2017,6 +2163,87 @@ mod tests {
                 "the struct column must not be hidden behind a cast, got: {rewritten}"
             );
         }
+    }
+
+    #[test]
+    fn test_struct_cast_validation_covers_only_read_fields() {
+        let (logical_schema, physical_schema) = struct_schemas(
+            vec![
+                Field::new("bad", DataType::Binary, true),
+                Field::new("ok", DataType::Utf8, true),
+            ],
+            vec![
+                Field::new("bad", DataType::Int32, true),
+                Field::new("ok", DataType::Utf8View, true),
+            ],
+        );
+        let adapter = DefaultPhysicalExprAdapterFactory
+            .create(Arc::clone(&logical_schema), physical_schema)
+            .unwrap();
+        let incompatible =
+            "Cannot cast struct field 'bad' from type Binary to type Int32";
+
+        adapter
+            .rewrite(get_field_expr(&logical_schema, "s", "ok"))
+            .unwrap();
+        assert_contains!(
+            adapter
+                .rewrite(get_field_expr(&logical_schema, "s", "bad"))
+                .unwrap_err()
+                .to_string(),
+            incompatible
+        );
+        assert_contains!(
+            adapter
+                .rewrite(Arc::new(Column::new("s", 0)))
+                .unwrap_err()
+                .to_string(),
+            incompatible
+        );
+
+        let (logical_schema, physical_schema) = struct_schemas(
+            vec![Field::new("ok", DataType::Utf8, true)],
+            vec![
+                Field::new("ok", DataType::Utf8View, true),
+                Field::new("req", DataType::Int32, false),
+                Field::new(
+                    "opt",
+                    DataType::Struct(
+                        vec![Field::new("inner", DataType::Int32, false)].into(),
+                    ),
+                    true,
+                ),
+            ],
+        );
+        let adapter = DefaultPhysicalExprAdapterFactory
+            .create(Arc::clone(&logical_schema), physical_schema)
+            .unwrap();
+        let whole_struct_error = adapter
+            .rewrite(Arc::new(Column::new("s", 0)))
+            .unwrap_err()
+            .to_string();
+        assert_contains!(&whole_struct_error, "target field 'req' is non-nullable");
+        assert_eq!(
+            adapter
+                .rewrite(get_field_expr(&logical_schema, "s", "req"))
+                .unwrap_err()
+                .to_string(),
+            whole_struct_error
+        );
+        let opt_inner = Arc::new(
+            ScalarFunctionExpr::try_new(
+                Arc::new(datafusion_expr::ScalarUDF::from(GetFieldFunc::new())),
+                vec![
+                    Arc::new(Column::new("s", 0)),
+                    Arc::new(Literal::new(ScalarValue::from("opt"))),
+                    Arc::new(Literal::new(ScalarValue::from("inner"))),
+                ],
+                &logical_schema,
+                Arc::new(datafusion_common::config::ConfigOptions::default()),
+            )
+            .unwrap(),
+        );
+        adapter.rewrite(opt_inner).unwrap();
     }
 
     /// Selecting one field of an explicit cast must still evaluate sibling
