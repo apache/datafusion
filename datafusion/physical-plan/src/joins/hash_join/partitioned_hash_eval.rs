@@ -21,6 +21,8 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprR
 
 use crate::joins::array_map::ArrayMap;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
+#[cfg(feature = "proto")]
+use crate::joins::key_range_bitmap::KeyRangeBitmapExpr;
 use crate::joins::{Map, ReservedMap};
 use crate::repartition::RangeExpr;
 
@@ -647,30 +649,29 @@ impl PhysicalExpr for HashTableLookupExpr {
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
-        _ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
+        ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalExprNode>> {
         use datafusion_proto_models::protobuf;
         use datafusion_proto_models::protobuf::physical_expr_node::ExprType;
 
         // Destructure exhaustively (no `..`) so that a newly added field is a
-        // compile error here, forcing a decision about whether the lit(true)
-        // replacement below is still the right thing to emit.
+        // compile error here, forcing a decision about what is serialized.
         let Self {
-            // deliberately not serialized: the whole expression is replaced
-            // with lit(true), see the comment below
-            on_columns: _,
+            on_columns,
             random_state: _,
             lookup: _,
             description: _,
-            pruning_bitmap: _,
+            pruning_bitmap,
         } = self;
 
         // HashTableLookupExpr holds a runtime Arc<Map> (the build-side hash
-        // table) that cannot be serialized, so it is replaced with lit(true).
+        // table), which is not serialized. Its key range bitmap is, as it is
+        // bounded in size: a consumer on the other end still prunes containers
+        // with it, while every row passes. Without one, the lookup is replaced
+        // with lit(true).
         //
-        // Dynamic filtering is a performance optimisation only — replacing the
-        // lookup with lit(true) preserves correctness by allowing all rows
-        // through.
+        // Dynamic filtering is a performance optimisation only — letting every
+        // row through preserves correctness.
         //
         // If a plan is serialized before execution, HashTableLookupExpr is not
         // yet present in the dynamic filter expression.
@@ -679,6 +680,10 @@ impl PhysicalExpr for HashTableLookupExpr {
         // HashTableLookupExpr is replaced during serialization. Re-executing
         // the plan requires reset_state(), after which HashJoinExec rebuilds
         // fresh dynamic filters at runtime.
+        if let (Some(bitmap), [on_column]) = (pruning_bitmap, on_columns.as_slice()) {
+            let expr = KeyRangeBitmapExpr::new(Arc::clone(on_column), Arc::clone(bitmap));
+            return expr.try_to_proto(ctx);
+        }
         let value = datafusion_proto_common::ScalarValue {
             value: Some(datafusion_proto_common::scalar_value::Value::BoolValue(
                 true,

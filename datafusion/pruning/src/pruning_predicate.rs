@@ -40,6 +40,9 @@ use datafusion_expr_common::operator::Operator;
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
+use datafusion_physical_plan::joins::key_range_bitmap::{
+    KeyRangeBitmap, KeyRangeBitmapExpr,
+};
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 
 /// Used to prove that arbitrary predicates (boolean expression) can not
@@ -1760,19 +1763,16 @@ fn min_max_non_null_exprs<R: StatisticsResolver>(
 }
 
 /// Builds a "may match" expression for a [`HashTableLookupExpr`] (a large join
-/// build side pushed down as an opaque hash-table lookup): tests container
-/// min/max stats against the build side's key-range bitmap, which is fixed size
-/// and built once with the join's hash table.
-fn build_hash_lookup_pruning_expr<R: StatisticsResolver>(
-    lookup: &HashTableLookupExpr,
+/// build side pushed down as an opaque hash-table lookup), or the
+/// [`KeyRangeBitmapExpr`] it serializes to: tests container min/max stats of
+/// the join key `column_expr` against the build side's key-range bitmap, which
+/// is fixed size and built once with the join's hash table.
+fn build_key_range_bitmap_pruning_expr<R: StatisticsResolver>(
+    column_expr: &PhysicalExprRef,
+    bitmap: &Arc<KeyRangeBitmap>,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Key>,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let bitmap = Arc::clone(lookup.pruning_bitmap()?);
-    let on_columns = lookup.children();
-    let [column_expr] = on_columns[..] else {
-        return None;
-    };
     // The schema adapter often wraps the column in a same-type or widening cast
     // (a nullable table column over a REQUIRED file column, or a narrower file
     // type). `stat_column_expr` rewrites only the inner `Column`, keeping it.
@@ -1797,7 +1797,11 @@ fn build_hash_lookup_pruning_expr<R: StatisticsResolver>(
     Some(Arc::new(phys_expr::BinaryExpr::new(
         non_null,
         Operator::And,
-        Arc::new(KeyRangeBitmapPruningExpr { min, max, bitmap }),
+        Arc::new(KeyRangeBitmapPruningExpr {
+            min,
+            max,
+            bitmap: Arc::clone(bitmap),
+        }),
     )))
 }
 
@@ -2126,8 +2130,25 @@ fn build_predicate_expression<R: StatisticsResolver>(
         }
     }
     if let Some(lookup) = expr.downcast_ref::<HashTableLookupExpr>() {
-        return build_hash_lookup_pruning_expr(lookup, ctx, required_columns)
-            .unwrap_or_else(|| unhandled_hook.handle(expr));
+        return match (lookup.pruning_bitmap(), &lookup.children()[..]) {
+            (Some(bitmap), [column_expr]) => build_key_range_bitmap_pruning_expr(
+                column_expr,
+                bitmap,
+                ctx,
+                required_columns,
+            ),
+            _ => None,
+        }
+        .unwrap_or_else(|| unhandled_hook.handle(expr));
+    }
+    if let Some(bitmap_expr) = expr.downcast_ref::<KeyRangeBitmapExpr>() {
+        return build_key_range_bitmap_pruning_expr(
+            bitmap_expr.on_column(),
+            bitmap_expr.bitmap(),
+            ctx,
+            required_columns,
+        )
+        .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     // A partitioned hash join hides its per-partition filters under a `CASE` on the
     // repartition hash. A row takes exactly one branch, so a container may match
@@ -8043,6 +8064,36 @@ mod tests {
         // Containers 0 and 2 sit in the gap between 30 and 100000; container 1
         // holds 20. The bitmap excludes the first and third.
         assert_eq!(result, vec![false, true, false]);
+        Ok(())
+    }
+
+    /// A serialized lookup arrives as its bitmap alone, which prunes the same.
+    #[test]
+    fn test_key_range_bitmap_pruning_via_min_max() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
+        let keys: ArrayRef = Arc::new(Int64Array::from(vec![10, 20, 30, 100_000]));
+        let bitmap = KeyRangeBitmap::try_new(
+            &keys,
+            &ScalarValue::Int64(Some(10)),
+            &ScalarValue::Int64(Some(100_000)),
+            4,
+        )
+        .expect("sparse keys build a bitmap");
+        let bitmap_expr = Arc::new(KeyRangeBitmapExpr::new(column, Arc::new(bitmap)));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(bitmap_expr)?;
+
+        let statistics = TestStatistics::new().with(
+            "b",
+            ContainerStats::new_i64(
+                vec![Some(5000), Some(15), Some(50000)],
+                vec![Some(8000), Some(25), Some(60000)],
+            ),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![false, true, false]);
         Ok(())
     }
 

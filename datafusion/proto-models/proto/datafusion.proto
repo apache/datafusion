@@ -1080,6 +1080,7 @@ message PhysicalExprNode {
     PhysicalRangeExprNode range_expr = 27;
     PhysicalSqlSimilarToPatternNode sql_similar_to_pattern = 28;
     PhysicalLiteralNode literal_with_metadata = 29;
+    PhysicalKeyRangeBitmapExprNode key_range_bitmap = 31;
   }
 }
 
@@ -1280,6 +1281,18 @@ message PhysicalHashExprNode {
   repeated PhysicalExprNode on_columns = 1;
   uint64 seed0 = 2;
   string description = 6;
+}
+
+// A hash join's build side reduced to its key range bitmap, for pruning
+// containers only: every row passes, as the hash table is not sent.
+message PhysicalKeyRangeBitmapExprNode {
+  PhysicalExprNode on_column = 1;
+  // Smallest build key, in the u64 ordering of the join's array map.
+  uint64 offset = 2;
+  // Largest build key minus `offset`, from which the bucket layout follows.
+  uint64 span = 3;
+  // One bit per reachable bucket, least significant bit first.
+  bytes bits = 4;
 }
 
 message PhysicalRangeExprNode {
