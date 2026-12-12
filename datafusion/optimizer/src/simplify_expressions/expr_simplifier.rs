@@ -1679,6 +1679,66 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .not(),
                 )
             }
+            // CASE
+            //  WHEN <expr> = 'a' THEN A
+            //  WHEN <expr> = 'b' THEN B,
+            //  ...
+            //  ELSE C,
+            // END
+            //
+            // If `<expr>` is immutable, can be turned into:
+            //
+            // CASE <expr>
+            //   WHEN 'a' THEN A
+            //   WHEN 'b' THEN B
+            //   ...
+            //   ELSE C
+            // END
+            Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr,
+            }) if when_then_expr.len() >= 2
+                && let Some((head, _)) =
+                    when_then_expr.first().and_then(|(e, _)| as_eq_literal(e))
+                && !head.is_volatile()
+                && when_then_expr.iter().skip(1).all(|(when, _)| {
+                    as_eq_literal(when).is_some_and(|(when, _)| when == head)
+                }) =>
+            {
+                let mut head = None;
+                let mut new_when_then = Vec::with_capacity(when_then_expr.len());
+
+                for (when, then) in when_then_expr {
+                    let (op, lit) = match *when {
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&right) => (left, right),
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&left) => (right, left),
+                        _ => {
+                            return internal_err!(
+                                "Verified that every `when` matches is `op` = `lit`"
+                            );
+                        }
+                    };
+
+                    head.get_or_insert(op);
+                    new_when_then.push((lit, then));
+                }
+
+                Transformed::yes(Expr::Case(Case {
+                    expr: head,
+                    when_then_expr: new_when_then,
+                    else_expr,
+                }))
+            }
+
             Expr::ScalarFunction(ScalarFunction { func: udf, args }) => {
                 match udf.simplify(args, info)? {
                     ExprSimplifyResult::Original(args) => {
@@ -2534,6 +2594,7 @@ mod tests {
         interval_arithmetic::Interval,
         *,
     };
+    use datafusion_functions::string::{lower::LowerFunc, uuid::UuidFunc};
     use datafusion_functions_window_common::field::WindowUDFFieldArgs;
     use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
     use datafusion_physical_expr::PhysicalExpr;
@@ -4790,6 +4851,71 @@ mod tests {
             assert_eq!(simplifier.simplify(expr.clone())?, expr);
         }
         Ok(())
+    }
+
+    #[test]
+    fn simplify_expr_case_when_repeated_when() {
+        // Non volatile function
+        // CASE
+        //  lower(C1) == 'a' THEN A
+        //  lower(C1) == 'b' THEN B
+        //  lower(C1) == 'c' THEN C
+        //  ELSE D
+        // DONE
+        // ->
+        // CASE lower(C1)
+        //  'a' THEN A
+        //  'b' THEN B
+        //  'c' THEN C
+        //  ELSE D
+        // DONE
+
+        let lower = |e: Expr| -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(LowerFunc::default())),
+                args: vec![e],
+            })
+        };
+        assert_eq!(
+            simplify(Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(lower(col("c1")).eq(lit("a"))), Box::new(lit("A"))),
+                    (Box::new(lower(col("c1")).eq(lit("b"))), Box::new(lit("B"))),
+                    (Box::new(lower(col("c1")).eq(lit("c"))), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))),
+            Expr::Case(Case::new(
+                Some(Box::new(lower(col("c1")))),
+                vec![
+                    (Box::new(lit("a")), Box::new(lit("A"))),
+                    (Box::new(lit("b")), Box::new(lit("B"))),
+                    (Box::new(lit("c")), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))
+        );
+
+        // volatile expression does not get simplified
+        let uuid = || -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(UuidFunc::default())),
+                args: vec![],
+            })
+        };
+
+        let input = Expr::Case(Case::new(
+            None,
+            vec![
+                (Box::new(uuid().eq(lit("a"))), Box::new(lit("A"))),
+                (Box::new(uuid().eq(lit("b"))), Box::new(lit("B"))),
+                (Box::new(uuid().eq(lit("c"))), Box::new(lit("C"))),
+            ],
+            Some(Box::new(lit("D"))),
+        ));
+
+        assert_eq!(simplify(input.clone()), input);
     }
 
     #[test]
