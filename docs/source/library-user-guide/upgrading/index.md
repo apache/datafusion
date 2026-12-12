@@ -51,6 +51,54 @@ points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
+### Column-specific Parquet encoding is a typed value
+
+`ParquetColumnOptions::encoding` changed from `Option<String>` to
+`Option<DFParquetEncoding>`, and the column-specific setting is now validated
+when it is assigned instead of when a write starts. A value that is not a
+supported encoding makes
+`SET datafusion.execution.parquet.format.encoding::<column> = '<value>'` fail
+at `SET` time and `TableOptions::set` return an error.
+([#27275](https://github.com/apache/datafusion/pull/27275))
+
+Build the option from a typed value, or parse a runtime string:
+
+```rust,ignore
+use datafusion_common::config::ParquetColumnOptions;
+use datafusion_common::parquet_config::DFParquetEncoding;
+
+// Before
+let options = ParquetColumnOptions {
+    encoding: Some("RLE".into()),
+    ..Default::default()
+};
+
+// After
+let options = ParquetColumnOptions {
+    encoding: Some(DFParquetEncoding::Rle),
+    ..Default::default()
+};
+// Or, for a value that only exists as a string:
+let options = ParquetColumnOptions {
+    encoding: Some(value.parse::<DFParquetEncoding>()?),
+    ..Default::default()
+};
+```
+
+The `datafusion-proto-models` conversion from `ParquetColumnOptionsProto` is
+now a fallible `TryFrom` instead of `From`, because decoding a column encoding
+can fail:
+
+```rust,ignore
+// Before
+let options: ParquetColumnOptions = proto.into();
+
+// After
+let options = ParquetColumnOptions::try_from(proto)?;
+```
+
+The wire format is unchanged.
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final

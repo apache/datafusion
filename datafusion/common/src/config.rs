@@ -3508,12 +3508,16 @@ macro_rules! config_namespace_with_hashmap {
                 let parts: Vec<&str> = key.splitn(2, "::").collect();
                 match parts.as_slice() {
                     [inner_key, hashmap_key] => {
-                        // Get or create the struct for the specified key
-                        let inner_value = self
-                            .entry((*hashmap_key).to_owned())
-                            .or_insert_with($struct_name::default);
-
-                        inner_value.set(inner_key, value)
+                        // Apply the setting to a copy first so a rejected value
+                        // neither creates an empty entry for a new key nor
+                        // changes the existing options of an existing key.
+                        let mut inner_value = self
+                            .get(*hashmap_key)
+                            .cloned()
+                            .unwrap_or_default();
+                        inner_value.set(inner_key, value)?;
+                        self.insert((*hashmap_key).to_owned(), inner_value);
+                        Ok(())
                     }
                     _ => _config_err!("Unrecognized key '{key}'."),
                 }
@@ -3546,7 +3550,7 @@ config_namespace_with_hashmap! {
         /// delta_byte_array, rle_dictionary, byte_stream_split, and alp.
         /// These values are not case-sensitive. If NULL, uses
         /// default parquet options
-        pub encoding: Option<String>, default = None
+        pub encoding: Option<DFParquetEncoding>, default = None
 
         /// Sets if dictionary encoding is enabled for the column path. If NULL, uses
         /// default parquet options
@@ -4351,6 +4355,8 @@ mod tests {
         ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,
         Extensions, TableOptions,
     };
+    #[cfg(feature = "parquet")]
+    use crate::parquet_config::DFParquetEncoding;
 
     #[test]
     fn invalid_temporal_format_is_rejected_before_rendering() {
@@ -4627,6 +4633,50 @@ mod tests {
         assert_eq!(
             table_config.parquet.column_specific_options["col1"].bloom_filter_enabled,
             Some(true)
+        );
+
+        table_config.set("format.encoding::col1", "RLE").unwrap();
+        assert_eq!(
+            table_config.parquet.column_specific_options["col1"].encoding,
+            Some(DFParquetEncoding::Rle)
+        );
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_table_options_reject_invalid_encoding() {
+        let mut table_config = TableOptions::new();
+        table_config.set_config_format(ConfigFileType::PARQUET);
+
+        // A rejected first assignment must not leave an empty column entry.
+        let err = table_config
+            .set("format.encoding::col1", "invalid")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unknown or unsupported parquet encoding: invalid"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !table_config
+                .parquet
+                .column_specific_options
+                .contains_key("col1")
+        );
+
+        // A rejected replacement must keep the value that was already set.
+        table_config.set("format.encoding::col1", "RLE").unwrap();
+        let err = table_config
+            .set("format.encoding::col1", "invalid")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unknown or unsupported parquet encoding: invalid"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            table_config.parquet.column_specific_options["col1"].encoding,
+            Some(DFParquetEncoding::Rle)
         );
     }
 
