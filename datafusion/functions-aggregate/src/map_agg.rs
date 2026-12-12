@@ -283,11 +283,18 @@ impl Accumulator for MapAggAccumulator {
             return exec_err!("map key cannot be null");
         }
         let mut indices = Vec::new();
+        let nested_keys = self.key_type.is_nested();
         for row in 0..keys.len() {
-            if self
-                .seen
-                .insert(ScalarValue::try_from_array(&keys, row)?.compacted())
-            {
+            let key = if nested_keys {
+                // Scalar compaction alone leaves nested dictionary values shared
+                // with the input, so size() would count them for every key.
+                let index = UInt64Array::from(vec![row as u64]);
+                let key = take_compact(keys.as_ref(), &index)?;
+                ScalarValue::try_from_array(&key, 0)?
+            } else {
+                ScalarValue::try_from_array(&keys, row)?.compacted()
+            };
+            if self.seen.insert(key) {
                 indices.push(row as u64);
             }
         }
@@ -1434,6 +1441,46 @@ mod tests {
                 assert_eq!(inner.values().len(), 6);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn map_agg_compacts_dictionaries_in_struct_keys() -> Result<()> {
+        use arrow::array::DictionaryArray;
+        use arrow::datatypes::Int32Type;
+
+        let n = 100_000;
+        let distinct = 100;
+        let keys = StructArray::try_from(vec![(
+            "dict",
+            Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from_iter_values(n - distinct..n),
+                Arc::new(Int32Array::from_iter_values(0..n)),
+            )?) as ArrayRef,
+        )])?;
+        let mut acc =
+            MapAggAccumulator::try_new(keys.data_type().clone(), DataType::Int32)?;
+        let values = Arc::new(Int32Array::from_iter_values(0..distinct)) as ArrayRef;
+        acc.update_batch(&[Arc::new(keys.clone()), Arc::clone(&values)])?;
+
+        let size = acc.size();
+        assert!(size < 2 * 1024 * 1024, "accumulator reports {size} bytes");
+
+        // The same logical key with a different dictionary code is still a duplicate.
+        let duplicate = StructArray::try_from(vec![(
+            "dict",
+            Arc::new(DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0]),
+                Arc::new(Int32Array::from(vec![n - 1])),
+            )?) as ArrayRef,
+        )])?;
+        acc.update_batch(&[Arc::new(duplicate), Arc::new(Int32Array::from(vec![-1]))])?;
+
+        let ScalarValue::Map(map) = acc.evaluate()? else {
+            panic!("expected map scalar");
+        };
+        assert_eq!(map.keys().as_struct(), &keys);
+        assert_eq!(map.values(), &values);
         Ok(())
     }
 
