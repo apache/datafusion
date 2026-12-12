@@ -5,6 +5,7 @@
 use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args;
+use datafusion::execution::byte_size::parse_byte_size;
 use datafusion::{
     execution::{
         disk_manager::DiskManagerBuilder,
@@ -231,28 +232,13 @@ impl CommonOpt {
     }
 }
 
-/// Parse capacity limit from string to number of bytes by allowing units: K, M and G.
-/// Supports formats like '1.5G' -> 1610612736, '100M' -> 104857600
+/// Parses a capacity limit such as `1.5G`, `100M` or `1025` into a number of
+/// bytes with [`parse_byte_size`].
 fn parse_capacity_limit(limit: &str) -> Result<usize, String> {
-    if limit.trim().is_empty() {
-        return Err("Capacity limit cannot be empty".to_string());
-    }
-    let (number, unit) = limit.split_at(limit.len() - 1);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("Failed to parse number from capacity limit '{limit}'"))?;
-    if number.is_sign_negative() || number.is_infinite() {
-        return Err("Limit value should be positive finite number".to_string());
-    }
-
-    match unit {
-        "K" => Ok((number * 1024.0) as usize),
-        "M" => Ok((number * 1024.0 * 1024.0) as usize),
-        "G" => Ok((number * 1024.0 * 1024.0 * 1024.0) as usize),
-        _ => Err(format!(
-            "Unsupported unit '{unit}' in capacity limit '{limit}'. Unit must be one of: 'K', 'M', 'G'"
-        )),
-    }
+    let bytes = parse_byte_size(limit)
+        .map_err(|e| format!("Invalid capacity limit '{limit}': {e}"))?;
+    usize::try_from(bytes)
+        .map_err(|_| format!("Invalid capacity limit '{limit}': the value is too large"))
 }
 
 #[cfg(test)]
@@ -423,6 +409,7 @@ mod tests {
         assert_eq!(parse_capacity_limit("100K").unwrap(), 102400);
         assert_eq!(parse_capacity_limit("1.5M").unwrap(), 1572864);
         assert_eq!(parse_capacity_limit("2G").unwrap(), 2147483648);
+        assert_eq!(parse_capacity_limit("1025").unwrap(), 1025);
 
         // Test invalid unit
         assert!(parse_capacity_limit("500X").is_err());
@@ -438,5 +425,10 @@ mod tests {
 
         // Test negative infinite number
         assert!(parse_capacity_limit("-infM").is_err());
+
+        assert_eq!(
+            parse_capacity_limit("500X").unwrap_err(),
+            "Invalid capacity limit '500X': invalid byte size: unsupported unit 'X', expected K, M or G"
+        );
     }
 }
