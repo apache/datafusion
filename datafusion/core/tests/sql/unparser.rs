@@ -1314,3 +1314,212 @@ async fn roundtrip_nested_outer_scope_in_each_sql_dialect() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn materialized_cte_preserves_optimized_asof_bindings() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    let query = "SELECT l.id, r.ts FROM (VALUES (1,5,1,3), (2,5,2,5), (3,5,1,3), (4,5,NULL,5)) l(id,t,lo,hi)
+        ASOF JOIN LATERAL (
+            SELECT s.t AS ts FROM (
+                SELECT i.ts AS t, i.v AS reading FROM (VALUES (4,2,2), (2,3,3), (5,5,4)) i(ts,v,other)
+                WHERE l.lo < i.other
+            ) s WHERE s.reading <= l.hi
+        ) r MATCH_CONDITION (l.t >= r.ts) ORDER BY l.id";
+    let state = ctx.state();
+    let plan = state.optimize(&state.create_logical_plan(query).await?)?;
+    let rendered = plan_to_sql(&plan)?.to_string();
+    assert_eq!(rendered.matches("AS MATERIALIZED").count(), 2, "{rendered}");
+    let rebuilt = ctx.sql(&rendered).await?;
+    let explain = rebuilt.logical_plan().display_indent().to_string();
+    assert_eq!(explain.matches("MaterializedCte:").count(), 2, "{explain}");
+    assert_eq!(
+        explain.matches("MaterializedCteScan:").count(),
+        3,
+        "{explain}"
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 4  |",
+            "| 2  | 5  |",
+            "| 3  | 4  |",
+            "| 4  |    |",
+            "+----+----+"
+        ],
+        &rebuilt.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unparse_reserved_projection_field() -> Result<()> {
+    use datafusion::logical_expr::col;
+    let ctx = SessionContext::new();
+    let input = ctx.sql("SELECT 42 AS __column_1, 41 AS n").await?;
+    let plan = input
+        .select(vec![
+            col("__column_1"),
+            (col("n") + lit(2i64)).alias("__common_expr_1"),
+        ])?
+        .select(vec![
+            col("__common_expr_1").alias("answer"),
+            col("__column_1"),
+        ])?
+        .into_unoptimized_plan();
+    let sql = plan_to_sql(&plan)?.to_string();
+    datafusion::assert_batches_eq!(
+        [
+            "+--------+------------+",
+            "| answer | __column_1 |",
+            "+--------+------------+",
+            "| 43     | 42         |",
+            "+--------+------------+"
+        ],
+        &ctx.sql(&sql).await?.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_cte_counts_rows_with_no_projected_fields() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    let plan = ctx
+        .sql(
+            "WITH x AS MATERIALIZED (SELECT * FROM (VALUES (2,3),(5,6)) i(x,y))
+        SELECT COUNT(*) AS n, SUM(l.x) AS total FROM x l CROSS JOIN x r",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let explain = plan.display_indent().to_string();
+    assert!(
+        explain.contains("MaterializedCteScan: name=x projection=[]"),
+        "{explain}"
+    );
+    let sql = plan_to_sql(&plan)?.to_string();
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| n | total |",
+            "+---+-------+",
+            "| 4 | 14    |",
+            "+---+-------+"
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_cte_preserves_both_sides_of_a_pair() -> Result<()> {
+    use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, col};
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = false")
+        .await?;
+    let pairs = ctx
+        .sql(
+            "SELECT l.v, l.k, r.v FROM (VALUES (1, 7), (1, 7), (2, 8)) l(k, v)
+         JOIN (VALUES (1, 9), (2, 0)) r(k, v) ON l.k = r.k",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let cte = MaterializedCteBuilder::new("pairs", pairs);
+    let scan = cte.scan().with_projection(&[2, 0])?;
+    let projected = LogicalPlanBuilder::from(datafusion_expr::LogicalPlan::from(scan))
+        .project([col("l.v").alias("lv"), col("r.v").alias("rv")])?
+        .build()?;
+    let sql = plan_to_sql(&cte.build(projected)?.into())?.to_string();
+    assert!(!sql.contains("LATERAL"), "{sql}");
+    let df = ctx.sql(&sql).await?;
+    let explain = df.logical_plan().display_indent().to_string();
+    assert_eq!(
+        explain.matches("MaterializedCteScan:").count(),
+        1,
+        "{explain}"
+    );
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| lv | rv |",
+            "+----+----+",
+            "| 7  | 9  |",
+            "| 7  | 9  |",
+            "| 8  | 0  |",
+            "+----+----+"
+        ],
+        &df.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_cte_keeps_group_keys_before_aggregates() -> Result<()> {
+    use datafusion_expr::{MaterializedCteBuilder, col};
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    let groups = ctx
+        .sql("SELECT * FROM (VALUES (7), (7), (9)) t(k)")
+        .await?
+        .aggregate(vec![col("t.k")], vec![count(col("t.k")).alias("n")])?
+        .into_unoptimized_plan();
+    let cte = MaterializedCteBuilder::new("groups", groups);
+    let scan = cte.scan();
+    let sql = plan_to_sql(&cte.build(scan.into())?.into())?.to_string();
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 7 | 2 |",
+            "| 9 | 1 |",
+            "+---+---+"
+        ],
+        &ctx.sql(&sql).await?.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_correlated_join_distinguishes_equal_field_names() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT l.v AS c0, r.v AS c2 FROM (VALUES (1,3), (1,3), (2,5)) l(k,v)
+         FULL JOIN (VALUES (1,3), (2,NULL)) r(k,v)
+           ON l.k = r.k AND r.v IN (
+             SELECT p.v FROM (VALUES (3), (4)) p(v) WHERE p.v = l.v
+           )",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| c0 | c2 |",
+            "+----+----+",
+            "|    |    |",
+            "| 3  | 3  |",
+            "| 3  | 3  |",
+            "| 5  |    |",
+            "+----+----+"
+        ],
+        &ctx.sql(&sql).await?.collect().await?
+    );
+    Ok(())
+}

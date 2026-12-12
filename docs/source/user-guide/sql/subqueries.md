@@ -575,7 +575,7 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 A correlated `MATERIALIZED` CTE is evaluated in the scope that declares it.
 A reader inside a nested lateral query still reads the declaring scope's result.
 In this example each pair of readers sees the same row, even when two outer rows
-carry the same key. The PostgreSQL SQL dialect enables the `MATERIALIZED` syntax.
+carry the same key. The PostgreSQL parser dialect enables the `MATERIALIZED` syntax.
 
 ```sql
 SET datafusion.sql_parser.dialect = 'PostgreSQL';
@@ -595,6 +595,18 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 RESET datafusion.sql_parser.dialect;
 ```
+
+When you convert the logical plan back to SQL, `plan_to_sql` emits one
+`AS MATERIALIZED` definition for both readers inside `LATERAL`. Each reader
+can select different columns. The optimizer can also introduce a materialized
+CTE to share outer keys, for example when a lateral ASOF join compares two
+different right columns with outer limits.
+
+To run that SQL in DataFusion, select the PostgreSQL parser dialect even if
+the original query used the generic dialect. Both the default unparser and
+the PostgreSQL unparser emit `AS MATERIALIZED`. Other dialects must opt in to
+that syntax. Some optimized plans still contain operators that the unparser
+cannot express in SQL.
 
 A bounded correlated recursive CTE runs a separate sequence of working
 tables for each binding. A binding with an empty seed never enters the recursive

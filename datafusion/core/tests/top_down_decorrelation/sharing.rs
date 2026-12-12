@@ -540,3 +540,100 @@ async fn child_producer_counts_duplicate_ancestor_occurrences() -> DFResult<()> 
     assert_eq!(calls.0.load(Ordering::Relaxed), 4, "{actual:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn materialized_sql_counts_each_lateral_occurrence_once() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+
+    let ctx = enabled(4)?;
+    let calls = tickets(&ctx, "ticket");
+    let sql = "SELECT __cte_1.id, t.lx, t.rx, t.k
+        FROM (VALUES (1, 10), (2, 10), (3, NULL)) __cte_1(id, k)
+        LEFT JOIN LATERAL (
+            WITH shared(x, k) AS MATERIALIZED (
+                SELECT ticket(), __cte_1.k WHERE __cte_1.k IS NOT NULL
+            )
+            SELECT l.x AS lx, r.x AS rx, r.k
+            FROM shared l CROSS JOIN shared r
+        ) t ON true ORDER BY __cte_1.id";
+    let plan = ctx.state().create_logical_plan(sql).await?;
+    let rendered = plan_to_sql(&plan)?.to_string();
+    assert!(rendered.contains("LATERAL (WITH "), "{rendered}");
+    assert!(!rendered.contains("WITH __cte_1 "), "{rendered}");
+    assert_eq!(rendered.matches("AS MATERIALIZED").count(), 1, "{rendered}");
+    let rebuilt = ctx.sql(&rendered).await?;
+    let actual = rows(&rebuilt.collect().await?)?;
+    assert_eq!(actual.len(), 3);
+    assert_eq!(actual[0][1], actual[0][2]);
+    assert_eq!(actual[1][1], actual[1][2]);
+    assert_ne!(actual[0][1], actual[1][1]);
+    assert_eq!(actual[0][3], ScalarValue::Int64(Some(10)));
+    assert!(actual[2][1..].iter().all(ScalarValue::is_null));
+    assert_eq!(calls.0.load(Ordering::Relaxed), 2, "{actual:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_sql_preserves_nested_readers() -> DFResult<()> {
+    use datafusion::sql::unparser::{Unparser, dialect::PostgreSqlDialect};
+
+    let ctx = enabled(1)?;
+    let query = "SELECT o.k, z.y FROM (VALUES (2), (3)) o(k)
+        CROSS JOIN LATERAL (
+           WITH shared(x) AS MATERIALIZED (SELECT o.k)
+           SELECT zz.y FROM shared p CROSS JOIN LATERAL (
+               WITH child(y) AS MATERIALIZED (SELECT CAST(p.x + 1 AS BIGINT))
+               SELECT shared.y FROM child shared
+           ) zz
+        ) z ORDER BY o.k";
+    let plan = ctx.state().create_logical_plan(query).await?;
+    let sql = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert_eq!(sql.matches("LATERAL (WITH ").count(), 2, "{sql}");
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | y |",
+            "+---+---+",
+            "| 2 | 3 |",
+            "| 3 | 4 |",
+            "+---+---+"
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_sql_shares_one_volatile_producer() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+
+    let ctx = enabled(1)?;
+    let calls = tickets(&ctx, "ticket");
+    let plan = ctx
+        .state()
+        .create_logical_plan(
+            "WITH shared(x) AS MATERIALIZED (SELECT ticket() FROM (VALUES (1), (2)) v(n))
+         SELECT l.x AS a, r.x AS b FROM shared l CROSS JOIN shared r ORDER BY a, b",
+        )
+        .await?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| a | b |",
+            "+---+---+",
+            "| 1 | 1 |",
+            "| 1 | 2 |",
+            "| 2 | 1 |",
+            "| 2 | 2 |",
+            "+---+---+"
+        ],
+        &batches
+    );
+    assert_eq!(calls.0.load(Ordering::Relaxed), 2);
+    Ok(())
+}

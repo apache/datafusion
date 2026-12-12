@@ -5,6 +5,7 @@
 //! [`Unparser`] for converting `Expr` to SQL text
 
 pub mod ast;
+mod cte;
 mod expr;
 mod plan;
 mod rewrite;
@@ -12,9 +13,12 @@ mod utils;
 
 use self::dialect::{DefaultDialect, Dialect};
 use crate::unparser::extension_unparser::UserDefinedLogicalNodeUnparser;
+use datafusion_common::Column;
+use datafusion_expr::MaterializedCteId;
 use datafusion_expr::expr::SqlAggregateBinding;
 pub use expr::expr_to_sql;
 pub use plan::plan_to_sql;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 pub mod dialect;
 pub mod extension_unparser;
@@ -46,7 +50,10 @@ pub struct Unparser<'a> {
     dialect: &'a dyn Dialect,
     pretty: bool,
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
-    outer_aggregates: Option<Arc<std::collections::HashMap<usize, SqlAggregateBinding>>>,
+    names: Option<Arc<cte::PlanNames>>,
+    ctes: HashSet<MaterializedCteId>,
+    reader_columns: HashMap<Column, Column>,
+    outer_aggregates: Option<Arc<HashMap<usize, SqlAggregateBinding>>>,
 }
 
 impl<'a> Unparser<'a> {
@@ -56,6 +63,21 @@ impl<'a> Unparser<'a> {
             pretty: false,
             extension_unparsers: vec![],
             outer_aggregates: None,
+            names: None,
+            ctes: HashSet::new(),
+            reader_columns: HashMap::new(),
+        }
+    }
+
+    fn scoped(&self) -> Self {
+        Self {
+            dialect: self.dialect,
+            pretty: self.pretty,
+            extension_unparsers: self.extension_unparsers.clone(),
+            outer_aggregates: self.outer_aggregates.clone(),
+            names: self.names.clone(),
+            ctes: self.ctes.clone(),
+            reader_columns: HashMap::new(),
         }
     }
 

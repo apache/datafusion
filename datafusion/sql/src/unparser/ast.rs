@@ -26,6 +26,17 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    pub(super) fn ctes(&mut self) -> &mut Vec<ast::Cte> {
+        &mut self
+            .with
+            .get_or_insert_with(|| ast::With {
+                with_token: AttachedToken::empty(),
+                recursive: false,
+                cte_tables: vec![],
+            })
+            .cte_tables
+    }
+
     pub fn with(&mut self, value: Option<ast::With>) -> &mut Self {
         self.with = value;
         self
@@ -73,29 +84,32 @@ impl QueryBuilder {
         self.distinct_union
     }
     pub fn build(&self) -> Result<ast::Query, BuilderError> {
-        let order_by = self
-            .order_by_kind
-            .as_ref()
-            .map(|order_by_kind| ast::OrderBy {
-                kind: order_by_kind.clone(),
-                interpolate: None,
-            });
+        // The public builder stays reusable. During SQL reconstruction, moving
+        // the finished AST avoids a recursive clone of every nested WITH body.
+        self.clone().into_query()
+    }
+
+    pub(super) fn into_query(self) -> Result<ast::Query, BuilderError> {
+        let order_by = self.order_by_kind.map(|order_by_kind| ast::OrderBy {
+            kind: order_by_kind,
+            interpolate: None,
+        });
 
         Ok(ast::Query {
-            with: self.with.clone(),
+            with: self.with,
             body: match self.body {
-                Some(ref value) => value.clone(),
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("body"))),
             },
             order_by,
             limit_clause: Some(LimitClause::LimitOffset {
-                limit: self.limit.clone(),
-                offset: self.offset.clone(),
-                limit_by: self.limit_by.clone(),
+                limit: self.limit,
+                offset: self.offset,
+                limit_by: self.limit_by,
             }),
-            fetch: self.fetch.clone(),
-            locks: self.locks.clone(),
-            for_clause: self.for_clause.clone(),
+            fetch: self.fetch,
+            locks: self.locks,
+            for_clause: self.for_clause,
             settings: None,
             format_clause: None,
             pipe_operators: vec![],
@@ -362,40 +376,46 @@ impl SelectBuilder {
         self
     }
     pub fn build(&self) -> Result<ast::Select, BuilderError> {
+        self.clone().into_select()
+    }
+
+    pub(super) fn into_select(self) -> Result<ast::Select, BuilderError> {
+        let mut from = Vec::with_capacity(self.from.len());
+        for table in self.from {
+            if let Some(table) = table.into_table_with_joins()? {
+                from.push(table);
+            }
+        }
         Ok(ast::Select {
             optimizer_hints: vec![],
-            distinct: self.distinct.clone(),
+            distinct: self.distinct,
             select_modifiers: None,
             top_before_distinct: false,
-            top: self.top.clone(),
-            projection: self.projection.clone().unwrap_or_default(),
-            into: self.into.clone(),
-            from: self
-                .from
-                .iter()
-                .filter_map(|b| b.build().transpose())
-                .collect::<Result<Vec<_>, BuilderError>>()?,
-            lateral_views: self.lateral_views.clone(),
-            selection: self.selection.clone(),
+            top: self.top,
+            projection: self.projection.unwrap_or_default(),
+            into: self.into,
+            from,
+            lateral_views: self.lateral_views,
+            selection: self.selection,
             group_by: match self.group_by {
-                Some(ref value) => value.clone(),
+                Some(value) => value,
                 None => {
                     return Err(Into::into(UninitializedFieldError::from("group_by")));
                 }
             },
-            cluster_by: self.cluster_by.clone(),
-            distribute_by: self.distribute_by.clone(),
-            sort_by: self.sort_by.clone(),
-            having: self.having.clone(),
-            named_window: self.named_window.clone(),
-            qualify: self.qualify.clone(),
+            cluster_by: self.cluster_by,
+            distribute_by: self.distribute_by,
+            sort_by: self.sort_by,
+            having: self.having,
+            named_window: self.named_window,
+            qualify: self.qualify,
             value_table_mode: self.value_table_mode,
             connect_by: Vec::new(),
             window_before_qualify: false,
             prewhere: None,
             select_token: AttachedToken::empty(),
             flavor: match self.flavor {
-                Some(ref value) => *value,
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("flavor"))),
             },
             exclude: None,
@@ -453,11 +473,17 @@ impl TableWithJoinsBuilder {
     }
 
     pub fn build(&self) -> Result<Option<ast::TableWithJoins>, BuilderError> {
+        self.clone().into_table_with_joins()
+    }
+
+    pub(super) fn into_table_with_joins(
+        self,
+    ) -> Result<Option<ast::TableWithJoins>, BuilderError> {
         match self.relation {
-            Some(ref value) => match value.build()? {
+            Some(value) => match value.into_table_factor()? {
                 Some(relation) => Ok(Some(ast::TableWithJoins {
                     relation,
-                    joins: self.joins.clone(),
+                    joins: self.joins,
                 })),
                 None => Ok(None),
             },
@@ -555,17 +581,23 @@ impl RelationBuilder {
         new
     }
     pub fn build(&self) -> Result<Option<ast::TableFactor>, BuilderError> {
+        self.clone().into_table_factor()
+    }
+
+    pub(super) fn into_table_factor(
+        self,
+    ) -> Result<Option<ast::TableFactor>, BuilderError> {
         Ok(match self.relation {
-            Some(TableFactorBuilder::Table(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::Derived(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::NestedJoin(ref table_with_joins, ref alias)) => {
+            Some(TableFactorBuilder::Table(value)) => Some(value.build()?),
+            Some(TableFactorBuilder::Derived(value)) => Some(value.into_table_factor()?),
+            Some(TableFactorBuilder::NestedJoin(table_with_joins, alias)) => {
                 Some(ast::TableFactor::NestedJoin {
-                    table_with_joins: Box::new(table_with_joins.clone()),
-                    alias: alias.clone(),
+                    table_with_joins: Box::new(table_with_joins),
+                    alias,
                 })
             }
-            Some(TableFactorBuilder::Unnest(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::Flatten(ref value)) => Some(value.build()?),
+            Some(TableFactorBuilder::Unnest(value)) => Some(value.build()?),
+            Some(TableFactorBuilder::Flatten(value)) => Some(value.build()?),
             Some(TableFactorBuilder::Empty) => None,
             None => return Err(Into::into(UninitializedFieldError::from("relation"))),
         })
@@ -684,12 +716,9 @@ impl DerivedRelationBuilder {
         self.projection_names = value;
         self
     }
-    fn build(&self) -> Result<ast::TableFactor, BuilderError> {
-        let mut subquery = match self.subquery {
-            Some(ref value) => value.clone(),
-            None => {
-                return Err(Into::into(UninitializedFieldError::from("subquery")));
-            }
+    fn into_table_factor(self) -> Result<ast::TableFactor, BuilderError> {
+        let Some(mut subquery) = self.subquery else {
+            return Err(Into::into(UninitializedFieldError::from("subquery")));
         };
         if self
             .alias
@@ -719,11 +748,11 @@ impl DerivedRelationBuilder {
         }
         Ok(ast::TableFactor::Derived {
             lateral: match self.lateral {
-                Some(ref value) => *value,
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("lateral"))),
             },
             subquery,
-            alias: self.alias.clone(),
+            alias: self.alias,
             sample: None,
         })
     }

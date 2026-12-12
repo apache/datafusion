@@ -5025,3 +5025,27 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }
+
+#[test]
+fn materialized_cte_reads_by_position_and_identity() -> Result<()> {
+    use datafusion_expr::MaterializedCteBuilder;
+
+    let source =
+        LogicalPlanBuilder::values(vec![vec![lit(10i64), lit(20i64), lit(30i64)]])?
+            .alias("src")?
+            .build()?;
+    let first = MaterializedCteBuilder::new("shared", source);
+    let second = MaterializedCteBuilder::new(
+        "shared",
+        first.scan().with_projection(&[2, 0])?.into(),
+    );
+    let reader = second.scan().with_projection(&[1])?;
+    let plan = LogicalPlan::from(first.build(second.build(reader.into())?.into())?);
+    let rendered = plan_to_sql(&plan)?.to_string();
+    assert_snapshot!(rendered, @"WITH __cte_1 (c0, c1, c2) AS MATERIALIZED (VALUES (10, 20, 30)), __cte_2 (c3, c4) AS MATERIALIZED (SELECT src.column3, src.column1 FROM (SELECT c2 AS column3, c0 AS column1 FROM __cte_1) AS src) SELECT src.column1 FROM (SELECT c4 AS column1 FROM __cte_2) AS src");
+    let error = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_contains!(error.to_string(), "AS MATERIALIZED");
+    Ok(())
+}

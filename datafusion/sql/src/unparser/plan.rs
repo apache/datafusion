@@ -43,8 +43,9 @@ use datafusion_expr::expr::{
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, JoinConstraint,
-    JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort,
-    SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, Projection,
+    SkipType, Sort, SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window,
+    expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{
@@ -57,6 +58,9 @@ use std::{
 ///
 /// This function is the opposite of [`SqlToRel::sql_statement_to_plan`] and can
 /// be used to, among other things, to convert `LogicalPlan`s to SQL strings.
+///
+/// DataFusion requires its PostgreSQL parser dialect to read `AS MATERIALIZED`.
+/// Enable top-down decorrelation when a definition refers to a lateral input.
 ///
 /// # Errors
 ///
@@ -263,10 +267,14 @@ fn uses_outer_aggregate(
 
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        let mut needs_names = false;
         let mut scalar_occurrences = HashSet::new();
         let mut outer_annotations = HashMap::new();
         let mut outer_aggregates = HashMap::new();
         plan.apply_with_subqueries(|node| {
+            if self.names.is_none() && !needs_names {
+                needs_names = super::cte::PlanNames::needed(node, self.dialect);
+            }
             if let LogicalPlan::Projection(projection) = node
                 && let Some(bindings) = projection.sql_bindings()
             {
@@ -294,16 +302,18 @@ impl Unparser<'_> {
             Ok(TreeNodeRecursion::Continue)
         })?;
         check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
-        if !outer_aggregates.is_empty() {
-            // The capture's name belongs to the logical aggregate, never to a
-            // FROM item. Emit the original syntax at its use site so the SQL
-            // binder restores aggregate ownership.
-            let scoped = Self {
-                dialect: self.dialect,
-                pretty: self.pretty,
-                extension_unparsers: self.extension_unparsers.clone(),
-                outer_aggregates: Some(Arc::new(outer_aggregates)),
-            };
+        if !outer_aggregates.is_empty() || needs_names || !self.ctes.is_empty() {
+            let mut scoped = self.scoped();
+            if needs_names {
+                scoped.names =
+                    Some(Arc::new(super::cte::PlanNames::new(plan, self.dialect)?));
+            }
+            if !outer_aggregates.is_empty() {
+                // The capture belongs to the logical aggregate. Emitting the
+                // original expression lets the binder recover its owner.
+                scoped.outer_aggregates = Some(Arc::new(outer_aggregates));
+            }
+            scoped.bind_reader_columns(plan)?;
             return scoped.render_plan(plan);
         }
         self.render_plan(plan)
@@ -332,6 +342,7 @@ impl Unparser<'_> {
             | LogicalPlan::Limit(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Values(_)
+            | LogicalPlan::MaterializedCte(_)
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(&plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(&plan),
             LogicalPlan::Extension(ref extension) => {
@@ -348,9 +359,6 @@ impl Unparser<'_> {
             | LogicalPlan::Show(_)
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_) => not_impl_err!("Unsupported plan: {plan:?}"),
-            LogicalPlan::MaterializedCte(_) => {
-                not_impl_err!("Unparsing a MATERIALIZED CTE is not supported: {plan:?}")
-            }
         }
     }
 
@@ -402,9 +410,10 @@ impl Unparser<'_> {
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
 
-        let query = query_builder.unwrap().body(Box::new(body)).build()?;
+        let mut query = query_builder.unwrap();
+        query.body(Box::new(body));
 
-        Ok(ast::Statement::Query(Box::new(query)))
+        Ok(ast::Statement::Query(Box::new(query.into_query()?)))
     }
 
     fn select_to_sql_expr(
@@ -473,7 +482,10 @@ impl Unparser<'_> {
         twj.relation(relation_builder);
         select_builder.push_from(twj);
 
-        Ok(SetExpr::Select(Box::new(select_builder.build()?)))
+        // The recursive guard has returned by the time we assemble a derived
+        // table. The enclosing SELECT can still be deep in a chain of readers.
+        let select = crate::stack::maybe_grow(|| select_builder.into_select())?;
+        Ok(SetExpr::Select(Box::new(select)))
     }
 
     /// Reconstructs a SELECT SQL statement from a logical plan by
@@ -609,7 +621,7 @@ impl Unparser<'_> {
                         {
                             return Ok(self.build_flatten_value_select_item(alias, None));
                         }
-                        self.select_item_to_sql(e)
+                        self.reader_select_item(e, &p.schema)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 select.projection(items);
@@ -1027,15 +1039,21 @@ impl Unparser<'_> {
         }
     }
 
-    fn select_to_sql_recursively(
+    pub(super) fn select_to_sql_recursively(
         &self,
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
-        crate::stack::maybe_grow(|| {
-            self.select_to_sql_inner(plan, query, select, relation)
+        crate::stack::maybe_grow(|| match plan {
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                self.materialized_cte_to_sql(cte, query, select, relation)
+            }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+                self.materialized_scan_to_sql(scan, select, relation)
+            }
+            _ => self.select_to_sql_inner(plan, query, select, relation),
         })
     }
 
@@ -1763,7 +1781,7 @@ impl Unparser<'_> {
                             ast::Expr::value(ast::Value::Number("1".to_string(), false)),
                         )]);
                         query_builder.body(Box::new(SetExpr::Select(Box::new(
-                            exists_select.build()?,
+                            exists_select.into_select()?,
                         ))));
 
                         let negated = match join.join_type {
@@ -1775,7 +1793,7 @@ impl Unparser<'_> {
                             _ => unreachable!(),
                         };
                         let exists_expr = ast::Expr::Exists {
-                            subquery: Box::new(query_builder.build()?),
+                            subquery: Box::new(query_builder.into_query()?),
                             negated,
                         };
 
@@ -1806,7 +1824,8 @@ impl Unparser<'_> {
                     | JoinType::Left
                     | JoinType::Right
                     | JoinType::Full => {
-                        let Ok(Some(relation)) = right_relation.build() else {
+                        let Ok(Some(relation)) = right_relation.into_table_factor()
+                        else {
                             return internal_err!("Failed to build right relation");
                         };
                         let ast_join = ast::Join {
@@ -2380,7 +2399,7 @@ impl Unparser<'_> {
             )?;
             Some(select.pop_projections())
         };
-        let Ok(Some(relation)) = right_relation.build() else {
+        let Ok(Some(relation)) = right_relation.into_table_factor() else {
             return internal_err!("Failed to build ASOF right relation");
         };
         let constraint =
@@ -2715,6 +2734,7 @@ impl Unparser<'_> {
         matches!(
             plan,
             LogicalPlan::Aggregate(_)
+                | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
                 | LogicalPlan::Window(_)
                 | LogicalPlan::Sort(_)
                 | LogicalPlan::Limit(_)
@@ -2728,6 +2748,7 @@ impl Unparser<'_> {
             |scan: &TableScan| scan.filters.is_empty() && scan.fetch.is_none();
         match plan {
             LogicalPlan::TableScan(scan) => !simple_scan(scan),
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => false,
             LogicalPlan::SubqueryAlias(alias) => {
                 !matches!(alias.input.as_ref(), LogicalPlan::TableScan(scan) if simple_scan(scan))
             }
@@ -2851,7 +2872,7 @@ impl Unparser<'_> {
             return internal_err!("Failed to build nested join input relation");
         };
         nested_from.relation(nested_relation);
-        let Some(table_with_joins) = nested_from.build()? else {
+        let Some(table_with_joins) = nested_from.into_table_with_joins()? else {
             return internal_err!("Failed to build nested join input relation");
         };
 
@@ -3082,7 +3103,7 @@ impl Unparser<'_> {
         }
     }
 
-    fn select_item_to_sql(&self, expr: &Expr) -> Result<ast::SelectItem> {
+    pub(super) fn select_item_to_sql(&self, expr: &Expr) -> Result<ast::SelectItem> {
         match expr {
             Expr::Alias(Alias { expr, name, .. }) => {
                 let inner = self.expr_to_sql(expr)?;
@@ -3100,7 +3121,12 @@ impl Unparser<'_> {
         }
     }
 
-    fn column_alias_to_sql(&self, name: &str) -> Result<Ident> {
+    pub(super) fn column_alias_to_sql(&self, name: &str) -> Result<Ident> {
+        let name = self
+            .names
+            .as_ref()
+            .and_then(|names| names.columns.get(name))
+            .map_or(name, String::as_str);
         let name = self
             .dialect
             .col_alias_overrides(name)?
@@ -3260,7 +3286,11 @@ impl Unparser<'_> {
         self.binary_op_to_sql(lhs, rhs, ast::BinaryOperator::And)
     }
 
-    fn new_table_alias(&self, alias: String, columns: Vec<Ident>) -> ast::TableAlias {
+    pub(super) fn new_table_alias(
+        &self,
+        alias: String,
+        columns: Vec<Ident>,
+    ) -> ast::TableAlias {
         let columns = columns
             .into_iter()
             .map(|ident| TableAliasColumnDef {
