@@ -1837,7 +1837,8 @@ impl ExecutionPlan for RepartitionExec {
             spill_metrics,
             input.schema(),
         )
-        .with_compression_type(context.session_config().spill_compression());
+        .with_compression_type(context.session_config().spill_compression())
+        .with_spill_read_validation(context.session_config().spill_read_validation());
 
         // Get existing ordering to use for merging
         let sort_exprs = self.sort_exprs().cloned();

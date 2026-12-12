@@ -284,6 +284,11 @@ impl SessionConfig {
         self.options.execution.spill_compression
     }
 
+    /// Whether Arrow IPC validation is enabled when reading spill files.
+    pub fn spill_read_validation(&self) -> bool {
+        self.options.execution.spill_read_validation
+    }
+
     /// Set [`default_catalog`] and [`default_schema`]
     ///
     /// [`default_catalog`]: datafusion_common::config::CatalogOptions::default_catalog
@@ -521,6 +526,12 @@ impl SessionConfig {
     /// [`spill_compression`]: datafusion_common::config::ExecutionOptions::spill_compression
     pub fn with_spill_compression(mut self, spill_compression: SpillCompression) -> Self {
         self.options_mut().execution.spill_compression = spill_compression;
+        self
+    }
+
+    /// Enable or disable Arrow IPC validation when reading spill files.
+    pub fn with_spill_read_validation(mut self, enabled: bool) -> Self {
+        self.options_mut().execution.spill_read_validation = enabled;
         self
     }
 
