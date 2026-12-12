@@ -51,6 +51,41 @@ points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
+### Identifier normalization policy
+
+`ParserOptions` has a new public `ident_normalization` field. Update complete
+struct literals to set it to `None` or use `..Default::default()`. `None` keeps
+the identifier handling used before DataFusion 57:
+
+- `enable_ident_normalization = true` (the default) lowercases unquoted table
+  and column names: `Mixed` becomes `mixed`.
+- `enable_ident_normalization = false` preserves those names: `Mixed` stays
+  `Mixed`.
+- Quoted identifiers always preserve their spelling: `"Mixed"` stays `Mixed`
+  with either flag value.
+- Some object-binding paths, such as `CREATE SCHEMA`, historically ignored the
+  flag and lowercased unquoted names even when it was `false`. `None` retains
+  these exceptions too.
+
+An explicit policy overrides that flag. Use `with_ident_normalization(policy)`
+to select the shared `datafusion_common::config::IdentNormalization` policy:
+`Lower`, `Upper`, or `Preserve`. Case conversion applies to ASCII only; quoted
+identifiers preserve their spelling.
+
+Explicit `Preserve` is not fully equivalent to setting the legacy flag to
+`false`: explicit policies also apply to object-binding paths that historically
+ignored the flag. For example, `CREATE SCHEMA Mixed` produces `mixed` with
+`enable_ident_normalization = false`, but `Mixed` with explicit `Preserve`.
+Leave `ident_normalization` as `None` to retain legacy behavior.
+
+Callers resolving names independently of the planner can use
+`resolve_table_references_with_policy(statement, policy)` and
+`object_name_to_table_reference_with_policy(name, policy)` to apply the same
+policy. This change does not add a session setting for selecting the policy.
+The existing schema-DDL limitation for dots inside a quoted schema-name component
+is unchanged: the schema DDL plan/executor still uses a dot-separated string.
+Quoted table-name components containing dots retain their component boundaries.
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final
