@@ -1995,9 +1995,10 @@ SET datafusion.execution.target_partitions = 4;
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
 
-# TopK must reset its dynamic filter in place so the Parquet scan keeps receiving
-# updated bounds after each recursive iteration (#26642). The minimum is in the
-# first row group, so each iteration should scan only 10 rows instead of 100.
+# A reused plan with a TopK must reset its dynamic filter in place so the
+# Parquet scan keeps receiving updated bounds. Here the recursive term is reused
+# for each iteration (#26642). The minimum is in the first row group, so each
+# iteration should scan only 10 rows instead of 100.
 statement ok
 SET datafusion.execution.target_partitions = 1;
 

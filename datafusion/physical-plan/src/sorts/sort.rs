@@ -1897,9 +1897,9 @@ impl ExecutionPlan for SortExec {
             .clone();
         // Our dynamic filter, execution metrics, sort concurrency and count of
         // partitions reading input are the state we need to reset.
-        // The dynamic filter is reset in place rather than replaced: scans
-        // keep the filter they were given during pushdown, so a new one would
-        // not reach them, for example in a recursive query's next iteration.
+        // The dynamic filter is reset in place rather than replaced, since
+        // scans keep the filter they were given during pushdown. See
+        // "Concurrent execution and plan reuse" in the `ExecutionPlan` docs.
         if let Some(filter) = &new_sort.filter {
             filter.read().expr().reset();
         }

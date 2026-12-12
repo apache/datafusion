@@ -1156,3 +1156,83 @@ async fn test_dynamic_filter_roundtrip_after_execution_and_reset() -> Result<()>
     }
     Ok(())
 }
+
+/// Each copy of a plan made by a round trip with `DeduplicatingProtoConverter`
+/// gets its own TopK dynamic filter, still connected to that copy's scan, so the
+/// copies don't share state. Copies made with `reset_plan_states` share the
+/// filter (<https://github.com/apache/datafusion/issues/28003>).
+#[tokio::test]
+async fn test_roundtrip_copies_have_independent_dynamic_filters() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.execution.parquet.pushdown_filters = true")
+        .await?
+        .collect()
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.parquet");
+    ctx.sql(&format!(
+        "COPY (SELECT * FROM (VALUES (3), (1), (2)) v(a)) TO '{}' STORED AS PARQUET",
+        path.display()
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("t", path.to_str().unwrap(), Default::default())
+        .await?;
+    let plan = ctx
+        .sql("SELECT a FROM t ORDER BY a LIMIT 1")
+        .await?
+        .create_physical_plan()
+        .await?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DeduplicatingProtoConverter {};
+    let copy = |plan: &Arc<dyn ExecutionPlan>| {
+        let bytes = physical_plan_to_bytes_with_proto_converter(
+            Arc::clone(plan),
+            &codec,
+            &converter,
+        )?;
+        physical_plan_from_bytes_with_proto_converter(
+            bytes.as_ref(),
+            ctx.task_ctx().as_ref(),
+            &codec,
+            &converter,
+        )
+    };
+    let first = copy(&plan)?;
+    let second = copy(&plan)?;
+    let scan_filter = |plan: &Arc<dyn ExecutionPlan>| {
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        let scan = display
+            .lines()
+            .find(|line| line.contains("DataSourceExec"))
+            .expect("plan has a scan")
+            .to_string();
+        let start = scan
+            .find("DynamicFilter [")
+            .expect("scan has a dynamic filter");
+        let end = start + scan[start..].find(']').unwrap() + 1;
+        scan[start..end].to_string()
+    };
+
+    let expected = "+---+\n| a |\n+---+\n| 1 |\n+---+";
+    let batches =
+        datafusion::physical_plan::collect(Arc::clone(&first), ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    // The first copy's TopK updated its own scan, but not the second copy's
+    assert_eq!(scan_filter(&first), "DynamicFilter [ a@0 < 1 ]");
+    assert_eq!(scan_filter(&second), "DynamicFilter [ empty ]");
+
+    let batches =
+        datafusion::physical_plan::collect(Arc::clone(&second), ctx.task_ctx()).await?;
+    assert_eq!(pretty_format_batches(&batches)?.to_string(), expected);
+    assert_eq!(scan_filter(&second), "DynamicFilter [ a@0 < 1 ]");
+
+    // The original plan's filter was never updated
+    let original = plan.dynamic_expressions_produced();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].to_string(), "DynamicFilter [ empty ]");
+
+    Ok(())
+}

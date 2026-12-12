@@ -132,7 +132,18 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// Independent concurrent executions of the same physical plan are currently
 /// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
 /// example, a scan could discard matching rows if another execution updates
-/// its dynamic filter. [#19351] tracks support for independent execution.
+/// its dynamic filter. [#19351] and [#28003] track support for independent
+/// execution.
+///
+/// Until then, a plan that `datafusion-proto` can serialize can be copied by
+/// serializing and decoding it, using [`DeduplicatingProtoConverter`] so the
+/// operators in each copy share that copy's own dynamic filters. Decoding
+/// rebuilds runtime state such as dynamic filters and scalar subquery results,
+/// so copies made this way can run at the same time. Plans with recursive or
+/// materialized CTEs cannot be serialized today, and a custom node is only as
+/// independent as its `PhysicalExtensionCodec` makes it. Copy a plan that has
+/// not run, or reset it first (see [Serializing an executed plan]). Planning
+/// the query again also gives an independent plan.
 ///
 /// # Examples
 ///
@@ -150,6 +161,9 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
 /// [limitations]: reset_plan_states#limitations
 /// [#19351]: https://github.com/apache/datafusion/issues/19351
+/// [#28003]: https://github.com/apache/datafusion/issues/28003
+/// [`DeduplicatingProtoConverter`]: https://docs.rs/datafusion-proto/latest/datafusion_proto/physical_plan/struct.DeduplicatingProtoConverter.html
+/// [Serializing an executed plan]: reset_plan_states#serializing-an-executed-plan
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
