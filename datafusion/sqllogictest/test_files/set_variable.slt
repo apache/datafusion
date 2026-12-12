@@ -1065,6 +1065,58 @@ statement ok
 SET datafusion.optimizer.default_filter_selectivity = 20
 
 
+# skip_partial_aggregation_probe_ratio_threshold must be a finite ratio (0.0..=1.0).
+# Invalid values should be rejected immediately when setting the configuration.
+
+statement error
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = -1
+----
+DataFusion error: Error setting config datafusion.execution.skip_partial_aggregation_probe_ratio_threshold
+caused by
+Invalid or Unsupported Configuration: value must be finite and between 0.0 and 1.0, got -1
+
+
+statement error
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 1.5
+----
+DataFusion error: Error setting config datafusion.execution.skip_partial_aggregation_probe_ratio_threshold
+caused by
+Invalid or Unsupported Configuration: value must be finite and between 0.0 and 1.0, got 1.5
+
+
+statement error
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = NaN
+----
+DataFusion error: Error setting config datafusion.execution.skip_partial_aggregation_probe_ratio_threshold
+caused by
+Invalid or Unsupported Configuration: value must be finite and between 0.0 and 1.0, got NaN
+
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.0
+
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 1.0
+
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.8
+
+
+statement ok
+SET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.82134
+
+
+statement ok
+RESET datafusion.execution.skip_partial_aggregation_probe_ratio_threshold
+
+
+query TT
+SHOW datafusion.execution.skip_partial_aggregation_probe_ratio_threshold
+----
+datafusion.execution.skip_partial_aggregation_probe_ratio_threshold 0.8
+
 # SHOW prints runtime byte sizes exactly, so SET parses the output back to the same byte count.
 
 statement ok
