@@ -599,6 +599,32 @@ node.
 
 [#28114]: https://github.com/apache/datafusion/pull/28114
 
+### Row constructor comparisons follow SQL NULL semantics
+
+Comparisons of row constructors, such as `(a, b) < (c, d)` or
+`ROW(a, b) = ROW(c, d)`, now compare the rows element by element, as the SQL
+standard and PostgreSQL do. The ordering operators stop at the first pair of
+elements that is unequal or contains a NULL: `(a, b) < (c, d)` is
+`a < c OR (a = c AND b < d)`. The elements can be any expressions.
+
+Previously, both sides were planned as struct values, whose comparison treats
+NULL fields as equal and orders them first. Queries that compare rows with NULL
+elements can now return NULL where they returned `true` or `false`:
+
+```txt
+-- Before: true, after: NULL
+SELECT (1, NULL) = (1, NULL);
+-- Before: true, after: NULL
+SELECT (1, NULL) < (1, 0);
+```
+
+Use `struct(a, b) = struct(c, d)` to keep comparing struct values. Comparing
+rows of different lengths now fails with
+`Unequal number of entries in row expressions`.
+
+`ROW(a, b) IN (SELECT x, y ...)` now compares one subquery column per element,
+like `(a, b) IN (SELECT x, y ...)`.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

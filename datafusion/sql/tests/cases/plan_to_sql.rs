@@ -266,6 +266,7 @@ fn roundtrip_statement() -> Result<()> {
             "SELECT first_name, array_agg(DISTINCT age ORDER BY salary, id) FROM person GROUP BY first_name",
             "SELECT first_name, string_agg(CAST(age AS VARCHAR), ',' ORDER BY salary) FROM person GROUP BY first_name",
             "SELECT first_name, percentile_cont(0.5) WITHIN GROUP (ORDER BY age) FROM person GROUP BY first_name",
+            "SELECT id FROM person WHERE (id, age) IN (SELECT j1_id, j1_id + 1 FROM j1)",
     ];
 
     // For each test sql string, we transform as follows:

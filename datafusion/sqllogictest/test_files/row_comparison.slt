@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Comparisons of row constructors, `(a1, a2) < (b1, b2)`, compare the rows element by element.
+# The ordering operators stop at the first pair of elements that is unequal or contains a NULL,
+# whose comparison is the result, as in PostgreSQL.
+
+query BBBBBB
+SELECT (1, 2) = (1, 2), (1, 2) <> (1, 2), (1, 2) < (1, 3), (1, 2) <= (1, 2), (2, 1) > (1, 9), (1, 2) >= (1, 3);
+----
+true false true true true false
+
+# A NULL only makes the comparison unknown when no earlier pair decides it
+query BBBBBB
+SELECT (1, NULL) < (2, 3), (1, NULL) < (1, 3), (NULL, 1) < (2, 3), (1, NULL) = (2, 3), (1, NULL) = (1, 3), (1, NULL) <> (2, 3);
+----
+true NULL NULL false NULL true
+
+query BBB
+SELECT (1, 2, 3) < (1, 2, 4), (1, 2, 3) <= (1, 2, 3), (1, 2, 3) > (1, 2, 3);
+----
+true true false
+
+# The elements are any expressions
+query BB
+SELECT (1 + 1, 'b') > (CAST(2 AS INT), 'a'), (upper('a'), 2 * 3) = ('A', 6);
+----
+true true
+
+# ROW(...) and parenthesized tuples are row constructors too, mixed with plain tuples
+query BBBBB
+SELECT ROW(1, NULL) < ROW(2, 0), ROW(1, NULL) < ROW(1, 0), row(1, 2) = (1, 2), ((1, 2)) < (1, 3), ROW(1) < ROW(2);
+----
+true NULL true true true
+
+# A quoted "row" is a function call, the struct function, whose comparison orders NULL fields first
+query B
+SELECT "row"(1, NULL) < "row"(1, 0);
+----
+true
+
+statement error DataFusion error: Error during planning: Unequal number of entries in row expressions: 2 and 3
+SELECT ROW(1, 2) = (1, 2, 3);
+
+statement ok
+CREATE TABLE pages(created_at TIMESTAMP, id VARCHAR) AS VALUES
+  ('2026-01-01T00:00:00', 'a'),
+  ('2026-01-01T00:00:00', 'b'),
+  ('2026-01-02T00:00:00', 'a'),
+  (NULL, 'c');
+
+# Keyset pagination
+query PT
+SELECT created_at, id FROM pages
+WHERE (created_at, id) > (CAST('2026-01-01T00:00:00' AS TIMESTAMP), 'a')
+ORDER BY created_at, id;
+----
+2026-01-01T00:00:00 b
+2026-01-02T00:00:00 a
+
+query PT
+SELECT created_at, id FROM pages
+WHERE (created_at, id) <= ('2026-01-01T00:00:00'::TIMESTAMP, 'b')
+ORDER BY created_at, id;
+----
+2026-01-01T00:00:00 a
+2026-01-01T00:00:00 b
+
+statement ok
+PREPARE page(TIMESTAMP, VARCHAR) AS
+SELECT id FROM pages WHERE (created_at, id) < ($1, $2) ORDER BY created_at, id;
+
+query T
+EXECUTE page('2026-01-02T00:00:00', 'a');
+----
+a
+b
+
+statement ok
+DEALLOCATE page;
+
+query TT
+EXPLAIN SELECT id FROM pages WHERE (created_at, id) < ('2026-01-02T00:00:00'::TIMESTAMP, 'a');
+----
+logical_plan
+01)Projection: pages.id
+02)--Filter: pages.created_at < TimestampNanosecond(1767312000000000000, None) OR pages.created_at = TimestampNanosecond(1767312000000000000, None) AND pages.id < Utf8View("a")
+03)----TableScan: pages projection=[created_at, id]
+physical_plan
+01)FilterExec: created_at@0 < 1767312000000000000 OR created_at@0 = 1767312000000000000 AND id@1 < a, projection=[id@1]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement error DataFusion error: Error during planning: Unequal number of entries in row expressions: 2 and 3
+SELECT (1, 2) < (1, 2, 3);
+
+# Row constructors in IN compare one subquery column per element
+query T rowsort
+SELECT id FROM pages WHERE ROW(created_at, id) IN (SELECT created_at, id FROM pages WHERE id <> 'b');
+----
+a
+a
+
+# (NULL, 'c') is NOT IN the subquery since its id differs from every row
+query T rowsort
+SELECT id FROM pages WHERE ((created_at, id)) NOT IN (SELECT created_at, id FROM pages WHERE id = 'a');
+----
+b
+c
+
+statement error DataFusion error: Error during planning: The number of columns in the tuple \(2\) must match the number of columns in the subquery \(3\)
+SELECT id FROM pages WHERE ROW(created_at, id) IN (SELECT created_at, id, id AS id2 FROM pages);
+
+statement ok
+DROP TABLE pages;

@@ -6,7 +6,7 @@ use datafusion_common::datatype::DataTypeExt;
 use datafusion_expr::expr::{
     AggregateFunctionParams, HigherOrderFunction, NullTreatment, WindowFunctionParams,
 };
-use datafusion_expr::expr::{Lambda, Unnest};
+use datafusion_expr::expr::{Lambda, Unnest, in_subquery_tuple_values};
 use sqlparser::ast::Value::SingleQuotedString;
 use sqlparser::ast::{
     self, Array, BinaryOperator, Expr as AstExpr, Function, Ident, Interval, ObjectName,
@@ -462,7 +462,19 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Subquery(sub_query))
             }
             Expr::InSubquery(insubq) => {
-                let inexpr = Box::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
+                let inexpr = if let Some(values) = in_subquery_tuple_values(
+                    insubq.expr.as_ref(),
+                    &insubq.subquery.subquery,
+                )? {
+                    ast::Expr::Tuple(
+                        values
+                            .iter()
+                            .map(|value| self.expr_to_sql_inner(value))
+                            .collect::<Result<_>>()?,
+                    )
+                } else {
+                    self.expr_to_sql_inner(insubq.expr.as_ref())?
+                };
                 let sub_statement =
                     self.plan_to_sql(insubq.subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
@@ -471,7 +483,7 @@ impl Unparser<'_> {
                     );
                 };
                 Ok(ast::Expr::InSubquery {
-                    expr: inexpr,
+                    expr: Box::new(inexpr),
                     subquery: sub_query,
                     negated: insubq.negated,
                 })
