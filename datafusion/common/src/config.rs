@@ -2985,9 +2985,8 @@ macro_rules! extensions_options {
                 }
 
                 let mut v = Visitor(vec![]);
-                // The prefix is not used for extensions.
-                // The description is generated in ConfigField::visit.
-                // We can just pass empty strings here.
+                // Top-level extension entries are relative to the extension prefix;
+                // nested ConfigField structs receive their parent field path via `key_prefix`.
                 $crate::config::ConfigField::visit(self, &mut v, "", "");
                 v.0
             }
@@ -2999,11 +2998,11 @@ macro_rules! extensions_options {
                 match key {
                     $(
                         stringify!($field_name) => {
-                            // Safely apply deprecated attribute if present
-                            // $(#[allow(deprecated)])?
-                            {
-                                            self.$field_name.set(rem, value.as_ref())
-                            }
+                            $crate::config::ConfigField::set(
+                                &mut self.$field_name,
+                                rem,
+                                value,
+                            )
                         },
                     )*
                     _ => return $crate::error::_config_err!(
@@ -3012,11 +3011,25 @@ macro_rules! extensions_options {
                 }
             }
 
-            fn visit<V: $crate::config::Visit>(&self, v: &mut V, _key_prefix: &str, _description: &'static str) {
+            fn visit<V: $crate::config::Visit>(
+                &self,
+                v: &mut V,
+                key_prefix: &str,
+                _description: &'static str,
+            ) {
                 $(
-                    let key = stringify!($field_name).to_string();
+                    let key = if key_prefix.is_empty() {
+                        stringify!($field_name).to_string()
+                    } else {
+                        format!(concat!("{}.", stringify!($field_name)), key_prefix)
+                    };
                     let desc = concat!($($d),*).trim();
-                    self.$field_name.visit(v, key.as_str(), desc);
+                    $crate::config::ConfigField::visit(
+                        &self.$field_name,
+                        v,
+                        key.as_str(),
+                        desc,
+                    );
                 )*
             }
         }
@@ -5507,5 +5520,66 @@ mod tests {
                 .map(|v| v.get()),
             Some(1024)
         );
+    }
+
+    #[test]
+    fn nested_extensions_options_preserves_key_prefix_in_entries_and_roundtrips() {
+        use crate::config::{ConfigExtension, ConfigOptions, ExtensionOptions};
+
+        extensions_options! {
+            struct Leaf { threshold: usize, default = 10 }
+        }
+        extensions_options! {
+            struct Section {
+                enabled: bool, default = true
+                leaf: Leaf, default = Leaf::default()
+            }
+        }
+        extensions_options! {
+            struct Root {
+                enabled: bool, default = false
+                section: Section, default = Section::default()
+                opt: Option<Leaf>, default = None
+            }
+        }
+        impl ConfigExtension for Root {
+            const PREFIX: &'static str = "ext";
+        }
+
+        let dump = |ext: &Root| {
+            ext.entries()
+                .into_iter()
+                .map(|e| format!("{}={}", e.key, e.value.as_deref().unwrap_or("None")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut src = Root::default();
+        assert_eq!(
+            dump(&src),
+            "enabled=false\nsection.enabled=true\nsection.leaf.threshold=10\nopt=None"
+        );
+
+        for (k, v) in [
+            ("enabled", "true"),
+            ("section.enabled", "false"),
+            ("section.leaf.threshold", "42"),
+            ("opt.threshold", "99"),
+        ] {
+            ExtensionOptions::set(&mut src, k, v).unwrap();
+        }
+        let expected = "enabled=true\nsection.enabled=false\nsection.leaf.threshold=42\nopt.threshold=99";
+        assert_eq!(dump(&src), expected);
+
+        let mut dst = Root::default();
+        let mut cfg = ConfigOptions::default();
+        cfg.extensions.insert(Root::default());
+        for e in src.entries() {
+            let v = e.value.unwrap();
+            ExtensionOptions::set(&mut dst, &e.key, &v).unwrap();
+            cfg.set(&format!("{}.{}", Root::PREFIX, e.key), &v).unwrap();
+        }
+        assert_eq!(dump(&dst), expected);
+        assert_eq!(dump(cfg.extensions.get::<Root>().unwrap()), expected);
     }
 }
