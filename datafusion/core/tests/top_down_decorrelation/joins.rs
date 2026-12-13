@@ -573,6 +573,67 @@ async fn lateral_asof_interval_keeps_one_copy_of_each_observation() -> DFResult<
 }
 
 #[tokio::test]
+async fn lateral_asof_interval_leaves_future_keys_unevaluated() -> DFResult<()> {
+    use arrow::array::{ArrayRef, RecordBatch};
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::{collect, joins::AsOfJoinExec};
+
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let observations = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from(vec![1; 256])) as ArrayRef),
+        ("ts", Arc::new(Int64Array::from_iter_values(0..256))),
+        ("v", Arc::new(Int64Array::from_iter_values(0..256))),
+    ])?;
+    let batches = (0..256)
+        .step_by(2)
+        .map(|i| observations.slice(i, 2))
+        .collect();
+    let table =
+        MemTable::try_new(observations.schema(), vec![batches])?.with_sort_order(vec![
+            vec![col("k").sort(true, true), col("ts").sort(true, true)],
+        ]);
+    ctx.register_table("observations", Arc::new(table))?;
+
+    let mut builds = Vec::new();
+    for (lo, expected) in [(1, None), (0, Some(0))] {
+        let sql = format!(
+            "SELECT r.ts
+             FROM (VALUES (1, 0, 1, 2), (1, 0, {lo}, 2)) l(k, ts, lo, hi)
+             ASOF JOIN LATERAL (
+                 SELECT k, ts FROM observations i WHERE l.lo <= i.v AND i.v < l.hi
+             ) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let mut times = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>();
+        times.sort();
+        assert_eq!(times, [None, expected]);
+        plan.apply(|node| {
+            if node.downcast_ref::<AsOfJoinExec>().is_some() {
+                let metrics = node.metrics().unwrap();
+                assert!(metrics.sum_by_name("interval_sort_mem_used").is_some());
+                builds.push(metrics.sum_by_name("build_mem_used").unwrap().as_usize());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[0], builds[1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn explain_analyze_lateral_asof() -> DFResult<()> {
     use datafusion::common::test_util::batches_to_string;
 

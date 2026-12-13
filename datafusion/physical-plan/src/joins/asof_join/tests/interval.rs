@@ -96,7 +96,7 @@ async fn asof_interval_reuses_an_existing_broadcast() -> Result<()> {
 }
 
 #[tokio::test]
-async fn asof_interval_lookahead_defers_key_errors() -> Result<()> {
+async fn asof_interval_evaluates_keys_only_when_the_cursor_reaches_them() -> Result<()> {
     let batch = RecordBatch::try_from_iter([
         (
             "key",
@@ -295,6 +295,182 @@ async fn asof_interval_skips_an_index_for_a_short_prefix() -> Result<()> {
 }
 
 #[tokio::test]
+async fn asof_interval_uses_only_the_keys_needed_by_the_time_cursor() -> Result<()> {
+    let right = ordered_input(
+        &(0..1024)
+            .map(|i| (Some(1), Some(i), Some(i)))
+            .collect::<Vec<_>>(),
+    )?;
+    let join = |lo| {
+        let left = requests(&[(1, 0, Some(1), Some(2)), (1, 0, Some(lo), Some(2))])?;
+        interval_join(
+            TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?,
+            Arc::clone(&right) as _,
+            [Operator::GtEq, Operator::LtEq, Operator::Gt],
+        )
+    };
+    // Both requests stop at the second observation in the first batch.
+    // Changing the lower bound makes the first observation eligible.
+    let repeated = join(1)?;
+    let ctx = Arc::new(TaskContext::default());
+    let batches = collect(Arc::clone(&repeated) as _, Arc::clone(&ctx)).await?;
+    assert_eq!(batches[0].column(1).null_count(), 2);
+    let metrics = repeated.metrics().unwrap();
+    let peak = |name| metrics.sum_by_name(name).unwrap().as_usize();
+    let build = peak("build_mem_used");
+    let budget = build + peak("cursor_mem_used");
+    assert_eq!(ctx.memory_pool().reserved(), build);
+    drop(repeated);
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+    for limit in [budget - 1, budget] {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let result = collect(join(0)?, Arc::clone(&ctx)).await;
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+        if limit == budget {
+            let batches = result?;
+            assert_eq!(
+                batches[0].column(1).as_primitive::<Int64Type>(),
+                &Int64Array::from(vec![None, Some(0)])
+            );
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("AsOfJoinInput"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn asof_interval_rotations_keep_the_latest_position() -> Result<()> {
+    fn check(
+        index: &IntervalIndex,
+        root: Option<NonZeroUsize>,
+    ) -> (usize, Option<RightPosition>) {
+        let Some(root) = root else { return (0, None) };
+        let node = &index[root];
+        let (left, a) = check(index, node.children[0]);
+        let (right, b) = check(index, node.children[1]);
+        let latest = a.max(b).max(Some(node.row));
+        assert!(left.abs_diff(right) <= 1);
+        assert_eq!(node.height, left.max(right) + 1);
+        assert!(Some(node.latest) == latest);
+        (node.height, latest)
+    }
+
+    let ctx = TaskContext::default();
+    let mut index = IntervalIndex {
+        nodes: CandidateList::new(
+            MemoryConsumer::new("interval").register(ctx.memory_pool()),
+            Gauge::default(),
+        ),
+        scratch_peak: Gauge::default(),
+        root: None,
+    };
+    let values: Vec<_> = (0..128)
+        .chain((-128..0).rev())
+        .chain([127, 0, -128, 126, -127])
+        .collect();
+    for (row, value) in values.iter().enumerate() {
+        index.insert(
+            RightPosition {
+                batch_index: 0,
+                row,
+            },
+            |other| value.cmp(&values[other.row]),
+        )?;
+        check(&index, index.root);
+    }
+    assert_eq!(index.nodes.rows.len(), 256);
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_interval_grows_beyond_the_indexed_prefix() -> Result<()> {
+    let mut probes = (0..24)
+        .map(|i| (1, 15, Some(0), Some(1 + i % 12)))
+        .collect::<Vec<_>>();
+    // Reuse the last interval as the cursor advances, then change it
+    // often enough to pay for extending the index.
+    probes.push((1, 31, Some(0), Some(12)));
+    probes.extend((32..80).map(|t| (1, t, Some(t / 2), Some(t))));
+    probes.extend([
+        (1, 512, Some(0), Some(1)),
+        (1, 512, Some(255), Some(256)),
+        (1, 512, Some(31), Some(94)),
+    ]);
+    probes.extend((0..16).map(|i| (1, 512, Some(i), Some(i + 1))));
+    probes.extend([
+        (1, 513, Some(0), Some(1)),
+        (1, 513, Some(255), Some(256)),
+        (2, 513, Some(0), Some(1)),
+    ]);
+    let mut observations = (0..256)
+        .map(|i| (Some(1), Some(i), Some(i)))
+        .collect::<Vec<_>>();
+    observations.extend([
+        (Some(1), Some(256), Some(255)),
+        (Some(1), Some(257), Some(0)),
+        (Some(2), Some(0), Some(0)),
+    ]);
+    let batch = requests(&probes)?;
+    let left =
+        TestMemoryExec::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+    let plan = interval_join(
+        left,
+        ordered_input(&observations)?,
+        [Operator::GtEq, Operator::LtEq, Operator::Gt],
+    )?;
+    let ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(1)),
+    );
+    let mut stream = plan.execute(0, Arc::clone(&ctx))?;
+    let metrics = plan.metrics().unwrap();
+    let peak = |name| metrics.sum_by_name(name).unwrap().as_usize();
+    let mut first_build = 0;
+    let mut first_sort = 0;
+    let mut first_index = 0;
+    let mut before_burst = 0;
+    for (i, (key, time, lo, hi)) in probes.into_iter().enumerate() {
+        let output = stream.try_next().await?.unwrap();
+        let expected = observations.iter().rev().find_map(|&(k, t, v)| {
+            (k? == key && t? <= time && lo? <= v? && v? < hi?).then_some(t?)
+        });
+        assert_eq!(
+            output.column(0).as_primitive::<Int64Type>().iter().next(),
+            Some(expected)
+        );
+        if i == 0 {
+            first_build = peak("build_mem_used");
+        } else if time == 15 {
+            assert_eq!(peak("build_mem_used"), first_build);
+            first_sort = peak("interval_sort_mem_used");
+            first_index = peak("candidate_mem_used");
+        } else {
+            assert!(first_sort > 0);
+            assert_eq!(peak("interval_sort_mem_used"), first_sort);
+            let index = peak("candidate_mem_used");
+            match time {
+                31 => assert_eq!(index, first_index),
+                79 => {
+                    assert!(index > first_index);
+                    before_burst = index;
+                }
+                512 if hi == Some(94) => assert_eq!(index, before_burst),
+                513 => assert!(index > before_burst),
+                _ => {}
+            }
+        }
+    }
+    drop((stream, plan));
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn asof_interval_reservations_follow_the_group() -> Result<()> {
     let mut rows = vec![(1, 128, Some(0), Some(10)), (1, 129, Some(0), Some(10))];
     rows.extend((30..38).map(|i| (1, 100 + i, Some(i), Some(i + 10))));
@@ -331,8 +507,8 @@ async fn asof_interval_reservations_follow_the_group() -> Result<()> {
     let repeated = stream.try_next().await?.unwrap();
     assert_eq!(repeated.column(1).as_primitive::<Int64Type>().value(0), 9);
     assert_eq!(peak("candidate_mem_used"), 0);
-    // Seven scans of 128 rows cost 128 * log2(128). The eighth change
-    // should build the index, even though the right cursor is at EOF.
+    // Each change could save 128 - 8 visits. The eighth pays for
+    // sorting the prefix (128 * 7), even though the right cursor is at EOF.
     for expected in 39..=46 {
         assert_eq!(peak("candidate_mem_used"), 0);
         let changed = stream.try_next().await?.unwrap();

@@ -989,17 +989,20 @@ cargo run --release --bin benchmark_runner -- asof_join --subgroup lateral --res
 Validation checks the request count, match count, and sums of the matched
 timestamps and values. To see how many rows enter the join, add `--debug`
 and read `output_rows` on the second child of `AsOfJoinExec` in the physical
-plan with metrics. The runner rounds large counts. All eight queries use
-`bound` to search 16,384 observations. Pairing observations with distinct
-eligible limits would send 2,088,960 rows into Q13. For the two-sided
-intervals it would send 503 rows into Q15 and 1,158,720 into Q17.
+plan with metrics. The runner rounds large counts. The suite checks for
+`AsOfJoinExec` and `bound` in each physical plan. All eight queries search
+16,384 observations. Pairing observations with distinct eligible limits
+would send 2,088,960 rows into Q13. For the two-sided intervals it would
+send 503 rows into Q15 and 1,158,720 into Q17.
 
 The planner cannot tell those distributions apart from the input counts.
 For intervals on one reading, each partition keeps a winner for its
 current key. An interval change can require another scan of the buffered
-observations. Once the cumulative cost of these scans would exceed the
-estimated cost of sorting that key group, the partition builds an
-index. Check `candidate_mem_used` and `interval_sort_mem_used` on
+observations that satisfy the time condition. If the estimated savings
+from indexed lookups would pay for sorting those rows, the partition
+builds an index. Newly eligible readings can win immediately. They
+enter the index only when repeated scans would pay for the extra
+entries. Check `candidate_mem_used` and `interval_sort_mem_used` on
 `AsOfJoinExec`. Q15 and Q18 repeat one interval. Q19 changes it once
 late in the scan. Q17 changes it often enough to build the index.
 The direct plan keeps the complete right input, even when few

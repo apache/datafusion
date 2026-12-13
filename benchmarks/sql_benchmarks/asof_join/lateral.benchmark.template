@@ -8,6 +8,7 @@ init
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
 
 expect_plan AsOfJoinExec
+expect_plan bound=[
 
 run
 SELECT count(*) AS requests,

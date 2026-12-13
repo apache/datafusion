@@ -60,6 +60,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Formatter;
+use std::num::NonZeroUsize;
+use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -1009,9 +1011,8 @@ struct BroadcastRightInput {
 }
 
 impl BroadcastRightInput {
-    /// Both the time cursor and the dictionary visit batches in order. The
-    /// dictionary may reach a failing expression first. Retain its error for
-    /// the cursor, which might never need that batch.
+    /// Interval cursors share both the result and its reservation. Only
+    /// a cursor that reaches this batch needs to evaluate the keys.
     fn keys(&self, index: usize, expressions: &[PhysicalExprRef]) -> Result<CachedKeys> {
         let mut keys = self.interval_keys.lock();
         if let Some(cached) = keys.get(index) {
@@ -1206,7 +1207,7 @@ fn compare_bytes(
 enum BoundCandidates {
     Exact(CandidateList<(i128, RightPosition)>),
     Bytes(CandidateList<RightPosition>),
-    Interval(Box<IntervalIndex>),
+    Interval(Box<IntervalSearch>),
 }
 
 struct CandidateList<T> {
@@ -1231,18 +1232,22 @@ impl<T> CandidateList<T> {
         self.push(row)
     }
 
+    fn grow(&mut self, additional: usize) -> Result<()> {
+        debug_assert_eq!(self.rows.len(), self.rows.capacity());
+        if self.rows.len().saturating_add(additional)
+            > isize::MAX as usize / size_of::<T>()
+        {
+            return resources_err!("ASOF candidate list exceeds the allocation limit");
+        }
+        self.reservation.try_grow(additional * size_of::<T>())?;
+        self.rows.reserve_exact(additional);
+        self.peak_memory.set_max(self.reservation.size());
+        Ok(())
+    }
+
     fn push(&mut self, row: T) -> Result<()> {
         if self.rows.len() == self.rows.capacity() {
-            let additional = self.rows.capacity().max(4);
-            if additional > isize::MAX as usize / size_of::<T>() / 2 {
-                return resources_err!(
-                    "ASOF candidate list exceeds the allocation limit"
-                );
-            }
-            let bytes = additional * size_of::<T>();
-            self.reservation.try_grow(bytes)?;
-            self.rows.reserve_exact(additional);
-            self.peak_memory.set_max(self.reservation.size());
+            self.grow(self.rows.capacity().max(4))?;
         }
         self.rows.push(row);
         Ok(())
@@ -1302,16 +1307,16 @@ impl BoundSearch {
         let peak = MetricBuilder::new(metrics)
             .peak_memory_usage("candidate_mem_used", partition);
         let candidates = if plan.is_interval() {
-            BoundCandidates::Interval(Box::new(IntervalIndex {
-                first: None,
-                group: None,
+            BoundCandidates::Interval(Box::new(IntervalSearch {
+                first_unindexed: None,
                 repeated: None,
-                values: Vec::new(),
-                tree: Vec::new(),
-                reservation,
-                peak,
-                scratch_peak: MetricBuilder::new(metrics)
-                    .peak_memory_usage("interval_sort_mem_used", partition),
+                rescan_savings: 0,
+                index: IntervalIndex {
+                    nodes: CandidateList::new(reservation, peak),
+                    root: None,
+                    scratch_peak: MetricBuilder::new(metrics)
+                        .peak_memory_usage("interval_sort_mem_used", partition),
+                },
             }))
         } else if ty.is_string() || ty.is_binary() {
             BoundCandidates::Bytes(CandidateList::new(reservation, peak))
@@ -1361,7 +1366,7 @@ impl BoundSearch {
                 ))
             }),
             BoundCandidates::Interval(index) => {
-                index.observe(candidate, self.plan.right, &input.batches);
+                index.observe(candidate, array);
                 Ok(())
             }
         }
@@ -1389,10 +1394,8 @@ impl BoundSearch {
     fn nearest(
         &mut self,
         left: &mut InputCursor,
-        right: &InputCursor,
         last: RightPosition,
         input: &BroadcastRightInput,
-        sort_options: &[SortOptions],
     ) -> Result<Option<RightPosition>> {
         match &mut self.candidates {
             BoundCandidates::Exact(list) => {
@@ -1430,7 +1433,7 @@ impl BoundSearch {
                     .copied())
             }
             BoundCandidates::Interval(index) => {
-                index.search(left, right, last, &self.plan, input, sort_options)
+                index.search(left, last, &self.plan, &input.batches)
             }
         }
     }
@@ -1485,102 +1488,244 @@ impl RepeatedInterval {
     }
 }
 
-/// A different interval can select a row the previous one rejected. Revisit
-/// the shared input for rare changes and build the index for frequent ones.
-///
-/// The dictionary includes future readings in this equality group. Only
-/// time-eligible rows enter the tree. Scan positions increase even when time
-/// runs backwards, so a maximum also selects the last row among tied times.
-struct IntervalIndex {
-    first: Option<RightPosition>,
-    group: Option<IntervalGroup>,
+/// A changed interval may admit a row the previous one rejected.
+/// The index covers a prefix of the time-eligible rows. Newer rows
+/// update the winner but stay outside the index until rescanning them
+/// would cost more than indexing them.
+struct IntervalSearch {
+    first_unindexed: Option<RightPosition>,
     repeated: Option<RepeatedInterval>,
-    values: Vec<RightPosition>,
-    tree: Vec<Option<RightPosition>>,
-    reservation: MemoryReservation,
-    peak: Gauge,
+    rescan_savings: usize,
+    index: IntervalIndex,
+}
+
+/// An AVL tree ordered by reading, with one entry per distinct value. The
+/// latest scan position in a subtree wins over all its earlier rows, even
+/// for descending time or tied timestamps.
+struct IntervalIndex {
+    nodes: CandidateList<IntervalNode>,
     scratch_peak: Gauge,
+    root: Option<NonZeroUsize>,
 }
 
-struct IntervalGroup {
-    end: RightPosition,
-    remaining: usize,
+struct IntervalNode {
+    row: RightPosition,
+    latest: RightPosition,
+    children: [Option<NonZeroUsize>; 2],
+    height: usize,
 }
 
-impl IntervalGroup {
-    fn new(
-        first: RightPosition,
-        key_exprs: &[PhysicalExprRef],
-        input: &BroadcastRightInput,
-        sort_options: &[SortOptions],
-    ) -> Result<Self> {
-        let first_keys = if sort_options.is_empty() {
-            None
-        } else {
-            Some(
-                input
-                    .keys(first.batch_index, key_exprs)?
-                    .map_err(datafusion_common::DataFusionError::Shared)?,
-            )
-        };
-        let mut end = first;
-        for (batch_index, batch) in
-            input.batches.iter().enumerate().skip(first.batch_index)
-        {
-            let keys = if let Some(first_keys) = &first_keys {
-                let Ok(keys) = input.keys(batch_index, key_exprs)? else {
-                    break;
-                };
-                Some(JoinKeyComparator::new(
-                    first_keys,
-                    &keys,
-                    sort_options,
-                    NullEquality::NullEqualsNothing,
-                )?)
-            } else {
-                None
-            };
-            let start = if batch_index == first.batch_index {
-                first.row
-            } else {
-                0
-            };
-            let mut high = batch.num_rows();
-            if let Some(keys) = keys
-                && keys.compare(first.row, high - 1) != Ordering::Equal
-            {
-                // The equality group ends within this sorted batch.
-                let mut low = start;
-                while low < high {
-                    let mid = low + (high - low) / 2;
-                    if keys.compare(first.row, mid) == Ordering::Equal {
-                        low = mid + 1;
-                    } else {
-                        high = mid;
-                    }
-                }
-                if low > start {
-                    end = RightPosition {
-                        batch_index,
-                        row: low - 1,
-                    };
-                }
-                break;
-            }
-            end = RightPosition {
-                batch_index,
-                row: high - 1,
-            };
-        }
-        let count = first.rows_through(end, &input.batches);
-        Ok(Self {
-            end,
-            remaining: count.saturating_mul(count.ilog2() as usize),
-        })
+// One-based links keep each optional child in one machine word.
+impl Index<NonZeroUsize> for IntervalIndex {
+    type Output = IntervalNode;
+
+    fn index(&self, link: NonZeroUsize) -> &Self::Output {
+        &self.nodes.rows[link.get() - 1]
+    }
+}
+
+impl IndexMut<NonZeroUsize> for IntervalIndex {
+    fn index_mut(&mut self, link: NonZeroUsize) -> &mut Self::Output {
+        &mut self.nodes.rows[link.get() - 1]
     }
 }
 
 impl IntervalIndex {
+    fn clear(&mut self) {
+        self.root = None;
+        self.nodes.rows = Vec::new();
+        self.nodes.reservation.free();
+    }
+
+    fn extend(
+        &mut self,
+        first: RightPosition,
+        last: RightPosition,
+        column: usize,
+        batches: &[Arc<RecordBatch>],
+    ) -> Result<()> {
+        let positions = first.through(last, batches).filter(|position| {
+            batches[position.batch_index]
+                .column(column)
+                .is_valid(position.row)
+        });
+        let compare = |a: &RightPosition, b: &RightPosition| {
+            compare_bounds(
+                batches[a.batch_index].column(column),
+                a.row,
+                batches[b.batch_index].column(column),
+                b.row,
+            )
+        };
+        if self.root.is_some() {
+            for position in positions {
+                self.insert(position, |other| compare(&position, &other))?;
+            }
+            return Ok(());
+        }
+
+        // The first build can construct a balanced tree directly.
+        let mut sorted = CandidateList::new(
+            self.nodes.reservation.new_empty(),
+            self.scratch_peak.clone(),
+        );
+        for position in positions {
+            sorted.push(position)?;
+        }
+        // Dedup keeps the first position for a value. The latest row wins.
+        sorted
+            .rows
+            .sort_unstable_by(|a, b| compare(a, b).then_with(|| b.cmp(a)));
+        sorted.rows.dedup_by(|a, b| compare(a, b).is_eq());
+        self.nodes.grow(sorted.rows.len())?;
+        self.root = self.build_balanced(&sorted.rows)?;
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        row: RightPosition,
+        children: [Option<NonZeroUsize>; 2],
+    ) -> Result<NonZeroUsize> {
+        if self.nodes.rows.len() == self.nodes.rows.capacity() {
+            // Limit spare capacity to the cost of one sort position per
+            // distinct value. Large groups can grow after a small build.
+            let spare = self.nodes.rows.len() * size_of::<RightPosition>();
+            self.nodes
+                .grow((spare / size_of::<IntervalNode>()).max(1))?;
+        }
+        self.nodes.rows.push(IntervalNode {
+            row,
+            latest: row,
+            children,
+            height: 1,
+        });
+        Ok(NonZeroUsize::new(self.nodes.rows.len()).expect("just appended a node"))
+    }
+
+    fn height(&self, root: Option<NonZeroUsize>) -> usize {
+        root.map_or(0, |i| self[i].height)
+    }
+
+    fn refresh(&mut self, root: NonZeroUsize) {
+        let [left, right] = self[root].children;
+        let height = 1 + self.height(left).max(self.height(right));
+        let latest = [left, right]
+            .into_iter()
+            .flatten()
+            .map(|i| self[i].latest)
+            .fold(self[root].row, RightPosition::max);
+        self[root].height = height;
+        self[root].latest = latest;
+    }
+
+    fn rotate(&mut self, root: NonZeroUsize, side: usize) -> NonZeroUsize {
+        let child = self[root].children[side].expect("taller child");
+        self[root].children[side] = self[child].children[1 - side];
+        self[child].children[1 - side] = Some(root);
+        self.refresh(root);
+        self.refresh(child);
+        child
+    }
+
+    fn insert(
+        &mut self,
+        row: RightPosition,
+        compare: impl Fn(RightPosition) -> Ordering,
+    ) -> Result<()> {
+        self.root = Some(self.insert_at(self.root, row, &compare)?);
+        Ok(())
+    }
+
+    fn insert_at(
+        &mut self,
+        root: Option<NonZeroUsize>,
+        row: RightPosition,
+        compare: &impl Fn(RightPosition) -> Ordering,
+    ) -> Result<NonZeroUsize> {
+        let Some(root) = root else {
+            return self.append(row, [None; 2]);
+        };
+        // Every update arrives later than both subtrees.
+        self[root].latest = row;
+        let side = match compare(self[root].row) {
+            Ordering::Less => 0,
+            Ordering::Greater => 1,
+            Ordering::Equal => {
+                self[root].row = row;
+                return Ok(root);
+            }
+        };
+        let children = self[root].children;
+        let child = self.insert_at(children[side], row, compare)?;
+        self[root].children[side] = Some(child);
+        let height = self[child].height;
+        if height > self.height(children[1 - side]) + 1 {
+            let grandchildren = self[child].children;
+            if self.height(grandchildren[1 - side]) > self.height(grandchildren[side]) {
+                self[root].children[side] = Some(self.rotate(child, 1 - side));
+            }
+            return Ok(self.rotate(root, side));
+        }
+        self[root].height = self[root].height.max(height + 1);
+        Ok(root)
+    }
+
+    fn build_balanced(
+        &mut self,
+        sorted: &[RightPosition],
+    ) -> Result<Option<NonZeroUsize>> {
+        if sorted.is_empty() {
+            return Ok(None);
+        }
+        let mid = sorted.len() / 2;
+        let row = sorted[mid];
+        let left = self.build_balanced(&sorted[..mid])?;
+        let right = self.build_balanced(&sorted[mid + 1..])?;
+        let root = self.append(row, [left, right])?;
+        self.refresh(root);
+        Ok(Some(root))
+    }
+
+    fn nearest(
+        &self,
+        endpoints: [(usize, Operator); 2],
+        eligible: impl Fn(RightPosition, (usize, Operator)) -> bool,
+    ) -> Option<RightPosition> {
+        let mut current = self.root;
+        while let Some(i) = current {
+            let node = &self[i];
+            if !eligible(node.row, endpoints[0]) {
+                current = node.children[1];
+            } else if !eligible(node.row, endpoints[1]) {
+                current = node.children[0];
+            } else {
+                // Below this split, only one endpoint can exclude a row.
+                // A passing node includes its whole subtree toward the split.
+                let mut best = node.row;
+                for (side, limit) in endpoints.into_iter().enumerate() {
+                    let mut child = node.children[side];
+                    while let Some(i) = child {
+                        let next = &self[i];
+                        if eligible(next.row, limit) {
+                            best = best.max(next.row);
+                            if let Some(inner) = next.children[1 - side] {
+                                best = best.max(self[inner].latest);
+                            }
+                            child = next.children[side];
+                        } else {
+                            child = next.children[1 - side];
+                        }
+                    }
+                }
+                return Some(best);
+            }
+        }
+        None
+    }
+}
+
+impl IntervalSearch {
     fn release_request(&mut self, left: &mut InputCursor) {
         if let Some(interval) = self.repeated.take()
             && let InputBatches::Left(_, Some(memory)) = &mut left.input
@@ -1593,27 +1738,15 @@ impl IntervalIndex {
 
     fn clear(&mut self, left: &mut InputCursor) {
         self.release_request(left);
-        self.first = None;
-        self.group = None;
-        self.values = Vec::new();
-        self.tree = Vec::new();
-        self.reservation.free();
+        self.first_unindexed = None;
+        self.rescan_savings = 0;
+        self.index.clear();
     }
 
-    fn observe(
-        &mut self,
-        position: RightPosition,
-        column: usize,
-        batches: &[Arc<RecordBatch>],
-    ) {
-        if !self.values.is_empty() {
-            self.insert(position, column, batches);
-            return;
-        }
-        self.first.get_or_insert(position);
+    fn observe(&mut self, position: RightPosition, value: &dyn Array) {
+        self.first_unindexed.get_or_insert(position);
         if let Some(interval) = &mut self.repeated
-            && interval
-                .contains(batches[position.batch_index].column(column), position.row)
+            && interval.contains(value, position.row)
         {
             interval.winner = Some(position);
         }
@@ -1622,15 +1755,13 @@ impl IntervalIndex {
     fn search(
         &mut self,
         left: &mut InputCursor,
-        right: &InputCursor,
         last: RightPosition,
         plan: &BoundPlan,
-        input: &BroadcastRightInput,
-        sort_options: &[SortOptions],
+        batches: &[Arc<RecordBatch>],
     ) -> Result<Option<RightPosition>> {
-        let Some(first) = self.first else {
+        if self.first_unindexed.is_none() && self.index.root.is_none() {
             return Ok(None);
-        };
+        }
         let batch = left.batch.as_ref().expect("request is present");
         let endpoint = |limits: &[(usize, Operator)]| {
             BoundSearch::tightest(
@@ -1644,43 +1775,47 @@ impl IntervalIndex {
         let (Some(lo), Some(hi)) = (endpoint(&plan.lower), endpoint(&plan.upper)) else {
             return Ok(None);
         };
-        if !self.values.is_empty() {
-            return Ok(self.nearest(left, [lo, hi], plan.right, &input.batches));
-        }
-        let build = if let Some(previous) = &self.repeated {
+        if let Some(previous) = &self.repeated {
             if previous.matches(batch, left.row, [lo, hi]) {
                 return Ok(previous.winner);
             }
-            // Sorting covers the entire buffered group. A short eligible
-            // prefix can be cheaper to revisit even when it changes often.
-            let group = match &mut self.group {
-                Some(group) => group,
-                None => self.group.insert(IntervalGroup::new(
-                    first,
-                    &right.key_exprs,
-                    input,
-                    sort_options,
-                )?),
-            };
-            let prefix = first.rows_through(last, &input.batches);
-            if let Some(rest) = group.remaining.checked_sub(prefix) {
-                group.remaining = rest;
-                None
-            } else {
-                Some(group.end)
+            if let Some(first) = self.first_unindexed {
+                // Each endpoint would still need a search path. Count
+                // only the visits saved by indexing the suffix, allowing
+                // for the extra depth of a larger tree.
+                let suffix = first.rows_through(last, batches);
+                let indexed = self.index.nodes.rows.len();
+                let rows = indexed + suffix;
+                let path = |n: usize| (usize::BITS - n.leading_zeros()) as usize;
+                let extra_depth = path(rows) - path(indexed);
+                self.rescan_savings =
+                    self.rescan_savings.saturating_add(suffix - extra_depth);
+                // Budget about log2(rows) comparisons per new reading
+                // for the initial sort or subsequent insertions.
+                if self.rescan_savings > suffix.saturating_mul(path(rows) - 1) {
+                    self.index.extend(first, last, plan.right, batches)?;
+                    self.first_unindexed = None;
+                    self.rescan_savings = 0;
+                }
             }
-        } else {
-            None
-        };
-        if let Some(end) = build {
-            self.release_request(left);
-            self.build(first, end, plan.right, input)?;
-        } else if let Some(interval) = &mut self.repeated
+        }
+        let winner = self.index.nearest([lo, hi], |row, (column, op)| {
+            is_eligible(
+                op,
+                compare_bounds(
+                    batches[row.batch_index].column(plan.right),
+                    row.row,
+                    batch.column(column),
+                    left.row,
+                ),
+            )
+        });
+        if let Some(interval) = &mut self.repeated
             && Arc::ptr_eq(&interval.batch, batch)
         {
             interval.row = left.row;
             interval.endpoints = [lo, hi];
-            interval.winner = None;
+            interval.winner = winner;
         } else {
             self.release_request(left);
             let batch = left.batch.as_ref().expect("request is present");
@@ -1691,128 +1826,22 @@ impl IntervalIndex {
                 batch: Arc::clone(batch),
                 row: left.row,
                 endpoints: [lo, hi],
-                winner: None,
+                winner,
             });
         }
-        // The cursor can already be at EOF. Both time orders put NULLs
-        // first, so the whole prefix from the first observation through
-        // the latest candidate belongs to this group and is time eligible.
-        for position in first.through(last, &input.batches) {
-            if input.batches[position.batch_index]
-                .column(plan.right)
-                .is_valid(position.row)
-            {
-                self.observe(position, plan.right, &input.batches);
-            }
-        }
-        if let Some(interval) = &self.repeated {
-            return Ok(interval.winner);
-        }
-        Ok(self.nearest(left, [lo, hi], plan.right, &input.batches))
-    }
-
-    fn build(
-        &mut self,
-        first: RightPosition,
-        end: RightPosition,
-        column: usize,
-        input: &BroadcastRightInput,
-    ) -> Result<()> {
-        let mut sorted =
-            CandidateList::new(self.reservation.new_empty(), self.scratch_peak.clone());
-        for position in first.through(end, &input.batches) {
-            if input.batches[position.batch_index]
-                .column(column)
-                .is_valid(position.row)
-            {
-                sorted.push(position)?;
-            }
-        }
-        let compare = |a: &RightPosition, b: &RightPosition| {
-            compare_bounds(
-                input.batches[a.batch_index].column(column),
-                a.row,
-                input.batches[b.batch_index].column(column),
-                b.row,
-            )
+        let Some(first) = self.first_unindexed else {
+            return Ok(winner);
         };
-        sorted.rows.sort_unstable_by(compare);
-        sorted.rows.dedup_by(|a, b| compare(a, b).is_eq());
-        let len = sorted.rows.len();
-        let slot = size_of::<RightPosition>() + 2 * size_of::<Option<RightPosition>>();
-        if len > isize::MAX as usize / slot {
-            return resources_err!("ASOF interval index exceeds the allocation limit");
-        }
-        self.reservation.try_grow(len * slot)?;
-        self.peak.set_max(self.reservation.size());
-        self.values = sorted.rows.to_vec();
-        self.tree = vec![None; 2 * len];
-        Ok(())
-    }
-
-    fn insert(
-        &mut self,
-        row: RightPosition,
-        column: usize,
-        batches: &[Arc<RecordBatch>],
-    ) {
-        let value = batches[row.batch_index].column(column);
-        let rank = self
-            .values
-            .binary_search_by(|v| {
-                compare_bounds(
-                    batches[v.batch_index].column(column),
-                    v.row,
-                    value,
-                    row.row,
-                )
-            })
-            .expect("group dictionary includes each non-NULL reading");
-        // Every previous update preceded this row, including those in sibling subtrees.
-        let mut index = self.values.len() + rank;
-        while index > 0 {
-            self.tree[index] = Some(row);
-            index /= 2;
-        }
-    }
-
-    fn nearest(
-        &self,
-        left: &InputCursor,
-        [lower, upper]: [(usize, Operator); 2],
-        column: usize,
-        batches: &[Arc<RecordBatch>],
-    ) -> Option<RightPosition> {
-        let endpoint = |(limit, op)| {
-            let limit = left.bound_column(limit)?;
-            let index = self.values.partition_point(|v| {
-                let array = batches[v.batch_index].column(column);
-                let order = compare_bounds(array, v.row, limit, left.row);
-                // Lower bounds skip the failing prefix. Upper bounds keep
-                // the passing prefix, giving a half-open range of ranks.
-                match op {
-                    Operator::Lt | Operator::LtEq => !is_eligible(op, order),
-                    _ => is_eligible(op, order),
-                }
-            });
-            Some(self.values.len() + index)
-        };
-        let mut lo = endpoint(lower)?;
-        let mut hi = endpoint(upper)?;
-        let mut best = None;
-        while lo < hi {
-            if lo % 2 == 1 {
-                best = best.max(self.tree[lo]);
-                lo += 1;
+        // A match in the suffix is later in scan order than every
+        // indexed position, including ties and descending time.
+        let interval = self.repeated.as_mut().expect("saved request");
+        for position in first.through(last, batches) {
+            let value = batches[position.batch_index].column(plan.right);
+            if value.is_valid(position.row) && interval.contains(value, position.row) {
+                interval.winner = Some(position);
             }
-            if hi % 2 == 1 {
-                hi -= 1;
-                best = best.max(self.tree[hi]);
-            }
-            lo /= 2;
-            hi /= 2;
         }
-        best
+        Ok(interval.winner)
     }
 }
 
@@ -2434,13 +2463,9 @@ impl AsOfJoinStream {
         let position = match (&mut self.bound, &self.candidate) {
             (_, None) => None,
             (None, Some(candidate)) => Some(candidate.position),
-            (Some(bound), Some(candidate)) => bound.nearest(
-                &mut self.left,
-                &self.right,
-                candidate.position,
-                &self.right_input,
-                &self.group_sort_options,
-            )?,
+            (Some(bound), Some(candidate)) => {
+                bound.nearest(&mut self.left, candidate.position, &self.right_input)?
+            }
         };
         if let Some(RightPosition { batch_index, row }) = position {
             self.pending_right.push_source(batch_index, row, || {

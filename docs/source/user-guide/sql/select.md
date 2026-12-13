@@ -503,15 +503,22 @@ The first request has no match. The next two require `[3, 5)`, so the
 reading at time `8` wins. The last request changes the interval to
 `[1, 3)` and gets the reading at time `9`.
 
-Within each key group, a partition keeps one winner while the effective
-interval stays the same. A change in either endpoint or its strictness
-can make an earlier reading eligible. The partition can revisit buffered
-observations even after the right scan ends. This includes readings the
-previous interval rejected. Once the cumulative cost of rescanning would
-exceed the estimated cost of sorting the whole key group, the partition
-builds an index. The index grows with the number of distinct readings in
-the group. Building it also takes temporary space for one position per
-non-NULL reading.
+Within each key group, a partition keeps one winner while the interval
+stays the same. Changing an endpoint or its strictness can admit a row
+the previous interval rejected. The partition can revisit all readings
+that satisfy the time condition, even after the right scan ends.
+
+The join still buffers the entire right input. Only the time cursor
+evaluates equality keys as it reaches each batch. When the estimated
+savings from avoiding repeated scans exceed the cost of sorting the
+eligible rows, the partition indexes those rows. Building the index
+takes temporary space to sort the positions of non-NULL readings. The
+index keeps one entry per distinct value until the key changes.
+
+A newly eligible reading can win immediately. When the interval changes,
+the join searches the index and scans the newer readings. It adds those
+readings to the index only when the estimated savings from repeated
+scans exceed the cost of inserting them.
 
 A rename can expose the same reading at two levels of a subquery.
 Here the inner query applies the cap and the outer query applies the
