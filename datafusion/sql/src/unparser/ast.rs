@@ -556,6 +556,12 @@ pub struct RelationBuilder {
 #[expect(clippy::large_enum_variant)]
 enum TableFactorBuilder {
     Table(TableRelationBuilder),
+    LateralFunction {
+        name: ast::ObjectName,
+        args: Vec<ast::FunctionArg>,
+        with_ordinality: bool,
+        alias: Option<ast::TableAlias>,
+    },
     Derived(DerivedRelationBuilder),
     NestedJoin(ast::TableWithJoins, Option<ast::TableAlias>),
     Unnest(UnnestRelationBuilder),
@@ -570,6 +576,20 @@ impl RelationBuilder {
     pub fn table(&mut self, value: TableRelationBuilder) -> &mut Self {
         self.relation = Some(TableFactorBuilder::Table(value));
         self
+    }
+    pub(super) fn lateral_function(
+        &mut self,
+        name: ast::ObjectName,
+        args: Vec<ast::FunctionArg>,
+        with_ordinality: bool,
+        alias: Option<ast::TableAlias>,
+    ) {
+        self.relation = Some(TableFactorBuilder::LateralFunction {
+            name,
+            args,
+            with_ordinality,
+            alias,
+        });
     }
     pub fn derived(&mut self, value: DerivedRelationBuilder) -> &mut Self {
         self.relation = Some(TableFactorBuilder::Derived(value));
@@ -608,7 +628,8 @@ impl RelationBuilder {
             Some(TableFactorBuilder::Derived(ref mut rel_builder)) => {
                 rel_builder.alias = value;
             }
-            Some(TableFactorBuilder::NestedJoin(_, ref mut alias)) => {
+            Some(TableFactorBuilder::LateralFunction { ref mut alias, .. })
+            | Some(TableFactorBuilder::NestedJoin(_, ref mut alias)) => {
                 *alias = value;
             }
             Some(TableFactorBuilder::Unnest(ref mut rel_builder)) => {
@@ -631,6 +652,18 @@ impl RelationBuilder {
     ) -> Result<Option<ast::TableFactor>, BuilderError> {
         Ok(match self.relation {
             Some(TableFactorBuilder::Table(value)) => Some(value.build()?),
+            Some(TableFactorBuilder::LateralFunction {
+                name,
+                args,
+                with_ordinality,
+                alias,
+            }) => Some(ast::TableFactor::Function {
+                lateral: true,
+                name,
+                args,
+                with_ordinality,
+                alias,
+            }),
             Some(TableFactorBuilder::Derived(value)) => Some(value.into_table_factor()?),
             Some(TableFactorBuilder::NestedJoin(table_with_joins, alias)) => {
                 Some(ast::TableFactor::NestedJoin {
@@ -661,6 +694,7 @@ pub struct TableRelationBuilder {
     name: Option<ast::ObjectName>,
     alias: Option<ast::TableAlias>,
     args: Option<Vec<ast::FunctionArg>>,
+    pub(super) with_ordinality: bool,
     with_hints: Vec<ast::Expr>,
     version: Option<ast::TableVersion>,
     partitions: Vec<ast::Ident>,
@@ -710,7 +744,7 @@ impl TableRelationBuilder {
             with_hints: self.with_hints.clone(),
             version: self.version.clone(),
             partitions: self.partitions.clone(),
-            with_ordinality: false,
+            with_ordinality: self.with_ordinality,
             json_path: None,
             sample: None,
             index_hints: self.index_hints.clone(),
@@ -721,6 +755,7 @@ impl TableRelationBuilder {
             name: Default::default(),
             alias: Default::default(),
             args: Default::default(),
+            with_ordinality: false,
             with_hints: Default::default(),
             version: Default::default(),
             partitions: Default::default(),

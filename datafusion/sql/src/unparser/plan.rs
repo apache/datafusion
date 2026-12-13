@@ -9,7 +9,7 @@ use super::{
         SelectBuilder, TableRelationBuilder, TableWithJoinsBuilder,
     },
     rewrite::{
-        TableAliasRewriter, inject_column_aliases_into_subquery, normalize_sort_inputs,
+        TableAliasRewriter, inject_column_aliases_into_subquery, normalize_for_sql,
         subquery_alias_inner_query_and_columns,
     },
     utils::{
@@ -41,6 +41,9 @@ use datafusion_expr::expr::{
     UNNEST_COLUMN_PREFIX,
 };
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
+use datafusion_expr::table_function_expansion::{
+    TableFunctionExpansion, TableFunctionKind,
+};
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, Join,
     JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan,
@@ -277,13 +280,16 @@ impl Unparser<'_> {
                 && let Some(bindings) = projection.sql_bindings()
             {
                 for binding in &bindings.references {
-                    outer_annotations.insert(Arc::as_ptr(&binding.reference).addr(), binding.clone());
+                    outer_annotations
+                        .insert(Arc::as_ptr(&binding.reference).addr(), binding.clone());
                 }
                 if self.outer_aggregates.is_none() {
-                    outer_aggregates.extend(bindings.aggregates.iter().filter_map(|binding| {
-                        let field = binding.capture.as_ref()?;
-                        Some((Arc::as_ptr(field).addr(), binding.clone()))
-                    }));
+                    outer_aggregates.extend(bindings.aggregates.iter().filter_map(
+                        |binding| {
+                            let field = binding.capture.as_ref()?;
+                            Some((Arc::as_ptr(field).addr(), binding.clone()))
+                        },
+                    ));
                 }
             }
             if let LogicalPlan::SubqueryAlias(alias) = node
@@ -293,14 +299,17 @@ impl Unparser<'_> {
                 return not_impl_err!("SQL cannot represent a reused scalar occurrence");
             }
             if let LogicalPlan::Extension(extension) = node
-                && extension.node.as_any().is::<datafusion_expr::table_function_expansion::TableFunctionExpansion>()
+                && extension.node.as_any().is::<TableFunctionExpansion>()
+                && !self.dialect.supports_lateral_table_functions()
             {
-                return not_impl_err!("SQL cannot represent row-dependent table-function expansion");
+                return not_impl_err!(
+                    "This dialect does not support lateral table functions"
+                );
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
         check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
-        let mut normalized = normalize_sort_inputs(plan)?;
+        let mut normalized = normalize_for_sql(plan)?;
         if !self.dialect.supports_qualify() {
             normalized = rewrite_qualify(normalized)?;
         }
@@ -345,7 +354,9 @@ impl Unparser<'_> {
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(plan),
             LogicalPlan::Extension(extension) => {
-                if extension.node.as_any().is::<SetOperation>() {
+                if extension.node.as_any().is::<SetOperation>()
+                    || extension.node.as_any().is::<TableFunctionExpansion>()
+                {
                     self.select_to_sql_statement(plan)
                 } else {
                     self.extension_to_statement(extension.node.as_ref())
@@ -872,6 +883,15 @@ impl Unparser<'_> {
             LogicalPlan::Subquery(subquery) => (subquery.subquery.as_ref(), true),
             _ => (plan, lateral),
         };
+        if lateral && let Some(expansion) = TableFunctionExpansion::from_lateral(plan) {
+            return self.expansion_to_sql(
+                expansion,
+                plan.schema(),
+                alias,
+                true,
+                relation,
+            );
+        }
         let positional_output = if let Some(alias) =
             alias.as_ref().filter(|a| !a.columns.is_empty())
         {
@@ -904,6 +924,45 @@ impl Unparser<'_> {
         });
         relation.derived(derived_builder);
 
+        Ok(())
+    }
+
+    fn expansion_to_sql(
+        &self,
+        expansion: &TableFunctionExpansion,
+        schema: &DFSchema,
+        alias: Option<ast::TableAlias>,
+        lateral: bool,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        let name = match expansion.kind() {
+            TableFunctionKind::GenerateSeries => "generate_series",
+            TableFunctionKind::Range => "range",
+            TableFunctionKind::Unnest => "UNNEST",
+        };
+        let alias = alias
+            .map(|a| a.name.value)
+            .map(|name| {
+                let columns = schema
+                    .fields()
+                    .iter()
+                    .map(|field| self.column_alias_to_sql(field.name()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok::<_, DataFusionError>(self.new_table_alias(name, columns))
+            })
+            .transpose()?;
+        let name = ast::ObjectName::from(vec![Ident::new(name)]);
+        let args = self.function_args_to_sql(expansion.args())?;
+        if lateral || expansion.kind() == TableFunctionKind::Unnest {
+            relation.lateral_function(name, args, expansion.ordinality(), alias);
+        } else {
+            // Inside a scalar subquery the argument already sees the enclosing
+            // query. LATERAL would introduce another correlation boundary.
+            let mut table = TableRelationBuilder::default();
+            table.name(name).args(Some(args)).alias(alias);
+            table.with_ordinality = expansion.ordinality();
+            relation.table(table);
+        }
         Ok(())
     }
 
@@ -2291,6 +2350,19 @@ impl Unparser<'_> {
                 self.derive_with_dialect_alias("values", plan, relation, false, vec![])
             }
             LogicalPlan::Extension(extension) => {
+                if let Some(expansion) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<TableFunctionExpansion>()
+                {
+                    return self.expansion_to_sql(
+                        expansion,
+                        plan.schema(),
+                        None,
+                        false,
+                        relation,
+                    );
+                }
                 if let Some(set) = extension.node.as_any().downcast_ref::<SetOperation>()
                 {
                     let op = match set.kind() {

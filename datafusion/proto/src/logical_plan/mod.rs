@@ -64,7 +64,7 @@ use datafusion_expr::{
     },
 };
 use datafusion_functions_table::table_function_expansion::proto::{
-    decode_options, encode_options, validate_schema,
+    decode_options, encode_options,
 };
 use datafusion_proto_common::protobuf_common;
 
@@ -1380,14 +1380,6 @@ impl AsLogicalPlan for LogicalPlanNode {
                     })?
                     .try_into_logical_plan(ctx, extension_codec)?;
                 let schema: DFSchema = convert_required!(schema)?;
-                validate_schema(
-                    kind,
-                    ordinality,
-                    preserve_empty,
-                    arguments.len(),
-                    input.schema().as_arrow(),
-                    schema.as_arrow(),
-                )?;
                 let args = arguments
                     .iter()
                     .map(|expr| from_proto::parse_expr(expr, ctx, extension_codec))

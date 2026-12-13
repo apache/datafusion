@@ -68,54 +68,8 @@ pub fn decode_options(
     Ok((kind, ordinality, preserve_empty))
 }
 
-/// Validate the schema positions used by logical and physical expansion.
 #[doc(hidden)]
-pub fn validate_schema(
-    kind: TableFunctionKind,
-    ordinality: bool,
-    preserve_empty: bool,
-    arguments: usize,
-    input: &Schema,
-    output: &Schema,
-) -> Result<()> {
-    let output_columns = match kind {
-        TableFunctionKind::Unnest if arguments > 0 => arguments,
-        TableFunctionKind::Range | TableFunctionKind::GenerateSeries
-            if (1..=3).contains(&arguments) =>
-        {
-            1
-        }
-        _ => {
-            return plan_err!(
-                "Invalid TableFunctionExpansion argument count {arguments}"
-            );
-        }
-    };
-
-    let left_width = input.fields().len();
-    if output.fields().len() != left_width + output_columns + usize::from(ordinality) {
-        return plan_err!(
-            "TableFunctionExpansion output width does not match its input and arguments"
-        );
-    }
-    let (left, generated) = output.fields().split_at(left_width);
-    for (output, input) in left.iter().zip(input.fields()) {
-        if output.data_type() != input.data_type()
-            || (input.is_nullable() && !output.is_nullable())
-        {
-            return plan_err!(
-                "TableFunctionExpansion input field {input:?} is incompatible with output field {output:?}"
-            );
-        }
-    }
-    if preserve_empty && generated.iter().any(|field| !field.is_nullable()) {
-        return plan_err!("TableFunctionExpansion LEFT output fields must be nullable");
-    }
-    if ordinality && generated.last().unwrap().data_type() != &DataType::Int64 {
-        return plan_err!("TableFunctionExpansion ordinality field must be Int64");
-    }
-    Ok(())
-}
+pub use datafusion_expr::table_function_expansion::validate_schema;
 
 impl TableFunctionExpansionExec {
     pub(super) fn to_proto(

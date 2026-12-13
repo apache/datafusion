@@ -7,19 +7,19 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, Result};
+use datafusion_common::{Column, DataFusionError, Result};
 use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{Aggregate, LogicalPlan, Projection};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{
-    columnize_expr, find_aggregate_exprs, grouping_set_to_exprlist, merge_schema,
+    columnize_expr, find_aggregate_exprs, grouping_set_to_exprlist,
 };
 
 use super::ExprSimplifier;
 use super::utils::is_trivially_simplified;
 use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::linear_aggregates::rewrite_multiple_linear_aggregates;
-use crate::utils::{NamePreserver, merge_into_schema};
+use crate::utils::{NamePreserver, expression_input_schema, map_expressions_with_scope};
 use crate::{OptimizerConfig, OptimizerRule};
 
 /// Optimizer Pass that simplifies [`LogicalPlan`]s by rewriting
@@ -74,41 +74,17 @@ impl SimplifyExpressions {
             return Ok(Transformed::no(plan));
         }
 
-        let schema = if let Some(merge_schema) = merge_into_schema(&plan)? {
-            DFSchemaRef::new(merge_schema)
-        } else if let LogicalPlan::TableScan(scan) = &plan {
-            // When predicates are pushed into a table scan, there is no input
-            // schema to resolve predicates against, so it must be handled specially
-            //
-            // Note that this is not `plan.schema()` which is the *output*
-            // schema, and reflects any pushed down projection. The output schema
-            // will not contain columns that *only* appear in pushed down predicates
-            // (and no where else) in the plan.
-            //
-            // Thus, use the full schema of the inner provider without any
-            // projection applied for simplification
-            Arc::new(DFSchema::try_from_qualified_schema(
-                scan.table_name.clone(),
-                &scan.source.schema(),
-            )?)
-        } else {
-            match plan.inputs().as_slice() {
-                [] => Arc::new(DFSchema::empty()),
-                [input] => Arc::clone(input.schema()),
-                inputs => DFSchemaRef::new(merge_schema(inputs)),
-            }
+        let schema = expression_input_schema(&plan)?;
+        let for_schema = |schema| {
+            ExprSimplifier::new(
+                SimplifyContext::builder()
+                    .with_schema(schema)
+                    .with_config_options(config.options())
+                    .with_query_execution_start_time(config.query_execution_start_time())
+                    .build(),
+            )
         };
-
-        let info = SimplifyContext::builder()
-            .with_schema(schema)
-            .with_config_options(config.options())
-            .with_query_execution_start_time(config.query_execution_start_time())
-            .build();
-
-        // Inputs have already been rewritten (due to bottom-up traversal handled by Optimizer)
-        // Just need to rewrite our own expressions
-
-        let simplifier = ExprSimplifier::new(info);
+        let simplifier = for_schema(schema);
 
         // The left and right expressions in a Join on clause are not
         // commutative, for reasons that are not entirely clear. Thus, do not
@@ -125,26 +101,31 @@ impl SimplifyExpressions {
 
         // Preserve expression names to avoid changing the schema of the plan.
         let name_preserver = NamePreserver::new(&plan);
-        let mut rewrite_expr = |expr: Expr| {
-            if is_trivially_simplified(&expr) {
-                return Ok(Transformed::no(expr));
-            }
-            let name = name_preserver.save(&expr);
-            let expr = simplifier.simplify_with_cycle_count_transformed(expr)?.0;
-            Ok(Transformed::new_transformed(
-                name.restore(expr.data),
-                expr.transformed,
-            ))
-        };
+        map_expressions_with_scope(
+            plan,
+            &simplifier,
+            |output| for_schema(Arc::clone(output)),
+            |expr, simplifier| {
+                let rewrite_expr = |expr: Expr| {
+                    if is_trivially_simplified(&expr) {
+                        return Ok(Transformed::no(expr));
+                    }
+                    let name = name_preserver.save(&expr);
+                    let expr = simplifier.simplify_with_cycle_count_transformed(expr)?.0;
+                    Ok(Transformed::new_transformed(
+                        name.restore(expr.data),
+                        expr.transformed,
+                    ))
+                };
 
-        plan.map_expressions(|expr| {
-            // Preserve the aliasing of grouping sets.
-            if let Expr::GroupingSet(_) = &expr {
-                expr.map_children(&mut rewrite_expr)
-            } else {
-                rewrite_expr(expr)
-            }
-        })?
+                // Preserve the aliasing of grouping sets.
+                if let Expr::GroupingSet(_) = &expr {
+                    expr.map_children(rewrite_expr)
+                } else {
+                    rewrite_expr(expr)
+                }
+            },
+        )?
         .transform_data(rewrite_aggregate_non_aggregate_aggr_expr)
     }
 }

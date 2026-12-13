@@ -807,6 +807,66 @@ async fn roundtrip_table_function_expansion() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_asof_expansion_child() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion::sql::unparser::plan_to_sql;
+    use datafusion_proto::bytes::{
+        logical_plan_from_bytes, logical_plan_to_bytes, physical_plan_from_bytes,
+        physical_plan_to_bytes,
+    };
+
+    let sender = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let receiver = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    let frame = sender
+        .sql(
+            "SELECT a.n, b.v, b.pos
+         FROM (VALUES (1),(3)) a(n) ASOF JOIN (
+             SELECT o.n, s.v, s.pos FROM (VALUES (2),(3)) o(n)
+             CROSS JOIN LATERAL generate_series(1, o.n) WITH ORDINALITY s(v,pos)
+         ) b MATCH_CONDITION (a.n >= b.v) ON a.n = b.n ORDER BY a.n",
+        )
+        .await?;
+    let expected = [
+        "+---+---+-----+",
+        "| n | v | pos |",
+        "+---+---+-----+",
+        "| 1 |   |     |",
+        "| 3 | 3 | 3   |",
+        "+---+---+-----+",
+    ];
+    let logical = frame.clone().into_optimized_plan()?;
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&logical)?, &receiver.task_ctx())?;
+    assert_eq!(logical.schema(), decoded.schema());
+    let sql = plan_to_sql(&decoded)?.to_string();
+    let restored = sender.sql(&sql).await?;
+    assert_eq!(logical.schema().as_arrow(), restored.schema().as_arrow());
+    datafusion::assert_batches_eq!(expected, &restored.collect().await?);
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+
+    let physical = frame.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(Arc::clone(&physical))?;
+    let decoded = physical_plan_from_bytes(&bytes, &receiver.task_ctx())?;
+    assert_eq!(physical.schema(), decoded.schema());
+    datafusion::assert_batches_eq!(
+        expected,
+        &collect(decoded, receiver.task_ctx()).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_table_function_prefix_and_check_wire_fields() -> Result<()> {
     use datafusion::physical_plan::{collect, displayable};
     use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};

@@ -6,14 +6,20 @@ use std::{collections::HashSet, sync::Arc};
 
 use datafusion_common::tree_node::TreeNodeContainer;
 use datafusion_common::{
-    Column, DFSchema, HashMap, Result, TableReference,
+    Column, DFSchema, HashMap, JoinType, NullEquality, Result, TableReference,
+    not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use datafusion_expr::expr::{Alias, UNNEST_COLUMN_PREFIX};
-use datafusion_expr::{Expr, LogicalPlan, Projection, Sort, SortExpr};
+use datafusion_expr::logical_plan::{InvariantLevel, Subquery};
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_expr::{
+    Expr, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Projection, Sort,
+    SortExpr, UserDefinedLogicalNodeCore, lit,
+};
 use sqlparser::ast::Ident;
 
-/// Normalize sort inputs before binding the columns visible to each SELECT.
+/// Restore lateral joins and normalize sorts before binding each SELECT's inputs.
 /// A sort key omitted from the output can remove a projection boundary.
 /// UNION erases qualifiers in both the output and its sort expressions.
 ///
@@ -42,10 +48,24 @@ use sqlparser::ast::Ident;
 /// ```
 ///
 /// Which would result in a SQL error, as `table1.foo` is not a valid reference in the context of the UNION.
-pub(super) fn normalize_sort_inputs(plan: &LogicalPlan) -> Result<LogicalPlan> {
+pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
 
     let transformed_plan = plan.transform_up(|plan| match plan {
+        LogicalPlan::Extension(ref extension) => {
+            let Some(expansion) = extension
+                .node
+                .as_any()
+                .downcast_ref::<TableFunctionExpansion>()
+            else {
+                return Ok(Transformed::no(plan));
+            };
+            expansion.check_invariants(InvariantLevel::Always)?;
+            if TableFunctionExpansion::from_lateral(&plan).is_some() {
+                return Ok(Transformed::no(plan));
+            }
+            Ok(Transformed::yes(restore_lateral_join(expansion)?))
+        }
         LogicalPlan::Projection(ref p) => {
             Ok(match rewrite_plan_for_sort_on_non_projected_fields(p) {
                 Some(rewritten) => Transformed::yes(rewritten),
@@ -74,6 +94,80 @@ pub(super) fn normalize_sort_inputs(plan: &LogicalPlan) -> Result<LogicalPlan> {
         _ => Ok(Transformed::no(plan)),
     });
     transformed_plan.data()
+}
+
+// Lowering moved the left input into the expansion. Recover the join before
+// binding so nested joins, derived inputs and ON all see the same SQL scopes.
+fn restore_lateral_join(expansion: &TableFunctionExpansion) -> Result<LogicalPlan> {
+    let input = expansion.inputs()[0];
+    let schema = expansion.schema();
+    let generated = expansion
+        .predicate_schema()?
+        .iter()
+        .skip(input.schema().fields().len())
+        .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+        .collect();
+    let generated = DFSchema::new_with_metadata(generated, schema.metadata().clone())?;
+    let owner = generated.qualified_field(0).0;
+    if generated.iter().any(|(qualifier, _)| qualifier != owner) {
+        return not_impl_err!(
+            "A lateral table function must have a single output relation"
+        );
+    }
+    let owner = owner.cloned();
+    let args = expansion
+        .args()
+        .iter()
+        .cloned()
+        .map(|arg| {
+            arg.transform_up(|expr| {
+                let Expr::Column(column) = expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let (q, field) = input.schema().qualified_field_from_column(&column)?;
+                Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    Column::new(q.cloned(), field.name()),
+                )))
+            })
+            .data()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let right = expansion.with_input(
+        Arc::new(LogicalPlanBuilder::empty(true).build()?),
+        args,
+        None,
+        false,
+        Arc::new(generated),
+    );
+    let right = LogicalPlan::Subquery(Subquery {
+        outer_ref_columns: right.all_out_ref_exprs(),
+        subquery: Arc::new(right),
+        spans: Default::default(),
+    });
+    let right = if let Some(owner) = owner {
+        LogicalPlanBuilder::from(right).alias(owner)?.build()?
+    } else {
+        right
+    };
+    let mut filter = expansion.filter().cloned();
+    let kind = if expansion.preserve_empty() {
+        filter.get_or_insert_with(|| lit(true));
+        JoinType::Left
+    } else {
+        JoinType::Inner
+    };
+    let join = Join::try_new(
+        Arc::new(input.clone()),
+        Arc::new(right),
+        vec![],
+        filter,
+        kind,
+        JoinConstraint::On,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    Ok(LogicalPlan::Join(join))
 }
 
 /// Rewrite sort expressions that have a UNION plan as their input to remove the table reference.
@@ -138,10 +232,9 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
                     .map(|(_, f)| datafusion_expr::col(f.name()).alias(f.name()))
                     .collect::<Vec<_>>();
 
-                let input =
-                    datafusion_expr::LogicalPlanBuilder::from(Arc::clone(&filter.input))
-                        .project(project_exprs)?
-                        .build()?;
+                let input = LogicalPlanBuilder::from(Arc::clone(&filter.input))
+                    .project(project_exprs)?
+                    .build()?;
 
                 let subquery_alias =
                     datafusion_expr::SubqueryAlias::try_new(Arc::new(input), qualifier)?;

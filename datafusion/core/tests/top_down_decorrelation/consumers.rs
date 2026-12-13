@@ -1042,6 +1042,44 @@ async fn coalesce_aliases_share_the_same_demand_contract() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn reconstructed_expansion_reads_each_argument_once() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    for active in [true, false] {
+        let query = format!(
+            "SELECT s.v FROM (SELECT n FROM (VALUES (2), (2)) t(n) WHERE {active}) o
+             CROSS JOIN LATERAL generate_series(ticket(), o.n) s(v) ORDER BY s.v"
+        );
+        let plan = ctx.state().create_logical_plan(&query).await?;
+        let optimized = ctx.state().optimize(&plan)?;
+        for sql in [
+            query,
+            plan_to_sql(&plan)?.to_string(),
+            plan_to_sql(&optimized)?.to_string(),
+        ] {
+            calls.store(0, Ordering::Relaxed);
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            if active {
+                assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+                datafusion::assert_batches_eq!(
+                    [
+                        "+---+", "| v |", "+---+", "| 1 |", "| 2 |", "| 2 |", "+---+"
+                    ],
+                    &batches
+                );
+            } else {
+                assert_eq!(calls.load(Ordering::Relaxed), 0, "{sql}");
+                assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
     use datafusion::logical_expr::{LogicalPlanBuilder, lit, when};
     use datafusion::sql::unparser::plan_to_sql;

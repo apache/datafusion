@@ -263,6 +263,21 @@ impl Unparser<'_> {
                 })
             }
             Expr::Cast(Cast { expr, field }) => Ok(self.cast_to_sql(expr, field)?),
+            // In a plan a folded list must still supply the element type
+            // of a later UNNEST, even when the list is empty or NULL.
+            Expr::Literal(value, _)
+                if self.names.is_some()
+                    && value.data_type().is_list()
+                    && !matches!(
+                        self.dialect.array_type_style(),
+                        ArrayTypeStyle::Unsupported
+                    ) =>
+            {
+                self.typed_literal_to_sql(
+                    value,
+                    &value.data_type().into_nullable_field_ref(),
+                )
+            }
             Expr::Literal(value, _) => Ok(self.scalar_to_sql(value)?),
             Expr::Alias(Alias { expr, .. }) => self.expr_to_sql_inner(expr),
             Expr::WindowFunction(window_fun) => {
@@ -1315,17 +1330,17 @@ impl Unparser<'_> {
         } else {
             ScalarValue::new_default(field.data_type())?
         };
-        self.typed_literal_to_sql(value, field)
+        self.typed_literal_to_sql(&value, field)
     }
 
     fn typed_literal_to_sql(
         &self,
-        value: ScalarValue,
+        value: &ScalarValue,
         field: &FieldRef,
     ) -> Result<ast::Expr> {
         let ty = field.data_type();
         if ty == &DataType::Null || matches!(value, ScalarValue::Struct(_)) {
-            return self.scalar_to_sql(&value);
+            return self.scalar_to_sql(value);
         }
         // SQL type names can erase timestamp units, view types and the
         // nullability of nested fields. Keep those in the Arrow type.
@@ -1339,17 +1354,20 @@ impl Unparser<'_> {
                     | DataType::Decimal128(_, 0..)
             )
         {
-            return self.function_to_sql_internal(
+            let args = [
+                self.scalar_to_sql(value)?,
+                ast::Expr::value(SingleQuotedString(ty.to_string())),
+            ];
+            return Ok(Self::function_call(
                 "arrow_cast",
-                &[
-                    Expr::Literal(value, None),
-                    Expr::Literal(ScalarValue::Utf8(Some(ty.to_string())), None),
-                ],
-            );
+                args.into_iter()
+                    .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
+                    .collect(),
+            ));
         }
         Ok(ast::Expr::Cast {
             kind: ast::CastKind::Cast,
-            expr: Box::new(self.scalar_to_sql(&value)?),
+            expr: Box::new(self.scalar_to_sql(value)?),
             data_type: self.arrow_dtype_to_ast_dtype(field)?,
             format: None,
         })
@@ -1539,11 +1557,14 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
-            ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::ListView(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::LargeListView(a) => self.scalar_value_list_to_sql(a.values()),
+            _ if v.is_null() && v.data_type().is_list() => {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
+            ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::List(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::ListView(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::LargeListView(a) => self.scalar_value_list_to_sql(&a.value(0)),
             ScalarValue::Date32(Some(_)) => {
                 let date = v
                     .to_array()?
@@ -1674,7 +1695,7 @@ impl Unparser<'_> {
                 // a missing row.
                 if v.is_null() {
                     return self.typed_literal_to_sql(
-                        ScalarValue::Null,
+                        &ScalarValue::Null,
                         &v.data_type().into_nullable_field_ref(),
                     );
                 }
@@ -1685,7 +1706,7 @@ impl Unparser<'_> {
                     }
                     let name = ast::Expr::value(SingleQuotedString(field.name().clone()));
                     let value = ScalarValue::try_from_array(column, 0)?;
-                    let value = self.typed_literal_to_sql(value, field)?;
+                    let value = self.typed_literal_to_sql(&value, field)?;
                     for expr in [name, value] {
                         args.push(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(
                             expr,

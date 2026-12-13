@@ -6,7 +6,7 @@
 //! `> ALL`) into boolean expressions built from `EXISTS` subqueries
 //! that capture SQL three-valued logic.
 
-use crate::utils::{NamePreserver, merge_into_schema};
+use crate::utils::{NamePreserver, expression_input_schema, map_expressions_with_scope};
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
@@ -17,8 +17,6 @@ use datafusion_expr::logical_plan::Subquery;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
 use datafusion_expr::{Expr, LogicalPlan, lit};
 use std::sync::Arc;
-
-use datafusion_expr::utils::merge_schema;
 
 /// Rewrite `SetComparison` expressions to scalar subqueries that return the
 /// correct boolean value (including SQL NULL semantics). After this rule
@@ -34,10 +32,7 @@ impl RewriteSetComparison {
     }
 
     fn rewrite_plan(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let mut schema = merge_schema(&plan.inputs());
-        if let Some(merge_schema) = merge_into_schema(&plan)? {
-            schema = merge_schema;
-        }
+        let schema = expression_input_schema(&plan)?;
         // This rule replaces `x > ALL (…)` with a `CASE WHEN EXISTS …`, whose display
         // name is not the name of the field it produces. Rewriting an expression
         // without preserving its name therefore changes the output schema, and the
@@ -47,9 +42,9 @@ impl RewriteSetComparison {
         // doing it here also stops this rule leaving mismatched names in `Aggregate`
         // and `Window` nodes, which a projection-only fix could not reach.
         let name_preserver = NamePreserver::new(&plan);
-        plan.map_expressions(|expr| {
+        map_expressions_with_scope(plan, &schema, Arc::clone, |expr, schema| {
             let original_name = name_preserver.save(&expr);
-            expr.transform_up(|expr| rewrite_set_comparison(expr, &schema))
+            expr.transform_up(|expr| rewrite_set_comparison(expr, schema))
                 .map(|t| t.update_data(|expr| original_name.restore(expr)))
         })
     }

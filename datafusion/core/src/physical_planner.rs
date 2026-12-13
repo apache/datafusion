@@ -2065,7 +2065,7 @@ impl DefaultPhysicalPlanner {
                         .map(|expr| {
                             create_physical_expr(
                                 expr,
-                                node.schema(),
+                                expansion.predicate_schema()?.as_ref(),
                                 execution_props,
                                 planning_ctx,
                             )

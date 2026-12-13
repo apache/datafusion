@@ -6,11 +6,15 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, Metadata};
-use datafusion_common::{DFSchema, DFSchemaRef, Result, TableReference, internal_err};
+use arrow::datatypes::{DataType, Field, FieldRef, Metadata, Schema};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, Result, TableReference, internal_err, plan_err,
+};
 
-use crate::logical_plan::{Extension, UserDefinedLogicalNodeCore};
-use crate::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion_common::tree_node::{Transformed, TreeNodeContainer};
+
+use crate::logical_plan::{Extension, InvariantLevel, UserDefinedLogicalNodeCore};
+use crate::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 
 /// Functions with a built-in expansion contract and a known output schema.
 ///
@@ -27,6 +31,61 @@ pub enum TableFunctionKind {
     Range,
     /// SQL list expansion.
     Unnest,
+}
+
+/// Validate the schema positions used by logical and physical expansion.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn validate_schema(
+    kind: TableFunctionKind,
+    ordinality: bool,
+    preserve_empty: bool,
+    arguments: usize,
+    input: &Schema,
+    output: &Schema,
+) -> Result<()> {
+    let output_columns = match kind {
+        TableFunctionKind::Unnest if arguments > 0 => arguments,
+        TableFunctionKind::Range | TableFunctionKind::GenerateSeries
+            if (1..=3).contains(&arguments) =>
+        {
+            1
+        }
+        _ => {
+            return plan_err!(
+                "Invalid TableFunctionExpansion argument count {arguments}"
+            );
+        }
+    };
+
+    let left_width = input.fields().len();
+    if output.fields().len() != left_width + output_columns + usize::from(ordinality) {
+        return plan_err!(
+            "TableFunctionExpansion output width does not match its input and arguments"
+        );
+    }
+    let (left, generated) = output.fields().split_at(left_width);
+    for (output, input) in left.iter().zip(input.fields()) {
+        if output.data_type() != input.data_type()
+            || (input.is_nullable() && !output.is_nullable())
+        {
+            return plan_err!(
+                "TableFunctionExpansion input field {input:?} is incompatible with output field {output:?}"
+            );
+        }
+    }
+    if preserve_empty && generated.iter().any(|field| !field.is_nullable()) {
+        return plan_err!("TableFunctionExpansion LEFT output fields must be nullable");
+    }
+    if ordinality && generated.last().unwrap().data_type() != &DataType::Int64 {
+        return plan_err!("TableFunctionExpansion ordinality field must be Int64");
+    }
+    Ok(())
 }
 
 /// Expand native table-function arguments for each row of the input.
@@ -74,6 +133,41 @@ impl TableFunctionExpansion {
         .into_plan())
     }
 
+    /// A lateral factor can rename its outputs, but a projection that
+    /// reorders, drops or computes a field needs its own query.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn from_lateral(mut relation: &LogicalPlan) -> Option<&Self> {
+        while let LogicalPlan::Projection(projection) = relation {
+            let schema = projection.input.schema();
+            if projection.expr.len() != schema.fields().len()
+                || !projection.expr.iter().zip(schema.iter()).all(|(mut expr, field)| {
+                    while let Expr::Alias(alias) = expr {
+                        expr = &alias.expr;
+                    }
+                    matches!(expr, Expr::Column(column) if *column == Column::from(field))
+                })
+            {
+                return None;
+            }
+            relation = &projection.input;
+        }
+        let LogicalPlan::Extension(extension) = relation else {
+            return None;
+        };
+        let expansion = extension.node.as_any().downcast_ref::<Self>()?;
+        (matches!(expansion.input.as_ref(), LogicalPlan::EmptyRelation(empty)
+            if empty.produce_one_row && empty.schema.fields().is_empty())
+            && !expansion.preserve_empty
+            && expansion.filter.is_none())
+        .then_some(expansion)
+    }
+
     /// Attach the lateral left input after resolving the original captures.
     pub fn with_input(
         &self,
@@ -94,6 +188,79 @@ impl TableFunctionExpansion {
         .into_plan()
     }
 
+    /// The predicate runs after expansion and before a LEFT join supplies
+    /// missing rows. Only UNNEST can generate a null value at that point.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn predicate_schema(&self) -> Result<DFSchemaRef> {
+        if !self.preserve_empty {
+            return Ok(Arc::clone(&self.schema));
+        }
+        let input_width = self.input.schema().fields().len();
+        let values_end = input_width + self.args.len();
+        let fields =
+            self.input
+                .schema()
+                .iter()
+                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+                .chain(self.schema.iter().enumerate().skip(input_width).map(
+                    |(i, (q, f))| {
+                        let nullable =
+                            self.kind == TableFunctionKind::Unnest && i < values_end;
+                        (
+                            q.cloned(),
+                            Arc::new(f.as_ref().clone().with_nullable(nullable)),
+                        )
+                    },
+                ))
+                .collect();
+        Ok(Arc::new(DFSchema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        )?))
+    }
+
+    /// Rewrite each argument in the input scope and ON in the predicate scope.
+    /// Keep the distinction here, independent of the order in `expressions()`.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn map_expressions_with_scope<T>(
+        &self,
+        input: &T,
+        predicate_scope: impl FnOnce(&DFSchemaRef) -> T,
+        mut rewrite: impl FnMut(Expr, &T) -> Result<Transformed<Expr>>,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let mut node = self.clone();
+        let args =
+            std::mem::take(&mut node.args).map_elements(|expr| rewrite(expr, input))?;
+        let node = args
+            .update_data(|args| {
+                node.args = args;
+                node
+            })
+            .transform_sibling(|mut node| {
+                let Some(filter) = node.filter.take() else {
+                    return Ok(Transformed::no(node));
+                };
+                let scope = predicate_scope(&node.predicate_schema()?);
+                Ok(rewrite(filter, &scope)?.update_data(|filter| {
+                    node.filter = Some(filter);
+                    node
+                }))
+            })?;
+        Ok(node.update_data(Self::into_plan))
+    }
+
     /// Reconstruct an expansion whose input and arguments already share a scope.
     ///
     /// # Public Only for Internal Use:
@@ -109,19 +276,8 @@ impl TableFunctionExpansion {
         filter: Option<Expr>,
         schema: DFSchemaRef,
     ) -> Result<LogicalPlan> {
-        use crate::ExprSchemable;
-        for arg in &args {
-            arg.get_type(input.schema())?;
-        }
-        if let Some(predicate) = &filter
-            && predicate.get_type(&schema)? != DataType::Boolean
-        {
-            return datafusion_common::plan_err!(
-                "TableFunctionExpansion filter must be Boolean"
-            );
-        }
         let (ordinality, preserve_empty) = options;
-        Ok(Self {
+        let expansion = Self {
             kind,
             input,
             args,
@@ -129,8 +285,10 @@ impl TableFunctionExpansion {
             filter,
             preserve_empty,
             schema,
-        }
-        .into_plan())
+        };
+        expansion.check_invariants(InvariantLevel::Always)?;
+        expansion.check_invariants(InvariantLevel::Executable)?;
+        Ok(expansion.into_plan())
     }
 
     fn into_plan(self) -> LogicalPlan {
@@ -197,6 +355,47 @@ impl UserDefinedLogicalNodeCore for TableFunctionExpansion {
     fn schema(&self) -> &DFSchemaRef {
         &self.schema
     }
+    fn check_invariants(&self, check: InvariantLevel) -> Result<()> {
+        if check == InvariantLevel::Always {
+            validate_schema(
+                self.kind,
+                self.ordinality,
+                self.preserve_empty,
+                self.args.len(),
+                self.input.schema().as_arrow(),
+                self.schema.as_arrow(),
+            )?;
+            // The physical reader addresses slots. Logical expressions also
+            // resolve qualified names, including when two slots share a type.
+            for ((owner, field), (q, output)) in
+                self.input.schema().iter().zip(self.schema.iter())
+            {
+                if owner != q || field.name() != output.name() {
+                    return plan_err!(
+                        "TableFunctionExpansion must retain the input fields in order"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let check_type = |expr: &Expr, schema: &DFSchemaRef| {
+            // A predicate like IS NULL has a known return type even when
+            // the column it tests is out of scope.
+            for column in expr.column_refs() {
+                schema.index_of_column(column)?;
+            }
+            expr.get_type(schema)
+        };
+        for arg in &self.args {
+            check_type(arg, self.input.schema())?;
+        }
+        if let Some(predicate) = &self.filter
+            && check_type(predicate, &self.predicate_schema()?)? != DataType::Boolean
+        {
+            return plan_err!("TableFunctionExpansion filter must be Boolean");
+        }
+        Ok(())
+    }
     fn expressions(&self) -> Vec<Expr> {
         self.args.iter().chain(&self.filter).cloned().collect()
     }
@@ -221,11 +420,13 @@ impl UserDefinedLogicalNodeCore for TableFunctionExpansion {
             );
         }
         let filter = self.filter.as_ref().map(|_| exprs.pop().unwrap());
-        Ok(Self {
+        let rebuilt = Self {
             input: Arc::new(inputs.remove(0)),
             args: exprs,
             filter,
             ..self.clone()
-        })
+        };
+        rebuilt.check_invariants(InvariantLevel::Always)?;
+        Ok(rebuilt)
     }
 }

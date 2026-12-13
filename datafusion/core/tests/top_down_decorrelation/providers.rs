@@ -90,7 +90,7 @@ async fn unnest_per_row() -> DFResult<()> {
 #[tokio::test]
 async fn skipped_series_instance() -> DFResult<()> {
     let ctx = enabled()?;
-    let batches = ctx
+    let frame = ctx
         .sql(
             "SELECT o.id, CASE WHEN o.requested THEN (
             SELECT count(*) FROM generate_series(0, o.stop, o.stride)
@@ -98,21 +98,23 @@ async fn skipped_series_instance() -> DFResult<()> {
         FROM (VALUES (1, true, 2, 1), (2, false, 2, 0), (3, true, 2, -1))
           o(id, requested, stop, stride) ORDER BY o.id",
         )
-        .await?
-        .collect()
         .await?;
-    datafusion::assert_batches_eq!(
-        [
-            "+----+---+",
-            "| id | n |",
-            "+----+---+",
-            "| 1  | 3 |",
-            "| 2  |   |",
-            "| 3  | 0 |",
-            "+----+---+",
-        ],
-        &batches
-    );
+    let sql = datafusion::sql::unparser::plan_to_sql(frame.logical_plan())?.to_string();
+    for query in [frame, ctx.sql(&sql).await?] {
+        let batches = query.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+----+---+",
+                "| id | n |",
+                "+----+---+",
+                "| 1  | 3 |",
+                "| 2  |   |",
+                "| 3  | 0 |",
+                "+----+---+",
+            ],
+            &batches
+        );
+    }
     Ok(())
 }
 
@@ -130,10 +132,20 @@ async fn enormous_series_only_opens_demanded_instances() -> DFResult<()> {
             .to_string()
             .contains("TableFunctionExpansionExec: GenerateSeries")
     );
-    let batches = tokio::time::timeout(Duration::from_secs(5), frame.collect())
-        .await
-        .expect("the caller only requests a prefix")?;
-    assert_eq!(first_column(&batches)?, [1, 2]);
+    let optimized = ctx.state().optimize(frame.logical_plan())?;
+    let unparse = datafusion::sql::unparser::plan_to_sql;
+    let original_sql = unparse(frame.logical_plan())?.to_string();
+    let optimized_sql = unparse(&optimized)?.to_string();
+    for query in [
+        frame,
+        ctx.sql(&original_sql).await?,
+        ctx.sql(&optimized_sql).await?,
+    ] {
+        let batches = tokio::time::timeout(Duration::from_secs(5), query.collect())
+            .await
+            .expect("the caller only requests a prefix")?;
+        assert_eq!(first_column(&batches)?, [1, 2]);
+    }
     Ok(())
 }
 

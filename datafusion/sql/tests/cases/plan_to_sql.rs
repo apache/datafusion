@@ -5141,6 +5141,61 @@ fn materialized_cte_reads_by_position_and_identity() -> Result<()> {
 }
 
 #[test]
+fn lateral_function_by_position() -> Result<()> {
+    use datafusion_expr::table_function_expansion::{
+        TableFunctionExpansion, TableFunctionKind,
+    };
+
+    let schema = Schema::new(vec![
+        Field::new("start_at", DataType::Int64, false),
+        Field::new("stop_at", DataType::Int64, false),
+    ]);
+    let input = Arc::new(table_scan(Some("o"), &schema, None)?.build()?);
+    let mut fields = input
+        .schema()
+        .iter()
+        .map(|(q, field)| (q.cloned(), Arc::clone(field)))
+        .collect::<Vec<_>>();
+    for name in ["mark", "pos"] {
+        fields.push((
+            Some(TableReference::bare("g")),
+            Arc::new(Field::new(name, DataType::Int64, true)),
+        ));
+    }
+    let plan = |fields| {
+        TableFunctionExpansion::try_from_encoded(
+            TableFunctionKind::Range,
+            Arc::clone(&input),
+            vec![col("o.stop_at"), col("o.start_at"), lit(-1_i64)],
+            (true, true),
+            Some(col("g.pos").gt(col("o.start_at"))),
+            Arc::new(DFSchema::new_with_metadata(
+                fields,
+                schema.metadata().clone(),
+            )?),
+        )
+    };
+    let expansion = plan(fields.clone())?;
+    assert_snapshot!(plan_to_sql(&expansion)?, @"SELECT o.start_at, o.stop_at, g.mark, g.pos FROM o LEFT OUTER JOIN LATERAL range(o.stop_at, o.start_at, -1) WITH ORDINALITY AS g (mark, pos) ON (g.pos > o.start_at)");
+    let err = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&expansion)
+        .unwrap_err();
+    assert_contains!(err.to_string(), "lateral table functions");
+    let reordered = table_scan(Some("o"), &schema, Some(vec![1, 0]))?.build()?;
+    let err = expansion
+        .with_new_exprs(expansion.expressions(), vec![reordered])
+        .unwrap_err();
+    assert_contains!(err.to_string(), "input fields in order");
+    fields.swap(0, 1);
+    let err = plan(fields.clone()).unwrap_err();
+    assert_contains!(err.to_string(), "input fields in order");
+    fields.remove(2);
+    let err = plan(fields).unwrap_err();
+    assert_contains!(err.to_string(), "output width");
+    Ok(())
+}
+
+#[test]
 fn recursive_work_table_by_position() -> Result<()> {
     use datafusion_expr::TableSource;
 

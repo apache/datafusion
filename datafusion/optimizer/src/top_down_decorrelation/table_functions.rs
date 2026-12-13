@@ -83,26 +83,7 @@ fn lower_lateral_join(join: &Join) -> Result<Option<LogicalPlan>> {
     let Some(lateral) = lateral_subquery(&join.right) else {
         return Ok(None);
     };
-    let mut relation = lateral.subquery.as_ref();
-    while let LogicalPlan::Projection(projection) = relation {
-        let schema = projection.input.schema();
-        if projection.expr.len() != schema.fields().len()
-            || !projection.expr.iter().enumerate().all(|(slot, arg)| {
-                frontier::unalias(arg) == &frontier::column_at(schema, slot)
-            })
-        {
-            return Ok(None);
-        }
-        relation = &projection.input;
-    }
-    let LogicalPlan::Extension(extension) = relation else {
-        return Ok(None);
-    };
-    let Some(expansion) = extension
-        .node
-        .as_any()
-        .downcast_ref::<TableFunctionExpansion>()
-    else {
+    let Some(expansion) = TableFunctionExpansion::from_lateral(&lateral.subquery) else {
         return Ok(None);
     };
     if !matches!(join.join_type, JoinType::Inner | JoinType::Left)

@@ -878,16 +878,16 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 before applying the `ON` predicate. A `NULL` series argument produces no rows,
 so row `3` gets one padded row with `NULL` in both right columns.
 
-Relational `UNNEST` keeps each list element, including duplicates and
-`NULL` elements. A `NULL` list or an empty list produces no rows. Here row
-`1` has three numbered elements and the other rows receive one padded row
-each, with `NULL` ordinality.
+Relational `UNNEST` keeps duplicates and `NULL` elements. In the next query,
+row `1` contains a list with one `NULL` element. It gets ordinal `1`. The
+empty list and the `NULL` list produce no elements, so the left join supplies
+a row with a `NULL` ordinal for each. A cross join would omit both rows.
 
 ```sql
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
 
 SELECT o.id, u.value, u.ordinal
-FROM (VALUES (1, ARRAY[5, NULL, 5]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
+FROM (VALUES (1, ARRAY[NULL::INT]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
   AS o(id, items)
 LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY AS u(value, ordinal) ON TRUE
 ORDER BY o.id, u.ordinal;
@@ -904,10 +904,17 @@ also records ordinality, the `ON` predicate, `LEFT` padding, and any output
 projection or limit on the expansion. A reader needs support for the
 table-function expansion node.
 
-Raw plans with unresolved outer bindings in function arguments, Substrait plans
-with row-dependent expansion, and SQL unparsing of those expansion nodes return
-unsupported diagnostics. Native serialization also rejects an internally lowered
-dependent scalar when its guarded evaluation cannot be restored by the reader.
+The SQL unparser can reconstruct lateral `generate_series`, `range`, and
+`UNNEST` calls from the original and optimized plans. The default and PostgreSQL
+dialects support this syntax. To run the SQL in DataFusion, enable top-down
+decorrelation and register the same functions. Function arguments can reference
+the left input. The `ON` predicate can also reference generated values and
+ordinals, including when the final projection omits them.
+
+Native serialization rejects unresolved outer bindings in function arguments.
+Substrait cannot represent row-dependent expansion. Native serialization and
+SQL unparsing also reject an optimized dependent scalar when they cannot restore
+the condition that controls whether the function runs.
 
 #### Limitations
 

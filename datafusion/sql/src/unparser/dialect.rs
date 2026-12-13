@@ -54,6 +54,12 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Can lateral calls to `generate_series`, `range` and `UNNEST` use
+    /// positional column aliases and `WITH ORDINALITY`?
+    fn supports_lateral_table_functions(&self) -> bool {
+        false
+    }
+
     /// Whether the target supports DataFusion's `arrow_cast` and `named_struct`
     /// for literals whose Arrow type has no exact SQL spelling.
     fn supports_datafusion_literals(&self) -> bool {
@@ -425,6 +431,10 @@ impl Dialect for DefaultDialect {
         true
     }
 
+    fn supports_lateral_table_functions(&self) -> bool {
+        true
+    }
+
     fn is_reserved_column_name(&self, name: &str) -> bool {
         crate::statement::reserved_column_name(name)
     }
@@ -459,6 +469,10 @@ pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
     fn supports_recursive_cte(&self) -> bool {
+        true
+    }
+
+    fn supports_lateral_table_functions(&self) -> bool {
         true
     }
 

@@ -1703,6 +1703,195 @@ async fn join_roundtrips(
 }
 
 #[tokio::test]
+async fn roundtrip_lateral_series() -> Result<()> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
+    let ctx = join_context().await?;
+    for (function, inclusive) in [("generate_series", true), ("range", false)] {
+        for (owner, fields, args) in [
+            ("o", "lo, hi, step", "o.lo, o.hi, o.step"),
+            (
+                "__input_1",
+                "hi, lo, step",
+                "__input_1.hi, __input_1.lo, __input_1.step",
+            ),
+        ] {
+            for (join, condition) in [
+                ("CROSS JOIN", ""),
+                ("LEFT JOIN", "ON g.pos > 1 AND g.mark <> 4"),
+            ] {
+                let sql = format!(
+                    "SELECT g.pos, {owner}.mark, g.mark
+                     FROM (VALUES (12, 6, 0, -2), (12, 6, 0, -2), (21, 0, 4, 2),
+                                  (25, 5, 5, 1), (30, 4, 6, -2), (40, NULL, 8, 1))
+                          AS {owner}(mark, {fields})
+                     {join} LATERAL {function}({args}) WITH ORDINALITY g(mark, pos) {condition}"
+                );
+                let mut expected = vec![];
+                for (mark, series) in [
+                    (12, vec![6, 4, 2, 0]),
+                    (12, vec![6, 4, 2, 0]),
+                    (21, vec![0, 2, 4]),
+                    (25, vec![5]),
+                    (30, vec![]),
+                    (40, vec![]),
+                ] {
+                    let width = series.len().saturating_sub(usize::from(!inclusive));
+                    let before = expected.len();
+                    for (i, v) in series.into_iter().take(width).enumerate() {
+                        if condition.is_empty() || (i > 0 && v != 4) {
+                            expected.push((Some(i as i64 + 1), mark, Some(v)));
+                        }
+                    }
+                    if before == expected.len() && !condition.is_empty() {
+                        expected.push((None, mark, None));
+                    }
+                }
+                expected.sort_unstable();
+                for (mode, frame) in
+                    join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?
+                {
+                    let mut actual = vec![];
+                    for batch in frame.collect().await? {
+                        let [pos, outer, value] = [0, 1, 2]
+                            .map(|i| batch.column(i).as_primitive::<Int64Type>());
+                        actual.extend(
+                            itertools::izip!(pos, outer, value)
+                                .map(|(p, m, v)| (p, m.unwrap(), v)),
+                        );
+                    }
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "{mode}: {sql}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_lists() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT u.pos, o.id, u.b, u.a
+               FROM (VALUES (1, ARRAY[NULL::BIGINT], ARRAY[9]),
+                            (2, ARRAY[]::BIGINT[], NULL::BIGINT[]),
+                            (3, ARRAY[8, NULL, 8], ARRAY[7]),
+                            (4, NULL::BIGINT[], ARRAY[]::BIGINT[])) o(id, a, b)
+               LEFT JOIN LATERAL UNNEST(o.a, o.b) WITH ORDINALITY u(a, b, pos)
+                 ON u.pos <> o.id OR u.b IS NOT NULL
+               ORDER BY o.id, u.pos";
+    assert_join_roundtrip_in(
+        &ctx,
+        sql,
+        &[
+            "+-----+----+---+---+",
+            "| pos | id | b | a |",
+            "+-----+----+---+---+",
+            "| 1   | 1  | 9 |   |",
+            "|     | 2  |   |   |",
+            "| 1   | 3  | 7 | 8 |",
+            "| 2   | 3  |   |   |",
+            "|     | 4  |   |   |",
+            "+-----+----+---+---+",
+        ],
+    )
+    .await?;
+    assert_join_roundtrip_in(&ctx, &format!("{sql} LIMIT 0"), &["++", "++"]).await
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_list_validity() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.id, o.items IS NULL AS absent, u.v, u.pos
+         FROM (VALUES (1, ARRAY[NULL::INT]), (2, ARRAY[]::INT[]), (3, NULL::INT[])) o(id, items)
+         LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY u(v, pos) ON true
+         ORDER BY o.id",
+        &[
+            "+----+--------+---+-----+",
+            "| id | absent | v | pos |",
+            "+----+--------+---+-----+",
+            "| 1  | false  |   | 1   |",
+            "| 2  | false  |   |     |",
+            "| 3  | true   |   |     |",
+            "+----+--------+---+-----+",
+        ],
+    ).await
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_predicate_before_padding() -> Result<()> {
+    let ctx = join_context().await?;
+    for (predicate, ordinal) in [("u.v IS NULL", "1"), ("u.pos IS NULL", " ")] {
+        let sql = format!(
+            "SELECT o.id, u.pos, u.v FROM (VALUES (1, ARRAY[NULL::BIGINT,7]), (2, ARRAY[4])) o(id,a)
+             LEFT JOIN LATERAL UNNEST(o.a) WITH ORDINALITY u(v,pos) ON {predicate}
+             ORDER BY o.id"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &[
+                "+----+-----+---+",
+                "| id | pos | v |",
+                "+----+-----+---+",
+                &format!("| 1  | {ordinal}   |   |"),
+                "| 2  |     |   |",
+                "+----+-----+---+",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_mark() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.id, g.mark, o.id IN (
+             SELECT t.id FROM (VALUES(1),(NULL)) t(id) WHERE t.id <= o.id OR t.id IS NULL
+         ) AS included
+         FROM (VALUES (1,2),(2,3)) o(id,n) CROSS JOIN LATERAL range(o.n) g(mark)
+         ORDER BY o.id, g.mark",
+        &[
+            "+----+------+----------+",
+            "| id | mark | included |",
+            "+----+------+----------+",
+            "| 1  | 0    | true     |",
+            "| 1  | 1    | true     |",
+            "| 2  | 0    |          |",
+            "| 2  | 1    |          |",
+            "| 2  | 2    |          |",
+            "+----+------+----------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_stride_demand() -> Result<()> {
+    let ctx = join_context().await?;
+    for active in [true, false] {
+        let sql = format!(
+            "SELECT g.v FROM (SELECT step FROM (VALUES (0)) t(step) WHERE {active}) o
+             CROSS JOIN LATERAL generate_series(1, 5, o.step) g(v)"
+        );
+        for (mode, frame) in
+            join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?
+        {
+            let result = frame.collect().await;
+            if active {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("Step cannot be zero"), "{mode}: {err}");
+            } else {
+                assert!(result?.iter().all(|batch| batch.num_rows() == 0), "{mode}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_recursive_bindings() -> Result<()> {
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::Int64Type;
