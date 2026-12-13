@@ -562,8 +562,7 @@ ORDER BY id DESC LIMIT 4;
 9 a
 
 # Test 18: the same union under a coalesce, with `repartition_sorts` off.
-# The sort stays above the coalesce, so the inputs are not read back to
-# front: that would buffer a row group each and save nothing.
+# Every input is read back to front, so the coalesce gives way to a merge.
 statement ok
 SET datafusion.optimizer.repartition_sorts = false;
 
@@ -577,11 +576,11 @@ logical_plan
 03)----TableScan: single_file projection=[id, category]
 04)----TableScan: multi_file projection=[id, category]
 physical_plan
-01)SortExec: TopK(fetch=4), expr=[id@0 DESC], preserve_partitioning=[false]
-02)--CoalescePartitionsExec
+01)SortPreservingMergeExec: [id@0 DESC], fetch=4
+02)--BufferExec: capacity=536870912
 03)----UnionExec
-04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], limit=4, output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet]]}, projection=[id, category], limit=4, output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
 
 query IT
 SELECT * FROM (SELECT * FROM single_file UNION ALL SELECT * FROM multi_file)
@@ -592,8 +591,9 @@ ORDER BY id DESC LIMIT 4;
 9 a
 9 a
 
-# Test 19: a single scan over two partitions under a coalesce keeps its
-# forward read for the same reason.
+# Test 19: a single scan over two partitions under a coalesce. Each
+# partition reads its file back to front, so the coalesce gives way to a
+# merge, as in Test 9.
 statement ok
 SET datafusion.execution.target_partitions = 2;
 
@@ -604,9 +604,9 @@ logical_plan
 01)Sort: multi_file_two_partitions.id DESC NULLS FIRST, fetch=4
 02)--TableScan: multi_file_two_partitions projection=[id, category]
 physical_plan
-01)SortExec: TopK(fetch=4), expr=[id@0 DESC], preserve_partitioning=[false]
-02)--CoalescePartitionsExec
-03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+01)SortPreservingMergeExec: [id@0 DESC], fetch=4
+02)--BufferExec: capacity=536870912
+03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/a.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/multi/b.parquet]]}, projection=[id, category], limit=4, output_ordering=[id@0 DESC], file_type=parquet, reverse_row_groups=true, reverse_rows=true
 
 query IT
 SELECT * FROM multi_file_two_partitions ORDER BY id DESC LIMIT 4;
