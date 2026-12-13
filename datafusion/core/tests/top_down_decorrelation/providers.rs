@@ -267,6 +267,92 @@ impl TableFunctionImpl for CustomSeries {
 }
 
 #[tokio::test]
+async fn resolved_function_registration() -> DFResult<()> {
+    let ctx = enabled()?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let batch = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(Int64Array::from(vec![9])) as _,
+    )])?;
+    let function = Arc::new(CustomSeries {
+        calls: Arc::clone(&calls),
+        provider: Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?),
+    });
+    ctx.register_udtf("Range", function.clone());
+    ctx.register_udtf("MyRange", function);
+    for (name, expected) in [
+        ("Range", 9),
+        ("MyRange", 9),
+        (r#""MyRange""#, 9),
+        ("LATERAL \"Range\"", 9),
+        ("LATERAL Range", 1),
+        ("RANGE", 1),
+    ] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (1), (9)) o(k) WHERE EXISTS
+            (SELECT 1 FROM {name}(2) r WHERE r.value = o.k)"
+        );
+        let query = ctx.sql(&sql).await?;
+        let rendered =
+            datafusion::sql::unparser::plan_to_sql(query.logical_plan())?.to_string();
+        for frame in [query, ctx.sql(&rendered).await?] {
+            assert_eq!(
+                first_column(&frame.collect().await?)?,
+                [expected],
+                "{sql} as {rendered}"
+            );
+        }
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            if expected == 9 { 2 } else { 0 }
+        );
+        calls.lock().unwrap().clear();
+    }
+    let quoted = ctx
+        .sql(
+            r#"SELECT o.k FROM (VALUES (1), (9)) o(k)
+        WHERE EXISTS (SELECT 1 FROM LATERAL "Range"(2) WHERE "Range".value = o.k)"#,
+        )
+        .await?;
+    assert_eq!(first_column(&quoted.collect().await?)?, [9]);
+    calls.lock().unwrap().clear();
+    ctx.sql("SET datafusion.sql_parser.enable_ident_normalization = false")
+        .await?;
+    for name in ["Range", "LATERAL Range"] {
+        let batches = ctx
+            .sql(&format!("SELECT * FROM {name}(2)"))
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(first_column(&batches)?, [9]);
+    }
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert!(ctx.sql("SELECT * FROM RANGE(2)").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolved_function_error_is_final() -> DFResult<()> {
+    #[derive(Debug)]
+    struct Refuses;
+    impl TableFunctionImpl for Refuses {
+        fn call_with_args(
+            &self,
+            _: TableFunctionArgs<'_, '_>,
+        ) -> DFResult<Arc<dyn TableProvider>> {
+            datafusion::common::plan_err!("no readings")
+        }
+    }
+    let ctx = enabled()?;
+    ctx.register_udtf("Range", Arc::new(Refuses));
+    let error = ctx.sql("SELECT * FROM Range(1)").await.unwrap_err();
+    assert!(error.to_string().contains("no readings"), "{error}");
+    let native = ctx.sql("SELECT * FROM range(1)").await?.collect().await?;
+    assert_eq!(first_column(&native)?, [0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overridden_native_name_retains_provider_and_dml_contracts() -> DFResult<()> {
     for enabled_flag in ["false", "true"] {
         let mut config = SessionConfig::new().with_target_partitions(1);
@@ -865,6 +951,17 @@ impl TableProvider for Observations {
     }
 }
 
+impl TableFunctionImpl for Observations {
+    fn call_with_args(
+        &self,
+        args: TableFunctionArgs<'_, '_>,
+    ) -> DFResult<Arc<dyn TableProvider>> {
+        assert_eq!(args.exprs(), &[datafusion::logical_expr::lit(42_i64)]);
+        self.calls.lock().unwrap().push("resolve");
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 impl datafusion::physical_plan::streaming::PartitionStream for Observations {
     fn schema(&self) -> &arrow::datatypes::SchemaRef {
         &self.schema
@@ -904,14 +1001,13 @@ fn register_observations(
     ]));
     let calls = Arc::new(Mutex::new(vec![]));
     for (table, bounded) in [("obs", true), ("unknown", false)] {
-        ctx.register_table(
-            table,
-            Arc::new(Observations {
-                schema: Arc::clone(&schema),
-                bounded,
-                calls: Arc::clone(&calls),
-            }),
-        )?;
+        let provider = Arc::new(Observations {
+            schema: Arc::clone(&schema),
+            bounded,
+            calls: Arc::clone(&calls),
+        });
+        ctx.register_udtf(table, provider.clone());
+        ctx.register_table(table, provider)?;
     }
     Ok(calls)
 }
@@ -995,6 +1091,43 @@ async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
         [9, 7]
     );
     assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolved_function_asof_scan() -> DFResult<()> {
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    let sql = "SELECT r.ts FROM (VALUES (10,2), (10,4)) l(ts,hi)
+        ASOF JOIN LATERAL (SELECT i.ts FROM obs(40 + 2) i WHERE i.v < l.hi) r
+        MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
+    for rejected in [
+        sql.replace("obs(", "unknown("),
+        sql.replace("l.hi)", "l.hi LIMIT 1)"),
+    ] {
+        let err = ctx.sql(&rejected).await?.collect().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a bounded, decorrelatable plan"),
+            "{err}"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["resolve"]);
+        calls.lock().unwrap().clear();
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("ts", Arc::new(Int64Array::from(Vec::<i64>::new())) as _),
+        ("hi", Arc::new(Int64Array::from(Vec::<i64>::new())) as _),
+    ])?;
+    ctx.register_batch("idle", batch)?;
+    let empty = sql.replace("(VALUES (10,2), (10,4)) l(ts,hi)", "idle l");
+    assert!(ctx.sql(&empty).await?.collect().await?.is_empty());
+    assert_eq!(*calls.lock().unwrap(), ["resolve", "scan"]);
+    calls.lock().unwrap().clear();
+    assert_eq!(first_column(&ctx.sql(sql).await?.collect().await?)?, [7, 9]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["resolve", "scan", "execute", "read"]
+    );
     Ok(())
 }
 

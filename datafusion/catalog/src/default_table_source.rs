@@ -150,6 +150,10 @@ impl TableSource for TableFunctionSource {
         self.source.supports_skip_pushdown()
     }
 
+    fn supports_single_bounded_scan(&self) -> bool {
+        self.source.supports_single_bounded_scan()
+    }
+
     fn is_bounded_memory_scan(&self) -> bool {
         self.source.is_bounded_memory_scan()
     }

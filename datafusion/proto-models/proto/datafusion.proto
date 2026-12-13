@@ -58,6 +58,8 @@ message LogicalPlanNode {
     // Older readers must reject this plan instead of matching ineligible rows.
     AsOfJoinWithBoundNode as_of_join_with_bound = 41;
     AsOfJoinWithBoundsNode as_of_join_with_bounds = 42;
+    // A reader that drops the call can mistake its qualifier for a table.
+    TableFunctionScanNode table_function_scan = 43;
   }
 }
 
@@ -85,6 +87,13 @@ message TableFunctionExpansionOptions {
   Kind kind = 1;
   optional bool ordinality = 2;
   optional bool preserve_empty = 3;
+}
+
+message TableFunctionScanNode {
+  // The provider is already resolved. Decoding must not call the function.
+  LogicalPlanNode scan = 1;
+  string name = 2;
+  LogicalExprNodeCollection arguments = 3;
 }
 
 message TableFunctionExpansionNode {

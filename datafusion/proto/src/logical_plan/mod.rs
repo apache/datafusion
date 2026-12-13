@@ -72,7 +72,9 @@ use self::to_proto::{serialize_expr, serialize_exprs};
 use crate::logical_plan::to_proto::serialize_range_split_point;
 use crate::logical_plan::to_proto::serialize_sorts;
 use datafusion_catalog::TableProvider;
-use datafusion_catalog::default_table_source::{provider_as_source, source_as_provider};
+use datafusion_catalog::default_table_source::{
+    provider_as_source, source_as_provider, table_function_provider_as_source,
+};
 use datafusion_catalog::view::ViewTable;
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource::ListingTableUrl;
@@ -664,6 +666,46 @@ impl AsLogicalPlan for LogicalPlanNode {
                 "logical_plan::from_proto() Unsupported logical plan '{self:?}'"
             ))
         })?;
+        let (plan, call) = if let LogicalPlanType::TableFunctionScan(call) = plan {
+            let scan = call
+                .scan
+                .as_ref()
+                .and_then(|node| node.logical_plan_type.as_ref());
+            let Some(
+                scan @ (LogicalPlanType::ListingScan(_)
+                | LogicalPlanType::CustomScan(_)
+                | LogicalPlanType::ViewScan(_)
+                | LogicalPlanType::EmptyTableScan(_)),
+            ) = scan
+            else {
+                return plan_err!(
+                    "Expected a provider scan for table function '{}'",
+                    call.name
+                );
+            };
+            (scan, Some(call))
+        } else {
+            (plan, None)
+        };
+        let finish_scan = |mut scan: TableScan| {
+            let Some(call) = call else {
+                return LogicalPlanBuilder::table_scan(scan)?.build();
+            };
+            let arguments = call.arguments.as_ref().ok_or_else(|| {
+                proto_error("Missing arguments for table function scan")
+            })?;
+            let args = from_proto::parse_exprs(
+                &arguments.logical_expr_nodes,
+                ctx,
+                extension_codec,
+            )?;
+            scan.source = table_function_provider_as_source(
+                source_as_provider(&scan.source)?,
+                call.name.clone(),
+                args,
+            );
+            Ok(LogicalPlan::TableScan(scan))
+        };
         match plan {
             LogicalPlanType::Values(values) => {
                 let n_cols = usize_from_wire(values.n_cols, "Values", "n_cols")?;
@@ -869,8 +911,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                 .with_fetch(scan.fetch.map(|f| f as usize))
                 .with_skip(scan.skip.map(|o| o as usize))
                 .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
+            LogicalPlanType::TableFunctionScan(_) => unreachable!("unwrapped above"),
             LogicalPlanType::CustomScan(scan) => {
                 let schema: Schema = convert_required!(scan.schema)?;
                 let schema = Arc::new(schema);
@@ -904,7 +947,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_fetch(scan.fetch.map(|f| f as usize))
                         .with_skip(scan.skip.map(|o| o as usize))
                         .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Sort(sort) => {
                 let input: LogicalPlan =
@@ -1469,7 +1512,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 .with_fetch(scan.fetch.map(|f| f as usize))
                 .with_skip(scan.skip.map(|o| o as usize))
                 .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Prepare(prepare) => {
                 let input: LogicalPlan =
@@ -1670,7 +1713,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_projection(projection)
                         .with_filters(filters)
                         .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Dml(dml_node) => {
                 let table_name =
@@ -1743,7 +1786,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let filters: Vec<protobuf::LogicalExprNode> =
                     serialize_exprs(filters, extension_codec)?;
 
-                if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
+                let scan = if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
                     let format = listing_table.options().format.as_ref();
                     let file_format_type = {
                         let mut maybe_some_type = None;
@@ -1837,7 +1880,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         })
                         .collect::<Result<Vec<_>>>()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::ListingScan(
                             protobuf::ListingTableScanNode {
                                 file_format_type: Some(file_format_type),
@@ -1859,10 +1902,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 skip: skip.map(|o| o as u64),
                             },
                         )),
-                    })
+                    }
                 } else if let Some(view_table) = provider.downcast_ref::<ViewTable>() {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::ViewScan(Box::new(
                             protobuf::ViewTableScanNode {
                                 table_name: Some(protobuf::TableReference::from(
@@ -1884,26 +1927,29 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 skip: skip.map(|o| o as u64),
                             },
                         ))),
-                    })
+                    }
                 } else if let Some(cte_work_table) =
                     provider.downcast_ref::<CteWorkTable>()
                 {
+                    if source.table_function_call().is_some() {
+                        return plan_err!("A recursive work table cannot encode a table function scan");
+                    }
                     let name = cte_work_table.name().to_string();
                     let schema = cte_work_table.schema();
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::CteWorkTableScan(
                             CteWorkTableScanNode {
                                 name,
                                 schema: Some(schema),
                             },
                         )),
-                    })
+                    }
                 } else if provider.downcast_ref::<EmptyTable>().is_some() {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::EmptyTableScan(
                             protobuf::EmptyTableScanNode {
                                 table_name: Some(protobuf::TableReference::from(
@@ -1914,7 +1960,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 filters,
                             },
                         )),
-                    })
+                    }
                 } else {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
                     let mut bytes = vec![];
@@ -1932,11 +1978,24 @@ impl AsLogicalPlan for LogicalPlanNode {
                         fetch: fetch.map(|f| f as u64),
                         skip: skip.map(|o| o as u64),
                     });
-                    let node = LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(scan),
-                    };
-                    Ok(node)
-                }
+                    }
+                };
+                let Some((name, args)) = source.table_function_call() else {
+                    return Ok(scan);
+                };
+                Ok(LogicalPlanNode {
+                    logical_plan_type: Some(LogicalPlanType::TableFunctionScan(Box::new(
+                        protobuf::TableFunctionScanNode {
+                            scan: Some(Box::new(scan)),
+                            name: name.to_owned(),
+                            arguments: Some(protobuf::LogicalExprNodeCollection {
+                                logical_expr_nodes: serialize_exprs(args, extension_codec)?,
+                            }),
+                        },
+                    ))),
+                })
             }
             LogicalPlan::Projection(Projection { expr, input, .. }) => {
                 Ok(LogicalPlanNode {

@@ -105,7 +105,7 @@ use datafusion_proto::logical_plan::file_formats::{
 };
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
 use datafusion_proto::logical_plan::{
-    DefaultLogicalExtensionCodec, LogicalExtensionCodec, from_proto,
+    AsLogicalPlan, DefaultLogicalExtensionCodec, LogicalExtensionCodec, from_proto,
 };
 use datafusion_proto::protobuf;
 
@@ -230,6 +230,143 @@ impl LogicalExtensionCodec for TestTableProviderCodec {
         msg.encode(buf)
             .map_err(|_| internal_datafusion_err!("Error encoding test table"))
     }
+}
+
+#[tokio::test]
+async fn resolved_function_scan() -> Result<()> {
+    use datafusion::catalog::{MemTable, TableFunctionArgs, TableFunctionImpl};
+    use datafusion::sql::unparser::plan_to_sql;
+
+    #[derive(Debug)]
+    struct Keys([Arc<dyn TableProvider>; 2]);
+
+    impl TableFunctionImpl for Keys {
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs<'_, '_>,
+        ) -> Result<Arc<dyn TableProvider>> {
+            match args.exprs() {
+                [Expr::Literal(ScalarValue::Int64(Some(1)), _)] => {
+                    Ok(Arc::clone(&self.0[0]))
+                }
+                [Expr::Literal(ScalarValue::Int64(Some(2)), _)] => {
+                    Ok(Arc::clone(&self.0[1]))
+                }
+                _ => plan_err!("expected key 1 or 2"),
+            }
+        }
+    }
+
+    impl LogicalExtensionCodec for Keys {
+        fn try_decode(
+            &self,
+            _: &[u8],
+            _: &[LogicalPlan],
+            _: &TaskContext,
+        ) -> Result<Extension> {
+            not_impl_err!("unexpected extension")
+        }
+
+        fn try_encode(&self, _: &Extension, _: &mut Vec<u8>) -> Result<()> {
+            not_impl_err!("unexpected extension")
+        }
+
+        fn try_decode_table_provider(
+            &self,
+            buf: &[u8],
+            _: &TableReference,
+            _: SchemaRef,
+            _: &TaskContext,
+        ) -> Result<Arc<dyn TableProvider>> {
+            Ok(Arc::clone(&self.0[usize::from(buf[0])]))
+        }
+
+        fn try_encode_table_provider(
+            &self,
+            _: &TableReference,
+            node: Arc<dyn TableProvider>,
+            buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            buf.push(
+                self.0
+                    .iter()
+                    .position(|table| Arc::ptr_eq(table, &node))
+                    .unwrap() as u8,
+            );
+            Ok(())
+        }
+    }
+
+    let provider = |key| -> Result<Arc<dyn TableProvider>> {
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([(
+            "k",
+            ScalarValue::Int64(Some(key)).to_array()?,
+        )])?;
+        Ok(Arc::new(MemTable::try_new(
+            batch.schema(),
+            vec![vec![batch]],
+        )?))
+    };
+    let codec = Arc::new(Keys([provider(1)?, provider(2)?]));
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    ctx.register_udtf("foo", codec.clone());
+    for (prefix, name) in [("", "foo()"), ("LATERAL ", "foo")] {
+        ctx.register_table(TableReference::bare(name), provider(2)?)?;
+        for (a, b, key) in [("a", "b", 1), ("b", "a", 2)] {
+            let sql = format!(
+                "SELECT o.k FROM (VALUES (1), (2)) o(k)
+                WHERE EXISTS (SELECT 1 FROM {prefix}foo({key}) {a} WHERE {a}.k = o.k)
+                  AND NOT EXISTS (SELECT 1 FROM {prefix}foo({}) {b} WHERE {b}.k = o.k)",
+                3 - key
+            );
+            let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+            let bytes =
+                logical_plan_to_bytes_with_extension_codec(&plan, codec.as_ref())?;
+            let reader = SessionContext::new();
+            let decoded = logical_plan_from_bytes_with_extension_codec(
+                &bytes,
+                &reader.task_ctx(),
+                codec.as_ref(),
+            )?;
+            let rendered = plan_to_sql(&decoded)?.to_string();
+            assert_eq!(decoded.schema(), plan.schema());
+            for frame in [
+                reader.execute_logical_plan(decoded).await?,
+                ctx.sql(&rendered).await?,
+            ] {
+                let result = frame.collect().await?;
+                datafusion::assert_batches_eq!(
+                    ["+---+", "| k |", "+---+", &format!("| {key} |"), "+---+"],
+                    &result
+                );
+            }
+        }
+    }
+    let plan = ctx
+        .sql("SELECT * FROM foo(1)")
+        .await?
+        .into_optimized_plan()?;
+    let mut node =
+        protobuf::LogicalPlanNode::try_from_logical_plan(&plan, codec.as_ref())?;
+    let Some(protobuf::logical_plan_node::LogicalPlanType::TableFunctionScan(call)) =
+        &mut node.logical_plan_type
+    else {
+        panic!("missing table function call")
+    };
+    call.scan = Some(Box::new(protobuf::LogicalPlanNode::try_from_logical_plan(
+        &plan,
+        codec.as_ref(),
+    )?));
+    let err = node
+        .try_into_logical_plan(&ctx.task_ctx(), codec.as_ref())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Expected a provider scan"),
+        "{err}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

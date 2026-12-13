@@ -255,3 +255,88 @@ async fn raw_lateral_rollup_rebuilds_grouping_id() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn resolved_function_is_not_a_named_table() -> Result<()> {
+    use datafusion::catalog::{
+        MemTable, TableFunctionArgs, TableFunctionImpl, TableProvider,
+    };
+    use datafusion::common::{ScalarValue, TableReference, plan_err};
+    use datafusion::logical_expr::Expr;
+
+    #[derive(Debug)]
+    struct Keys;
+    impl TableFunctionImpl for Keys {
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs<'_, '_>,
+        ) -> Result<Arc<dyn TableProvider>> {
+            let [Expr::Literal(key @ ScalarValue::Int64(_), _)] = args.exprs() else {
+                return plan_err!("expected an Int64 key");
+            };
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter([(
+                "k",
+                key.to_array()?,
+            )])?;
+            Ok(Arc::new(MemTable::try_new(
+                batch.schema(),
+                vec![vec![batch]],
+            )?))
+        }
+    }
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    ctx.register_udtf("foo", Arc::new(Keys));
+    let reader = SessionContext::new();
+    reader
+        .sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    for (prefix, name) in [("", "foo()"), ("LATERAL ", "foo")] {
+        let table = TableReference::bare(name);
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter([(
+            "k",
+            ScalarValue::Int64(Some(2)).to_array()?,
+        )])?;
+        reader.register_batch(table.clone(), batch.clone())?;
+        ctx.register_batch(table, batch)?;
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (1), (2)) o(k)
+            WHERE EXISTS (SELECT 1 FROM {prefix}foo(1) a WHERE a.k = o.k)
+              AND NOT EXISTS (SELECT 1 FROM {prefix}foo(2) b WHERE b.k = o.k)"
+        );
+        let query = ctx.sql(&sql).await?;
+        let plan = query.logical_plan().clone();
+        let optimized = query.into_optimized_plan()?;
+        for input in [plan, optimized] {
+            let batches = ctx
+                .execute_logical_plan(input.clone())
+                .await?
+                .collect()
+                .await?;
+            datafusion::assert_batches_eq!(
+                ["+---+", "| k |", "+---+", "| 1 |", "+---+"],
+                &batches
+            );
+            let err = to_substrait_plan(&input, &ctx.state()).unwrap_err();
+            assert!(err.to_string().contains("table function 'foo'"), "{err}");
+        }
+
+        let named = ctx
+            .sql(&format!(r#"SELECT * FROM "{name}""#))
+            .await?
+            .into_optimized_plan()?;
+        let wire = to_substrait_plan(&named, &ctx.state())?;
+        let decoded = from_substrait_plan(&reader.state(), &wire).await?;
+        let batches = reader
+            .execute_logical_plan(decoded)
+            .await?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(
+            ["+---+", "| k |", "+---+", "| 2 |", "+---+"],
+            &batches
+        );
+    }
+    Ok(())
+}

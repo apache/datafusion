@@ -16377,6 +16377,9 @@ impl serde::Serialize for LogicalPlanNode {
                 logical_plan_node::LogicalPlanType::AsOfJoinWithBounds(v) => {
                     struct_ser.serialize_field("asOfJoinWithBounds", v)?;
                 }
+                logical_plan_node::LogicalPlanType::TableFunctionScan(v) => {
+                    struct_ser.serialize_field("tableFunctionScan", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -16454,6 +16457,8 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             "asOfJoinWithBound",
             "as_of_join_with_bounds",
             "asOfJoinWithBounds",
+            "table_function_scan",
+            "tableFunctionScan",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -16499,6 +16504,7 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             TableFunctionExpansion,
             AsOfJoinWithBound,
             AsOfJoinWithBounds,
+            TableFunctionScan,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -16561,6 +16567,7 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                             "tableFunctionExpansion" | "table_function_expansion" => Ok(GeneratedField::TableFunctionExpansion),
                             "asOfJoinWithBound" | "as_of_join_with_bound" => Ok(GeneratedField::AsOfJoinWithBound),
                             "asOfJoinWithBounds" | "as_of_join_with_bounds" => Ok(GeneratedField::AsOfJoinWithBounds),
+                            "tableFunctionScan" | "table_function_scan" => Ok(GeneratedField::TableFunctionScan),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -16868,6 +16875,13 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                                 return Err(serde::de::Error::duplicate_field("asOfJoinWithBounds"));
                             }
                             logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::AsOfJoinWithBounds)
+;
+                        }
+                        GeneratedField::TableFunctionScan => {
+                            if logical_plan_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tableFunctionScan"));
+                            }
+                            logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::TableFunctionScan)
 ;
                         }
                     }
@@ -32660,6 +32674,131 @@ impl<'de> serde::Deserialize<'de> for table_function_expansion_options::Kind {
             }
         }
         deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for TableFunctionScanNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.scan.is_some() {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.arguments.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.TableFunctionScanNode", len)?;
+        if let Some(v) = self.scan.as_ref() {
+            struct_ser.serialize_field("scan", v)?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.arguments.as_ref() {
+            struct_ser.serialize_field("arguments", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for TableFunctionScanNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "scan",
+            "name",
+            "arguments",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Scan,
+            Name,
+            Arguments,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "scan" => Ok(GeneratedField::Scan),
+                            "name" => Ok(GeneratedField::Name),
+                            "arguments" => Ok(GeneratedField::Arguments),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = TableFunctionScanNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.TableFunctionScanNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<TableFunctionScanNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut scan__ = None;
+                let mut name__ = None;
+                let mut arguments__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Scan => {
+                            if scan__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scan"));
+                            }
+                            scan__ = map_.next_value()?;
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Arguments => {
+                            if arguments__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("arguments"));
+                            }
+                            arguments__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(TableFunctionScanNode {
+                    scan: scan__,
+                    name: name__.unwrap_or_default(),
+                    arguments: arguments__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.TableFunctionScanNode", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for TableReference {

@@ -322,6 +322,14 @@ impl ContextProvider for MockContextProvider {
         &self.state.config_options
     }
 
+    fn get_table_function_source(
+        &self,
+        name: &str,
+        _args: Vec<Expr>,
+    ) -> Result<Arc<dyn TableSource>> {
+        self.get_table_source(TableReference::bare(name))
+    }
+
     fn get_file_type(&self, _ext: &str) -> Result<Arc<dyn FileType>> {
         Ok(Arc::new(MockCsvType {}))
     }

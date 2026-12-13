@@ -167,10 +167,25 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 ..
             } => {
                 if let Some(func_args) = args {
-                    let tbl_func_name = self
-                        .object_name_to_table_reference(name)?
-                        .table()
-                        .to_owned();
+                    // Ordinary calls prefer the exact spelling. A custom planner
+                    // may resolve calls without advertising a function registry.
+                    let tbl_func_name = if let [part] = name.0.as_slice()
+                        && let Some(ident) = part.as_ident()
+                    {
+                        let normalized = self.ident_normalizer.normalize(ident.clone());
+                        if normalized != ident.value
+                            && (self.context_provider.has_table_function(&ident.value)
+                                || !self.context_provider.has_table_function(&normalized))
+                        {
+                            ident.value.clone()
+                        } else {
+                            normalized
+                        }
+                    } else {
+                        self.object_name_to_table_reference(name)?
+                            .table()
+                            .to_owned()
+                    };
                     let args = func_args
                         .args
                         .into_iter()
@@ -360,9 +375,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let provider = self
                     .context_provider
                     .get_table_function_source(tbl_func_ref.table(), func_args)?;
-                let plan =
-                    LogicalPlanBuilder::scan(tbl_func_ref.table(), provider, None)?
-                        .build()?;
+                let plan = LogicalPlanBuilder::scan(
+                    TableReference::bare(tbl_func_ref.table()),
+                    provider,
+                    None,
+                )?
+                .build()?;
                 (plan, alias)
             }
             // @todo Support TableFactory::TableFunction?

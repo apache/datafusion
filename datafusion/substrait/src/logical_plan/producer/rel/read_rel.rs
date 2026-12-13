@@ -52,6 +52,11 @@ pub fn from_table_scan(
     producer: &mut impl SubstraitProducer,
     scan: &TableScan,
 ) -> datafusion::common::Result<Box<Rel>> {
+    if let Some((name, _)) = scan.source.table_function_call() {
+        return Err(not_impl_datafusion_err!(
+            "Substrait NamedTable cannot represent the resolved provider and arguments of table function '{name}'"
+        ));
+    }
     let skip = scan.skip.map(i64::try_from).transpose().map_err(|_| {
         not_impl_datafusion_err!("TableScan offset exceeds the supported Int64 range")
     })?;

@@ -301,6 +301,18 @@ fn parse_ident_normalization_6() {
 }
 
 #[test]
+fn resolved_function_without_registry() {
+    let plan = logical_plan(r#"SELECT "Id" FROM UPPERCASE_test(1)"#).unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: UPPERCASE_test().Id
+      TableScan: UPPERCASE_test()
+    "
+    );
+}
+
+#[test]
 fn parse_ident_normalization_7() {
     let sql = r#"SELECT "Id", lower FROM "UPPERCASE_test""#;
     let parser_option = ident_normalization_parser_options_ident_normalization();

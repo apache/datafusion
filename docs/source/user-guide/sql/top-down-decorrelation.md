@@ -201,6 +201,25 @@ determine whether the optimizer can read a table in one bounded scan
 or replay it for a binding relation. A direct join optimized by the
 sender can run with top-down decorrelation disabled on the reader.
 
+### Scanning the result of a table function
+
+Suppose `observations(42)` returns a provider for one sensor. In the
+query above, the right side can read that provider once if it allows a
+single bounded scan. DataFusion resolves the call during planning. The
+join waits for a request before reading observations. A rewrite that
+needs to repeat the scan must establish that permission separately.
+
+This differs from `LATERAL generate_series(1, o.n)`, which expands a
+different range for each outer row. A scan of `observations(42)` keeps
+the registered name and arguments so that reconstructed SQL calls the
+same function. Replanning that SQL requires a compatible registration.
+
+The default Substrait writer cannot carry the provider returned by the
+call. It rejects the scan because a named table such as `"observations()"`
+could contain unrelated rows. To transfer the scan, use
+[logical protobuf with a provider codec](../../library-user-guide/upgrading/index.md#table-function-scans)
+or implement `SubstraitProducer::handle_table_scan` with a matching reader.
+
 ## Reading a membership result
 
 A mark join adds a Boolean to each request. The same row can use that

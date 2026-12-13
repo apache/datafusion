@@ -14,6 +14,22 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Table function scans
+
+An ordinary call such as `FROM Range(2)` prefers an exact registration
+named `Range`. If that registration is absent, identifier normalization
+can select `range`. The `LATERAL` syntax follows SQL identifier rules.
+With normalization enabled, use `LATERAL "Range"(2)` to select the
+mixed-case registration.
+
+Upgrade logical protobuf readers before sending a plan with a resolved
+table function scan. Field 43 (`TableFunctionScan`) carries the function
+name and arguments alongside the provider scan. The provider still needs
+a supported encoding or a `LogicalExtensionCodec`. Decoding uses that
+provider without invoking the function again. Older messages contain
+only the provider scan. If you need to reconstruct the call in SQL,
+regenerate those messages from the original query.
+
 ### Unqualified join keys in subqueries
 
 An unqualified name now resolves in the nearest query that contains it.
