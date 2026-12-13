@@ -670,7 +670,7 @@ impl Unparser<'_> {
         self.bind_select_inputs(input, retained, MarkUse::Field)
     }
 
-    fn next_input_name(&mut self, prefix: &str) -> Result<String> {
+    pub(super) fn next_input_name(&mut self, prefix: &str) -> Result<String> {
         let names = self
             .names
             .as_ref()

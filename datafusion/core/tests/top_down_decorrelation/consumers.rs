@@ -1042,6 +1042,62 @@ async fn coalesce_aliases_share_the_same_demand_contract() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn reconstructed_scalar_demand_counts_each_active_row() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let query = "SELECT o.k FROM (VALUES (1, TRUE), (1, TRUE), (2, FALSE), (3, NULL)) o(k, active)
+                 WHERE CASE WHEN o.active THEN (SELECT ticket() WHERE o.k > 0)
+                            ELSE 0 END > 0";
+    let plan = ctx.state().create_logical_plan(query).await?;
+    let optimized = ctx.state().optimize(&plan)?;
+    for sql in [
+        query.to_owned(),
+        plan_to_sql(&plan)?.to_string(),
+        plan_to_sql(&optimized)?.to_string(),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+        datafusion::assert_batches_eq!(
+            ["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
+            &batches
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_scalar_cannot_share_a_volatile_constructor() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT r.v, r.k FROM (VALUES (1), (1)) o(k)
+               CROSS JOIN LATERAL (VALUES (ticket(), o.k)) r(v, k)";
+    let frame = ctx.sql(sql).await?;
+    let plan = ctx.state().optimize(frame.logical_plan())?;
+    frame.collect().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let error = plan_to_sql(&plan).unwrap_err();
+    datafusion_common::assert_contains!(
+        error.to_string(),
+        "per-row scalar without a captured column"
+    );
+
+    calls.store(0, Ordering::Relaxed);
+    ctx.sql("SELECT (SELECT ticket()), o.k FROM (VALUES (1), (1)) o(k)")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_expansion_reads_each_argument_once() -> DFResult<()> {
     use datafusion::sql::unparser::plan_to_sql;
     use std::sync::atomic::Ordering;

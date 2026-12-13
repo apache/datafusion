@@ -911,10 +911,13 @@ decorrelation and register the same functions. Function arguments can reference
 the left input. The `ON` predicate can also reference generated values and
 ordinals, including when the final projection omits them.
 
-Native serialization rejects unresolved outer bindings in function arguments.
-Substrait cannot represent row-dependent expansion. Native serialization and
-SQL unparsing also reject an optimized dependent scalar when they cannot restore
-the condition that controls whether the function runs.
+When a `CASE` arm counts rows from `generate_series(0, o.stop, o.stride)`,
+the unparser keeps the scalar subquery in that arm. A zero stride raises an
+error only when the row selects that arm.
+
+Native serialization rejects unresolved outer bindings in function arguments
+and optimized dependent scalars. Substrait cannot represent row-dependent
+expansion.
 
 #### Limitations
 

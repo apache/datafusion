@@ -170,7 +170,9 @@ impl Unparser<'_> {
                     .inner()
                     .is::<datafusion_expr::dependent_scalar::DependentScalar>()
                 {
-                    return not_impl_err!("SQL cannot represent dependent scalar demand");
+                    return not_impl_err!(
+                        "Dependent scalar demand requires an occurrence in a projection or filter"
+                    );
                 }
                 let func_name = func.name();
                 if datafusion_expr::set_operation::is_normalize_set_key_udf(func) {
@@ -1342,6 +1344,12 @@ impl Unparser<'_> {
         if ty == &DataType::Null || matches!(value, ScalarValue::Struct(_)) {
             return self.scalar_to_sql(value);
         }
+        // A numeric token can round to Float64 before the decimal cast.
+        let literal = if ty.is_decimal() && !value.is_null() {
+            ast::Expr::value(SingleQuotedString(value.to_string()))
+        } else {
+            self.scalar_to_sql(value)?
+        };
         // SQL type names can erase timestamp units, view types and the
         // nullability of nested fields. Keep those in the Arrow type.
         if self.dialect.supports_datafusion_literals()
@@ -1355,7 +1363,7 @@ impl Unparser<'_> {
             )
         {
             let args = [
-                self.scalar_to_sql(value)?,
+                literal,
                 ast::Expr::value(SingleQuotedString(ty.to_string())),
             ];
             return Ok(Self::function_call(
@@ -1367,7 +1375,7 @@ impl Unparser<'_> {
         }
         Ok(ast::Expr::Cast {
             kind: ast::CastKind::Cast,
-            expr: Box::new(self.scalar_to_sql(value)?),
+            expr: Box::new(literal),
             data_type: self.arrow_dtype_to_ast_dtype(field)?,
             format: None,
         })
@@ -1375,7 +1383,13 @@ impl Unparser<'_> {
 
     // Explicit type cast on ast::Expr::Value is not needed by underlying engine for certain types
     // For example: CAST(Utf8("binary_value") AS Binary) and  CAST(Utf8("dictionary_value") AS Dictionary)
-    fn cast_to_sql(&self, expr: &Expr, field: &FieldRef) -> Result<ast::Expr> {
+    pub(super) fn cast_to_sql(&self, expr: &Expr, field: &FieldRef) -> Result<ast::Expr> {
+        if let Expr::Literal(value, _) = expr
+            && field.data_type().is_decimal()
+            && value.data_type().is_decimal()
+        {
+            return self.typed_literal_to_sql(value, field);
+        }
         let inner_expr = self.expr_to_sql_inner(expr)?;
         let data_type = field.data_type();
         match inner_expr {

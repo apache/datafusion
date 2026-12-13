@@ -673,8 +673,9 @@ The default and PostgreSQL unparsers support `WITH RECURSIVE` with one
 working table reference in the recursive term. Other dialects must opt in.
 In DataFusion, keep `datafusion.execution.enable_recursive_ctes` enabled and
 use a stopping condition. Use the PostgreSQL parser for `AS MATERIALIZED`.
-The optimized plan for this example also guards a scalar expression for
-an empty group. The unparser cannot reconstruct that guard.
+In the optimized plan, a `CASE` expression supplies the aggregate result for
+a missing group. The unparser keeps that expression inside the recursive
+term, so a request with no anchor row still produces no rows.
 
 ### Non-correlated subqueries
 
@@ -701,6 +702,38 @@ FROM (VALUES (false), (NULL)) AS o(active);
 
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
+
+When `plan_to_sql` reconstructs a scalar subquery from an optimized projection
+or filter, it keeps the subquery in the branch that needs its value. In this
+example, the first request returns `7` without casting `'bad'`. The second
+executes the subquery and gets NULL because no row matches. The third gets
+`42`. Changing the first flag to `true` raises a cast error.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, CASE WHEN o.active THEN (
+  SELECT CAST(i.v AS BIGINT)
+  FROM (VALUES (1, 'bad'), (3, '42')) AS i(id, v)
+  WHERE i.id = o.id
+) ELSE 7 END AS result
+FROM (VALUES (1, false), (2, true), (3, true)) AS o(id, active)
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Writing `SELECT (SELECT random()) AS a, (SELECT random()) AS b` creates two
+independent subqueries. A logical plan can instead use the same scalar
+occurrence twice. The unparser rejects that plan because copying the SQL
+would draw a second sample. It also rejects a per-row scalar with no outer
+reference when SQL could share one result across rows.
+
+Filter pushdown can move a calculation such as `CAST(token AS BIGINT)` into
+a conditional scalar's arguments. Evaluating that cast before `CASE` could
+fail on a row that should skip the subquery. Moving it into the subquery
+could hide the error when the inner table is empty. The unparser rejects
+such plans when it cannot preserve the calculation's evaluation.
 
 ### Non-scalar subqueries
 

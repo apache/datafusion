@@ -10,7 +10,7 @@ use super::{
     },
     rewrite::{
         TableAliasRewriter, inject_column_aliases_into_subquery, normalize_for_sql,
-        subquery_alias_inner_query_and_columns,
+        restore_dependent_scalars, subquery_alias_inner_query_and_columns,
     },
     utils::{
         find_agg_node_within_select, find_unnest_node_within_select,
@@ -37,7 +37,7 @@ use datafusion_common::{
     utils::combine_limit,
 };
 use datafusion_expr::expr::{
-    Cast, OUTER_REFERENCE_COLUMN_PREFIX, SqlAggregateBinding, SqlOuterReference,
+    OUTER_REFERENCE_COLUMN_PREFIX, SqlAggregateBinding, SqlOuterReference,
     UNNEST_COLUMN_PREFIX,
 };
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
@@ -308,18 +308,23 @@ impl Unparser<'_> {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
         let mut normalized = normalize_for_sql(plan)?;
         if !self.dialect.supports_qualify() {
             normalized = rewrite_qualify(normalized)?;
         }
-        let plan = &normalized;
         let mut scoped = self.same_query();
         scoped.positional_output = positional_output;
         if scoped.names.is_none() {
-            scoped.names =
-                Some(Arc::new(super::scope::PlanNames::new(plan, self.dialect)?));
+            scoped.names = Some(Arc::new(super::scope::PlanNames::new(
+                &normalized,
+                self.dialect,
+            )?));
         }
+        if !scalar_occurrences.is_empty() {
+            normalized = restore_dependent_scalars(normalized, &mut scoped)?;
+        }
+        let plan = &normalized;
+        check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
         if !outer_aggregates.is_empty() {
             // The capture belongs to the logical aggregate. Emitting the
             // original expression lets the binder recover its owner.
@@ -488,7 +493,7 @@ impl Unparser<'_> {
             // An alias on a single SELECT list erases the qualifier. For
             // repeated names, build each source separately and project its
             // fields in the logical order, even when the order interleaves.
-            let mut sources: Vec<(&TableReference, Vec<ast::SelectItem>)> = vec![];
+            let mut sources: Vec<(TableReference, Vec<ast::SelectItem>)> = vec![];
             for (qualifier, field) in empty.schema.iter() {
                 let item = ast::SelectItem::ExprWithAlias {
                     expr: self.empty_relation_value(field)?,
@@ -497,9 +502,9 @@ impl Unparser<'_> {
                 if duplicate && let Some(table) = qualifier {
                     let index = sources
                         .iter()
-                        .position(|(name, _)| name == &table)
+                        .position(|(name, _)| name == table)
                         .unwrap_or_else(|| {
-                            sources.push((table, vec![]));
+                            sources.push((table.clone(), vec![]));
                             sources.len() - 1
                         });
                     sources[index].1.push(item);
@@ -508,6 +513,17 @@ impl Unparser<'_> {
                     ));
                 } else {
                     items.push(item);
+                }
+            }
+            if items.is_empty() {
+                let one = self.select_item_to_sql(&datafusion_expr::lit(1_i64))?;
+                if self.dialect.supports_empty_select_list() {
+                    // The parser needs FROM to recognize an empty SELECT list.
+                    // Keep the literal in the source so no column escapes.
+                    let name = self.same_query().next_input_name("__empty")?;
+                    sources.push((TableReference::bare(name), vec![one]));
+                } else {
+                    items.push(one);
                 }
             }
             for (table, columns) in sources {
@@ -525,11 +541,6 @@ impl Unparser<'_> {
                 let mut from = TableWithJoinsBuilder::default();
                 from.relation(relation);
                 select.push_from(from);
-            }
-            if items.is_empty() {
-                for expr in self.empty_projection_fallback() {
-                    items.push(self.select_item_to_sql(&expr)?);
-                }
             }
             select.projection(items);
             self.check_select_output(&select, plan)?;
@@ -552,6 +563,12 @@ impl Unparser<'_> {
                     row.iter()
                         .zip(values.schema.fields())
                         .map(|(expr, field)| {
+                            // Folding a cast can leave the literal under its
+                            // original display name. VALUES assigns names by position.
+                            let mut expr = expr;
+                            while let Expr::Alias(alias) = expr {
+                                expr = &alias.expr;
+                            }
                             if let Expr::Literal(value, _) = expr
                                 && !matches!(field.data_type(), DataType::Null)
                                 && !matches!(value, ScalarValue::Struct(_))
@@ -561,10 +578,7 @@ impl Unparser<'_> {
                                         DataType::Boolean | DataType::Int64
                                     ))
                             {
-                                self.expr_to_sql(&Expr::Cast(Cast::new_from_field(
-                                    Box::new(expr.clone()),
-                                    Arc::clone(field),
-                                )))
+                                self.cast_to_sql(expr, field)
                             } else {
                                 self.expr_to_sql(expr)
                             }
@@ -1182,15 +1196,6 @@ impl Unparser<'_> {
                 input => input,
             };
             return self.select_to_sql_recursively(input, query, select, relation);
-        };
-        let projected;
-        let input = if matches!(input, LogicalPlan::Aggregate(_)) {
-            projected = LogicalPlanBuilder::from(input.clone())
-                .project(input.schema().columns())?
-                .build()?;
-            &projected
-        } else {
-            input
         };
         self.derive_bound_input(input, relation, fields)
     }
@@ -3070,10 +3075,16 @@ impl Unparser<'_> {
     }
 
     pub(super) fn is_qualified_passthrough_projection(projection: &Projection) -> bool {
-        projection
-            .expr
-            .iter()
-            .all(|expr| matches!(expr, Expr::Column(column) if column.relation.is_some()))
+        // A projection can restore the caller's qualifiers after a derived
+        // input. Folding it away would expose that input's private names.
+        projection.expr.iter().zip(projection.schema.iter()).all(
+            |(expr, (qualifier, field))| {
+                matches!(expr, Expr::Column(column)
+                    if qualifier.is_some()
+                        && column.relation.as_ref() == qualifier
+                        && column.name == *field.name())
+            },
+        )
     }
 
     pub(super) fn unwrap_qualified_passthrough_join_projection(

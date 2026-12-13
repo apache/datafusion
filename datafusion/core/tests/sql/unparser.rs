@@ -1189,59 +1189,485 @@ async fn test_tpch_unparser_roundtrip() {
 
 #[tokio::test]
 async fn rejects_repeated_scalar_occurrence() -> Result<()> {
-    use datafusion::prelude::SessionConfig;
     use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 
-    let ctx = SessionContext::new_with_config(
-        SessionConfig::new()
-            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
-    );
-    let plan = ctx
+    let ctx = join_context().await?;
+    let independent = ctx
         .sql("SELECT (SELECT random()) AS sample")
         .await?
         .into_unoptimized_plan();
-    let LogicalPlan::Projection(projection) = &plan else {
-        panic!("expected projection: {plan}");
-    };
-    let sample = projection.expr[0].clone().unalias();
-    let shared = LogicalPlanBuilder::from(Arc::clone(&projection.input))
-        .project([sample.clone().alias("a"), sample.alias("b")])?
-        .build()?;
-    for unparser in [
-        Unparser::new(&DefaultDialect {}),
-        Unparser::new(&MySqlDialect {}),
-    ] {
-        let error = unparser.plan_to_sql(&shared).unwrap_err();
-        datafusion_common::assert_contains!(
-            error.to_string(),
-            "reused scalar occurrence"
-        );
+    let dependent = ctx
+        .sql(
+            "SELECT CASE WHEN o.k > 0 THEN (SELECT random() WHERE o.k = 1) END AS sample
+              FROM (VALUES (1), (2)) o(k)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    datafusion_common::assert_contains!(
+        dependent.display_indent().to_string(),
+        "__datafusion_dependent_scalar"
+    );
+    for plan in [independent, dependent] {
+        let LogicalPlan::Projection(projection) = &plan else {
+            panic!("expected projection: {plan}");
+        };
+        let sample = projection.expr[0].clone().unalias();
+        let shared = LogicalPlanBuilder::from(Arc::clone(&projection.input))
+            .project([sample.clone().alias("a"), sample.alias("b")])?
+            .build()?;
+        for unparser in [
+            Unparser::new(&DefaultDialect {}),
+            Unparser::new(&MySqlDialect {}),
+        ] {
+            let error = unparser.plan_to_sql(&shared).unwrap_err();
+            datafusion_common::assert_contains!(
+                error.to_string(),
+                "reused scalar occurrence"
+            );
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn rejects_optimized_dependent_scalar_demand() -> Result<()> {
-    use datafusion::prelude::SessionConfig;
-
-    let ctx = SessionContext::new_with_config(
-        SessionConfig::new()
-            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
-    );
-    let optimized = ctx
-        .sql(
-            "SELECT CASE WHEN o.active THEN
-                 (SELECT i.v FROM (VALUES (1, 2), (1, 3)) i(k, v) WHERE i.k = o.k)
-                 ELSE 7 END AS v FROM (VALUES (1, FALSE), (2, TRUE)) o(k, active)",
-        )
-        .await?
-        .into_optimized_plan()?;
+async fn roundtrip_scalar_demand() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT o.id, CASE WHEN o.active THEN
+                   (SELECT CAST(i.v AS BIGINT) + o.delta + o.delta
+                    FROM (VALUES (1, '3'), (2, 'bad'), (3, '4'), (3, '4')) i(k, v)
+                    WHERE i.k = o.k)
+               ELSE 7 END AS v
+               FROM (VALUES (1, TRUE, 1, 10), (1, TRUE, 1, 10),
+                            (2, FALSE, 2, 20), (3, NULL, 3, 30), (4, TRUE, 4, 40))
+                    o(id, active, k, delta) ORDER BY o.id";
+    let optimized = ctx.sql(sql).await?.into_optimized_plan()?;
     datafusion_common::assert_contains!(
         optimized.display_indent().to_string(),
         "__datafusion_dependent_scalar"
     );
-    let error = plan_to_sql(&optimized).unwrap_err();
-    datafusion_common::assert_contains!(error.to_string(), "dependent scalar demand");
+    assert_join_roundtrip_in(
+        &ctx,
+        sql,
+        &[
+            "+----+----+",
+            "| id | v  |",
+            "+----+----+",
+            "| 1  | 23 |",
+            "| 1  | 23 |",
+            "| 2  | 7  |",
+            "| 3  | 7  |",
+            "| 4  |    |",
+            "+----+----+",
+        ],
+    )
+    .await?;
+    join_roundtrip_rows(&ctx, &format!("{sql} LIMIT 0")).await?;
+    for (guard, expected) in [
+        ("FALSE", "bad"),
+        ("NULL", "Scalar subquery returned more than one row"),
+    ] {
+        let requested = sql.replace(guard, "TRUE");
+        for (mode, frame) in
+            join_roundtrips(&ctx, &requested, OutputNullability::Unchanged).await?
+        {
+            let error = frame.collect().await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{mode}: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_after_filter_pushdown() -> Result<()> {
+    for (rows, names) in [
+        (
+            "(1, 10, TRUE), (1, 10, TRUE), (2, 20, FALSE)",
+            "k, delta, active",
+        ),
+        (
+            "(10, 1, TRUE), (10, 1, TRUE), (20, 2, FALSE)",
+            "delta, k, active",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES {rows}) o({names})
+             WHERE CASE WHEN o.active THEN (
+                 SELECT CAST(__scalar_1.v AS BIGINT) + o.delta
+                 FROM (VALUES (1, '3'), (2, 'bad')) __scalar_1(k, v)
+                 WHERE __scalar_1.k = o.k
+             ) ELSE 0 END = 13"
+        );
+        assert_join_roundtrip(
+            &sql,
+            &["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_mixed_scalar_inputs() -> Result<()> {
+    let ctx = join_context().await?;
+    for from in [
+        "(VALUES (1, TRUE), (2, FALSE)) req(id, active) CROSS JOIN (VALUES (7), (8))",
+        "(VALUES (7), (8)) CROSS JOIN (VALUES (1, TRUE), (2, FALSE)) req(id, active)",
+    ] {
+        let value = "CASE WHEN req.active THEN (
+            SELECT i.v FROM (VALUES (7, 70), (8, 80)) i(k, v)
+            WHERE i.k = column1 AND req.id > 0
+        ) ELSE -1 END";
+        assert_join_roundtrip_in(
+            &ctx,
+            &format!("SELECT req.id, {value} AS v FROM {from} ORDER BY req.id, v"),
+            &[
+                "+----+----+",
+                "| id | v  |",
+                "+----+----+",
+                "| 1  | 70 |",
+                "| 1  | 80 |",
+                "| 2  | -1 |",
+                "| 2  | -1 |",
+                "+----+----+",
+            ],
+        )
+        .await?;
+        assert_join_roundtrip_in(
+            &ctx,
+            &format!(
+                "SELECT req.id, alt.id AS other, column1
+                FROM {from} CROSS JOIN (VALUES (3), (4)) alt(id)
+                WHERE {value} = 70 ORDER BY req.id, other"
+            ),
+            &[
+                "+----+-------+---------+",
+                "| id | other | column1 |",
+                "+----+-------+---------+",
+                "| 1  | 3     | 7       |",
+                "| 1  | 4     | 7       |",
+                "+----+-------+---------+",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_computed_scalar_binding() -> Result<()> {
+    let ctx = join_context().await?;
+    for (source, expected) in [
+        (
+            "SELECT x.k, k + 1 AS lookup FROM (VALUES (1), (1), (2)) x(k)",
+            "| 1 |\n| 1 |",
+        ),
+        (
+            "SELECT x.k, COUNT(*) AS lookup FROM (VALUES (1), (1), (2)) x(k) GROUP BY k",
+            "| 1 |",
+        ),
+        (
+            "SELECT x.k, ROW_NUMBER() OVER (ORDER BY k) AS lookup FROM (VALUES (1), (2)) x(k)",
+            "| 2 |",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT q.k FROM ({source}) q
+             WHERE CASE WHEN q.k > 0 THEN (
+                 SELECT i.v FROM (VALUES (1, 10), (2, 20), (3, 30)) i(k, v)
+                 WHERE i.k = q.lookup
+             ) ELSE 0 END = 20 ORDER BY q.k"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &["+---+", "| k |", "+---+", expected, "+---+"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_hoisting_a_fallible_scalar_binding() -> Result<()> {
+    let ctx = join_context().await?;
+    for active in [false, true] {
+        let sql = format!(
+            "SELECT q.id FROM (
+                 SELECT x.id, x.active, CAST(x.token AS BIGINT) AS wanted
+                 FROM (VALUES (1, TRUE, '1'), (2, {active}, 'bad')) x(id, active, token)
+             ) q WHERE CASE WHEN q.active THEN (
+                 SELECT i.v FROM (VALUES (1), (2)) i(v) WHERE i.v = q.wanted
+             ) ELSE -1 END > 0"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let optimized = ctx.state().optimize(frame.logical_plan())?;
+        if active {
+            datafusion_common::assert_contains!(
+                frame.collect().await.unwrap_err().to_string(),
+                "Failed to cast"
+            );
+        } else {
+            assert_eq!(frame.count().await?, 1);
+        }
+        let error = plan_to_sql(&optimized).unwrap_err();
+        datafusion_common::assert_contains!(error.to_string(), "out of its guard");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_invalid_scalar_bindings() -> Result<()> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_expr::{col, dependent_scalar::DependentScalar};
+
+    let ctx = join_context().await?;
+    let plan = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN (SELECT o.k + 1) END AS v
+         FROM (VALUES (1, TRUE), (2, FALSE)) o(k, active)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    for (binding, expected) in [
+        (None, "No input column for dependent scalar capture 0"),
+        (Some(col("o.active")), "has a different type"),
+        (Some(col("o.k") / lit(0_i64)), "out of its guard"),
+    ] {
+        let broken = plan
+            .clone()
+            .map_expressions(|expr| {
+                expr.transform_up(|mut expr| {
+                    if let Expr::ScalarFunction(call) = &mut expr
+                        && call.func.inner().is::<DependentScalar>()
+                    {
+                        call.args.truncate(1);
+                        call.args.extend(binding.clone());
+                        return Ok(Transformed::yes(expr));
+                    }
+                    Ok(Transformed::no(expr))
+                })
+            })?
+            .data;
+        let error = plan_to_sql(&broken).unwrap_err();
+        datafusion_common::assert_contains!(error.to_string(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_integer_width() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT t.v FROM (VALUES (7::INT), (NULL::INT)) t(v) ORDER BY t.v",
+        &["+---+", "| v |", "+---+", "| 7 |", "|   |", "+---+"],
+    )
+    .await?;
+    // The Int32 addition wraps before SUM widens its input.
+    assert_join_roundtrip(
+        "SELECT t.v, (SELECT SUM(j.x + t.v) FROM (VALUES (4::INT)) j(x)) AS n
+         FROM (VALUES (2147483647::INT), (NULL::INT)) t(v) ORDER BY t.v",
+        &[
+            "+------------+-------------+",
+            "| v          | n           |",
+            "+------------+-------------+",
+            "| 2147483647 | -2147483645 |",
+            "|            |             |",
+            "+------------+-------------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_empty_groups() -> Result<()> {
+    let ctx = join_context().await?;
+    for (groups, expected) in [
+        ("ROLLUP(i.v)", [3, 1, 1]),
+        ("GROUPING SETS ((i.v), (), ())", [4, 2, 2]),
+    ] {
+        let sql = format!(
+            "SELECT o.k, (SELECT COUNT(*) FROM (
+                 SELECT COUNT(*) AS n FROM (VALUES (1, 3), (1, 4), (1, 4)) i(k, v)
+                 WHERE i.k = o.k GROUP BY {groups}
+             ) s) AS n FROM (VALUES (1), (2), (NULL)) o(k) ORDER BY o.k"
+        );
+        let mut frames =
+            join_roundtrips(&ctx, &sql, OutputNullability::LeftJoinedCount(1)).await?;
+        let optimized = ctx.sql(&sql).await?.into_optimized_plan()?;
+        let rendered = Unparser::new(&PostgreSqlDialect {})
+            .plan_to_sql(&optimized)?
+            .to_string();
+        let restored = ctx.sql(&rendered).await?;
+        assert_eq!(
+            restored.schema().as_arrow(),
+            optimized.schema().as_arrow(),
+            "{rendered}"
+        );
+        frames.push(("PostgreSQL", restored));
+        for (_, frame) in frames {
+            let batches = frame.collect().await?;
+            datafusion::assert_batches_eq!(
+                [
+                    "+---+---+",
+                    "| k | n |",
+                    "+---+---+",
+                    &format!("| 1 | {} |", expected[0]),
+                    &format!("| 2 | {} |", expected[1]),
+                    &format!("|   | {} |", expected[2]),
+                    "+---+---+",
+                ],
+                &batches
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_empty_relation_keeps_zero_columns() -> Result<()> {
+    use datafusion_expr::LogicalPlanBuilder;
+
+    let ctx = join_context().await?;
+    let empty = LogicalPlanBuilder::empty(false).build()?;
+    let sql = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&empty)?
+        .to_string();
+    let frame = ctx.sql(&sql).await?;
+    assert_eq!(
+        frame.schema().as_arrow(),
+        empty.schema().as_arrow(),
+        "{sql}"
+    );
+    assert_eq!(frame.count().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_reads_aggregate_inputs_in_schema_order() -> Result<()> {
+    use datafusion_expr::{JoinType, col};
+
+    let ctx = join_context().await?;
+    let left = ctx
+        .sql("SELECT * FROM (VALUES (7), (7), (9)) l(k)")
+        .await?
+        .aggregate(vec![col("l.k")], vec![count(lit(1)).alias("n")])?;
+    let right = ctx
+        .sql("SELECT * FROM (VALUES (7), (8)) r(v)")
+        .await?
+        .aggregate(vec![col("r.v")], vec![count(lit(1)).alias("m")])?;
+    let plan = left
+        .join_on(right, JoinType::Left, [col("l.k").eq(col("r.v"))])?
+        .into_unoptimized_plan();
+    let sql = plan_to_sql(&plan)?.to_string();
+    let frame = ctx.sql(&sql).await?;
+    assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+---+---+",
+            "| k | n | v | m |",
+            "+---+---+---+---+",
+            "| 7 | 2 | 7 | 1 |",
+            "| 9 | 1 |   |   |",
+            "+---+---+---+---+"
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_folded_decimal_asof_bound() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT l.id, r.ts
+         FROM (VALUES (1, 10, '184467440737095516.16'::DECIMAL(38,2)),
+                      (2, 10, '184467440737095516.17'::DECIMAL(38,2))) l(id, ts, budget)
+         ASOF JOIN LATERAL (
+             SELECT ts FROM (VALUES (7, '184467440737095516.15'::DECIMAL(38,2)),
+                                    (9, '184467440737095516.16'::DECIMAL(38,2))) i(ts, price)
+             WHERE i.price < l.budget
+         ) r MATCH_CONDITION (l.ts >= r.ts)
+         ORDER BY l.id",
+        &[
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 2  | 9  |",
+            "+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_over_aggregate() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT (SELECT COUNT(o.k + (SELECT i.k FROM (VALUES (5)) i(k)))) AS n
+         FROM (VALUES (1), (NULL), (2)) o(k)",
+        &["+---+", "| n |", "+---+", "| 2 |", "+---+"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_before_mark() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.id, CASE
+             WHEN EXISTS (SELECT 1 FROM (VALUES (1), (3)) j(k) WHERE j.k = o.k) THEN 2
+             WHEN o.k IN (SELECT i.v FROM (VALUES (1,1), (2,NULL), (3,7)) i(k,v)
+                          WHERE i.k = o.k) THEN 1
+             ELSE 0 END AS weight
+         FROM (VALUES (1, 1), (2, 2), (3, 3), (4, 2), (5, NULL)) o(id, k)
+         ORDER BY o.id",
+        &[
+            "+----+--------+",
+            "| id | weight |",
+            "+----+--------+",
+            "| 1  | 2      |",
+            "| 2  | 0      |",
+            "| 3  | 2      |",
+            "| 4  | 0      |",
+            "| 5  | 0      |",
+            "+----+--------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_in_series() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT o.id, CASE WHEN o.requested THEN
+             (SELECT count(*) FROM generate_series(0, o.stop, o.stride))
+         END AS n
+         FROM (VALUES (1,TRUE,2,1), (2,FALSE,2,0), (3,TRUE,2,-1))
+              o(id,requested,stop,stride) ORDER BY o.id";
+    assert_join_roundtrip_in(
+        &ctx,
+        sql,
+        &[
+            "+----+---+",
+            "| id | n |",
+            "+----+---+",
+            "| 1  | 3 |",
+            "| 2  |   |",
+            "| 3  | 0 |",
+            "+----+---+",
+        ],
+    )
+    .await?;
+    let active = sql.replace("FALSE", "TRUE");
+    for (mode, frame) in
+        join_roundtrips(&ctx, &active, OutputNullability::Unchanged).await?
+    {
+        let error = frame.collect().await.unwrap_err().to_string();
+        assert!(error.contains("Step cannot be zero"), "{mode}: {error}");
+    }
+    let empty = active.replace("ORDER BY", "WHERE FALSE ORDER BY");
+    for (mode, frame) in
+        join_roundtrips(&ctx, &empty, OutputNullability::Unchanged).await?
+    {
+        assert_eq!(frame.count().await?, 0, "{mode}");
+    }
     Ok(())
 }
 

@@ -4,20 +4,252 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use datafusion_common::tree_node::TreeNodeContainer;
+use arrow::datatypes::DataType;
+use datafusion_common::tree_node::{TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, HashMap, JoinType, NullEquality, Result, TableReference,
     not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
+use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr::{Alias, UNNEST_COLUMN_PREFIX};
+use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::logical_plan::{InvariantLevel, Subquery};
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
-    Expr, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Projection, Sort,
-    SortExpr, UserDefinedLogicalNodeCore, lit,
+    Expr, ExprSchemable, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Operator,
+    Projection, Sort, SortExpr, UserDefinedLogicalNodeCore, lit,
 };
 use sqlparser::ast::Ident;
+
+// Keep the scalar in its original branch. In particular, an empty aggregate
+// is only evaluated when a left join found no group for this binding.
+pub(super) fn restore_dependent_scalars(
+    plan: LogicalPlan,
+    scoped: &mut super::Unparser,
+) -> Result<LogicalPlan> {
+    plan.transform_up(|mut node| {
+        let output = Arc::clone(node.schema());
+        let (input, expressions) = match &mut node {
+            LogicalPlan::Projection(p) => (&mut p.input, p.expr.as_slice()),
+            LogicalPlan::Filter(f) => (&mut f.input, std::slice::from_ref(&f.predicate)),
+            _ => return Ok(Transformed::no(node)),
+        };
+        let original = Arc::clone(input.schema());
+        let mut computed = Vec::new();
+        let mut qualify = false;
+        for expr in expressions {
+            expr.apply(|expr| {
+                if let Expr::ScalarFunction(call) = expr
+                    && call.func.inner().is::<DependentScalar>()
+                {
+                    for binding in call.args.iter().skip(1) {
+                        if let Expr::Column(column) = binding {
+                            qualify |= column.relation.is_none();
+                        } else if !computed.contains(binding) {
+                            check_scalar_binding(binding, &original)?;
+                            computed.push(binding.clone());
+                            qualify = true;
+                        }
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        // Filter pushdown can strip both aliases from a comparison of two
+        // VALUES inputs. A fresh name keeps the inner columns from shadowing
+        // the caller's fields, even if some already have qualifiers.
+        if qualify {
+            let mut source = LogicalPlanBuilder::from(Arc::clone(input));
+            if !computed.is_empty()
+                || matches!(
+                    input.as_ref(),
+                    LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)
+                )
+            {
+                let mut columns: Vec<_> =
+                    original.columns().into_iter().map(Expr::Column).collect();
+                for binding in &computed {
+                    columns.push(
+                        binding.clone().alias(scoped.next_input_name("__capture")?),
+                    );
+                }
+                source = source.project(columns)?;
+            }
+            *input =
+                Arc::new(source.alias(scoped.next_input_name("__scalar")?)?.build()?);
+        }
+        let schema = Arc::clone(input.schema());
+        let bind = |expr: &Expr| -> Result<Expr> {
+            let slot = match expr {
+                Expr::Column(column) => original.index_of_column(column)?,
+                _ => {
+                    let Some(i) = computed.iter().position(|arg| arg == expr) else {
+                        return not_impl_err!(
+                            "No caller field for scalar binding {expr}"
+                        );
+                    };
+                    original.fields().len() + i
+                }
+            };
+            Ok(Expr::Column(Column::from(schema.qualified_field(slot))))
+        };
+        let names = NamePreserver::new(&node);
+        let restored = node.map_expressions(|expr| {
+            if !qualify && !expr.contains_scalar_subquery() {
+                return Ok(Transformed::no(expr));
+            }
+            let name = names.save(&expr);
+            Ok(expr
+                .transform_down(|mut expr| {
+                    if qualify && matches!(expr, Expr::Column(_)) {
+                        return bind(&expr).map(Transformed::yes);
+                    }
+                    if let Expr::ScalarFunction(call) = &mut expr
+                        && let Some(demand) =
+                            call.func.inner().downcast_ref::<DependentScalar>()
+                    {
+                        if qualify {
+                            for binding in call.args.iter_mut().skip(1) {
+                                *binding = bind(binding)?;
+                            }
+                        }
+                        return restore_scalar_subquery(demand, &call.args, &schema)
+                            .map(Transformed::yes);
+                    }
+                    Ok(Transformed::no(expr))
+                })?
+                .update_data(|expr| name.restore(expr)))
+        })?;
+        if !qualify {
+            return Ok(restored);
+        }
+        // An enclosing SELECT or ORDER BY still sees the original owners.
+        // Extra arguments belong only to this filter or projection.
+        let columns = restored
+            .data
+            .schema()
+            .columns()
+            .into_iter()
+            .take(output.fields().len())
+            .map(Expr::Column)
+            .collect();
+        Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new_with_schema(columns, Arc::new(restored.data), output)?,
+        )))
+    })
+    .data()
+}
+
+// A caller projection evaluates its expressions even on inactive rows.
+// Int64 addition, subtraction and multiplication use wrapping kernels.
+// Inlining a cast inside the subquery could lose an error on empty input.
+fn check_scalar_binding(binding: &Expr, schema: &DFSchema) -> Result<()> {
+    let unsafe_to_move = binding.exists(|arg| {
+        Ok(match arg {
+            Expr::Column(_) | Expr::Literal(_, _) => false,
+            Expr::BinaryExpr(binary)
+                if matches!(
+                    binary.op,
+                    Operator::Plus | Operator::Minus | Operator::Multiply
+                ) =>
+            {
+                binary.left.get_type(schema)? != DataType::Int64
+                    || binary.right.get_type(schema)? != DataType::Int64
+            }
+            _ => true,
+        })
+    })?;
+    if unsafe_to_move {
+        return not_impl_err!(
+            "SQL cannot move a potentially fallible or volatile scalar binding out of its guard"
+        );
+    }
+    Ok(())
+}
+
+fn restore_scalar_subquery(
+    demand: &DependentScalar,
+    args: &[Expr],
+    schema: &DFSchema,
+) -> Result<Expr> {
+    let [Expr::ScalarSubquery(body), bindings @ ..] = args else {
+        return not_impl_err!(
+            "Dependent scalar requires a scalar subquery as its first argument"
+        );
+    };
+    let alias = match body.subquery.as_ref() {
+        LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence() => alias,
+        _ => return not_impl_err!("Dependent scalar has no occurrence"),
+    };
+    let fields = bindings
+        .iter()
+        .map(|binding| {
+            let Expr::Column(column) = binding else {
+                return not_impl_err!(
+                    "A dependent scalar can only capture input columns"
+                );
+            };
+            schema.qualified_field_from_column(column)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Only this body's immediate expressions read these slots. A nested
+    // subquery can own a different binding at the same ordinal.
+    let restore_capture = |expr| {
+        if let Expr::ScalarSubquery(query) = &expr
+            && let LogicalPlan::Extension(ext) = query.subquery.as_ref()
+            && let Some(capture) = ext.node.as_any().downcast_ref::<ScalarCapture>()
+        {
+            let slot = capture.slot();
+            let Some(&(qualifier, field)) = fields.get(slot) else {
+                return not_impl_err!(
+                    "No input column for dependent scalar capture {slot}"
+                );
+            };
+            let column = Column::new(qualifier.cloned(), field.name());
+            if field.data_type() != query.subquery.schema().field(0).data_type() {
+                return not_impl_err!(
+                    "Dependent scalar capture {slot} has a different type from '{column}'"
+                );
+            }
+            return Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                Arc::clone(field),
+                column,
+            )));
+        }
+        Ok(Transformed::no(expr))
+    };
+    let input = alias
+        .input
+        .as_ref()
+        .clone()
+        .transform_up(|node| {
+            node.map_expressions(|expr| expr.transform_up(restore_capture))
+        })
+        .data()?;
+    let captures = input.all_out_ref_exprs();
+    if captures.is_empty() && !demand.memoize() {
+        return not_impl_err!(
+            "SQL would share a per-row scalar without a captured column"
+        );
+    }
+    // A SELECT of one captured field without FROM returns exactly that
+    // value. Keeping it in the caller also preserves aggregate ownership.
+    if let LogicalPlan::Projection(p) = &input
+        && matches!(p.input.as_ref(), LogicalPlan::EmptyRelation(e) if e.produce_one_row)
+        && let [expr] = p.expr.as_slice()
+        && let Expr::OuterReferenceColumn(_, column) = expr.clone().unalias()
+    {
+        return Ok(Expr::Column(column));
+    }
+    Ok(Expr::ScalarSubquery(Subquery {
+        subquery: Arc::new(LogicalPlan::SubqueryAlias(
+            alias.with_input(Arc::new(input))?,
+        )),
+        outer_ref_columns: captures,
+        spans: body.spans.clone(),
+    }))
+}
 
 /// Restore lateral joins and normalize sorts before binding each SELECT's inputs.
 /// A sort key omitted from the output can remove a projection boundary.
@@ -50,8 +282,18 @@ use sqlparser::ast::Ident;
 /// Which would result in a SQL error, as `table1.foo` is not a valid reference in the context of the UNION.
 pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
-
     let transformed_plan = plan.transform_up(|plan| match plan {
+        LogicalPlan::Join(_) => plan.map_children(|input| {
+            // A join reads the groups and aggregate values in schema order.
+            // Without its own SELECT, the aggregate would group the joined rows.
+            if matches!(input, LogicalPlan::Aggregate(_)) {
+                let columns = input.schema().columns();
+                let projection =
+                    LogicalPlanBuilder::from(input).project(columns)?.build()?;
+                return Ok(Transformed::yes(projection));
+            }
+            Ok(Transformed::no(input))
+        }),
         LogicalPlan::Extension(ref extension) => {
             let Some(expansion) = extension
                 .node
