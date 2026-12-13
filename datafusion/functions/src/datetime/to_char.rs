@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use arrow::array::builder::StringBuilder;
@@ -234,7 +235,17 @@ fn to_char_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     // Lazily computed Date64 cast of the entire array, used when a Date32
     // format string contains time specifiers that the Date32 formatter
     // cannot handle. Cast once and reuse for all subsequent rows
-    let mut date64_array: Option<ArrayRef> = None;
+    let date64_array: OnceCell<ArrayRef> = OnceCell::new();
+
+    // Formatters for the most recently seen format string, reused while
+    // consecutive rows share the same format
+    let mut formatter: Option<(&str, ArrayFormatter)> = None;
+    let mut retry_formatter: Option<(&str, ArrayFormatter)> = None;
+    // Whether the Date32 formatter failed for the current format string.
+    // A Date32 value has no time part, so this failure depends only on the
+    // format (an out-of-range date also fails the Date64 retry, which
+    // returns an error), and later rows can go straight to the retry.
+    let mut date32_failed = false;
 
     for idx in 0..data_array.len() {
         if format_array.is_null(idx) || data_array.is_null(idx) {
@@ -243,8 +254,14 @@ fn to_char_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         }
 
         let format = format_array.value(idx);
-        let format_options = build_format_options(data_type, format)?;
-        let formatter = ArrayFormatter::try_new(data_array.as_ref(), &format_options)?;
+        if formatter.as_ref().is_none_or(|(f, _)| *f != format) {
+            let format_options = build_format_options(data_type, format)?;
+            let new_formatter =
+                ArrayFormatter::try_new(data_array.as_ref(), &format_options)?;
+            formatter = Some((format, new_formatter));
+            date32_failed = false;
+        }
+        let (_, current) = formatter.as_ref().unwrap();
 
         buffer.clear();
 
@@ -252,24 +269,33 @@ fn to_char_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         // but the write might fail, and there's no easy way to ensure a partial
         // write is removed from the buffer. So instead we write to a temporary
         // buffer and `append_value` on success.
-        match formatter.value(idx).write(&mut buffer) {
-            Ok(()) => builder.append_value(&buffer),
-            Err(_) if data_type == &Date32 => {
-                buffer.clear();
-                let date64_ref = match &date64_array {
-                    Some(arr) => arr.as_ref(),
-                    None => {
-                        date64_array = Some(cast(data_array.as_ref(), &Date64)?);
-                        date64_array.as_ref().unwrap().as_ref()
-                    }
-                };
-                let retry_options = build_format_options(&Date64, format)?;
-                let retry_fmt = ArrayFormatter::try_new(date64_ref, &retry_options)?;
-                retry_fmt.value(idx).write(&mut buffer)?;
-                builder.append_value(&buffer);
+        if !date32_failed {
+            match current.value(idx).write(&mut buffer) {
+                Ok(()) => {
+                    builder.append_value(&buffer);
+                    continue;
+                }
+                Err(_) if data_type == &Date32 => {
+                    buffer.clear();
+                    date32_failed = true;
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         }
+
+        // Retry a failed Date32 row with the Date64 formatter
+        if date64_array.get().is_none() {
+            let _ = date64_array.set(cast(data_array.as_ref(), &Date64)?);
+        }
+        let date64_ref = date64_array.get().unwrap().as_ref();
+        if retry_formatter.as_ref().is_none_or(|(f, _)| *f != format) {
+            let retry_options = build_format_options(&Date64, format)?;
+            let new_formatter = ArrayFormatter::try_new(date64_ref, &retry_options)?;
+            retry_formatter = Some((format, new_formatter));
+        }
+        let (_, retry_fmt) = retry_formatter.as_ref().unwrap();
+        retry_fmt.value(idx).write(&mut buffer)?;
+        builder.append_value(&buffer);
     }
 
     let result = builder.finish();
