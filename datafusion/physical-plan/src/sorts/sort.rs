@@ -765,22 +765,48 @@ impl ExternalSorter {
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
-        // If less than sort_in_place_threshold_bytes, concatenate and sort in place
+        let mut allow_coalesce = coalesce_runs && self.expr.len() == 1;
+
+        // If less than sort_in_place_threshold_bytes, concatenate and sort in place.
+        // Reserve the copy budget up front; if memory is too tight, skip
+        // concatenation and fall back to multi-batch merge without disturbing
+        // any retained spill workspace in `merge_pool`.
         if self.reservation.size() < self.sort_in_place_threshold_bytes {
-            // Concatenation can grow the ordinary sort reservation, which cannot
-            // borrow merge workspace. Return idle workspace to the execution pool
-            // so that growth can use it.
-            self.merge_pool.release_unused();
-            // Concatenate memory batches together and sort
-            let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
-            self.in_mem_batches.clear();
-            self.reservation
-                .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
-                .map_err(Self::err_with_oom_context)?;
-            let reservation = self.reservation.take();
-            let sorted_stream =
-                self.sort_batch_stream(batch, reservation, None, self.batch_size)?;
-            return Ok(self.observe_if_output(sorted_stream, is_output_stream));
+            let saved = self.reservation.size();
+            let copy_est: usize = self
+                .in_mem_batches
+                .iter()
+                .map(get_record_batch_memory_size)
+                .sum();
+            if self.reservation.try_grow(copy_est).is_ok() {
+                let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
+                let batch_size = get_reserved_bytes_for_record_batch(&batch)?;
+                match self.reservation.try_resize(batch_size) {
+                    Ok(()) => {
+                        self.in_mem_batches.clear();
+                        let reservation = self.reservation.take();
+                        let sorted_stream = self.sort_batch_stream(
+                            batch,
+                            reservation,
+                            None,
+                            self.batch_size,
+                        )?;
+                        return Ok(
+                            self.observe_if_output(sorted_stream, is_output_stream)
+                        );
+                    }
+                    Err(DataFusionError::ResourcesExhausted(_)) => {
+                        self.reservation.resize(saved);
+                        allow_coalesce = false;
+                    }
+                    Err(err) => {
+                        self.reservation.resize(saved);
+                        return Err(err);
+                    }
+                }
+            } else {
+                allow_coalesce = false;
+            }
         }
 
         // For single-column sorts, coalesce the buffered batches into fewer,
@@ -789,7 +815,7 @@ impl ExternalSorter {
         // left as one run per batch: the row-format merge of many small runs
         // beats sorting a few large runs with the lexicographic comparator.
         let batches = std::mem::take(&mut self.in_mem_batches);
-        let runs = if coalesce_runs && self.expr.len() == 1 {
+        let runs = if allow_coalesce {
             self.coalesce_in_mem_batches_into_runs(batches)?
         } else {
             batches
@@ -915,16 +941,39 @@ impl ExternalSorter {
         let mut counter = self.new_buffered_batches_counter();
 
         // Flush a group into a run, skipping the copy for a single-batch group.
+        // Reserve the temporary copy budget before concatenating so a tight pool
+        // falls back to the already-reserved input batches instead of OOMing or
+        // retaining all old batches across groups.
         let flush = |group: &mut Vec<RecordBatch>,
                      runs: &mut Vec<RecordBatch>,
+                     reservation: &mut MemoryReservation,
                      schema: &SchemaRef|
          -> Result<()> {
             match group.len() {
                 0 => {}
                 1 => runs.push(group.pop().unwrap()),
                 _ => {
-                    runs.push(concat_batches(schema, group.iter())?);
+                    let copy_est: usize =
+                        group.iter().map(get_record_batch_memory_size).sum();
+                    let saved = reservation.size();
+                    if reservation.try_grow(copy_est).is_err() {
+                        runs.append(group);
+                        return Ok(());
+                    }
+                    let merged = concat_batches(schema, group.iter())?;
+                    let merged_bytes = get_reserved_bytes_for_record_batch(&merged)?;
+                    if merged_bytes > copy_est
+                        && reservation.try_grow(merged_bytes - copy_est).is_err()
+                    {
+                        reservation.resize(saved);
+                        runs.append(group);
+                        return Ok(());
+                    }
+                    // Shrink any over-estimate while keeping `merged_bytes` covered
+                    // until the end-of-loop deduplicated resize.
+                    reservation.resize(saved + merged_bytes);
                     group.clear();
+                    runs.push(merged);
                 }
             }
             Ok(())
@@ -934,15 +983,17 @@ impl ExternalSorter {
             let bytes =
                 get_reserved_bytes_for_next_record_batch(&batch, counter.as_mut())?;
             if !group.is_empty() && group_bytes.saturating_add(bytes) > target {
-                flush(&mut group, &mut runs, &self.schema)?;
+                flush(&mut group, &mut runs, &mut self.reservation, &self.schema)?;
                 group_bytes = 0;
             }
             group_bytes += bytes;
             group.push(batch);
         }
-        flush(&mut group, &mut runs, &self.schema)?;
+        flush(&mut group, &mut runs, &mut self.reservation, &self.schema)?;
 
-        // Realign the reservation: concatenation may shift the footprint slightly.
+        // Realign the reservation to the deduplicated footprint of `runs`.
+        // Each concatenated run already grew `self.reservation` by its full
+        // `merged_bytes`, so `total <= self.reservation.size()` (a pure shrink).
         let mut counter = self.new_buffered_batches_counter();
         let total: usize = runs
             .iter()
@@ -3226,6 +3277,112 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Build 6 descending Int32 batches sharing one underlying Arrow buffer so
+    /// deduplicated buffered reservation is much smaller than the concatenated
+    /// copy footprint, and run `SortExec` with a pool tight enough to reject
+    /// optional concatenation while permitting multi-batch in-memory merge.
+    async fn run_shared_buffer_concat_oom_fallback_case(
+        threshold_from_buffered: impl FnOnce(usize) -> usize,
+    ) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let rows_per_batch = 1024usize;
+        let keys: Vec<i32> = (0..rows_per_batch as i32).rev().collect();
+        let base = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(keys.clone()))],
+        )?;
+        let num_batches = 6usize;
+        let batches = vec![base; num_batches];
+        let mut expected = Vec::with_capacity(rows_per_batch * num_batches);
+        for _ in 0..num_batches {
+            expected.extend_from_slice(&keys);
+        }
+        expected.sort_unstable();
+
+        let mut counter = RecordBatchMemoryCounter::new();
+        let buffered_bytes: usize = batches
+            .iter()
+            .map(|b| get_reserved_bytes_for_next_record_batch(b, Some(&mut counter)))
+            .sum::<Result<usize>>()?;
+        let concat_bytes =
+            get_reserved_bytes_for_record_batch(&concat_batches(&schema, &batches)?)?;
+        let single_batch_bytes = get_record_batch_memory_size(&batches[0]);
+        let pool_size = buffered_bytes + single_batch_bytes * 2;
+        assert!(
+            concat_bytes > pool_size,
+            "expected concat_bytes ({concat_bytes}) > pool_size ({pool_size})"
+        );
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_size)))
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_runtime(runtime)
+                .with_session_config(
+                    SessionConfig::new()
+                        .with_batch_size(256)
+                        .with_sort_in_place_threshold_bytes(threshold_from_buffered(
+                            buffered_bytes,
+                        ))
+                        .with_sort_spill_reservation_bytes(single_batch_bytes / 2),
+                ),
+        );
+
+        let sort_exec = Arc::new(SortExec::new(
+            [PhysicalSortExpr {
+                expr: col("a", &schema)?,
+                options: SortOptions::default(),
+            }]
+            .into(),
+            TestMemoryExec::try_new_exec(
+                std::slice::from_ref(&batches),
+                Arc::clone(&schema),
+                None,
+            )?,
+        ));
+
+        let result = collect(
+            Arc::clone(&sort_exec) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&task_ctx),
+        )
+        .await?;
+
+        let mut got = Vec::with_capacity(expected.len());
+        for batch in &result {
+            let arr = as_primitive_array::<Int32Type>(batch.column(0))?;
+            got.extend_from_slice(arr.values());
+        }
+        assert_eq!(got, expected);
+        assert_eq!(
+            sort_exec.metrics().unwrap().spill_count().unwrap_or(0),
+            0,
+            "fallback should merge already-reserved in-memory runs without spilling"
+        );
+        assert_eq!(
+            task_ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "all reservations must be released after sort finishes"
+        );
+        Ok(())
+    }
+
+    /// Regression test: if optional in-place `concat_batches` exceeds the
+    /// remaining pool budget, `ExternalSorter` must fall back to sorting the
+    /// already-reserved batches instead of OOMing.
+    #[tokio::test]
+    async fn test_in_mem_sort_in_place_concat_oom_falls_back() -> Result<()> {
+        run_shared_buffer_concat_oom_fallback_case(|buffered| buffered * 2).await
+    }
+
+    /// Regression test: if optional single-column `coalesce_in_mem_batches_into_runs`
+    /// exceeds the remaining pool budget, `ExternalSorter` must fall back to the
+    /// already-reserved input batches instead of OOMing.
+    #[tokio::test]
+    async fn test_in_mem_sort_coalesce_runs_oom_falls_back() -> Result<()> {
+        run_shared_buffer_concat_oom_fallback_case(|buffered| buffered / 2).await
     }
 
     #[tokio::test]
