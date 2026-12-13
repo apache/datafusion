@@ -177,6 +177,39 @@ membership test into each clause could run it twice. Putting it only inside
 a conditional branch could skip it entirely. The cast still belongs in the
 `ELSE` arm. The two output rows are `(1, true, 7)` and `(2, NULL, 222)`.
 
+## Keeping columns with the same name
+
+Both output columns below are named `mark`. The first comes from `b` and
+the second from `a`. In DataFusion, the unnamed subquery preserves the
+qualifiers on those columns. Giving the subquery a table alias would hide
+`a` and `b` from the outer query.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+CREATE TABLE lookup_keys AS SELECT * FROM (VALUES ('4')) t(s);
+
+SELECT b.mark, a.mark
+FROM (
+  SELECT a.mark, b.mark,
+         EXISTS (SELECT 1 FROM lookup_keys i WHERE CAST(i.s AS BIGINT) = b.mark) AS found
+  FROM (VALUES (1), (2)) a(mark)
+  CROSS JOIN (VALUES (3), (4)) b(mark)
+)
+WHERE a.mark = 1 OR found
+ORDER BY a.mark, b.mark;
+
+DROP TABLE lookup_keys;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The rows are `(3, 1)`, `(4, 1)` and `(4, 2)`. The filter reads `found`,
+but the result has only the two selected columns, even with `LIMIT 0`.
+When reconstructing SQL, `plan_to_sql` checks the width of the SELECT
+list against the logical output. Width alone cannot detect a swap of
+these two columns. Their values distinguish them.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding

@@ -29,6 +29,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
+use datafusion::dataframe::DataFrame;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::{
@@ -1575,6 +1576,10 @@ async fn join_context() -> Result<SessionContext> {
     Ok(ctx)
 }
 
+// For each correlated operator, use different values in same-named columns
+// and include a LIMIT 0 case. Both SQL modes must preserve the public schema
+// even when there are no batches. Use join_roundtrips and compare sorted
+// results when the query leaves row order unspecified.
 async fn assert_join_roundtrip(sql: &str, expected: &[&str]) -> Result<()> {
     let ctx = join_context().await?;
     assert_join_roundtrip_in(&ctx, sql, expected).await
@@ -1585,25 +1590,116 @@ async fn assert_join_roundtrip_in(
     sql: &str,
     expected: &[&str],
 ) -> Result<()> {
-    let state = ctx.state();
-    let original = state.create_logical_plan(sql).await?;
-    let optimized = state.optimize(&original)?;
-    for (query, source) in [
-        (sql.to_owned(), &original),
-        (plan_to_sql(&original)?.to_string(), &original),
-        (plan_to_sql(&optimized)?.to_string(), &optimized),
-    ] {
-        let df = ctx.sql(&query).await?;
-        assert_eq!(
-            df.schema().as_arrow(),
-            source.schema().as_arrow(),
-            "{query}"
-        );
-        let result = df.collect().await?;
-        let rows = arrow::util::pretty::pretty_format_batches(&result)?.to_string();
-        assert_eq!(rows, expected.join("\n"), "{query}");
-    }
+    let batches = join_roundtrip_rows(ctx, sql).await?;
+    let rows = arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
+    assert_eq!(rows, expected.join("\n"), "{sql}");
     Ok(())
+}
+
+// These queries either specify the row order or have at most one distinct row.
+async fn join_roundtrip_rows(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<Vec<RecordBatch>> {
+    let mut native = None;
+    let mut batches = vec![];
+    for (mode, frame) in join_roundtrips(ctx, sql, OutputNullability::Unchanged).await? {
+        let schema = frame.schema().inner().clone();
+        let result = frame.collect().await?;
+        let batch = arrow::compute::concat_batches(&schema, &result)?;
+        if let Some(expected) = &native {
+            assert_output_values(mode, sql, expected, &batch);
+        } else {
+            batches = result;
+            native = Some(batch);
+        }
+    }
+    Ok(batches)
+}
+
+fn assert_output_values(
+    mode: &str,
+    sql: &str,
+    expected: &RecordBatch,
+    actual: &RecordBatch,
+) {
+    assert_output_schema(mode, sql, expected.schema_ref(), actual.schema_ref());
+    assert_eq!(actual.num_rows(), expected.num_rows(), "{mode}: {sql}");
+    for index in 0..expected.num_columns() {
+        assert_eq!(
+            actual.column(index),
+            expected.column(index),
+            "{mode} values at position {}: {sql}",
+            index + 1
+        );
+    }
+}
+
+fn assert_output_schema(mode: &str, sql: &str, expected: &Schema, actual: &Schema) {
+    for index in 0..expected.fields().len().max(actual.fields().len()) {
+        assert_eq!(
+            actual.fields().get(index),
+            expected.fields().get(index),
+            "{mode} field at position {}: {sql}",
+            index + 1
+        );
+    }
+    assert_eq!(actual.metadata(), expected.metadata(), "{mode}: {sql}");
+}
+
+enum OutputNullability {
+    Unchanged,
+    // Only the optimizer's internal mark is nullable. SQL EXISTS is total.
+    ExistsMark(usize),
+    // Optimizing a scalar COUNT to a left join loses the non-null guarantee
+    // before rendering. Replanning that join retains its nullable field.
+    LeftJoinedCount(usize),
+}
+
+async fn join_roundtrips(
+    ctx: &SessionContext,
+    sql: &str,
+    nullability: OutputNullability,
+) -> Result<Vec<(&'static str, DataFrame)>> {
+    let frame = ctx.sql(sql).await?;
+    let original = frame.logical_plan();
+    let optimized = ctx.state().optimize(original)?;
+    let public = original.schema().as_arrow();
+    let mut fields = public.fields().to_vec();
+    if let OutputNullability::ExistsMark(index)
+    | OutputNullability::LeftJoinedCount(index) = nullability
+    {
+        assert!(!public.field(index).is_nullable());
+        fields[index] = Arc::new(public.field(index).clone().with_nullable(true));
+    }
+    let expected_plan = Schema::new_with_metadata(fields, public.metadata().clone());
+    assert_output_schema(
+        "optimized plan",
+        sql,
+        &expected_plan,
+        optimized.schema().as_arrow(),
+    );
+    let expected_sql = match nullability {
+        OutputNullability::Unchanged | OutputNullability::ExistsMark(_) => public,
+        OutputNullability::LeftJoinedCount(_) => &expected_plan,
+    };
+    let mut frames = vec![];
+    for (mode, source, expected) in [
+        ("original SQL", original, public),
+        ("optimized SQL", &optimized, expected_sql),
+    ] {
+        let query = plan_to_sql(source)
+            .map_err(|e| e.context(format!("{mode}: {sql}")))?
+            .to_string();
+        let restored = ctx
+            .sql(&query)
+            .await
+            .map_err(|e| e.context(format!("{mode}: {query}")))?;
+        assert_output_schema(mode, &query, expected, restored.schema().as_arrow());
+        frames.push((mode, restored));
+    }
+    frames.insert(0, ("native", frame));
+    Ok(frames)
 }
 
 async fn assert_lateral_projection(columns: &str, expected: &[&str]) -> Result<()> {
@@ -1703,7 +1799,6 @@ async fn roundtrip_public_fields_empty_asof() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_public_fields_permutations() -> Result<()> {
     let ctx = join_context().await?;
-    let state = ctx.state();
     let source = "FROM (VALUES (1,5),(1,5),(2,NULL),(3,7)) __input_1(id,k)
         LEFT JOIN LATERAL (
             SELECT i.k, i.id FROM (VALUES (5,91),(7,92)) i(k,id)
@@ -1718,19 +1813,7 @@ async fn roundtrip_public_fields_permutations() -> Result<()> {
                 "SELECT {}, __cte_1.id AS c1 {source} {filter} ORDER BY __input_1.id",
                 columns.join(", ")
             );
-            let original = state.create_logical_plan(&query).await?;
-            let optimized = state.optimize(&original)?;
-            let native = ctx.sql(&query).await?.collect().await?;
-            for plan in [&original, &optimized] {
-                let sql = plan_to_sql(plan)?.to_string();
-                let df = ctx.sql(&sql).await?;
-                assert_eq!(
-                    df.schema().as_arrow(),
-                    original.schema().as_arrow(),
-                    "{sql}"
-                );
-                assert_eq!(df.collect().await?, native, "{sql}");
-            }
+            join_roundtrip_rows(&ctx, &query).await?;
         }
     }
     Ok(())
@@ -2088,11 +2171,19 @@ async fn roundtrip_join_set_inputs() -> Result<()> {
 
 #[tokio::test]
 async fn roundtrip_join_scalar_source() -> Result<()> {
-    assert_join_roundtrip(
-        "SELECT (SELECT COUNT(o.k)) AS n FROM (VALUES (1), (NULL), (2)) o(k)",
-        &["+---+", "| n |", "+---+", "| 2 |", "+---+"],
-    )
-    .await
+    let ctx = join_context().await?;
+    let sql = "SELECT (SELECT COUNT(o.k)) AS n FROM (VALUES (1), (NULL), (2)) o(k)";
+    // The optimizer puts the count on the nullable side of a left join.
+    // Its SQL reconstruction has the same guarantee as that join.
+    for (_, frame) in
+        join_roundtrips(&ctx, sql, OutputNullability::LeftJoinedCount(0)).await?
+    {
+        datafusion::assert_batches_eq!(
+            ["+---+", "| n |", "+---+", "| 2 |", "+---+"],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2213,14 +2304,14 @@ async fn roundtrip_join_shared_projections() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_join_nested_marks() -> Result<()> {
     let ctx = join_context().await?;
-    let state = ctx.state();
     let member = "o.k IN (SELECT i.v FROM (VALUES (1,1), (2,NULL), (3,7)) i(k,v)
                            WHERE i.k = o.k)";
     let present = "EXISTS (SELECT 1 FROM (VALUES (1), (3)) j(k) WHERE j.k = o.k)";
     let requests = "(VALUES (1,1), (2,2), (3,3), (4,2), (5,NULL)) o(id,k)";
-    for (select, expected) in [
+    for (select, nullability, expected) in [
         (
             format!("({member}) AS mem, {present} AS present"),
+            OutputNullability::ExistsMark(2),
             [
                 "+----+-------+---------+",
                 "| id | mem   | present |",
@@ -2235,6 +2326,7 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
         ),
         (
             format!("{present} AS present, ({member}) AS mem"),
+            OutputNullability::ExistsMark(1),
             [
                 "+----+---------+-------+",
                 "| id | present | mem   |",
@@ -2251,6 +2343,7 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
             format!(
                 "CASE WHEN {member} THEN 2 WHEN {present} THEN 1 ELSE 0 END AS weight"
             ),
+            OutputNullability::Unchanged,
             [
                 "+----+--------+",
                 "| id | weight |",
@@ -2265,21 +2358,9 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
         ),
     ] {
         let sql = format!("SELECT o.id, {select} FROM {requests} ORDER BY o.id");
-        let original = state.create_logical_plan(&sql).await?;
-        let optimized = state.optimize(&original)?;
-        // The optimizer conservatively marks every mark column nullable.
-        // SQL EXISTS has a non-nullable result in either reconstruction.
-        for query in [
-            sql,
-            plan_to_sql(&original)?.to_string(),
-            plan_to_sql(&optimized)?.to_string(),
-        ] {
-            let df = ctx.sql(&query).await?;
-            assert_eq!(
-                df.schema().as_arrow(),
-                original.schema().as_arrow(),
-                "{query}"
-            );
+        // The optimizer gives EXISTS a nullable mark. Both SQL plans recover
+        // the required Boolean, including when it follows an IN result.
+        for (_, df) in join_roundtrips(&ctx, &sql, nullability).await? {
             let result = df.collect().await?;
             datafusion::assert_batches_eq!(expected, &result);
         }
@@ -2359,13 +2440,6 @@ async fn roundtrip_mark_names_in_sibling_inputs() -> Result<()> {
                 let sql = format!(
                     "SELECT {fields} FROM {left} CROSS JOIN {right} ORDER BY y.mark"
                 );
-                let state = ctx.state();
-                let plan = state.create_logical_plan(&sql).await?;
-                assert_eq!(
-                    state.optimize(&plan)?.schema().as_arrow(),
-                    plan.schema().as_arrow(),
-                    "{sql}"
-                );
                 assert_join_roundtrip_in(&ctx, &sql, &rows).await?;
             }
         }
@@ -2379,7 +2453,6 @@ async fn roundtrip_mark_filter_and_conditional_projection() -> Result<()> {
     use arrow::datatypes::Int64Type;
 
     let ctx = join_context().await?;
-    let state = ctx.state();
     for (owner, name) in [("o", "found"), ("__input_1", "mark")] {
         for (requests, lookup, invalid) in [
             (true, true, false),
@@ -2404,8 +2477,6 @@ async fn roundtrip_mark_filter_and_conditional_projection() -> Result<()> {
                  ) x
                  WHERE x.{name} IS NOT FALSE OR x.id <> 2 ORDER BY x.id"
             );
-            let original = state.create_logical_plan(&sql).await?;
-            let optimized = state.optimize(&original)?;
             let expected = match (requests, lookup) {
                 (false, _) => vec![],
                 (true, false) => vec![
@@ -2421,17 +2492,9 @@ async fn roundtrip_mark_filter_and_conditional_projection() -> Result<()> {
                     (4, Some(false), 244),
                 ],
             };
-            for query in [
-                sql,
-                plan_to_sql(&original)?.to_string(),
-                plan_to_sql(&optimized)?.to_string(),
-            ] {
-                let df = ctx.sql(&query).await?;
-                assert_eq!(
-                    df.schema().as_arrow(),
-                    original.schema().as_arrow(),
-                    "{query}"
-                );
+            for (mode, df) in
+                join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?
+            {
                 let batches = df.collect().await;
                 if invalid {
                     let err = batches.unwrap_err();
@@ -2455,7 +2518,7 @@ async fn roundtrip_mark_filter_and_conditional_projection() -> Result<()> {
                         )
                     }));
                 }
-                assert_eq!(rows, expected, "{query}");
+                assert_eq!(rows, expected, "{mode}: {sql}");
             }
         }
     }
@@ -2496,6 +2559,286 @@ async fn roundtrip_mark_filters_retain_both_inputs() -> Result<()> {
             ],
         )
         .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_filtered_projection_owners() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE lookup AS SELECT * FROM (VALUES ('4')) t(s)")
+        .await?;
+    let source =
+        "FROM (VALUES (1), (1), (2)) a(mark) CROSS JOIN (VALUES (3), (4)) b(mark)";
+    for (first, second, rows) in [
+        (
+            "a",
+            "b",
+            [
+                "| 1    | 3    |",
+                "| 1    | 3    |",
+                "| 1    | 4    |",
+                "| 1    | 4    |",
+                "| 2    | 4    |",
+            ],
+        ),
+        (
+            "b",
+            "a",
+            [
+                "| 3    | 1    |",
+                "| 3    | 1    |",
+                "| 4    | 1    |",
+                "| 4    | 1    |",
+                "| 4    | 2    |",
+            ],
+        ),
+    ] {
+        let query = format!(
+            "SELECT {first}.mark, {second}.mark FROM (
+               SELECT a.mark, b.mark, EXISTS (
+                 SELECT 1 FROM lookup i WHERE CAST(i.s AS BIGINT) = b.mark
+               ) AS m {source}
+             ) WHERE a.mark=1 OR m ORDER BY a.mark, b.mark"
+        );
+        let mut expected = vec!["+------+------+", "| mark | mark |", "+------+------+"];
+        expected.extend(rows);
+        expected.push("+------+------+");
+        assert_join_roundtrip_in(&ctx, &query, &expected).await?;
+        assert_join_roundtrip_in(&ctx, &format!("{query} LIMIT 0"), &["++", "++"])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_projection_between_marks() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE lookup AS SELECT * FROM (VALUES ('4')) t(s)")
+        .await?;
+    assert_join_roundtrip_in(
+        &ctx,
+        "SELECT a.mark, b.mark, a.__mark_1 FROM (VALUES (1,11), (2,22)) a(mark,__mark_1)
+         CROSS JOIN (VALUES (3), (4)) b(mark)
+         WHERE (a.mark=1 OR EXISTS (SELECT 1 FROM lookup i WHERE CAST(i.s AS BIGINT)=b.mark))
+           AND (b.mark=3 OR EXISTS (SELECT 1 FROM (VALUES (2)) i(k) WHERE i.k=a.mark))
+         ORDER BY a.mark, b.mark",
+        &["+------+------+----------+", "| mark | mark | __mark_1 |", "+------+------+----------+",
+          "| 1    | 3    | 11       |", "| 2    | 4    | 22       |", "+------+------+----------+"],
+    ).await
+}
+
+#[tokio::test]
+async fn roundtrip_asof_scan_outputs() -> Result<()> {
+    use datafusion_expr::{AsOfMatch, LogicalPlan, Operator, col, table_scan};
+    let ctx = join_context().await?;
+    for (name, values) in [
+        ("requests", "(10,1,2,55)"),
+        ("readings", "(7,91,1,77), (9,92,3,88)"),
+    ] {
+        ctx.sql(&format!(
+            "CREATE TABLE {name} AS SELECT * FROM (VALUES {values}) t(ts,id,v,hidden)"
+        ))
+        .await?;
+    }
+    let schema = ctx.table("requests").await?.schema().as_arrow().clone();
+    for (left, right) in [(None, Some(vec![1, 0, 2])), (Some(vec![1, 0, 2]), None)] {
+        let logical = table_scan(Some("requests"), &schema, left)?
+            .asof_join_on(
+                table_scan(Some("readings"), &schema, right)?.build()?,
+                None,
+                col("requests.ts").gt_eq(col("readings.ts")),
+            )?
+            .build()?;
+        let LogicalPlan::AsOfJoin(join) = logical else {
+            unreachable!()
+        };
+        for bounded in [false, true] {
+            let bound = bounded.then(|| {
+                AsOfMatch::new(col("requests.v"), Operator::Gt, col("readings.v"))
+            });
+            let plan = LogicalPlan::AsOfJoin(join.clone().with_bound(bound)?);
+            let sql = plan_to_sql(&plan)?.to_string();
+            let frame = ctx.sql(&sql).await?;
+            assert_output_schema(
+                "ASOF",
+                &sql,
+                plan.schema().as_arrow(),
+                frame.schema().as_arrow(),
+            );
+            let projected = frame.select(vec![
+                col("requests.id").alias("request"),
+                col("readings.id").alias("reading"),
+            ])?;
+            let value = if bounded { 91 } else { 92 };
+            datafusion::assert_batches_eq!(
+                [
+                    "+---------+---------+",
+                    "| request | reading |",
+                    "+---------+---------+",
+                    &format!("| 1       | {value}      |"),
+                    "+---------+---------+"
+                ],
+                &projected.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_asof_lookup_alias() -> Result<()> {
+    use arrow::array::{ArrayRef, Int64Array};
+    use datafusion_expr::{AsOfMatch, LogicalPlan, LogicalPlanBuilder, Operator, col};
+
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE a AS SELECT * FROM (VALUES (10,3)) t(ts,v)")
+        .await?;
+    ctx.sql("CREATE TABLE i AS SELECT * FROM (VALUES (7,2,71),(9,4,91)) t(ts,v,hidden)")
+        .await?;
+    ctx.sql("CREATE TABLE j AS SELECT * FROM (VALUES (11)) t(other)")
+        .await?;
+    for extra in ["", ", i.hidden"] {
+        let right = ctx
+            .sql(&format!(
+                "SELECT j.other, i.ts, i.v{extra} FROM i CROSS JOIN j"
+            ))
+            .await?
+            .into_unoptimized_plan();
+        let plan =
+            LogicalPlanBuilder::from(ctx.table("a").await?.into_unoptimized_plan())
+                .asof_join_on(right, None, col("a.ts").gt_eq(col("i.ts")))?
+                .build()?;
+        let LogicalPlan::AsOfJoin(join) = plan else {
+            unreachable!()
+        };
+        let bound = AsOfMatch::new(col("a.v"), Operator::Gt, col("i.v"));
+        let plan = LogicalPlan::AsOfJoin(join.with_bound(Some(bound))?);
+        let sql = Unparser::new(&PostgreSqlDialect {})
+            .plan_to_sql(&plan)?
+            .to_string();
+        let frame = ctx.sql(&sql).await?;
+        assert_output_schema(
+            "bounded ASOF",
+            &sql,
+            plan.schema().as_arrow(),
+            frame.schema().as_arrow(),
+        );
+        // The latest reading fails the bound. The other input contributes
+        // 11 before the winning timestamp, even when a field is hidden.
+        let values = if extra.is_empty() {
+            vec![10, 3, 11, 7, 2]
+        } else {
+            vec![10, 3, 11, 7, 2, 71]
+        };
+        let schema = plan.schema().inner();
+        let expected = RecordBatch::try_new(
+            Arc::clone(schema),
+            values
+                .into_iter()
+                .map(|value| Arc::new(Int64Array::from(vec![value])) as ArrayRef)
+                .collect(),
+        )?;
+        let actual = arrow::compute::concat_batches(schema, &frame.collect().await?)?;
+        assert_output_values("bounded ASOF", &sql, &expected, &actual);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_asof_derived_owners() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT a.id, b.id, r.id, a.ts, r.ts FROM (
+           SELECT a.id,b.id,a.ts,a.v FROM (VALUES (10,1,2),(10,2,4)) a(ts,id,v)
+           CROSS JOIN (VALUES (101),(102)) b(id) ORDER BY a.id,b.id LIMIT 3
+         ) ASOF JOIN LATERAL (
+           SELECT i.id,i.ts FROM (VALUES (7,91,1),(9,92,3)) i(ts,id,v) WHERE i.v<a.v
+         ) r MATCH_CONDITION (a.ts >= r.ts) ORDER BY a.id,b.id",
+        &[
+            "+----+-----+----+----+----+",
+            "| id | id  | id | ts | ts |",
+            "+----+-----+----+----+----+",
+            "| 1  | 101 | 91 | 10 | 7  |",
+            "| 1  | 102 | 91 | 10 | 7  |",
+            "| 2  | 101 | 92 | 10 | 9  |",
+            "+----+-----+----+----+----+",
+        ],
+    )
+    .await?;
+    assert_join_roundtrip(
+        "SELECT a.id,i.id,j.id,a.ts,i.ts FROM (VALUES (10,1,2),(10,2,4)) a(ts,id,v)
+         ASOF JOIN LATERAL (
+           SELECT j.id,i.ts,i.id FROM (VALUES (7,91,1),(9,92,3)) i(ts,id,v)
+           CROSS JOIN (VALUES (111)) j(id) WHERE i.v<a.v
+         ) MATCH_CONDITION (a.ts >= i.ts) ORDER BY a.id",
+        &[
+            "+----+----+-----+----+----+",
+            "| id | id | id  | ts | ts |",
+            "+----+----+-----+----+----+",
+            "| 1  | 91 | 111 | 10 | 7  |",
+            "| 2  | 92 | 111 | 10 | 9  |",
+            "+----+----+-----+----+----+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_nested_full_join_outputs() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT o.k, j.lv, j.rv FROM (VALUES (0), (1)) o(k)
+        CROSS JOIN LATERAL (
+            SELECT l.v AS lv, r.v AS rv
+            FROM (SELECT v FROM (VALUES (0,1),(0,1),(0,2)) l(k,v) WHERE l.k=o.k) l
+            FULL JOIN (VALUES (1),(3)) r(v)
+              ON EXISTS (SELECT 1 FROM (VALUES (1,1)) p(lv,rv)
+                         WHERE p.lv=l.v AND p.rv=r.v)
+        ) j";
+    for (_, frame) in join_roundtrips(&ctx, sql, OutputNullability::Unchanged).await? {
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+----+----+",
+                "| k | lv | rv |",
+                "+---+----+----+",
+                "| 0 |    | 3  |",
+                "| 0 | 1  | 1  |",
+                "| 0 | 1  | 1  |",
+                "| 0 | 2  |    |",
+                "| 1 |    | 1  |",
+                "| 1 |    | 3  |",
+                "+---+----+----+",
+            ],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_union_mark_owners() -> Result<()> {
+    let ctx = join_context().await?;
+    let source = "FROM (
+        SELECT a.mark,b.mark, EXISTS (SELECT 1 FROM (VALUES (4)) i(k) WHERE i.k=b.mark) AS m
+        FROM (VALUES (1),(2)) a(mark) CROSS JOIN (VALUES (3),(4)) b(mark)
+    ) WHERE a.mark=1 OR m";
+    let sql =
+        format!("SELECT a.mark,b.mark {source} UNION ALL SELECT b.mark,a.mark {source}");
+    for (_, frame) in join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await? {
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+------+--------+",
+                "| mark | mark_1 |",
+                "+------+--------+",
+                "| 1    | 3      |",
+                "| 1    | 4      |",
+                "| 2    | 4      |",
+                "| 3    | 1      |",
+                "| 4    | 1      |",
+                "| 4    | 2      |",
+                "+------+--------+"
+            ],
+            &frame.collect().await?
+        );
     }
     Ok(())
 }

@@ -60,6 +60,23 @@ use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
 
 #[test]
+fn projection_with_missing_input() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]);
+    let input = Arc::new(table_scan(Some("a"), &schema, None)?.build()?);
+    let projection = datafusion_expr::Projection::try_new_with_schema(
+        vec![col("a.id"), col("b.k")],
+        Arc::clone(&input),
+        Arc::clone(input.schema()),
+    )?;
+    let err = plan_to_sql(&LogicalPlan::Projection(projection)).unwrap_err();
+    assert_contains!(err.to_string(), "position 2 requires 'b.k'");
+    Ok(())
+}
+
+#[test]
 fn test_roundtrip_expr_1() {
     let expr = roundtrip_expr(TableReference::bare("person"), "age > 35").unwrap();
     assert_snapshot!(expr, @"(age > 35)");
@@ -2911,6 +2928,9 @@ fn test_unparse_extension_to_sql() -> Result<()> {
         node: Arc::new(extension),
     });
 
+    let limited = LogicalPlanBuilder::from(extension.clone())
+        .limit(0, Some(3))?
+        .build()?;
     let plan = LogicalPlanBuilder::from(extension)
         .project(vec![col("j1_id").alias("user_id")])?
         .build()?;
@@ -2918,6 +2938,10 @@ fn test_unparse_extension_to_sql() -> Result<()> {
         Arc::new(MockSqlUnparser {}),
         Arc::new(UnusedUnparser {}),
     ]);
+    assert_snapshot!(
+        unparser.plan_to_sql(&limited)?,
+        @"SELECT * FROM (SELECT j1.j1_id, j1.j1_string FROM j1) LIMIT 3"
+    );
     let sql = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,

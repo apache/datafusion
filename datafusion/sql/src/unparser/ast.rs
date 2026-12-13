@@ -142,7 +142,7 @@ pub struct SelectBuilder {
     top: Option<ast::Top>,
     /// Projection items for the SELECT clause.
     ///
-    /// This field uses `Option` to distinguish between three distinct states:
+    /// This field uses `Option` to distinguish between four states:
     /// - `None`: No projection has been set (not yet initialized)
     /// - `Some(vec![])`: Empty projection explicitly set (generates `SELECT FROM ...` or `SELECT 1 FROM ...`)
     /// - `Some(vec![SelectItem::Wildcard(...)])`: Wildcard projection (generates `SELECT * FROM ...`)
@@ -150,6 +150,7 @@ pub struct SelectBuilder {
     ///
     /// Use `projection()` to set this field and `already_projected()` to check if it has been set.
     projection: Option<Vec<ast::SelectItem>>,
+    declared_width: Option<usize>,
     into: Option<ast::SelectInto>,
     from: Vec<TableWithJoinsBuilder>,
     lateral_views: Vec<ast::LateralView>,
@@ -217,11 +218,53 @@ impl SelectBuilder {
         self.top = value;
         self
     }
+    // The relation supplies the width of its wildcard, including when a
+    // custom unparser supplies the wildcard explicitly.
+    pub(super) fn project_source(&mut self, width: usize) {
+        if !self.already_projected() {
+            self.projection(vec![ast::SelectItem::Wildcard(Default::default())]);
+        }
+        if self.projected_width().is_none() {
+            self.declared_width = Some(width);
+        }
+    }
+
+    pub(super) fn append_projection(&mut self, item: ast::SelectItem) {
+        if let Some(width) = &mut self.declared_width {
+            *width += 1;
+        }
+        self.projection.get_or_insert_default().push(item);
+    }
+
+    pub(super) fn carries_empty_projection(&self) -> bool {
+        matches!(
+            self.projection.as_deref(),
+            Some([ast::SelectItem::UnnamedExpr(ast::Expr::Value(value))])
+                if matches!(&value.value, ast::Value::Number(n, false) if n == "1")
+        )
+    }
+
+    pub(super) fn projected_width(&self) -> Option<usize> {
+        let items = self.projection.as_ref()?;
+        if items.iter().any(|item| {
+            matches!(
+                item,
+                ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(_, _)
+            )
+        }) {
+            self.declared_width
+        } else {
+            Some(items.len())
+        }
+    }
+
     pub fn projection(&mut self, value: Vec<ast::SelectItem>) -> &mut Self {
+        self.declared_width = None;
         self.projection = Some(value);
         self
     }
     pub fn pop_projections(&mut self) -> Vec<ast::SelectItem> {
+        self.declared_width = None;
         self.projection.take().unwrap_or_default()
     }
     /// Returns true if a projection has been explicitly set via `projection()`.
@@ -424,6 +467,7 @@ impl SelectBuilder {
             distinct: Default::default(),
             top: Default::default(),
             projection: None,
+            declared_width: None,
             into: Default::default(),
             from: Default::default(),
             lateral_views: Default::default(),

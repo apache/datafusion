@@ -15,6 +15,22 @@ use datafusion_expr::{
 };
 use sqlparser::ast::{self, helpers::attached_token::AttachedToken};
 
+impl CteNames {
+    pub(super) fn reader_column(
+        &self,
+        scan: &MaterializedCteScan,
+        index: usize,
+    ) -> Result<&str> {
+        let slot = scan.projection().map_or(index, |slots| slots[index]);
+        self.columns.get(slot).map(String::as_str).ok_or_else(|| {
+            internal_datafusion_err!(
+                "CTE '{}' reader position {} needs producer column {}, but the producer has {} fields",
+                scan.name(), index + 1, slot + 1, self.columns.len()
+            )
+        })
+    }
+}
+
 impl Unparser<'_> {
     pub(super) fn materialized_cte_to_sql(
         &self,
@@ -46,10 +62,8 @@ impl Unparser<'_> {
             }
             body => body,
         };
-        // Implicit SELECT * can expand across both join inputs. The WITH
-        // column list must follow the logical output order exactly.
         let projected;
-        let body = if matches!(body, LogicalPlan::Join(_) | LogicalPlan::Aggregate(_)) {
+        let body = if matches!(body, LogicalPlan::Aggregate(_)) {
             projected = LogicalPlanBuilder::from(body.clone())
                 .project(body.schema().columns())?
                 .build()?;
@@ -104,7 +118,7 @@ impl Unparser<'_> {
             self.new_ident_quoted_if_needs(name.table.clone()),
         ]));
         if let SelectInputs::Reader(fields) = &self.inputs {
-            table.alias(fields.alias.clone());
+            table.alias(self.input_alias(fields, scan.schema())?);
             if !select.already_projected() {
                 select.projection(self.input_select_items(scan.schema())?);
             }
@@ -120,11 +134,10 @@ impl Unparser<'_> {
         let mut projection = vec![];
         let qualifier = scan.schema().iter().find_map(|(q, _)| q);
         for (index, field) in scan.schema().fields().iter().enumerate() {
-            let slot = scan.projection().map_or(index, |slots| slots[index]);
             projection.push(ast::SelectItem::ExprWithAlias {
-                expr: ast::Expr::Identifier(
-                    self.new_ident_quoted_if_needs(name.columns[slot].clone()),
-                ),
+                expr: ast::Expr::Identifier(self.new_ident_quoted_if_needs(
+                    name.reader_column(scan, index)?.to_owned(),
+                )),
                 alias: self.column_alias_to_sql(field.name())?,
             });
         }
@@ -141,7 +154,9 @@ impl Unparser<'_> {
                 .into_iter()
                 .map(|column| self.col_to_sql(&column).map(ast::SelectItem::UnnamedExpr))
                 .collect::<Result<Vec<_>>>()?;
-            if !columns.is_empty() {
+            if columns.is_empty() && !self.dialect.supports_empty_select_list() {
+                select.projection(projection.clone());
+            } else {
                 select.projection(columns);
             }
         }

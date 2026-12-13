@@ -7,7 +7,7 @@
 use super::{Unparser, dialect::Dialect};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, TableReference, internal_datafusion_err,
-    not_impl_err,
+    internal_err, not_impl_err,
     tree_node::{TreeNode, TreeNodeRecursion},
 };
 use datafusion_expr::{
@@ -90,6 +90,7 @@ impl PlanNames {
 /// Two uses of a shared plan can have the same schema and different SQL names.
 #[derive(Clone, Default)]
 pub(super) enum SelectInputs {
+    // The input keeps its SQL spelling. It needs no substitution.
     #[default]
     Inline,
     Join(Arc<[Self; 2]>),
@@ -103,8 +104,43 @@ pub(super) enum SelectInputs {
 
 pub(super) struct InputFields {
     schema: DFSchemaRef,
-    pub(super) alias: Option<ast::TableAlias>,
+    alias: InputAlias,
     slots: Vec<Column>,
+}
+
+enum InputAlias {
+    Unnamed,
+    Table(String),
+    Columns(String),
+}
+
+impl InputFields {
+    fn bind(
+        schema: &DFSchemaRef,
+        alias: InputAlias,
+        mut slot: impl FnMut(usize, Column) -> Result<Column>,
+    ) -> Result<Self> {
+        let slots = schema
+            .iter()
+            .enumerate()
+            .map(|(index, field)| slot(index, Column::from(field)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut seen = HashSet::with_capacity(slots.len());
+        for (index, column) in slots.iter().enumerate() {
+            if !seen.insert(column) {
+                return internal_err!(
+                    "SELECT input at position {} requires '{}', but SQL column '{column}' is already bound",
+                    index + 1,
+                    Column::from(schema.qualified_field(index))
+                );
+            }
+        }
+        Ok(Self {
+            schema: Arc::clone(schema),
+            alias,
+            slots,
+        })
+    }
 }
 
 pub(super) struct MarkInput {
@@ -194,13 +230,15 @@ impl SelectInputs {
         }
     }
 
-    pub(super) fn derived_alias(&self) -> Option<&ast::TableAlias> {
+    pub(super) fn derived(&self) -> Option<&InputFields> {
         match self {
-            Self::Derived(input) => input.alias.as_ref(),
+            Self::Derived(input) => Some(input),
             _ => None,
         }
     }
 
+    // None means this occurrence supplies no substitution. A sibling or
+    // enclosing scope may own the reference, or its name may be unchanged.
     pub(super) fn resolve(&self, column: &Column) -> Result<Option<InputField<'_>>> {
         match self {
             Self::Inline => Ok(None),
@@ -244,7 +282,17 @@ impl SelectInputs {
     }
 }
 
-fn has_multiple_qualifiers(schema: &DFSchema) -> bool {
+fn duplicate_names(schema: &DFSchema) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .filter(|name| !seen.insert(*name))
+        .collect()
+}
+
+pub(super) fn has_multiple_qualifiers(schema: &DFSchema) -> bool {
     let mut qualifiers = schema.iter().filter_map(|(q, _)| q);
     qualifiers
         .next()
@@ -293,27 +341,30 @@ impl Unparser<'_> {
         schema: &DFSchemaRef,
         qualifier: Option<TableReference>,
         fallback: &str,
-    ) -> Arc<InputFields> {
+    ) -> Result<Arc<InputFields>> {
         let alias = qualifier.or_else(|| {
             self.dialect
                 .requires_derived_table_alias()
                 .then(|| TableReference::bare(fallback.to_owned()))
         });
-        let slots = schema
-            .columns()
-            .into_iter()
-            .map(|mut column| {
-                if column.relation.is_some() {
-                    column.relation.clone_from(&alias);
-                }
-                column
-            })
-            .collect();
-        Arc::new(InputFields {
-            schema: Arc::clone(schema),
-            alias: alias.map(|q| self.new_table_alias(q.table().to_owned(), vec![])),
-            slots,
+        // An unnamed SELECT keeps the owners of its projected columns.
+        // Removing both qualifiers would turn a.k and b.k into the same k.
+        let duplicates = duplicate_names(schema);
+        if !duplicates.is_empty()
+            && let Some(alias) = &alias
+        {
+            return self.derived_fields(schema, alias.table().to_owned());
+        }
+        let table_alias = alias.as_ref().map_or(InputAlias::Unnamed, |q| {
+            InputAlias::Table(q.table().to_owned())
+        });
+        InputFields::bind(schema, table_alias, |_, mut column| {
+            if column.relation.is_some() && duplicates.is_empty() {
+                column.relation.clone_from(&alias);
+            }
+            Ok(column)
         })
+        .map(Arc::new)
     }
 
     // SELECT expressions are built before FROM. Stop at each new query
@@ -350,7 +401,7 @@ impl Unparser<'_> {
                         filter.input.schema(),
                         qualifier,
                         "derived_projection",
-                    )));
+                    )?));
                 }
                 let marks = match marks {
                     MarkUse::Output => MarkUse::Filter(&filter.predicate),
@@ -373,7 +424,9 @@ impl Unparser<'_> {
                 if Self::is_qualified_passthrough_projection(projection)
                     && matches!(
                         projection.input.as_ref(),
-                        LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_)
+                        LogicalPlan::Join(_)
+                            | LogicalPlan::AsOfJoin(_)
+                            | LogicalPlan::Filter(_)
                     )
                 {
                     let source =
@@ -381,17 +434,18 @@ impl Unparser<'_> {
                     return Ok(SelectInputs::Passthrough(Arc::new(source)));
                 }
                 if has_multiple_qualifiers(&projection.schema) {
-                    // As the only input of a stacked projection, this relation
-                    // can retain its first qualifier without hiding a sibling.
+                    // A nested join can rename either of its inputs. This
+                    // SELECT has one source, so it may reuse a qualifier for
+                    // its table alias. Every column still binds by position.
                     let qualifier = projection
                         .schema
                         .iter()
                         .find_map(|(q, _)| q)
                         .expect("multiple input qualifiers");
-                    return self.derived_fields(
+                    return Ok(SelectInputs::Derived(self.derived_fields(
                         &projection.schema,
                         qualifier.table().to_owned(),
-                    );
+                    )?));
                 }
             }
             LogicalPlan::Projection(projection) => {
@@ -405,7 +459,7 @@ impl Unparser<'_> {
                     let mut fields = HashSet::new();
                     if schema.fields().iter().all(|f| fields.insert(f.name())) {
                         return Ok(SelectInputs::ProjectionInput(
-                            self.projection_fields(schema, None, alias),
+                            self.projection_fields(schema, None, alias)?,
                         ));
                     }
                 }
@@ -432,6 +486,42 @@ impl Unparser<'_> {
                     self.bind_select_inputs(cte.continuation(), projected, marks);
                 self.ctes.remove(&cte.id());
                 return inputs;
+            }
+            LogicalPlan::AsOfJoin(join) => {
+                let mut bind = |input: &Arc<LogicalPlan>, bounded: bool| {
+                    // A bounded lookup keeps its projection inside LATERAL.
+                    // Only a join in the same FROM can expose its inputs directly.
+                    if !bounded {
+                        let source = Self::unwrap_qualified_passthrough_join_projection(
+                            Arc::clone(input),
+                        );
+                        if matches!(
+                            source.as_ref(),
+                            LogicalPlan::Join(_)
+                                | LogicalPlan::AsOfJoin(_)
+                                | LogicalPlan::MaterializedCte(
+                                    MaterializedCtePlan::Scan(_)
+                                )
+                        ) {
+                            return self.bind_select_inputs(
+                                &source,
+                                true,
+                                MarkUse::Field,
+                            );
+                        }
+                    }
+                    if has_multiple_qualifiers(input.schema())
+                        && self.dialect.requires_derived_table_alias()
+                    {
+                        self.bind_derived_input(input.schema())
+                    } else {
+                        Ok(SelectInputs::Inline)
+                    }
+                };
+                return Ok(SelectInputs::join(
+                    bind(&join.left, false)?,
+                    bind(&join.right, !join.bounds.is_empty())?,
+                ));
             }
             LogicalPlan::Join(join) => {
                 if let Some((retained, tested)) = Self::existence_inputs(join) {
@@ -502,17 +592,17 @@ impl Unparser<'_> {
                         internal_datafusion_err!("Missing materialized CTE name")
                     })?;
                 let table = TableReference::bare(alias.clone());
-                let slots = (0..scan.schema().fields().len())
-                    .map(|index| {
-                        let slot = scan.projection().map_or(index, |slots| slots[index]);
-                        Column::new(Some(table.clone()), name.columns[slot].clone())
-                    })
-                    .collect();
-                return Ok(SelectInputs::Reader(Arc::new(InputFields {
-                    schema: Arc::clone(scan.schema()),
-                    alias: Some(self.new_table_alias(alias, vec![])),
-                    slots,
-                })));
+                let fields = InputFields::bind(
+                    scan.schema(),
+                    InputAlias::Table(alias),
+                    |index, _| {
+                        Ok(Column::new(
+                            Some(table.clone()),
+                            name.reader_column(scan, index)?,
+                        ))
+                    },
+                )?;
+                return Ok(SelectInputs::Reader(Arc::new(fields)));
             }
             _ => {
                 if let [input] = plan.inputs().as_slice() {
@@ -551,7 +641,12 @@ impl Unparser<'_> {
                 if Self::is_qualified_passthrough_projection(p)
                     && (matches!(p.input.as_ref(), LogicalPlan::TableScan(_))
                         || (retained
-                            && matches!(p.input.as_ref(), LogicalPlan::Join(_)))) => {}
+                            && matches!(
+                                p.input.as_ref(),
+                                LogicalPlan::Join(_)
+                                    | LogicalPlan::AsOfJoin(_)
+                                    | LogicalPlan::Filter(_)
+                            ))) => {}
             LogicalPlan::Join(join)
                 if retained || Self::existence_inputs(join).is_some() => {}
             _ => return self.bind_derived_input(input.schema()),
@@ -575,14 +670,14 @@ impl Unparser<'_> {
 
     fn bind_derived_input(&mut self, schema: &DFSchemaRef) -> Result<SelectInputs> {
         let alias = self.next_input_name("__input")?;
-        self.derived_fields(schema, alias)
+        Ok(SelectInputs::Derived(self.derived_fields(schema, alias)?))
     }
 
     fn derived_fields(
         &self,
         schema: &DFSchemaRef,
         alias: String,
-    ) -> Result<SelectInputs> {
+    ) -> Result<Arc<InputFields>> {
         let names = self
             .names
             .as_ref()
@@ -591,20 +686,12 @@ impl Unparser<'_> {
         let mut private_names = (0..)
             .map(|n| format!("c{n}"))
             .filter(|name| !names.fields.contains(name));
-        let mut columns = vec![];
-        let mut slots = vec![];
-        let mut seen = HashSet::new();
-        let mut duplicates = HashSet::new();
-        for field in schema.fields() {
-            if !seen.insert(field.name()) {
-                duplicates.insert(field.name());
-            }
-        }
-        for (qualifier, field) in schema.iter() {
+        let duplicates = duplicate_names(schema);
+        InputFields::bind(schema, InputAlias::Columns(alias), |_, column| {
             // A computed field can otherwise collide with an unqualified
             // expression in the enclosing query when the plan is rebuilt.
-            let duplicate = duplicates.contains(field.name());
-            let name = if (qualifier.is_none() || duplicate)
+            let duplicate = duplicates.contains(column.name.as_str());
+            let name = if (column.relation.is_none() || duplicate)
                 && self.dialect.supports_column_alias_in_table_alias()
             {
                 private_names.next().unwrap()
@@ -613,18 +700,50 @@ impl Unparser<'_> {
                     "This dialect cannot disambiguate duplicate join input names"
                 );
             } else {
-                field.name().clone()
+                column.name
             };
-            if self.dialect.supports_column_alias_in_table_alias() {
-                columns.push(self.column_alias_to_sql(&name)?);
+            Ok(Column::new(Some(table.clone()), name))
+        })
+        .map(Arc::new)
+    }
+
+    // Consumers bind before FROM is rendered. Check the actual relation,
+    // including order and qualifier, before naming its fields by position.
+    pub(super) fn input_alias(
+        &self,
+        fields: &InputFields,
+        source: &DFSchemaRef,
+    ) -> Result<Option<ast::TableAlias>> {
+        if !Arc::ptr_eq(&fields.schema, source) {
+            let mut required = fields.schema.iter();
+            let mut actual = source.iter();
+            let width = fields.schema.fields().len().max(source.fields().len());
+            for index in 0..width {
+                let required = required.next();
+                let actual = actual.next();
+                if required != actual {
+                    return internal_err!(
+                        "Derived input at position {} requires {required:?}, got {actual:?}",
+                        index + 1
+                    );
+                }
             }
-            slots.push(Column::new(Some(table.clone()), name));
         }
-        Ok(SelectInputs::Derived(Arc::new(InputFields {
-            schema: Arc::clone(schema),
-            alias: Some(self.new_table_alias(alias, columns)),
-            slots,
-        })))
+        let (table, columns) = match &fields.alias {
+            InputAlias::Unnamed => return Ok(None),
+            InputAlias::Columns(table)
+                if self.dialect.supports_column_alias_in_table_alias() =>
+            {
+                let columns = fields
+                    .slots
+                    .iter()
+                    .map(|slot| self.column_alias_to_sql(&slot.name))
+                    .collect::<Result<_>>()?;
+                (table, columns)
+            }
+            InputAlias::Columns(table) | InputAlias::Table(table) => (table, vec![]),
+        };
+        Ok(Some(self.new_table_alias(table.clone(), columns)))
     }
 
     pub(super) fn input_select_items(
