@@ -2,14 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use arrow::datatypes::{Field, FieldRef};
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_common::tree_node::{
-    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor,
 };
 
-use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
+use datafusion_common::{
+    Column, Constraints, DFSchema, HashMap, HashSet, Result, not_impl_err,
+};
 use datafusion_expr::expr::{Sort, SqlBindingAnnotations, WildcardOptions};
 
 use datafusion_expr::select_expr::SelectExpr;
@@ -395,6 +398,77 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             _ => Ok(plan),
         }
     }
+}
+
+pub(crate) fn outer_ref_columns(plan: &LogicalPlan) -> Result<Vec<Expr>> {
+    Ok(free_references(plan)?.map(|(_, expr)| expr).collect())
+}
+
+// A nested use can be the only reason a LATERAL needs its own scope.
+// Count only references that cross the query boundary. The binding and
+// its use can appear in either order, e.g. in ORDER BY above a projection.
+pub(crate) fn free_references(
+    plan: &LogicalPlan,
+) -> Result<impl Iterator<Item = (usize, Expr)>> {
+    #[derive(Default)]
+    struct References {
+        depth: usize,
+        levels: HashMap<*const Field, usize>,
+        uses: Vec<(usize, FieldRef, Column)>,
+    }
+
+    impl<'n> TreeNodeVisitor<'n> for References {
+        type Node = LogicalPlan;
+
+        fn f_down(&mut self, plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+            if matches!(plan, LogicalPlan::Subquery(_)) {
+                self.depth += 1;
+            }
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(bindings) = projection.sql_bindings()
+            {
+                for reference in &bindings.references {
+                    self.levels
+                        .insert(Arc::as_ptr(&reference.reference), reference.levels_out);
+                }
+                for aggregate in &bindings.aggregates {
+                    if let Some(field) = &aggregate.capture {
+                        self.levels.insert(Arc::as_ptr(field), aggregate.levels_out);
+                    }
+                }
+            }
+            plan.apply_expressions(|expr| {
+                expr.apply(|expr| {
+                    if let Expr::OuterReferenceColumn(field, column) = expr {
+                        self.uses
+                            .push((self.depth, Arc::clone(field), column.clone()));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        }
+
+        fn f_up(&mut self, plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+            if matches!(plan, LogicalPlan::Subquery(_)) {
+                self.depth -= 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+
+    let mut refs = References::default();
+    plan.visit_with_subqueries(&mut refs)?;
+    let mut seen = HashSet::new();
+    Ok(refs
+        .uses
+        .into_iter()
+        .filter_map(move |(depth, field, column)| {
+            let level = refs.levels.get(&Arc::as_ptr(&field)).copied().unwrap_or(1);
+            if level <= depth || !seen.insert((level - depth, column.clone())) {
+                return None;
+            }
+            Some((level - depth, Expr::OuterReferenceColumn(field, column)))
+        }))
 }
 
 // Binding annotations live on a projection so Arrow schemas and plan codecs

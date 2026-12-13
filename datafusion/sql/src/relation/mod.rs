@@ -475,7 +475,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context.set_outer_from_schema(Some(old_from_schema));
 
         let plan = plan?;
-        let outer_ref_columns = plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&plan)?;
 
         // We can omit the subquery wrapper if there are no columns
         // referencing the outer scope.

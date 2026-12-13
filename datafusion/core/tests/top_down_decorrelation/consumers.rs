@@ -17,6 +17,179 @@ async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
 }
 
+async fn inherited_rows(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::Extension(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        assert!(
+            !node.contains_outer_reference(),
+            "{}",
+            plan.display_indent()
+        );
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    frame.collect().await
+}
+
+#[tokio::test]
+async fn inherited_aggregate_crosses_a_lateral_input() -> DFResult<()> {
+    let ctx = enabled()?;
+    for (value, input, expected) in [
+        ("COUNT(o.k)", "(VALUES (5), (NULL), (5))", 2),
+        ("MAX(o.k)", "(VALUES (5), (NULL), (5))", 5),
+        ("COUNT(o.k) + i.k", "(VALUES (5), (NULL), (5))", 3),
+        ("COUNT(o.k)", "(SELECT 1 WHERE false)", 0),
+    ] {
+        let sql = format!(
+            "SELECT (SELECT l.n FROM (VALUES (1)) i(k)
+                     CROSS JOIN LATERAL (SELECT {value} AS n) l LIMIT 1) AS n
+             FROM {input} o(k)"
+        );
+        let rows = inherited_rows(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+",
+                "| n |",
+                "+---+",
+                &format!("| {expected} |"),
+                "+---+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_values_cross_scopes_without_local_captures() -> DFResult<()> {
+    let ctx = enabled()?;
+    for inner in [
+        "SELECT (SELECT o.k) FROM (VALUES (1)) i(k)",
+        "SELECT l.n FROM (VALUES (1)) i(k) LEFT JOIN LATERAL (SELECT o.k AS n) l ON TRUE",
+        "SELECT l.n FROM (VALUES (1)) i(k) CROSS JOIN LATERAL (SELECT (SELECT o.k) AS n) l",
+    ] {
+        let sql = format!(
+            "SELECT o.k, ({inner} LIMIT 1) AS n
+             FROM (VALUES ('x'), (NULL), ('y'), ('x')) o(k) ORDER BY o.k"
+        );
+        let rows = inherited_rows(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+",
+                "| k | n |",
+                "+---+---+",
+                "| x | x |",
+                "| x | x |",
+                "| y | y |",
+                "|   |   |",
+                "+---+---+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_scope_excludes_references_bound_inside_the_lateral() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, l.n FROM (VALUES (1)) o(k)
+        CROSS JOIN LATERAL (
+            SELECT (SELECT o.k) AS n FROM (VALUES (2)) o(k)
+        ) l";
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.logical_plan();
+    assert!(
+        !plan.exists(|node| Ok(matches!(node, LogicalPlan::Subquery(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 1 | 2 |",
+            "+---+---+"
+        ],
+        &inherited_rows(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_and_local_references_can_have_the_same_name_and_type() -> DFResult<()>
+{
+    let ctx = enabled()?;
+    let local = "(SELECT (SELECT o.k) FROM (VALUES (2)) o(k) LIMIT 1)";
+    let inherited = "(SELECT o.k)";
+    for (left, right) in [(local, inherited), (inherited, local)] {
+        let sql = format!(
+            "SELECT o.k, l.n FROM (VALUES (5), (6)) o(k)
+             CROSS JOIN LATERAL (SELECT {left} + {right} AS n) l ORDER BY o.k"
+        );
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+",
+                "| k | n |",
+                "+---+---+",
+                "| 5 | 7 |",
+                "| 6 | 8 |",
+                "+---+---+"
+            ],
+            &inherited_rows(&ctx, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_membership_compares_the_outer_value() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql =
+        "SELECT o.k, (SELECT 5 IN (SELECT o.k) FROM (VALUES (1)) i(k) LIMIT 1) AS hit
+               FROM (VALUES (5), (NULL), (6)) o(k) ORDER BY o.k";
+    let rows = inherited_rows(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | hit   |",
+            "+---+-------+",
+            "| 5 | true  |",
+            "| 6 | false |",
+            "|   |       |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_predicate_in_a_negated_subquery() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, (SELECT NOT EXISTS (SELECT 1 WHERE o.k = 5)
+                           FROM (VALUES (1)) i(k) LIMIT 1) AS hit
+               FROM (VALUES (5), (NULL), (6)) o(k) ORDER BY o.k";
+    let rows = inherited_rows(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | hit   |",
+            "+---+-------+",
+            "| 5 | false |",
+            "| 6 | true  |",
+            "|   | true  |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn exists_requests_rows_and_set_comparison_requests_values() -> DFResult<()> {
     let ctx = enabled()?;

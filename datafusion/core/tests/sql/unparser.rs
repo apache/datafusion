@@ -2129,6 +2129,111 @@ async fn join_roundtrips(
 }
 
 #[tokio::test]
+async fn roundtrip_inherited_references() -> Result<()> {
+    let sql = "SELECT o.k, (SELECT l.n FROM (VALUES (1)) i(k)
+        CROSS JOIN LATERAL (SELECT (SELECT o.k) AS n) l LIMIT 1) AS n
+        FROM (VALUES (5), (6), (NULL)) o(k) ORDER BY o.k";
+    assert_join_roundtrip(
+        sql,
+        &[
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 5 | 5 |",
+            "| 6 | 6 |",
+            "|   |   |",
+            "+---+---+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_sorted_correlated_multisets() -> Result<()> {
+    for (op, value) in [("INTERSECT", 20), ("EXCEPT", 10)] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (1), (2)) o(k) WHERE {value} IN (
+                SELECT l.v FROM (VALUES (1, 10), (1, 10), (1, 20)) l(k, v)
+                WHERE l.k = o.k
+                {op} ALL SELECT r.v FROM (VALUES (10), (20)) r(v)
+                ORDER BY v LIMIT 2
+            )"
+        );
+        assert_join_roundtrip(&sql, &["+---+", "| k |", "+---+", "| 1 |", "+---+"])
+            .await?;
+        assert_join_roundtrip(&format!("{sql} LIMIT 0"), &["++", "++"]).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_correlated_grouping_sets() -> Result<()> {
+    let sql = "SELECT o.k, g.k AS grouped_key, g.is_total, g.n
+        FROM (VALUES (1), (2)) AS o(k)
+        CROSS JOIN LATERAL (
+          SELECT i.k, GROUPING(i.k) AS is_total, count(*) AS n
+          FROM (VALUES (1), (1)) AS i(k)
+          WHERE i.k = o.k
+          GROUP BY ROLLUP(i.k)
+        ) AS g
+        ORDER BY o.k, g.is_total";
+    let ctx = join_context().await?;
+    let schema = |mask_nullable, count_nullable| {
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("grouped_key", DataType::Int64, true),
+            Field::new("is_total", DataType::Int32, mask_nullable),
+            Field::new("n", DataType::Int64, count_nullable),
+        ])
+    };
+    let expected = [
+        "+---+-------------+----------+---+",
+        "| k | grouped_key | is_total | n |",
+        "+---+-------------+----------+---+",
+        "| 1 | 1           | 0        | 2 |",
+        "| 1 |             | 1        | 2 |",
+        "| 2 |             | 1        | 0 |",
+        "+---+-------------+----------+---+",
+    ]
+    .join("\n");
+    for (query, empty) in [(sql.to_owned(), false), (format!("{sql} LIMIT 0"), true)] {
+        let frame = ctx.sql(&query).await?;
+        let original = frame.logical_plan();
+        let optimized = ctx.state().optimize(original)?;
+        // The mask uses a non-null grouping ID. Replanning the left join
+        // that fills missing groups makes COUNT nullable. LIMIT 0 drops it.
+        assert_output_schema(
+            "native",
+            &query,
+            &schema(true, false),
+            original.schema().as_arrow(),
+        );
+        assert_output_schema(
+            "optimized plan",
+            &query,
+            &schema(false, false),
+            optimized.schema().as_arrow(),
+        );
+        for (mode, source, fields) in [
+            ("original SQL", original, schema(true, false)),
+            ("optimized SQL", &optimized, schema(false, !empty)),
+        ] {
+            let rendered = plan_to_sql(source)?.to_string();
+            let restored = ctx.sql(&rendered).await?;
+            assert_output_schema(mode, &rendered, &fields, restored.schema().as_arrow());
+            let rows = restored.collect().await?;
+            let rows = arrow::util::pretty::pretty_format_batches(&rows)?.to_string();
+            assert_eq!(
+                rows,
+                if empty { "++\n++" } else { &expected },
+                "{mode}: {rendered}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_nearest_using_key() -> Result<()> {
     use arrow::array::AsArray;
     use arrow::datatypes::Int64Type;

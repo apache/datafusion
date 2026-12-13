@@ -361,6 +361,9 @@ impl Unparser<'_> {
             LogicalPlan::Repartition(repartition) => {
                 self.derived_input_alias(repartition.input.as_ref())
             }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                self.derived_input_alias(cte.continuation())
+            }
             _ => None,
         }
     }
@@ -520,7 +523,6 @@ impl Unparser<'_> {
             }
             LogicalPlan::Window(window)
                 if projected
-                    && self.dialect.requires_derived_table_alias()
                     && matches!(window.input.as_ref(), LogicalPlan::Projection(_)) =>
             {
                 return Ok(SelectInputs::Derived(self.projection_fields(

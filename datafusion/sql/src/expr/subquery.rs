@@ -21,7 +21,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<Expr> {
         planner_context.enter_subquery(input_schema);
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
         Ok(Expr::Exists(Exists {
             subquery: Subquery {
@@ -55,7 +55,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         // A tuple `(a, b) IN (SELECT x, y ...)` compares one subquery column per
@@ -102,7 +102,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         self.validate_single_column(
@@ -189,7 +189,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         self.validate_single_column(

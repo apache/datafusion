@@ -15,8 +15,8 @@ use datafusion_common::{
     plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, LambdaParametersProgress, LogicalPlan, SortExpr, ValueOrLambda,
-    WindowFrame, WindowFunctionDefinition,
+    Expr, ExprSchemable, LambdaParametersProgress, SortExpr, ValueOrLambda, WindowFrame,
+    WindowFunctionDefinition,
     arguments::ArgumentName,
     expr::{
         self, HigherOrderFunction, Lambda, NullTreatment, ScalarFunction, Unnest,
@@ -1314,7 +1314,7 @@ fn aggregate_owner<'a>(
     let mut nested_capture = false;
     for operand in operands {
         let (level, captures) =
-            aggregate_operand_level(operand, &references, 0, move_to_owner)?;
+            aggregate_operand_level(operand, &references, move_to_owner)?;
         closest = closest.into_iter().chain(level).min();
         nested_capture |= captures;
     }
@@ -1331,7 +1331,6 @@ fn aggregate_owner<'a>(
 fn aggregate_operand_level(
     operand: &Expr,
     references: &HashMap<*const Field, usize>,
-    depth: usize,
     inspect_subqueries: bool,
 ) -> Result<(Option<usize>, bool)> {
     let mut closest = None;
@@ -1345,54 +1344,23 @@ fn aggregate_operand_level(
             _ => None,
         };
         let level = match node {
-            Expr::Column(_) if depth == 0 => Some(0),
-            Expr::OuterReferenceColumn(field, _) => references
-                .get(&Arc::as_ptr(field))
-                .and_then(|level| level.checked_sub(depth)),
+            Expr::Column(_) => Some(0),
+            Expr::OuterReferenceColumn(field, _) => {
+                references.get(&Arc::as_ptr(field)).copied()
+            }
             _ => None,
         };
         closest = closest.into_iter().chain(level).min();
         if inspect_subqueries && let Some(subquery) = subquery {
-            let level = aggregate_subquery_level(&subquery.subquery, depth + 1)?;
+            let level = crate::query::free_references(&subquery.subquery)?
+                .map(|(level, _)| level - 1)
+                .min();
             nested_capture |= level.is_some();
             closest = closest.into_iter().chain(level).min();
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok((closest, nested_capture))
-}
-
-#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn aggregate_subquery_level(plan: &LogicalPlan, depth: usize) -> Result<Option<usize>> {
-    let mut references = HashMap::new();
-    plan.apply(|node| {
-        if matches!(node, LogicalPlan::Subquery(_)) {
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        if let LogicalPlan::Projection(projection) = node
-            && let Some(bindings) = projection.sql_bindings()
-        {
-            references.extend(bindings.references.iter().map(|reference| {
-                (Arc::as_ptr(&reference.reference), reference.levels_out)
-            }));
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let mut closest = None;
-    plan.apply(|node| {
-        if let LogicalPlan::Subquery(subquery) = node {
-            let level = aggregate_subquery_level(&subquery.subquery, depth + 1)?;
-            closest = closest.into_iter().chain(level).min();
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        node.apply_expressions(|expr| {
-            let (level, _) = aggregate_operand_level(expr, &references, depth, true)?;
-            closest = closest.into_iter().chain(level).min();
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(closest)
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

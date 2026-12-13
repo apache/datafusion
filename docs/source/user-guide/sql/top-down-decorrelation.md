@@ -13,8 +13,8 @@ of the original outer row, including duplicate rows. A `NULL` in the binding
 can match the same binding during that join. SQL predicates inside the query
 keep their own comparison and `NULL` semantics.
 
-The option is experimental and defaults to `false`. Use `SET` and `RESET`
-to change it for the current session.
+The experimental option `datafusion.optimizer.enable_top_down_decorrelation`
+defaults to `false`. Use `SET` and `RESET` to change it for the current session.
 
 ## Membership uses the comparison type
 
@@ -62,6 +62,32 @@ Use `l.k` or `r.k` to read one side, including its `NULL` on unmatched rows.
 With `ON l.k = r.k` in place of `USING (k)`, the unqualified `k` is
 ambiguous. The planner reports the ambiguity even when the outer query
 has a single column named `k`.
+
+## Outer references inside LATERAL
+
+A lateral query can refer to an enclosing query even if it reads no
+columns from the table immediately to its left. Here `o.k` belongs to
+the outermost query. Its three rows have two non-null values, so
+`COUNT(o.k)` returns `2`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT (
+  SELECT l.n
+  FROM (VALUES (1)) AS i(k)
+  CROSS JOIN LATERAL (SELECT COUNT(o.k) AS n) AS l
+  LIMIT 1
+) AS n
+FROM (VALUES (5), (NULL), (5)) AS o(k);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The aggregate belongs to the query that supplies its argument. With an
+empty outer input, the query still returns one row with a count of `0`.
+Replacing `COUNT(o.k)` with `COUNT(o.k) + i.k` reads both scopes and
+returns `3` for the rows above.
 
 ## Correlated set operations in `CASE`
 
@@ -136,6 +162,12 @@ See [ASOF execution](select.md#asof-join) for when the join starts reading
 the right table.
 
 ## Reconstructing a lateral comparison
+
+You can use `plan_to_sql` before or after optimization. The original
+plan can still contain a correlated query. The optimized plan can
+share a binding relation between several readers. To run SQL that
+contains `AS MATERIALIZED`, set `datafusion.sql_parser.dialect` to
+`'PostgreSQL'` in the session that parses the SQL.
 
 Suppose the readings at times `7` and `9` have values `2` and `3`. A request
 at time `10` with a limit of `6` must match time `7` in this query.

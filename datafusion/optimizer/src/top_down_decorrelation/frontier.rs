@@ -53,7 +53,7 @@ pub(super) fn rewrite(
     // A legacy name lookup can cross scopes even for an otherwise simple
     // EXISTS. A bounded memory scan supplies the same finite input proof
     // used by the aggregate, set and join paths.
-    let mut memory_scans = index.ancestor_capture;
+    let mut memory_scans = false;
     let mut admissible = true;
     let mut ordered_dependency = false;
     let mut shared_dependency = false;
@@ -63,7 +63,7 @@ pub(super) fn rewrite(
         let mut scope = Some(owner);
         while let Some(id) = scope {
             let dependency = &index.dependencies[id];
-            if !dependency.correlated || !cte_applies.insert(id) {
+            if !dependency.is_correlated() || !cte_applies.insert(id) {
                 break;
             }
             // A value domain in an enclosing dependent scope could collapse
@@ -75,23 +75,30 @@ pub(super) fn rewrite(
         .iter()
         .map(|&id| index.dependencies[id].owner)
         .collect::<BTreeSet<_>>();
+    // Dependencies are indexed parent first. Each nested consumer sees
+    // the parent's binding slots, even when only a sibling reads them.
+    let mut binding_domains = Vec::with_capacity(index.dependencies.len());
     for (id, dep) in index.dependencies.iter().enumerate() {
-        let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
-        let set = !dep.accesses.is_empty() && sets::has_set(&dep.right.plan)?;
+        let has_domain =
+            dep.is_correlated() || dep.parent.is_some_and(|p| binding_domains[p]);
+        binding_domains.push(has_domain);
+        let aggregate = has_domain && has_aggregate(&dep.right.plan)?;
+        let set = has_domain && sets::has_set(&dep.right.plan)?;
         let join = matches!(dep.consumer, Consumer::AsOf)
             || dep.owner.edge == EvaluationEdge::Pair
-            || !dep.accesses.is_empty() && joins::has_join(&dep.right.plan)?;
-        let ordered = !dep.accesses.is_empty() && ordered::has_ordered(&dep.right.plan)?;
+            || has_domain && joins::has_join(&dep.right.plan)?;
+        let ordered = has_domain && ordered::has_ordered(&dep.right.plan)?;
         let shared = sharing::has_shared_input(&dep.right.plan)?;
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
             && dep.usage.guarded_by_case();
-        memory_scans |= aggregate
+        memory_scans |= dep.nested_capture
+            || aggregate
             || set
             || join
             || ordered
             || shared
             || guarded_exists
-            || dep.correlated
+            || has_domain
                 && matches!(dep.consumer, Consumer::Mark(_))
                 && computed_mark_values_overlap_correlation(
                     &dep.right.plan,
@@ -107,20 +114,26 @@ pub(super) fn rewrite(
         }
         admissible &= match &dep.consumer {
             Consumer::Exists { negated } => {
-                !negated || aggregate || set || join || ordered || shared
+                !negated
+                    || dep.nested_capture
+                    || aggregate
+                    || set
+                    || join
+                    || ordered
+                    || shared
             }
             Consumer::Single { at_most_one } => {
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
-                        || !dep.accesses.is_empty() && dep.usage.guards.is_empty())
+                        || has_domain && dep.usage.guards.is_empty())
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
-                    || !dep.accesses.is_empty() && dep.usage.guards.is_empty()
+                    || has_domain && dep.usage.guards.is_empty()
             }
             Consumer::Apply(kind) => {
                 matches!(kind, JoinType::Inner | JoinType::Left)
-                    && (!dep.accesses.is_empty() || shared || cte_applies.contains(&id))
+                    && (has_domain || shared || cte_applies.contains(&id))
             }
             Consumer::AsOf => true,
         };

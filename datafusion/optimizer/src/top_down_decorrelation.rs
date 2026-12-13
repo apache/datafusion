@@ -228,7 +228,13 @@ struct Dependency {
     usage: ExpressionUse,
     right: RewrittenSubtree,
     accesses: BTreeMap<InputEdge, Vec<Access>>,
-    correlated: bool,
+    nested_capture: bool,
+}
+
+impl Dependency {
+    fn is_correlated(&self) -> bool {
+        self.nested_capture || !self.accesses.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +285,6 @@ struct BindingIndex {
     references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
     volatile_ctes: BTreeMap<OperatorId, usize>,
     float_captures: Vec<(Binding, Evaluation)>,
-    ancestor_capture: bool,
     shadowed_capture: bool,
 }
 
@@ -326,7 +331,7 @@ impl BindingIndex {
         index.visit(plan, InputEdge::Root, &mut vec![])?;
         index
             .volatile_ctes
-            .retain(|_, owner| index.dependencies[*owner].correlated);
+            .retain(|_, owner| index.dependencies[*owner].is_correlated());
         Ok(index)
     }
 
@@ -526,24 +531,19 @@ impl BindingIndex {
             let annotated = self.sql_references.get(&Arc::as_ptr(field));
             match resolve(field, column, scopes, annotated) {
                 Ok((dependency, binding)) => {
-                    let mut intervening = scopes
+                    // Only the owner supplies a slot. Every intervening
+                    // consumer must still carry the binding to its use.
+                    for scope in scopes
                         .iter()
                         .rev()
-                        .take_while(|scope| scope.dependency != dependency)
-                        .peekable();
-                    self.ancestor_capture |= intervening.peek().is_some();
-                    self.shadowed_capture |= intervening.any(|scope| {
-                        scope.inputs().fields().any(|(_, (qualifier, candidate))| {
-                            outer_name_matches(column, qualifier, candidate)
-                        })
-                    });
-                    // An ancestor capture makes every intervening scope
-                    // dependent, even when it contributes no local values.
-                    for scope in scopes.iter().rev() {
-                        self.dependencies[scope.dependency].correlated = true;
-                        if scope.dependency == dependency {
-                            break;
-                        }
+                        .take_while(|s| s.dependency != dependency)
+                    {
+                        self.dependencies[scope.dependency].nested_capture = true;
+                        self.dependencies[dependency].nested_capture = true;
+                        self.shadowed_capture |=
+                            scope.inputs().fields().any(|(_, (qualifier, candidate))| {
+                                outer_name_matches(column, qualifier, candidate)
+                            });
                     }
                     if field.data_type() == &DataType::Float64
                         && let Some(scope) = scopes.last()
@@ -593,7 +593,7 @@ impl BindingIndex {
             usage,
             right: RewrittenSubtree::unchanged(&subquery.subquery)?,
             accesses: BTreeMap::new(),
-            correlated: false,
+            nested_capture: false,
         });
         scopes.push(Scope {
             owner,

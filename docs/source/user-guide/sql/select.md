@@ -433,6 +433,8 @@ does not yet support spilling or repartitioning the join.
 A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys
 and ordered value, which tied row is selected is nondeterministic.
+For example, if two prices for the same symbol have the latest eligible
+timestamp, either price can appear in the result.
 
 ### ASOF JOIN LATERAL
 
@@ -616,6 +618,13 @@ or Parquet tables. The direct search can read each table once, including
 through aliases, safe projections and safe filters. A scan may read
 multiple files and partitions. Other providers must guarantee a bounded
 scan whose rows are independent of the current request.
+
+The complete right input must fit in memory, including readings later
+than every request in a backward search. For a two-sided interval,
+the join can build an index over eligible readings that it would
+otherwise scan repeatedly. The index and temporary sort positions
+use additional memory. A small index can still accompany a large
+right input.
 
 Bounds on different readings or a right-side `LIMIT` can require the
 [correlated subquery](subqueries.md#correlated-subqueries) rewrite to

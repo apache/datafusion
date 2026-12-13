@@ -471,7 +471,10 @@ improve performance. In general correlated subqueries are **less performant**
 than non-correlated subqueries.
 
 The [top-down decorrelation guide](top-down-decorrelation.md) explains the
-experimental option, which rewrites supported correlated subqueries.
+experimental option and its limits. A subquery can read columns from
+several enclosing queries. See
+[outer references inside LATERAL](top-down-decorrelation.md#outer-references-inside-lateral)
+for an aggregate that counts rows two levels out.
 
 With top-down decorrelation enabled, the grouping sets in a correlated
 subquery operate on the rows for the current outer binding. In this example
