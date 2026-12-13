@@ -7,10 +7,11 @@
 use super::{Unparser, dialect::Dialect};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, TableReference, internal_datafusion_err,
-    not_impl_err, tree_node::TreeNodeRecursion,
+    not_impl_err,
+    tree_node::{TreeNode, TreeNodeRecursion},
 };
 use datafusion_expr::{
-    Expr, JoinType, LogicalPlan, MaterializedCteId, MaterializedCtePlan,
+    Expr, Join, JoinType, LogicalPlan, MaterializedCteId, MaterializedCtePlan, Operator,
 };
 use sqlparser::ast;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ pub(super) struct PlanNames {
     pub(super) columns: HashMap<String, String>,
     relations: HashSet<String>,
     fields: HashSet<String>,
-    marks: HashMap<Column, String>,
+    mark_alias: String,
 }
 
 impl PlanNames {
@@ -37,17 +38,8 @@ impl PlanNames {
         let mut producers = vec![];
         let mut fields = HashSet::new();
         let mut reserved = vec![];
-        let mut marks = vec![];
         plan.apply_with_subqueries(|node| {
             match node {
-                LogicalPlan::Join(join)
-                    if matches!(
-                        join.join_type,
-                        JoinType::LeftMark | JoinType::RightMark
-                    ) =>
-                {
-                    marks.push(join.schema.columns().pop().unwrap());
-                }
                 LogicalPlan::TableScan(scan) => {
                     relations.insert(scan.table_name.table().to_owned());
                 }
@@ -87,7 +79,7 @@ impl PlanNames {
         names
             .columns
             .extend(reserved.into_iter().zip(available.by_ref()));
-        names.marks.extend(marks.into_iter().zip(available));
+        names.mark_alias = available.next().unwrap();
         names.relations = relations;
         names.fields = fields;
         Ok(names)
@@ -101,6 +93,7 @@ pub(super) enum SelectInputs {
     #[default]
     Inline,
     Join(Arc<[Self; 2]>),
+    Mark(Arc<MarkInput>),
     Passthrough(Arc<Self>),
     Derived(Arc<InputFields>),
     FilterInput(Arc<InputFields>),
@@ -112,6 +105,85 @@ pub(super) struct InputFields {
     schema: DFSchemaRef,
     pub(super) alias: Option<ast::TableAlias>,
     slots: Vec<Column>,
+}
+
+pub(super) struct MarkInput {
+    schema: DFSchemaRef,
+    pub(super) retained: SelectInputs,
+    pub(super) predicate: ast::Expr,
+    pub(super) computed: Option<Column>,
+}
+
+pub(super) enum InputField<'a> {
+    Column(&'a Column),
+    Mark(&'a ast::Expr),
+}
+
+impl InputField<'_> {
+    pub(super) fn to_sql(&self, unparser: &Unparser) -> Result<ast::Expr> {
+        match self {
+            Self::Column(column) => unparser.sql_column(column),
+            Self::Mark(expr) => Ok((*expr).clone()),
+        }
+    }
+}
+
+// A projection can read a computed Boolean many times or only on
+// selected rows. Only a filter that consumes it once can omit that field.
+#[derive(Clone, Copy)]
+enum MarkUse<'a> {
+    Output,
+    Filter(&'a Expr),
+    Projection(&'a [Expr], Option<&'a Expr>),
+    Field,
+}
+
+impl MarkUse<'_> {
+    fn can_inline(self, join: &Join) -> Result<bool> {
+        if matches!(self, Self::Output) {
+            return Ok(true);
+        }
+        let is_mark = |expr: &Expr| match expr {
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => {
+                join.schema.maybe_index_of_column(column)
+                    == Some(join.schema.fields().len() - 1)
+            }
+            _ => false,
+        };
+        let Self::Projection(projection, Some(predicate)) = self else {
+            return Ok(false);
+        };
+        for expr in projection {
+            if expr.exists(|expr| Ok(is_mark(expr)))? {
+                return Ok(false);
+            }
+        }
+        let mut reads = 0;
+        predicate.apply(|expr| {
+            reads += usize::from(is_mark(expr));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if reads != 1 {
+            return Ok(false);
+        }
+
+        let mut current = predicate;
+        loop {
+            current = match current {
+                Expr::Not(expr)
+                | Expr::IsTrue(expr)
+                | Expr::IsFalse(expr)
+                | Expr::IsNull(expr)
+                | Expr::IsNotNull(expr) => expr,
+                Expr::BinaryExpr(expr)
+                    if matches!(expr.op, Operator::And | Operator::Or) =>
+                {
+                    &expr.left
+                }
+                _ => return Ok(is_mark(current)),
+            };
+        }
+    }
 }
 
 impl SelectInputs {
@@ -129,10 +201,22 @@ impl SelectInputs {
         }
     }
 
-    pub(super) fn resolve(&self, column: &Column) -> Result<Option<&Column>> {
+    pub(super) fn resolve(&self, column: &Column) -> Result<Option<InputField<'_>>> {
         match self {
             Self::Inline => Ok(None),
             Self::Passthrough(input) => input.resolve(column),
+            Self::Mark(mark) => {
+                let Some(slot) = mark.schema.maybe_index_of_column(column) else {
+                    return Ok(None);
+                };
+                if slot + 1 == mark.schema.fields().len() {
+                    return Ok(Some(match &mark.computed {
+                        Some(column) => InputField::Column(column),
+                        None => InputField::Mark(&mark.predicate),
+                    }));
+                }
+                mark.retained.resolve(column)
+            }
             Self::Join(inputs) => {
                 match (inputs[0].resolve(column)?, inputs[1].resolve(column)?) {
                     (Some(_), Some(_)) => not_impl_err!(
@@ -154,7 +238,7 @@ impl SelectInputs {
                         return Ok(None);
                     }
                 }
-                Ok(Some(&input.slots[slot]))
+                Ok(Some(InputField::Column(&input.slots[slot])))
             }
         }
     }
@@ -235,16 +319,16 @@ impl Unparser<'_> {
     // SELECT expressions are built before FROM. Stop at each new query
     // boundary so that only this SELECT's inputs can supply its columns.
     pub(super) fn bind_input_columns(&mut self, plan: &LogicalPlan) -> Result<()> {
-        self.inputs = self.bind_select_inputs(plan, false, &HashSet::new())?;
+        self.inputs = self.bind_select_inputs(plan, false, MarkUse::Output)?;
         Ok(())
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-    fn bind_select_inputs(
+    fn bind_select_inputs<'p>(
         &mut self,
-        plan: &LogicalPlan,
+        plan: &'p LogicalPlan,
         projected: bool,
-        marks: &HashSet<Column>,
+        marks: MarkUse<'p>,
     ) -> Result<SelectInputs> {
         match plan {
             LogicalPlan::SubqueryAlias(_)
@@ -268,6 +352,13 @@ impl Unparser<'_> {
                         "derived_projection",
                     )));
                 }
+                let marks = match marks {
+                    MarkUse::Output => MarkUse::Filter(&filter.predicate),
+                    MarkUse::Projection(exprs, None) => {
+                        MarkUse::Projection(exprs, Some(&filter.predicate))
+                    }
+                    _ => MarkUse::Field,
+                };
                 return self.bind_select_inputs(&filter.input, projected, marks);
             }
             LogicalPlan::EmptyRelation(empty)
@@ -318,39 +409,60 @@ impl Unparser<'_> {
                         ));
                     }
                 }
-                let mut projected_marks = HashSet::new();
-                if let Some(names) = &self.names
-                    && !names.marks.is_empty()
-                {
-                    for expr in &projection.expr {
-                        projected_marks.extend(
-                            expr.column_refs()
-                                .into_iter()
-                                .filter(|column| names.marks.contains_key(*column))
-                                .cloned(),
-                        );
-                    }
-                }
+                let predicate = match marks {
+                    MarkUse::Filter(expr) => Some(expr),
+                    _ => None,
+                };
                 return self.bind_select_inputs(
                     &projection.input,
                     true,
-                    &projected_marks,
+                    MarkUse::Projection(&projection.expr, predicate),
                 );
             }
-            LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => (),
+            LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => {
+                if let [input] = plan.inputs().as_slice()
+                    && !Self::contains_projection_before_relation(input)
+                {
+                    return self.bind_select_inputs(input, true, MarkUse::Field);
+                }
+            }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                return self.bind_select_inputs(cte.continuation(), projected, marks);
+                self.ctes.insert(cte.id());
+                let inputs =
+                    self.bind_select_inputs(cte.continuation(), projected, marks);
+                self.ctes.remove(&cte.id());
+                return inputs;
             }
             LogicalPlan::Join(join) => {
-                // A projected mark is already evaluated. Inlining its EXISTS
-                // inside a conditional expression changes when it runs.
-                if matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark)
-                    && marks.contains(&join.schema.columns().pop().unwrap())
-                {
-                    return self.bind_derived_input(&join.schema);
-                }
-                if let Some((retained, _)) = Self::existence_inputs(join) {
-                    let retained = self.bind_existence_input(retained, true, marks)?;
+                if let Some((retained, tested)) = Self::existence_inputs(join) {
+                    let mark = matches!(
+                        join.join_type,
+                        JoinType::LeftMark | JoinType::RightMark
+                    );
+                    let computed = if mark && !marks.can_inline(join)? {
+                        if !has_multiple_qualifiers(retained.schema())
+                            || self.dialect.requires_derived_table_alias()
+                        {
+                            return self.bind_derived_input(&join.schema);
+                        }
+                        // A table alias would hide the owners of a.k and b.k.
+                        // Name only the Boolean that this SELECT computes.
+                        Some(Column::new_unqualified(self.next_input_name("__mark")?))
+                    } else {
+                        None
+                    };
+                    let retained = self.bind_existence_input(retained, true)?;
+                    if mark {
+                        let predicate = self
+                            .with_inputs(&retained)
+                            .existence_predicate(join, tested)?;
+                        return Ok(SelectInputs::Mark(Arc::new(MarkInput {
+                            schema: Arc::clone(&join.schema),
+                            retained,
+                            predicate,
+                            computed,
+                        })));
+                    }
                     return Ok(SelectInputs::join(retained, SelectInputs::Inline));
                 }
                 let mut bind = |input: &Arc<LogicalPlan>| {
@@ -359,13 +471,21 @@ impl Unparser<'_> {
                     );
                     if let LogicalPlan::Projection(p) = input.as_ref()
                         && p.schema.iter().any(|(q, _)| q.is_some())
-                        && (projected
-                            || join.join_type != JoinType::Inner
-                            || !Self::is_qualified_passthrough_projection(p))
                     {
+                        if join.join_type == JoinType::Inner
+                            && Self::is_qualified_passthrough_projection(p)
+                            && matches!(
+                                p.input.as_ref(),
+                                LogicalPlan::Filter(_) | LogicalPlan::TableScan(_)
+                            )
+                        {
+                            let source =
+                                self.bind_select_inputs(&p.input, true, MarkUse::Field)?;
+                            return Ok(SelectInputs::Passthrough(Arc::new(source)));
+                        }
                         self.bind_derived_input(&p.schema)
                     } else {
-                        self.bind_select_inputs(&input, projected, marks)
+                        self.bind_select_inputs(&input, true, MarkUse::Field)
                     }
                 };
                 return Ok(SelectInputs::join(bind(&join.left)?, bind(&join.right)?));
@@ -373,7 +493,7 @@ impl Unparser<'_> {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan))
                 if has_multiple_qualifiers(scan.schema()) =>
             {
-                let alias = self.next_input_alias()?;
+                let alias = self.next_input_name("__input")?;
                 let name = self
                     .names
                     .as_ref()
@@ -396,24 +516,30 @@ impl Unparser<'_> {
             }
             _ => {
                 if let [input] = plan.inputs().as_slice() {
-                    return self.bind_select_inputs(input, projected, marks);
+                    return self.bind_select_inputs(input, projected, MarkUse::Field);
                 }
             }
         }
         Ok(SelectInputs::Inline)
     }
 
-    pub(super) fn bind_existence_input(
+    pub(super) fn bind_tested_input(
+        &mut self,
+        input: &LogicalPlan,
+    ) -> Result<SelectInputs> {
+        self.bind_existence_input(input, false)
+    }
+
+    fn bind_existence_input(
         &mut self,
         input: &LogicalPlan,
         retained: bool,
-        marks: &HashSet<Column>,
     ) -> Result<SelectInputs> {
         // The retained input supplies FROM for the enclosing SELECT. Keep
         // its joins visible so that l.k and r.k still have distinct owners.
         match input {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) if retained => {
-                return self.bind_existence_input(cte.continuation(), retained, marks);
+                return self.bind_existence_input(cte.continuation(), retained);
             }
             LogicalPlan::TableScan(scan)
                 if scan.fetch.is_none() && scan.skip.is_none() => {}
@@ -430,25 +556,25 @@ impl Unparser<'_> {
                 if retained || Self::existence_inputs(join).is_some() => {}
             _ => return self.bind_derived_input(input.schema()),
         }
-        self.bind_select_inputs(input, retained, marks)
+        self.bind_select_inputs(input, retained, MarkUse::Field)
     }
 
-    fn next_input_alias(&mut self) -> Result<String> {
+    fn next_input_name(&mut self, prefix: &str) -> Result<String> {
         let names = self
             .names
             .as_ref()
             .ok_or_else(|| internal_datafusion_err!("Missing join input names"))?;
         loop {
             self.next_alias += 1;
-            let alias = format!("__input_{}", self.next_alias);
-            if !names.relations.contains(&alias) {
+            let alias = format!("{prefix}_{}", self.next_alias);
+            if !names.relations.contains(&alias) && !names.fields.contains(&alias) {
                 return Ok(alias);
             }
         }
     }
 
     fn bind_derived_input(&mut self, schema: &DFSchemaRef) -> Result<SelectInputs> {
-        let alias = self.next_input_alias()?;
+        let alias = self.next_input_name("__input")?;
         self.derived_fields(schema, alias)
     }
 
@@ -501,47 +627,62 @@ impl Unparser<'_> {
         })))
     }
 
+    pub(super) fn input_select_items(
+        &self,
+        schema: &DFSchema,
+    ) -> Result<Vec<ast::SelectItem>> {
+        schema
+            .columns()
+            .into_iter()
+            .map(|column| self.input_select_item(&Expr::Column(column), schema))
+            .collect()
+    }
+
     pub(super) fn input_select_item(
         &self,
         expr: &Expr,
         output: &DFSchema,
     ) -> Result<ast::SelectItem> {
         if let Expr::Column(column) = expr {
-            if let Some(slot) = self.inputs.resolve(column)? {
-                if slot.name == column.name {
-                    return Ok(ast::SelectItem::UnnamedExpr(self.sql_column(slot)?));
-                }
-                let duplicate =
-                    output.fields_with_unqualified_name(&column.name).len() > 1;
-                if duplicate && !self.positional_output {
-                    return not_impl_err!(
-                        "SQL cannot expose duplicate field '{column}' through a single derived input"
-                    );
-                }
-                return Ok(ast::SelectItem::ExprWithAlias {
-                    expr: self.sql_column(slot)?,
-                    alias: self.column_alias_to_sql(if duplicate {
-                        &slot.name
-                    } else {
-                        &column.name
-                    })?,
-                });
-            }
-            if let Some(mark) = self
-                .names
-                .as_ref()
-                .and_then(|names| names.marks.get(column))
-            {
-                return Ok(ast::SelectItem::ExprWithAlias {
-                    expr: self.col_to_sql(column)?,
-                    alias: self.column_alias_to_sql(
-                        if output.fields_with_unqualified_name(&column.name).len() > 1 {
-                            mark
+            match self.inputs.resolve(column)? {
+                Some(InputField::Column(slot)) => {
+                    if slot.name == column.name {
+                        return Ok(ast::SelectItem::UnnamedExpr(self.sql_column(slot)?));
+                    }
+                    let duplicate =
+                        output.fields_with_unqualified_name(&column.name).len() > 1;
+                    if duplicate && !self.positional_output {
+                        return not_impl_err!(
+                            "SQL cannot expose duplicate field '{column}' through a single derived input"
+                        );
+                    }
+                    return Ok(ast::SelectItem::ExprWithAlias {
+                        expr: self.sql_column(slot)?,
+                        alias: self.column_alias_to_sql(if duplicate {
+                            &slot.name
                         } else {
                             &column.name
-                        },
-                    )?,
-                });
+                        })?,
+                    });
+                }
+                Some(InputField::Mark(predicate)) => {
+                    let alias =
+                        if output.fields_with_unqualified_name(&column.name).len() > 1 {
+                            if !self.positional_output {
+                                return not_impl_err!(
+                                    "SQL cannot expose duplicate mark field '{column}'"
+                                );
+                            }
+                            &self.names.as_ref().unwrap().mark_alias
+                        } else {
+                            &column.name
+                        };
+                    return Ok(ast::SelectItem::ExprWithAlias {
+                        expr: predicate.clone(),
+                        alias: self.column_alias_to_sql(alias)?,
+                    });
+                }
+                None => (),
             }
         }
         self.select_item_to_sql(expr)

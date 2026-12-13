@@ -645,7 +645,7 @@ impl Unparser<'_> {
                 } else {
                     for inputs in self.outer_inputs.iter().rev() {
                         if let Some(slot) = inputs.resolve(col)? {
-                            return self.sql_column(slot);
+                            return slot.to_sql(self);
                         }
                     }
                     self.sql_column(col)
@@ -926,7 +926,10 @@ impl Unparser<'_> {
     }
 
     pub fn col_to_sql(&self, col: &Column) -> Result<ast::Expr> {
-        self.sql_column(self.inputs.resolve(col)?.unwrap_or(col))
+        match self.inputs.resolve(col)? {
+            Some(field) => field.to_sql(self),
+            None => self.sql_column(col),
+        }
     }
 
     pub(super) fn sql_column(&self, col: &Column) -> Result<ast::Expr> {

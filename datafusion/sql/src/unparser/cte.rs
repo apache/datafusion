@@ -11,7 +11,7 @@ use super::rewrite::subquery_alias_inner_query_and_columns;
 use super::scope::{CteNames, SelectInputs};
 use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteScan,
+    LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteScan,
 };
 use sqlparser::ast::{self, helpers::attached_token::AttachedToken};
 
@@ -106,15 +106,7 @@ impl Unparser<'_> {
         if let SelectInputs::Reader(fields) = &self.inputs {
             table.alias(fields.alias.clone());
             if !select.already_projected() {
-                let columns = scan
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .map(|column| {
-                        self.input_select_item(&Expr::Column(column), scan.schema())
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                select.projection(columns);
+                select.projection(self.input_select_items(scan.schema())?);
             }
             relation.table(table);
             return Ok(());

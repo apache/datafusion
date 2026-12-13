@@ -145,6 +145,38 @@ time and comparison columns before it can run the join. A typed projection
 with `LIMIT 0` supplies those columns and no rows. An empty right input
 leaves each request with a `NULL` time. An empty left input returns no rows.
 
+## Reading a membership result
+
+A mark join adds a Boolean to each request. The same row can use that
+value in a filter and in a `CASE` expression. In this query, the first
+request matches, so `CASE` never tries to cast `'bad'`. The second request
+has a matching key but the only value for that key is `NULL`. Its
+membership result is unknown. It passes `IS NOT FALSE` and uses the
+`ELSE` arm. The third request has no matching key and fails the filter.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT x.id, x.found,
+       CASE WHEN x.found THEN 7 ELSE CAST(x.txt AS BIGINT) END AS n
+FROM (
+  SELECT o.id, o.txt, o.k IN (
+    SELECT i.v FROM (VALUES (1, 1), (2, NULL)) i(k, v) WHERE i.k = o.k
+  ) AS found
+  FROM (VALUES (1, 1, 'bad'), (2, 2, '222'), (3, 3, '333')) o(id, k, txt)
+) x
+WHERE x.found IS NOT FALSE
+ORDER BY x.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+When the optimized plan has already computed a mark, `plan_to_sql` can
+project it once and let the enclosing query read that column. Copying the
+membership test into each clause could run it twice. Putting it only inside
+a conditional branch could skip it entirely. The cast still belongs in the
+`ELSE` arm. The two output rows are `(1, true, 7)` and `(2, NULL, 222)`.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding

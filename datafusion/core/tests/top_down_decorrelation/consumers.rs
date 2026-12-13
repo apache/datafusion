@@ -1040,3 +1040,53 @@ async fn coalesce_aliases_share_the_same_demand_contract() -> DFResult<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
+    use datafusion::logical_expr::{LogicalPlanBuilder, lit, when};
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let state = ctx.state();
+    let requests = state
+        .create_logical_plan("SELECT o.k FROM (VALUES (1), (2)) o(k)")
+        .await?;
+    let lookup = state.create_logical_plan("SELECT ticket() AS k").await?;
+    let lookup = LogicalPlanBuilder::from(lookup).alias("i")?.build()?;
+    for (left, right, kind) in [
+        (requests.clone(), lookup.clone(), JoinType::LeftMark),
+        (lookup, requests, JoinType::RightMark),
+    ] {
+        let marked = LogicalPlanBuilder::from(left)
+            .join_on(right, kind, [col("o.k").eq(col("i.k"))])?
+            .build()?;
+        for predicate in [
+            when(col("o.k").eq(lit(0_i64)), col("i.mark")).otherwise(lit(true))?,
+            col("i.mark").or(col("i.mark").is_false()),
+            col("o.k").gt(lit(0_i64)).or(col("i.mark")),
+        ] {
+            let plan = LogicalPlanBuilder::from(marked.clone())
+                .filter(predicate)?
+                .project([col("o.k")])?
+                .build()?;
+            let sql = plan_to_sql(&plan)?.to_string();
+            let reconstructed = state.create_logical_plan(&sql).await?;
+            assert_eq!(
+                reconstructed.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{sql}"
+            );
+            for source in [plan, reconstructed] {
+                calls.store(0, Ordering::Relaxed);
+                let batches = ctx.execute_logical_plan(source).await?.collect().await?;
+                assert_eq!(calls.load(Ordering::Relaxed), 1, "{sql}");
+                datafusion::assert_batches_sorted_eq!(
+                    ["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+                    &batches
+                );
+            }
+        }
+    }
+    Ok(())
+}

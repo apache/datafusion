@@ -2286,3 +2286,216 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn roundtrip_mark_alias_in_order_by() -> Result<()> {
+    assert_join_roundtrip(
+        "SELECT o.k, o.k IN (SELECT i.v FROM (VALUES (1,1),(2,NULL)) i(k,v)
+                             WHERE i.k = o.k) AS mark
+         FROM (VALUES (1),(2),(3)) o(k) ORDER BY mark",
+        &[
+            "+---+-------+",
+            "| k | mark  |",
+            "+---+-------+",
+            "| 3 | false |",
+            "| 1 | true  |",
+            "| 2 |       |",
+            "+---+-------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_mark_names_in_sibling_inputs() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql(
+        "CREATE TABLE y AS SELECT * FROM (VALUES (49,7,70),(59,8,80)) r(hidden,mark,id)",
+    )
+    .await?;
+    let marked = "(SELECT o.k AS mark FROM (VALUES (1),(2)) o(k)
+                   WHERE EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k=o.k) OR o.k=4) x";
+    for other in [
+        "(VALUES (7,70),(8,80)) y(mark,id)",
+        "(SELECT r.id,r.mark FROM (VALUES (7,70),(8,80)) r(mark,id)) y",
+        "y",
+    ] {
+        for (left, right) in [(marked, other), (other, marked)] {
+            for (fields, rows) in [
+                (
+                    "x.mark, y.mark",
+                    vec![
+                        "+------+------+",
+                        "| mark | mark |",
+                        "+------+------+",
+                        "| 1    | 7    |",
+                        "| 1    | 8    |",
+                        "+------+------+",
+                    ],
+                ),
+                (
+                    "x.mark, y.id, y.mark",
+                    vec![
+                        "+------+----+------+",
+                        "| mark | id | mark |",
+                        "+------+----+------+",
+                        "| 1    | 70 | 7    |",
+                        "| 1    | 80 | 8    |",
+                        "+------+----+------+",
+                    ],
+                ),
+                (
+                    "y.mark, y.id, x.mark",
+                    vec![
+                        "+------+----+------+",
+                        "| mark | id | mark |",
+                        "+------+----+------+",
+                        "| 7    | 70 | 1    |",
+                        "| 8    | 80 | 1    |",
+                        "+------+----+------+",
+                    ],
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT {fields} FROM {left} CROSS JOIN {right} ORDER BY y.mark"
+                );
+                let state = ctx.state();
+                let plan = state.create_logical_plan(&sql).await?;
+                assert_eq!(
+                    state.optimize(&plan)?.schema().as_arrow(),
+                    plan.schema().as_arrow(),
+                    "{sql}"
+                );
+                assert_join_roundtrip_in(&ctx, &sql, &rows).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_mark_filter_and_conditional_projection() -> Result<()> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::Int64Type;
+
+    let ctx = join_context().await?;
+    let state = ctx.state();
+    for (owner, name) in [("o", "found"), ("__input_1", "mark")] {
+        for (requests, lookup, invalid) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            let first = if lookup { "bad" } else { "211" };
+            let second = if invalid { "failed cast" } else { "222" };
+            let sql = format!(
+                "SELECT x.id, x.{name},
+                    CASE WHEN x.{name} THEN 7 ELSE CAST(x.txt AS BIGINT) END AS n
+                 FROM (
+                     SELECT {owner}.id, {owner}.txt, {owner}.k IN (
+                         SELECT i.v FROM (VALUES (1,1),(2,NULL),(3,8)) i(k,v)
+                         WHERE i.k = {owner}.k AND {lookup}
+                     ) AS {name}
+                     FROM (VALUES (1,1,'{first}'), (2,2,'{second}'), (2,2,'{second}'),
+                                  (3,3,'233'), (4,NULL,'244')) {owner}(id,k,txt)
+                     WHERE {requests}
+                 ) x
+                 WHERE x.{name} IS NOT FALSE OR x.id <> 2 ORDER BY x.id"
+            );
+            let original = state.create_logical_plan(&sql).await?;
+            let optimized = state.optimize(&original)?;
+            let expected = match (requests, lookup) {
+                (false, _) => vec![],
+                (true, false) => vec![
+                    (1, Some(false), 211),
+                    (3, Some(false), 233),
+                    (4, Some(false), 244),
+                ],
+                (true, true) => vec![
+                    (1, Some(true), 7),
+                    (2, None, 222),
+                    (2, None, 222),
+                    (3, Some(false), 233),
+                    (4, Some(false), 244),
+                ],
+            };
+            for query in [
+                sql,
+                plan_to_sql(&original)?.to_string(),
+                plan_to_sql(&optimized)?.to_string(),
+            ] {
+                let df = ctx.sql(&query).await?;
+                assert_eq!(
+                    df.schema().as_arrow(),
+                    original.schema().as_arrow(),
+                    "{query}"
+                );
+                let batches = df.collect().await;
+                if invalid {
+                    let err = batches.unwrap_err();
+                    assert!(
+                        err.to_string().contains("Cannot cast string 'failed cast'"),
+                        "{err}"
+                    );
+                    continue;
+                }
+                let mut rows = Vec::new();
+                for batch in batches? {
+                    let ids = batch.column(0).as_primitive::<Int64Type>();
+                    let marks = batch.column(1).as_boolean();
+                    let numbers = batch.column(2).as_primitive::<Int64Type>();
+                    assert_eq!(ids.null_count() + numbers.null_count(), 0);
+                    rows.extend((0..batch.num_rows()).map(|row| {
+                        (
+                            ids.value(row),
+                            marks.is_valid(row).then(|| marks.value(row)),
+                            numbers.value(row),
+                        )
+                    }));
+                }
+                assert_eq!(rows, expected, "{query}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_mark_filters_retain_both_inputs() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE probe AS SELECT * FROM (VALUES (3),(4)) t(k)")
+        .await?;
+    ctx.sql("CREATE TABLE typed_probe AS SELECT * FROM (VALUES ('4')) t(s)")
+        .await?;
+    for (lookup, filter) in [
+        ("(VALUES (4)) i(k)", "i.k = b.mark"),
+        ("typed_probe i", "CAST(i.s AS BIGINT) = b.mark"),
+        ("(VALUES (3),(4)) i(k)", "i.k = b.mark AND i.k > 3"),
+        ("probe i", "i.k = b.mark AND i.k > 3"),
+    ] {
+        let sql = format!(
+            "SELECT b.mark, a.__mark_1, a.mark FROM (VALUES (1,11),(2,22)) a(mark,__mark_1)
+             CROSS JOIN (VALUES (3),(4)) b(mark)
+             WHERE EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k = a.mark)
+                OR EXISTS (SELECT 1 FROM {lookup} WHERE {filter})
+             ORDER BY a.mark, b.mark"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &[
+                "+------+----------+------+",
+                "| mark | __mark_1 | mark |",
+                "+------+----------+------+",
+                "| 3    | 11       | 1    |",
+                "| 4    | 11       | 1    |",
+                "| 4    | 22       | 2    |",
+                "+------+----------+------+",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}

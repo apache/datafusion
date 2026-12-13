@@ -2443,7 +2443,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_subquery_filter)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE (right_table.id = (SELECT max(subquery_table.id) FROM subquery_table))"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE (right_table.id = (SELECT max(subquery_table.id) FROM subquery_table))"#
     );
 
     // Inner join with an IN subquery in table_scan_filters.
@@ -2476,7 +2476,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_in_subquery)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE right_table.id IN (SELECT subquery_table.id FROM subquery_table)"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE right_table.id IN (SELECT subquery_table.id FROM subquery_table)"#
     );
 
     // Inner join with an EXISTS subquery in table_scan_filters.
@@ -2507,7 +2507,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_exists)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE EXISTS (SELECT * FROM subquery_table WHERE (subquery_table.id = right_table.id))"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE EXISTS (SELECT * FROM subquery_table WHERE (subquery_table.id = right_table.id))"#
     );
 
     Ok(())
@@ -5172,5 +5172,33 @@ fn null_aware_membership_scope() -> Result<()> {
     };
     let plan = LogicalPlan::Join(join.with_null_aware_value_keys(1));
     assert_snapshot!(plan_to_sql(&plan)?, @"SELECT l.k, l.v FROM l WHERE l.v NOT IN (SELECT r.v FROM r WHERE (l.k = r.k))");
+    Ok(())
+}
+
+#[test]
+fn right_mark_in_group_by() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+    ]);
+    let plan = table_scan(Some("i"), &schema, None)?
+        .join_detailed_with_options(
+            table_scan(Some("o"), &schema, None)?.build()?,
+            JoinType::RightMark,
+            (vec!["i.v", "i.k"], vec!["o.v", "o.k"]),
+            Some(col("i.v").gt(lit(0))),
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
+        .build()?;
+    let LogicalPlan::Join(join) = plan else {
+        unreachable!()
+    };
+    let plan =
+        LogicalPlanBuilder::from(LogicalPlan::Join(join.with_null_aware_value_keys(1)))
+            .aggregate([col("i.mark")], Vec::<Expr>::new())?
+            .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT __input_1.mark FROM (SELECT o.k, o.v, o.v IN (SELECT i.v FROM i WHERE (i.v > 0) AND (i.k = o.k)) AS mark FROM o) AS __input_1 (k, v, mark) GROUP BY __input_1.mark");
     Ok(())
 }
