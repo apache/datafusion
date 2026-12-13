@@ -797,9 +797,25 @@ Code that registers expressions known to be exact aliases, including
 floating-point ones, should use `add_equivalence_group` instead:
 
 ```rust
+# use datafusion::arrow::datatypes::{DataType, Field, Schema};
+# use datafusion::physical_expr::equivalence::{
+#     EquivalenceClass, EquivalenceGroup, EquivalenceProperties,
+# };
+# use datafusion::physical_expr::expressions::col;
+# use std::sync::Arc;
+# fn main() -> datafusion::error::Result<()> {
+#     let schema = Arc::new(Schema::new(vec![
+#         Field::new("a", DataType::Float64, false),
+#         Field::new("f", DataType::Float64, false),
+#     ]));
+#     let (a, f) = (col("a", &schema)?, col("f", &schema)?);
+#     let (col_a, col_f) = (&a, &f);
+#     let mut eq_properties = EquivalenceProperties::new(schema);
 eq_properties.add_equivalence_group(EquivalenceGroup::new([
     EquivalenceClass::new([Arc::clone(col_a), Arc::clone(col_f)]),
 ]))?;
+#     Ok(())
+# }
 ```
 
 ## Past Upgrade Guides

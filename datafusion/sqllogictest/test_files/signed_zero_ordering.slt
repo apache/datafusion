@@ -60,13 +60,15 @@ SELECT 1.0 / f, day FROM filter_zeros WHERE f = peer ORDER BY f, day;
 Infinity 1
 
 # Match a zero literal of either sign, including through a Float16 expression.
-query RI
-SELECT 1.0 / f, day FROM filter_zeros
+# Project the sort key so the SQL unparser can keep ORDER BY at the top level.
+query RIR
+SELECT 1.0 / f, day, arrow_cast(f, 'Float16') AS sort_key
+FROM filter_zeros
 WHERE arrow_cast(f, 'Float16') = arrow_cast('-0.0', 'Float16')
-ORDER BY arrow_cast(f, 'Float16'), day;
+ORDER BY sort_key, day;
 ----
--Infinity 2
-Infinity 1
+-Infinity 2 0
+Infinity 1 0
 
 statement ok
 CREATE EXTERNAL TABLE filter_zeros_f32 (f REAL NOT NULL, peer REAL NOT NULL, day INT NOT NULL)
