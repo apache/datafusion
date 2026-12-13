@@ -784,6 +784,24 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### `EquivalenceProperties::add_equal_conditions` skips floating-point equalities
+
+`add_equal_conditions` now records `left = right` only when the two sides also
+tie in the sort comparator. SQL equality does not guarantee this for
+floating-point values: `-0.0 = 0.0`, but `-0.0` sorts first. A floating-point
+pair is therefore skipped unless one side is already a known nonzero constant.
+The method also returns an error when the type of either side cannot be
+resolved against the schema.
+
+Code that registers expressions known to be exact aliases, including
+floating-point ones, should use `add_equivalence_group` instead:
+
+```rust
+eq_properties.add_equivalence_group(EquivalenceGroup::new([
+    EquivalenceClass::new([Arc::clone(col_a), Arc::clone(col_f)]),
+]))?;
+```
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
