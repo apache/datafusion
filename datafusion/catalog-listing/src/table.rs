@@ -923,7 +923,6 @@ impl ListingTable {
         {
             Some(compressed_ext) => {
                 let filter = self.options().file_extension.as_str();
-                let table_path = &self.table_paths()[0];
                 let listed = |ext: &str| {
                     let name = format!("file.{ext}");
                     name.ends_with(filter)

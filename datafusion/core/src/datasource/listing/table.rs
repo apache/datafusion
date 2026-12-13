@@ -830,14 +830,14 @@ mod tests {
     #[tokio::test]
     async fn test_insert_into_append_compressed_files_plain_extension() -> Result<()> {
         helper_test_append_new_files_to_table(
-            "csv".into(),
+            CsvFormat::default().get_ext(),
             FileCompressionType::GZIP,
             None,
             1,
         )
         .await?;
         helper_test_append_new_files_to_table(
-            "json".into(),
+            JsonFormat::default().get_ext(),
             FileCompressionType::ZSTD,
             None,
             1,
