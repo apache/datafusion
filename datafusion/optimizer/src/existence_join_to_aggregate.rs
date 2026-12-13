@@ -84,9 +84,9 @@ use datafusion_physical_expr::expressions::CastExpr;
 ///   evaluating `r` separately, which is wrong when `r` is volatile or
 ///   nondeterministic.
 ///
-/// Keys that `min`/`max` order differently from the comparison (nested types)
-/// or would coerce to another type (Dictionary, RunEndEncoded) are not
-/// rewritten.
+/// Keys that `min`/`max` order differently from the comparison (nested types),
+/// that would coerce to another type (Dictionary, RunEndEncoded), or that can
+/// hold NaN (floats) are not rewritten.
 ///
 /// With `P` the rewritten predicate, the join becomes:
 /// - `LeftSemi`: `Filter(P)`
@@ -185,8 +185,13 @@ impl OptimizerRule for ExistenceJoinToAggregate {
         //   already run. RunEndEncoded has no `min`/`max` accumulator, and
         //   Dictionary falls back to a per-row one that made the rewrite slower
         //   than the join.
+        // - Floats: `min`/`max` may be answered from statistics, and Parquet's
+        //   leave out NaN, which the comparison orders above every other value
+        //   (-NaN below), so they can give the wrong `max` (`min`)
+        //   (https://github.com/apache/datafusion/issues/15812).
         let key_type = inner.get_type(right)?;
         let keeps_type = !key_type.is_nested()
+            && !key_type.is_floating()
             && extreme
                 .coerce_types(std::slice::from_ref(&key_type))
                 .is_ok_and(|coerced| coerced == [key_type]);
@@ -905,6 +910,10 @@ mod tests {
                 Box::new(DataType::Int32),
                 Box::new(DataType::List(Arc::clone(&element))),
             ),
+            // Statistics may leave out NaN.
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
             // `min`/`max` coerce these to their value type, which this rule,
             // running after the analyzer, would not do.
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),

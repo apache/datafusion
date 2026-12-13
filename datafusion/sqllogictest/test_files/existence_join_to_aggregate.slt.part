@@ -525,3 +525,29 @@ query II
 SELECT count(*), sum(i) FROM kl WHERE NOT EXISTS (SELECT 1 FROM kr WHERE kl.iv_dt > kr.iv_dt);
 ----
 2 1
+
+# case 73: float, Parquet inner with NaN, semi <
+query R
+SELECT x FROM f_l WHERE EXISTS (SELECT 1 FROM f_nan_pq WHERE f_l.x < f_nan_pq.y) ORDER BY x;
+----
+0
+4
+
+# case 74: float, Parquet inner with NaN, anti <
+query R
+SELECT x FROM f_l WHERE NOT EXISTS (SELECT 1 FROM f_nan_pq WHERE f_l.x < f_nan_pq.y) ORDER BY x;
+----
+
+# case 75: float, Parquet inner with NaN, mark <
+query RB
+SELECT x, EXISTS (SELECT 1 FROM f_nan_pq WHERE f_l.x < f_nan_pq.y) FROM f_l ORDER BY x;
+----
+0 true
+4 true
+
+# case 76: float, Parquet inner with -NaN, semi >
+query R
+SELECT x FROM f_l WHERE EXISTS (SELECT 1 FROM f_neg_nan_pq WHERE f_l.x > f_neg_nan_pq.y) ORDER BY x;
+----
+0
+4

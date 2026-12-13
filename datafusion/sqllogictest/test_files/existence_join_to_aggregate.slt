@@ -22,6 +22,8 @@ CREATE TABLE r_empty(b INT, c INT) AS SELECT * FROM r WHERE false;
 statement ok
 CREATE TABLE r_null(b INT, c INT) AS VALUES (NULL, 1), (NULL, 2);
 
+# Float keys are not rewritten, because statistics may leave out NaN; these
+# pin the join's answer.
 statement ok
 CREATE TABLE f(x DOUBLE) AS VALUES (-1.0), (-0.0), (0.0), (1.0), ('NaN'), ('inf'), ('-inf'), (NULL);
 
@@ -30,6 +32,27 @@ CREATE TABLE f_zero(y DOUBLE) AS VALUES (-0.0), (0.0);
 
 statement ok
 CREATE TABLE f_nan(y DOUBLE) AS VALUES ('NaN'), (1.0);
+
+# Parquet statistics leave out NaN, so `max` of f_nan_pq and `min` of
+# f_neg_nan_pq answered from them would be 3 and 1.
+query I
+COPY (SELECT * FROM (VALUES (CAST('NaN' AS DOUBLE)), (1.0), (3.0)) t(y)) TO 'test_files/scratch/existence_join_to_aggregate/f_nan.parquet' STORED AS PARQUET;
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (-CAST('NaN' AS DOUBLE)), (1.0), (3.0)) t(y)) TO 'test_files/scratch/existence_join_to_aggregate/f_neg_nan.parquet' STORED AS PARQUET;
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE f_nan_pq STORED AS PARQUET LOCATION 'test_files/scratch/existence_join_to_aggregate/f_nan.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE f_neg_nan_pq STORED AS PARQUET LOCATION 'test_files/scratch/existence_join_to_aggregate/f_neg_nan.parquet';
+
+statement ok
+CREATE TABLE f_l(x DOUBLE) AS VALUES (0.0), (4.0);
 
 statement ok
 CREATE TABLE ree_l AS SELECT arrow_cast(column1, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') AS v FROM (VALUES (1), (1), (7));
@@ -292,6 +315,15 @@ DROP TABLE f_zero;
 
 statement ok
 DROP TABLE f_nan;
+
+statement ok
+DROP TABLE f_nan_pq;
+
+statement ok
+DROP TABLE f_neg_nan_pq;
+
+statement ok
+DROP TABLE f_l;
 
 statement ok
 DROP TABLE ree_l;
