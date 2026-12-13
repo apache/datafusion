@@ -1,0 +1,12 @@
+subgroup shapes
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q14_anti_l_only_and
+DATASET=clustered
+
+run
+-- As q13 under NOT EXISTS. Here `l.p = 0` cannot be pushed into the scan of l: a row
+-- that fails it has no match, so NOT EXISTS keeps it.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b_half);

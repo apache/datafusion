@@ -1,0 +1,14 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q18_semi_all_filtered_r
+DATASET=clustered
+
+run
+-- As q05, but r is filtered first. `r.c >= 0` holds for every row, so the result is
+-- q05's, but max(b_all) can no longer come from statistics and has to be aggregated.
+-- Every non-NULL a still matches, so a join can stop reading r early; an aggregate
+-- over r reads all of it.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_all);

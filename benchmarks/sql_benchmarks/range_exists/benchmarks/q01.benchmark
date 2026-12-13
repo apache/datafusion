@@ -1,0 +1,12 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q01_semi_sel
+DATASET=clustered
+
+run
+-- EXISTS, lowest 1% of l matches. The filter form prunes all but the first row group of
+-- l, and max(b_sel) comes from the Parquet statistics of r.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b_sel);

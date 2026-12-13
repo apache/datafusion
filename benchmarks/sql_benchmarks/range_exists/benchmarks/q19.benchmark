@@ -1,0 +1,12 @@
+subgroup anti
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q19_anti_all_filtered_r
+DATASET=clustered
+
+run
+-- As q09, but r is filtered first, so min(b_all) has to be aggregated rather than read
+-- from statistics. Only the NULL keys are kept.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_all);
