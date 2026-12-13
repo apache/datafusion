@@ -68,6 +68,30 @@ Several bounds use tags 42 and 49. Upgrade readers before sending these
 plans. Older readers reject the new variants. Readers with support for
 several limits in only one direction still reject two-sided intervals.
 
+### ASOF joins in Substrait
+
+Upgrade readers before sending logical ASOF joins. Readers must understand
+`type.googleapis.com/datafusion.substrait.v1.AsOfJoin`. The default
+DataFusion reader rejects unknown extensions unless you register a decoder.
+It never substitutes an ordinary join.
+
+Version 1 uses an `ExtensionMultiRel` with requests on the left and
+readings on the right, in that order. The detail records each input's
+qualified fields, the `ON` or `USING` constraint, equality keys, time
+comparison and zero or more eligibility bounds. Each operand addresses
+a position in its own input.
+
+Optimize correlated SQL before sending the plan. Once decorrelation moves
+the comparisons into the join, the reader can run it with top-down
+decorrelation disabled. Both inputs and their expressions must also
+support Substrait. Raw lateral subqueries and shared materialized CTEs
+remain unsupported. The writer rejects types it cannot preserve, including
+timestamps with a time zone other than `UTC`. The reader rejects invalid
+positions, operators and incompatible comparison types.
+
+This extension carries logical plans only. Use DataFusion's native
+protobuf format for physical ASOF plans.
+
 ### ASOF right input errors
 
 If you call `AsOfJoinExec::execute` directly, handle errors when polling

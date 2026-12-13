@@ -336,6 +336,18 @@ pub fn from_substrait_named_struct(
     consumer: &impl SubstraitConsumer,
     base_schema: &NamedStruct,
 ) -> datafusion::common::Result<DFSchema> {
+    DFSchema::try_from(Schema::new(from_named_struct_fields(
+        consumer,
+        base_schema,
+    )?))
+}
+
+// Qualified inputs can have repeated names. Construct the schema only after
+// restoring the qualifiers that disambiguate those positions.
+pub(crate) fn from_named_struct_fields(
+    consumer: &impl SubstraitConsumer,
+    base_schema: &NamedStruct,
+) -> datafusion::common::Result<Fields> {
     let mut name_idx = 0;
     let fields = from_substrait_struct_type(
         consumer,
@@ -352,7 +364,7 @@ pub fn from_substrait_named_struct(
             base_schema.names.len()
         );
     }
-    DFSchema::try_from(Schema::new(fields))
+    Ok(fields)
 }
 
 fn from_substrait_struct_type(

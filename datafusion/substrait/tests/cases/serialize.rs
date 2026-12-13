@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asof_join_fails_closed_until_substrait_has_an_extension() -> Result<()> {
+    async fn asof_join_needs_a_matching_reader() -> Result<()> {
         let ctx = create_context().await?;
         let table = provider_as_source(ctx.table_provider("data").await?);
         let left = LogicalPlanBuilder::scan("l", Arc::clone(&table), None)?.build()?;
@@ -117,13 +117,29 @@ mod tests {
                 col("l.a").gt_eq(col("r.a")),
             )?
             .build()?;
-        let error = to_substrait_plan(&plan, &ctx.state())
-            .expect_err("ASOF must not be lowered to a generic Substrait join");
-        assert!(
-            error
-                .to_string()
-                .contains("Substrait ASOF join is not supported")
+        let mut wire = to_substrait_plan(&plan, &ctx.state())?;
+        let Some(RelType::Root(root)) = &mut wire.relations[0].rel_type else {
+            panic!()
+        };
+        let Some(rel::RelType::ExtensionMulti(join)) =
+            &mut root.input.as_mut().unwrap().rel_type
+        else {
+            panic!()
+        };
+        let detail = join.detail.as_mut().unwrap();
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/datafusion.substrait.v1.AsOfJoin"
         );
+        let error = ctx
+            .state()
+            .serializer_registry()
+            .deserialize_logical_plan(&detail.type_url, &detail.value)
+            .unwrap_err();
+        assert!(error.to_string().contains("v1.AsOfJoin"));
+        detail.type_url = "type.googleapis.com/datafusion.substrait.v2.AsOfJoin".into();
+        let error = from_substrait_plan(&ctx.state(), &wire).await.unwrap_err();
+        assert!(error.to_string().contains("v2.AsOfJoin"));
         Ok(())
     }
 

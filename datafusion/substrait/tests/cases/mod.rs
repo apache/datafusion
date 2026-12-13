@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod aggregation_tests;
+mod asof;
 mod builtin_expr_semantics_tests;
 mod consumer_integration;
 mod emit_kind_tests;

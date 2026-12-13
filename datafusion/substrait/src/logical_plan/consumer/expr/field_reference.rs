@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
+use crate::logical_plan::consumer::{
+    SubstraitConsumer, SubstraitConsumerContext, column_at,
+};
 use datafusion::common::{Column, DFSchema, not_impl_err, substrait_err};
 use datafusion::logical_expr::Expr;
 use substrait::proto::expression::FieldReference;
@@ -41,14 +43,7 @@ pub(crate) fn from_substrait_field_reference(
                 })?;
                 match &field_ref.root_type {
                     Some(RootType::RootReference(_)) | None => {
-                        if field_idx >= input_schema.fields().len() {
-                            return substrait_err!(
-                                "Field index {field_idx} is outside the input schema"
-                            );
-                        }
-                        Ok(Expr::Column(Column::from(
-                            input_schema.qualified_field(field_idx),
-                        )))
+                        Ok(Expr::Column(column_at(input_schema, field_idx)?))
                     }
                     Some(RootType::OuterReference(outer_ref)) => {
                         resolve_outer_reference(consumer, outer_ref, field_idx, context)

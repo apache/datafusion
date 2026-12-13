@@ -13,7 +13,7 @@ use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
     field_from_substrait_type_without_names, from_lambda,
 };
-use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence};
+use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence, asof};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::catalog::TableProvider;
@@ -646,6 +646,9 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionMultiRel");
         };
+        if ext_detail.type_url == asof::TYPE_URL {
+            return asof::consume(self, &rel.inputs, &ext_detail.value, context).await;
+        }
         let plan = self
             .state
             .serializer_registry()

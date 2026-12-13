@@ -30,9 +30,9 @@ use datafusion::logical_expr::expr::{
 };
 use datafusion::logical_expr::set_operation::SetOperation;
 use datafusion::logical_expr::{
-    Aggregate, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr, Extension,
-    Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias,
-    TableScan, TryCast, Union, Values, Window, expr,
+    Aggregate, AsOfJoin, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr,
+    Extension, Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort,
+    SubqueryAlias, TableScan, TryCast, Union, Values, Window, expr,
 };
 use pbjson_types::Any as ProtoAny;
 use substrait::proto::aggregate_rel::Measure;
@@ -202,6 +202,14 @@ pub trait SubstraitProducer: Send + Sync + Sized {
 
     fn handle_join(&mut self, plan: &Join) -> datafusion::common::Result<Box<Rel>> {
         from_join(self, plan)
+    }
+
+    /// Encodes an ASOF join as a two-input DataFusion logical extension.
+    fn handle_asof_join(
+        &mut self,
+        plan: &AsOfJoin,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        crate::logical_plan::asof::produce(self, plan)
     }
 
     fn handle_repartition(

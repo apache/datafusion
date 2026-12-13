@@ -145,6 +145,11 @@ time and comparison columns before it can run the join. A typed projection
 with `LIMIT 0` supplies those columns and no rows. An empty right input
 leaves each request with a `NULL` time. An empty left input returns no rows.
 
+To send this lookup through Substrait, optimize the query first. The
+[ASOF extension](../../library-user-guide/upgrading/index.md#asof-joins-in-substrait)
+carries the comparison against the projected reading. A receiving session
+can run that join even if it has top-down decorrelation disabled.
+
 ## Reading a membership result
 
 A mark join adds a Boolean to each request. The same row can use that
