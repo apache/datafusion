@@ -1702,6 +1702,194 @@ async fn join_roundtrips(
     Ok(frames)
 }
 
+#[tokio::test]
+async fn roundtrip_recursive_bindings() -> Result<()> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::Int64Type;
+
+    let ctx = join_context().await?;
+    for (owner, walk, fields, seed, step) in [
+        (
+            "o",
+            "walk",
+            "n, mark",
+            "seed.n, o.mark + 1",
+            "w.n + 1, w.mark + 2",
+        ),
+        (
+            "__cte_1",
+            "mark",
+            "mark, n",
+            "__cte_1.mark + 1, seed.n",
+            "w.mark + 2, w.n + 1",
+        ),
+    ] {
+        for (union, copies) in [("UNION ALL", 2), ("UNION", 1)] {
+            for active in [true, false] {
+                let sql = format!(
+                    "SELECT {owner}.mark, s.mark, s.n
+                     FROM (VALUES (10,1),(10,1),(30,3),(20,-1),(40,NULL)) {owner}(mark,depth)
+                     CROSS JOIN LATERAL (
+                         WITH RECURSIVE {walk}({fields}) AS (
+                             SELECT {seed} FROM (VALUES (0),(0)) seed(n)
+                             WHERE {owner}.depth >= 0 AND {active}
+                             {union}
+                             SELECT {step} FROM {walk} w WHERE w.n < {owner}.depth
+                         )
+                         SELECT mark, n FROM {walk}
+                     ) s"
+                );
+                let mut expected = Vec::new();
+                if active {
+                    for (mark, depth) in [(10, 1), (10, 1), (30, 3)] {
+                        for n in 0..=depth {
+                            expected.extend(std::iter::repeat_n(
+                                (mark, mark + 1 + 2 * n, n),
+                                copies,
+                            ));
+                        }
+                    }
+                }
+                expected.sort_unstable();
+                for (mode, frame) in
+                    join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?
+                {
+                    let mut actual = Vec::new();
+                    let batches = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        frame.collect(),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{mode} recursion did not terminate: {sql}")
+                    })?;
+                    for batch in batches {
+                        let [outer, inner, levels] = [0, 1, 2]
+                            .map(|i| batch.column(i).as_primitive::<Int64Type>());
+                        assert_eq!(
+                            outer.null_count() + inner.null_count() + levels.null_count(),
+                            0
+                        );
+                        actual.extend(
+                            (0..batch.num_rows()).map(|i| {
+                                (outer.value(i), inner.value(i), levels.value(i))
+                            }),
+                        );
+                    }
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "{mode}: {sql}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_recursive_siblings() -> Result<()> {
+    let sql = "SELECT r.id, s.a, s.b
+               FROM (VALUES (1,1),(2,-1)) r(id,depth)
+               CROSS JOIN LATERAL (
+                   WITH limits(d) AS MATERIALIZED (SELECT r.depth WHERE r.depth >= 0)
+                   SELECT a.n AS a, b.n AS b
+                   FROM (
+                       WITH RECURSIVE walk(n) AS (
+                           SELECT 0 FROM limits UNION ALL
+                           SELECT n+1 FROM walk CROSS JOIN limits WHERE n < d
+                       )
+                       SELECT n FROM walk
+                   ) a CROSS JOIN (
+                       WITH RECURSIVE walk(n) AS (
+                           SELECT 10 FROM limits UNION ALL
+                           SELECT n+2 FROM walk CROSS JOIN limits WHERE n < d+10
+                       )
+                       SELECT n FROM walk
+                   ) b
+               ) s ORDER BY r.id, s.a, s.b";
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        assert_join_roundtrip(
+            sql,
+            &[
+                "+----+---+----+",
+                "| id | a | b  |",
+                "+----+---+----+",
+                "| 1  | 0 | 10 |",
+                "| 1  | 0 | 12 |",
+                "| 1  | 1 | 10 |",
+                "| 1  | 1 | 12 |",
+                "+----+---+----+",
+            ],
+        ),
+    )
+    .await
+    .expect("both recursive terms should terminate")
+}
+
+#[tokio::test]
+async fn roundtrip_recursive_preserved_input() -> Result<()> {
+    let sql = "SELECT o.id, s.n
+               FROM (VALUES (1,1),(2,3),(3,-1)) o(id,depth)
+               CROSS JOIN LATERAL (
+                   WITH RECURSIVE walk(n) AS (
+                       SELECT 0 WHERE o.depth >= 0
+                       UNION
+                       SELECT w.n + 1 FROM walk w RIGHT JOIN (SELECT 1) stable ON true
+                       WHERE w.n IS NULL OR w.n < o.depth
+                   )
+                   SELECT n FROM walk
+               ) s ORDER BY o.id, s.n";
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        assert_join_roundtrip(
+            sql,
+            &[
+                "+----+---+",
+                "| id | n |",
+                "+----+---+",
+                "| 1  | 0 |",
+                "| 1  | 1 |",
+                "| 2  | 0 |",
+                "| 2  | 1 |",
+                "| 2  | 2 |",
+                "| 2  | 3 |",
+                "+----+---+",
+            ],
+        ),
+    )
+    .await
+    .expect("a finished binding must stay inactive")
+}
+
+#[tokio::test]
+async fn roundtrip_nested_cross_join_identity() -> Result<()> {
+    for product in [
+        "(SELECT 1) unit CROSS JOIN (VALUES (1),(3)) r(v)",
+        "(VALUES (1),(3)) r(v) CROSS JOIN (SELECT 1) unit",
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.v FROM (VALUES (1),(1),(2)) l(id)
+             RIGHT JOIN ({product}) ON l.id = r.v ORDER BY r.v"
+        );
+        assert_join_roundtrip(
+            &sql,
+            &[
+                "+----+---+",
+                "| id | v |",
+                "+----+---+",
+                "| 1  | 1 |",
+                "| 1  | 1 |",
+                "|    | 3 |",
+                "+----+---+",
+            ],
+        )
+        .await?;
+        let empty = sql.replace("SELECT 1)", "SELECT 1 WHERE false)");
+        assert_join_roundtrip(&empty, &["++", "++"]).await?;
+    }
+    Ok(())
+}
+
 async fn assert_lateral_projection(columns: &str, expected: &[&str]) -> Result<()> {
     let query = format!(
         "SELECT {columns} FROM (VALUES (1,5), (2,7), (3,5)) l(id,k)

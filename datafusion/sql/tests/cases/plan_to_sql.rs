@@ -5141,6 +5141,51 @@ fn materialized_cte_reads_by_position_and_identity() -> Result<()> {
 }
 
 #[test]
+fn recursive_work_table_by_position() -> Result<()> {
+    use datafusion_expr::TableSource;
+
+    struct WorkingTable;
+    impl TableSource for WorkingTable {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Int64, true),
+                Field::new("mark", DataType::Int64, true),
+            ]))
+        }
+
+        fn cte_work_table_name(&self) -> Option<&str> {
+            Some("walk")
+        }
+    }
+
+    let scan = TableScanBuilder::new("walk", Arc::new(WorkingTable))
+        .with_projection(Some(vec![1, 0]))
+        .with_filters(vec![col("walk.n").lt(lit(2i64))])
+        .with_fetch(Some(1))
+        .build()?;
+    let anchor = LogicalPlanBuilder::values(vec![vec![lit(0i64), lit(10i64)]])?;
+    let plan = anchor
+        .clone()
+        .to_recursive_query("walk".into(), LogicalPlan::TableScan(scan), false)?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"WITH RECURSIVE __cte_1 (n, mark) AS ((VALUES (0, 10)) UNION ALL (SELECT walk.mark, walk.n FROM __cte_1 AS walk WHERE (walk.n < 2) LIMIT 1)) SELECT * FROM __cte_1 AS __cte_1 (column1, column2)");
+    let err = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_contains!(err.to_string(), "WITH RECURSIVE");
+
+    let ordinary = table_scan(Some("walk"), &WorkingTable.schema(), None)?.build()?;
+    let plan = anchor
+        .to_recursive_query("walk".into(), ordinary, false)?
+        .build()?;
+    assert_contains!(
+        plan_to_sql(&plan).unwrap_err().to_string(),
+        "no working table"
+    );
+    Ok(())
+}
+
+#[test]
 fn join_key_null_equality() -> Result<()> {
     use datafusion_common::{JoinType, NullEquality};
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);

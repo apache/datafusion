@@ -26,15 +26,12 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
-    pub(super) fn ctes(&mut self) -> &mut Vec<ast::Cte> {
-        &mut self
-            .with
-            .get_or_insert_with(|| ast::With {
-                with_token: AttachedToken::empty(),
-                recursive: false,
-                cte_tables: vec![],
-            })
-            .cte_tables
+    pub(super) fn with_clause(&mut self) -> &mut ast::With {
+        self.with.get_or_insert_with(|| ast::With {
+            with_token: AttachedToken::empty(),
+            recursive: false,
+            cte_tables: vec![],
+        })
     }
 
     pub fn with(&mut self, value: Option<ast::With>) -> &mut Self {
@@ -499,6 +496,10 @@ pub struct TableWithJoinsBuilder {
 }
 
 impl TableWithJoinsBuilder {
+    pub(super) fn has_joins(&self) -> bool {
+        !self.joins.is_empty()
+    }
+
     pub fn relation(&mut self, value: RelationBuilder) -> &mut Self {
         self.relation = Some(value);
         self

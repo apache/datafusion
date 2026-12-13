@@ -664,6 +664,18 @@ ORDER BY o.id, s.n;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+In the SQL that `plan_to_sql` reconstructs from the original plan,
+`o.depth >= 0` stays in the first `SELECT`, called the anchor. The second
+`SELECT` reads the previous iteration's rows from the working table `walk`.
+Request 3 has no anchor row, so its aggregate never runs.
+
+The default and PostgreSQL unparsers support `WITH RECURSIVE` with one
+working table reference in the recursive term. Other dialects must opt in.
+In DataFusion, keep `datafusion.execution.enable_recursive_ctes` enabled and
+use a stopping condition. Use the PostgreSQL parser for `AS MATERIALIZED`.
+The optimized plan for this example also guards a scalar expression for
+an empty group. The unparser cannot reconstruct that guard.
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

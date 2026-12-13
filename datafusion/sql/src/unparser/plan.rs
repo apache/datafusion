@@ -340,6 +340,7 @@ impl Unparser<'_> {
             | LogicalPlan::Limit(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Values(_)
+            | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::MaterializedCte(_)
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(plan),
@@ -355,7 +356,6 @@ impl Unparser<'_> {
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_)
-            | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_) => not_impl_err!("Unsupported plan: {plan:?}"),
         }
     }
@@ -437,7 +437,7 @@ impl Unparser<'_> {
         Self::check_output_width(plan, "SELECT output", width)
     }
 
-    fn check_output_width(
+    pub(super) fn check_output_width(
         plan: &LogicalPlan,
         boundary: &str,
         width: usize,
@@ -1311,6 +1311,9 @@ impl Unparser<'_> {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
                 self.materialized_scan_to_sql(scan, select, relation)
             }
+            LogicalPlan::RecursiveQuery(recursive) => {
+                self.recursive_query_to_sql(recursive, query, relation)
+            }
             _ => self.select_to_sql_inner(plan, query, select, relation),
         })?;
         // Only a complete input can supply an implicit star. Operators that
@@ -1318,6 +1321,9 @@ impl Unparser<'_> {
         if !projected && relation.has_relation() {
             let width = match plan {
                 LogicalPlan::TableScan(scan) => scan.source.schema().fields().len(),
+                LogicalPlan::RecursiveQuery(recursive) => {
+                    recursive.static_term.schema().fields().len()
+                }
                 LogicalPlan::SubqueryAlias(alias) => alias.input.schema().fields().len(),
                 LogicalPlan::Subquery(subquery) => {
                     subquery.subquery.schema().fields().len()
@@ -1976,9 +1982,7 @@ impl Unparser<'_> {
                         (left_plan, right_plan, right),
                         (right_plan, left_plan, left),
                     ] {
-                        if matches!(input.as_ref(), LogicalPlan::EmptyRelation(empty)
-                            if empty.produce_one_row && empty.schema.fields().is_empty())
-                        {
+                        if Self::is_cross_join_identity(input) {
                             return renderer.select_to_sql_recursively(
                                 other, query, select, relation,
                             );
@@ -2445,6 +2449,9 @@ impl Unparser<'_> {
                 select,
                 relation,
             );
+        }
+        if scan.source.cte_work_table_name().is_some() {
+            return self.work_table_to_sql(scan, relation);
         }
         let mut builder = TableRelationBuilder::default();
         if let Some((name, args)) = scan.source.table_function_call() {
@@ -2922,6 +2929,7 @@ impl Unparser<'_> {
                 | LogicalPlan::Join(_)
                 | LogicalPlan::AsOfJoin(_)
                 | LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
+                | LogicalPlan::RecursiveQuery(_)
                 | LogicalPlan::Window(_)
                 | LogicalPlan::Sort(_)
                 | LogicalPlan::Limit(_)
@@ -3012,6 +3020,16 @@ impl Unparser<'_> {
         }
     }
 
+    fn is_cross_join_identity(mut input: &LogicalPlan) -> bool {
+        while let LogicalPlan::SubqueryAlias(alias) = input
+            && !alias.has_scalar_occurrence()
+        {
+            input = &alias.input;
+        }
+        matches!(input, LogicalPlan::EmptyRelation(empty)
+            if empty.produce_one_row && empty.schema.fields().is_empty())
+    }
+
     fn join_input_to_nested_relation(
         &self,
         plan: &LogicalPlan,
@@ -3048,6 +3066,11 @@ impl Unparser<'_> {
         let Some(mut nested_from) = nested_select.pop_from() else {
             return internal_err!("Failed to build nested join input relation");
         };
+        // Eliminating a cross join's identity can leave a single table.
+        // Parentheses around a lone FROM item are not a joined table.
+        if !nested_from.has_joins() {
+            return Ok(Some(nested_relation));
+        }
         nested_from.relation(nested_relation);
         let Some(table_with_joins) = nested_from.into_table_with_joins()? else {
             return internal_err!("Failed to build nested join input relation");

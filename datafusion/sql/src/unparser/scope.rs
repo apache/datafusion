@@ -60,9 +60,7 @@ impl PlanNames {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        let available = (1..)
-            .map(|n| format!("__cte_{n}"))
-            .filter(|name| !relations.contains(name));
+        let available = Self::available_cte_names(&relations);
         let mut slots = (0..)
             .map(|n| format!("c{n}"))
             .filter(|name| !fields.contains(name));
@@ -83,6 +81,24 @@ impl PlanNames {
         names.relations = relations;
         names.fields = fields;
         Ok(names)
+    }
+
+    fn available_cte_names(relations: &HashSet<String>) -> impl Iterator<Item = String> {
+        (1..)
+            .map(|n| format!("__cte_{n}"))
+            .filter(|name| !relations.contains(name))
+    }
+
+    pub(super) fn recursive_cte_name(&self, with: &ast::With) -> String {
+        Self::available_cte_names(&self.relations)
+            .find(|name| {
+                !self.ctes.values().any(|cte| cte.table == *name)
+                    && !with
+                        .cte_tables
+                        .iter()
+                        .any(|cte| cte.alias.name.value == *name)
+            })
+            .expect("unbounded CTE name sequence")
     }
 }
 

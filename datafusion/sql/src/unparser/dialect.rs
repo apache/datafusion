@@ -49,6 +49,11 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Can a `WITH RECURSIVE` definition name the columns of its working table?
+    fn supports_recursive_cte(&self) -> bool {
+        false
+    }
+
     /// Whether the target supports DataFusion's `arrow_cast` and `named_struct`
     /// for literals whose Arrow type has no exact SQL spelling.
     fn supports_datafusion_literals(&self) -> bool {
@@ -416,6 +421,10 @@ pub enum ArrayTypeStyle {
 pub struct DefaultDialect {}
 
 impl Dialect for DefaultDialect {
+    fn supports_recursive_cte(&self) -> bool {
+        true
+    }
+
     fn is_reserved_column_name(&self, name: &str) -> bool {
         crate::statement::reserved_column_name(name)
     }
@@ -449,6 +458,10 @@ impl Dialect for DefaultDialect {
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    fn supports_recursive_cte(&self) -> bool {
+        true
+    }
+
     fn is_reserved_column_name(&self, name: &str) -> bool {
         crate::statement::reserved_column_name(name)
     }
