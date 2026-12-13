@@ -314,8 +314,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -372,8 +374,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -434,8 +438,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -496,8 +502,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c3").eq(lit(7_i32)));
@@ -740,17 +748,15 @@ mod tests {
             .await
             .unwrap();
 
+        // batch1 has no `c2`, so its row group is pruned.
         insta::assert_snapshot!(batches_to_sort_string(&read),@r"
-        +-----+----+----+
-        | c1  | c3 | c2 |
-        +-----+----+----+
-        |     |    |    |
-        |     | 10 | 1  |
-        |     | 20 |    |
-        |     | 20 | 2  |
-        | Foo | 10 |    |
-        | bar |    |    |
-        +-----+----+----+
+        +----+----+----+
+        | c1 | c3 | c2 |
+        +----+----+----+
+        |    |    |    |
+        |    | 10 | 1  |
+        |    | 20 | 2  |
+        +----+----+----+
         ");
     }
 
@@ -781,8 +787,10 @@ mod tests {
         +----+----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        // Note there are were 6 rows in total (across three batches)
-        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 4);
+        // batch1 has no `c2`: its row group is pruned before its 3 rows are read.
+        // The pushed down filter sees only the 3 rows of batch2.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 1);
         assert_eq!(get_value(&metrics, "pushdown_rows_matched"), 2);
     }
 
@@ -1034,23 +1042,18 @@ mod tests {
             .await
             .unwrap();
 
-        // This does not look correct since the "c2" values in the result do not in fact match the predicate `c2 == 0`
-        // but parquet pruning is not exact. If the min/max values are not defined (which they are not in this case since the it is
-        // a null array, then the pruning predicate (currently) can not be applied.
-        // In a real query where this predicate was pushed down from a filter stage instead of created directly in the `DataSourceExec`,
-        // the filter stage would be preserved as a separate execution plan stage so the actual query results would be as expected.
-
+        // batch1 has no `c2`, so `c2 = 1` is NULL for all its rows and its row
+        // group is pruned. Pruning is not exact: batch2 has a matching row, so
+        // all its rows are returned. In a real query a filter above the scan
+        // removes the other rows.
         insta::assert_snapshot!(batches_to_sort_string(&read),@r"
-        +-----+----+
-        | c1  | c2 |
-        +-----+----+
-        |     |    |
-        |     |    |
-        |     | 1  |
-        |     | 2  |
-        | Foo |    |
-        | bar |    |
-        +-----+----+
+        +----+----+
+        | c1 | c2 |
+        +----+----+
+        |    |    |
+        |    | 1  |
+        |    | 2  |
+        +----+----+
         ");
     }
 
@@ -1084,8 +1087,10 @@ mod tests {
         +----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        // Note there are were 6 rows in total (across three batches)
-        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 5);
+        // batch1 has no `c2`: its row group is pruned before its 3 rows are read.
+        // The pushed down filter sees only the 3 rows of batch2.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 2);
         assert_eq!(get_value(&metrics, "pushdown_rows_matched"), 1);
     }
 
@@ -1137,28 +1142,23 @@ mod tests {
             .await;
 
         insta::assert_snapshot!(batches_to_sort_string(&rt.batches.unwrap()), @r"
-        +------+----+
-        | c1   | c2 |
-        +------+----+
-        |      | 1  |
-        |      | 2  |
-        | Bar  |    |
-        | Bar  | 2  |
-        | Bar  | 2  |
-        | Bar2 |    |
-        | Bar3 |    |
-        | Foo  |    |
-        | Foo  | 1  |
-        | Foo  | 1  |
-        | Foo2 |    |
-        | Foo3 |    |
-        +------+----+
+        +-----+----+
+        | c1  | c2 |
+        +-----+----+
+        |     | 1  |
+        |     | 2  |
+        | Bar | 2  |
+        | Bar | 2  |
+        | Foo | 1  |
+        | Foo | 1  |
+        +-----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
 
-        // There are 4 rows pruned in each of batch2, batch3, and
-        // batch4 for a total of 12. batch1 had no pruning as c2 was
-        // filled in as null
+        // batch1 has no `c2`, so its row group is pruned before page index
+        // pruning. There are 4 rows pruned in each of batch2, batch3, and
+        // batch4 for a total of 12.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
         let (page_index_rows_pruned, page_index_rows_matched) =
             get_pruning_metric(&metrics, "page_index_rows_pruned");
         assert_eq!(page_index_rows_pruned, 12);
