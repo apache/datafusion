@@ -109,6 +109,12 @@ impl CatalogProviderList for EmptyCatalogProviderList {
 /// lookups in parallel, storing the results in a cached snapshot, and then plans
 /// the query using that snapshot.
 ///
+/// DDL statements don't use such a snapshot: DataFusion calls the catalog when
+/// it runs them, so a remote catalog can create and drop its schemas and
+/// tables with `async` network calls, in [`CatalogProvider::create_schema`],
+/// [`CatalogProvider::drop_schema`], [`SchemaProvider::create_table`] and
+/// [`SchemaProvider::drop_table`].
+///
 /// # Example Catalog Implementations
 ///
 /// Here are some examples of how to implement custom catalogs:
@@ -128,6 +134,7 @@ impl CatalogProviderList for EmptyCatalogProviderList {
 /// [`UnityCatalogProvider`]: https://github.com/delta-io/delta-rs/blob/951436ecec476ce65b5ed3b58b50fb0846ca7b91/crates/deltalake-core/src/data_catalog/unity/datafusion.rs#L111-L123
 ///
 /// [`TableProvider`]: crate::TableProvider
+#[async_trait]
 pub trait CatalogProvider: Any + Debug + Sync + Send {
     /// Retrieves the list of available schema names in this catalog.
     ///
@@ -143,6 +150,39 @@ pub trait CatalogProvider: Any + Debug + Sync + Send {
     /// catalog that timed out), so callers do not mistake a failure for a
     /// missing schema.
     fn schema(&self, name: &str) -> Result<Option<Arc<dyn SchemaProvider>>>;
+
+    /// Creates the `name` schema for `CREATE SCHEMA`, and returns it.
+    ///
+    /// Override this in a catalog that stores its schemas elsewhere, such as a
+    /// remote catalog, to create the schema there. DataFusion checks that
+    /// `name` does not exist first, with [`Self::schema`], and handles
+    /// `IF NOT EXISTS`. Another client may create `name` in between, so return
+    /// an error if it exists.
+    ///
+    /// The default returns `Ok(None)`: DataFusion then creates an in-memory
+    /// schema and adds it with [`Self::register_schema`].
+    async fn create_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        let _ = (state, name);
+        Ok(None)
+    }
+
+    /// Drops the `name` schema for `DROP SCHEMA`. Returns `Ok(false)` if it
+    /// does not exist. See [`Self::deregister_schema`] for `cascade`.
+    ///
+    /// The default calls [`Self::deregister_schema`].
+    async fn drop_schema(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        cascade: bool,
+    ) -> Result<bool> {
+        let _ = state;
+        Ok(self.deregister_schema(name, cascade)?.is_some())
+    }
 
     /// Adds a new schema to this catalog.
     ///

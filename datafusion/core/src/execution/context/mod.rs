@@ -17,7 +17,8 @@ use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
         CatalogProvider, CatalogProviderFactory, CatalogProviderList,
-        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
+        DynamicFileSchemaProvider, SchemaProvider, TableDefinition, TableProvider,
+        TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -35,11 +36,12 @@ use crate::{
     logical_expr::{
         CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,
         CreateFunction, CreateMemoryTable, CreateView, DropCatalog, DropCatalogSchema,
-        DropFunction, DropTable, DropView, Execute, LogicalPlan, LogicalPlanBuilder,
-        Prepare, ResetVariable, SetVariable, TableType, UNNAMED_TABLE,
+        DropFunction, DropTable, DropView, EmptyRelation, Execute, LogicalPlan,
+        LogicalPlanBuilder, Prepare, ResetVariable, SetVariable, TableType,
+        UNNAMED_TABLE, dml::InsertOp,
     },
     physical_expr::PhysicalExpr,
-    physical_plan::ExecutionPlan,
+    physical_plan::{ExecutionPlan, collect, collect_partitioned},
     variable::{VarProvider, VarType},
 };
 
@@ -92,6 +94,8 @@ use datafusion_optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_optimizer::{Analyzer, OptimizerContext};
 use datafusion_optimizer::{AnalyzerRule, OptimizerRule};
+use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_session::SessionStore;
 
 use async_trait::async_trait;
@@ -713,7 +717,7 @@ impl SessionContext {
                         Box::pin(self.create_view(cmd)).await
                     }
                     DdlStatement::CreateCatalogSchema(cmd) => {
-                        self.create_catalog_schema(cmd)
+                        Box::pin(self.create_catalog_schema(cmd)).await
                     }
                     DdlStatement::CreateCatalog(cmd) => self.create_catalog(cmd),
                     DdlStatement::CreateExternalCatalog(cmd) => {
@@ -723,7 +727,9 @@ impl SessionContext {
                     }
                     DdlStatement::DropTable(cmd) => Box::pin(self.drop_table(cmd)).await,
                     DdlStatement::DropView(cmd) => Box::pin(self.drop_view(cmd)).await,
-                    DdlStatement::DropCatalogSchema(cmd) => self.drop_schema(cmd),
+                    DdlStatement::DropCatalogSchema(cmd) => {
+                        Box::pin(self.drop_schema(cmd)).await
+                    }
                     DdlStatement::DropCatalog(cmd) => self.drop_catalog(cmd),
                     DdlStatement::CreateFunction(cmd) => {
                         Box::pin(self.create_function(*cmd)).await
@@ -839,9 +845,7 @@ impl SessionContext {
         match (cmd.if_not_exists, cmd.or_replace, exist) {
             (true, false, true) => self.return_empty_dataframe(),
             (false, true, true) => {
-                let result = self
-                    .find_and_deregister(cmd.name.clone(), TableType::Base)
-                    .await;
+                let result = self.find_and_drop(cmd.name.clone(), TableType::Base).await;
 
                 match result {
                     Ok(true) => {
@@ -887,54 +891,96 @@ impl SessionContext {
             temporary,
         } = cmd;
 
-        let input = Arc::unwrap_or_clone(input);
-        let input = self.state().optimize(&input)?;
+        let state = self.state();
+        let input = state.optimize(&Arc::unwrap_or_clone(input))?;
 
         if temporary {
             return not_impl_err!("Temporary tables not supported");
         }
 
-        let table = self.table(name.clone()).await;
-        match (if_not_exists, or_replace, table) {
-            (true, false, Ok(_)) => self.return_empty_dataframe(),
-            (false, true, Ok(_)) => {
-                Self::ensure_unique_column_names(input.schema())?;
-                self.deregister_table(name.clone())?;
-                let schema = Arc::clone(input.schema().inner());
-                let physical = DataFrame::new(self.state(), input);
-
-                let batches: Vec<_> = physical.collect_partitioned().await?;
-                let table = Arc::new(
-                    // pass constraints and column defaults to the mem table.
-                    MemTable::try_new(schema, batches)?
-                        .with_constraints(constraints)
-                        .with_column_defaults(column_defaults.into_iter().collect()),
-                );
-
-                self.register_table(name.clone(), table)?;
-                self.return_empty_dataframe()
+        let schema = state.schema_for_ref(name.clone())?;
+        let replaced = match (
+            if_not_exists,
+            or_replace,
+            schema.table_type(name.table()).await?,
+        ) {
+            (true, false, Some(_)) => return self.return_empty_dataframe(),
+            (false, true, Some(table_type)) => Some(table_type),
+            (true, true, Some(_)) => {
+                return exec_err!("'IF NOT EXISTS' cannot coexist with 'REPLACE'");
             }
-            (true, true, Ok(_)) => {
-                exec_err!("'IF NOT EXISTS' cannot coexist with 'REPLACE'")
+            (_, _, None) => None,
+            (false, false, Some(_)) => {
+                return exec_err!("Table '{name}' already exists");
             }
-            (_, _, Err(_)) => {
-                Self::ensure_unique_column_names(input.schema())?;
-                let schema = Arc::clone(input.schema().inner());
-                let physical = DataFrame::new(self.state(), input);
+        };
 
-                let batches: Vec<_> = physical.collect_partitioned().await?;
-                let table = Arc::new(
-                    // pass constraints and column defaults to the mem table.
-                    MemTable::try_new(schema, batches)?
-                        .with_constraints(constraints)
-                        .with_column_defaults(column_defaults.into_iter().collect()),
-                );
-
-                self.register_table(name, table)?;
-                self.return_empty_dataframe()
-            }
-            (false, false, Ok(_)) => exec_err!("Table '{name}' already exists"),
+        Self::ensure_unique_column_names(input.schema())?;
+        // Plan the query before dropping the table it may read: a remote
+        // catalog's table can't be scanned once it is dropped.
+        let input_exec = state.create_physical_plan(&input).await?;
+        if let Some(table_type) = replaced {
+            self.drop_from_schema(&state, &schema, &name, table_type)
+                .await?;
         }
+
+        let definition = TableDefinition::new(Arc::clone(input.schema().inner()))
+            .with_constraints(constraints)
+            .with_column_defaults(column_defaults.into_iter().collect());
+        match schema
+            .create_table(&state, name.table(), &definition)
+            .await?
+        {
+            Some(table) => {
+                if !Self::is_empty_relation(&input)
+                    && let Err(e) = Self::insert_rows(&state, table, input_exec).await
+                {
+                    // Best effort: the error that matters is the failed insert.
+                    let _ = schema.drop_table(&state, name.table()).await;
+                    return Err(e);
+                }
+            }
+            None => {
+                let batches = collect_partitioned(input_exec, state.task_ctx()).await?;
+                let TableDefinition {
+                    schema: table_schema,
+                    constraints,
+                    column_defaults,
+                    ..
+                } = definition;
+                let table = MemTable::try_new(table_schema, batches)?
+                    .with_constraints(constraints)
+                    .with_column_defaults(column_defaults);
+                schema.register_table(name.table().to_owned(), Arc::new(table))?;
+            }
+        }
+        self.return_empty_dataframe()
+    }
+
+    /// Returns `true` for the input of `CREATE TABLE` without `AS`.
+    fn is_empty_relation(input: &LogicalPlan) -> bool {
+        matches!(
+            input,
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                ..
+            })
+        )
+    }
+
+    /// Writes the rows of `input`, already planned, to `table`.
+    async fn insert_rows(
+        state: &SessionState,
+        table: Arc<dyn TableProvider>,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> Result<()> {
+        let plan = table.insert_into(state, input, InsertOp::Append).await?;
+        // `input` is already optimized, so add only what the write plan
+        // requires, such as merging the input's partitions for a sink that
+        // reads one.
+        let plan = EnsureRequirements::new().optimize(plan, state.config_options())?;
+        collect(plan, state.task_ctx()).await?;
+        Ok(())
     }
 
     /// Applies the `TypeCoercion` rewriter to the logical plan.
@@ -956,30 +1002,27 @@ impl SessionContext {
             temporary,
         } = cmd;
 
-        let view = self.table(name.clone()).await;
-
         if temporary {
             return not_impl_err!("Temporary views not supported");
         }
 
-        match (or_replace, view) {
-            (true, Ok(_)) => {
-                let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
-                Self::ensure_unique_column_names(input.schema())?;
-                self.deregister_table(name.clone())?;
-                let table = Arc::new(ViewTable::new(input, definition));
-                self.register_table(name, table)?;
-                self.return_empty_dataframe()
-            }
-            (_, Err(_)) => {
-                let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
-                Self::ensure_unique_column_names(input.schema())?;
-                let table = Arc::new(ViewTable::new(input, definition));
-                self.register_table(name, table)?;
-                self.return_empty_dataframe()
-            }
-            (false, Ok(_)) => exec_err!("Table '{name}' already exists"),
+        let state = self.state();
+        let schema = state.schema_for_ref(name.clone())?;
+        let replaced = match (or_replace, schema.table_type(name.table()).await?) {
+            (false, Some(_)) => return exec_err!("Table '{name}' already exists"),
+            (true, Some(table_type)) => Some(table_type),
+            (_, None) => None,
+        };
+
+        let input = Self::apply_type_coercion(Arc::unwrap_or_clone(input))?;
+        Self::ensure_unique_column_names(input.schema())?;
+        if let Some(table_type) = replaced {
+            self.drop_from_schema(&state, &schema, &name, table_type)
+                .await?;
         }
+        let table = Arc::new(ViewTable::new(input, definition));
+        schema.register_table(name.table().to_owned(), table)?;
+        self.return_empty_dataframe()
     }
 
     fn ensure_unique_column_names(schema: &DFSchema) -> Result<()> {
@@ -997,7 +1040,7 @@ impl SessionContext {
         Ok(())
     }
 
-    fn create_catalog_schema(&self, cmd: CreateCatalogSchema) -> Result<DataFrame> {
+    async fn create_catalog_schema(&self, cmd: CreateCatalogSchema) -> Result<DataFrame> {
         let CreateCatalogSchema {
             schema_name,
             if_not_exists,
@@ -1030,8 +1073,14 @@ impl SessionContext {
         match (if_not_exists, schema) {
             (true, Some(_)) => self.return_empty_dataframe(),
             (true, None) | (false, None) => {
-                let schema = Arc::new(MemorySchemaProvider::new());
-                catalog.register_schema(schema_name, schema)?;
+                if catalog
+                    .create_schema(&self.state(), schema_name)
+                    .await?
+                    .is_none()
+                {
+                    let schema = Arc::new(MemorySchemaProvider::new());
+                    catalog.register_schema(schema_name, schema)?;
+                }
                 self.return_empty_dataframe()
             }
             (false, Some(_)) => exec_err!("Schema '{schema_name}' already exists"),
@@ -1107,9 +1156,7 @@ impl SessionContext {
         let DropTable {
             name, if_exists, ..
         } = cmd;
-        let dropped = self
-            .find_and_deregister(name.clone(), TableType::Base)
-            .await?;
+        let dropped = self.find_and_drop(name.clone(), TableType::Base).await?;
         if dropped || if_exists {
             self.return_empty_dataframe()
         } else {
@@ -1121,9 +1168,7 @@ impl SessionContext {
         let DropView {
             name, if_exists, ..
         } = cmd;
-        let dropped = self
-            .find_and_deregister(name.clone(), TableType::View)
-            .await?;
+        let dropped = self.find_and_drop(name.clone(), TableType::View).await?;
         if dropped || if_exists {
             self.return_empty_dataframe()
         } else {
@@ -1131,7 +1176,7 @@ impl SessionContext {
         }
     }
 
-    fn drop_schema(&self, cmd: DropCatalogSchema) -> Result<DataFrame> {
+    async fn drop_schema(&self, cmd: DropCatalogSchema) -> Result<DataFrame> {
         let DropCatalogSchema {
             name,
             if_exists: allow_missing,
@@ -1154,11 +1199,13 @@ impl SessionContext {
                 return self.schema_doesnt_exist_err(&name);
             }
         };
-        let dereg = catalog.deregister_schema(name.schema_name(), cascade)?;
-        match (dereg, allow_missing) {
-            (None, true) => self.return_empty_dataframe(),
-            (None, false) => self.schema_doesnt_exist_err(&name),
-            (Some(_), _) => self.return_empty_dataframe(),
+        let dropped = catalog
+            .drop_schema(&self.state(), name.schema_name(), cascade)
+            .await?;
+        if dropped || allow_missing {
+            self.return_empty_dataframe()
+        } else {
+            self.schema_doesnt_exist_err(&name)
         }
     }
 
@@ -1531,7 +1578,7 @@ impl SessionContext {
         Ok(table)
     }
 
-    async fn find_and_deregister(
+    async fn find_and_drop(
         &self,
         table_ref: impl Into<TableReference>,
         table_type: TableType,
@@ -1548,14 +1595,29 @@ impl SessionContext {
         };
 
         if let Some(schema) = maybe_schema
-            && let Some(table_provider) = schema.table(&table).await?
-            && table_provider.table_type() == table_type
+            && schema.table_type(&table).await? == Some(table_type)
         {
-            schema.deregister_table(&table)?;
-            self.invalidate_caches(&table_ref, table_type)?;
-            return Ok(true);
+            return self
+                .drop_from_schema(&self.state(), &schema, &table_ref, table_type)
+                .await;
         }
         Ok(false)
+    }
+
+    /// Drops `table_ref` from `schema`, and clears the file caches of a dropped
+    /// base table.
+    async fn drop_from_schema(
+        &self,
+        state: &SessionState,
+        schema: &Arc<dyn SchemaProvider>,
+        table_ref: &TableReference,
+        table_type: TableType,
+    ) -> Result<bool> {
+        let dropped = schema.drop_table(state, table_ref.table()).await?;
+        if dropped {
+            self.invalidate_caches(table_ref, table_type)?;
+        }
+        Ok(dropped)
     }
 
     fn invalidate_caches(

@@ -5,15 +5,18 @@
 //! Describes the interface and built-in implementations of schemas,
 //! representing collections of named tables.
 
+use arrow_schema::SchemaRef;
 use async_trait::async_trait;
-use datafusion_common::{DataFusionError, exec_err};
+use datafusion_common::{Constraints, DataFusionError, exec_err};
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::Session;
 use crate::table::TableProvider;
 use datafusion_common::Result;
-use datafusion_expr::TableType;
+use datafusion_expr::{Expr, TableType};
 
 /// Represents a schema, comprising a number of named tables.
 ///
@@ -50,6 +53,43 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
         self.table(name).await.map(|o| o.map(|t| t.table_type()))
     }
 
+    /// Creates the `name` table for `CREATE TABLE`, and returns it.
+    ///
+    /// Override this in a schema that owns its tables' storage, such as one
+    /// backed by a remote catalog, to create the table there.
+    ///
+    /// DataFusion checks that `name` does not exist first, with
+    /// [`Self::table_type`], and handles `IF NOT EXISTS` and `OR REPLACE` (with
+    /// [`Self::drop_table`]). Another client may create `name` in between, so
+    /// return an error if it exists. For `CREATE TABLE ... AS`, DataFusion then
+    /// writes the query's rows to the returned table with
+    /// [`TableProvider::insert_into`], in the schema of `definition`. If that
+    /// fails, DataFusion drops the table again.
+    ///
+    /// The default returns `Ok(None)`: DataFusion then creates an in-memory
+    /// table and adds it with [`Self::register_table`].
+    ///
+    /// `CREATE VIEW` doesn't call this method: it adds the view with
+    /// [`Self::register_table`], so a schema that holds views must support it.
+    async fn create_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        definition: &TableDefinition,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let _ = (state, name, definition);
+        Ok(None)
+    }
+
+    /// Drops the `name` table or view, for `DROP TABLE`, `DROP VIEW` and
+    /// `CREATE OR REPLACE`. Returns `Ok(false)` if it does not exist.
+    ///
+    /// The default calls [`Self::deregister_table`].
+    async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
+        let _ = state;
+        Ok(self.deregister_table(name)?.is_some())
+    }
+
     /// If supported by the implementation, adds a new table named `name` to
     /// this schema.
     ///
@@ -80,6 +120,45 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// catalog that timed out), so callers do not mistake a failure for a
     /// missing table.
     fn table_exist(&self, name: &str) -> Result<bool>;
+}
+
+/// The table that `CREATE TABLE` passes to [`SchemaProvider::create_table`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TableDefinition {
+    /// The table's columns.
+    pub schema: SchemaRef,
+    /// Constraints, such as primary keys.
+    pub constraints: Constraints,
+    /// Default values of columns, by column name.
+    pub column_defaults: HashMap<String, Expr>,
+}
+
+impl TableDefinition {
+    /// Creates a definition with the given columns, no constraints and no
+    /// column defaults.
+    pub fn new(schema: SchemaRef) -> Self {
+        Self {
+            schema,
+            constraints: Constraints::default(),
+            column_defaults: HashMap::new(),
+        }
+    }
+
+    /// Sets the table's constraints.
+    pub fn with_constraints(mut self, constraints: Constraints) -> Self {
+        self.constraints = constraints;
+        self
+    }
+
+    /// Sets the default values of columns, by column name.
+    pub fn with_column_defaults(
+        mut self,
+        column_defaults: HashMap<String, Expr>,
+    ) -> Self {
+        self.column_defaults = column_defaults;
+        self
+    }
 }
 
 impl dyn SchemaProvider {
