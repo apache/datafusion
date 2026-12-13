@@ -713,10 +713,22 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8938                | 1    | page_index=false |
-        | alltypes_tiny_pages.parquet       | 454233          | 268826              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1315                | 1    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8970                | 1    | page_index=false |
+        | alltypes_tiny_pages.parquet       | 454233          | 268794              | 2    | page_index=true  |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 1    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
+        ");
+
+        let sql = "select distinct object_store_url from metadata_cache()";
+        let df = ctx.sql(sql).await?;
+        let rbs = df.collect().await?;
+
+        assert_snapshot!(batches_to_string(&rbs),@r"
+        +------------------+
+        | object_store_url |
+        +------------------+
+        | file:///         |
+        +------------------+
         ");
 
         // increase the number of hits
@@ -744,9 +756,9 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8938                | 4    | page_index=false |
-        | alltypes_tiny_pages.parquet       | 454233          | 268826              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1315                | 2    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8970                | 4    | page_index=false |
+        | alltypes_tiny_pages.parquet       | 454233          | 268794              | 2    | page_index=true  |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1347                | 2    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
         ");
 

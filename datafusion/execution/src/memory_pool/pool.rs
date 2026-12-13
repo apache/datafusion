@@ -424,10 +424,8 @@ impl<I: MemoryPool> Display for TrackConsumersPool<I> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}(inner_pool: {}, num_of_top_consumers: {})",
-            self.name(),
-            self.inner,
-            self.top,
+            "track_consumers(inner_pool: {}, num_of_top_consumers: {})",
+            self.inner, self.top,
         )
     }
 }
@@ -528,7 +526,7 @@ impl<I: MemoryPool> TrackConsumersPool<I> {
 
 impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
     fn name(&self) -> &str {
-        "track_consumers"
+        self.inner.name()
     }
 
     fn register(&self, consumer: &MemoryConsumer) {

@@ -3,7 +3,6 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! DataFusion benchmark runner
-pub mod cancellation;
 pub mod clickbench;
 pub mod dict;
 pub mod h2o;

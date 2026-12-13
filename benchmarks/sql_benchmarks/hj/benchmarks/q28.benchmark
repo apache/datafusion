@@ -1,0 +1,30 @@
+name Q28
+group hj
+
+init sql_benchmarks/hj/init/set_config_no_stats.sql
+
+load sql_benchmarks/hj/init/load.sql
+
+assert I
+SELECT count(*) > 0 FROM lineitem
+----
+true
+
+expect_plan HashJoinExec
+
+run
+-- Q28: one hot key among unique keys.
+-- Build ~6M rows, where line 1 of each order (1.5M rows) shares one key and
+-- every other line has a key of its own. Probe 100K rows, 100 of them with
+-- the hot key: the partition that holds it matches each with its 1.5M rows.
+-- Thresholds zeroed to force Partitioned mode (simulates absent row-count stats).
+SELECT count(*)
+FROM (
+  SELECT CASE WHEN l_linenumber = 1 THEN 0 ELSE l_orderkey * 8 + l_linenumber END as k
+  FROM lineitem
+  WHERE l_orderkey % 10 = 0
+) l
+JOIN (
+  SELECT CASE WHEN s_suppkey <= 100 THEN 0 ELSE s_suppkey * 80 + 2 END as k
+  FROM supplier
+) s ON l.k = s.k;
