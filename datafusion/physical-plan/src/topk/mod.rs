@@ -1521,6 +1521,11 @@ trait StoreSlots {
     /// that come first.
     const ORDER_FREE: bool = false;
 
+    /// Whether [`PartitionedTopKCore::emit_with`] collects the drained rows up
+    /// front or drains the partitions as the stream is polled, see
+    /// [`EmitOrder`].
+    const EMIT_ORDER: EmitOrder = EmitOrder::Collect;
+
     /// Where every retained row lives.
     fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_;
 
@@ -2126,17 +2131,13 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
     ///
     /// `drain` pairs each row with its ranking value, which is what the
     /// operator emits when [`Self::emit_ranks`] is set and is ignored
-    /// otherwise. `order` says whether those pairs are collected here or
-    /// drained as the stream is polled, see [`EmitOrder`].
+    /// otherwise. [`StoreSlots::EMIT_ORDER`] says whether those pairs are
+    /// collected here or drained as the stream is polled.
     ///
     /// [`EmitState::stream`] interleaves the rows out one `batch_size` chunk
     /// per poll, carrying the reservation until the stream is dropped since
     /// the store's batches stay pinned until then.
-    fn emit_with<F, I>(
-        self,
-        drain: F,
-        order: EmitOrder,
-    ) -> Result<SendableRecordBatchStream>
+    fn emit_with<F, I>(self, drain: F) -> Result<SendableRecordBatchStream>
     where
         S: Send + 'static,
         F: FnMut(S) -> I + Send + 'static,
@@ -2169,7 +2170,7 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
             .into_iter()
             .map(|(_key, state)| state)
             .flat_map(drain);
-        let (slots, slots_bytes): (EmitSlots, usize) = match order {
+        let (slots, slots_bytes): (EmitSlots, usize) = match S::EMIT_ORDER {
             EmitOrder::Collect => {
                 let mut slots = Vec::with_capacity(live_slots);
                 slots.extend(rows);
@@ -2263,6 +2264,10 @@ impl PartitionedTopK {
     /// admit every qualifying row into the [`PartitionHeap`] of the partition it
     /// belongs to, then register the admitted rows in the shared store.
     pub(crate) fn insert_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            // Nothing is admitted, so the reservation stays as it is.
+            return Ok(());
+        }
         let k = self.core.k;
         self.core
             .insert_batch_with(batch, |heap, key, at, admission| {
@@ -2301,15 +2306,12 @@ impl PartitionedTopK {
         // Each heap drains its partition's rows in ORDER BY order, low to
         // high, so a row's `ROW_NUMBER()` is just its 1-based position in that
         // drain.
-        self.core.emit_with(
-            |mut heap| {
-                heap.drain_sorted()
-                    .into_iter()
-                    .zip(1u64..)
-                    .map(|(slot, row_number)| (slot.at, row_number))
-            },
-            EmitOrder::Collect,
-        )
+        self.core.emit_with(|mut heap| {
+            heap.drain_sorted()
+                .into_iter()
+                .zip(1u64..)
+                .map(|(slot, row_number)| (slot.at, row_number))
+        })
     }
 
     /// Total memory currently held by this operator, including all
@@ -2325,7 +2327,7 @@ impl PartitionedTopK {
 type EmitSlots = Box<dyn Iterator<Item = (StoreRef, u64)> + Send>;
 
 /// How [`PartitionedTopKCore::emit_with`] hands the drained rows to
-/// [`EmitState`].
+/// [`EmitState`], fixed per state type by [`StoreSlots::EMIT_ORDER`].
 #[derive(Debug, Clone, Copy)]
 enum EmitOrder {
     /// Drain every partition up front into one `(StoreRef, u64)` per row,
@@ -2452,11 +2454,21 @@ impl EmitState {
 
         self.indices.clear();
         self.ranks.clear();
+        // A `DENSE_RANK` group's rows from one batch arrive back to back, so
+        // the batch is looked up once per run of them rather than once per row.
+        let mut last: Option<(u32, usize)> = None;
         for (slot, rank) in (&mut self.slots).take(self.batch_size) {
-            let array_pos = *self
-                .positions
-                .get(&slot.batch_id)
-                .expect("a retained slot's batch_id is present in the store");
+            let array_pos = match last {
+                Some((batch_id, pos)) if batch_id == slot.batch_id => pos,
+                _ => {
+                    let pos = *self
+                        .positions
+                        .get(&slot.batch_id)
+                        .expect("a retained slot's batch_id is present in the store");
+                    last = Some((slot.batch_id, pos));
+                    pos
+                }
+            };
             self.indices.push((array_pos, slot.row as usize));
             if self.emit_ranks {
                 self.ranks.push(rank);
@@ -2599,6 +2611,10 @@ impl PartitionedTopKRank {
     /// run every row through its partition's rank classifier, then register
     /// the admitted rows in the shared store with one gather.
     pub(crate) fn insert_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            // Nothing is admitted, so the reservation stays as it is.
+            return Ok(());
+        }
         let k = self.core.k;
         let evicted_key = &mut self.evicted_key;
         self.core
@@ -2655,36 +2671,33 @@ impl PartitionedTopKRank {
     /// Within a partition, heap rows come first (sorted by ob), then tie rows
     /// (all sharing the boundary ob).
     pub(crate) fn emit(self) -> Result<SendableRecordBatchStream> {
-        self.core.emit_with(
-            |mut state| {
-                let heap = state.heap.drain_sorted();
-                // `RANK` is `1 + (rows with a strictly smaller ORDER BY value)`.
-                // Counting positions is only valid because the retained set is a
-                // *complete* order-prefix of the partition: the heap keeps the K
-                // smallest keys and the ties only add rows equal to the boundary, so
-                // no row with a smaller key than a retained row was ever dropped.
-                //
-                // The ties all sit at the boundary, the heap's largest key, so they
-                // share the rank of the first heap row holding it. Ties exist only
-                // while the heap is full, so a heap with no rows has none.
-                let boundary_rank = heap.last().map_or(0, |worst| {
-                    heap.partition_point(|slot| slot.key < worst.key) as u64 + 1
-                });
-                // Over the sorted heap, a row either ties with its predecessor and
-                // repeats its rank or starts a new one at its own 1-based position.
-                let mut prev: Option<Vec<u8>> = None;
-                let mut rank = 0;
-                let heap = heap.into_iter().zip(1u64..).map(move |(slot, position)| {
-                    if prev.as_ref() != Some(&slot.key) {
-                        rank = position;
-                    }
-                    prev = Some(slot.key);
-                    (slot.at, rank)
-                });
-                heap.chain(state.ties.into_iter().map(move |at| (at, boundary_rank)))
-            },
-            EmitOrder::Collect,
-        )
+        self.core.emit_with(|mut state| {
+            let heap = state.heap.drain_sorted();
+            // `RANK` is `1 + (rows with a strictly smaller ORDER BY value)`.
+            // Counting positions is only valid because the retained set is a
+            // *complete* order-prefix of the partition: the heap keeps the K
+            // smallest keys and the ties only add rows equal to the boundary, so
+            // no row with a smaller key than a retained row was ever dropped.
+            //
+            // The ties all sit at the boundary, the heap's largest key, so they
+            // share the rank of the first heap row holding it. Ties exist only
+            // while the heap is full, so a heap with no rows has none.
+            let boundary_rank = heap.last().map_or(0, |worst| {
+                heap.partition_point(|slot| slot.key < worst.key) as u64 + 1
+            });
+            // Over the sorted heap, a row either ties with its predecessor and
+            // repeats its rank or starts a new one at its own 1-based position.
+            let mut prev: Option<Vec<u8>> = None;
+            let mut rank = 0;
+            let heap = heap.into_iter().zip(1u64..).map(move |(slot, position)| {
+                if prev.as_ref() != Some(&slot.key) {
+                    rank = position;
+                }
+                prev = Some(slot.key);
+                (slot.at, rank)
+            });
+            heap.chain(state.ties.into_iter().map(move |at| (at, boundary_rank)))
+        })
     }
 
     /// Total memory currently held by this operator, including every
@@ -2743,8 +2756,9 @@ impl DenseRankPartitionState {
 
     /// Replace the largest tracked ob value with the smaller, previously
     /// unseen `key`, holding the row at `at` as its only row, reusing the old
-    /// key buffers and letting `PeekMut` sift down, so a steady-state eviction
-    /// allocates nothing. Every old row goes back through `admission`.
+    /// key buffers (see [`refill_key`]) and letting `PeekMut` sift down, so a
+    /// steady-state eviction of fixed-width keys allocates nothing. Every old
+    /// row goes back through `admission`.
     fn replace_max(&mut self, key: &[u8], at: StoreRef, admission: &mut Admission<'_>) {
         let table_before = self.groups.allocation_size();
         let mut heap_key = self
@@ -2765,10 +2779,8 @@ impl DenseRankPartitionState {
             + map_key.capacity()
             + rows.capacity() * size_of::<StoreRef>();
 
-        heap_key.clear();
-        heap_key.extend_from_slice(key);
-        map_key.clear();
-        map_key.extend_from_slice(key);
+        refill_key(&mut heap_key, key);
+        refill_key(&mut map_key, key);
         if rows.len() == 1 {
             rows[0] = at;
         } else {
@@ -2784,8 +2796,22 @@ impl DenseRankPartitionState {
     }
 }
 
+/// Overwrite an evicted key buffer with `key`, reusing it unless it holds
+/// more than twice what `key` needs: a variable-width key that was long would
+/// otherwise keep its capacity after a short one replaces it, for as long as
+/// the slot lives.
+fn refill_key(buf: &mut Vec<u8>, key: &[u8]) {
+    if buf.capacity() > 2 * key.len() {
+        *buf = key.to_vec();
+    } else {
+        buf.clear();
+        buf.extend_from_slice(key);
+    }
+}
+
 impl StoreSlots for DenseRankPartitionState {
     const ORDER_FREE: bool = true;
+    const EMIT_ORDER: EmitOrder = EmitOrder::Lazy;
 
     fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_ {
         self.groups.values().flatten().copied()
@@ -2865,6 +2891,10 @@ impl PartitionedTopKDenseRank {
     /// run every row through its partition's group admission, then register
     /// the admitted rows in the shared store with one gather.
     pub(crate) fn insert_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            // Nothing is admitted, so the reservation stays as it is.
+            return Ok(());
+        }
         let k = self.core.k;
         self.core
             .insert_batch_with(batch, |state, key, at, admission| {
@@ -2905,24 +2935,21 @@ impl PartitionedTopKDenseRank {
     /// pairs up front would make emit need more memory than accumulating did,
     /// up to every row of one huge tied group at once.
     pub(crate) fn emit(self) -> Result<SendableRecordBatchStream> {
-        self.core.emit_with(
-            |state| {
-                let mut groups: Vec<(Vec<u8>, Vec<StoreRef>)> =
-                    state.groups.into_iter().collect();
-                groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-                // `DENSE_RANK` is the 1-based index of a row's distinct ob value
-                // within its partition, and the state holds exactly the K
-                // distinct-smallest values — so the group's position *is* the
-                // rank, shared by every row of the group.
-                groups
-                    .into_iter()
-                    .zip(1u64..)
-                    .flat_map(|((_key, rows), dense_rank)| {
-                        rows.into_iter().map(move |at| (at, dense_rank))
-                    })
-            },
-            EmitOrder::Lazy,
-        )
+        self.core.emit_with(|state| {
+            let mut groups: Vec<(Vec<u8>, Vec<StoreRef>)> =
+                state.groups.into_iter().collect();
+            groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            // `DENSE_RANK` is the 1-based index of a row's distinct ob value
+            // within its partition, and the state holds exactly the K
+            // distinct-smallest values — so the group's position *is* the
+            // rank, shared by every row of the group.
+            groups
+                .into_iter()
+                .zip(1u64..)
+                .flat_map(|((_key, rows), dense_rank)| {
+                    rows.into_iter().map(move |at| (at, dense_rank))
+                })
+        })
     }
 
     /// Total memory currently held by this operator, including every
@@ -7880,6 +7907,111 @@ mod tests {
         assert_eq!((entry.batch.num_rows(), entry.uses), (2, 1));
 
         assert_eq!(pk_val_rows(state.emit()?).await?, vec![(1, 5)]);
+        Ok(())
+    }
+
+    /// An eviction reuses the boundary group's key buffers, so a short key
+    /// replacing a long one must not keep the long one's capacity for the
+    /// rest of the partition's life. `size()` stays exact either way, so this
+    /// checks the buffers themselves.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_replace_max_drops_oversized_key_buffers()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let pk_expr: Arc<dyn PhysicalExpr> = col("pk", schema.as_ref())?;
+        let partition_ordering = [PhysicalSortExpr {
+            expr: Arc::clone(&pk_expr),
+            options: SortOptions::default(),
+        }];
+        let order_expr = LexOrdering::from([PhysicalSortExpr {
+            expr: col("val", schema.as_ref())?,
+            options: SortOptions::default(),
+        }]);
+        let mut state = PartitionedTopKDenseRank::try_new(
+            0,
+            &schema,
+            vec![pk_expr],
+            build_sort_fields(&partition_ordering, &schema)?,
+            order_expr,
+            1,
+            8,
+            &Arc::new(RuntimeEnv::default()),
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        let batch = |val: String| -> Result<RecordBatch> {
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec![val])),
+                ],
+            )?)
+        };
+        state.insert_batch(&batch("z".repeat(512))?)?;
+        // Smaller, so it evicts the long key's group and takes its buffers.
+        state.insert_batch(&batch("a".to_string())?)?;
+        assert_eq!(state.core.metrics.row_replacements.value(), 1);
+
+        let partition = state.core.partitions.values().next().unwrap();
+        for key in partition.keys.iter().chain(partition.groups.keys()) {
+            assert!(
+                key.capacity() <= 2 * key.len(),
+                "a {}-byte key holds {} bytes",
+                key.len(),
+                key.capacity()
+            );
+        }
+        assert_eq!(state.core.state_bytes, dense_rank_recompute(&state).0);
+        Ok(())
+    }
+
+    /// `replace_max` removes the boundary key from `groups` and inserts the new
+    /// one on every eviction. hashbrown can leave a tombstone each time, so a
+    /// long run of evictions against a fixed `k` keys eventually rehashes the
+    /// table, which may double it once. `state_bytes` charges the table by
+    /// `allocation_size`, so it must still match a recompute after that, and
+    /// the table must stay within one doubling of its size after the first
+    /// fill.
+    ///
+    /// Each batch is `k` rows, all below everything seen so far: never more
+    /// than `k` rows per partition, so the batch is walked front to back and
+    /// every row evicts.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_eviction_churn_keeps_table_bounded()
+    -> Result<()> {
+        const K: usize = 32;
+        const BATCHES: i32 = 200;
+        let (schema, mut state) = build_partitioned_topk_dense_rank(K)?;
+        let mut filled_table = None;
+        let mut next = BATCHES * K as i32;
+        for _ in 0..BATCHES {
+            let vals: Vec<i32> = (0..K as i32).map(|i| next - i).collect();
+            next -= K as i32;
+            state.insert_batch(&pk_val_batch(&schema, vec![1; K], vals)?)?;
+            assert_eq!(state.core.state_bytes, dense_rank_recompute(&state).0);
+            let table = state
+                .core
+                .partitions
+                .values()
+                .next()
+                .unwrap()
+                .groups
+                .allocation_size();
+            let filled = *filled_table.get_or_insert(table);
+            assert!(
+                table <= 2 * filled,
+                "groups table grew from {filled} to {table} bytes"
+            );
+        }
+        assert_eq!(
+            state.core.metrics.row_replacements.value(),
+            K * (BATCHES as usize - 1),
+            "every row after the first batch must evict one"
+        );
         Ok(())
     }
 
