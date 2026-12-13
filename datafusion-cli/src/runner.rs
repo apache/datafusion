@@ -2,185 +2,25 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashMap;
 use std::env;
-use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
+use crate::args::CliArgs;
 use crate::catalog::DynamicObjectStoreCatalog;
 use crate::functions::{
     ListFilesCacheFunc, MetadataCacheFunc, ParquetFileMetadataFunc, ParquetMetadataFunc,
     ParquetPageIndexFunc, StatisticsCacheFunc,
 };
-use crate::object_storage::instrumented::{
-    InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
-};
-use crate::object_storage::{StdinCarriesCommands, is_stdin_location};
-use crate::{
-    DATAFUSION_CLI_VERSION, exec,
-    pool_type::PoolType,
-    print_format::PrintFormat,
-    print_options::{MaxRows, PrintOptions, TargetWidth},
-};
+use crate::object_storage::instrumented::InstrumentedObjectStoreRegistry;
+use crate::{DATAFUSION_CLI_VERSION, exec, print_options::PrintOptions};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::context::SessionConfig;
-use datafusion::execution::memory_pool::{
-    FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
-};
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::ExplainFormat;
 use datafusion::prelude::SessionContext;
 
-use clap::Parser;
-use datafusion::common::config_err;
-use datafusion::config::ConfigOptions;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-
-/// Command-line arguments for the DataFusion CLI.
+/// A configured DataFusion CLI session.
 ///
-/// Downstream binaries can use [`clap::Parser`] to parse these arguments or
-/// flatten them into their own parser. Flattened arguments share the same
-/// namespace as downstream arguments.
-#[derive(Debug, Parser, PartialEq)]
-#[clap(author, version, about, long_about= None)]
-pub struct CliArgs {
-    #[clap(
-        short = 'p',
-        long,
-        help = "Path to your data, default to current directory",
-        value_parser(parse_valid_data_dir)
-    )]
-    data_path: Option<String>,
-
-    #[clap(
-        short = 'b',
-        long,
-        help = "The batch size of each query, or use DataFusion default",
-        value_parser(parse_batch_size)
-    )]
-    batch_size: Option<usize>,
-
-    #[clap(
-        short = 'c',
-        long,
-        num_args = 0..,
-        help = "Execute the given command string(s), then exit. Commands are expected to be non empty.",
-        value_parser(parse_command)
-    )]
-    command: Vec<String>,
-
-    #[clap(
-        short = 'm',
-        long,
-        help = "The memory pool limitation (e.g. '10g'), default to None (no limit)",
-        value_parser(extract_memory_pool_size)
-    )]
-    memory_limit: Option<usize>,
-
-    #[clap(
-        short,
-        long,
-        num_args = 0..,
-        help = "Execute commands from file(s), then exit",
-        value_parser(parse_valid_file)
-    )]
-    file: Vec<String>,
-
-    #[clap(
-        short = 'r',
-        long,
-        num_args = 0..,
-        help = "Run the provided files on startup instead of ~/.datafusionrc",
-        value_parser(parse_valid_file),
-        conflicts_with = "file"
-    )]
-    rc: Option<Vec<String>>,
-
-    #[clap(long, value_enum, default_value_t = PrintFormat::Automatic)]
-    format: PrintFormat,
-
-    #[clap(
-        short,
-        long,
-        help = "Reduce printing other than the results and work quietly"
-    )]
-    quiet: bool,
-
-    #[clap(
-        long,
-        help = "Specify the memory pool type 'greedy' or 'fair'",
-        default_value_t = PoolType::Greedy
-    )]
-    mem_pool_type: PoolType,
-
-    #[clap(
-        long,
-        help = "The number of top memory consumers to display when query fails due to memory exhaustion. To disable memory consumer tracking, set this value to 0",
-        default_value = "3"
-    )]
-    top_memory_consumers: usize,
-
-    #[clap(
-        long,
-        help = "The max number of rows to display for 'Table' format\n[possible values: numbers(0/10/...), inf(no limit)]",
-        default_value = "40"
-    )]
-    maxrows: MaxRows,
-
-    #[clap(
-        long,
-        help = "Target output width in terminal columns (auto, 1..65535, 0 or inf for no limit). A wide character or TREE node may exceed this width.",
-        default_value = "auto"
-    )]
-    target_width: TargetWidth,
-
-    #[clap(long, help = "Enables console syntax highlighting")]
-    color: bool,
-
-    #[clap(
-        short = 'd',
-        long,
-        help = "Available disk space for spilling queries (e.g. '10g'), default to None (uses DataFusion's default value of '100g')",
-        value_parser(extract_disk_limit)
-    )]
-    disk_limit: Option<usize>,
-
-    #[clap(
-        long,
-        help = "Specify the default object_store_profiling mode, defaults to 'disabled'.\n[possible values: disabled, summary, trace]",
-        default_value_t = InstrumentedObjectStoreMode::Disabled
-    )]
-    object_store_profiling: InstrumentedObjectStoreMode,
-}
-
-impl CliArgs {
-    /// Without -c/-f the CLI enters the REPL, which reads its SQL from
-    /// stdin — interactively or piped.
-    fn repl_mode(&self) -> bool {
-        self.command.is_empty() && self.file.is_empty()
-    }
-
-    /// Whether the CLI consumes stdin for its own SQL input. This covers the
-    /// REPL (no -c/-f, reading SQL interactively or piped) as well as an
-    /// explicit `-f /dev/stdin` (or the other stdin pseudo-paths), where the
-    /// SQL file *is* stdin. In either case stdin is already spoken for and
-    /// cannot also back a `LOCATION '/dev/stdin'` table.
-    fn reads_sql_from_stdin(&self) -> bool {
-        self.repl_mode() || self.file.iter().any(|f| is_stdin_location(f))
-    }
-}
-
-/// Runs the DataFusion CLI with a custom session setup function.
-///
-/// The CLI calls `setup` once after applying CLI settings and enabling URL
-/// tables. Register extensions in place so the session retains its CLI runtime
-/// and URL-table support. When enabled, the CLI creates the default catalog
-/// before calling `setup`.
-/// The CLI refreshes catalogs and runs SQL only if setup succeeds.
-///
-/// This runner uses the process terminal and changes the working directory if
-/// the data path argument is supplied.
+/// Register extensions on the session before calling [`Self::run`]. Setup can
+/// await external resources before the CLI refreshes catalogs and runs SQL.
 ///
 /// ```no_run
 /// use clap::Parser;
@@ -189,7 +29,7 @@ impl CliArgs {
 /// use datafusion::arrow::record_batch::RecordBatch;
 /// use datafusion::error::Result;
 /// use datafusion::prelude::SessionContext;
-/// use datafusion_cli::{CliArgs, run_cli};
+/// use datafusion_cli::{CliArgs, CliSession};
 ///
 /// fn register_tables(ctx: &mut SessionContext) -> Result<()> {
 ///     let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
@@ -199,299 +39,154 @@ impl CliArgs {
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<()> {
-///     run_cli(CliArgs::parse(), register_tables).await
+///     let mut cli = CliSession::new(CliArgs::parse())?;
+///     register_tables(cli.session_context_mut())?;
+///     cli.run().await
 /// }
 /// ```
-pub async fn run_cli(
+pub struct CliSession {
     args: CliArgs,
-    setup: impl FnOnce(&mut SessionContext) -> Result<()>,
-) -> Result<()> {
-    if !args.quiet {
-        println!("DataFusion CLI v{DATAFUSION_CLI_VERSION}");
+    ctx: SessionContext,
+    instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
+}
+
+impl CliSession {
+    /// Applies CLI settings and enables URL tables.
+    ///
+    /// When enabled, the default catalog is created here.
+    /// If a data path is supplied, this changes the process working directory.
+    pub fn new(args: CliArgs) -> Result<Self> {
+        if !args.quiet {
+            println!("DataFusion CLI v{DATAFUSION_CLI_VERSION}");
+        }
+
+        if let Some(ref path) = args.data_path {
+            let p = Path::new(path);
+            env::set_current_dir(p).map_err(|err| {
+                DataFusionError::from(err).context(format!(
+                    "Failed to change working directory to '{}'",
+                    p.display()
+                ))
+            })?;
+        }
+
+        let session_config = args.session_config()?;
+        let instrumented_registry = Arc::new(
+            InstrumentedObjectStoreRegistry::new()
+                .with_profile_mode(args.object_store_profiling),
+        );
+        let runtime_env = args.runtime_env(Arc::clone(&instrumented_registry))?;
+        let ctx = SessionContext::new_with_config_rt(session_config, runtime_env)
+            .enable_url_table();
+        Ok(Self {
+            args,
+            ctx,
+            instrumented_registry,
+        })
     }
 
-    if let Some(ref path) = args.data_path {
-        let p = Path::new(path);
-        env::set_current_dir(p).map_err(|err| {
-            DataFusionError::from(err).context(format!(
-                "Failed to change working directory to '{}'",
-                p.display()
-            ))
-        })?;
+    /// Borrows the context for extension registration before [`Self::run`].
+    ///
+    /// Register extensions in place to retain the CLI runtime and URL-table support.
+    pub fn session_context_mut(&mut self) -> &mut SessionContext {
+        &mut self.ctx
     }
 
-    let session_config = get_session_config(&args)?;
+    /// Refreshes catalogs and dispatches SQL from files, commands, or the terminal.
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            args,
+            ctx,
+            instrumented_registry,
+        } = self;
+        ctx.refresh_catalogs().await?;
+        // install dynamic catalog provider that can register required object stores
+        ctx.register_catalog_list(Arc::new(DynamicObjectStoreCatalog::new(
+            ctx.state().catalog_list().clone(),
+            ctx.state_weak_ref(),
+        )));
+        // register `parquet_metadata` table function to get metadata from parquet files
+        ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
 
-    let mut rt_builder = RuntimeEnvBuilder::new();
-    // set memory pool size
-    if let Some(memory_limit) = args.memory_limit {
-        // set memory pool type
-        let pool: Arc<dyn MemoryPool> = match args.mem_pool_type {
-            PoolType::Fair if args.top_memory_consumers == 0 => {
-                Arc::new(FairSpillPool::new(memory_limit))
-            }
-            PoolType::Fair => Arc::new(TrackConsumersPool::new(
-                FairSpillPool::new(memory_limit),
-                NonZeroUsize::new(args.top_memory_consumers).unwrap(),
+        // register `parquet_file_metadata` table function to get file level metadata from parquet files
+        ctx.register_udtf(
+            "parquet_file_metadata",
+            Arc::new(ParquetFileMetadataFunc {}),
+        );
+
+        // register `parquet_page_index` table function to get the page index of parquet files
+        ctx.register_udtf("parquet_page_index", Arc::new(ParquetPageIndexFunc {}));
+
+        // register `metadata_cache` table function to get the contents of the file metadata cache
+        ctx.register_udtf(
+            "metadata_cache",
+            Arc::new(MetadataCacheFunc::new(
+                ctx.task_ctx().runtime_env().cache_manager.clone(),
             )),
-            PoolType::Greedy if args.top_memory_consumers == 0 => {
-                Arc::new(GreedyMemoryPool::new(memory_limit))
-            }
-            PoolType::Greedy => Arc::new(TrackConsumersPool::new(
-                GreedyMemoryPool::new(memory_limit),
-                NonZeroUsize::new(args.top_memory_consumers).unwrap(),
+        );
+
+        // register `statistics_cache` table function to get the contents of the file statistics cache
+        ctx.register_udtf(
+            "statistics_cache",
+            Arc::new(StatisticsCacheFunc::new(
+                ctx.task_ctx().runtime_env().cache_manager.clone(),
             )),
+        );
+
+        ctx.register_udtf(
+            "list_files_cache",
+            Arc::new(ListFilesCacheFunc::new(
+                ctx.task_ctx().runtime_env().cache_manager.clone(),
+            )),
+        );
+
+        let mut print_options = PrintOptions {
+            format: args.format,
+            quiet: args.quiet,
+            maxrows: args.maxrows,
+            target_width: args.target_width,
+            color: args.color,
+            instrumented_registry,
         };
 
-        rt_builder = rt_builder.with_memory_pool(pool)
-    }
-
-    // set disk limit
-    if let Some(disk_limit) = args.disk_limit {
-        let builder = DiskManagerBuilder::default()
-            .with_mode(DiskManagerMode::OsTmpDirectory)
-            .with_max_temp_directory_size(disk_limit.try_into().unwrap());
-        rt_builder = rt_builder.with_disk_manager_builder(builder);
-    }
-
-    let instrumented_registry = Arc::new(
-        InstrumentedObjectStoreRegistry::new()
-            .with_profile_mode(args.object_store_profiling),
-    );
-    rt_builder = rt_builder.with_object_store_registry(instrumented_registry.clone());
-
-    let runtime_env = rt_builder.build_arc()?;
-
-    // enable dynamic file query
-    let mut ctx = SessionContext::new_with_config_rt(session_config, runtime_env)
-        .enable_url_table();
-    setup(&mut ctx)?;
-    ctx.refresh_catalogs().await?;
-    // install dynamic catalog provider that can register required object stores
-    ctx.register_catalog_list(Arc::new(DynamicObjectStoreCatalog::new(
-        ctx.state().catalog_list().clone(),
-        ctx.state_weak_ref(),
-    )));
-    // register `parquet_metadata` table function to get metadata from parquet files
-    ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
-
-    // register `parquet_file_metadata` table function to get file level metadata from parquet files
-    ctx.register_udtf(
-        "parquet_file_metadata",
-        Arc::new(ParquetFileMetadataFunc {}),
-    );
-
-    // register `parquet_page_index` table function to get the page index of parquet files
-    ctx.register_udtf("parquet_page_index", Arc::new(ParquetPageIndexFunc {}));
-
-    // register `metadata_cache` table function to get the contents of the file metadata cache
-    ctx.register_udtf(
-        "metadata_cache",
-        Arc::new(MetadataCacheFunc::new(
-            ctx.task_ctx().runtime_env().cache_manager.clone(),
-        )),
-    );
-
-    // register `statistics_cache` table function to get the contents of the file statistics cache
-    ctx.register_udtf(
-        "statistics_cache",
-        Arc::new(StatisticsCacheFunc::new(
-            ctx.task_ctx().runtime_env().cache_manager.clone(),
-        )),
-    );
-
-    ctx.register_udtf(
-        "list_files_cache",
-        Arc::new(ListFilesCacheFunc::new(
-            ctx.task_ctx().runtime_env().cache_manager.clone(),
-        )),
-    );
-
-    let mut print_options = PrintOptions {
-        format: args.format,
-        quiet: args.quiet,
-        maxrows: args.maxrows,
-        target_width: args.target_width,
-        color: args.color,
-        instrumented_registry: Arc::clone(&instrumented_registry),
-    };
-
-    let repl_mode = args.repl_mode();
-    let commands = args.command;
-    let files = args.file;
-    let rc = match args.rc {
-        Some(file) => file,
-        None => {
-            let mut files = Vec::new();
-            let home = dirs::home_dir();
-            if let Some(p) = home {
-                let home_rc = p.join(".datafusionrc");
-                if home_rc.exists() {
-                    files.push(home_rc.into_os_string().into_string().unwrap());
+        let repl_mode = args.repl_mode();
+        let commands = args.command;
+        let files = args.file;
+        let rc = match args.rc {
+            Some(file) => file,
+            None => {
+                let mut files = Vec::new();
+                let home = dirs::home_dir();
+                if let Some(p) = home {
+                    let home_rc = p.join(".datafusionrc");
+                    if home_rc.exists() {
+                        files.push(home_rc.into_os_string().into_string().unwrap());
+                    }
                 }
+                files
             }
-            files
+        };
+
+        if repl_mode {
+            if !rc.is_empty() {
+                exec::exec_from_files(&ctx, rc, &print_options).await?;
+            }
+            // TODO maybe we can have thiserror for cli but for now let's keep it simple
+            return exec::exec_from_repl(&ctx, &mut print_options)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
         }
-    };
 
-    if repl_mode {
-        if !rc.is_empty() {
-            exec::exec_from_files(&ctx, rc, &print_options).await?;
+        if !files.is_empty() {
+            exec::exec_from_files(&ctx, files, &print_options).await?;
         }
-        // TODO maybe we can have thiserror for cli but for now let's keep it simple
-        return exec::exec_from_repl(&ctx, &mut print_options)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)));
-    }
 
-    if !files.is_empty() {
-        exec::exec_from_files(&ctx, files, &print_options).await?;
-    }
-
-    if !commands.is_empty() {
-        exec::exec_from_commands(&ctx, commands, &print_options).await?;
-    }
-
-    Ok(())
-}
-
-/// Get the session configuration based on the provided arguments
-/// and environment settings.
-fn get_session_config(args: &CliArgs) -> Result<SessionConfig> {
-    // Read options from environment variables and merge with command line options
-    let mut config_options = ConfigOptions::from_env()?;
-
-    if let Some(batch_size) = args.batch_size {
-        if batch_size == 0 {
-            return config_err!("batch_size must be greater than 0");
+        if !commands.is_empty() {
+            exec::exec_from_commands(&ctx, commands, &print_options).await?;
         }
-        config_options.execution.batch_size =
-            datafusion_common::config::ConfigNonZeroUsize::try_new(batch_size)?;
+
+        Ok(())
     }
-
-    // use easier to understand "tree" mode by default
-    // if the user hasn't specified an explain format in the environment
-    if env::var_os("DATAFUSION_EXPLAIN_FORMAT").is_none() {
-        config_options.explain.format = ExplainFormat::Tree;
-    }
-
-    // in the CLI, we want to show NULL values rather the empty strings
-    if env::var_os("DATAFUSION_FORMAT_NULL").is_none() {
-        config_options.format.null = String::from("NULL");
-    }
-
-    let mut session_config =
-        SessionConfig::from(config_options).with_information_schema(true);
-
-    if args.reads_sql_from_stdin() {
-        // When stdin carries the session's SQL — the REPL (including any rc
-        // file run before it) or an explicit `-f /dev/stdin` — it cannot also
-        // serve as a data source for `LOCATION '/dev/stdin'`.
-        session_config = session_config.with_extension(Arc::new(StdinCarriesCommands));
-    }
-
-    Ok(session_config)
-}
-
-fn parse_valid_file(dir: &str) -> Result<String, String> {
-    if Path::new(dir).is_file() {
-        Ok(dir.to_string())
-    } else {
-        Err(format!("Invalid file '{dir}'"))
-    }
-}
-
-fn parse_valid_data_dir(dir: &str) -> Result<String, String> {
-    if Path::new(dir).is_dir() {
-        Ok(dir.to_string())
-    } else {
-        Err(format!("Invalid data directory '{dir}'"))
-    }
-}
-
-fn parse_batch_size(size: &str) -> Result<usize, String> {
-    match size.parse::<usize>() {
-        Ok(size) if size > 0 => Ok(size),
-        _ => Err(format!("Invalid batch size '{size}'")),
-    }
-}
-
-fn parse_command(command: &str) -> Result<String, String> {
-    if !command.is_empty() {
-        Ok(command.to_string())
-    } else {
-        Err("-c flag expects only non empty commands".to_string())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ByteUnit {
-    Byte,
-    KiB,
-    MiB,
-    GiB,
-    TiB,
-}
-
-impl ByteUnit {
-    fn multiplier(&self) -> u64 {
-        match self {
-            ByteUnit::Byte => 1,
-            ByteUnit::KiB => 1 << 10,
-            ByteUnit::MiB => 1 << 20,
-            ByteUnit::GiB => 1 << 30,
-            ByteUnit::TiB => 1 << 40,
-        }
-    }
-}
-
-fn parse_size_string(size: &str, label: &str) -> Result<usize, String> {
-    static BYTE_SUFFIXES: LazyLock<HashMap<&'static str, ByteUnit>> =
-        LazyLock::new(|| {
-            let mut m = HashMap::new();
-            m.insert("b", ByteUnit::Byte);
-            m.insert("k", ByteUnit::KiB);
-            m.insert("kb", ByteUnit::KiB);
-            m.insert("m", ByteUnit::MiB);
-            m.insert("mb", ByteUnit::MiB);
-            m.insert("g", ByteUnit::GiB);
-            m.insert("gb", ByteUnit::GiB);
-            m.insert("t", ByteUnit::TiB);
-            m.insert("tb", ByteUnit::TiB);
-            m
-        });
-
-    static SUFFIX_REGEX: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"^(-?[0-9]+)([a-z]+)?$").unwrap());
-
-    let lower = size.to_lowercase();
-    if let Some(caps) = SUFFIX_REGEX.captures(&lower) {
-        let num_str = caps.get(1).unwrap().as_str();
-        let num = num_str
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid numeric value in {label} '{size}'"))?;
-
-        let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("b");
-        let unit = BYTE_SUFFIXES
-            .get(suffix)
-            .ok_or_else(|| format!("Invalid {label} '{size}'"))?;
-        let total_bytes = usize::try_from(unit.multiplier())
-            .ok()
-            .and_then(|multiplier| num.checked_mul(multiplier))
-            .ok_or_else(|| format!("{label} '{size}' is too large"))?;
-
-        Ok(total_bytes)
-    } else {
-        Err(format!("Invalid {label} '{size}'"))
-    }
-}
-
-fn extract_memory_pool_size(size: &str) -> Result<usize, String> {
-    parse_size_string(size, "memory pool size")
-}
-
-fn extract_disk_limit(size: &str) -> Result<usize, String> {
-    parse_size_string(size, "disk limit")
 }
 
 #[cfg(test)]
@@ -499,6 +194,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use clap::Parser;
     use datafusion::catalog::Session;
     use datafusion::common::GetExt;
     use datafusion::config::CsvOptions;
@@ -506,6 +202,8 @@ mod tests {
     use datafusion::datasource::file_format::{FileFormat, FileFormatFactory};
     use datafusion::datasource::provider::DefaultTableFactory;
     use datafusion::execution::cache::default_cache::DefaultCache;
+    use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::{
         common::test_util::batches_to_string,
         execution::cache::cache_manager::CacheManagerConfig,
@@ -513,6 +211,7 @@ mod tests {
     };
     use insta::assert_snapshot;
     use object_store::memory::InMemory;
+    use std::collections::HashMap;
     use url::Url;
 
     #[derive(Debug)]
@@ -560,11 +259,11 @@ mod tests {
             "CREATE TABLE checked AS SELECT n FROM imported;",
         ]);
 
-        let mut session = None;
-        run_cli(args.cli, |ctx| {
-            assert!(args.test_csv);
+        let mut cli = CliSession::new(args.cli)?;
+        let session = cli.session_context_mut().clone();
+        if args.test_csv {
+            let ctx = cli.session_context_mut();
             assert_eq!(ctx.state().config().batch_size(), 2);
-            assert!(session.replace(ctx.clone()).is_none());
             ctx.register_object_store(
                 &Url::parse("mem://cli-test").unwrap(),
                 Arc::new(InMemory::new()),
@@ -581,11 +280,11 @@ mod tests {
             state
                 .table_factories_mut()
                 .insert("TESTCSV".to_string(), Arc::new(DefaultTableFactory::new()));
-            Ok(())
-        })
-        .await?;
+        }
+        assert!(!session.table_exist("checked")?);
+        cli.run().await?;
 
-        let batches = session.unwrap().table("checked").await?.collect().await?;
+        let batches = session.table("checked").await?.collect().await?;
         datafusion::assert_batches_eq!(
             ["+----+", "| n  |", "+----+", "| 42 |", "+----+"],
             &batches
@@ -600,9 +299,6 @@ mod tests {
         use object_store::path::Path;
 
         let store = Arc::new(InMemory::new());
-        store
-            .put(&Path::from("tables/inventory.csv"), "n\n42\n".into())
-            .await?;
 
         let args = CliArgs::parse_from([
             "datafusion-cli",
@@ -610,28 +306,27 @@ mod tests {
             "-c",
             "CREATE TABLE checked AS SELECT n FROM discovery.inventory;",
         ]);
-        let mut session = None;
-        run_cli(args, |ctx| {
-            session = Some(ctx.clone());
-            ctx.register_object_store(
-                &Url::parse("mem://cli-test").unwrap(),
-                store.clone(),
-            );
-            ctx.catalog("datafusion").unwrap().register_schema(
-                "discovery",
-                Arc::new(ListingSchemaProvider::new(
-                    "mem://cli-test".to_string(),
-                    Path::from("tables"),
-                    Arc::new(DefaultTableFactory::new()),
-                    store,
-                    "CSV".to_string(),
-                )),
-            )?;
-            Ok(())
-        })
-        .await?;
+        let mut cli = CliSession::new(args)?;
+        let ctx = cli.session_context_mut();
+        store
+            .put(&Path::from("tables/inventory.csv"), "n\n42\n".into())
+            .await?;
 
-        let batches = session.unwrap().table("checked").await?.collect().await?;
+        let session = ctx.clone();
+        ctx.register_object_store(&Url::parse("mem://cli-test").unwrap(), store.clone());
+        ctx.catalog("datafusion").unwrap().register_schema(
+            "discovery",
+            Arc::new(ListingSchemaProvider::new(
+                "mem://cli-test".to_string(),
+                Path::from("tables"),
+                Arc::new(DefaultTableFactory::new()),
+                store,
+                "CSV".to_string(),
+            )),
+        )?;
+        cli.run().await?;
+
+        let batches = session.table("checked").await?.collect().await?;
         datafusion::assert_batches_eq!(
             ["+----+", "| n  |", "+----+", "| 42 |", "+----+"],
             &batches
@@ -639,104 +334,22 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn cli_reports_working_directory_error() {
-        // A parsed data path can stop referring to a directory before run_cli.
+    #[test]
+    fn cli_reports_working_directory_error() {
+        // A parsed data path can stop referring to a directory before session construction.
         let mut args = CliArgs::parse_from(["datafusion-cli", "--quiet"]);
         let path = "tests/sql/select.sql";
         args.data_path = Some(path.to_string());
 
-        let err = run_cli(args, |_| {
-            panic!("setup ran after a failed directory change")
-        })
-        .await
-        .unwrap_err();
+        let err = CliSession::new(args)
+            .err()
+            .expect("invalid working directory");
 
         assert!(matches!(err.find_root(), DataFusionError::IoError(_)));
         assert!(
             err.to_string()
                 .contains(&format!("Failed to change working directory to '{path}'"))
         );
-    }
-
-    #[tokio::test]
-    async fn cli_session_setup_error_prevents_sql_execution() -> Result<()> {
-        let args = CliArgs::parse_from([
-            "datafusion-cli",
-            "--quiet",
-            "-c",
-            "CREATE TABLE unexpected AS SELECT 1;",
-        ]);
-        let mut session = None;
-        let message = "custom session setup failed";
-        let err = run_cli(args, |ctx| {
-            session = Some(ctx.clone());
-            Err(DataFusionError::Configuration(message.into()))
-        })
-        .await
-        .unwrap_err();
-
-        assert!(
-            matches!(err, DataFusionError::Configuration(actual) if actual == message)
-        );
-        assert!(!session.unwrap().table_exist("unexpected")?);
-        Ok(())
-    }
-
-    fn assert_conversion(input: &str, expected: Result<usize, String>) {
-        let result = extract_memory_pool_size(input);
-        match expected {
-            Ok(v) => assert_eq!(result.unwrap(), v),
-            Err(e) => assert_eq!(result.unwrap_err(), e),
-        }
-    }
-
-    #[test]
-    fn memory_pool_size() -> Result<(), String> {
-        // Test basic sizes without suffix, assumed to be bytes
-        assert_conversion("5", Ok(5));
-        assert_conversion("100", Ok(100));
-
-        // Test various units
-        assert_conversion("5b", Ok(5));
-        assert_conversion("4k", Ok(4 * 1024));
-        assert_conversion("4kb", Ok(4 * 1024));
-        assert_conversion("20m", Ok(20 * 1024 * 1024));
-        assert_conversion("20mb", Ok(20 * 1024 * 1024));
-        assert_conversion("2g", Ok(2 * 1024 * 1024 * 1024));
-        assert_conversion("2gb", Ok(2 * 1024 * 1024 * 1024));
-        assert_conversion("3t", Ok(3 * 1024 * 1024 * 1024 * 1024));
-        assert_conversion("4tb", Ok(4 * 1024 * 1024 * 1024 * 1024));
-
-        // Test case insensitivity
-        assert_conversion("4K", Ok(4 * 1024));
-        assert_conversion("4KB", Ok(4 * 1024));
-        assert_conversion("20M", Ok(20 * 1024 * 1024));
-        assert_conversion("20MB", Ok(20 * 1024 * 1024));
-        assert_conversion("2G", Ok(2 * 1024 * 1024 * 1024));
-        assert_conversion("2GB", Ok(2 * 1024 * 1024 * 1024));
-        assert_conversion("2T", Ok(2 * 1024 * 1024 * 1024 * 1024));
-
-        // Test invalid input
-        assert_conversion(
-            "invalid",
-            Err("Invalid memory pool size 'invalid'".to_string()),
-        );
-        assert_conversion("4kbx", Err("Invalid memory pool size '4kbx'".to_string()));
-        assert_conversion(
-            "-20mb",
-            Err("Invalid numeric value in memory pool size '-20mb'".to_string()),
-        );
-        assert_conversion(
-            "-100",
-            Err("Invalid numeric value in memory pool size '-100'".to_string()),
-        );
-        assert_conversion(
-            "12k12k",
-            Err("Invalid memory pool size '12k12k'".to_string()),
-        );
-
-        Ok(())
     }
 
     #[tokio::test]

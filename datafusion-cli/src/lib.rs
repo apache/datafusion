@@ -22,5 +22,7 @@ pub mod pool_type;
 pub mod print_format;
 pub mod print_options;
 
+mod args;
 mod runner;
-pub use runner::{CliArgs, run_cli};
+pub use args::CliArgs;
+pub use runner::CliSession;
