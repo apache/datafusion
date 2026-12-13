@@ -1465,3 +1465,73 @@ SELECT arrow_cast(0.5, 'Decimal256(76, 70)') > 0,
        arrow_cast(0.5, 'Decimal256(76, 70)') > 5;
 ----
 true false false
+
+# Regression for https://github.com/apache/datafusion/issues/28268:
+# COALESCE / CASE / UNION between DECIMAL(38, 10) and a float/decimal literal
+# must widen to Decimal256(43, 15) rather than clamping to Decimal128(38, 15)
+# and overflowing 28-integer-digit values.
+
+statement ok
+CREATE TABLE t28268 (id INT NOT NULL, n DECIMAL(38, 10));
+
+statement ok
+INSERT INTO t28268 VALUES
+  (1, 9999999999999999774880982345.6034029568),
+  (2, 1.0),
+  (3, NULL);
+
+query IRT
+SELECT id, COALESCE(n, -0.5), arrow_typeof(COALESCE(n, -0.5))
+FROM t28268
+ORDER BY id;
+----
+1 9999999999999999774880982345.603402956800000 Decimal256(43, 15)
+2 1.000000000000000 Decimal256(43, 15)
+3 -0.500000000000000 Decimal256(43, 15)
+
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+query I
+SELECT id FROM t28268 WHERE COALESCE(n, -0.5) IS NOT NULL ORDER BY id;
+----
+1
+2
+3
+
+statement ok
+SET datafusion.optimizer.max_passes = 3;
+
+query I
+SELECT id FROM t28268 WHERE COALESCE(n, -0.5) IS NOT NULL ORDER BY id;
+----
+1
+2
+3
+
+statement ok
+RESET datafusion.optimizer.max_passes;
+
+query IRT
+SELECT id, CASE WHEN n IS NOT NULL THEN n ELSE -0.5 END, arrow_typeof(CASE WHEN n IS NOT NULL THEN n ELSE -0.5 END)
+FROM t28268
+ORDER BY id;
+----
+1 9999999999999999774880982345.603402956800000 Decimal256(43, 15)
+2 1.000000000000000 Decimal256(43, 15)
+3 -0.500000000000000 Decimal256(43, 15)
+
+query RT
+SELECT x, arrow_typeof(x)
+FROM (
+  SELECT n AS x FROM t28268 WHERE id = 1
+  UNION ALL
+  SELECT -0.5 AS x
+)
+ORDER BY x;
+----
+-0.500000000000000 Decimal256(43, 15)
+9999999999999999774880982345.603402956800000 Decimal256(43, 15)
+
+statement ok
+DROP TABLE t28268;

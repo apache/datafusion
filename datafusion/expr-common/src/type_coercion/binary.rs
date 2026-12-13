@@ -837,7 +837,7 @@ fn type_union_resolution_coercion(
                 .collect();
             Some(DataType::Struct(fields.into()))
         }
-        _ => binary_numeric_coercion(lhs_type, rhs_type)
+        _ => numeric_union_coercion(lhs_type, rhs_type)
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
             .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
             .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
@@ -1160,7 +1160,7 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
     if same_storage_type(lhs_type, rhs_type) {
         return Some(lhs_type.clone());
     }
-    binary_numeric_coercion(lhs_type, rhs_type)
+    numeric_union_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, type_union_coercion))
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, type_union_coercion))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
@@ -1337,6 +1337,86 @@ fn string_temporal_coercion(
     }
 
     match_rule(lhs_type, rhs_type).or_else(|| match_rule(rhs_type, lhs_type))
+}
+
+/// Coerce two numeric types to a common type in value-unification contexts
+/// (`COALESCE`, `CASE`, `UNION`, `ARRAY`, `VALUES`, `NVL2`), widening the
+/// decimal variant when the combined integer digits and scale exceed the
+/// narrower decimal variant's maximum precision.
+fn numeric_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    if !lhs_type.is_numeric() || !rhs_type.is_numeric() {
+        return None;
+    }
+
+    if lhs_type == rhs_type {
+        return Some(lhs_type.clone());
+    }
+
+    if let Some(t) = decimal_union_coercion(lhs_type, rhs_type) {
+        return Some(t);
+    }
+
+    numerical_coercion(lhs_type, rhs_type)
+}
+
+fn decimal_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (lhs_type, rhs_type) if lhs_type.is_decimal() && rhs_type.is_decimal() => {
+            widen_decimal_union_type(lhs_type, rhs_type)
+        }
+        (Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _) | Decimal256(_, _), _) => {
+            common_decimal_union_type(lhs_type, rhs_type)
+        }
+        (_, Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _) | Decimal256(_, _)) => {
+            common_decimal_union_type(rhs_type, lhs_type)
+        }
+        _ => None,
+    }
+}
+
+fn common_decimal_union_type(
+    decimal_type: &DataType,
+    other_type: &DataType,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    if integer_decimal_precision(other_type).is_some() {
+        return get_common_decimal_type(decimal_type, other_type);
+    }
+
+    let other_decimal_type = match decimal_type {
+        Decimal32(_, _) => coerce_float_type_to_decimal32(other_type)?,
+        Decimal64(_, _) => coerce_float_type_to_decimal64(other_type)?,
+        Decimal128(_, _) => coerce_float_type_to_decimal128(other_type)?,
+        Decimal256(_, _) => coerce_float_type_to_decimal256(other_type)?,
+        _ => return None,
+    };
+    widen_decimal_union_type(decimal_type, &other_decimal_type)
+}
+
+fn widen_decimal_union_type(
+    lhs_decimal_type: &DataType,
+    rhs_decimal_type: &DataType,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    let (p1, s1) = decimal_precision_and_scale(lhs_decimal_type)?;
+    let (p2, s2) = decimal_precision_and_scale(rhs_decimal_type)?;
+    let common_scale = s1.max(s2);
+    let common_precision = required_decimal_precision(p1, s1, p2, s2);
+    let wider_input = match (lhs_decimal_type, rhs_decimal_type) {
+        (Decimal256(_, _), _) | (_, Decimal256(_, _)) => &Decimal256(0, 0),
+        (Decimal128(_, _), _) | (_, Decimal128(_, _)) => &Decimal128(0, 0),
+        (Decimal64(_, _), _) | (_, Decimal64(_, _)) => &Decimal64(0, 0),
+        (Decimal32(_, _), Decimal32(_, _)) => &Decimal32(0, 0),
+        _ => return None,
+    };
+    if let Some(variant) = narrowest_decimal_variant(wider_input, common_precision) {
+        return Some(variant(common_precision, common_scale));
+    }
+    Some(create_decimal256_type(common_precision, common_scale))
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type where both are numeric

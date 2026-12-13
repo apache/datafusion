@@ -1386,6 +1386,66 @@ fn test_integer_wide_scale_decimal_comparison_coercion() -> Result<()> {
 }
 
 #[test]
+fn test_decimal_union_widens_variant_to_preserve_integer_digits() {
+    // Decimal128(38, 10) has 28 integer digits; Float64 coerces to scale 15,
+    // requiring 28 + 15 = 43 digits -> promotes to Decimal256(43, 15).
+    assert_eq!(
+        type_union_resolution(&[DataType::Decimal128(38, 10), DataType::Float64]),
+        Some(DataType::Decimal256(43, 15))
+    );
+    assert_eq!(
+        type_union_resolution(&[DataType::Float64, DataType::Decimal128(38, 10)]),
+        Some(DataType::Decimal256(43, 15))
+    );
+    assert_eq!(
+        type_union_coercion(&DataType::Decimal128(38, 10), &DataType::Float64),
+        Some(DataType::Decimal256(43, 15))
+    );
+    assert_eq!(
+        type_union_coercion(&DataType::Float64, &DataType::Decimal128(38, 10)),
+        Some(DataType::Decimal256(43, 15))
+    );
+
+    // Pairs that fit within Decimal128 stay in Decimal128.
+    assert_eq!(
+        type_union_resolution(&[DataType::Decimal128(10, 2), DataType::Float64]),
+        Some(DataType::Decimal128(30, 15))
+    );
+
+    // Float64 does not fit Decimal32, so it still coerces to Float64.
+    assert_eq!(
+        type_union_resolution(&[DataType::Decimal32(9, 2), DataType::Float64]),
+        Some(DataType::Float64)
+    );
+
+    // Float32 with Decimal64(18, 5) requires 13 + 7 = 20 digits -> Decimal128(20, 7).
+    assert_eq!(
+        type_union_resolution(&[DataType::Decimal64(18, 5), DataType::Float32]),
+        Some(DataType::Decimal128(20, 7))
+    );
+
+    // Two Decimal128 types whose combined integer digits and scale exceed 38
+    // promote to Decimal256 instead of truncating integer digits.
+    assert_eq!(
+        type_union_resolution(&[
+            DataType::Decimal128(38, 10),
+            DataType::Decimal128(20, 15),
+        ]),
+        Some(DataType::Decimal256(43, 15))
+    );
+    assert_eq!(
+        type_union_coercion(&DataType::Decimal128(38, 10), &DataType::Decimal128(20, 15),),
+        Some(DataType::Decimal256(43, 15))
+    );
+
+    // Beyond Decimal256's 76 digits caps at Decimal256(76, ...).
+    assert_eq!(
+        type_union_resolution(&[DataType::Decimal256(76, 70), DataType::Float64]),
+        Some(DataType::Decimal256(76, 70))
+    );
+}
+
+#[test]
 fn test_overlap_coercion() -> Result<()> {
     let int32_field = Arc::new(Field::new_list_field(DataType::Int32, true));
     let int64_field = Arc::new(Field::new_list_field(DataType::Int64, true));
