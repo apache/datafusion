@@ -5,10 +5,11 @@
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
-    Column, DFSchema, Result, Span, TableReference, assert_or_internal_err,
-    exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DataFusionError, Result, SchemaError, Span, TableReference,
+    assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
-use datafusion_expr::expr::{LambdaVariable, SqlOuterReference};
+use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::planner::PlannerResult;
 use datafusion_expr::{Case, Expr};
 use sqlparser::ast::{CaseWhen, Expr as SQLExpr, Ident};
@@ -60,49 +61,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::LambdaVariable(lambda_var));
             }
 
-            // Check for qualified field with unqualified name
-            if let Ok((qualifier, _)) =
-                schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-            {
-                let mut column = Column::new(
-                    qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                    normalize_ident,
-                );
-                if self.options.collect_spans
-                    && let Some(span) = Span::try_from_sqlparser_span(id_span)
-                {
-                    column.spans_mut().add_span(span);
-                }
-                return Ok(Expr::Column(column));
-            }
-
-            // Check the outer query schema
-            let frame_count = planner_context.outer_queries_schemas().len();
-            for index in (0..frame_count).rev() {
-                let outer = &planner_context.outer_queries_schemas()[index];
-                if let Ok((qualifier, field)) =
-                    outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    let column = Column::from((qualifier, field));
-                    let slot = outer.index_of_column(&column)?;
-                    let source = Arc::clone(field);
-                    return Ok(bound_outer_reference(
-                        planner_context,
-                        source,
-                        column,
-                        frame_count - index,
-                        slot,
-                    ));
-                }
-            }
-
-            // Default case
             let mut column = Column::new_unqualified(normalize_ident);
             if self.options.collect_spans
                 && let Some(span) = Span::try_from_sqlparser_span(id_span)
             {
                 column.spans_mut().add_span(span);
             }
+            if let Some(mut expr) =
+                planner_context.resolve_unqualified(schema, &column)?
+            {
+                if let Expr::Column(local) = &mut expr {
+                    local.relation =
+                        local.relation.take().filter(|q| q.table() != UNNAMED_TABLE);
+                    *local.spans_mut() = column.spans().clone();
+                }
+                return Ok(expr);
+            }
+
             Ok(Expr::Column(column))
         }
     }
@@ -143,7 +118,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .map(|id| self.ident_normalizer.normalize(id))
                 .collect::<Vec<_>>();
 
-            let search_result = search_dfschema(&ids, schema);
+            let search_result = search_dfschema(&ids, schema)?;
             match search_result {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
@@ -184,7 +159,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         let frame_count = planner_context.outer_queries_schemas().len();
                         for index in (0..frame_count).rev() {
                             let outer = &planner_context.outer_queries_schemas()[index];
-                            let search_result = search_dfschema(&ids, outer);
+                            let search_result = search_dfschema(&ids, outer)?;
                             let result = match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
                                 Some((field, qualifier, nested_names))
@@ -200,15 +175,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 // Found matching field with no spare identifier(s)
                                 Some((field, qualifier, _nested_names)) => {
                                     let column = Column::from((qualifier, field));
-                                    let slot = outer.index_of_column(&column)?;
-                                    let source = Arc::clone(field);
-                                    Ok(bound_outer_reference(
-                                        planner_context,
-                                        source,
-                                        column,
-                                        frame_count - index,
-                                        slot,
-                                    ))
+                                    planner_context
+                                        .bind_outer_reference(column, frame_count - index)
                                 }
                                 // Found no matching field, will return a default
                                 None => continue,
@@ -279,25 +247,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     }
 }
 
-fn bound_outer_reference(
-    planner_context: &mut PlannerContext,
-    source: FieldRef,
-    column: Column,
-    levels_out: usize,
-    slot: usize,
-) -> Expr {
-    let reference = Arc::new(source.as_ref().clone());
-    Arc::make_mut(&mut planner_context.sql_bindings)
-        .references
-        .push(SqlOuterReference {
-            reference: Arc::clone(&reference),
-            source,
-            slot,
-            levels_out,
-        });
-    Expr::OuterReferenceColumn(reference, column)
-}
-
 // (relation, column name)
 fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String)> {
     match idents.len() {
@@ -327,20 +276,25 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
     }
 }
 
-fn search_dfschema<'ids, 'schema>(
-    ids: &'ids [String],
-    schema: &'schema DFSchema,
-) -> Option<(
+type FieldMatch<'ids, 'schema> = (
     &'schema FieldRef,
     Option<&'schema TableReference>,
     &'ids [String],
-)> {
-    generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let qualifier_and_field = schema
-            .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok();
-        qualifier_and_field.map(|(qualifier, field)| (field, qualifier, nested_names))
-    })
+);
+
+fn search_dfschema<'ids, 'schema>(
+    ids: &'ids [String],
+    schema: &'schema DFSchema,
+) -> Result<Option<FieldMatch<'ids, 'schema>>> {
+    for (qualifier, column, nested_names) in generate_schema_search_terms(ids) {
+        match schema.qualified_field_with_name(qualifier.as_ref(), column) {
+            Ok((qualifier, field)) => return Ok(Some((field, qualifier, nested_names))),
+            Err(DataFusionError::SchemaError(err, _))
+                if matches!(*err, SchemaError::FieldNotFound { .. }) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
 }
 
 // Possibilities we search with, in order from top to bottom for each len:

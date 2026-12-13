@@ -40,8 +40,8 @@ use datafusion_expr::expr_rewriter::{
 };
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    conjunction, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs, split_conjunction_owned,
+    conjunction, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -85,21 +85,6 @@ struct RewrittenUnnestExprGroups {
     expr_groups: Vec<Vec<Expr>>,
 }
 
-/// The USING-join column sets of a SELECT's input plan, collected on first
-/// use: collecting walks the whole input plan, and wildcard-only projections
-/// never need them.
-#[derive(Default)]
-struct LazyUsingColumns(Option<Vec<HashSet<Column>>>);
-
-impl LazyUsingColumns {
-    fn get(&mut self, plan: &LogicalPlan) -> Result<&[HashSet<Column>]> {
-        if self.0.is_none() {
-            self.0 = Some(plan.using_columns()?);
-        }
-        Ok(self.0.as_deref().unwrap_or_default())
-    }
-}
-
 fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
     expr_groups.into_iter().flatten().collect()
 }
@@ -132,6 +117,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let set_expr_left_schema = planner_context.set_set_expr_left_schema(None);
 
         // Process `from` clause
+        planner_context.start_query_scope();
         let plan = self.plan_from_tables(select.from, planner_context)?;
         let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
 
@@ -146,7 +132,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         self.match_window_definitions(&mut query_order_by, &select.named_window)?;
 
         // Process the SELECT expressions
-        planner_context.start_aggregate_scope(
+        planner_context.start_select(
+            base_plan.schema(),
             self.context_provider
                 .options()
                 .optimizer
@@ -173,14 +160,26 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let mut combined_schema = base_plan.schema().as_ref().clone();
         combined_schema.merge(projected_plan.schema());
 
-        // Order-by expressions prioritize referencing columns from the select list,
-        // then from the FROM clause.
+        // Ordinary ORDER BY expressions can use SELECT aliases. With DISTINCT
+        // ON only a bare name can refer to the output, including tie breakers.
+        let mut order_schema;
+        let expression_schema = if matches!(select.distinct, Some(Distinct::On(_)))
+            || order_by.is_empty()
+        {
+            base_plan.schema().as_ref()
+        } else {
+            // The unqualified output names have priority. The individual
+            // qualified inputs remain addressable through the FROM schema.
+            order_schema = projected_plan.schema().as_ref().clone().strip_qualifiers();
+            order_schema.merge(base_plan.schema());
+            &order_schema
+        };
         let order_by_rex = self.order_by_to_sort_expr(
             order_by,
             projected_plan.schema().as_ref(),
             planner_context,
             true,
-            Some(base_plan.schema().as_ref()),
+            Some(expression_schema),
         )?;
         let order_by_rex = normalize_sorts(order_by_rex, &projected_plan)?;
 
@@ -202,19 +201,21 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             Some(Distinct::On(exprs)) => std::mem::take(exprs),
             _ => Vec::new(),
         };
-        let mut on_expr_schema = projected_plan.schema().as_ref().clone();
-        on_expr_schema.merge(base_plan.schema());
         let on_exprs_pre_aggr: Vec<Expr> = on_exprs_sql
             .into_iter()
             .map(|e| {
-                let expr =
-                    self.sql_expr_to_logical_expr(e, &on_expr_schema, planner_context)?;
+                let expr = self.ordering_expr(
+                    e,
+                    projected_plan.schema(),
+                    base_plan.schema(),
+                    planner_context,
+                )?;
                 // PostgreSQL only substitutes an output alias when the whole
                 // ON expression is a bare identifier. `b` resolves to the
                 // alias; `b + 0` keeps `b` as the input column.
                 let expr = substitute_top_level_alias(expr, &alias_map);
                 let expr = normalize_col(expr, &projected_plan)?;
-                let (expr, _) = expr.infer_placeholder_types(&on_expr_schema)?;
+                let (expr, _) = expr.infer_placeholder_types(base_plan.schema())?;
                 Ok(expr)
             })
             .collect::<Result<Vec<Expr>>>()?;
@@ -716,6 +717,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         };
 
         let plan = self.order_by(plan, order_by_rex)?;
+        planner_context.start_query_scope();
         attach_sql_bindings(plan, &mut planner_context.sql_bindings)
     }
 
@@ -1112,8 +1114,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     window_span,
                 )?;
 
-                let mut using_columns = HashSet::new();
-                expr_to_columns(&filter_expr, &mut using_columns)?;
                 let mut schema_stack: Vec<Vec<&DFSchema>> =
                     vec![vec![plan.schema()], fallback_schemas];
                 for sc in planner_context.outer_schemas_iter() {
@@ -1127,7 +1127,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .map(|sc| sc.as_slice())
                         .collect::<Vec<&[&DFSchema]>>()
                         .as_slice(),
-                    &[using_columns],
+                    &[],
                 )?;
 
                 Ok(LogicalPlan::Filter(Filter::try_new(
@@ -1184,22 +1184,30 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<SelectExpr>> {
         let mut prepared_select_exprs = Vec::with_capacity(projection.len());
+        let mut has_wildcard = false;
         let mut error_builder = DataFusionErrorBuilder::new();
-        let mut using_columns = LazyUsingColumns::default();
 
         for expr in projection {
-            match self.sql_select_to_rex(
-                expr,
-                plan,
-                &mut using_columns,
-                empty_from,
-                planner_context,
-            ) {
+            match self.sql_select_to_rex(expr, plan, empty_from, planner_context) {
+                Ok(SelectExpr::Wildcard(options)) => {
+                    has_wildcard = true;
+                    let expanded =
+                        planner_context.expand_wildcard(plan.schema(), &options)?;
+                    prepared_select_exprs
+                        .extend(expanded.into_iter().map(SelectExpr::Expression));
+                }
                 Ok(expr) => prepared_select_exprs.push(expr),
                 Err(err) => error_builder.add_error(err),
             }
         }
-        error_builder.error_or(prepared_select_exprs)
+        let expressions = error_builder.error_or(prepared_select_exprs)?;
+        if has_wildcard && expressions.is_empty() && !plan.schema().fields().is_empty() {
+            return plan_err!(
+                "SELECT list is empty after resolving * expressions, \
+                 the wildcard expanded to zero columns"
+            );
+        }
+        Ok(expressions)
     }
 
     /// Generate a relational expression from a select SQL expression
@@ -1207,7 +1215,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         &self,
         sql: SelectItem,
         plan: &LogicalPlan,
-        using_columns: &mut LazyUsingColumns,
         empty_from: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<SelectExpr> {
@@ -1217,7 +1224,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let col = normalize_col_with_schemas_and_ambiguity_check(
                     expr,
                     &[&[plan.schema()]],
-                    using_columns.get(plan)?,
+                    &[],
                 )?;
 
                 Ok(SelectExpr::Expression(col))
@@ -1228,7 +1235,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let col = normalize_col_with_schemas_and_ambiguity_check(
                     select_expr,
                     &[&[plan.schema()]],
-                    using_columns.get(plan)?,
+                    &[],
                 )?;
                 let name = self.ident_normalizer.normalize(alias);
                 // avoiding adding an alias if the column name is the same.
@@ -1249,7 +1256,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
                 let planned_options = self.plan_wildcard_options(
                     plan,
-                    using_columns,
                     empty_from,
                     planner_context,
                     options,
@@ -1272,7 +1278,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let qualifier = self.object_name_to_table_reference(object_name)?;
                 let planned_options = self.plan_wildcard_options(
                     plan,
-                    using_columns,
                     empty_from,
                     planner_context,
                     options,
@@ -1310,7 +1315,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     fn plan_wildcard_options(
         &self,
         plan: &LogicalPlan,
-        using_columns: &mut LazyUsingColumns,
         empty_from: bool,
         planner_context: &mut PlannerContext,
         options: WildcardAdditionalOptions,
@@ -1330,7 +1334,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     self.sql_select_to_rex(
                         SelectItem::UnnamedExpr(item.expr.clone()),
                         plan,
-                        using_columns,
                         empty_from,
                         planner_context,
                     )

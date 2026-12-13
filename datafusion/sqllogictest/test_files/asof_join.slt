@@ -125,8 +125,8 @@ ORDER BY l.id;
 6 NULL NULL
 7 A NULL
 
-# SELECT * exposes the USING key once, keeping the key whose qualifier sorts
-# first (`l` < `r` keeps the left key).
+# SELECT * exposes the left key once. Its position follows the qualifier
+# that sorts first.
 query ITPPT
 SELECT *
 FROM asof_left l
@@ -143,8 +143,8 @@ ORDER BY l.id;
 6 NULL 2024-01-01T09:00:03 NULL NULL
 7 A NULL NULL NULL
 
-# With the right alias sorting first, SELECT * keeps the right key, which is
-# NULL for unmatched left rows.
+# The right alias sorts first, so the key follows the left timestamp.
+# An unmatched row still carries its left key.
 query IPTPT
 SELECT *
 FROM asof_left x
@@ -154,7 +154,7 @@ USING (grp)
 WHERE x.id IN (1, 2)
 ORDER BY x.id;
 ----
-1 2024-01-01T09:00:01 NULL NULL NULL
+1 2024-01-01T09:00:01 A NULL NULL
 2 2024-01-01T09:00:04 A 2024-01-01T09:00:04 a4
 
 # Equality keys are optional.

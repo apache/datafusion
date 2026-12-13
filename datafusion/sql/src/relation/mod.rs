@@ -246,10 +246,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
-            } => (
-                self.plan_table_with_joins(*table_with_joins, planner_context)?,
-                alias,
-            ),
+            } => {
+                let plan = if alias.is_some() {
+                    planner_context.aliased_join(|ctx| {
+                        self.plan_table_with_joins(*table_with_joins, ctx)
+                    })?
+                } else {
+                    self.plan_table_with_joins(*table_with_joins, planner_context)?
+                };
+                (plan, alias)
+            }
             TableFactor::UNNEST {
                 alias,
                 array_exprs,
@@ -443,23 +449,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let old_from_schema = planner_context
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-        let outer_query_frame = planner_context.pop_outer_query_frame();
-        let new_query_schema = match &outer_query_frame {
-            Some(frame) => {
-                let mut new_query_schema = old_from_schema.as_ref().clone();
-                new_query_schema.merge(frame.schema.as_ref());
-                Arc::new(new_query_schema)
-            }
-            None => Arc::clone(&old_from_schema),
-        };
-        planner_context.append_outer_query_schema(new_query_schema);
-
+        // The left input is nearer than any enclosing query, even when
+        // both have a column with the same name.
+        planner_context.append_outer_query_schema(Arc::clone(&old_from_schema));
         let plan = self.create_relation(subquery, planner_context);
-
         planner_context.pop_outer_query_schema();
-        if let Some(frame) = outer_query_frame {
-            planner_context.append_outer_query_frame(frame);
-        }
         planner_context.set_outer_from_schema(Some(old_from_schema));
 
         let plan = plan?;

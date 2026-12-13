@@ -2129,6 +2129,255 @@ async fn join_roundtrips(
 }
 
 #[tokio::test]
+async fn roundtrip_nearest_using_key() -> Result<()> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
+    let ctx = join_context().await?;
+    for (join, expected) in [
+        ("LEFT JOIN", [true, false, false]),
+        ("RIGHT JOIN", [false, true, false]),
+        ("FULL JOIN", [true, true, false]),
+    ] {
+        for (name, nested) in [("k", false), ("id", false), ("k", true)] {
+            let mut predicate = format!("k = o.{name}");
+            if nested {
+                predicate = format!("EXISTS (SELECT 1 WHERE {predicate})");
+            }
+            let sql = format!(
+                "SELECT o.{name}, EXISTS (
+                     SELECT 1 FROM (VALUES (1)) l(k) {join} (VALUES (2)) r(k)
+                     USING (k) WHERE {predicate}
+                 ) AS hit FROM (VALUES (1), (2), (3)) o({name}) ORDER BY o.{name}"
+            );
+            for (mode, frame) in
+                join_roundtrips(&ctx, &sql, OutputNullability::ExistsMark(1)).await?
+            {
+                let schema = frame.schema().inner().clone();
+                let batch =
+                    arrow::compute::concat_batches(&schema, &frame.collect().await?)?;
+                let keys = batch.column(0).as_primitive::<Int64Type>();
+                let hits = batch.column(1).as_boolean();
+                assert_eq!(
+                    keys.iter().collect_vec(),
+                    [Some(1), Some(2), Some(3)],
+                    "{mode}: {sql}"
+                );
+                assert_eq!(
+                    hits.iter().collect_vec(),
+                    expected.map(Some),
+                    "{mode}: {sql}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_chained_using_key() -> Result<()> {
+    let ctx = join_context().await?;
+    for relation in [
+        "(VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) USING (k) JOIN (VALUES (2)) t(k) USING (k)",
+        "(VALUES (1)) l(k) NATURAL RIGHT JOIN (VALUES (2)) r(k) JOIN (VALUES (2)) t(k) USING (k)",
+        "((VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) USING (k)) j",
+        "(SELECT v AS k FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) USING (k)
+          CROSS JOIN LATERAL (SELECT k AS v) s) j",
+        "(SELECT * FROM (VALUES (2, 4)) x(k, ts) ASOF JOIN (VALUES (2, 5)) a(k, tm)
+          MATCH_CONDITION (x.ts >= a.tm) USING (k)) j",
+    ] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (2), (2), (3), (NULL)) o(k)
+             WHERE EXISTS (SELECT 1 FROM {relation} WHERE k = o.k) ORDER BY o.k"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &["+---+", "| k |", "+---+", "| 2 |", "| 2 |", "+---+"],
+        )
+        .await?;
+        assert!(
+            join_roundtrip_rows(&ctx, &format!("{sql} LIMIT 0"))
+                .await?
+                .iter()
+                .all(|b| b.num_rows() == 0)
+        );
+    }
+    assert_join_roundtrip_in(
+        &ctx,
+        "SELECT k, l.k AS lv, r.k AS rv
+         FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) USING (k) ORDER BY k",
+        &[
+            "+---+----+----+",
+            "| k | lv | rv |",
+            "+---+----+----+",
+            "| 1 | 1  |    |",
+            "| 2 |    | 2  |",
+            "+---+----+----+",
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wildcard_over_chained_using() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("SET datafusion.sql_parser.dialect = 'Generic'")
+        .await?;
+    for (projection, key, expected) in [
+        ("* REPLACE (k + 1 AS k)", "k", "3"),
+        ("* EXCLUDE (k)", "v", "4"),
+        ("r.*", "k", "2"),
+    ] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (1), (2), (3), (4)) o(k)
+             WHERE EXISTS (
+                 SELECT 1 FROM (
+                     SELECT {projection} FROM (VALUES (1)) l(k)
+                     FULL JOIN (VALUES (2, 4)) r(k, v) USING (k)
+                     JOIN (VALUES (2)) t(k) USING (k)
+                 ) j WHERE j.{key} = o.k
+             )"
+        );
+        let result = ctx.sql(&sql).await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+",
+                "| k |",
+                "+---+",
+                &format!("| {expected} |"),
+                "+---+"
+            ],
+            &result
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wildcard_ignores_inner_using() -> Result<()> {
+    let ctx = join_context().await?;
+    for (first, second) in [("l", "r"), ("r", "l")] {
+        for join in ["", " JOIN (VALUES (7)) s(v) USING (v)"] {
+            let sql = format!(
+                "SELECT * FROM (VALUES (1, 7)) {first}(k, v)
+                 CROSS JOIN (VALUES (2)) {second}(k){join}
+                 WHERE EXISTS (SELECT 1 FROM (VALUES (1)) l(k)
+                         JOIN (VALUES (1)) r(k) USING (k) WHERE k + 6 = v)"
+            );
+            let frame = ctx.sql(&sql).await?;
+            let rendered = plan_to_sql(frame.logical_plan())?.to_string();
+            for result in [frame, ctx.sql(&rendered).await?] {
+                datafusion::assert_batches_eq!(
+                    [
+                        "+---+---+---+",
+                        "| k | v | k |",
+                        "+---+---+---+",
+                        "| 1 | 7 | 2 |",
+                        "+---+---+---+",
+                    ],
+                    &result.collect().await?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_on_input_or_output() -> Result<()> {
+    let ctx = join_context().await?;
+    for (key, expected) in [
+        ("k", vec!["| 3 |    |", "| 4 |    |", "|   | 1  |"]),
+        (
+            "k + 0",
+            vec!["|   | 1  |", "|   | 2  |", "| 3 |    |", "| 4 |    |"],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT DISTINCT ON ({key}) r.k, l.k AS lv
+             FROM (VALUES (1), (2)) l(k) FULL JOIN (VALUES (3), (4)) r(k) USING(k)
+             WHERE EXISTS (SELECT 1 WHERE k > 0) ORDER BY {key}, lv"
+        );
+        let mut rows = vec!["+---+----+", "| k | lv |", "+---+----+"];
+        rows.extend(expected);
+        rows.push("+---+----+");
+        let result = ctx.sql(&sql).await?.collect().await?;
+        datafusion::assert_batches_eq!(rows, &result);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn order_by_prefers_the_projected_key() -> Result<()> {
+    let ctx = join_context().await?;
+    for key in ["k", "k + 0"] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (2), (1), (3)) o(k)
+             WHERE EXISTS (
+                 SELECT a.k FROM (VALUES (2), (1)) a(k) CROSS JOIN (VALUES (1)) b(k)
+                 WHERE a.k = o.k ORDER BY {key}
+             ) ORDER BY o.k"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+        )
+        .await?;
+        let sql = format!(
+            "SELECT r.k FROM (VALUES (1), (3)) l(k)
+             FULL JOIN (VALUES (2), (3)) r(k) USING (k) ORDER BY {key} NULLS LAST"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &[
+                "+---+", "| k |", "+---+", "| 2 |", "| 3 |", "|   |", "+---+",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_join_key_shadows_outer_name() -> Result<()> {
+    let ctx = join_context().await?;
+    for predicate in ["k = o.k", "EXISTS (SELECT 1 WHERE k = o.k)"] {
+        let sql = format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM (VALUES (1)) l(k) JOIN (VALUES (1)) r(k)
+                 ON l.k = r.k WHERE {predicate}
+             ) FROM (VALUES (1)) o(k)"
+        );
+        let error = ctx.sql(&sql).await.unwrap_err().strip_backtrace();
+        assert_eq!(
+            error,
+            "Schema error: Ambiguous reference to unqualified field k"
+        );
+    }
+    let sql = "SELECT a.k FROM (VALUES (1)) a(k) CROSS JOIN (VALUES (2)) b(k)
+               ORDER BY (SELECT k)";
+    let error = ctx.sql(sql).await.unwrap_err().strip_backtrace();
+    assert_eq!(
+        error,
+        "Schema error: Ambiguous reference to unqualified field k"
+    );
+    let sql = "SELECT EXISTS (
+                   SELECT 1 FROM (SELECT named_struct('k', 1) AS o) l
+                   JOIN (SELECT named_struct('k', 2) AS o) r ON TRUE WHERE o.k = 1
+               ) FROM (VALUES (1), (2)) o(k)";
+    let error = ctx.sql(sql).await.unwrap_err().strip_backtrace();
+    assert_eq!(
+        error,
+        "Schema error: Ambiguous reference to unqualified field o"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_lateral_series() -> Result<()> {
     use arrow::array::AsArray;
     use arrow::datatypes::Int64Type;

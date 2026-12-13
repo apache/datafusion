@@ -23,11 +23,13 @@ use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
     plan_datafusion_err,
 };
-use datafusion_expr::expr::{SqlAggregateBinding, SqlBindingAnnotations};
+use datafusion_expr::expr::{
+    SqlAggregateBinding, SqlBindingAnnotations, SqlOuterReference, WildcardOptions,
+};
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
-use datafusion_expr::{Expr, ExprSchemable};
+use datafusion_expr::{Case, Expr, ExprSchemable, JoinType};
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
@@ -257,8 +259,7 @@ pub struct PlannerContext {
     /// The queries schemas of outer query relations, used to resolve the outer referenced
     /// columns in subquery (recursive aware)
     outer_queries_schemas_stack: Vec<DFSchemaRef>,
-    /// The joined schemas of all FROM clauses planned so far. When planning LATERAL
-    /// FROM clauses, this should become a suffix of the `outer_query_schema`.
+    /// Left inputs visible to a lateral relation in the current FROM clause.
     outer_from_schema: Option<DFSchemaRef>,
     /// The query schema defined by the table
     create_table_schema: Option<DFSchemaRef>,
@@ -269,16 +270,123 @@ pub struct PlannerContext {
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
     pub(crate) sql_bindings: Arc<SqlBindingAnnotations>,
-    owned_aggregates: Option<AggregateScope>,
-    outer_aggregate_scopes: Vec<Option<AggregateScope>>,
+    scope: QueryScope,
+    outer_scopes: Vec<QueryScope>,
 }
 
 type AggregateScope = Arc<Mutex<Vec<Expr>>>;
 
-#[derive(Debug)]
-pub(crate) struct OuterQueryFrame {
-    pub(crate) schema: DFSchemaRef,
-    aggregate_scope: Option<AggregateScope>,
+#[derive(Debug, Clone, Default)]
+struct QueryScope {
+    aggregates: Option<AggregateScope>,
+    using_keys: Vec<UsingKey>,
+    // Subqueries capture FROM columns. A clause can also see SELECT aliases,
+    // but those do not introduce slots in an enclosing row.
+    input: Option<DFSchemaRef>,
+}
+
+#[derive(Debug, Clone)]
+struct UsingKey {
+    // Every member remains addressable by qualifier. Only a preserved input
+    // can supply the unqualified value on an unmatched row.
+    members: Vec<Column>,
+    sources: Vec<Column>,
+    interchangeable: bool,
+}
+
+impl UsingKey {
+    fn value(&self) -> Expr {
+        let (last, rest) = self.sources.split_last().expect("USING has a source");
+        let last = Expr::Column(last.clone());
+        if rest.is_empty() {
+            return last;
+        }
+        // Keep the expression linear in a chain of FULL joins.
+        let branches = rest
+            .iter()
+            .map(|source| {
+                let col = Expr::Column(source.clone());
+                (Box::new(col.clone().is_not_null()), Box::new(col))
+            })
+            .collect();
+        Expr::Case(Case::new(None, branches, Some(Box::new(last))))
+    }
+
+    fn named_value(&self) -> Expr {
+        let expr = self.value();
+        if matches!(expr, Expr::Column(_)) {
+            expr
+        } else {
+            expr.alias(&self.members[0].name)
+        }
+    }
+}
+
+impl QueryScope {
+    fn resolve(&self, schema: &DFSchema, column: &Column) -> Result<Option<Expr>> {
+        match schema.qualified_field_with_unqualified_name(&column.name) {
+            Ok(field) => Ok(Some(Expr::Column(Column::from(field)))),
+            Err(DataFusionError::SchemaError(err, _))
+                if matches!(*err, SchemaError::FieldNotFound { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(err) => {
+                let matches = schema.columns_with_unqualified_name(&column.name);
+                if let Some(key) = self.using_key(&matches) {
+                    return Ok(Some(key.named_value()));
+                }
+                let mut diagnostic = Diagnostic::new_error(
+                    format!("column '{}' is ambiguous", column.name),
+                    column.spans().first(),
+                );
+                add_possible_columns_to_diag(&mut diagnostic, column, &matches);
+                Err(err.with_diagnostic(diagnostic))
+            }
+        }
+    }
+
+    fn using_key(&self, columns: &[Column]) -> Option<&UsingKey> {
+        self.using_keys.iter().find(|key| {
+            key.members.len() == columns.len()
+                && columns.iter().all(|c| key.members.contains(c))
+        })
+    }
+
+    fn using_input(&self, schema: &DFSchema, name: &str) -> Result<UsingKey> {
+        let members = schema.columns_with_unqualified_name(name);
+        if let Some(key) = self.using_key(&members) {
+            return Ok(key.clone());
+        }
+        let column = Column::from(schema.qualified_field_with_unqualified_name(name)?);
+        Ok(UsingKey {
+            members,
+            sources: vec![column],
+            interchangeable: true,
+        })
+    }
+}
+
+fn merge_using_wildcard(
+    keys: &[UsingKey],
+    schema: &DFSchema,
+    options: &WildcardOptions,
+) -> Result<Vec<Expr>> {
+    let groups = keys
+        .iter()
+        .map(|key| key.members.iter().cloned().collect())
+        .collect();
+    let mut exprs =
+        datafusion_expr::builder::expand_wildcard_with_replace(schema, groups, options)?;
+    for expr in &mut exprs {
+        if let Expr::Column(column) = expr
+            && let Some(key) = keys.iter().find(|group| group.members.contains(column))
+            && !key.interchangeable
+        {
+            *expr = key.named_value();
+        }
+    }
+    Ok(exprs)
 }
 
 impl Default for PlannerContext {
@@ -288,6 +396,119 @@ impl Default for PlannerContext {
 }
 
 impl PlannerContext {
+    pub(crate) fn start_query_scope(&mut self) {
+        self.scope = QueryScope::default();
+    }
+
+    pub(crate) fn bind_using_keys(
+        &mut self,
+        left: &DFSchema,
+        right: &DFSchema,
+        keys: &[Column],
+        join_type: JoinType,
+    ) -> Result<Option<Vec<Expr>>> {
+        let mut predicates = vec![];
+        let mut chained = false;
+        for key in keys {
+            let mut left = self.scope.using_input(left, &key.name)?;
+            let right = self.scope.using_input(right, &key.name)?;
+            chained |= left.members.len() > 1 || right.members.len() > 1;
+            predicates.push(left.value().eq(right.value()));
+            match join_type {
+                JoinType::Right => left.sources = right.sources,
+                JoinType::Full => left.sources.extend(right.sources),
+                JoinType::Inner | JoinType::Left => {}
+                _ => continue,
+            }
+            left.interchangeable &= right.interchangeable && join_type == JoinType::Inner;
+            left.members.extend(right.members);
+            self.scope
+                .using_keys
+                .retain(|group| !left.members.contains(&group.members[0]));
+            self.scope.using_keys.push(left);
+        }
+        // A subsequent USING must compare the merged value of each input.
+        // The plan builder's USING form accepts only a single column per side.
+        Ok(chained.then_some(predicates))
+    }
+
+    pub(crate) fn aliased_join(
+        &mut self,
+        plan_join: impl FnOnce(&mut Self) -> Result<LogicalPlan>,
+    ) -> Result<LogicalPlan> {
+        // A table alias hides both qualifiers and exposes just one merged key.
+        let enclosing = std::mem::take(&mut self.scope.using_keys);
+        let plan = plan_join(self);
+        let keys = std::mem::replace(&mut self.scope.using_keys, enclosing);
+        let plan = plan?;
+        if keys.is_empty() {
+            return Ok(plan);
+        }
+        let expanded =
+            merge_using_wildcard(&keys, plan.schema(), &WildcardOptions::default())?;
+        LogicalPlanBuilder::from(plan).project(expanded)?.build()
+    }
+
+    pub(crate) fn expand_wildcard(
+        &self,
+        schema: &DFSchema,
+        options: &WildcardOptions,
+    ) -> Result<Vec<Expr>> {
+        merge_using_wildcard(&self.scope.using_keys, schema, options)
+    }
+
+    pub(crate) fn resolve_unqualified(
+        &mut self,
+        schema: &DFSchema,
+        column: &Column,
+    ) -> Result<Option<Expr>> {
+        if let Some(local) = self.scope.resolve(schema, column)? {
+            return Ok(Some(local));
+        }
+        for (index, (scope, outer)) in self
+            .outer_scopes
+            .iter()
+            .zip(&self.outer_queries_schemas_stack)
+            .rev()
+            .enumerate()
+        {
+            if let Some(expr) = scope.resolve(outer, column)? {
+                return expr
+                    .transform_up(|expr| {
+                        let Expr::Column(column) = expr else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        self.bind_outer_reference(column, index + 1)
+                            .map(Transformed::yes)
+                    })
+                    .data()
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn bind_outer_reference(
+        &mut self,
+        column: Column,
+        levels_out: usize,
+    ) -> Result<Expr> {
+        let outer = &self.outer_queries_schemas_stack
+            [self.outer_queries_schemas_stack.len() - levels_out];
+        let slot = outer.index_of_column(&column)?;
+        let source = Arc::clone(outer.field(slot));
+        let reference = Arc::new(source.as_ref().clone());
+        Arc::make_mut(&mut self.sql_bindings)
+            .references
+            .push(SqlOuterReference {
+                reference: Arc::clone(&reference),
+                source,
+                slot,
+                levels_out,
+            });
+        Ok(Expr::OuterReferenceColumn(reference, column))
+    }
+
     pub(crate) fn record_aggregate(
         &mut self,
         expression: Expr,
@@ -308,7 +529,7 @@ impl PlannerContext {
             return Ok(expression);
         }
         let index = self.outer_queries_schemas_stack.len() - levels_out;
-        let Some(owner) = &self.outer_aggregate_scopes[index] else {
+        let Some(owner) = &self.outer_scopes[index].aggregates else {
             return plan_err!(
                 "An outer-owned aggregate must be used after the owning query's FROM and WHERE clauses"
             );
@@ -359,12 +580,22 @@ impl PlannerContext {
         Ok(capture.alias_qualified(qualifier, name))
     }
 
-    pub(crate) fn start_aggregate_scope(&mut self, enabled: bool) {
-        self.owned_aggregates = enabled.then(Arc::default);
+    pub(crate) fn start_select(&mut self, input: &DFSchemaRef, collect_aggregates: bool) {
+        self.scope.input = Some(Arc::clone(input));
+        self.scope.aggregates = collect_aggregates.then(Arc::default);
+    }
+
+    pub(crate) fn enter_subquery(&mut self, input: &DFSchema) {
+        let input = self
+            .scope
+            .input
+            .clone()
+            .unwrap_or_else(|| Arc::new(input.clone()));
+        self.append_outer_query_schema(input);
     }
 
     pub(crate) fn take_owned_aggregates(&mut self) -> Vec<Expr> {
-        match self.owned_aggregates.take() {
+        match self.scope.aggregates.take() {
             Some(aggregates) => {
                 std::mem::take(&mut *aggregates.lock().expect("SQL aggregate scope"))
             }
@@ -383,8 +614,8 @@ impl PlannerContext {
             set_expr_left_schema: None,
             lambda_parameters: HashMap::new(),
             sql_bindings: Arc::default(),
-            owned_aggregates: None,
-            outer_aggregate_scopes: vec![],
+            scope: QueryScope::default(),
+            outer_scopes: vec![],
         }
     }
 
@@ -419,18 +650,10 @@ impl PlannerContext {
         self.outer_queries_schemas_stack.iter().rev()
     }
 
-    /// Sets the outer query schema, returning the existing one, if
-    /// any
+    /// Enter a subquery that can reference this query's inputs.
     pub fn append_outer_query_schema(&mut self, schema: DFSchemaRef) {
-        self.append_outer_query_frame(OuterQueryFrame {
-            schema,
-            aggregate_scope: self.owned_aggregates.clone(),
-        });
-    }
-
-    pub(crate) fn append_outer_query_frame(&mut self, frame: OuterQueryFrame) {
-        self.outer_queries_schemas_stack.push(frame.schema);
-        self.outer_aggregate_scopes.push(frame.aggregate_scope);
+        self.outer_queries_schemas_stack.push(schema);
+        self.outer_scopes.push(self.scope.clone());
     }
 
     /// The schema of the adjacent outer relation
@@ -440,19 +663,8 @@ impl PlannerContext {
 
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
-        self.pop_outer_query_frame().map(|frame| frame.schema)
-    }
-
-    pub(crate) fn pop_outer_query_frame(&mut self) -> Option<OuterQueryFrame> {
-        let schema = self.outer_queries_schemas_stack.pop()?;
-        let aggregate_scope = self
-            .outer_aggregate_scopes
-            .pop()
-            .expect("outer query schema has an aggregate scope");
-        Some(OuterQueryFrame {
-            schema,
-            aggregate_scope,
-        })
+        self.outer_scopes.pop();
+        self.outer_queries_schemas_stack.pop()
     }
 
     pub fn set_table_schema(

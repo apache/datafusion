@@ -34,7 +34,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
         query_plan_context.sql_bindings = Arc::default();
-        query_plan_context.start_aggregate_scope(false);
+        query_plan_context.start_query_scope();
+        query_plan_context.set_outer_from_schema(None);
         let planner_context = &mut query_plan_context;
 
         let Query {
@@ -158,10 +159,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
                 let extend_exprs =
                     self.prepare_select_exprs(&plan, exprs, empty_from, planner_context)?;
-                let all_exprs =
-                    std::iter::once(SelectExpr::Wildcard(WildcardOptions::default()))
-                        .chain(extend_exprs)
-                        .collect();
+                let all_exprs = planner_context
+                    .expand_wildcard(plan.schema(), &WildcardOptions::default())?
+                    .into_iter()
+                    .map(SelectExpr::Expression)
+                    .chain(extend_exprs)
+                    .collect();
                 self.project(plan, all_exprs, None)
             }
             PipeOperator::As { alias } => self.apply_table_alias(

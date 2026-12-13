@@ -147,6 +147,8 @@ async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<
     let ctx = SessionContext::new_with_config(config);
     let state = ctx.state();
     for shape in [
+        Shape::Exists,
+        Shape::Count,
         Shape::GuardedSetCount,
         Shape::GuardedScalar,
         Shape::NotInLeftJoin,
@@ -155,7 +157,10 @@ async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<
         let mut rewritten = 0;
         let mut cardinality_errors = 0;
         for seed in SEEDS {
-            let input = Inputs::generate_composition(seed);
+            let input = match shape {
+                Shape::Exists | Shape::Count => Inputs::generate(seed),
+                _ => Inputs::generate_composition(seed),
+            };
             let query = input.query(shape);
             let sql = query.sql();
             cardinality_errors +=

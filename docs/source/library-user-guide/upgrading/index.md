@@ -14,6 +14,17 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Unqualified join keys in subqueries
+
+An unqualified name now resolves in the nearest query that contains it.
+Earlier versions could silently read an outer column when a join exposed
+two local columns with that name. Qualify the name to choose a side of an
+`ON` join or to refer to the outer query.
+
+For `USING` and `NATURAL` joins, the unqualified key and `SELECT *` use
+the merged value. An unmatched row keeps the key from its preserved side,
+including the left key of an ASOF join. See [Join keys inside a subquery](../../user-guide/sql/top-down-decorrelation.md#join-keys-inside-a-subquery).
+
 ### ASOF eligibility bounds
 
 `AsOfJoin` stores the eligibility tests for

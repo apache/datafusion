@@ -392,10 +392,16 @@ fn get_exprs_except_skipped(
 /// schema once per side (for inner/outer joins) or once total (for semi/anti
 /// joins). An unqualified wildcard should include each USING column only once.
 /// This function returns the duplicate columns that should be excluded.
-fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
-    let output_columns: HashSet<_> = plan.schema().columns().into_iter().collect();
+fn exclude_using_columns(
+    schema: &DFSchema,
+    using_columns: Vec<HashSet<Column>>,
+) -> HashSet<Column> {
     let mut excluded = HashSet::new();
-    for cols in plan.using_columns()? {
+    if using_columns.is_empty() {
+        return excluded;
+    }
+    let output_columns: HashSet<_> = schema.columns().into_iter().collect();
+    for cols in using_columns {
         // `using_columns()` returns join columns from both sides regardless of
         // the join type. For semi/anti joins, only one side's columns appear in
         // the output schema. Filter to output columns so that columns from the
@@ -421,7 +427,7 @@ fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
             }
         }
     }
-    Ok(excluded)
+    excluded
 }
 
 /// Resolves a [`SelectExpr::Wildcard`](crate::select_expr::SelectExpr::Wildcard) to a collection of `Expr::Column`'s.
@@ -430,19 +436,38 @@ pub fn expand_wildcard(
     plan: &LogicalPlan,
     wildcard_options: Option<&WildcardOptions>,
 ) -> Result<Vec<Expr>> {
-    let mut columns_to_skip = exclude_using_columns(plan)?;
-    let excluded_columns = if let Some(WildcardOptions {
-        exclude: opt_exclude,
-        except: opt_except,
-        ..
-    }) = wildcard_options
+    expand_wildcard_with_using(schema, plan.using_columns()?, wildcard_options)
+}
+
+pub(crate) fn expand_wildcard_with_using(
+    schema: &DFSchema,
+    using_columns: Vec<HashSet<Column>>,
+    wildcard_options: Option<&WildcardOptions>,
+) -> Result<Vec<Expr>> {
+    let mut columns_to_skip = exclude_using_columns(schema, using_columns);
+    if let Some(options) = wildcard_options
+        && (options.exclude.is_some() || options.except.is_some())
     {
-        get_excluded_columns(opt_exclude.as_ref(), opt_except.as_ref(), schema, None)?
-    } else {
-        vec![]
-    };
-    // Add each excluded `Column` to columns_to_skip
-    columns_to_skip.extend(excluded_columns);
+        // EXCLUDE and EXCEPT address visible names, including merged keys.
+        let visible;
+        let schema = if columns_to_skip.is_empty() {
+            schema
+        } else {
+            let fields = schema
+                .iter()
+                .filter(|field| !columns_to_skip.contains(&Column::from(*field)))
+                .map(|(q, field)| (q.cloned(), Arc::clone(field)))
+                .collect();
+            visible = DFSchema::new_with_metadata(fields, schema.metadata().clone())?;
+            &visible
+        };
+        columns_to_skip.extend(get_excluded_columns(
+            options.exclude.as_ref(),
+            options.except.as_ref(),
+            schema,
+            None,
+        )?);
+    }
     Ok(get_exprs_except_skipped(schema, &columns_to_skip))
 }
 

@@ -26,7 +26,7 @@ use crate::logical_plan::{
 use crate::select_expr::SelectExpr;
 use crate::utils::{
     Columnizer, can_hash, check_all_columns_from_schema, compare_sort_expr,
-    expand_qualified_wildcard, expand_wildcard, expr_to_columns,
+    expand_qualified_wildcard, expand_wildcard_with_using, expr_to_columns,
     find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
     passthrough_field_index, split_conjunction_owned,
 };
@@ -2244,8 +2244,7 @@ fn project_with_validation(
         match e.into() {
             SelectExpr::Wildcard(opt) => {
                 has_wildcard = true;
-                let expanded = expand_wildcard(plan.schema(), &plan, Some(&opt))?;
-                apply_replace(expanded, opt.replace.as_ref())?
+                expand_wildcard_with_replace(plan.schema(), plan.using_columns()?, &opt)?
                     .into_iter()
                     .try_for_each(push_validated)?;
             }
@@ -2287,6 +2286,25 @@ fn project_with_validation(
     // `columnizer` borrows `plan`, which moves into the projection below.
     drop(columnizer);
     Projection::try_new(projected_expr, Arc::new(plan)).map(LogicalPlan::Projection)
+}
+
+/// Expand a wildcard using the caller's visible USING groups before applying
+/// exclusions and replacements. SQL knows the query boundaries that a plan
+/// traversal would cross.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn expand_wildcard_with_replace(
+    schema: &DFSchema,
+    using_columns: Vec<HashSet<Column>>,
+    options: &crate::expr::WildcardOptions,
+) -> Result<Vec<Expr>> {
+    let expanded = expand_wildcard_with_using(schema, using_columns, Some(options))?;
+    apply_replace(expanded, options.replace.as_ref())
 }
 
 /// Applies a wildcard's REPLACE statement, if it has one, to the columns the

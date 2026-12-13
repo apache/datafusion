@@ -38,6 +38,31 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+## Join keys inside a subquery
+
+The inner `k` below is the merged key from `USING (k)`. The full join keeps
+`1` from the left and `2` from the right. Only `o.k` comes from the outer
+query. The result is `(1, true)`, `(2, true)`, and `(3, false)`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, EXISTS (
+  SELECT 1 FROM (VALUES (1)) AS l(k)
+  FULL JOIN (VALUES (2)) AS r(k) USING (k)
+  WHERE k = o.k
+) AS hit
+FROM (VALUES (1), (2), (3)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Use `l.k` or `r.k` to read one side, including its `NULL` on unmatched rows.
+With `ON l.k = r.k` in place of `USING (k)`, the unqualified `k` is
+ambiguous. The planner reports the ambiguity even when the outer query
+has a single column named `k`.
+
 ## Correlated set operations in `CASE`
 
 Set operations compare values within each binding. `EXCEPT ALL` removes
