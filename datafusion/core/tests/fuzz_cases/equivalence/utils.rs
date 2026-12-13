@@ -20,7 +20,7 @@ use datafusion_expr::{
     Signature, Volatility,
 };
 use datafusion_physical_expr::equivalence::{
-    EquivalenceClass, ProjectionMapping, convert_to_orderings,
+    EquivalenceClass, EquivalenceGroup, ProjectionMapping, convert_to_orderings,
 };
 use datafusion_physical_expr::{ConstExpr, EquivalenceProperties};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -98,8 +98,11 @@ pub fn create_random_schema(
     let col_exprs = [col_a, col_b, col_c, col_d, col_e, col_f];
 
     let mut eq_properties = EquivalenceProperties::new(Arc::clone(&test_schema));
-    // Define a and f are aliases
-    eq_properties.add_equal_conditions(Arc::clone(col_a), Arc::clone(col_f))?;
+    // Define a and f are aliases. The columns are floats, which
+    // `add_equal_conditions` would not equate.
+    eq_properties.add_equivalence_group(EquivalenceGroup::new([
+        EquivalenceClass::new([Arc::clone(col_a), Arc::clone(col_f)]),
+    ]))?;
     // Column e has constant value.
     eq_properties.add_constants([ConstExpr::from(Arc::clone(col_e))])?;
 

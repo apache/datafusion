@@ -166,5 +166,87 @@ ORDER BY dim_f, p.day;
 1 2
 1 2
 
+# With filter pushdown the Parquet scan applies the predicate itself, so no
+# FilterExec is left in the plan.
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query I
+COPY (SELECT f, peer, day FROM filter_zeros ORDER BY day)
+TO 'test_files/scratch/signed_zero_ordering/filter.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_parquet STORED AS PARQUET
+WITH ORDER (day) WITH ORDER (peer, day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.parquet';
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet WHERE f = 0.0 ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros_parquet WHERE f = 0.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>predicate=f@0 = 0<slt:ignore>
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet WHERE f = peer ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
+query I
+COPY (SELECT f, day FROM filter_nonzero ORDER BY day)
+TO 'test_files/scratch/signed_zero_ordering/nonzero.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_nonzero_parquet STORED AS PARQUET WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/nonzero.parquet';
+
+# A known nonzero value still proves a constant, so the scan's order is used.
+query TT
+EXPLAIN SELECT f, day FROM filter_nonzero_parquet WHERE f = 1.0 ORDER BY f, day;
+----
+<slt:ignore>physical_plan DataSourceExec:<slt:ignore>predicate=f@0 = 1<slt:ignore>
+
+query RI
+SELECT f, day FROM filter_nonzero_parquet WHERE f = 1.0 ORDER BY f, day;
+----
+1 1
+1 2
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+# A table created without pushdown keeps a FilterExec.
+statement ok
+CREATE EXTERNAL TABLE filter_zeros_parquet_no_pushdown STORED AS PARQUET
+WITH ORDER (day)
+LOCATION 'test_files/scratch/signed_zero_ordering/filter.parquet';
+
+query TT
+EXPLAIN SELECT f, day FROM filter_zeros_parquet_no_pushdown WHERE f = 0.0
+ORDER BY f, day;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--FilterExec: f@0 = 0
+03)----DataSourceExec:<slt:ignore>
+
+query RI
+SELECT 1.0 / f, day FROM filter_zeros_parquet_no_pushdown WHERE f = 0.0
+ORDER BY f, day;
+----
+-Infinity 2
+Infinity 1
+
 statement ok
 SET datafusion.execution.target_partitions = 4;

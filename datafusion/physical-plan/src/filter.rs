@@ -604,15 +604,7 @@ impl FilterExec {
         let mut eq_properties = input.equivalence_properties().clone();
         let (equal_pairs, _) = collect_columns_from_predicate_inner(predicate);
         for (lhs, rhs) in equal_pairs {
-            let literal = lhs
-                .downcast_ref::<Literal>()
-                .or_else(|| rhs.downcast_ref::<Literal>())
-                .map(Literal::value);
-            if equality_implies_sort_tie(&lhs.data_type(&schema)?, literal)
-                && equality_implies_sort_tie(&rhs.data_type(&schema)?, literal)
-            {
-                eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?;
-            }
+            eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?
         }
         // Add the columns that have only one viable value (singleton) after
         // filtering to constants.
