@@ -50,9 +50,14 @@ pub(crate) fn build_inverted_predicate(
 
     let simplifier = PhysicalExprSimplifier::new(arrow_schema);
     let inverted_expr = simplifier.simplify(inverted_expr).ok()?;
+    // A row where the inverse is NULL (for example `NOT (NULL OR a = 1)`)
+    // fails the original predicate but is not TRUE in the inverse. A pruning
+    // predicate with filter semantics only may skip such rows, so it cannot
+    // prove a full match.
     PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(predicate.schema()))
         .with_max_in_list_size(predicate.max_in_list_size())
         .try_build(inverted_expr)
         .ok()
+        .filter(PruningPredicate::can_be_inverted_for_full_match)
 }

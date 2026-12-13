@@ -1774,6 +1774,17 @@ fn build_predicate_expression(
         // Because it will transfer false to true.
         return Arc::clone(expr);
     }
+    // This function recurses only through AND, OR and the branches of a
+    // Boolean `CASE`. In those positions a NULL row is rejected like a FALSE
+    // row, so a NULL literal can never make a row match. The full-match
+    // inverse would treat NULL as "not TRUE", so it is disabled.
+    if expr
+        .downcast_ref::<phys_expr::Literal>()
+        .is_some_and(|l| l.value().is_null())
+    {
+        properties.has_filter_semantics_only = true;
+        return Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(false))));
+    }
     // predicate expression can only be a binary expression
     if let Some(is_null) = expr.downcast_ref::<phys_expr::IsNullExpr>() {
         return build_is_null_column_expr(is_null.arg(), schema, required_columns, false)
@@ -2458,7 +2469,7 @@ mod tests {
 
     use super::*;
     use datafusion_common::test_util::batches_to_string;
-    use datafusion_expr::{and, col, lit, or};
+    use datafusion_expr::{and, col, lit, or, when};
     use datafusion_physical_expr::utils::collect_columns;
     use insta::assert_snapshot;
 
@@ -7432,6 +7443,57 @@ mod tests {
             // s as well. But in this case we don't so we can't rule out anything
             &[true, true, true, true, true, true, true, true, true],
         );
+    }
+
+    /// A NULL literal never makes a row pass a filter, so the builder treats it
+    /// like FALSE where it recurses (AND, OR, `CASE` branches). Shapes that
+    /// test for NULL or negate it go to the unhandled hook and keep every
+    /// container. Containers: `c1 = 1` and `c1 = 5`.
+    #[test]
+    fn prune_null_literal() {
+        let schema = Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, true)]));
+        let stats = TestStatistics::new().with(
+            "c1",
+            ContainerStats::new_i32([Some(1), Some(5)], [Some(1), Some(5)])
+                .with_null_counts([Some(0), Some(0)])
+                .with_row_counts([Some(1), Some(1)]),
+        );
+        let null = || lit(ScalarValue::Boolean(None));
+        let null_or_c1 = || null().or(col("c1").eq(lit(1)));
+
+        let cases = [
+            (null(), [false, false]),
+            (null_or_c1(), [true, false]),
+            (col("c1").eq(lit(5)).or(null()), [false, true]),
+            (null().and(col("c1").eq(lit(1))), [false, false]),
+            (null_or_c1().not(), [true, true]),
+            (null_or_c1().is_null(), [true, true]),
+            (null_or_c1().is_not_true(), [true, true]),
+            (null_or_c1().is_not_false(), [true, true]),
+            (null_or_c1().is_unknown(), [true, true]),
+            (null_or_c1().eq(lit(false)), [true, true]),
+            (
+                when(col("c1").eq(lit(1)), null())
+                    .otherwise(col("c1").eq(lit(5)))
+                    .unwrap(),
+                [false, true],
+            ),
+            (
+                when(col("c1").eq(lit(1)), null_or_c1().not())
+                    .otherwise(null_or_c1().is_null())
+                    .unwrap(),
+                [true, true],
+            ),
+        ];
+        for (expr, expected) in cases {
+            prune_with_expr(expr, &schema, &stats, &expected);
+        }
+
+        let p = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(logical2physical(&null_or_c1(), &schema))
+            .unwrap();
+        assert!(!p.can_be_inverted_for_full_match());
     }
 
     /// prunes the specified expr with the specified schema and statistics, and
