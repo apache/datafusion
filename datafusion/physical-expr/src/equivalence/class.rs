@@ -335,6 +335,11 @@ impl From<EquivalenceClass> for Vec<Arc<dyn PhysicalExpr>> {
     }
 }
 
+/// A [`ProjectionMapping`] paired with the subset of its entries whose source
+/// belongs to an [`EquivalenceClass`].
+///
+/// Exact source lookups go straight to `mapping` without copying all entries,
+/// while fallback equivalence-class scans only inspect `class_entries`.
 struct AugmentedMapping<'a> {
     mapping: &'a ProjectionMapping,
     class_entries: Vec<(&'a ProjectionTargets, &'a EquivalenceClass)>,
@@ -859,10 +864,14 @@ impl EquivalenceGroup {
             projected
         });
 
-        // The key is the source expression, and the value is the equivalence
-        // class that contains the corresponding target expression.
+        // When `self` has input equivalence classes, distinct sources can
+        // normalize to the same expression (e.g. `a + c` and `b + c` when
+        // `a == b`), so we group targets in a map keyed by normalized source.
+        // When `self` is empty, `normalize_expr` is the identity and
+        // `ProjectionMapping` keys are already distinct, so sources cannot
+        // collide and we collect non-trivial classes directly in a `Vec`.
         let mut new_constants = vec![];
-        let mut new_classes = (!self.map.is_empty())
+        let mut grouped_classes = (!self.map.is_empty())
             .then(|| IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len()));
         let mut direct_classes = Vec::new();
         let mut augmented = None;
@@ -881,14 +890,9 @@ impl EquivalenceGroup {
             } else {
                 None
             };
-            if let Some(new_classes) = &mut new_classes {
-                // We need to find equivalent projected expressions. For example,
-                // consider a table with columns `[a, b, c]` with `a` == `b`, and
-                // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
-                // we first normalize all source expressions in the mapping, then
-                // merge all equivalent expressions into the classes.
+            if let Some(grouped_classes) = &mut grouped_classes {
                 let normalized_expr = self.normalize_expr(Arc::clone(source));
-                let cls = new_classes.entry(normalized_expr).or_default();
+                let cls = grouped_classes.entry(normalized_expr).or_default();
                 for (target, _) in targets.iter() {
                     cls.push(Arc::clone(target));
                 }
@@ -899,9 +903,11 @@ impl EquivalenceGroup {
                 || indirect.is_some()
                 || (targets.len() == 1 && targets.first().0.is::<Literal>())
             {
-                // `ProjectionMapping` keys are already distinct and `normalize_expr`
-                // is the identity when there are no input classes, so sources cannot
-                // collide and we only need a class when there are multiple members.
+                // Skip single-target non-literal entries: without collisions,
+                // they would form a trivial 1-element class that is filtered
+                // out below. A `Literal` target is kept because `EquivalenceClass`
+                // marks literals as constant, making even a 1-element class
+                // non-trivial (`!cls.is_trivial()`).
                 let mut cls = EquivalenceClass::new(
                     targets.iter().map(|(target, _)| Arc::clone(target)),
                 );
@@ -922,7 +928,7 @@ impl EquivalenceGroup {
         // Union projected classes with new classes to make up the result:
         let classes = projected_classes
             .chain(direct_classes)
-            .chain(new_classes.into_iter().flat_map(|m| m.into_values()))
+            .chain(grouped_classes.into_iter().flat_map(|m| m.into_values()))
             .filter(|cls| !cls.is_trivial());
         let mut result = Self::new(classes);
         // Add new constants arising from the projection to the equivalence group:

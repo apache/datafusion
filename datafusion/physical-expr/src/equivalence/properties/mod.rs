@@ -1402,10 +1402,12 @@ impl EquivalenceProperties {
         projectable
     }
 
-    /// Returns a new `ProjectionMapping` where source expressions are in normal
-    /// form. Normalization ensures that source expressions are transformed into
-    /// a consistent representation, which is beneficial for algorithms that rely
-    /// on exact equalities, as it allows for more precise and reliable comparisons.
+    /// Returns a `ProjectionMapping` with volatile sources removed and remaining
+    /// source expressions in normal form, borrowing `mapping` when no changes
+    /// are needed. Normalization ensures that source expressions are transformed
+    /// into a consistent representation, which is beneficial for algorithms that
+    /// rely on exact equalities, as it allows for more precise and reliable
+    /// comparisons.
     ///
     /// # Parameters
     ///
@@ -1413,25 +1415,18 @@ impl EquivalenceProperties {
     ///
     /// # Returns
     ///
-    /// A new `ProjectionMapping` with source expressions in normal form.
+    /// A `ProjectionMapping` with volatile sources removed and source expressions
+    /// in normal form.
     fn normalize_mapping<'a>(
         &self,
         mapping: &'a ProjectionMapping,
     ) -> Cow<'a, ProjectionMapping> {
-        if self.eq_group.is_empty() {
-            let mut rest = mapping.iter();
-            let Some(first_volatile) = rest.position(|(source, _)| is_volatile(source))
-            else {
-                return Cow::Borrowed(mapping);
-            };
-            return Cow::Owned(
-                mapping
-                    .iter()
-                    .take(first_volatile)
-                    .chain(rest.filter(|(source, _)| !is_volatile(source)))
-                    .map(|(source, target)| (Arc::clone(source), target.clone()))
-                    .collect(),
-            );
+        // When `eq_group` is empty, `normalize_expr` is the identity, so if no
+        // source is volatile we can borrow `mapping` directly without rebuilding it.
+        if self.eq_group.is_empty()
+            && !mapping.iter().any(|(source, _)| is_volatile(source))
+        {
+            return Cow::Borrowed(mapping);
         }
         Cow::Owned(
             mapping
