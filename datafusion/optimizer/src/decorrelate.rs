@@ -20,7 +20,7 @@ use datafusion_common::{
     Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, assert_or_internal_err,
     plan_err,
 };
-use datafusion_expr::expr::{Alias, GroupingSet};
+use datafusion_expr::expr::{Alias, Exists, GroupingSet, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
 use datafusion_expr::logical_plan::{Join, JoinType};
@@ -381,7 +381,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
             | LogicalPlan::Values(_) => {
-                if plan.contains_outer_reference() {
+                if node_contains_free_outer_reference(&plan) {
                     // the unsupported cases, the plan expressions contain out
                     // reference columns
                     Ok(self.stop_pull_up(plan))
@@ -464,18 +464,24 @@ impl PullUpCorrelatedExpr {
         match &plan {
             LogicalPlan::Filter(plan_filter) => {
                 let subquery_filter_exprs = split_conjunction(&plan_filter.predicate);
-                for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
-                    self.can_pull_over_aggregation &= can_pullup_over_aggregation(expr);
+                for &expr in subquery_filter_exprs
+                    .iter()
+                    .filter(|e| expr_contains_free_outer_reference(e, &plan))
+                {
+                    self.can_pull_over_aggregation &=
+                        can_pullup_over_aggregation(expr, plan_filter.input.schema());
                     self.can_extend_partition_by &=
                         is_partitionable_equality(expr, plan_filter.input.schema());
                 }
                 for expr in &subquery_filter_exprs {
-                    if expr.contains_outer() && !self.correlated_filters.contains(expr) {
+                    if expr_contains_free_outer_reference(expr, &plan)
+                        && !self.correlated_filters.contains(expr)
+                    {
                         self.correlated_filters.push((*expr).clone());
                     }
                 }
                 let (mut join_filters, subquery_filters) =
-                    find_join_exprs(subquery_filter_exprs);
+                    find_join_exprs_for_node(subquery_filter_exprs, &plan);
                 if let Some(in_predicate) = &self.in_predicate_opt {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
@@ -1083,12 +1089,149 @@ fn correlated_inputs_are_preserved(join: &Join) -> bool {
 /// a [`LogicalPlan::Subquery`], whose outer references belong to a nested
 /// scope, such as the right side of a `LATERAL` join that is not decorrelated
 /// yet.
+fn node_binds_column(node: &LogicalPlan, col: &Column) -> bool {
+    node.schema().has_column(col)
+        || node
+            .inputs()
+            .iter()
+            .any(|input| input.schema().has_column(col))
+}
+
+/// Returns the outer-reference columns in `expr` that are not bound within `expr`
+/// itself (including outer references escaping from nested expression subqueries).
+pub(crate) fn expr_free_outer_ref_columns(expr: &Expr) -> Vec<Column> {
+    let mut cols = vec![];
+    expr.apply(|sub_expr| {
+        match sub_expr {
+            Expr::OuterReferenceColumn(_, col) => {
+                if !cols.contains(col) {
+                    cols.push(col.clone());
+                }
+            }
+            Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. })
+            | Expr::ScalarSubquery(subquery) => {
+                for col in free_outer_ref_columns(&subquery.subquery) {
+                    if !cols.contains(&col) {
+                        cols.push(col);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("apply closure is infallible");
+    cols
+}
+
+/// Returns all outer-reference columns referenced by `plan` that are not bound
+/// by `plan`'s own nodes (i.e. columns belonging to enclosing outer queries).
+pub(crate) fn free_outer_ref_columns(plan: &LogicalPlan) -> Vec<Column> {
+    let mut cols = vec![];
+    plan.apply(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|sub_expr| {
+                match sub_expr {
+                    Expr::OuterReferenceColumn(_, col) => {
+                        if !cols.contains(col) {
+                            cols.push(col.clone());
+                        }
+                    }
+                    Expr::Exists(Exists { subquery, .. })
+                    | Expr::InSubquery(InSubquery { subquery, .. })
+                    | Expr::SetComparison(SetComparison { subquery, .. })
+                    | Expr::ScalarSubquery(subquery) => {
+                        for col in free_outer_ref_columns(&subquery.subquery) {
+                            if !node_binds_column(node, &col) && !cols.contains(&col) {
+                                cols.push(col);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("apply closure is infallible");
+    cols
+}
+
+fn expr_contains_free_outer_reference(expr: &Expr, host_node: &LogicalPlan) -> bool {
+    if expr.contains_outer() {
+        return true;
+    }
+    let mut found = false;
+    expr.apply(|sub_expr| {
+        match sub_expr {
+            Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. })
+            | Expr::ScalarSubquery(subquery)
+                if free_outer_ref_columns(&subquery.subquery)
+                    .iter()
+                    .any(|col| !node_binds_column(host_node, col)) =>
+            {
+                found = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("apply closure is infallible");
+    found
+}
+
+fn node_contains_free_outer_reference(node: &LogicalPlan) -> bool {
+    let mut found = false;
+    node.apply_expressions(|expr| {
+        if expr_contains_free_outer_reference(expr, node) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })
+    .expect("apply_expressions closure is infallible");
+    found
+}
+
+fn expr_reads_schema_via_subquery(expr: &Expr, schema: &DFSchema) -> bool {
+    let mut reads = false;
+    expr.apply(|sub_expr| {
+        match sub_expr {
+            Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. })
+            | Expr::ScalarSubquery(subquery)
+                if free_outer_ref_columns(&subquery.subquery)
+                    .iter()
+                    .any(|col| schema.has_column(col)) =>
+            {
+                reads = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("apply closure is infallible");
+    reads
+}
+
 fn holds_outer_reference(plan: &LogicalPlan) -> bool {
     let mut found = false;
     plan.apply(|node| {
         Ok(match node {
             LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
-            _ if node.contains_outer_reference() => {
+            _ if node_contains_free_outer_reference(node) => {
                 found = true;
                 TreeNodeRecursion::Stop
             }
@@ -1109,7 +1252,7 @@ fn correlated_filter_columns(plan: &LogicalPlan) -> Vec<Column> {
             LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
             LogicalPlan::Filter(filter) => {
                 for expr in split_conjunction(&filter.predicate) {
-                    if expr.contains_outer() {
+                    if expr_contains_free_outer_reference(expr, node) {
                         cols.extend(expr.column_refs().into_iter().cloned());
                     }
                 }
@@ -1190,8 +1333,8 @@ fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
         .any(|expr| expr.schema_name().to_string() == candidate_name)
 }
 
-fn can_pullup_over_aggregation(expr: &Expr) -> bool {
-    split_column_equality(expr).is_some()
+fn can_pullup_over_aggregation(expr: &Expr, schema: &DFSchema) -> bool {
+    split_column_equality(expr, schema).is_some()
 }
 
 /// Whether partitioning by the columns of `expr` keeps the rows `expr` matches
@@ -1203,7 +1346,7 @@ fn can_pullup_over_aggregation(expr: &Expr) -> bool {
 /// - `col` is cast only by a cast that keeps distinct values distinct. A lossy
 ///   cast lets several `col` values match one outer row, see #26014.
 fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
-    let Some((col_side, other)) = split_column_equality(expr) else {
+    let Some((col_side, other)) = split_column_equality(expr, schema) else {
         return false;
     };
     let (col, cast_to) = match col_side {
@@ -1220,7 +1363,10 @@ fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
 
 /// Splits `col = <expr>` or `<expr> = col` into the subquery column side, a
 /// column or a cast of one, and the other side, which reads no subquery column.
-fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
+fn split_column_equality<'a>(
+    expr: &'a Expr,
+    schema: &DFSchema,
+) -> Option<(&'a Expr, &'a Expr)> {
     let Expr::BinaryExpr(BinaryExpr {
         left,
         op: Operator::Eq,
@@ -1237,7 +1383,9 @@ fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
                 Expr::Cast(Cast { expr, .. }) => matches!(&**expr, Expr::Column(_)),
                 _ => false,
             };
-            is_col && !other.any_column_refs()
+            is_col
+                && !other.any_column_refs()
+                && !expr_reads_schema_via_subquery(other, schema)
         })
 }
 
@@ -1271,12 +1419,27 @@ fn collect_local_correlated_cols(
 ///
 /// Tuple of (correlated join filters, remaining subquery filters). Correlated
 /// self-equalities are discarded from both lists.
+#[cfg(test)]
 pub(crate) fn find_join_exprs(exprs: Vec<&Expr>) -> (Vec<Expr>, Vec<Expr>) {
+    find_join_exprs_with(exprs, Expr::contains_outer)
+}
+
+fn find_join_exprs_for_node(
+    exprs: Vec<&Expr>,
+    host_node: &LogicalPlan,
+) -> (Vec<Expr>, Vec<Expr>) {
+    find_join_exprs_with(exprs, |e| expr_contains_free_outer_reference(e, host_node))
+}
+
+fn find_join_exprs_with(
+    exprs: Vec<&Expr>,
+    is_correlated: impl Fn(&Expr) -> bool,
+) -> (Vec<Expr>, Vec<Expr>) {
     let mut joins = vec![];
     let mut others = vec![];
     for filter in exprs {
         // Predicates containing outer references become join filters.
-        if filter.contains_outer() {
+        if is_correlated(filter) {
             // Compare with the outer-reference markers intact: inner and outer
             // columns with the same qualified name belong to different scopes.
             if !matches!(filter, Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if left.eq(right))

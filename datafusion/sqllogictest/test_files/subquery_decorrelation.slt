@@ -25,12 +25,12 @@ CREATE TABLE t3(t3_id INT PRIMARY KEY, t3_name TEXT, t3_int INT) AS VALUES
 (55, 'h', 3);
 
 # exists_depth_2_correlation_skipping_a_level
-# Fails today. Expected (DuckDB):
-# 11
-# 22
-# 44
-query error Schema error: No field named t1\.t1_id
+query I rowsort
 SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id AND EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id > t1.t1_id));
+----
+11
+22
+44
 
 # exists_depth_2_correlation_one_level_each
 query I rowsort
@@ -45,7 +45,7 @@ SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id
 # 11
 # 22
 # 44
-query error Schema error: No field named t2\.t2_id
+query error Physical plan does not support logical expression Exists
 SELECT t1.t1_id FROM t1 JOIN t2 ON EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t1.t1_id AND t3.t3_id = t2.t2_id);
 
 # exists_in_scalar_subquery_correlated_to_both_levels
@@ -54,7 +54,7 @@ SELECT t1.t1_id FROM t1 JOIN t2 ON EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t1.
 # 22 1
 # 33 0
 # 44 1
-query error Schema error: No field named t1\.t1_id
+query error Physical plan does not support logical expression ScalarSubquery
 SELECT t1.t1_id, (SELECT COUNT(*) FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id = t2.t2_id AND t3.t3_id = t1.t1_id)) AS c FROM t1;
 
 # outer_column_in_aggregate_argument
@@ -237,7 +237,7 @@ INSERT INTO employees VALUES (1,'a',1,10),(2,'b',1,20),(3,'c',1,30),(4,'d',2,40)
 # Fails today. Expected (DuckDB):
 # c
 # d
-query error Schema error: No field named e1\.dept_id
+query error Physical plan does not support logical expression ScalarSubquery
 SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
 
 statement ok
@@ -263,10 +263,10 @@ statement ok
 INSERT INTO t2 VALUES (1);
 
 # exists_grandparent_reference_at_deepest_level
-# Fails today. Expected (DuckDB):
-# 1
-query error Schema error: No field named t0\.g
+query I
 SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.c = t0.g)) ORDER BY g;
+----
+1
 
 statement ok
 DROP TABLE t0;
@@ -675,11 +675,11 @@ statement ok
 CREATE TABLE s (b INT) AS VALUES (1);
 
 # any_in_join_on_over_aliased_table
-# Fails today. Expected (DuckDB):
-# 1 1
-# 1 2
-query error Schema error: No field named x\.a
+query II
 SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
+----
+1 1
+1 2
 
 statement ok
 DROP TABLE t;

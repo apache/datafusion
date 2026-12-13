@@ -18,7 +18,8 @@ use super::invariants::{
 use super::{DdlStatement, information_schema};
 use crate::builder::{unique_field_aliases, unnest_with_options};
 use crate::expr::{
-    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Alias, Exists, InSubquery, Placeholder, SetComparison, Sort as SortExpr,
+    WindowFunction, WindowFunctionParams,
 };
 use crate::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
@@ -496,6 +497,31 @@ impl LogicalPlan {
                     exprs.push(e)
                 }
             }
+            e.apply(|sub_expr| {
+                match sub_expr {
+                    Expr::Exists(Exists { subquery, .. })
+                    | Expr::InSubquery(InSubquery { subquery, .. })
+                    | Expr::SetComparison(SetComparison { subquery, .. })
+                    | Expr::ScalarSubquery(subquery) => {
+                        for outer in subquery.subquery.all_out_ref_exprs() {
+                            let is_local = matches!(
+                                &outer,
+                                Expr::OuterReferenceColumn(_, col)
+                                    if self.schema().has_column(col)
+                                        || self
+                                            .inputs()
+                                            .iter()
+                                            .any(|input| input.schema().has_column(col))
+                            );
+                            if !is_local && !exprs.contains(&outer) {
+                                exprs.push(outer);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
             Ok(TreeNodeRecursion::Continue)
         })
         // closure always returns OK

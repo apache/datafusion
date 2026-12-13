@@ -9,6 +9,10 @@ use std::sync::Arc;
 
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    free_outer_ref_columns,
+};
+use crate::decorrelate_predicate_subquery::{
+    has_subquery, has_unrewritten_join_subquery, rewrite_join_filter_subqueries,
 };
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
@@ -106,9 +110,12 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                 // iterate through all subqueries in predicate, turning each into a left join
                 let mut cur_input = filter.input.as_ref().clone();
                 for (subquery, alias) in subqueries {
-                    if let Some((optimized_subquery, compensation_exprs)) =
-                        build_join(&subquery, &cur_input, &alias)?
-                    {
+                    if let Some((optimized_subquery, compensation_exprs)) = build_join(
+                        &subquery,
+                        &cur_input,
+                        &alias,
+                        config.alias_generator(),
+                    )? {
                         if !compensation_exprs.is_empty() {
                             rewrite_expr = rewrite_expr
                                 .transform_up(|expr| {
@@ -175,9 +182,12 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                 // iterate through all subqueries in predicate, turning each into a left join
                 let mut cur_input = projection.input.as_ref().clone();
                 for (subquery, alias) in all_subqueries {
-                    if let Some((optimized_subquery, compensation_exprs)) =
-                        build_join(&subquery, &cur_input, &alias)?
-                    {
+                    if let Some((optimized_subquery, compensation_exprs)) = build_join(
+                        &subquery,
+                        &cur_input,
+                        &alias,
+                        config.alias_generator(),
+                    )? {
                         cur_input = optimized_subquery;
                         if !compensation_exprs.is_empty()
                             && let Some(&idx) = alias_to_index.get(&alias)
@@ -330,11 +340,18 @@ fn build_join(
     subquery: &Subquery,
     outer_input: &LogicalPlan,
     subquery_alias: &str,
+    alias_generator: &Arc<AliasGenerator>,
 ) -> Result<Option<(LogicalPlan, HashMap<Column, Expr>)>> {
     // `build_join` also handles uncorrelated scalar subqueries (as a left
     // join with `Boolean(true)`) when the
     // `enable_physical_uncorrelated_scalar_subquery` option is disabled.
     let subquery_plan = subquery.subquery.as_ref();
+    if free_outer_ref_columns(subquery_plan)
+        .iter()
+        .any(|col| !outer_input.schema().has_column(col))
+    {
+        return Ok(None);
+    }
     let mut pull_up = PullUpCorrelatedExpr::new().with_need_handle_count_bug(true);
     let decorrelated_subquery = subquery_plan.clone().rewrite(&mut pull_up).data()?;
     if !pull_up.can_pull_up {
@@ -351,6 +368,29 @@ fn build_join(
         decorrelated_subquery.schema(),
         subquery_alias,
     )?;
+    let mut rewritten_outer = None;
+    let join_filter_opt = match join_filter_opt {
+        Some(filter) if has_subquery(&filter) => {
+            let Some((new_outer, new_filter)) = rewrite_join_filter_subqueries(
+                outer_input.clone(),
+                filter,
+                alias_generator,
+            )?
+            else {
+                return Ok(None);
+            };
+            rewritten_outer = Some(new_outer);
+            Some(new_filter)
+        }
+        other => other,
+    };
+    if join_filter_opt
+        .as_ref()
+        .is_some_and(has_unrewritten_join_subquery)
+    {
+        return Ok(None);
+    }
+    let outer_input = rewritten_outer.as_ref().unwrap_or(outer_input);
 
     // A HAVING or outer-only filter recorded from above the aggregate cannot
     // be rewritten into the join when the output column gets a compensation

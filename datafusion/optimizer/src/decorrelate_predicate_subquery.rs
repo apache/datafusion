@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
     PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    expr_free_outer_ref_columns, free_outer_ref_columns,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -221,6 +222,32 @@ fn rewrite_filter_subqueries(
 
 /// `needs_null_aware_mark` is `false` only when the caller can prove that a NULL
 /// mark and a FALSE mark give the same answer. See [`rewrite_filter_subqueries`].
+/// Rewrites `IN`/`EXISTS` subqueries embedded in a pulled-up join filter against
+/// the outer (`left`) plan when their outer references belong solely to `outer`.
+pub(crate) fn rewrite_join_filter_subqueries(
+    outer: LogicalPlan,
+    filter: Expr,
+    alias: &Arc<AliasGenerator>,
+) -> Result<Option<(LogicalPlan, Expr)>> {
+    let (new_outer, new_filter) =
+        rewrite_inner_subqueries_with_alias(outer, filter, alias, true, true)?;
+    if has_subquery(&new_filter) {
+        return Ok(None);
+    }
+    Ok(Some((new_outer, new_filter)))
+}
+
+pub(crate) fn has_unrewritten_join_subquery(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(match e {
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
+            Expr::ScalarSubquery(sq) => !free_outer_ref_columns(&sq.subquery).is_empty(),
+            _ => false,
+        })
+    })
+    .unwrap()
+}
+
 fn rewrite_inner_subqueries(
     outer: LogicalPlan,
     expr: Expr,
@@ -228,8 +255,23 @@ fn rewrite_inner_subqueries(
     materialize_in_value: bool,
     needs_null_aware_mark: bool,
 ) -> Result<(LogicalPlan, Expr)> {
+    rewrite_inner_subqueries_with_alias(
+        outer,
+        expr,
+        config.alias_generator(),
+        materialize_in_value,
+        needs_null_aware_mark,
+    )
+}
+
+fn rewrite_inner_subqueries_with_alias(
+    outer: LogicalPlan,
+    expr: Expr,
+    alias: &Arc<AliasGenerator>,
+    materialize_in_value: bool,
+    needs_null_aware_mark: bool,
+) -> Result<(LogicalPlan, Expr)> {
     let mut cur_input = outer;
-    let alias = config.alias_generator();
     let expr_without_subqueries = expr.transform(|e| match e {
         Expr::Exists(Exists {
             subquery: Subquery { subquery, .. },
@@ -417,7 +459,7 @@ fn extract_subquery_info(expr: Expr) -> SubqueryPredicate {
     }
 }
 
-fn has_subquery(expr: &Expr) -> bool {
+pub(crate) fn has_subquery(expr: &Expr) -> bool {
     expr.exists(|e| match e {
         Expr::InSubquery(_) | Expr::Exists(_) => Ok(true),
         _ => Ok(false),
@@ -486,6 +528,7 @@ fn build_join_top(
         in_predicate_opt.as_ref(),
         join_type,
         &subquery_alias,
+        alias,
         true,
     )?
     .map(|join| join.plan))
@@ -525,6 +568,7 @@ fn mark_join(
         in_predicate_opt,
         JoinType::LeftMark,
         &alias,
+        alias_generator,
         needs_null_aware_mark,
     )?
     .map(|join| MarkJoin {
@@ -873,8 +917,22 @@ fn build_join(
     in_predicate_opt: Option<&Expr>,
     join_type: JoinType,
     alias: &str,
+    alias_generator: &Arc<AliasGenerator>,
     needs_null_aware_mark: bool,
 ) -> Result<Option<BuiltJoin>> {
+    if in_predicate_opt.is_some_and(|pred| {
+        pred.contains_outer()
+            || has_unrewritten_join_subquery(pred)
+            || expr_free_outer_ref_columns(pred)
+                .iter()
+                .any(|col| !left.schema().has_column(col))
+    }) || free_outer_ref_columns(subquery)
+        .iter()
+        .any(|col| !left.schema().has_column(col))
+    {
+        return Ok(None);
+    }
+
     let exists_sub_query = in_predicate_opt.is_none();
     let rewrite =
         |handle_count_bug: bool| -> Result<(LogicalPlan, PullUpCorrelatedExpr)> {
@@ -956,6 +1014,28 @@ fn build_join(
         new_plan.schema(),
         alias,
     )?;
+    let original_left_columns = left.schema().columns();
+    let mut rewritten_left = None;
+    let join_filter_opt = match join_filter_opt {
+        Some(filter) if has_subquery(&filter) => {
+            let Some((new_left, new_filter)) =
+                rewrite_join_filter_subqueries(left.clone(), filter, alias_generator)?
+            else {
+                return Ok(None);
+            };
+            rewritten_left = Some(new_left);
+            Some(new_filter)
+        }
+        other => other,
+    };
+    if join_filter_opt
+        .as_ref()
+        .is_some_and(has_unrewritten_join_subquery)
+    {
+        return Ok(None);
+    }
+    let left = rewritten_left.as_ref().unwrap_or(left);
+
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(alias.to_string())?
         .build()?;
@@ -965,6 +1045,7 @@ fn build_join(
     {
         return build_join_with_count_bug(
             left,
+            original_left_columns,
             sub_query_alias,
             join_filter_opt,
             join_type,
@@ -1289,8 +1370,10 @@ fn build_join(
 
 /// Builds the join for a correlated `EXISTS` subquery whose groupless
 /// aggregate requires count-bug compensation.
+#[expect(clippy::too_many_arguments)]
 fn build_join_with_count_bug(
     left: &LogicalPlan,
+    original_left_columns: Vec<Column>,
     sub_query_alias: LogicalPlan,
     join_filter_opt: Option<Expr>,
     join_type: JoinType,
@@ -1315,12 +1398,8 @@ fn build_join_with_count_bug(
         .join_on(sub_query_alias, JoinType::Left, join_filter_opt)?
         .build()?;
 
-    let left_projection: Vec<Expr> = left
-        .schema()
-        .columns()
-        .into_iter()
-        .map(Expr::from)
-        .collect();
+    let left_projection: Vec<Expr> =
+        original_left_columns.into_iter().map(Expr::from).collect();
 
     let expr_rewrite = TypeCoercionRewriter::new(joined.schema());
 

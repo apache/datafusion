@@ -978,6 +978,22 @@ impl OptimizerRule for PushDownFilter {
                 Ok(Transformed::yes(LogicalPlan::Sort(sort)))
             }
             LogicalPlan::SubqueryAlias(mut subquery_alias) => {
+                let predicates = split_conjunction_owned(filter.predicate);
+                let (keep_predicates, push_predicates): (Vec<_>, Vec<_>) =
+                    predicates.into_iter().partition(|predicate| {
+                        crate::decorrelate::expr_free_outer_ref_columns(predicate)
+                            .iter()
+                            .any(|col| {
+                                col.relation.as_ref() == Some(&subquery_alias.alias)
+                            })
+                    });
+                if push_predicates.is_empty() {
+                    filter.predicate = conjunction(keep_predicates)
+                        .expect("at least one predicate existed");
+                    filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
+                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                }
+
                 let mut replace_map =
                     HashMap::with_capacity(subquery_alias.input.schema().fields().len());
                 for (i, (qualifier, field)) in
@@ -991,10 +1007,16 @@ impl OptimizerRule for PushDownFilter {
                     );
                 }
 
-                filter.predicate = replace_cols_by_name(filter.predicate, &replace_map)?;
+                filter.predicate = replace_cols_by_name(
+                    conjunction(push_predicates).expect("push_predicates is non-empty"),
+                    &replace_map,
+                )?;
                 filter.input = subquery_alias.input;
                 subquery_alias.input = Arc::new(LogicalPlan::Filter(filter));
-                Ok(Transformed::yes(LogicalPlan::SubqueryAlias(subquery_alias)))
+                Ok(Transformed::yes(with_filters(
+                    keep_predicates,
+                    LogicalPlan::SubqueryAlias(subquery_alias),
+                )))
             }
             LogicalPlan::Projection(projection) => {
                 let predicates = split_conjunction_owned(filter.predicate.clone());
