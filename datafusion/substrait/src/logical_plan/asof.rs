@@ -2,23 +2,18 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::consumer::{
-    DEFAULT_TIMEZONE, SubstraitConsumer, SubstraitConsumerContext, column_at,
-    from_named_struct_fields,
-};
-use super::producer::{SubstraitProducer, to_substrait_named_struct};
-use datafusion::arrow::datatypes::{DataType, Field};
+use super::consumer::{SubstraitConsumer, SubstraitConsumerContext};
+use super::input::{InputSchema, require_exact_type};
+use super::producer::SubstraitProducer;
 use datafusion::common::{
-    DFSchemaRef, JoinConstraint, Result, TableReference, not_impl_err,
-    substrait_datafusion_err, substrait_err,
+    DFSchemaRef, JoinConstraint, Result, substrait_datafusion_err, substrait_err,
 };
 use datafusion::logical_expr::{
-    AsOfJoin, AsOfMatch, Expr, ExprSchemable, LogicalPlan, Operator, Projection,
+    AsOfJoin, AsOfMatch, Expr, ExprSchemable, LogicalPlan, Operator,
 };
 use pbjson_types::Any;
 use prost::Message;
-use std::sync::Arc;
-use substrait::proto::{Expression, ExtensionMultiRel, NamedStruct, Rel, rel};
+use substrait::proto::{Expression, ExtensionMultiRel, Rel, rel};
 
 pub(super) const TYPE_URL: &str = "type.googleapis.com/datafusion.substrait.v1.AsOfJoin";
 
@@ -36,22 +31,6 @@ struct AsOfJoinRel {
     match_condition: Option<Comparison>,
     #[prost(message, repeated, tag = "6")]
     bounds: Vec<Comparison>,
-}
-
-// Substrait projections and aliases preserve positions but can lose both the
-// public names and the owners needed to address repeated fields.
-#[derive(Clone, PartialEq, Message)]
-struct InputSchema {
-    #[prost(message, optional, tag = "1")]
-    schema: Option<NamedStruct>,
-    #[prost(message, repeated, tag = "2")]
-    qualifiers: Vec<Qualifier>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Qualifier {
-    #[prost(string, repeated, tag = "1")]
-    parts: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -81,46 +60,6 @@ enum ComparisonOp {
     GtEq = 5,
 }
 
-// Both the child and its declared schema use the same codec. Comparing the
-// decoded copies cannot detect a loss that occurred in both encodings.
-fn require_exact_type(data_type: &DataType) -> Result<()> {
-    match data_type {
-        DataType::Timestamp(_, Some(zone)) if zone.as_ref() != DEFAULT_TIMEZONE => {
-            not_impl_err!("Substrait cannot preserve ASOF timestamp zone {zone}")
-        }
-        DataType::Struct(fields) => fields
-            .iter()
-            .try_for_each(|f| require_exact_type(f.data_type())),
-        DataType::Dictionary(_, value) => require_exact_type(value),
-        DataType::List(field) | DataType::LargeList(field) => {
-            if field.name() != Field::LIST_FIELD_DEFAULT_NAME || !field.is_nullable() {
-                return not_impl_err!(
-                    "Substrait cannot preserve ASOF list field {field}"
-                );
-            }
-            require_exact_type(field.data_type())
-        }
-        DataType::Map(entries, sorted) => {
-            let DataType::Struct(fields) = entries.data_type() else {
-                return substrait_err!("ASOF map entries must be a struct");
-            };
-            if *sorted
-                || entries.name() != "entries"
-                || entries.is_nullable()
-                || fields.len() != 2
-                || fields[0].name() != "key"
-                || fields[0].is_nullable()
-                || fields[1].name() != "value"
-                || !fields[1].is_nullable()
-            {
-                return not_impl_err!("Substrait cannot preserve ASOF map {data_type}");
-            }
-            require_exact_type(entries.data_type())
-        }
-        _ => Ok(()),
-    }
-}
-
 // The constructor accepts pre-coercion SQL. A transported plan must
 // already agree on the type used by the comparison.
 fn check_operands(
@@ -139,96 +78,13 @@ fn check_operands(
     require_exact_type(&left_type)
 }
 
-impl InputSchema {
-    fn from_schema(
-        producer: &mut impl SubstraitProducer,
-        schema: &DFSchemaRef,
-    ) -> Result<Self> {
-        let mut qualifiers = Vec::with_capacity(schema.fields().len());
-        for (owner, field) in schema.iter() {
-            require_exact_type(field.data_type())?;
-            qualifiers.push(Qualifier {
-                parts: owner.map(TableReference::to_vec).unwrap_or_default(),
-            });
-        }
-        Ok(Self {
-            schema: Some(to_substrait_named_struct(producer, schema)?),
-            qualifiers,
-        })
-    }
-
-    fn bind(
-        self,
-        consumer: &impl SubstraitConsumer,
-        input: LogicalPlan,
-    ) -> Result<Arc<LogicalPlan>> {
-        let schema = self
-            .schema
-            .ok_or_else(|| substrait_datafusion_err!("Missing ASOF input schema"))?;
-        if schema.names.is_empty() {
-            return substrait_err!("Missing ASOF input field names");
-        }
-        let fields = from_named_struct_fields(consumer, &schema)?;
-        if fields.len() != input.schema().fields().len()
-            || fields.len() != self.qualifiers.len()
-        {
-            return substrait_err!("ASOF input width does not match its declared schema");
-        }
-        let mut exprs = Vec::with_capacity(fields.len());
-        let mut rename = false;
-        for (index, (field, qualifier)) in fields.iter().zip(self.qualifiers).enumerate()
-        {
-            let owner = match qualifier.parts.as_slice() {
-                [] => None,
-                [table] => Some(TableReference::bare(table.as_str())),
-                [schema, table] => {
-                    Some(TableReference::partial(schema.as_str(), table.as_str()))
-                }
-                [catalog, schema, table] => Some(TableReference::full(
-                    catalog.as_str(),
-                    schema.as_str(),
-                    table.as_str(),
-                )),
-                _ => {
-                    return substrait_err!(
-                        "Invalid ASOF input qualifier at position {index}"
-                    );
-                }
-            };
-            let (actual_owner, actual) = input.schema().qualified_field(index);
-            if actual.data_type() != field.data_type()
-                || actual.is_nullable() != field.is_nullable()
-            {
-                return substrait_err!(
-                    "ASOF input field {index} differs from its declared type or nullability: {actual:?}, expected {field:?}"
-                );
-            }
-            let column = Expr::Column(column_at(input.schema(), index)?);
-            if owner.as_ref() == actual_owner && field.name() == actual.name() {
-                exprs.push(column);
-            } else {
-                rename = true;
-                exprs.push(column.alias_qualified(owner, field.name()));
-            }
-        }
-        let input = Arc::new(input);
-        if rename {
-            Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(
-                exprs, input,
-            )?)))
-        } else {
-            Ok(input)
-        }
-    }
-}
-
 pub(super) fn produce(
     producer: &mut impl SubstraitProducer,
     join: &AsOfJoin,
 ) -> Result<Box<Rel>> {
     let inputs = vec![
         *producer.handle_plan(&join.left)?,
-        *producer.handle_plan(&join.right)?,
+        *super::lateral::produce_right(producer, join.left.schema(), &join.right)?,
     ];
     let left = join.left.schema();
     let right = join.right.schema();
@@ -298,8 +154,10 @@ pub(super) async fn consume(
         return substrait_err!("ASOF join requires input schemas and match condition");
     };
     let left = left_schema.bind(consumer, consumer.consume_rel(left, context).await?)?;
-    let right =
-        right_schema.bind(consumer, consumer.consume_rel(right, context).await?)?;
+    let right = right_schema.bind(
+        consumer,
+        super::lateral::consume_right(consumer, left.schema(), right, context).await?,
+    )?;
     let operands = async |pair: Comparison| -> Result<(Expr, Expr)> {
         let (Some(l), Some(r)) = (pair.left, pair.right) else {
             return substrait_err!("Missing ASOF comparison operand");
@@ -350,6 +208,7 @@ mod tests {
     use crate::logical_plan::producer::{substrait_field_ref, to_substrait_plan};
     use datafusion::assert_batches_eq;
     use datafusion::prelude::{SessionContext, col};
+    use std::sync::Arc;
     use substrait::proto::{Plan, RelCommon, plan_rel, rel_common};
 
     async fn wire(empty: bool) -> Result<ExtensionMultiRel> {

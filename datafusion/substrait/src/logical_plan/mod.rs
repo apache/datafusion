@@ -4,6 +4,10 @@
 
 mod asof;
 pub mod consumer;
+mod expansion;
+mod input;
+mod lateral;
+mod materialized_cte;
 pub mod producer;
 
 const SCALAR_OCCURRENCE_TYPE: &str =

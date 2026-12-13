@@ -18,7 +18,7 @@ use substrait::proto::{Expression, Rel};
 /// Substrait represents correlated references using `OuterReference` field
 /// references with a `steps_out` depth. To produce these, the producer
 /// maintains a stack of outer schemas.
-fn produce_subquery_rel(
+pub(crate) fn produce_subquery_rel(
     producer: &mut impl SubstraitProducer,
     plan: &LogicalPlan,
     outer_schema: &DFSchemaRef,

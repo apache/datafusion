@@ -13,7 +13,9 @@ use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
     field_from_substrait_type_without_names, from_lambda,
 };
-use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence, asof};
+use crate::logical_plan::{
+    SCALAR_OCCURRENCE_TYPE, ScalarOccurrence, asof, expansion, input, materialized_cte,
+};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::catalog::TableProvider;
@@ -26,7 +28,7 @@ use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::expr::{LambdaVariable, SqlOuterReference};
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SubqueryAlias};
 use prost::Message;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use substrait::proto::expression as substrait_expression;
 use substrait::proto::expression::{
@@ -581,11 +583,14 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
     async fn consume_extension_leaf(
         &self,
         rel: &ExtensionLeafRel,
-        _context: &SubstraitConsumerContext,
+        context: &SubstraitConsumerContext,
     ) -> datafusion::common::Result<LogicalPlan> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionLeafRel");
         };
+        if ext_detail.type_url == materialized_cte::SCAN_TYPE {
+            return materialized_cte::consume_scan(&ext_detail.value, context);
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -601,6 +606,23 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionSingleRel");
         };
+        if ext_detail.type_url == expansion::TYPE_URL {
+            return expansion::consume(self, rel, &ext_detail.value, context).await;
+        }
+        if ext_detail.type_url == input::TYPE_URL {
+            let schema =
+                input::InputSchema::decode(ext_detail.value.clone()).map_err(|e| {
+                    datafusion::common::substrait_datafusion_err!(
+                        "Invalid qualified input: {e}"
+                    )
+                })?;
+            let Some(input) = &rel.input else {
+                return substrait_err!("Qualified input is missing its relation");
+            };
+            return Ok(Arc::unwrap_or_clone(
+                schema.bind(self, self.consume_rel(input, context).await?)?,
+            ));
+        }
         if ext_detail.type_url == SCALAR_OCCURRENCE_TYPE {
             let occurrence = match ScalarOccurrence::decode(ext_detail.value.clone()) {
                 Ok(occurrence) => occurrence,
@@ -646,6 +668,15 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionMultiRel");
         };
+        if ext_detail.type_url == materialized_cte::CTE_TYPE {
+            return materialized_cte::consume(
+                self,
+                &rel.inputs,
+                &ext_detail.value,
+                context,
+            )
+            .await;
+        }
         if ext_detail.type_url == asof::TYPE_URL {
             return asof::consume(self, &rel.inputs, &ext_detail.value, context).await;
         }
@@ -677,6 +708,7 @@ pub struct SubstraitConsumerContext {
     next_lambda_parameter: usize,
     extensions: ContextExtensions,
     scalar_occurrences: Arc<Mutex<HashMap<u64, u64>>>,
+    pub(crate) declared_ctes: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl SubstraitConsumerContext {

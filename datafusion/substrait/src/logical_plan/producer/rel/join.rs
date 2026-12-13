@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::SubstraitProducer;
+use crate::logical_plan::{input::InputSchema, lateral};
 use datafusion::common::{JoinConstraint, JoinType, NullEquality, not_impl_err};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, Join, Operator, lit};
@@ -21,8 +22,11 @@ pub fn from_join(
         JoinConstraint::Using => return not_impl_err!("join constraint: `using`"),
     }
 
-    let left = producer.handle_plan(join.left.as_ref())?;
-    let right = producer.handle_plan(join.right.as_ref())?;
+    let mut left = producer.handle_plan(join.left.as_ref())?;
+    let right = lateral::produce_right(producer, join.left.schema(), &join.right)?;
+    if lateral::is_lateral(&right) {
+        left = InputSchema::wrap(producer, left, join.left.schema())?;
+    }
     let join_type = to_substrait_jointype(join.join_type);
 
     let join_expression = match to_substrait_join_expr(

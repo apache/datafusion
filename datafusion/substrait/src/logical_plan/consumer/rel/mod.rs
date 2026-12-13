@@ -104,6 +104,21 @@ fn apply_emit_kind(
                     }
 
                     let input = Arc::unwrap_or_clone(proj.input);
+                    // Grouping sets move the internal grouping ID after the
+                    // measures on the wire. Once Emit restores the original
+                    // order, projecting the ID would outlive GROUPING analysis.
+                    if let LogicalPlan::Aggregate(aggregate) = &input
+                        && matches!(
+                            aggregate.group_expr.as_slice(),
+                            [Expr::GroupingSet(_)]
+                        )
+                        && exprs.len() == input.schema().fields().len()
+                        && exprs.iter().zip(input.schema().iter()).all(|(expr, field)| {
+                            matches!(expr, Expr::Column(col) if col == &field.into())
+                        })
+                    {
+                        return Ok(input);
+                    }
                     project(input, exprs)
                 }
                 // Otherwise we just handle the output_mapping as a projection

@@ -118,9 +118,11 @@ pub(crate) fn from_bound_outer_reference(
             Arc::ptr_eq(&binding.source, candidate)
         };
         let by_depth = |(depth, _, _): &&(_, _, FieldRef)| *depth == binding.levels_out;
-        match candidates.iter().filter(by_source).find(by_depth) {
-            Some(at_bound_depth) => Some(at_bound_depth),
-            None => {
+        let mut bound = candidates.iter().filter(by_source).filter(by_depth);
+        match (bound.next(), bound.next()) {
+            (Some(at_bound_depth), None) => Some(at_bound_depth),
+            (Some(_), Some(_)) => return Err(ambiguous()),
+            (None, _) => {
                 let mut matching = candidates.iter().filter(by_source);
                 match (matching.next(), matching.next()) {
                     (Some(source), None) => Some(source),

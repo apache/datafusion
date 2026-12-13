@@ -5,7 +5,7 @@
 use crate::logical_plan::consumer::{
     SubstraitConsumer, SubstraitConsumerContext, column_at,
 };
-use datafusion::common::{Column, DFSchema, not_impl_err, substrait_err};
+use datafusion::common::{DFSchema, not_impl_err, substrait_err};
 use datafusion::logical_expr::Expr;
 use substrait::proto::expression::FieldReference;
 use substrait::proto::expression::field_reference::ReferenceType::DirectReference;
@@ -82,8 +82,8 @@ fn resolve_outer_reference(
             "OuterReference field index {field_idx} is outside the enclosing schema at steps_out={steps_out}"
         );
     }
-    let (qualifier, field) = outer_schema.qualified_field(field_idx);
-    let col = Column::from((qualifier, field));
+    let field = &outer_schema.fields()[field_idx];
+    let col = column_at(&outer_schema, field_idx)?;
     let reference = context.scoped_outer_reference(&col, field, field_idx, steps_out)?;
     Ok(Expr::OuterReferenceColumn(reference, col))
 }

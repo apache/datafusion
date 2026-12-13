@@ -24,10 +24,13 @@ pub fn to_substrait_plan(
 
     let mut producer = DefaultSubstraitProducer::new(state);
     producer.index_sql_references(plan)?;
+    let input = producer.handle_plan(plan)?;
+    let schema = to_substrait_named_struct(&mut producer, plan.schema())?;
+    let advanced_extensions = crate::logical_plan::input::root_hint(plan, &schema);
     let plan_rels = vec![PlanRel {
         rel_type: Some(plan_rel::RelType::Root(RelRoot {
-            input: Some(*producer.handle_plan(plan)?),
-            names: to_substrait_named_struct(&mut producer, plan.schema())?.names,
+            input: Some(*input),
+            names: schema.names,
         })),
     }];
 
@@ -38,7 +41,7 @@ pub fn to_substrait_plan(
         extension_urns: vec![],
         extensions: extensions.into(),
         relations: plan_rels,
-        advanced_extensions: None,
+        advanced_extensions,
         expected_type_urls: vec![],
         parameter_bindings: vec![],
         type_aliases: vec![],

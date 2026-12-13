@@ -23,7 +23,7 @@ use substrait::proto::expression::subquery::set_predicate::PredicateOp;
 /// Substrait represents correlated references using `OuterReference`
 /// field references with a `steps_out` depth. To resolve these,
 /// the context carries the enclosing query schemas.
-async fn consume_subquery_rel(
+pub(crate) async fn consume_subquery_rel(
     consumer: &impl SubstraitConsumer,
     rel: &Rel,
     outer_schema: &DFSchema,

@@ -81,11 +81,32 @@ qualified fields, the `ON` or `USING` constraint, equality keys, time
 comparison and zero or more eligibility bounds. Each operand addresses
 a position in its own input.
 
-Optimize correlated SQL before sending the plan. Once decorrelation moves
-the comparisons into the join, the reader can run it with top-down
-decorrelation disabled. Both inputs and their expressions must also
-support Substrait. Raw lateral subqueries and shared materialized CTEs
-remain unsupported. The writer rejects types it cannot preserve, including
+Check which inputs the sender produces before upgrading a reader that
+already supports `v1.AsOfJoin`.
+
+- A direct search with eligibility bounds still uses the same join. The
+  reader can run it with top-down decorrelation disabled.
+- An unoptimized lateral operand requires `v1.Lateral`. It carries a
+  subquery whose outer references address an enclosing input by depth
+  and field position. Enable top-down decorrelation in the receiving
+  session for correlated ASOF joins.
+- An optimized plan that shares a binding relation requires
+  `v1.MaterializedCte` and `v1.MaterializedCteScan`. Each definition
+  supplies one buffer to its readers. The reader assigns a new local ID
+  on each decode and selects fields in the order given by each scan.
+
+These extensions use the same `type.googleapis.com/datafusion.substrait.`
+prefix. A reader that understands only the direct join rejects the other
+two plans. Some inputs also require `v1.QualifiedInput` to retain column
+owners or `v1.TableFunctionExpansion` for row-dependent `generate_series`,
+`range` and `UNNEST`. Custom producers must implement
+`SubstraitProducer::handle_materialized_cte` to support shared inputs.
+The default implementation of that method returns an error.
+
+Every child and expression must support Substrait. Recursive queries,
+dependent scalar demand, `DISTINCT ON` and `GROUPS` window frames remain
+unsupported. Optimize before sending if ASOF comparisons still need
+type coercion. The writer rejects types it cannot preserve, including
 timestamps with a time zone other than `UTC`. The reader rejects invalid
 positions, operators and incompatible comparison types.
 

@@ -53,6 +53,7 @@ async fn consume_plan(
     }
     match plan.relations.len() {
         1 => {
+            let hints = plan.advanced_extensions.as_ref();
             match plan.relations[0].rel_type.as_ref() {
                 Some(rt) => match rt {
                     plan_rel::RelType::Rel(rel) => {
@@ -72,6 +73,15 @@ async fn consume_plan(
                         if root.names.is_empty() {
                             // Backwards compatibility for plans missing names
                             return Ok(plan);
+                        }
+                        if let Some(fields) =
+                            crate::logical_plan::input::InputSchema::from_root_hint(
+                                hints,
+                                &root.names,
+                            )
+                            && let Ok(qualified) = fields.bind(consumer, plan.clone())
+                        {
+                            return Ok(Arc::unwrap_or_clone(qualified));
                         }
                         let renamed_schema =
                             make_renamed_schema(plan.schema(), &root.names)?;

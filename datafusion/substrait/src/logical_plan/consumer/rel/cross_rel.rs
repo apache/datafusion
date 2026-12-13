@@ -3,10 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
-
-use datafusion::logical_expr::requalify_sides_if_needed;
-
+use crate::logical_plan::lateral::consume_join_inputs;
+use datafusion::logical_expr::LogicalPlan;
 use substrait::proto::CrossRel;
 
 pub async fn from_cross_rel(
@@ -14,16 +12,13 @@ pub async fn from_cross_rel(
     cross: &CrossRel,
     context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<LogicalPlan> {
-    let left = LogicalPlanBuilder::from(
-        consumer
-            .consume_rel(cross.left.as_ref().unwrap(), context)
-            .await?,
-    );
-    let right = LogicalPlanBuilder::from(
-        consumer
-            .consume_rel(cross.right.as_ref().unwrap(), context)
-            .await?,
-    );
-    let (left, right, _requalified) = requalify_sides_if_needed(left, right)?;
+    let (left, right) = consume_join_inputs(
+        consumer,
+        cross.left.as_deref(),
+        cross.right.as_deref(),
+        context,
+    )
+    .await?;
+
     left.cross_join(right.build()?)?.build()
 }

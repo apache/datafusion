@@ -346,3 +346,155 @@ async fn lateral_asof_nested_time_zone() -> Result<()> {
     assert!(err.to_string().contains("Europe/Paris"), "{err}");
     Ok(())
 }
+
+async fn check_scoped(sql: &str, optimized: bool, expected: &str) -> Result<()> {
+    let ctx = sender().await?;
+    let frame = ctx.sql(sql).await?;
+    let plan = if optimized {
+        frame.into_optimized_plan()?
+    } else {
+        frame.into_unoptimized_plan()
+    };
+
+    let wire = to_substrait_plan(&plan, &ctx.state())?.encode_to_vec();
+    for extension in [
+        "v1.AsOfJoin",
+        if optimized {
+            "v1.MaterializedCte"
+        } else {
+            "v1.Lateral"
+        },
+    ] {
+        assert!(
+            wire.windows(extension.len())
+                .any(|s| s == extension.as_bytes())
+        );
+    }
+    let reader = if optimized {
+        SessionContext::new()
+    } else {
+        sender().await?
+    };
+    if optimized {
+        reader
+            .sql("SET datafusion.optimizer.enable_top_down_decorrelation = false")
+            .await?;
+    }
+    let received =
+        from_substrait_plan(&reader.state(), &Plan::decode(wire.as_slice()).unwrap())
+            .await?;
+
+    assert_eq!(received.schema().fields(), plan.schema().fields());
+    let rows = reader
+        .execute_logical_plan(received)
+        .await?
+        .collect()
+        .await?;
+    let actual =
+        datafusion::arrow::util::pretty::pretty_format_batches(&rows)?.to_string();
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_lateral_asof() -> Result<()> {
+    check_scoped(
+        "SELECT a.v, b.v, r.ts
+         FROM (VALUES (3,10), (3,10), (4,10)) a(v,t) CROSS JOIN (VALUES (1)) b(v)
+         ASOF JOIN LATERAL (
+           SELECT s.t AS ts FROM (
+             SELECT i.ts AS t, i.v AS reading FROM (VALUES (7,2),(9,3)) i(ts,v)
+           ) s WHERE s.reading < a.v
+         ) r MATCH_CONDITION (a.t >= r.ts) ORDER BY a.v",
+        false,
+        "+---+---+----+\n| v | v | ts |\n+---+---+----+\n| 3 | 1 | 7  |\n| 3 | 1 | 7  |\n| 4 | 1 | 9  |\n+---+---+----+",
+    ).await
+}
+
+#[tokio::test]
+async fn shared_asof_domain() -> Result<()> {
+    check_scoped(
+        "SELECT l.id, r.ts FROM (VALUES (1,10,3,5), (2,10,3,5), (3,10,NULL,5)) l(id,ts,lo,hi)
+         ASOF JOIN LATERAL (
+           SELECT i.ts FROM (VALUES (7,1,1), (8,3,3), (9,2,2)) i(ts,v,other)
+           WHERE l.lo <= i.v AND i.other < l.hi
+         ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id",
+        true,
+        "+----+----+\n| id | ts |\n+----+----+\n| 1  | 8  |\n| 2  | 8  |\n| 3  |    |\n+----+----+",
+    ).await
+}
+
+#[tokio::test]
+async fn nested_lateral_asof() -> Result<()> {
+    check_scoped(
+        "SELECT o.v, x.ts FROM (VALUES (2), (4)) o(v), LATERAL (
+            SELECT r.ts FROM (VALUES (10,1)) l(t,v)
+            ASOF JOIN LATERAL (
+              SELECT i.ts FROM (VALUES (7,1), (9,3)) i(ts,v)
+              WHERE i.v < o.v AND l.v <= i.v
+            ) r MATCH_CONDITION (l.t >= r.ts)
+         ) x ORDER BY o.v",
+        false,
+        "+---+----+\n| v | ts |\n+---+----+\n| 2 | 7  |\n| 4 | 9  |\n+---+----+",
+    )
+    .await
+}
+
+#[cfg(feature = "physical")]
+#[tokio::test]
+async fn raw_lateral_asof_uses_reader_provider() -> Result<()> {
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::prelude::ParquetReadOptions;
+    use std::sync::Arc;
+
+    let writer = sender().await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("observations.parquet");
+    writer.sql(&format!(
+        "COPY (SELECT * FROM (VALUES (7,1), (9,3)) i(ts,v)) TO '{}' STORED AS PARQUET",
+        path.display()
+    )).await?.collect().await?;
+    let reader = sender().await?;
+    for ctx in [&writer, &reader] {
+        ctx.register_parquet(
+            "obs",
+            path.to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    }
+    let plan = writer
+        .sql(
+            "SELECT r.ts FROM (VALUES (10,2), (10,4)) l(ts,hi)
+         ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v < l.hi) r
+         MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let wire = to_substrait_plan(&plan, &writer.state())?;
+    let decoded = from_substrait_plan(&reader.state(), &wire).await?;
+    let frame = reader.execute_logical_plan(decoded).await?;
+    assert_eq!(asof(&frame.clone().into_optimized_plan()?).bounds.len(), 1);
+    datafusion::assert_batches_eq!(
+        ["+----+", "| ts |", "+----+", "| 7  |", "| 9  |", "+----+"],
+        &frame.collect().await?
+    );
+
+    let unknown = sender().await?;
+    let schema = reader.table_provider("obs").await?.schema();
+    unknown.register_table("obs", Arc::new(EmptyTable::new(schema)))?;
+    let decoded = from_substrait_plan(&unknown.state(), &wire).await?;
+    let error = unknown
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a bounded, decorrelatable plan"),
+        "{error}"
+    );
+    Ok(())
+}

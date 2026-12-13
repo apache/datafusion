@@ -16,6 +16,7 @@ use crate::logical_plan::producer::{
 };
 use std::sync::Arc;
 
+use crate::logical_plan::materialized_cte::{self, CteScopes};
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
@@ -23,16 +24,17 @@ use datafusion::common::{
 };
 use datafusion::execution::SessionState;
 use datafusion::execution::registry::SerializerRegistry;
-use datafusion::logical_expr::Subquery;
 use datafusion::logical_expr::expr::{
     Alias, Exists, InList, InSubquery, Lambda, LambdaVariable, Placeholder,
     SetComparison, SqlOuterReference, WindowFunction,
 };
 use datafusion::logical_expr::set_operation::SetOperation;
+use datafusion::logical_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion::logical_expr::{
     Aggregate, AsOfJoin, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr,
-    Extension, Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort,
-    SubqueryAlias, TableScan, TryCast, Union, Values, Window, expr,
+    Extension, Filter, Join, Like, Limit, LogicalPlan, MaterializedCtePlan, Projection,
+    Repartition, Sort, Subquery, SubqueryAlias, TableScan, TryCast, Union, Values,
+    Window, expr,
 };
 use pbjson_types::Any as ProtoAny;
 use substrait::proto::aggregate_rel::Measure;
@@ -172,6 +174,14 @@ pub trait SubstraitProducer: Send + Sync + Sized {
         plan: &LogicalPlan,
     ) -> datafusion::common::Result<Box<Rel>> {
         to_substrait_rel(self, plan)
+    }
+
+    /// Encode a materialized definition or a read of its buffered output.
+    fn handle_materialized_cte(
+        &mut self,
+        _plan: &MaterializedCtePlan,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        not_impl_err!("This producer does not support materialized CTEs")
     }
 
     fn handle_projection(
@@ -534,6 +544,7 @@ pub struct DefaultSubstraitProducer<'a> {
     lambda_producer: DefaultSubstraitLambdaProducer,
     outer_schemas: Vec<DFSchemaRef>,
     sql_references: HashMap<usize, SqlOuterReference>,
+    pub(crate) cte_scopes: CteScopes,
 }
 
 impl<'a> DefaultSubstraitProducer<'a> {
@@ -550,6 +561,7 @@ impl<'a> DefaultSubstraitProducer<'a> {
             lambda_producer: DefaultSubstraitLambdaProducer::new(),
             outer_schemas: Vec::new(),
             sql_references: HashMap::new(),
+            cte_scopes: CteScopes::default(),
         }
     }
 
@@ -573,6 +585,27 @@ impl<'a> DefaultSubstraitProducer<'a> {
 }
 
 impl SubstraitProducer for DefaultSubstraitProducer<'_> {
+    fn handle_subquery_alias(
+        &mut self,
+        plan: &SubqueryAlias,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        let rel = from_subquery_alias(self, plan)?;
+        // Two aliases can read the same buffer. A mark join takes its
+        // result qualifier from the tested input, even after projection.
+        if self.cte_scopes.in_definition() && !plan.has_scalar_occurrence() {
+            crate::logical_plan::input::InputSchema::wrap(self, rel, &plan.schema)
+        } else {
+            Ok(rel)
+        }
+    }
+
+    fn handle_materialized_cte(
+        &mut self,
+        plan: &MaterializedCtePlan,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        materialized_cte::produce(self, plan)
+    }
+
     fn register_function(&mut self, fn_name: String) -> u32 {
         self.extensions.register_function(&fn_name)
     }
@@ -592,8 +625,10 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
         if let Some(set) = plan.node.as_any().downcast_ref::<SetOperation>() {
             return super::rel::from_set_operation(self, set, self.time_zone);
         }
-        if plan.node.as_any().is::<datafusion::logical_expr::table_function_expansion::TableFunctionExpansion>() {
-            return not_impl_err!("Substrait cannot encode row-dependent table-function expansion");
+        if let Some(expansion) =
+            plan.node.as_any().downcast_ref::<TableFunctionExpansion>()
+        {
+            return crate::logical_plan::expansion::produce(self, expansion);
         }
         let extension_bytes = self
             .serializer_registry

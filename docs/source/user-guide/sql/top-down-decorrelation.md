@@ -145,10 +145,36 @@ time and comparison columns before it can run the join. A typed projection
 with `LIMIT 0` supplies those columns and no rows. An empty right input
 leaves each request with a `NULL` time. An empty left input returns no rows.
 
-To send this lookup through Substrait, optimize the query first. The
-[ASOF extension](../../library-user-guide/upgrading/index.md#asof-joins-in-substrait)
-carries the comparison against the projected reading. A receiving session
-can run that join even if it has top-down decorrelation disabled.
+The [ASOF extension](../../library-user-guide/upgrading/index.md#asof-joins-in-substrait)
+can carry the optimized join or the original lateral query. For the
+original query, enable top-down decorrelation on both sessions. In this
+example, `sql` is the `SELECT` above. The reader returns time `7`.
+
+```rust
+use datafusion::prelude::SessionContext;
+use datafusion_substrait::logical_plan::{
+    consumer::from_substrait_plan, producer::to_substrait_plan,
+};
+
+let writer = SessionContext::new();
+let reader = SessionContext::new();
+for session in [&writer, &reader] {
+    session
+        .sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+}
+
+let plan = writer.sql(sql).await?.into_unoptimized_plan();
+let wire = to_substrait_plan(&plan, &writer.state())?;
+
+let decoded = from_substrait_plan(&reader.state(), &wire).await?;
+let rows = reader.execute_logical_plan(decoded).await?.collect().await?;
+```
+
+Register any named tables in the receiving session. Its providers
+determine whether the optimizer can read a table in one bounded scan
+or replay it for a binding relation. A direct join optimized by the
+sender can run with top-down decorrelation disabled on the reader.
 
 ## Reading a membership result
 

@@ -12,5 +12,6 @@ mod logical_plans;
 mod roundtrip_logical_plan;
 #[cfg(feature = "physical")]
 mod roundtrip_physical_plan;
+mod scopes;
 mod serialize;
 mod substrait_validations;
