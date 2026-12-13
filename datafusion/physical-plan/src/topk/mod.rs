@@ -1526,6 +1526,15 @@ trait StoreSlots {
     /// [`EmitOrder`].
     const EMIT_ORDER: EmitOrder = EmitOrder::Collect;
 
+    /// The heap bytes this state holds, exactly as its admissions charged them
+    /// to [`PartitionedTopKCore::state_bytes`]. Read only for
+    /// [`EmitOrder::Lazy`] states, whose reservation shrinks by this much once
+    /// the partition's rows are emitted; left at 0, nothing is released early,
+    /// which only over-reserves.
+    fn held_bytes(&self) -> usize {
+        0
+    }
+
     /// Where every retained row lives.
     fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_;
 
@@ -2166,18 +2175,28 @@ impl<S: StoreSlots> PartitionedTopKCore<S> {
         let sorted_bytes =
             sorted.capacity() * (size_of::<Vec<u8>>() + size_of::<S>()) + index_bytes;
 
-        let rows = sorted
-            .into_iter()
-            .map(|(_key, state)| state)
-            .flat_map(drain);
         let (slots, slots_bytes): (EmitSlots, usize) = match S::EMIT_ORDER {
             EmitOrder::Collect => {
                 let mut slots = Vec::with_capacity(live_slots);
-                slots.extend(rows);
+                slots.extend(
+                    sorted
+                        .into_iter()
+                        .map(|(_key, state)| state)
+                        .flat_map(drain),
+                );
                 let bytes = slots.capacity() * size_of::<(StoreRef, u64)>();
                 (Box::new(slots.into_iter()), bytes)
             }
-            EmitOrder::Lazy => (Box::new(rows), sorted_bytes + state_bytes),
+            EmitOrder::Lazy => (
+                Box::new(LazyDrain {
+                    partitions: sorted.into_iter(),
+                    drain,
+                    current: None,
+                    freed: 0,
+                    releasable: index_bytes + state_bytes,
+                }),
+                sorted_bytes + state_bytes,
+            ),
         };
         drop(timer);
 
@@ -2324,7 +2343,85 @@ impl PartitionedTopK {
 
 /// Every retained row's store coordinates and ranking value, in
 /// `(partition_keys, order_keys)` order, as [`EmitState`] pulls them.
-type EmitSlots = Box<dyn Iterator<Item = (StoreRef, u64)> + Send>;
+type EmitSlots = Box<dyn EmitSource>;
+
+/// The rows [`EmitState`] emits, and the bytes pulling them has freed.
+trait EmitSource: Iterator<Item = (StoreRef, u64)> + Send {
+    /// The bytes freed since the last call, for [`EmitState`] to release from
+    /// its reservation.
+    fn take_freed(&mut self) -> Result<usize>;
+}
+
+/// [`EmitOrder::Collect`]: the collected rows are held until the stream drops.
+impl EmitSource for std::vec::IntoIter<(StoreRef, u64)> {
+    fn take_freed(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+/// [`EmitOrder::Lazy`]: drains one partition at a time as the stream is
+/// polled, and counts a partition's key and [`StoreSlots::held_bytes`] as
+/// freed once its last row is pulled, by which point `drain` has dropped
+/// them.
+struct LazyDrain<S, F, I> {
+    /// The partitions still to drain, in output order.
+    partitions: std::vec::IntoIter<(Vec<u8>, S)>,
+    drain: F,
+    /// The partition being drained, and what it frees once done.
+    current: Option<(I, usize)>,
+    /// Freed since the last [`EmitSource::take_freed`].
+    freed: usize,
+    /// What is still to be freed: the partitions' `index_bytes` and
+    /// `state_bytes`, as reserved. The rest of the reservation, `partitions`'
+    /// own buffer included, is held until the stream drops.
+    releasable: usize,
+}
+
+impl<S, F, I> Iterator for LazyDrain<S, F, I::IntoIter>
+where
+    S: StoreSlots,
+    F: FnMut(S) -> I,
+    I: IntoIterator<Item = (StoreRef, u64)>,
+{
+    type Item = (StoreRef, u64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((rows, _)) = &mut self.current {
+                if let Some(row) = rows.next() {
+                    return Some(row);
+                }
+                // Dropping the drained iterator frees the last of the
+                // partition's state.
+                let (_, bytes) = self.current.take().expect("matched above");
+                self.freed += bytes;
+            }
+            let (key, state) = self.partitions.next()?;
+            let bytes = key.len() + state.held_bytes();
+            self.current = Some(((self.drain)(state).into_iter(), bytes));
+        }
+    }
+}
+
+impl<S, F, I> EmitSource for LazyDrain<S, F, I::IntoIter>
+where
+    S: StoreSlots + Send,
+    F: FnMut(S) -> I + Send,
+    I: IntoIterator<Item = (StoreRef, u64)>,
+    I::IntoIter: Send,
+{
+    fn take_freed(&mut self) -> Result<usize> {
+        let freed = std::mem::take(&mut self.freed);
+        self.releasable = self.releasable.checked_sub(freed).ok_or_else(|| {
+            internal_datafusion_err!(
+                "{freed} bytes freed by drained partitions, more than the {} \
+                 reserved for them",
+                self.releasable
+            )
+        })?;
+        Ok(freed)
+    }
+}
 
 /// How [`PartitionedTopKCore::emit_with`] hands the drained rows to
 /// [`EmitState`], fixed per state type by [`StoreSlots::EMIT_ORDER`].
@@ -2335,8 +2432,8 @@ enum EmitOrder {
     /// per row than that pair, as a [`PartitionHeap`] slot's key does.
     Collect,
     /// Drain the partitions as the stream is polled, so a partition's state is
-    /// held until its rows are emitted, and its `state_bytes` charged until the
-    /// stream is dropped. For states that hold no more per row than a
+    /// held, and its [`StoreSlots::held_bytes`] charged, until its rows are
+    /// emitted. For states that hold no more per row than a
     /// [`StoreRef`], where collecting the pairs would allocate more than it
     /// frees.
     Lazy,
@@ -2355,10 +2452,9 @@ struct EmitState {
     ///
     /// Carried here rather than dropped at the end of `emit` so the bytes stay
     /// accounted for until the stream is, and released by this struct's drop.
-    /// Never resized: the store's batches are pinned until the last chunk, so
-    /// there is nothing to hand back as chunks are emitted. Underscored because
-    /// it is held only for that drop, as in `HashJoinStream` and `AsofJoinStream`.
-    _reservation: MemoryReservation,
+    /// The store's batches are pinned until the last chunk, so only what
+    /// [`EmitSource::take_freed`] reports is handed back as chunks are emitted.
+    reservation: MemoryReservation,
     batch_size: usize,
     /// The store's batches, positionally indexed by `positions`.
     batches: Vec<RecordBatch>,
@@ -2429,7 +2525,7 @@ impl EmitState {
             output_schema: Arc::clone(&output_schema),
             emit_ranks,
             metrics,
-            _reservation: reservation,
+            reservation,
             batch_size,
             remap: vec![usize::MAX; batches.len()],
             batches,
@@ -2474,6 +2570,7 @@ impl EmitState {
                 self.ranks.push(rank);
             }
         }
+        self.reservation.shrink(self.slots.take_freed()?);
         if self.indices.is_empty() {
             return Ok(None);
         }
@@ -2812,6 +2909,22 @@ fn refill_key(buf: &mut Vec<u8>, key: &[u8]) {
 impl StoreSlots for DenseRankPartitionState {
     const ORDER_FREE: bool = true;
     const EMIT_ORDER: EmitOrder = EmitOrder::Lazy;
+
+    /// What [`Self::insert_group`], [`Self::replace_max`] and [`push_slot`]
+    /// charge: the table, the heap's buffer, both copies of every key, and
+    /// every group's rows.
+    fn held_bytes(&self) -> usize {
+        self.groups.allocation_size()
+            + self.keys.capacity() * size_of::<Vec<u8>>()
+            + self.keys.iter().map(Vec::capacity).sum::<usize>()
+            + self
+                .groups
+                .iter()
+                .map(|(key, rows)| {
+                    key.capacity() + rows.capacity() * size_of::<StoreRef>()
+                })
+                .sum::<usize>()
+    }
 
     fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_ {
         self.groups.values().flatten().copied()
@@ -4547,6 +4660,64 @@ mod tests {
         Ok(())
     }
 
+    /// `DENSE_RANK` drains its partitions as the stream is polled, so each
+    /// partition's key and groups leave the reservation once its rows are out:
+    /// it shrinks before the last chunk and never grows. By the last chunk it
+    /// has released exactly the `index_bytes + state_bytes` reserved for every
+    /// partition but the last, whose rows are pulled but which is only seen to
+    /// end on the next poll; that poll ends the stream and releases the rest.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_emit_releases_drained_state() -> Result<()>
+    {
+        use datafusion_execution::memory_pool::MemoryPool;
+
+        let pool = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let (schema, mut state) =
+            build_partitioned_topk_dense_rank_with_runtime(3, &runtime)?;
+        // 8 partitions, each 6 values twice: K = 3 keeps 3 groups of 2 tied rows
+        // per partition, 48 rows in 6 chunks of 8, so partitions finish
+        // mid-stream.
+        let (mut pks, mut vals) = (vec![], vec![]);
+        for p in 0..8 {
+            for v in (0..6).chain(0..6) {
+                pks.push(p);
+                vals.push(v);
+            }
+        }
+        state.insert_batch(&pk_val_batch(&schema, pks, vals)?)?;
+        let releasable = state.core.state_bytes + state.core.index_bytes;
+        let (last_pk, last) = state
+            .core
+            .partitions
+            .iter()
+            .max_by_key(|(pk, _)| *pk)
+            .unwrap();
+        let last_share = last_pk.len() + dense_rank_partition_bytes(last);
+        assert!(releasable > last_share);
+
+        let mut stream = state.emit()?;
+        let at_emit = pool.reserved();
+        let (mut prev, mut rows, mut shrank_mid_stream) = (at_emit, 0, false);
+        while let Some(batch) = stream.try_next().await? {
+            rows += batch.num_rows();
+            let now = pool.reserved();
+            assert!(now <= prev, "the reservation grew from {prev} to {now}");
+            shrank_mid_stream |= now < prev && rows < 48;
+            prev = now;
+        }
+        assert_eq!(rows, 48);
+        assert!(
+            shrank_mid_stream,
+            "a partition drained before the last chunk must be released then"
+        );
+        assert_eq!(at_emit - prev, releasable - last_share);
+        assert_eq!(pool.reserved(), 0, "the stream ended, so nothing is held");
+        Ok(())
+    }
+
     /// `PartitionedTopKRank` must not charge (or pin) a whole input batch
     /// once per partition key that batch touches.
     ///
@@ -5509,18 +5680,23 @@ mod tests {
         let (mut groups, mut index) = (0, 0);
         for (pk, partition) in &state.core.partitions {
             index += pk.len();
-            groups += partition.groups.allocation_size()
-                + partition.keys.capacity() * size_of::<Vec<u8>>()
-                + partition.keys.iter().map(Vec::capacity).sum::<usize>()
-                + partition
-                    .groups
-                    .iter()
-                    .map(|(key, rows)| {
-                        key.capacity() + rows.capacity() * size_of::<StoreRef>()
-                    })
-                    .sum::<usize>();
+            groups += dense_rank_partition_bytes(partition);
         }
         (groups, index)
+    }
+
+    /// One partition's share of `state_bytes`, rebuilt from what it holds.
+    fn dense_rank_partition_bytes(partition: &DenseRankPartitionState) -> usize {
+        partition.groups.allocation_size()
+            + partition.keys.capacity() * size_of::<Vec<u8>>()
+            + partition.keys.iter().map(Vec::capacity).sum::<usize>()
+            + partition
+                .groups
+                .iter()
+                .map(|(key, rows)| {
+                    key.capacity() + rows.capacity() * size_of::<StoreRef>()
+                })
+                .sum::<usize>()
     }
 
     /// `PartitionedTopKDenseRank::size`, rebuilt term by term from what the
