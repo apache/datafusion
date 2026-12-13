@@ -177,7 +177,7 @@ impl Unparser<'_> {
                 let func_name = func.name();
                 if datafusion_expr::set_operation::is_normalize_set_key_udf(func) {
                     return not_impl_err!(
-                        "SQL cannot represent an internal set comparison key"
+                        "SQL requires a Float32 or Float64 input column for an internal set comparison key"
                     );
                 }
 
@@ -793,6 +793,11 @@ impl Unparser<'_> {
             args.len().is_multiple_of(2),
             "named_struct must have an even number of arguments"
         );
+        // The generic and PostgreSQL parsers accept the constructor. The latter
+        // supports AS MATERIALIZED but cannot read dictionary syntax.
+        if self.dialect.supports_datafusion_literals() {
+            return self.function_to_sql_internal("named_struct", args);
+        }
 
         let args = args
             .as_chunks::<2>()
@@ -2643,7 +2648,7 @@ mod tests {
             ),
             (
                 named_struct(vec![lit("a"), lit("1"), lit("b"), lit(2)]),
-                "{a: '1', b: 2}",
+                "named_struct('a', '1', 'b', 2)",
             ),
             (get_field(col("a.b"), "c"), "a.b.c"),
             (

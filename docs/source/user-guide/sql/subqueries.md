@@ -605,8 +605,16 @@ different right columns with outer limits.
 To run that SQL in DataFusion, select the PostgreSQL parser dialect even if
 the original query used the generic dialect. Both the default unparser and
 the PostgreSQL unparser emit `AS MATERIALIZED`. Other dialects must opt in to
-that syntax. Some optimized plans still contain operators that the unparser
-cannot express in SQL.
+that syntax. A parser error at `MATERIALIZED` during a round trip can occur
+even when the original plan runs successfully. Removing the keyword can
+cause the shared query to run more than once.
+
+The default unparser uses `named_struct` for struct constructors so that
+DataFusion can read them with either parser. For a window or projection
+that uses an internal set comparison key, the unparser can reconstruct
+the key from a `Float32` or `Float64` column. It rejects nested keys and
+computed arguments that it would have to evaluate twice. See
+[the signed-zero example](top-down-decorrelation.md#reconstructing-an-ordered-group).
 
 A correlated set operation makes two different comparisons. In the query
 below, `s.k = o.k` selects rows for one request. If either key is NULL,

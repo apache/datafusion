@@ -116,13 +116,9 @@ pub(crate) fn find_window_nodes_within_select<'a>(
     mut prev_windows: Option<Vec<&'a Window>>,
     already_projected: bool,
 ) -> Option<Vec<&'a Window>> {
-    // Note that none of the nodes that have a corresponding node can have more
-    // than 1 input node. E.g. Projection / Filter always have 1 input node.
-    let input = plan.inputs();
-    let input = if input.len() > 1 {
+    let inputs = plan.inputs();
+    let [input] = inputs.as_slice() else {
         return prev_windows;
-    } else {
-        input.first()?
     };
 
     // Window nodes accumulate in a vec until encountering a TableScan or 2nd projection

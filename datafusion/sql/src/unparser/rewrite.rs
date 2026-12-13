@@ -18,7 +18,7 @@ use datafusion_expr::logical_plan::{InvariantLevel, Subquery};
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     Expr, ExprSchemable, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, Sort, SortExpr, UserDefinedLogicalNodeCore, lit,
+    Projection, Sort, SortExpr, UserDefinedLogicalNodeCore, cast, lit, when,
 };
 use sqlparser::ast::Ident;
 
@@ -284,6 +284,9 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
     let transformed_plan = plan.transform_up(|plan| match plan {
         LogicalPlan::Join(_) => plan.map_children(|input| {
+            if matches!(input, LogicalPlan::Window(_)) {
+                return Ok(Transformed::yes(project_window_columns(Arc::new(input))?));
+            }
             // A join reads the groups and aggregate values in schema order.
             // Without its own SELECT, the aggregate would group the joined rows.
             if matches!(input, LogicalPlan::Aggregate(_)) {
@@ -308,12 +311,16 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
             }
             Ok(Transformed::yes(restore_lateral_join(expansion)?))
         }
-        LogicalPlan::Projection(ref p) => {
-            Ok(match rewrite_plan_for_sort_on_non_projected_fields(p) {
-                Some(rewritten) => Transformed::yes(rewritten),
-                None => Transformed::no(plan),
-            })
-        }
+        LogicalPlan::Projection(_) | LogicalPlan::Window(_) => restore_set_keys(plan)?
+            .transform_data(|plan| {
+                if let LogicalPlan::Projection(p) = &plan
+                    && let Some(rewritten) =
+                        rewrite_plan_for_sort_on_non_projected_fields(p)
+                {
+                    return Ok(Transformed::yes(rewritten));
+                }
+                Ok(Transformed::no(plan))
+            }),
         LogicalPlan::Union(mut union) => {
             let schema = Arc::unwrap_or_clone(union.schema);
             let schema = schema.strip_qualifiers();
@@ -336,6 +343,46 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
         _ => Ok(Transformed::no(plan)),
     });
     transformed_plan.data()
+}
+
+// DISTINCT ON partitions a window directly. INTERSECT ALL and EXCEPT ALL
+// project the same keys before numbering occurrences. Both need the input
+// type before the SELECT folds projections or changes column names.
+fn restore_set_keys(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn key_column(expr: &Expr) -> Option<&Expr> {
+        if let Expr::ScalarFunction(call) = expr
+            && datafusion_expr::set_operation::is_normalize_set_key_udf(&call.func)
+            && let [key @ Expr::Column(_)] = call.args.as_slice()
+        {
+            return Some(key);
+        }
+        None
+    }
+
+    let schema = Arc::clone(plan.inputs()[0].schema());
+    let names = NamePreserver::new(&plan);
+    plan.map_expressions(|expr| {
+        if !expr.exists(|expr| Ok(key_column(expr).is_some()))? {
+            return Ok(Transformed::no(expr));
+        }
+        let name = names.save(&expr);
+        Ok(expr
+            .transform_down(|expr| {
+                if let Some(key) = key_column(&expr)
+                    && let ty @ (DataType::Float32 | DataType::Float64) =
+                        key.get_type(&schema)?
+                {
+                    // Equality merges signed zeros. Keep every other bit, including
+                    // NaN payloads, and never evaluate a computed argument twice.
+                    let zero = cast(lit(0), ty);
+                    let normalized = when(key.clone().eq(zero.clone()), zero)
+                        .otherwise(key.clone())?;
+                    return Ok(Transformed::yes(normalized));
+                }
+                Ok(Transformed::no(expr))
+            })?
+            .update_data(|expr| name.restore(expr)))
+    })
 }
 
 // Lowering moved the left input into the expansion. Recover the join before
@@ -430,68 +477,33 @@ fn rewrite_sort_expr_for_union(exprs: Vec<SortExpr>) -> Result<Vec<SortExpr>> {
     Ok(sort_exprs)
 }
 
-/// Rewrite Filter plans that have a Window as their input by inserting a SubqueryAlias.
-///
-/// When a Filter directly operates on a Window plan, it can cause issues during SQL unparsing
-/// because window functions in a WHERE clause are not valid SQL. The solution is to wrap
-/// the Window plan in a SubqueryAlias, effectively creating a derived table.
-///
-/// Example transformation:
-///
-/// Filter: condition
-///   Window: window_function
-///     TableScan: table
-///
-/// becomes:
-///
-/// Filter: condition
-///   SubqueryAlias: __qualify_subquery
-///     Projection: table.column1, table.column2
-///       Window: window_function
-///         TableScan: table
+// Both a join and a filter outside the window need to read named
+// results. Preserve the input owners until the SELECT binds its table.
+fn project_window_columns(input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+    let schema = Arc::clone(input.schema());
+    let columns = schema
+        .iter()
+        .map(|(qualifier, field)| {
+            Expr::Column(Column::from((qualifier, field)))
+                .alias_qualified(qualifier.cloned(), field.name())
+        })
+        .collect();
+    Ok(LogicalPlan::Projection(Projection::try_new_with_schema(
+        columns, input, schema,
+    )?))
+}
+
 pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let transformed_plan = plan.transform_up(|plan| match plan {
-        // Check if the filter's input is a Window plan
-        LogicalPlan::Filter(mut filter) => {
-            if matches!(&*filter.input, LogicalPlan::Window(_)) {
-                // Create a SubqueryAlias around the Window plan
-                let qualifier = filter
-                    .input
-                    .schema()
-                    .iter()
-                    .find_map(|(q, _)| q)
-                    .map(|q| q.to_string())
-                    .unwrap_or_else(|| "__qualify_subquery".to_string());
-
-                // for Postgres, name of column for 'rank() over (...)' is 'rank'
-                // but in Datafusion, it is 'rank() over (...)'
-                // without projection, it's still an invalid sql in Postgres
-
-                let project_exprs = filter
-                    .input
-                    .schema()
-                    .iter()
-                    .map(|(_, f)| datafusion_expr::col(f.name()).alias(f.name()))
-                    .collect::<Vec<_>>();
-
-                let input = LogicalPlanBuilder::from(Arc::clone(&filter.input))
-                    .project(project_exprs)?
-                    .build()?;
-
-                let subquery_alias =
-                    datafusion_expr::SubqueryAlias::try_new(Arc::new(input), qualifier)?;
-
-                filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
-                Ok(Transformed::yes(LogicalPlan::Filter(filter)))
-            } else {
-                Ok(Transformed::no(LogicalPlan::Filter(filter)))
-            }
+    plan.transform_up(|mut plan| {
+        if let LogicalPlan::Filter(filter) = &mut plan
+            && matches!(filter.input.as_ref(), LogicalPlan::Window(_))
+        {
+            filter.input = Arc::new(project_window_columns(Arc::clone(&filter.input))?);
+            return Ok(Transformed::yes(plan));
         }
-
-        _ => Ok(Transformed::no(plan)),
-    });
-
-    transformed_plan.data()
+        Ok(Transformed::no(plan))
+    })
+    .data()
 }
 
 /// Rewrite logic plan for query that order by columns are not in projections

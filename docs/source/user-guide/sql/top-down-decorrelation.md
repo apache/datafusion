@@ -210,6 +210,34 @@ When reconstructing SQL, `plan_to_sql` checks the width of the SELECT
 list against the logical output. Width alone cannot detect a swap of
 these two columns. Their values distinguish them.
 
+## Reconstructing an ordered group
+
+For each request, `DISTINCT ON` groups both signed zeros together. The
+ascending sort still places `-0.0` before `+0.0`, so this query returns
+`(1, 2)` and `(2, 2)`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.v
+FROM (VALUES (1, 7), (2, 7)) AS o(id, k)
+CROSS JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.v
+  FROM (VALUES (7, CAST('0' AS DOUBLE), 1), (7, CAST('-0' AS DOUBLE), 2)) AS i(k, p, v)
+  WHERE i.k = o.k
+  ORDER BY i.p, i.v
+) AS s
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The original plan keeps `DISTINCT ON`. The optimizer can replace it with
+a window that numbers rows within each binding and group. To reconstruct
+that window, `plan_to_sql` uses a `CASE` expression in `PARTITION BY` to
+give both zeros the same key. It leaves `ORDER BY i.p, i.v` on the
+original values. Using the same key for sorting would let `v = 1` win.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding

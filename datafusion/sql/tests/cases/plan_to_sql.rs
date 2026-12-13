@@ -106,6 +106,23 @@ fn user_function_named_like_set_key_can_unparse() -> Result<()> {
 }
 
 #[test]
+fn unsupported_set_keys() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("p", DataType::Float64, false),
+        Field::new("items", DataType::new_list(DataType::Float64, true), true),
+    ]);
+    let normalize = datafusion_expr::set_operation::normalize_set_key_udf();
+    for input in [col("items"), col("p") + lit(1.0)] {
+        let plan = table_scan(Some("t"), &schema, None)?
+            .project([normalize.call(vec![input]).alias("k")])?
+            .build()?;
+        let err = plan_to_sql(&plan).unwrap_err();
+        assert_contains!(err.to_string(), "internal set comparison key");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_roundtrip_expr_2() {
     let expr = roundtrip_expr(TableReference::bare("person"), "id = '10'").unwrap();
     assert_snapshot!(expr, @"(id = '10')");
@@ -328,6 +345,7 @@ fn roundtrip_statement() -> Result<()> {
             .with_scalar_function(make_array_udf())
             .with_scalar_function(array_element_udf())
             .with_scalar_function(map_udf())
+            .with_scalar_function(datafusion_functions::core::named_struct())
             .with_aggregate_function(sum_udaf())
             .with_aggregate_function(count_udaf())
             .with_aggregate_function(max_udaf())
@@ -3610,7 +3628,7 @@ fn test_unparse_window() -> Result<()> {
     let sql = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT "k", "v", "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "k" AS "k", "v" AS "v", rank() OVER (PARTITION BY "k" ORDER BY "v" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "test"."k" AS "k", "test"."v" AS "v" FROM "test") AS "derived_projection") AS "__qualify_subquery" WHERE ("rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" = 1)"#
+        @r#"SELECT "k", "v", "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "k" AS "k", "v" AS "v", rank() OVER (PARTITION BY "k" ORDER BY "v" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "test"."k" AS "k", "test"."v" AS "v" FROM "test") AS "derived_projection") AS "__qualify_subquery_1" WHERE ("rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" = 1)"#
     );
 
     Ok(())
@@ -4029,13 +4047,18 @@ fn test_not_ilike_filter_with_escape() {
 
 #[test]
 fn test_struct_expr() {
+    let duckdb = datafusion_sql::unparser::dialect::DuckDBDialect::new();
+    let expr = datafusion_functions::expr_fn::named_struct(vec![lit("part"), lit(5)]);
+    let dictionary = Unparser::new(&duckdb).expr_to_sql(&expr).unwrap();
+    assert_snapshot!(dictionary, @r#"{"part": 5}"#);
+
     let statement = generate_round_trip_statement(
         GenericDialect {},
         r#"WITH test AS (SELECT STRUCT(STRUCT('Product Name' as name) as product) AS metadata) SELECT metadata.product FROM test WHERE metadata.product.name  = 'Product Name'"#,
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test."metadata".product FROM (SELECT {product: {"name": 'Product Name'}} AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
+        @r#"SELECT test."metadata".product FROM (SELECT named_struct('product', named_struct('name', 'Product Name')) AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
     );
 
     let statement = generate_round_trip_statement(
@@ -4044,7 +4067,7 @@ fn test_struct_expr() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test."metadata".product FROM (SELECT {product: {"name": 'Product Name'}} AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
+        @r#"SELECT test."metadata".product FROM (SELECT named_struct('product', named_struct('name', 'Product Name')) AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
     );
 }
 
@@ -4056,7 +4079,7 @@ fn test_struct_expr2() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT ({product: {"name": 'Product Name'}}.product."name" = 'Product Name')"#
+        @r#"SELECT (named_struct('product', named_struct('name', 'Product Name')).product."name" = 'Product Name')"#
     );
 }
 
@@ -4080,7 +4103,7 @@ fn test_struct_expr3() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test.c1."metadata".product."name" FROM (SELECT {"metadata": {product: {"name": 'Product Name'}}} AS c1) AS test"#
+        @r#"SELECT test.c1."metadata".product."name" FROM (SELECT named_struct('metadata', named_struct('product', named_struct('name', 'Product Name'))) AS c1) AS test"#
     );
 }
 

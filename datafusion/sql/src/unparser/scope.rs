@@ -288,7 +288,9 @@ impl SelectInputs {
                 };
                 if column.relation.is_none() {
                     input.schema.field_with_unqualified_name(&column.name)?;
-                    if matches!(self, Self::FilterInput(_) | Self::ProjectionInput(_)) {
+                    if matches!(self, Self::FilterInput(_) | Self::ProjectionInput(_))
+                        && input.slots[slot].name == column.name
+                    {
                         return Ok(None);
                     }
                 }
@@ -336,17 +338,28 @@ impl Unparser<'_> {
         }
     }
 
-    fn derived_input_alias(plan: &LogicalPlan) -> Option<&'static str> {
+    fn requires_window_subquery(&self, input: &LogicalPlan) -> bool {
+        !self.dialect.supports_qualify()
+            && matches!(input, LogicalPlan::Projection(p)
+                if matches!(p.input.as_ref(), LogicalPlan::Window(_)))
+    }
+
+    fn derived_input_alias(&self, plan: &LogicalPlan) -> Option<&'static str> {
         match plan {
             LogicalPlan::Projection(_) => Some("derived_projection"),
             LogicalPlan::Limit(_) => Some("derived_limit"),
             LogicalPlan::Sort(_) => Some("derived_sort"),
             LogicalPlan::Distinct(_) => Some("derived_distinct"),
+            LogicalPlan::Filter(filter)
+                if self.requires_window_subquery(&filter.input) =>
+            {
+                None
+            }
             LogicalPlan::Filter(filter) => {
-                Self::derived_input_alias(filter.input.as_ref())
+                self.derived_input_alias(filter.input.as_ref())
             }
             LogicalPlan::Repartition(repartition) => {
-                Self::derived_input_alias(repartition.input.as_ref())
+                self.derived_input_alias(repartition.input.as_ref())
             }
             _ => None,
         }
@@ -408,13 +421,29 @@ impl Unparser<'_> {
                     }
                     input => (input, None),
                 };
-                if super::utils::filter_uses_projection(filter, input)
+                // WHERE must read the completed window, even if a projection
+                // passes through its result under the same name.
+                let window = self.requires_window_subquery(input);
+                if window
+                    || super::utils::filter_uses_projection(filter, input)
                     || (projected
                         && qualifier.is_none()
                         && matches!(input, LogicalPlan::Projection(p) if !has_multiple_qualifiers(&p.schema)))
                 {
+                    let schema = filter.input.schema();
+                    let qualifier = if window && qualifier.is_none() {
+                        let alias = match schema.iter().find_map(|(q, _)| q) {
+                            Some(q) if !has_multiple_qualifiers(schema) => {
+                                q.table().to_owned()
+                            }
+                            _ => self.next_input_name("__qualify_subquery")?,
+                        };
+                        Some(TableReference::bare(alias))
+                    } else {
+                        qualifier
+                    };
                     return Ok(SelectInputs::FilterInput(self.projection_fields(
-                        filter.input.schema(),
+                        schema,
                         qualifier,
                         "derived_projection",
                     )?));
@@ -465,7 +494,7 @@ impl Unparser<'_> {
                 }
             }
             LogicalPlan::Projection(projection) => {
-                if let Some(alias) = Self::derived_input_alias(&projection.input)
+                if let Some(alias) = self.derived_input_alias(&projection.input)
                     && super::utils::find_unnest_node_within_select(plan).is_none()
                     && projection.expr.iter().any(|expr| {
                         expr.column_refs().iter().any(|col| col.relation.is_some())
@@ -488,6 +517,17 @@ impl Unparser<'_> {
                     true,
                     MarkUse::Projection(&projection.expr, predicate),
                 );
+            }
+            LogicalPlan::Window(window)
+                if projected
+                    && self.dialect.requires_derived_table_alias()
+                    && matches!(window.input.as_ref(), LogicalPlan::Projection(_)) =>
+            {
+                return Ok(SelectInputs::Derived(self.projection_fields(
+                    window.input.schema(),
+                    None,
+                    "derived_projection",
+                )?));
             }
             LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => {
                 if let [input] = plan.inputs().as_slice()

@@ -2887,17 +2887,240 @@ async fn roundtrip_derived_fields_struct_key() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
         .await?;
-    assert_join_roundtrip_in(
-        &ctx,
-        r#"SELECT o.id FROM (VALUES
+    let sql = r#"SELECT o.id FROM (VALUES
             (named_struct('part', CAST(NULL AS BIGINT)), 1),
             (named_struct('part', 5), 2),
             (arrow_cast(NULL, 'Struct("part": Int64)'), 3)) o(k, id)
         WHERE EXISTS (SELECT 1 FROM (VALUES
-            (named_struct('part', CAST(NULL AS BIGINT)))) i(k) WHERE i.k = o.k)"#,
-        &["+----+", "| id |", "+----+", "| 1  |", "+----+"],
-    )
-    .await
+            (named_struct('part', CAST(NULL AS BIGINT)))) i(k) WHERE i.k = o.k)"#;
+    let expected = ["+----+", "| id |", "+----+", "| 1  |", "+----+"];
+    assert_join_roundtrip_in(&ctx, sql, &expected).await?;
+    assert_join_roundtrip(sql, &expected).await
+}
+
+#[tokio::test]
+async fn roundtrip_distinct_on_signed_zero() -> Result<()> {
+    let ctx = join_context().await?;
+    for (ty, order, first, second) in
+        [("DOUBLE", "ASC", "0", "-0"), ("FLOAT", "DESC", "-0", "0")]
+    {
+        let sql = format!(
+            "SELECT o.id, s.v FROM (VALUES (1,1), (2,1), (3,2)) o(id,k)
+             LEFT JOIN LATERAL (
+                SELECT DISTINCT ON (i.p) i.v
+                FROM (VALUES (1, CAST('{first}' AS {ty}), 1), (1, CAST('{second}' AS {ty}), 2),
+                             (1, CAST(NULL AS {ty}), 3), (1, CAST(NULL AS {ty}), 4)) i(k,p,v)
+                WHERE i.k = o.k ORDER BY i.p {order}, i.v
+             ) s ON TRUE ORDER BY o.id, s.v"
+        );
+        assert_join_roundtrip_in(
+            &ctx,
+            &sql,
+            &[
+                "+----+---+",
+                "| id | v |",
+                "+----+---+",
+                "| 1  | 2 |",
+                "| 1  | 3 |",
+                "| 2  | 2 |",
+                "| 2  | 3 |",
+                "| 3  |   |",
+                "+----+---+",
+            ],
+        )
+        .await?;
+        join_roundtrip_rows(&ctx, &format!("{sql} LIMIT 0")).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_window_over_derived_projection() -> Result<()> {
+    let ctx = join_context().await?;
+    for (group, order) in [("i.p", "i.p, i.v"), ("i.pos", "i.pos, i.p, i.v")] {
+        let sql = format!(
+            "SELECT o.id, s.pos, s.v
+             FROM (VALUES (1,7), (2,7), (3,8)) o(id,k)
+             LEFT JOIN LATERAL (
+                 SELECT DISTINCT ON ({group}) i.v, i.pos
+                 FROM (VALUES (1, 7, CAST('0' AS DOUBLE), 11),
+                              (1, 7, CAST('-0' AS DOUBLE), 22)) i(pos,k,p,v)
+                 WHERE o.k = i.k ORDER BY {order}
+             ) s ON TRUE ORDER BY o.id"
+        );
+        let optimized = ctx.sql(&sql).await?.into_optimized_plan()?;
+        let rendered = Unparser::new(&PostgreSqlDialect {})
+            .plan_to_sql(&optimized)?
+            .to_string();
+        let restored = ctx.sql(&rendered).await?;
+        assert_eq!(restored.schema().as_arrow(), optimized.schema().as_arrow());
+        datafusion::assert_batches_eq!(
+            [
+                "+----+-----+----+",
+                "| id | pos | v  |",
+                "+----+-----+----+",
+                "| 1  | 1   | 22 |",
+                "| 2  | 1   | 22 |",
+                "| 3  |     |    |",
+                "+----+-----+----+",
+            ],
+            &restored.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_filter_on_window_with_two_inputs() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT o.id, s.v, s.k FROM (VALUES (1,7),(2,7),(3,8)) o(id,k)
+        LEFT JOIN LATERAL (
+            SELECT k, v FROM (
+                SELECT a.k, b.k AS v, row_number() OVER (PARTITION BY a.k ORDER BY b.k DESC) AS n
+                FROM (VALUES (7)) a(k) CROSS JOIN (VALUES (1), (2)) b(k)
+            ) picked WHERE n = 1 AND k = o.k
+        ) s ON TRUE ORDER BY o.id";
+    let optimized = ctx.sql(sql).await?.into_optimized_plan()?;
+    let rendered = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&optimized)?
+        .to_string();
+    let restored = ctx.sql(&rendered).await?;
+    assert_eq!(restored.schema().as_arrow(), optimized.schema().as_arrow());
+    datafusion::assert_batches_eq!(
+        [
+            "+----+---+---+",
+            "| id | v | k |",
+            "+----+---+---+",
+            "| 1  | 2 | 7 |",
+            "| 2  | 2 | 7 |",
+            "| 3  |   |   |",
+            "+----+---+---+",
+        ],
+        &restored.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_window_over_values() -> Result<()> {
+    let ctx = join_context().await?;
+    for request in ["o", "__qualify_subquery", "__qualify_subquery_1"] {
+        let sql = format!(
+            "SELECT {request}.column1 AS id, s.v FROM (VALUES (1),(2)) {request}(column1)
+             LEFT JOIN LATERAL (
+                 SELECT column1 AS v FROM (VALUES (1),(2))
+                 QUALIFY row_number() OVER (ORDER BY column1) <= {request}.column1
+             ) s ON TRUE ORDER BY id, s.v"
+        );
+        let mut frames =
+            join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?;
+        let plan = ctx.state().create_logical_plan(&sql).await?;
+        for input in [&plan, &ctx.state().optimize(&plan)?] {
+            let rendered = Unparser::new(&PostgreSqlDialect {})
+                .plan_to_sql(input)?
+                .to_string();
+            let restored = ctx.sql(&rendered).await?;
+            assert_eq!(
+                restored.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{rendered}"
+            );
+            frames.push(("PostgreSQL", restored));
+        }
+        for (_, frame) in frames {
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+---+",
+                    "| id | v |",
+                    "+----+---+",
+                    "| 1  | 1 |",
+                    "| 2  | 1 |",
+                    "| 2  | 2 |",
+                    "+----+---+",
+                ],
+                &frame.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_set_key_multiplicity() -> Result<()> {
+    for (operation, remaining) in [("EXCEPT", 0), ("INTERSECT", 1)] {
+        let sql = format!(
+            "SELECT o.id, count(s.p) AS n
+             FROM (VALUES (1,1), (2,1), (3,2), (4,3)) o(id,k)
+             LEFT JOIN LATERAL (
+                SELECT i.p FROM (VALUES (1, CAST('-0' AS DOUBLE)), (1, CAST('0' AS DOUBLE)),
+                                        (2, CAST('0' AS DOUBLE))) i(k,p)
+                WHERE i.k = o.k
+                {operation} ALL
+                SELECT j.p FROM (VALUES (CAST('0' AS DOUBLE))) j(p)
+             ) s ON TRUE GROUP BY o.id ORDER BY o.id"
+        );
+        assert_join_roundtrip(
+            &sql,
+            &[
+                "+----+---+",
+                "| id | n |",
+                "+----+---+",
+                "| 1  | 1 |",
+                "| 2  | 1 |",
+                &format!("| 3  | {remaining} |"),
+                "| 4  | 0 |",
+                "+----+---+",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_set_key_bits() -> Result<()> {
+    use arrow::array::{AsArray, Float32Array, Float64Array};
+    use arrow::datatypes::{Float32Type, Float64Type};
+    use datafusion_expr::{col, set_operation::normalize_set_key_udf};
+
+    let ctx = join_context().await?;
+    let nan = f64::from_bits(0xfff8_0000_0000_1234);
+    let values = [Some(-0.), Some(0.), Some(f64::INFINITY), Some(nan), None];
+    ctx.register_batch(
+        "keys",
+        RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Float32Array::from_iter(values.map(|x| x.map(|v| v as f32))))
+                    as _,
+            ),
+            ("b", Arc::new(Float64Array::from_iter(values)) as _),
+        ])?,
+    )?;
+    let normalize = normalize_set_key_udf();
+    let input = ctx.table("keys").await?.select(vec![
+        normalize.call(vec![col("b")]).alias("wide"),
+        normalize.call(vec![col("a")]).alias("narrow"),
+    ])?;
+    let sql = plan_to_sql(input.logical_plan())?.to_string();
+    let restored = ctx.sql(&sql).await?;
+    assert_eq!(input.schema().as_arrow(), restored.schema().as_arrow());
+    let result = restored.collect().await?;
+    let wide = result[0].column(0).as_primitive::<Float64Type>();
+    let narrow = result[0].column(1).as_primitive::<Float32Type>();
+    let expected = [Some(0.), Some(0.), Some(f64::INFINITY), Some(nan), None];
+    assert!(
+        wide.iter()
+            .map(|x| x.map(f64::to_bits))
+            .eq(expected.map(|x| x.map(f64::to_bits)))
+    );
+    assert!(
+        narrow
+            .iter()
+            .map(|x| x.map(f32::to_bits))
+            .eq(expected.map(|x| x.map(|v| (v as f32).to_bits())))
+    );
+    Ok(())
 }
 
 #[tokio::test]
