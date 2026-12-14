@@ -156,10 +156,34 @@ which readings compete, so the optimizer keeps the binding relation in
 that case. It also keeps the binding relation if moving the equality would
 add a column to a `USING` list.
 
-The direct search can use a Parquet table for either input in this example.
-If the optimizer needs a binding relation, it rejects the Parquet scan.
-See [ASOF execution](select.md#asof-join) for when the join starts reading
-the right table.
+Both the direct search and the rewrite with a binding relation can use
+file tables on either side. See [ASOF execution](select.md#asof-join) for
+when the join starts reading the right table.
+
+## Reading a file once for several outer rows
+
+Suppose `requests` contains upper limits `2, 4, 4`. The readings in a
+Parquet file have times `7, 9` and values `1, 3`, respectively.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.hi, (SELECT count(*) FROM readings i WHERE i.v < o.hi) AS n
+FROM requests o
+ORDER BY o.hi;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The two requests for `4` can share one count. DataFusion saves the request
+rows, computes results for the distinct limits `2` and `4`, then joins
+those results back to all three requests. The result is `(2, 1)`,
+`(4, 2)`, `(4, 2)`.
+
+Each table needs one scan. A scan can read multiple files and partitions.
+If there are no requests, the inner scan never starts. Planning can still
+read file metadata and report an error. Saving the outer rows consumes
+memory and can spill to disk.
 
 ## Reconstructing a lateral comparison
 
@@ -229,9 +253,9 @@ let rows = reader.execute_logical_plan(decoded).await?.collect().await?;
 ```
 
 Register any named tables in the receiving session. Its providers
-determine whether the optimizer can read a table in one bounded scan
-or replay it for a binding relation. A direct join optimized by the
-sender can run with top-down decorrelation disabled on the reader.
+determine whether the optimizer can read a table in one bounded scan.
+If the sender already produced a direct join, the reader can run it with
+top-down decorrelation disabled.
 
 ### Scanning the result of a table function
 
@@ -347,9 +371,15 @@ original values. Using the same key for sorting would let `v = 1` win.
 
 ## Supported plans and limits
 
-- The optimizer uses a bounded input when it needs to build a distinct binding
-  relation. Common eligible sources include `VALUES` and in-memory snapshots.
+- To collect all distinct bindings, DataFusion must know that the input
+  will finish. It can use `VALUES`, in-memory snapshots and ordinary
+  Parquet, Arrow IPC, CSV, JSON and Avro file listings. A file written in
+  Arrow's streaming format still has an end. A live feed may never finish.
   Some equality-correlated `EXISTS` queries can use a streaming semi join.
+- A custom provider can opt in with `supports_single_bounded_scan` if a
+  single scan produces a finite set of rows independent of the request.
+  This does not permit speculative reads or repeated scans in a recursive
+  step. DataFusion can read buffered results more than once.
 - In supported correlated grouping, an empty binding still contributes an empty
   grouping set. An ordered slice applies independently to each binding. See
   the examples in [correlated subqueries](subqueries.md#correlated-subqueries).

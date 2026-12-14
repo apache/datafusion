@@ -378,7 +378,7 @@ async fn partial_owner_demand_does_not_evaluate_a_volatile_producer() -> DFResul
 }
 
 #[tokio::test]
-async fn repeatable_materialized_csv_keeps_the_legacy_route() -> DFResult<()> {
+async fn materialized_csv_agrees_with_the_legacy_route() -> DFResult<()> {
     use arrow::datatypes::{Field, Schema};
     use datafusion::prelude::CsvReadOptions;
 

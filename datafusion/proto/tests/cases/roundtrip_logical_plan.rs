@@ -1610,6 +1610,36 @@ async fn create_csv_scan(ctx: &SessionContext) -> Result<LogicalPlan, DataFusion
     Ok(input)
 }
 
+#[tokio::test]
+async fn json_listing_preserves_the_scan_capability() -> Result<()> {
+    for infinite in [false, true] {
+        let ctx = SessionContext::new();
+        ctx.register_json(
+            "events",
+            "../core/tests/data/1.json",
+            JsonReadOptions::default().mark_infinite(infinite),
+        )
+        .await?;
+        let plan = ctx.table("events").await?.into_optimized_plan()?;
+        let check = |plan: &LogicalPlan| {
+            let LogicalPlan::TableScan(scan) = plan else {
+                panic!("expected a table scan, got {plan:?}");
+            };
+            assert_eq!(scan.source.supports_single_bounded_scan(), !infinite);
+        };
+        check(&plan);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        check(&logical_plan_from_bytes(&bytes, &ctx.task_ctx())?);
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            check(&logical_plan_from_json(&json, &ctx.task_ctx())?);
+        }
+    }
+    Ok(())
+}
+
 async fn create_json_scan(ctx: &SessionContext) -> Result<LogicalPlan, DataFusionError> {
     ctx.register_json(
         "t1",

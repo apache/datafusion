@@ -831,9 +831,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                             Arc::new(csv)
                         },
                         FileFormatType::Json(protobuf::NdJsonFormat {
-                            options
+                            options, infinite
                         }) => {
-                            let mut json = OtherNdJsonFormat::default();
+                            let mut json = OtherNdJsonFormat::default().with_infinite(*infinite);
                             if let Some(options) = options {
                                 json = json.with_options(options.try_into()?)
                             }
@@ -1816,6 +1816,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                             maybe_some_type =
                                 Some(FileFormatType::Json(protobuf::NdJsonFormat {
                                     options: Some(options.try_into()?),
+                                    infinite: json.is_infinite(),
                                 }))
                         }
 

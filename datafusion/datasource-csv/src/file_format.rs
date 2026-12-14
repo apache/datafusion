@@ -352,6 +352,10 @@ impl Debug for CsvSerializer {
 
 #[async_trait]
 impl FileFormat for CsvFormat {
+    fn supports_single_bounded_scan(&self) -> bool {
+        true
+    }
+
     fn get_ext(&self) -> String {
         CsvFormatFactory::new().get_ext()
     }

@@ -124,9 +124,9 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
-    /// Whether the planner can prepare one bounded scan before any rows
-    /// demand it. Preparation may fail. This does not authorize replay or
-    /// evaluation for distinct tuples of outer values.
+    /// Whether one bounded scan can serve all requests independently of
+    /// their values. Preparation may fail before the first request. A plan
+    /// can share the rows it reads, but cannot assume it can repeat the scan.
     ///
     /// # Public Only for Internal Use:
     ///

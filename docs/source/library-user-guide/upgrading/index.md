@@ -41,6 +41,15 @@ For `USING` and `NATURAL` joins, the unqualified key and `SELECT *` use
 the merged value. An unmatched row keeps the key from its preserved side,
 including the left key of an ASOF join. See [Join keys inside a subquery](../../user-guide/sql/top-down-decorrelation.md#join-keys-inside-a-subquery).
 
+### Unbounded JSON inputs
+
+Top-down decorrelation can share a single scan of a finite JSON file.
+For an input that might never end, set `JsonReadOptions::mark_infinite(true)`.
+The logical protobuf message `NdJsonFormat` now carries that flag in
+`infinite` (field 2). Update Rust struct literals to include the field.
+Older messages omit it and decode as finite. Regenerate plans for unbounded
+JSON inputs from the original source registration before enabling the rewrite.
+
 ### ASOF eligibility bounds
 
 `AsOfJoin` stores the eligibility tests for

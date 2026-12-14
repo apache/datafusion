@@ -96,6 +96,10 @@ pub struct AvroFormat;
 
 #[async_trait]
 impl FileFormat for AvroFormat {
+    fn supports_single_bounded_scan(&self) -> bool {
+        true
+    }
+
     fn get_ext(&self) -> String {
         AvroFormatFactory::new().get_ext()
     }

@@ -50,10 +50,7 @@ pub(super) fn rewrite(
         return sharing::inline_correlated_ctes(plan);
     }
     let plan = Arc::new(plan);
-    // A legacy name lookup can cross scopes even for an otherwise simple
-    // EXISTS. A bounded memory scan supplies the same finite input proof
-    // used by the aggregate, set and join paths.
-    let mut memory_scans = false;
+    let mut domain_scans = false;
     let mut admissible = true;
     let mut ordered_dependency = false;
     let mut shared_dependency = false;
@@ -91,7 +88,9 @@ pub(super) fn rewrite(
         let shared = sharing::has_shared_input(&dep.right.plan)?;
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
             && dep.usage.guarded_by_case();
-        memory_scans |= dep.nested_capture
+        // A finite scan makes a binding domain possible. Simple lateral
+        // filters can still use a direct join without building one.
+        domain_scans |= dep.nested_capture
             || aggregate
             || set
             || join
@@ -139,7 +138,11 @@ pub(super) fn rewrite(
         };
     }
     let aggregate_admission = BoundedAdmission {
-        memory_scans,
+        scans: if domain_scans {
+            ScanMode::Single
+        } else {
+            ScanMode::None
+        },
         defer_asof_inputs: lateral_asof,
         retained_output: true,
         fallible_operands: fully_demanded_lateral(&plan),
@@ -431,9 +434,36 @@ fn computed_mark_values_overlap_correlation(
     false
 }
 
+/// A single scan can fail on its first read. Only an in-memory snapshot
+/// can also be read speculatively or again on each recursive iteration.
+#[derive(Clone, Copy, Default)]
+enum ScanMode {
+    #[default]
+    None,
+    Snapshot,
+    Single,
+}
+
+impl ScanMode {
+    fn snapshot_only(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Snapshot | Self::Single => Self::Snapshot,
+        }
+    }
+
+    fn admits(self, scan: &datafusion_expr::TableScan) -> bool {
+        scan.filters.is_empty()
+            && !matches!(self, Self::None)
+            && (scan.source.is_bounded_memory_scan()
+                || matches!(self, Self::Single)
+                    && scan.source.supports_single_bounded_scan())
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct BoundedAdmission {
-    memory_scans: bool,
+    scans: ScanMode,
     defer_asof_inputs: bool,
     retained_output: bool,
     fallible_operands: bool,
@@ -463,6 +493,7 @@ impl BoundedAdmission {
     fn speculative(self) -> Self {
         Self {
             speculative: true,
+            scans: self.scans.snapshot_only(),
             defer_asof_inputs: false,
             ..self.total()
         }
@@ -531,6 +562,7 @@ fn finite(
                 false,
                 BoundedAdmission {
                     defer_asof_inputs: false,
+                    scans: aggregate_admission.scans.snapshot_only(),
                     recursive_step: aggregate_admission.fallible_operands,
                     ..aggregate_admission.total()
                 },
@@ -542,10 +574,7 @@ fn finite(
         LogicalPlan::Extension(extension)
             if sets::operation(extension).is_some_and(sets::total_set_comparisons) => {}
         LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
-        LogicalPlan::TableScan(scan)
-            if aggregate_admission.memory_scans
-                && scan.filters.is_empty()
-                && scan.source.is_bounded_memory_scan() => {}
+        LogicalPlan::TableScan(scan) if aggregate_admission.scans.admits(scan) => {}
         LogicalPlan::Projection(projection) => {
             let schema = projection.input.schema();
             let retained_output = outside && aggregate_admission.retained_output;
@@ -947,6 +976,39 @@ struct Domain {
     scan: RewrittenSubtree,
 }
 
+impl Domain {
+    fn join_input(&self, input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+        // A cross join can start either child first. The unfiltered semi
+        // join asks for one binding before opening a fallible scan. Both
+        // uses of the domain read the same materialized rows.
+        let needs_request = input.exists(|node| {
+            Ok(matches!(node, LogicalPlan::TableScan(scan)
+                if scan.source.supports_single_bounded_scan()
+                    && !scan.source.is_bounded_memory_scan()))
+        })?;
+        let input = if needs_request {
+            let request = LogicalPlan::Limit(datafusion_expr::Limit {
+                skip: None,
+                fetch: Some(Box::new(lit(1i64))),
+                input: Arc::clone(&self.scan.plan),
+            });
+            Arc::new(LogicalPlan::Join(Join::try_new(
+                Arc::new(request),
+                input,
+                vec![],
+                None,
+                JoinType::RightSemi,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?))
+        } else {
+            input
+        };
+        cross_join(input, Arc::clone(&self.scan.plan))
+    }
+}
+
 struct Frontier<'a> {
     index: &'a BindingIndex,
     time_zone: Option<&'a str>,
@@ -1106,7 +1168,7 @@ impl<'a> Frontier<'a> {
         match (active, domain) {
             (None, Some(domain)) => {
                 let representatives = append_bindings(&result, &domain.scan);
-                let joined = cross_join(result.plan, Arc::clone(&domain.scan.plan))?;
+                let joined = domain.join_input(result.plan)?;
                 checked(plan, joined, representatives)
             }
             _ => Ok(result),

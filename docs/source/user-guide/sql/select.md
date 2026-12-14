@@ -614,7 +614,7 @@ would use. The direct search excludes such casts, division and
 `abs` on signed integers.
 
 You can replace either or both `VALUES` inputs above with in-memory tables
-or Parquet tables. The direct search can read each table once, including
+or file tables. The direct search can read each table once, including
 through aliases, safe projections and safe filters. A scan may read
 multiple files and partitions. Other providers must guarantee a bounded
 scan whose rows are independent of the current request.
@@ -628,10 +628,10 @@ right input.
 
 Bounds on different readings or a right-side `LIMIT` can require the
 [correlated subquery](subqueries.md#correlated-subqueries) rewrite to
-evaluate the right input for distinct tuples of captured values. That
-rewrite can use `VALUES` and in-memory snapshots. The planner rejects
-Parquet inputs that would require this rewrite, or a correlated filter
-containing a volatile expression such as `random()`.
+evaluate the right input for distinct tuples of captured values. This
+rewrite can [share a single file scan](top-down-decorrelation.md#reading-a-file-once-for-several-outer-rows)
+across requests. The planner rejects a correlated filter containing a
+volatile expression such as `random()`.
 
 ### RIGHT OUTER JOIN
 

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
-use datafusion_expr::{AsOfBoundShape, AsOfMatch, TableScan, when};
+use datafusion_expr::{AsOfBoundShape, AsOfMatch, when};
 use indexmap::IndexSet;
 
 pub(super) enum AsOfInput {
@@ -22,7 +22,7 @@ struct DirectInput {
 struct FlatInput<'a> {
     source: &'a Arc<LogicalPlan>,
     path: Vec<Layer<'a>>,
-    deferred: Option<DeferredInput<'a>>,
+    requires_direct: bool,
 }
 
 enum Layer<'a> {
@@ -35,11 +35,6 @@ enum Predicate<'a> {
     Guard(&'a Expr),
     Comparison(&'a Expr, Operator, &'a Expr),
     DomainOnly,
-}
-
-enum DeferredInput<'a> {
-    Scan(&'a TableScan),
-    Direct,
 }
 
 struct Comparison {
@@ -149,7 +144,7 @@ fn flat_input(
 ) -> Result<Option<FlatInput<'_>>> {
     let mut path = vec![];
     let mut requires_direct = false;
-    let deferred = loop {
+    loop {
         match plan.as_ref() {
             LogicalPlan::SubqueryAlias(alias) => {
                 path.push(Layer::Project(plan));
@@ -181,34 +176,26 @@ fn flat_input(
                 path.push(Layer::Filter(predicates));
                 plan = &filter.input;
             }
-            LogicalPlan::TableScan(scan)
-                if scan.filters.is_empty()
-                    && scan.source.cte_work_table_name().is_none() =>
-            {
-                if !scan.source.is_bounded_memory_scan() {
-                    break Some(DeferredInput::Scan(scan));
-                }
-                break requires_direct.then_some(DeferredInput::Direct);
-            }
+            LogicalPlan::TableScan(scan) if ScanMode::Single.admits(scan) => break,
             LogicalPlan::Values(_)
                 if finite(plan, false, false, BoundedAdmission::default())? =>
             {
-                break requires_direct.then_some(DeferredInput::Direct);
+                break;
             }
             // Neither a keyed domain nor a direct search may move filters
             // across row selection such as LIMIT or window ranking.
             _ => return Ok(None),
         }
-    };
+    }
     Ok(Some(FlatInput {
         source: plan,
         path,
-        deferred,
+        requires_direct,
     }))
 }
 
 pub(super) fn can_defer_input(plan: &Arc<LogicalPlan>, side: JoinSide) -> Result<bool> {
-    Ok(flat_input(plan, side)?.is_some_and(|input| input.deferred.is_some()))
+    Ok(flat_input(plan, side)?.is_some_and(|input| input.requires_direct))
 }
 
 impl Frontier<'_> {
@@ -234,21 +221,11 @@ impl Frontier<'_> {
                 AsOfInput::KeyedDomain
             };
         }
-        for operand in [right, flat_input(&join.left, JoinSide::Left)?]
-            .into_iter()
-            .flatten()
+        if (right.is_some_and(|input| input.requires_direct)
+            || can_defer_input(&join.left, JoinSide::Left)?)
+            && (!matches!(input, AsOfInput::Direct(_)) || dependency.parent.is_some())
         {
-            let Some(requirement) = operand.deferred else {
-                continue;
-            };
-            if !matches!(input, AsOfInput::Direct(_)) || dependency.parent.is_some() {
-                return unsupported_lateral_asof();
-            }
-            if let DeferredInput::Scan(scan) = requirement
-                && !scan.source.supports_single_bounded_scan()
-            {
-                return unsupported_lateral_asof();
-            }
+            return unsupported_lateral_asof();
         }
         Ok(input)
     }

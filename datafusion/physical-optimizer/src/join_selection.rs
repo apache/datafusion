@@ -347,9 +347,23 @@ fn statistical_join_selection_subrule(
     } else if let Some(nl_join) = plan.downcast_ref::<NestedLoopJoinExec>() {
         let left = nl_join.left();
         let right = nl_join.right();
-        if nl_join.join_type().supports_swap()
-            && should_swap_join_order(left, right, context)?
-        {
+        // Build a one-row existence check first, even when the retained
+        // side has no statistics. An empty build skips the entire probe.
+        // A SQL round trip can put the check on either side of the join.
+        let swap = match nl_join.join_type() {
+            JoinType::RightSemi
+                if nl_join.filter().is_none() && left.fetch() == Some(1) =>
+            {
+                false
+            }
+            JoinType::LeftSemi
+                if nl_join.filter().is_none() && right.fetch() == Some(1) =>
+            {
+                context.config_options().optimizer.join_reordering
+            }
+            kind => kind.supports_swap() && should_swap_join_order(left, right, context)?,
+        };
+        if swap {
             nl_join.swap_inputs().map(Some)?
         } else {
             None

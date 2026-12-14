@@ -214,7 +214,11 @@ impl Frontier<'_> {
                 false,
                 false,
                 BoundedAdmission {
-                    memory_scans: max_group_input_rows.is_some(),
+                    scans: if max_group_input_rows.is_some() {
+                        ScanMode::Snapshot
+                    } else {
+                        ScanMode::None
+                    },
                     ..BoundedAdmission::default()
                 },
             )?

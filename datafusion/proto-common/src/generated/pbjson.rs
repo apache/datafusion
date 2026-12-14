@@ -5725,9 +5725,15 @@ impl serde::Serialize for NdJsonFormat {
         if self.options.is_some() {
             len += 1;
         }
+        if self.infinite {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion_common.NdJsonFormat", len)?;
         if let Some(v) = self.options.as_ref() {
             struct_ser.serialize_field("options", v)?;
+        }
+        if self.infinite {
+            struct_ser.serialize_field("infinite", &self.infinite)?;
         }
         struct_ser.end()
     }
@@ -5740,11 +5746,13 @@ impl<'de> serde::Deserialize<'de> for NdJsonFormat {
     {
         const FIELDS: &[&str] = &[
             "options",
+            "infinite",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Options,
+            Infinite,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -5767,6 +5775,7 @@ impl<'de> serde::Deserialize<'de> for NdJsonFormat {
                     {
                         match value {
                             "options" => Ok(GeneratedField::Options),
+                            "infinite" => Ok(GeneratedField::Infinite),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -5787,6 +5796,7 @@ impl<'de> serde::Deserialize<'de> for NdJsonFormat {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut options__ = None;
+                let mut infinite__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Options => {
@@ -5795,10 +5805,17 @@ impl<'de> serde::Deserialize<'de> for NdJsonFormat {
                             }
                             options__ = map_.next_value()?;
                         }
+                        GeneratedField::Infinite => {
+                            if infinite__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("infinite"));
+                            }
+                            infinite__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(NdJsonFormat {
                     options: options__,
+                    infinite: infinite__.unwrap_or_default(),
                 })
             }
         }

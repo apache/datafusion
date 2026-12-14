@@ -480,6 +480,29 @@ async fn raw_lateral_asof_uses_reader_provider() -> Result<()> {
         &frame.collect().await?
     );
 
+    // The ordered limit needs distinct bindings, even for file scans.
+    let limited = writer
+        .sql(
+            "SELECT r.ts FROM (VALUES (10,2), (10,4), (10,4)) l(ts,hi)
+         ASOF JOIN LATERAL (
+             SELECT i.ts FROM obs i WHERE i.v < l.hi ORDER BY i.ts LIMIT 1
+         ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let encoded = to_substrait_plan(&limited, &writer.state())?;
+    let decoded = from_substrait_plan(&reader.state(), &encoded).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+", "| ts |", "+----+", "| 7  |", "| 7  |", "| 7  |", "+----+"
+        ],
+        &reader
+            .execute_logical_plan(decoded)
+            .await?
+            .collect()
+            .await?
+    );
+
     let unknown = sender().await?;
     let schema = reader.table_provider("obs").await?.schema();
     unknown.register_table("obs", Arc::new(EmptyTable::new(schema)))?;

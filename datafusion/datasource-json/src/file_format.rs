@@ -138,9 +138,35 @@ impl Debug for JsonFormatFactory {
 #[derive(Debug, Default)]
 pub struct JsonFormat {
     options: JsonOptions,
+    infinite: bool,
 }
 
 impl JsonFormat {
+    /// Preserve an explicit unbounded source when constructing a listing.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_infinite(mut self, infinite: bool) -> Self {
+        self.infinite = infinite;
+        self
+    }
+
+    /// Whether the caller marked this source as potentially unbounded.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_infinite(&self) -> bool {
+        self.infinite
+    }
+
     /// Set JSON options
     pub fn with_options(mut self, options: JsonOptions) -> Self {
         self.options = options;
@@ -223,6 +249,10 @@ fn infer_schema_from_json_array<R: Read>(
 
 #[async_trait]
 impl FileFormat for JsonFormat {
+    fn supports_single_bounded_scan(&self) -> bool {
+        !self.infinite
+    }
+
     fn get_ext(&self) -> String {
         JsonFormatFactory::new().get_ext()
     }

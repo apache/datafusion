@@ -706,6 +706,148 @@ async fn guarded_aggregate_ignores_unrequested_fallible_groups() -> DFResult<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn file_scans_supply_distinct_bindings_and_per_binding_limits() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let dir = tempfile::tempdir()?;
+    for format in [
+        "arrow",
+        "csv",
+        "json",
+        #[cfg(feature = "parquet")]
+        "parquet",
+    ] {
+        let ctx = enabled()?;
+        let path = dir.path().join(format!("readings.{format}"));
+        ctx.sql(&format!(
+            "COPY (SELECT * FROM (VALUES (7,1),(9,3),(10,3),(11,4)) i(ts,v))
+             TO '{}' STORED AS {format}",
+            path.display()
+        ))
+        .await?
+        .collect()
+        .await?;
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE readings STORED AS {format} LOCATION '{}'",
+            path.display()
+        ))
+        .await?;
+        let frame = ctx
+            .sql(
+                "SELECT l.ts, r.ts AS chosen FROM readings l
+             ASOF JOIN LATERAL (
+                 SELECT i.ts FROM readings i WHERE i.v < l.v
+                 ORDER BY i.ts DESC LIMIT 1
+             ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.ts",
+            )
+            .await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        let mut scans = 0;
+        let mut shared = false;
+        plan.apply(|node| {
+            scans += usize::from(matches!(node, LogicalPlan::TableScan(_)));
+            shared |= matches!(node, LogicalPlan::MaterializedCte(_));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(shared && scans == 2, "{format}: {}", plan.display_indent());
+        let expected = [
+            "+----+--------+",
+            "| ts | chosen |",
+            "+----+--------+",
+            "| 7  |        |",
+            "| 9  | 7      |",
+            "| 10 | 7      |",
+            "| 11 | 10     |",
+            "+----+--------+",
+        ];
+        datafusion::assert_batches_eq!(expected, &frame.collect().await?);
+        let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+        ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+            .await?;
+        datafusion::assert_batches_eq!(expected, &ctx.sql(&sql).await?.collect().await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finite_arrow_stream_file_supplies_a_grouping_set() -> DFResult<()> {
+    let ctx = enabled()?;
+    ctx.register_arrow(
+        "input",
+        "../datasource-arrow/tests/data/example_stream.arrow",
+        Default::default(),
+    )
+    .await?;
+    let batches = ctx
+        .sql(
+            "SELECT o.k FROM (VALUES (-1), (1), (1)) o(k)
+         WHERE EXISTS (SELECT 1 FROM input i WHERE i.f0 = o.k GROUP BY ROLLUP(i.f0))
+         ORDER BY o.k",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(first_column(&batches)?, [-1, 1, 1]);
+    Ok(())
+}
+
+#[cfg(feature = "avro")]
+#[tokio::test]
+async fn avro_reads_one_group_per_requested_key() -> DFResult<()> {
+    let ctx = enabled()?;
+    let testdata = datafusion::test_util::arrow_test_data();
+    ctx.register_avro(
+        "input",
+        format!("{testdata}/avro/alltypes_plain.avro"),
+        Default::default(),
+    )
+    .await?;
+    let frame = ctx
+        .sql(
+            "SELECT (SELECT count(*) FROM input i WHERE i.id < o.k) AS n
+         FROM (VALUES (0), (3), (3), (9)) o(k) ORDER BY n",
+        )
+        .await?;
+    assert_eq!(first_column(&frame.collect().await?)?, [0, 3, 3, 8]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_domain_skips_the_failing_file_read() -> DFResult<()> {
+    use datafusion::prelude::CsvReadOptions;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad.csv");
+    std::fs::write(&path, "v\nbad_integer\n")?;
+    let mut config = SessionConfig::new().with_collect_statistics(false);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    config
+        .options_mut()
+        .set("datafusion.sql_parser.dialect", "PostgreSQL")?;
+    let ctx = SessionContext::new_with_config(config);
+    let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+    ctx.register_csv(
+        "readings",
+        path.to_str().unwrap(),
+        CsvReadOptions::new().schema(&schema).has_header(true),
+    )
+    .await?;
+    ctx.sql("CREATE TABLE requests AS VALUES (1), (2)").await?;
+    let sql =
+        "SELECT (SELECT count(*) FROM readings i WHERE i.v < o.column1) FROM requests o";
+    let idle = ctx.sql(&format!("{sql} WHERE o.column1 > 10")).await?;
+    let plan = idle.clone().into_optimized_plan()?;
+    let reconstructed = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+    for query in [idle, ctx.sql(&reconstructed).await?] {
+        let rows = query.collect().await?;
+        assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+    }
+    let error = ctx.sql(sql).await?.collect().await.unwrap_err();
+    assert!(error.to_string().contains("bad_integer"), "{error}");
+    Ok(())
+}
+
 #[cfg(feature = "parquet")]
 #[tokio::test]
 async fn lateral_asof_reads_parquet_on_either_side() -> DFResult<()> {
@@ -1013,6 +1155,55 @@ fn register_observations(
 }
 
 #[tokio::test]
+async fn binding_domain_reads_the_provider_only_when_needed() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let mut config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(1);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    config
+        .options_mut()
+        .set("datafusion.sql_parser.dialect", "PostgreSQL")?;
+    let ctx = SessionContext::new_with_config(config);
+    let calls = register_observations(&ctx)?;
+    let ids = RecordBatch::try_from_iter([(
+        "k",
+        Arc::new(Int64Array::from(vec![Some(2), Some(2), None, Some(4)])) as _,
+    )])?;
+    ctx.register_batch("requests", ids.clone())?;
+    ctx.register_batch("idle", RecordBatch::new_empty(ids.schema()))?;
+    for table in ["idle", "requests"] {
+        let frame = ctx
+            .sql(&format!(
+                "SELECT (SELECT count(*) FROM obs i WHERE i.v < o.k) AS n
+             FROM {table} o ORDER BY n"
+            ))
+            .await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert!(
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+            "{}",
+            plan.display_indent()
+        );
+        let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+        for query in [frame, ctx.sql(&sql).await?] {
+            let batches = query.collect().await?;
+            let actual = first_column(&batches)?;
+            if table == "idle" {
+                assert!(actual.is_empty());
+                assert_eq!(*calls.lock().unwrap(), ["scan"]);
+            } else {
+                assert_eq!(actual, [0, 1, 1, 2]);
+                assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+            }
+            calls.lock().unwrap().clear();
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
     let mut config = SessionConfig::new().with_target_partitions(4);
     config.options_mut().set(DECORRELATION_OPTION, "true")?;
@@ -1103,7 +1294,8 @@ async fn resolved_function_asof_scan() -> DFResult<()> {
         MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
     for rejected in [
         sql.replace("obs(", "unknown("),
-        sql.replace("l.hi)", "l.hi LIMIT 1)"),
+        sql.replace("obs(", "unknown(")
+            .replace("l.hi)", "l.hi LIMIT 1)"),
     ] {
         let err = ctx.sql(&rejected).await?.collect().await.unwrap_err();
         assert!(
@@ -1128,11 +1320,21 @@ async fn resolved_function_asof_scan() -> DFResult<()> {
         *calls.lock().unwrap(),
         ["resolve", "scan", "execute", "read"]
     );
+    calls.lock().unwrap().clear();
+    let limited = sql.replace("l.hi)", "l.hi ORDER BY i.ts LIMIT 1)");
+    assert_eq!(
+        first_column(&ctx.sql(&limited).await?.collect().await?)?,
+        [7, 7]
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["resolve", "scan", "execute", "read"]
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<()> {
+async fn lateral_asof_checks_each_provider_in_a_union() -> DFResult<()> {
     use datafusion::common::tree_node::{Transformed, TransformedResult};
     use datafusion::logical_expr::{AsOfMatch, LogicalPlan, Operator, col};
 
@@ -1151,11 +1353,35 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
     let left_only = "SELECT r.ts FROM obs l
         ASOF JOIN LATERAL (SELECT i.ts FROM (VALUES (7,1)) i(ts,v) WHERE i.v < l.v LIMIT 1) r
         MATCH_CONDITION (l.ts >= r.ts)";
-    for rejected in [
-        inherited,
-        using,
-        left_only,
-        "SELECT ts FROM obs",
+    let inequality = "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
+            ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v <> l.v) r
+            MATCH_CONDITION (l.ts >= r.ts)";
+    let supported = [
+        (inherited, vec![Some(7)]),
+        (using, vec![None]),
+        (left_only, vec![None, Some(7)]),
+        ("SELECT ts FROM obs", vec![Some(7), Some(9)]),
+        (inequality, vec![Some(9)]),
+    ];
+    for (sql, expected) in &supported {
+        let rows = ctx.sql(sql).await?.collect().await?;
+        let mut actual = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(&actual, expected, "{sql}");
+        assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+        calls.lock().unwrap().clear();
+    }
+    let rejected = [
         "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
             ASOF JOIN LATERAL (
                 SELECT s.ts FROM (
@@ -1166,10 +1392,12 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
             ASOF JOIN LATERAL (
                 SELECT i.ts FROM unknown i WHERE i.v * 2 > 0 AND l.v - 1 > 0
             ) r MATCH_CONDITION (l.ts >= r.ts)",
-        "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
-            ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v <> l.v) r
-            MATCH_CONDITION (l.ts >= r.ts)",
-    ] {
+    ];
+    for rejected in supported
+        .into_iter()
+        .map(|(sql, _)| sql.replace("FROM obs", "FROM unknown"))
+        .chain(rejected.map(str::to_owned))
+    {
         for sql in [
             format!("{direct} UNION ALL {rejected}"),
             format!("{rejected} UNION ALL {direct}"),

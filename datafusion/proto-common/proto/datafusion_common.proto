@@ -40,6 +40,8 @@ message AvroFormat {}
 
 message NdJsonFormat {
   JsonOptions options = 1;
+  // An explicitly unbounded source cannot supply a finite binding domain.
+  bool infinite = 2;
 }
 
 message ArrowFormat {}
