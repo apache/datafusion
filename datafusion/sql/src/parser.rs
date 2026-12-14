@@ -270,15 +270,13 @@ impl fmt::Display for CreateExternalTable {
         }
         write!(f, "{} ", self.name)?;
         write!(f, "STORED AS {} ", self.file_type)?;
-        if !self.order_exprs.is_empty() {
+        for order in &self.order_exprs {
             write!(f, "WITH ORDER (")?;
-            let mut first = true;
-            for expr in self.order_exprs.iter().flatten() {
-                if !first {
+            for (idx, expr) in order.iter().enumerate() {
+                if idx > 0 {
                     write!(f, ", ")?;
                 }
                 write!(f, "{expr}")?;
-                first = false;
             }
             write!(f, ") ")?;
         }

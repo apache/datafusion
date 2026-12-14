@@ -10,14 +10,17 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, record_batch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use datafusion_common::pruning::{PrunableStatistics, PruningStatistics};
+use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::Precision;
-use datafusion_common::{Column, ScalarValue, Statistics};
+use datafusion_common::{ScalarValue, Statistics};
 use datafusion_expr::{Expr, col, lit};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::planner::logical2physical;
 use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
-use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::{
+    MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder, PruningStatistics,
+    StatisticsResolver,
+};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
@@ -37,7 +40,9 @@ use crate::RowGroupAccessPlanFilter;
 use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
 use crate::push_decoder::RowGroupPruner;
 use crate::row_group_filter::RowGroupPruningStatistics;
-use crate::{PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics};
+use crate::statistics_expr::ParquetStatisticsResolver;
+use crate::test_util::bind_to_file;
+use crate::{PagePruningAccessPlanFilterBuilder, ParquetAccessPlan, ParquetFileMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatisticsOrder {
@@ -234,9 +239,12 @@ impl TestFile {
             self.metadata.num_row_groups(),
         ));
         filter.prune_by_statistics_with_metadata(
-            &self.schema,
             &self.metadata,
-            predicate,
+            &bind_to_file(
+                predicate,
+                &self.schema,
+                self.metadata.file_metadata().schema_descr(),
+            ),
             &metrics(),
         );
         filter.build()
@@ -247,14 +255,18 @@ impl TestFile {
         physical: &Arc<dyn PhysicalExpr>,
         plan: ParquetAccessPlan,
     ) -> ParquetAccessPlan {
-        PagePruningAccessPlanFilter::new(physical, Arc::clone(&self.schema))
-            .prune_plan_with_page_index(
-                plan,
-                &self.schema,
-                self.metadata.file_metadata().schema_descr(),
-                &self.metadata,
-                &metrics(),
-            )
+        PagePruningAccessPlanFilterBuilder::new(
+            physical,
+            &self.schema,
+            &self.metadata.file_metadata().schema_descr_ptr(),
+        )
+        .build()
+        .prune_plan_with_page_index(
+            plan,
+            self.metadata.file_metadata().schema_descr(),
+            &self.metadata,
+            &metrics(),
+        )
     }
 
     fn matching_rows(
@@ -390,20 +402,19 @@ fn large_string_in_list_preserves_rows_with_untrusted_page_order() {
                 .contains("IN_SET_INTERSECTS")
         );
 
-        // Exercise the opener's configured-cap path, not the page filter's
-        // compatibility constructor that retains the default limit of 20.
-        let page_filter = crate::opener::build_page_pruning_predicate(
+        let page_filter = PagePruningAccessPlanFilterBuilder::new(
             &physical,
             &file.schema,
-            max_in_list_size,
-        );
+            &file.metadata.file_metadata().schema_descr_ptr(),
+        )
+        .with_max_in_list_size(max_in_list_size)
+        .build();
         assert_eq!(page_filter.filter_number(), 1);
         let all = ParquetAccessPlan::new_all(file.metadata.num_row_groups());
         assert_eq!(file.matching_rows(&physical, all.clone()), 1);
         let file_metrics = metrics();
         let pages = page_filter.prune_plan_with_page_index(
             all,
-            &file.schema,
             file.metadata.file_metadata().schema_descr(),
             &file.metadata,
             &file_metrics,
@@ -494,10 +505,13 @@ fn byte_array_order_modern_bounds_and_null_only_groups_remain_usable() {
     // cannot assume that even modern-looking byte-array bounds are unsigned.
     let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(3));
     filter.prune_by_statistics(
-        &file.schema,
         file.metadata.file_metadata().schema_descr(),
         file.metadata.row_groups(),
-        &predicate,
+        &bind_to_file(
+            &predicate,
+            &file.schema,
+            file.metadata.file_metadata().schema_descr(),
+        ),
         &metrics(),
     );
     assert_eq!(filter.build().row_group_indexes(), vec![0, 2]);
@@ -507,7 +521,6 @@ fn byte_array_order_modern_bounds_and_null_only_groups_remain_usable() {
 fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
     let file = TestFile::new(StatisticsOrder::Deprecated);
     let metadata = file.metadata.file_metadata();
-    let column = Column::from_name("s");
     for data_type in [
         DataType::Utf8,
         DataType::LargeUtf8,
@@ -523,7 +536,14 @@ fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
             column_orders: metadata.column_orders().map(Vec::as_slice),
             row_group_metadatas: file.metadata.row_groups().iter().collect(),
             arrow_schema: &schema,
+            missing_null_counts_as_zero: false,
         };
+        let column = ParquetStatisticsResolver::new(&schema, metadata.schema_descr())
+            .resolve(
+                &(Arc::new(datafusion_physical_expr::expressions::Column::new("s", 0))
+                    as _),
+            )
+            .unwrap();
         for values in [stats.min_values(&column), stats.max_values(&column)] {
             let values = values.unwrap();
             assert!(values.is_null(0));
@@ -654,21 +674,27 @@ fn fixed_byte_array_and_uuid_orders_guard_bounds_but_not_null_counts() {
                 let mut row_groups =
                     RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
                 row_groups.prune_by_statistics_with_metadata(
-                    &schema,
                     &metadata,
-                    &predicate,
+                    &bind_to_file(
+                        &predicate,
+                        &schema,
+                        metadata.file_metadata().schema_descr(),
+                    ),
                     &metrics(),
                 );
                 assert_eq!(row_groups.build().should_scan(0), !trusted || deprecated);
-                let pages =
-                    PagePruningAccessPlanFilter::new(&physical, Arc::clone(&schema))
-                        .prune_plan_with_page_index(
-                            ParquetAccessPlan::new_all(1),
-                            &schema,
-                            metadata.file_metadata().schema_descr(),
-                            &metadata,
-                            &metrics(),
-                        );
+                let pages = PagePruningAccessPlanFilterBuilder::new(
+                    &physical,
+                    &schema,
+                    &metadata.file_metadata().schema_descr_ptr(),
+                )
+                .build()
+                .prune_plan_with_page_index(
+                    ParquetAccessPlan::new_all(1),
+                    metadata.file_metadata().schema_descr(),
+                    &metadata,
+                    &metrics(),
+                );
                 // Modern page indexes are independent of legacy row-group
                 // bounds, but still need a recognized footer order.
                 assert_eq!(pages.should_scan(0), !trusted);
@@ -728,9 +754,8 @@ fn signed_decimal_byte_array_statistics_remain_usable() {
             .unwrap();
         let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
         row_groups.prune_by_statistics_with_metadata(
-            &schema,
             &metadata,
-            &predicate,
+            &bind_to_file(&predicate, &schema, metadata.file_metadata().schema_descr()),
             &metrics(),
         );
         assert!(!row_groups.build().should_scan(0));
@@ -810,19 +835,22 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         .unwrap();
     let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1));
     row_groups.prune_by_statistics_with_metadata(
-        &schema,
         &metadata,
-        &predicate,
+        &bind_to_file(&predicate, &schema, metadata.file_metadata().schema_descr()),
         &metrics(),
     );
     assert!(row_groups.build().should_scan(0));
-    let pages = PagePruningAccessPlanFilter::new(&physical, Arc::clone(&schema))
-        .prune_plan_with_page_index(
-            ParquetAccessPlan::new_all(1),
-            &schema,
-            metadata.file_metadata().schema_descr(),
-            &metadata,
-            &metrics(),
-        );
+    let pages = PagePruningAccessPlanFilterBuilder::new(
+        &physical,
+        &schema,
+        &metadata.file_metadata().schema_descr_ptr(),
+    )
+    .build()
+    .prune_plan_with_page_index(
+        ParquetAccessPlan::new_all(1),
+        metadata.file_metadata().schema_descr(),
+        &metadata,
+        &metrics(),
+    );
     assert!(pages.should_scan(0));
 }

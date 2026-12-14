@@ -25,54 +25,202 @@ benchmarks that compare performance with other engines. For example:
 
 # Running the benchmarks
 
+The easiest way to run benchmarks is the [bench.sh](bench.sh) script. It
+creates or downloads the data, runs the benchmarks and compares results
+between branches.
+
+Most benchmarks are SQL suites in [sql_benchmarks](sql_benchmarks), which
+`bench.sh` runs with the `benchmark_runner` binary. See
+[sql_benchmarks/README.md](sql_benchmarks/README.md) for how the runner works
+and how to write a suite.
+
+`cancellation` is a Criterion benchmark. `ITERATIONS`, `MAX_TIME`,
+`BENCH_SUBGROUP` and the lockstep variables have no effect on it.
+
 ## `bench.sh`
 
-The easiest way to run benchmarks is the [bench.sh](bench.sh)
-script. Usage instructions can be found with:
+To see the usage and the list of benchmarks:
 
 ```shell
-# show usage
 cd ./benchmarks/
 ./bench.sh
 ```
 
 ## Generating data
 
-You can create / download the data for these benchmarks using the [bench.sh](bench.sh) script:
-
-Create / download all datasets
+Create or download all datasets:
 
 ```shell
 ./bench.sh data
 ```
 
-Create / download a specific dataset (TPCH)
+Create or download a specific dataset (TPC-H with SF=1):
 
 ```shell
 ./bench.sh data tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh data tpch10
 ```
 
-Data is placed in the `data` subdirectory.
+Data is placed in the `data` subdirectory. Set `DATA_DIR` to put it somewhere
+else.
 
 ## Running benchmarks
 
-Run benchmark for TPC-H dataset
+Run the TPC-H benchmark (SF=1):
 
 ```shell
 ./bench.sh run tpch
-```
 
-or for TPC-H dataset scale 10
-
-```shell
+# or with a custom scale, e.g. SF=10
 ./bench.sh run tpch10
 ```
 
-To run for specific query, for example Q21
+To run a specific query, for example Q21:
 
 ```shell
 ./bench.sh run tpch10 21
 ```
+
+Results are written to `benchmarks/results/<RESULTS_NAME>/<benchmark>.json`,
+where `RESULTS_NAME` defaults to the current git branch.
+
+`bench.sh` prints each `benchmark_runner` command before running it. Add
+`--dry-run` to that command to see what it will do without running any queries.
+
+## Environment variables
+
+`bench.sh` reads environment variables such as `ITERATIONS`, `MAX_TIME`,
+`BENCH_SUBGROUP`, `DATA_DIR` and `RESULTS_NAME`. Run `./bench.sh` without
+arguments, or see the `usage` function in [bench.sh](bench.sh), for the full
+list.
+
+```shell
+ITERATIONS=10 ./bench.sh run tpch
+MAX_TIME=30 ./bench.sh run tpch 21
+```
+
+## Benchmark with modified configurations
+
+### Configure with environment variables
+
+You can set any [DataFusion option](https://datafusion.apache.org/user-guide/configs.html)
+with its `DATAFUSION_*` environment variable. For example, to run TPC-H with
+DataFusion configured to _not_ repartition join keys:
+
+```shell
+DATAFUSION_OPTIMIZER_REPARTITION_JOINS=false ./bench.sh run tpch
+```
+
+Or to run TPC-H with joins other than hash join:
+
+```shell
+DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN=false ./bench.sh run tpch
+```
+
+You might want to set `RESULTS_NAME` to avoid overwriting previous results.
+DataFusion logs the configuration it picked up from the environment at `info`
+level, so run with `RUST_LOG=info` to verify that your setting was applied.
+
+### Different features
+
+To use the `mimalloc` or `snmalloc` allocator, pass the feature in
+`CARGO_COMMAND`:
+
+```shell
+CARGO_COMMAND="cargo run --release --features mimalloc" ./bench.sh run tpch
+```
+
+## Comparing performance of main and a branch
+
+Run the same benchmark on both branches, then compare the results:
+
+```shell
+git checkout main
+
+# Create the data
+./benchmarks/bench.sh data tpch
+
+# Gather baseline data for the tpch benchmark
+./benchmarks/bench.sh run tpch
+
+# Switch to the branch named mybranch and gather data
+git checkout mybranch
+./benchmarks/bench.sh run tpch
+
+# Compare results in the two branches
+./benchmarks/bench.sh compare main mybranch
+./benchmarks/bench.sh compare_detail main mybranch
+```
+
+`compare` prints one table per benchmark, like the one below.
+`compare_detail` also shows the minimum, average (± stddev) and maximum time
+of each query.
+
+```text
+Comparing main and mybranch
+--------------------
+Benchmark tpch_sf1.json
+--------------------
+┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Query        ┃         main ┃     mybranch ┃        Change ┃
+┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ QQuery 1     │    2520.52ms │    2795.09ms │  1.11x slower │
+│ QQuery 2     │     222.37ms │     216.01ms │     no change │
+│ QQuery 3     │     248.41ms │     239.07ms │     no change │
+│ QQuery 4     │     144.01ms │     129.28ms │ +1.11x faster │
+│ ...          │          ... │          ... │           ... │
+└──────────────┴──────────────┴──────────────┴───────────────┘
+```
+
+You can also compare two results files directly:
+
+```shell
+uv run ./benchmarks/compare.py benchmarks/results/main/tpch_sf1.json benchmarks/results/mybranch/tpch_sf1.json
+```
+
+The `compare_tpch.sh` and `compare_tpcds.sh` scripts do all of this for you:
+
+```shell
+./benchmarks/compare_tpch.sh main mybranch
+
+# TPC-DS: first generate the data with ./benchmarks/bench.sh data tpcds
+./benchmarks/compare_tpcds.sh main mybranch
+```
+
+## Comparing performance of main and a PR
+
+```shell
+export PR_NUMBER=19464
+git fetch upstream pull/$PR_NUMBER/head:pr-$PR_NUMBER
+git checkout main
+git pull
+./benchmarks/compare_tpcds.sh main pr-$PR_NUMBER
+```
+
+Note: if `gh` is installed, you can run `gh pr checkout $PR_NUMBER` instead of
+the `git fetch` command.
+
+## Running `benchmark_runner` directly
+
+You can also run a suite from [sql_benchmarks](sql_benchmarks) without
+`bench.sh`. Create the data first with `./bench.sh data <benchmark>`, and make
+sure to build in release mode.
+
+```shell
+# List the available suites
+cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- --list
+
+# Show the options of the tpch suite
+cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- tpch --help
+
+# Run TPC-H Q1 three times and save the results
+cargo run -p datafusion-benchmarks --release --bin benchmark_runner -- tpch --query 1 --iterations 3 -o /tmp/tpch.json
+```
+
+See [sql_benchmarks/README.md](sql_benchmarks/README.md) for the runner
+options, the suite format and how to add a suite.
 
 ## Compile profile benchmark
 
@@ -88,268 +236,17 @@ Run the benchmark across all default Cargo profiles (`dev`, `release`, `ci`, `ci
 ./bench.sh run compile_profile
 ```
 
-Limit the run to a single profile:
+Limit the run to one profile or a subset of profiles:
 
 ```shell
 ./bench.sh run compile_profile dev
-```
-
-Or specify a subset of profiles:
-
-```shell
 ./bench.sh run compile_profile dev release
 ```
 
-You can also invoke the helper directly if you need to customise arguments further:
+You can also run the helper directly to customize arguments further:
 
 ```shell
 ./benchmarks/compile_profile.py --profiles dev release --data /path/to/tpch_sf1
-```
-
-## Benchmark with modified configurations
-
-### Select join algorithm
-
-The benchmark runs with `prefer_hash_join == true` by default, which enforces HASH join algorithm.
-To run TPCH benchmarks with join other than HASH:
-
-```shell
-DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN=false ./bench.sh run tpch
-```
-
-### Configure with environment variables
-
-Any [datafusion options](https://datafusion.apache.org/user-guide/configs.html) that are provided environment variables are
-also considered by the benchmarks.
-The following configuration runs the TPCH benchmark with datafusion configured to _not_ repartition join keys.
-
-```shell
-DATAFUSION_OPTIMIZER_REPARTITION_JOINS=false ./bench.sh run tpch
-```
-
-You might want to adjust the results location to avoid overwriting previous results.
-Environment configuration that was picked up by datafusion is logged at `info` level.
-To verify that datafusion picked up your configuration, run the benchmarks with `RUST_LOG=info` or higher.
-
-## Comparing performance of main and a branch
-
-For TPC-H
-```shell
-./benchmarks/compare_tpch.sh main mybranch
-```
-
-For TPC-DS, first generate the data with `./benchmarks/bench.sh data tpcds`
-
-```shell
-./benchmarks/compare_tpcds.sh main mybranch
-```
-
-Alternatively, you can compare manually following the example below
-
-```shell
-git checkout main
-
-# Create the data
-./benchmarks/bench.sh data
-
-# Gather baseline data for tpch benchmark
-./benchmarks/bench.sh run tpch
-
-# Switch to the branch named mybranch and gather data
-git checkout mybranch
-./benchmarks/bench.sh run tpch
-
-# Compare results in the two branches:
-./bench.sh compare main mybranch
-```
-
-This produces results like:
-
-```shell
-Comparing main and mybranch
---------------------
-Benchmark tpch.json
---------------------
-┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
-┃ Query        ┃         main ┃     mybranch ┃        Change ┃
-┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
-│ QQuery 1     │    2520.52ms │    2795.09ms │  1.11x slower │
-│ QQuery 2     │     222.37ms │     216.01ms │     no change │
-│ QQuery 3     │     248.41ms │     239.07ms │     no change │
-│ QQuery 4     │     144.01ms │     129.28ms │ +1.11x faster │
-│ QQuery 5     │     339.54ms │     327.53ms │     no change │
-│ QQuery 6     │     147.59ms │     138.73ms │ +1.06x faster │
-│ QQuery 7     │     605.72ms │     631.23ms │     no change │
-│ QQuery 8     │     326.35ms │     372.12ms │  1.14x slower │
-│ QQuery 9     │     579.02ms │     634.73ms │  1.10x slower │
-│ QQuery 10    │     403.38ms │     420.39ms │     no change │
-│ QQuery 11    │     201.94ms │     212.12ms │  1.05x slower │
-│ QQuery 12    │     235.94ms │     254.58ms │  1.08x slower │
-│ QQuery 13    │     738.40ms │     789.67ms │  1.07x slower │
-│ QQuery 14    │     198.73ms │     206.96ms │     no change │
-│ QQuery 15    │     183.32ms │     179.53ms │     no change │
-│ QQuery 16    │     168.57ms │     186.43ms │  1.11x slower │
-│ QQuery 17    │    2032.57ms │    2108.12ms │     no change │
-│ QQuery 18    │    1912.80ms │    2134.82ms │  1.12x slower │
-│ QQuery 19    │     391.64ms │     368.53ms │ +1.06x faster │
-│ QQuery 20    │     648.22ms │     691.41ms │  1.07x slower │
-│ QQuery 21    │     866.25ms │    1020.37ms │  1.18x slower │
-│ QQuery 22    │     115.94ms │     117.27ms │     no change │
-└──────────────┴──────────────┴──────────────┴───────────────┘
---------------------
-Benchmark tpch_mem.json
---------------------
-┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
-┃ Query        ┃         main ┃     mybranch ┃        Change ┃
-┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
-│ QQuery 1     │    2182.44ms │    2390.39ms │  1.10x slower │
-│ QQuery 2     │     181.16ms │     153.94ms │ +1.18x faster │
-│ QQuery 3     │      98.89ms │      95.51ms │     no change │
-│ QQuery 4     │      61.43ms │      66.15ms │  1.08x slower │
-│ QQuery 5     │     260.20ms │     283.65ms │  1.09x slower │
-│ QQuery 6     │      24.24ms │      23.39ms │     no change │
-│ QQuery 7     │     545.87ms │     653.34ms │  1.20x slower │
-│ QQuery 8     │     147.48ms │     136.00ms │ +1.08x faster │
-│ QQuery 9     │     371.53ms │     363.61ms │     no change │
-│ QQuery 10    │     197.91ms │     190.37ms │     no change │
-│ QQuery 11    │     197.91ms │     183.70ms │ +1.08x faster │
-│ QQuery 12    │     100.32ms │     103.08ms │     no change │
-│ QQuery 13    │     428.02ms │     440.26ms │     no change │
-│ QQuery 14    │      38.50ms │      27.11ms │ +1.42x faster │
-│ QQuery 15    │     101.15ms │      63.25ms │ +1.60x faster │
-│ QQuery 16    │     171.15ms │     142.44ms │ +1.20x faster │
-│ QQuery 17    │    1885.05ms │    1953.58ms │     no change │
-│ QQuery 18    │    1549.92ms │    1914.06ms │  1.23x slower │
-│ QQuery 19    │     106.53ms │     104.28ms │     no change │
-│ QQuery 20    │     532.11ms │     610.62ms │  1.15x slower │
-│ QQuery 21    │     723.39ms │     823.34ms │  1.14x slower │
-│ QQuery 22    │      91.84ms │      89.89ms │     no change │
-└──────────────┴──────────────┴──────────────┴───────────────┘
-```
-
-## Comparing performance of main and a PR
-
-### TPCDS
-
-Considering you already have TPCDS data locally (see `./benchmarks/bench.sh data tpcds`)
-
-```shell
-export PR_NUMBER=19464
-git fetch upstream pull/$PR_NUMBER/head:pr-$PR_NUMBER
-git checkout main
-git pull
-./benchmarks/compare_tpcds.sh main pr-$PR_NUMBER
-```
-
-Note: if `gh` is installed, you can also run `gh pr checkout $PR_NUMBER` instead of `git fetch upstream pull/$PR_NUMBER/head:pr-$PR_NUMBER`
-
-### Running Benchmarks Manually
-
-Assuming data is in the `data` directory, the `tpch` benchmark can be run with a command like this:
-
-```bash
-cargo run --release --bin dfbench -- tpch --iterations 3 --path ./data --format tbl --query 1 --batch-size 4096
-```
-
-See the help for more details.
-
-### Different features
-
-You can enable `mimalloc` or `snmalloc` (to use either the mimalloc or snmalloc allocator) as features by passing them in as `--features`. For example:
-
-```shell
-cargo run --release --features "mimalloc" --bin dfbench tpch --iterations 3 --path ./data --format tbl --query 1 --batch-size 4096
-```
-
-Or if you want to verify and run all the queries in the benchmark, you can just run `cargo test`.
-
-### Comparing results between runs
-
-Any `dfbench` execution with `-o <dir>` argument will produce a
-summary JSON in the specified directory. This file contains a
-serialized form of all the runs that happened and runtime
-metadata (number of cores, DataFusion version, etc.).
-
-```shell
-$ git checkout main
-# generate an output script in /tmp/output_main
-$ mkdir -p /tmp/output_main
-$ cargo run --release --bin tpch -- benchmark datafusion --iterations 5 --path ./data --format parquet -o /tmp/output_main/tpch.json
-# generate an output script in /tmp/output_branch
-$ mkdir -p /tmp/output_branch
-$ git checkout my_branch
-$ cargo run --release --bin tpch -- benchmark datafusion --iterations 5 --path ./data --format parquet -o /tmp/output_branch/tpch.json
-# compare the results:
-uv run ./compare.py /tmp/output_main/tpch.json  /tmp/output_branch/tpch.json
-```
-
-This will produce output like:
-
-```
-┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
-┃ Query        ┃ /home/alamb… ┃ /home/alamb… ┃        Change ┃
-┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
-│ Q1           │   16252.56ms │   16031.82ms │     no change │
-│ Q2           │    3994.56ms │    4353.75ms │  1.09x slower │
-│ Q3           │    5572.06ms │    5620.27ms │     no change │
-│ Q4           │    2144.14ms │    2194.67ms │     no change │
-│ Q5           │    7796.93ms │    7646.74ms │     no change │
-│ Q6           │    4382.32ms │    4327.16ms │     no change │
-│ Q7           │   18702.50ms │   19922.74ms │  1.07x slower │
-│ Q8           │    7383.74ms │    7616.21ms │     no change │
-│ Q9           │   13855.17ms │   14408.42ms │     no change │
-│ Q10          │    7446.05ms │    8030.00ms │  1.08x slower │
-│ Q11          │    3414.81ms │    3850.34ms │  1.13x slower │
-│ Q12          │    3027.16ms │    3085.89ms │     no change │
-│ Q13          │   18859.06ms │   18627.02ms │     no change │
-│ Q14          │    4157.91ms │    4140.22ms │     no change │
-│ Q15          │    5293.05ms │    5369.17ms │     no change │
-│ Q16          │    6512.42ms │    3011.58ms │ +2.16x faster │
-│ Q17          │   86253.33ms │   76036.06ms │ +1.13x faster │
-│ Q18          │   45101.99ms │   49717.76ms │  1.10x slower │
-│ Q19          │    7323.15ms │    7409.85ms │     no change │
-│ Q20          │   19902.39ms │   20965.94ms │  1.05x slower │
-│ Q21          │   22040.06ms │   23184.84ms │  1.05x slower │
-│ Q22          │    2011.87ms │    2143.62ms │  1.07x slower │
-└──────────────┴──────────────┴──────────────┴───────────────┘
-```
-
-# Benchmark Runner
-
-The `dfbench` program contains subcommands to run the various
-benchmarks. When benchmarking, it should always be built in release
-mode using `--release`.
-
-Full help for each benchmark can be found in the relevant
-subcommand. For example, to get help for tpch, run:
-
-```shell
-cargo run --release --bin dfbench -- tpch --help
-...
-dfbench-tpch 45.0.0
-Run the tpch benchmark.
-
-This benchmarks is derived from the [TPC-H][1] version
-[2.17.1]. The data and answers are generated using `tpch-gen` from
-[2].
-
-[1]: http://www.tpc.org/tpch/
-[2]: https://github.com/databricks/tpch-dbgen.git,
-[2.17.1]: https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-h_v2.17.1.pdf
-
-USAGE:
-    dfbench tpch [FLAGS] [OPTIONS] --path <path>
-
-FLAGS:
-    -d, --debug
-            Activate debug mode to see more details
-
-    -S, --disable-statistics
-            Whether to disable collection of statistics (and cost based optimizations) or not
-
-    -h, --help
-            Prints help information
-...
 ```
 
 # Profiling Memory Stats for each benchmark query
@@ -420,69 +317,26 @@ When running benchmarks, `mem_profile` collects several memory-related statistic
 
 # Writing a new benchmark
 
-## Creating or downloading data outside of the benchmark
+New benchmarks should be SQL suites under [sql_benchmarks](sql_benchmarks),
+which do not need any Rust code. See
+[Adding a new benchmark suite](sql_benchmarks/README.md#adding-a-new-benchmark-suite)
+for how to write one.
 
-If you want to create or download the data with Rust as part of running the benchmark, see the next
-section on adding a benchmark subcommand and add code to create or download data as part of its
-`run` function.
+To run the suite from [bench.sh](bench.sh):
 
-If you want to create or download the data with shell commands, in `benchmarks/bench.sh`, define a
-new function named `data_[your benchmark name]` and call that function in the `data` command case
-as a subcommand case named for your benchmark. Also call the new function in the `data all` case.
-
-## Adding the benchmark subcommand
-
-In `benchmarks/bench.sh`, define a new function named `run_[your benchmark name]` following the
-example of existing `run_*` functions. Call that function in the `run` command case as a subcommand
-case named for your benchmark. subcommand for your benchmark. Also call the new function in the
-`run all` case. Add documentation for your benchmark to the text in the `usage` function.
-
-In `benchmarks/src/bin/dfbench.rs`, add a `dfbench` subcommand for your benchmark by:
-
-- Adding a new variant to the `Options` enum
-- Adding corresponding code to handle the new variant in the `main` function, similar to the other
-  variants
-- Adding a module to the `use datafusion_benchmarks::{}` statement
-
-In `benchmarks/src/lib.rs`, declare the new module you imported in `dfbench.rs` and create the
-corresponding file(s) for the module's code.
-
-In the module, following the pattern of other existing benchmarks, define a `RunOpt` struct with:
-
-- A doc comment that will become the `--help` output for the subcommand
-- A `run` method that the `dfbench` `main` function will call.
-- A `--path` structopt field that the `bench.sh` script should use with `${DATA_DIR}` to define
-  where the input data should be stored.
-- An `--output` structopt field that the `bench.sh` script should use with `"${RESULTS_FILE}"` to
-  define where the benchmark's results should be stored.
-
-### Creating or downloading data as part of the benchmark
-
-Use the `--path` structopt field defined on the `RunOpt` struct to know where to store or look for
-the data. Generate the data using whatever Rust code you'd like, before the code that will be
-measuring an operation.
-
-### Collecting data
-
-Your benchmark should create and use an instance of `BenchmarkRun` defined in `benchmarks/src/util/run.rs` as follows:
-
-- Call its `start_new_case` method with a string that will appear in the "Query" column of the
-  compare output.
-- Use `write_iter` to record elapsed times for the behavior you're benchmarking.
-- Call `set_memory_pool` with the `RuntimeEnv`'s memory pool (`ctx.runtime_env().memory_pool`),
-  and again for each new runtime if your benchmark builds one per query. Each case then reports a
-  `pool_peak_bytes` field: the peak `MemoryPool` reservation reached while running it, which is the
-  largest value across that case's iterations. The field is omitted when the benchmark runs without
-  `--memory-limit`, since no pool is installed to record. Comparing it against the peak RSS printed
-  by `print_memory_stats` shows how much of the run's memory the pool actually accounted for; the
-  pool only tracks the "large" allocations that scale with input size, so the two are expected to
-  differ.
-- When all cases are done, call the `BenchmarkRun`'s `maybe_write_json` method, giving it the value
-  of the `--output` structopt field on `RunOpt`.
+1. If the suite needs data, define a function named `data_<name>` that creates
+   or downloads it. Call that function in the `data` command case and in the
+   `data all` case.
+2. Define a function named `run_<name>` that calls `run_benchmark_runner` with
+   the results name, the suite name and any suite options (for example
+   `run_benchmark_runner nlj nlj`). Call that function in the `run` command
+   case and in the `run all` case.
+3. Add documentation for your benchmark to the `usage` function and to this
+   file.
 
 # Benchmarks
 
-The output of `dfbench` help includes a description of each benchmark, which is reproduced here for convenience.
+The sections below describe each benchmark. Run `./bench.sh` to see the name to pass to `bench.sh` for each one.
 
 ## ClickBench
 
@@ -548,62 +402,9 @@ Or run against the partitioned dataset:
 [1]: https://github.com/ClickHouse/ClickBench
 [2]: https://github.com/ClickHouse/ClickBench/tree/main/datafusion
 
-## Parquet Filter
-
-Test performance of parquet filter pushdown
-
-The queries are executed on a synthetic dataset generated during
-the benchmark execution and designed to simulate web server access
-logs.
-
-Example
-
-dfbench parquet-filter --path ./data --scale-factor 1.0
-
-generates the synthetic dataset at `./data/logs.parquet`. The size
-of the dataset can be controlled through the `size_factor`
-(with the default value of `1.0` generating a ~1GB parquet file).
-
-For each filter we will run the query using different
-`ParquetScanOption` settings.
-
-Example output:
-
-```
-Running benchmarks with the following options: Opt { debug: false, iterations: 3, partitions: 2, path: "./data",
-batch_size: 8192, scale_factor: 1.0 }
-Generated test dataset with 10699521 rows
-Executing with filter 'request_method = Utf8("GET")'
-Using scan options ParquetScanOptions { pushdown_filters: false, reorder_predicates: false, enable_page_index: false }
-Iteration 0 returned 10699521 rows in 1303 ms
-Iteration 1 returned 10699521 rows in 1288 ms
-Iteration 2 returned 10699521 rows in 1266 ms
-Using scan options ParquetScanOptions { pushdown_filters: true, reorder_predicates: true, enable_page_index: true }
-Iteration 0 returned 1781686 rows in 1970 ms
-Iteration 1 returned 1781686 rows in 2002 ms
-Iteration 2 returned 1781686 rows in 1988 ms
-Using scan options ParquetScanOptions { pushdown_filters: true, reorder_predicates: false, enable_page_index: true }
-Iteration 0 returned 1781686 rows in 1940 ms
-Iteration 1 returned 1781686 rows in 1986 ms
-Iteration 2 returned 1781686 rows in 1947 ms
-...
-```
-
-## Sort
-
-Test performance of sorting large datasets
-
-This test sorts a synthetic dataset generated during the
-benchmark execution, designed to simulate sorting web server
-access logs. Such sorting is often done during data transformation
-steps.
-
-The tests sort the entire dataset using several different sort
-orders.
-
 ## Sort TPCH
 
-Test performance of end-to-end sort SQL queries. (While the `Sort` benchmark focuses on a single sort executor, this benchmark tests how sorting is executed across multiple CPU cores by benchmarking sorting the whole relational table.)
+Test performance of end-to-end sort SQL queries. (This benchmark tests how sorting is executed across multiple CPU cores by benchmarking sorting the whole relational table.)
 
 Sort integration benchmark runs whole table sort queries on TPCH `lineitem` table, with different characteristics. For example, different number of sort keys, different sort key cardinality, different number of payload columns, etc.
 
@@ -623,28 +424,31 @@ See [`sort_tpch.rs`](src/sort_tpch.rs) for more details.
 
 ### Sort TPCH Benchmark Example Runs
 
-1. Run all queries with default setting:
+1. Run all queries with the default settings:
 
 ```bash
- cargo run --release --bin dfbench -- sort-tpch -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json'
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 -o '/tmp/sort_tpch.json'
 ```
 
 2. Run a specific query:
 
 ```bash
- cargo run --release --bin dfbench -- sort-tpch -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json' --query 2
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 --query 2 -o '/tmp/sort_tpch.json'
 ```
 
 3. Run all queries as TopK queries on already sorted data:
 
 ```bash
- cargo run --release --bin dfbench -- sort-tpch --sorted --limit 10 -p './datafusion/benchmarks/data/tpch_sf1' -o '/tmp/sort_tpch.json'
+cargo run --release --bin benchmark_runner -- sort_tpch --scale-factor 1 --sorted true --limit true -o '/tmp/sort_tpch.json'
 ```
 
-4. Run all queries with `bench.sh` script:
+4. Run all queries with the `bench.sh` script:
 
 ```bash
 ./bench.sh run sort_tpch
+
+# or with a custom scale, e.g. SF=10
+./bench.sh run sort_tpch10
 ```
 
 ### TopK TPCH
@@ -661,7 +465,7 @@ To benchmark TopK queries on TPC-H `lineitem` input ordered by `l_orderkey`, use
 ./bench.sh run topk_sorted_tpch
 ```
 
-This runs `dfbench sort-tpch --sorted --limit 100` through the benchmark script, using `--sorted` to declare the existing `l_orderkey` ordering.
+This runs the `sort_tpch` suite with `--sorted true --limit true`, using `--sorted` to declare the existing `l_orderkey` ordering.
 
 ## IMDB
 
@@ -747,15 +551,18 @@ Generate the SF1 parquet data with [`tpcgen-cli`](https://github.com/datafusion-
 
 ```shell
 ./benchmarks/bench.sh data tpcds
+
+# or with a custom scale, e.g. SF=10
+./benchmarks/bench.sh data tpcds10
 ```
 
-Then run the benchmark with the following command:
+Then run the benchmark with the following command (SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds
 ```
 
-Alternatively benchmark the specific query
+Alternatively benchmark the specific query (Q30, SF=1):
 
 ```shell
 ./benchmarks/bench.sh run tpcds 30
@@ -764,7 +571,7 @@ Alternatively benchmark the specific query
 More help
 
 ```shell
-cargo run --release --bin dfbench -- tpcds --help
+cargo run --release --bin benchmark_runner -- tpcds --help
 ```
 
 ## External Aggregation
@@ -773,29 +580,18 @@ Run the benchmark for aggregations with limited memory.
 
 When the memory limit is exceeded, the aggregation intermediate results will be spilled to disk, and finally read back with sort-merge.
 
-External aggregation benchmarks run several aggregation queries with different memory limits, on TPCH `lineitem` table. Queries can be found in [`external_aggr.rs`](src/bin/external_aggr.rs).
+External aggregation benchmarks run `DISTINCT` aggregation queries under several memory limits. The queries are in the [`external_aggr` SQL suite](sql_benchmarks/external_aggr).
 
 This benchmark is inspired by [DuckDB's external aggregation paper](https://hannes.muehleisen.org/publications/icde2024-out-of-core-kuiper-boncz-muehleisen.pdf), specifically Section VI.
 
 ### External Aggregation Example Runs
 
-1. Run all queries with predefined memory limits:
-
 ```bash
 # Under 'benchmarks/' directory
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json'
-```
-
-2. Run a query with specific memory limit:
-
-```bash
-cargo run --release --bin external_aggr -- benchmark -n 4 --iterations 3 -p '....../data/tpch_sf1' -o '/tmp/aggr.json' --query 1 --memory-limit 30M
-```
-
-3. Run all queries with `bench.sh` script:
-
-```bash
-./bench.sh data external_aggr
+cargo run --release --bin benchmark_runner -- external_aggr
+# All queries under the greedy pool with a 64M limit
+EXTERNAL_AGGR_LIMIT=64M cargo run --release --bin benchmark_runner -- external_aggr --pool greedy
+# With bench.sh
 ./bench.sh run external_aggr
 ```
 
@@ -854,12 +650,12 @@ There are three options for running h2o benchmarks: `small`, `medium`, and `big`
 ./bench.sh run h2o_big
 ```
 
-4. Run a specific query with a specific data path
+4. Run a specific query
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --path ./benchmarks/data/h2o/G1_1e7_1e7_100_0.csv  --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup groupby --size small --format csv --query 1
 ```
 
 ### h2o benchmarks for join
@@ -877,12 +673,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_join
 ```
 
-To run a specific query with a specific join data paths, the data paths are including 4 table files.
+To run a specific query, select the `join` subgroup. The suite reads the 4 join table files from `data/h2o`.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/join.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup join --size small --format csv --query 1
 ```
 
 ### Extended h2o benchmarks for window
@@ -900,12 +696,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_window
 ```
 
-To run a specific query with a specific window data paths, the data paths are including 4 table files (the same as h2o-join dataset)
+To run a specific query, select the `window` subgroup. It reads the same 4 table files as the h2o join benchmark.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/window.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup window --size small --format csv --query 1
 ```
 
 # Micro-Benchmarks
@@ -981,6 +777,9 @@ queries, whose cost grows with its square, and `NAJ_LARGE_ROWS` (default
 
 # Or, with more rows for the correlated queries (~4x the per-pair filter work)
 NAJ_ROWS=20000 ./bench.sh run null_aware_join
+
+# Or, directly with the benchmark runner
+cargo run --release --bin benchmark_runner -- null_aware_join -r 20000
 ```
 
 ## Sort Merge Join
@@ -1094,6 +893,8 @@ This runs queries against the pre-sorted dataset with the `--sorted-by EventTime
 ## Sort Pushdown
 
 Benchmarks for sort pushdown optimizations on TPC-H lineitem data (SF=1).
+Each variant is a subgroup of the [`sort_pushdown` SQL suite](sql_benchmarks/sort_pushdown/README.md),
+which `bench.sh` runs with `benchmark_runner`.
 
 ### Variants
 
@@ -1101,15 +902,15 @@ Benchmarks for sort pushdown optimizations on TPC-H lineitem data (SF=1).
 |-----------|-------------|
 | `sort_pushdown` | Baseline — no `WITH ORDER`, tests standard sort behavior |
 | `sort_pushdown_sorted` | With `WITH ORDER` — tests sort elimination on sorted files |
-| `sort_pushdown_inexact` | Inexact path (`--sorted` DESC) — multi-file with scrambled RGs, tests reverse scan + RG reorder |
+| `sort_pushdown_inexact` | Inexact path (`WITH ORDER`, DESC queries) — multi-file with scrambled RGs, tests reverse scan + RG reorder |
 | `sort_pushdown_inexact_unsorted` | No `WITH ORDER` — same data, tests Unsupported path + RG reorder |
 | `sort_pushdown_inexact_overlap` | Multi-file scrambled RGs — streaming data scenario |
 
 ### Queries
 
 **sort_pushdown / sort_pushdown_sorted** (q1-q8):
-- q1-q4: ASC queries (sort elimination with `--sorted`)
-- q5-q8: DESC LIMIT queries (reverse scan + TopK optimization with `--sorted`)
+- q1-q4: ASC queries (sort elimination with `WITH ORDER`)
+- q5-q8: DESC LIMIT queries (reverse scan + TopK optimization with `WITH ORDER`)
 
 **sort_pushdown_inexact** (q1-q5): DESC LIMIT queries on scrambled data
 - q5: selective `WHERE` (30 narrow `l_orderkey` ranges) that the page index turns into a row selection, plus TopK
