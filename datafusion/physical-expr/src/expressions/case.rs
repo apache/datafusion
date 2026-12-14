@@ -257,17 +257,22 @@ fn replace_at_path(
 /// is a scalar if the operand evaluated to a scalar, so expressions that need a scalar argument
 /// (e.g. the granularity of `date_trunc`) keep receiving one.
 ///
+/// It also reports the field of the operand it stands for, so a parent that looks at the fields of
+/// its arguments (e.g. for their metadata) sees the same as it would for the operand.
+///
 /// This is an implementation detail of [`ElseReuse`]. It only appears in expressions that are
 /// created and evaluated by [`CaseExpr`] itself and is never exposed through
 /// [`PhysicalExpr::children`].
 #[derive(Debug)]
 struct SharedOperand {
     value: ColumnarValue,
+    /// The return field of the operand this replaces
+    field: FieldRef,
 }
 
 impl SharedOperand {
-    fn new(value: ColumnarValue) -> Self {
-        Self { value }
+    fn new(value: ColumnarValue, field: FieldRef) -> Self {
+        Self { value, field }
     }
 }
 
@@ -298,11 +303,15 @@ impl std::fmt::Display for SharedOperand {
 
 impl PhysicalExpr for SharedOperand {
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
-        Ok(self.value.data_type())
+        Ok(self.field.data_type().clone())
     }
 
     fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
-        Ok(true)
+        Ok(self.field.is_nullable())
+    }
+
+    fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
+        Ok(Arc::clone(&self.field))
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -461,7 +470,7 @@ impl CaseBody {
                 .map(|t| t.data)
         };
 
-        let projected_body = CaseBody {
+        let mut projected_body = CaseBody {
             expr: self.expr.as_ref().map(project).transpose()?,
             when_then_expr: self
                 .when_then_expr
@@ -469,9 +478,15 @@ impl CaseBody {
                 .map(|(e, t)| Ok((project(e)?, project(t)?)))
                 .collect::<Result<Vec<_>>>()?,
             else_expr: self.else_expr.as_ref().map(project).transpose()?,
-            // Projecting does not change the shape of the expressions, so the path stays valid.
-            else_reuse: self.else_reuse.clone(),
+            else_reuse: None,
         };
+        // Precomputing replaces whole sub-expressions with columns, so a path that leads through
+        // one of them (e.g. to an argument of `get_field`) no longer resolves in the projected
+        // body. Share the operand there only if the path is still valid; otherwise the ELSE
+        // is evaluated on its own, which gives the same result.
+        projected_body.else_reuse = self.else_reuse.as_ref().and_then(|reuse| {
+            ElseReuse::try_new(&projected_body, &reuse.operand_path).ok()
+        });
 
         // Construct the projection vector
         let projection = column_index_map
@@ -1647,8 +1662,10 @@ impl CaseBody {
         };
         let operand_value = operand.evaluate(batch)?;
 
-        let placeholder: Arc<dyn PhysicalExpr> =
-            Arc::new(SharedOperand::new(operand_value.clone()));
+        let placeholder: Arc<dyn PhysicalExpr> = Arc::new(SharedOperand::new(
+            operand_value.clone(),
+            operand.return_field(batch.schema_ref())?,
+        ));
         let first_when =
             replace_at_path(first_when, &else_reuse.operand_path, &placeholder)?;
 
@@ -4776,6 +4793,131 @@ mod tests {
             evaluate_to_array(rebuilt, &batch)?.as_ref(),
             expected.as_ref()
         );
+        Ok(())
+    }
+
+    /// Projection replaces sub-expressions such as `get_field` by columns, so a path through one
+    /// of them does not resolve in the projected body. That must not make evaluation fail.
+    #[test]
+    fn else_reuse_with_path_through_precomputed_expression() -> Result<()> {
+        let s_array = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Utf8, true)),
+            string_array(vec![Some("x"), None, Some("y"), None]),
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", s_array.data_type().clone(), true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(s_array),
+                string_array(vec![Some("t0"), Some("t1"), Some("t2"), Some("t3")]),
+                Arc::new(Int32Array::from(vec![1, 10, 1, 10])),
+            ],
+        )?;
+
+        // CASE WHEN s['a'] IS NULL THEN t WHEN b > 5 THEN t ELSE 'a' END
+        // The ELSE is the field name, the second child of `get_field`, which is the first
+        // child of the first WHEN.
+        let name = lit("a");
+        let s_a = get_field_expr(col("s", &schema)?, "a", &schema)?;
+        let build = || {
+            CaseExpr::try_new(
+                None,
+                vec![
+                    (expressions::is_null(Arc::clone(&s_a))?, col("t", &schema)?),
+                    (
+                        binary(col("b", &schema)?, Operator::Gt, lit(5i32), &schema)?,
+                        col("t", &schema)?,
+                    ),
+                ],
+                Some(Arc::clone(&name)),
+            )
+        };
+        let expected = string_array(vec![Some("a"), Some("t1"), Some("a"), Some("t3")]);
+
+        let plain = build()?;
+        assert_eq!(
+            evaluate_to_array(&plain, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+
+        let reusing = build()?.with_else_reusing_first_when_operand(&[0, 1])?;
+        assert_eq!(reusing.else_reusing_first_when_operand(), Some(&[0, 1][..]));
+        assert_eq!(
+            evaluate_to_array(&reusing, &batch)?.as_ref(),
+            expected.as_ref()
+        );
+
+        // `s['a']` is precomputed, so the path does not exist in the projected body and the
+        // operand is not shared there
+        match &reusing.eval_method {
+            EvalMethod::NoExpression(lazy) => {
+                let projected = lazy.project(&reusing.body, &schema)?;
+                assert!(projected.supports_projection);
+                assert!(!projected.precomputed.is_empty());
+                assert!(projected.body.else_reuse.is_none());
+            }
+            method => panic!("expected NoExpression, got {method:?}"),
+        }
+        Ok(())
+    }
+
+    /// A parent expression that reads the field of its argument, e.g. its metadata, must see
+    /// the field of the operand and not that of the placeholder.
+    #[test]
+    fn else_reuse_preserves_the_field_of_the_operand() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true).with_metadata(
+                std::collections::HashMap::from([("k".to_string(), "v".to_string())]),
+            ),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+            ],
+        )?;
+
+        // CASE WHEN arrow_metadata(a, 'k') = 'v' THEN b + 100 ELSE a END
+        let a = col("a", &schema)?;
+        let arrow_metadata: Arc<dyn PhysicalExpr> =
+            Arc::new(ScalarFunctionExpr::try_new(
+                datafusion_functions::core::arrow_metadata(),
+                vec![Arc::clone(&a), lit("k")],
+                &schema,
+                Arc::new(ConfigOptions::default()),
+            )?);
+        let when = binary(arrow_metadata, Operator::Eq, lit("v"), &schema)?;
+        let then = binary(col("b", &schema)?, Operator::Plus, lit(100i32), &schema)?;
+
+        let expected = Arc::new(Int32Array::from(vec![110, 120, 130])) as ArrayRef;
+        for second_when in [false, true] {
+            let mut when_thens = vec![(Arc::clone(&when), Arc::clone(&then))];
+            if second_when {
+                when_thens.push((
+                    binary(col("b", &schema)?, Operator::Gt, lit(1000i32), &schema)?,
+                    lit(0i32),
+                ));
+            }
+            let plain = CaseExpr::try_new(None, when_thens, Some(Arc::clone(&a)))?;
+            assert_eq!(
+                evaluate_to_array(&plain, &batch)?.as_ref(),
+                expected.as_ref(),
+                "plain, second WHEN: {second_when}"
+            );
+
+            let reusing = plain.with_else_reusing_first_when_operand(&[0, 0])?;
+            assert_eq!(
+                evaluate_to_array(&reusing, &batch)?.as_ref(),
+                expected.as_ref(),
+                "reusing, second WHEN: {second_when}"
+            );
+        }
         Ok(())
     }
 
