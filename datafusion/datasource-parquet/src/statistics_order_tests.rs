@@ -37,7 +37,9 @@ use parquet::file::writer::TrackedWrite;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use crate::RowGroupAccessPlanFilter;
-use crate::metadata::{DFParquetMetadata, has_untrusted_min_max_order};
+use crate::metadata::{
+    DFParquetMetadata, has_untrusted_byte_array_stats, has_untrusted_min_max_order,
+};
 use crate::push_decoder::RowGroupPruner;
 use crate::row_group_filter::RowGroupPruningStatistics;
 use crate::statistics_expr::ParquetStatisticsResolver;
@@ -853,4 +855,67 @@ fn undefined_logical_byte_array_order_is_not_a_bound() {
         &metrics(),
     );
     assert!(pages.should_scan(0));
+}
+
+#[test]
+fn unknown_column_order_is_untrusted_for_every_physical_type() {
+    // parquet.thrift: if the reader does not support the column_orders value,
+    // it MUST ignore the statistics, for integers and floats as well as byte arrays.
+    for physical in [
+        PhysicalType::BOOLEAN,
+        PhysicalType::INT32,
+        PhysicalType::INT64,
+        PhysicalType::FLOAT,
+        PhysicalType::DOUBLE,
+    ] {
+        let schema = SchemaDescriptor::new(Arc::new(
+            ParquetType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    ParquetType::primitive_type_builder("c", physical)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap(),
+        ));
+        assert!(
+            has_untrusted_min_max_order(&schema, Some(&[ColumnOrder::UNKNOWN]), 0),
+            "{physical:?}"
+        );
+        assert!(
+            !has_untrusted_min_max_order(
+                &schema,
+                Some(&[ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+                0
+            ),
+            "{physical:?}"
+        );
+        assert!(
+            !has_untrusted_min_max_order(&schema, None, 0),
+            "{physical:?}"
+        );
+    }
+}
+
+#[test]
+fn deprecated_signed_bounds_are_untrusted_for_unsigned_integers() {
+    // parquet-mr < 1.10 wrote the deprecated (signed) min/max for UINT_32 columns:
+    // 4294967295 is stored as -1, so the signed max is wrong in unsigned order.
+    let parquet_type = ParquetType::primitive_type_builder("u", PhysicalType::INT32)
+        .with_logical_type(Some(LogicalType::integer(32, false)))
+        .build()
+        .unwrap();
+    for deprecated in [true, false] {
+        let statistics =
+            ParquetStatistics::int32(Some(0), Some(-1), None, Some(0), deprecated);
+        let metadata = single_column_metadata(parquet_type.clone(), statistics, None);
+        assert_eq!(
+            has_untrusted_byte_array_stats(
+                metadata.file_metadata().schema_descr(),
+                Some(0),
+                metadata.row_groups()
+            ),
+            deprecated,
+        );
+    }
 }
