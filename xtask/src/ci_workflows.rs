@@ -35,11 +35,6 @@ const WORKFLOWS: &[Workflow] = &[Workflow {
     name: "rust",
     jobs: &[
         Job {
-            name: "linux-build-lib",
-            steps: &["check workspace"],
-            skipped: &[],
-        },
-        Job {
             name: "linux-datafusion-common-features",
             steps: &[
                 "check datafusion-common default",
@@ -421,9 +416,8 @@ mod tests {
 
         insta::assert_snapshot!(actual, @r"
 Job list for rust:
-Run a job with `cargo xtask ci job linux-build-lib [--explain]`.
+Run a job with `cargo xtask ci job linux-datafusion-common-features [--explain]`.
 
-  linux-build-lib
   linux-datafusion-common-features
   linux-datafusion-substrait-features
   linux-datafusion-proto-features
