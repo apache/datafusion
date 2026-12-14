@@ -891,13 +891,11 @@ impl SessionContext {
             temporary,
         } = cmd;
 
-        let state = self.state();
-        let input = state.optimize(&Arc::unwrap_or_clone(input))?;
-
         if temporary {
             return not_impl_err!("Temporary tables not supported");
         }
 
+        let state = self.state();
         let schema = state.schema_for_ref(name.clone())?;
         let replaced = match (
             if_not_exists,
@@ -915,10 +913,17 @@ impl SessionContext {
             }
         };
 
+        let input = state.optimize(&Arc::unwrap_or_clone(input))?;
         Self::ensure_unique_column_names(input.schema())?;
-        // Plan the query before dropping the table it may read: a remote
-        // catalog's table can't be scanned once it is dropped.
-        let input_exec = state.create_physical_plan(&input).await?;
+        // Do all that can fail before the drop, so that a failure keeps the
+        // old table. This includes planning the scans of the tables the query
+        // reads, which fails for a dropped table in a catalog that loads tables
+        // by name. `input` is optimized, so skip the optimizer pass of
+        // `SessionState::create_physical_plan`.
+        let input_exec = state
+            .query_planner()
+            .create_physical_plan(&input, &state)
+            .await?;
         if let Some(table_type) = replaced {
             self.drop_from_schema(&state, &schema, &name, table_type)
                 .await?;
@@ -957,7 +962,8 @@ impl SessionContext {
         self.return_empty_dataframe()
     }
 
-    /// Returns `true` for the input of `CREATE TABLE` without `AS`.
+    /// Returns `true` if `input` has no rows to insert, as for `CREATE TABLE`
+    /// without `AS`, or a query that the optimizer proves empty.
     fn is_empty_relation(input: &LogicalPlan) -> bool {
         matches!(
             input,
