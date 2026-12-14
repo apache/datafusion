@@ -5,9 +5,8 @@
 use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, Result, TableReference};
-use datafusion_execution::cache::CacheKey;
 use datafusion_execution::cache::cache_manager::TableScopedPath;
-use datafusion_execution::cache::cache_manager::{CachedFileList, meta_heap_bytes};
+use datafusion_execution::cache::cache_manager::cache_file_listing;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_session::Session;
 
@@ -382,7 +381,7 @@ async fn list_with_cache<'b>(
     match ctx.runtime_env().cache_manager.get_list_files_cache() {
         None => Ok(store
             .list(Some(&full_prefix))
-            .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
+            .map_err(DataFusionError::from)
             .boxed()),
         Some(cache) => {
             let filter_prefix = prefix.is_some().then(|| full_prefix.clone());
@@ -403,57 +402,18 @@ async fn list_with_cache<'b>(
                 debug!("Hit list files cache for requested path");
                 cached.files_matching_prefix(&None)
             } else {
-                let mut list = store
-                    .list(Some(&full_prefix))
-                    .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
-                    .boxed();
-                let limit = cache.cache_limit();
-                let mut size = table_scoped_list_path.size();
-                if size > limit {
-                    return Ok(list);
-                }
-                let mut vec = Vec::new();
-                while let Some(meta) = list.try_next().await? {
-                    if let Some(meta) =
-                        push_if_cacheable(&mut vec, meta, &mut size, limit)
-                    {
-                        return Ok(futures::stream::iter(vec.into_iter().map(Ok))
-                            .chain(futures::stream::once(async move { Ok(meta) }))
-                            .chain(list)
-                            .boxed());
-                    }
-                }
-                vec.shrink_to_fit(); // Right-size before caching
-                let cached: CachedFileList = vec.into();
-                let result = cached.files_matching_prefix(&None);
-                cache.put(&table_scoped_list_path, cached);
-                result
+                let list = store.list(Some(&full_prefix));
+                let list =
+                    cache_file_listing(cache.as_ref(), &table_scoped_list_path, list)
+                        .await
+                        .map_err(DataFusionError::ObjectStore)?;
+                return Ok(list.map_err(DataFusionError::from).boxed());
             };
             Ok(
                 futures::stream::iter(Arc::unwrap_or_clone(vec).into_iter().map(Ok))
                     .boxed(),
             )
         }
-    }
-}
-
-// Cache admission is based on a right-sized vector, not its spare capacity.
-fn push_if_cacheable(
-    files: &mut Vec<ObjectMeta>,
-    meta: ObjectMeta,
-    size: &mut usize,
-    limit: usize,
-) -> Option<ObjectMeta> {
-    let next_size = size
-        .checked_add(size_of::<ObjectMeta>())
-        .and_then(|size| size.checked_add(meta_heap_bytes(&meta)));
-    match next_size {
-        Some(next_size) if next_size <= limit => {
-            *size = next_size;
-            files.push(meta);
-            None
-        }
-        _ => Some(meta),
     }
 }
 
@@ -539,7 +499,8 @@ mod tests {
     use datafusion_common::DFSchema;
     use datafusion_common::config::TableOptions;
     use datafusion_execution::TaskContext;
-    use datafusion_execution::cache::CacheValue;
+    use datafusion_execution::cache::cache_manager::CachedFileList;
+    use datafusion_execution::cache::{CacheKey, CacheValue};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnv;
     use datafusion_expr::execution_props::ExecutionProps;
@@ -1249,6 +1210,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cacheable_listing_is_cached_when_consumer_stops_early() -> Result<()> {
+        let store = MockObjectStore::with_generated_listing(3, 128, None);
+        let listing = store.generated_listing.as_ref().unwrap();
+        let url = ListingTableUrl::parse("/table/")?;
+        let session =
+            session_with_listing_cache(generated_listing_weight(&url, listing, 3))?;
+        let mut stream = url.list_all_files(&session, &store, "parquet").await?;
+        assert_eq!(stream.try_next().await?, Some(listing.object(0)));
+        drop(stream);
+
+        assert_eq!(listing.polled.load(Ordering::Relaxed), 3);
+        let cache = session
+            .runtime_env
+            .cache_manager
+            .get_list_files_cache()
+            .unwrap();
+        assert!(cache.get(&listing_cache_key(&url)).is_some());
+        let files = url
+            .list_all_files(&session, &store, "parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(
+            files,
+            (0..3).map(|index| listing.object(index)).collect_vec()
+        );
+        assert_eq!(listing.polled.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_listing_cache_admission_boundary_includes_key_and_metadata()
     -> Result<()> {
         let url = ListingTableUrl::parse("/table/")?
@@ -1364,35 +1356,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_collecting_near_budget_listing_does_not_grow_prefix_at_cutoff()
+    async fn test_collecting_near_budget_listing_preserves_order_without_caching()
     -> Result<()> {
         let url = ListingTableUrl::parse("/table/")?;
-        let mut buffered = Vec::with_capacity(4096);
-        let fitting_objects = buffered.capacity();
+        let fitting_objects = 4096;
         let store =
             MockObjectStore::with_generated_listing(fitting_objects + 1, 128, None);
         let listing = store.generated_listing.as_ref().unwrap();
         let limit = generated_listing_weight(&url, listing, fitting_objects);
-        let mut size = listing_cache_key(&url).size();
-
-        for index in 0..fitting_objects {
-            assert!(
-                push_if_cacheable(&mut buffered, listing.object(index), &mut size, limit)
-                    .is_none(),
-                "object should fit"
-            );
-        }
-        assert_eq!(buffered.len(), buffered.capacity());
-        let original_capacity = buffered.capacity();
-        let crossing = push_if_cacheable(
-            &mut buffered,
-            listing.object(fitting_objects),
-            &mut size,
-            limit,
-        )
-        .expect("crossing object must not fit");
-        assert_eq!(buffered.capacity(), original_capacity);
-        assert_eq!(buffered.len(), fitting_objects);
 
         let session = session_with_listing_cache(limit)?;
         let files = url
@@ -1400,8 +1371,9 @@ mod tests {
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        let mut expected = buffered;
-        expected.push(crossing);
+        let expected = (0..=fitting_objects)
+            .map(|index| listing.object(index))
+            .collect_vec();
         assert_eq!(files, expected);
         assert_eq!(listing.polled.load(Ordering::Relaxed), fitting_objects + 1);
         let cache = session
@@ -1482,6 +1454,33 @@ mod tests {
     }
 
     impl GeneratedListing {
+        // Generate objects on demand, counting polls and optionally injecting an error.
+        fn list(
+            self,
+            prefix: Option<Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            futures::stream::iter(0..self.num_objects)
+                .then(move |index| {
+                    self.polled.fetch_add(1, Ordering::Relaxed);
+                    futures::future::ready(if self.failure_at == Some(index) {
+                        Err(object_store::Error::Generic {
+                            store: "GeneratedListing",
+                            source: "generated listing failure".into(),
+                        })
+                    } else {
+                        Ok(self.object(index))
+                    })
+                })
+                .try_filter(move |meta| {
+                    futures::future::ready(
+                        prefix
+                            .as_ref()
+                            .is_none_or(|prefix| meta.location.prefix_matches(prefix)),
+                    )
+                })
+                .boxed()
+        }
+
         fn object(&self, index: usize) -> ObjectMeta {
             ObjectMeta {
                 location: Path::from(format!("table/file-{index:08}.parquet")),
@@ -1589,27 +1588,7 @@ mod tests {
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.list_prefixes.lock().unwrap().push(prefix.cloned());
             if let Some(listing) = self.generated_listing.clone() {
-                let prefix = prefix.cloned();
-                return futures::stream::iter(0..listing.num_objects)
-                    .then(move |index| {
-                        listing.polled.fetch_add(1, Ordering::Relaxed);
-                        futures::future::ready(if listing.failure_at == Some(index) {
-                            Err(object_store::Error::Generic {
-                                store: "GeneratedListing",
-                                source: "generated listing failure".into(),
-                            })
-                        } else {
-                            Ok(listing.object(index))
-                        })
-                    })
-                    .try_filter(move |meta| {
-                        futures::future::ready(
-                            prefix.as_ref().is_none_or(|prefix| {
-                                meta.location.prefix_matches(prefix)
-                            }),
-                        )
-                    })
-                    .boxed();
+                return listing.list(prefix.cloned());
             }
             self.in_mem.list(prefix)
         }
