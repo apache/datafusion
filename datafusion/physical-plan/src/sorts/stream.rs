@@ -294,10 +294,10 @@ impl<T: CursorArray> FieldCursorStream<T> {
         let value = self.sort.expr.evaluate(batch)?;
         let array = value.into_array(batch.num_rows())?;
         // A column key is part of `batch`, so only a computed key needs memory
-        // of its own. The merge reserves `batch` until an output batch takes
-        // its last row. When that row fills the output batch, the merge emits
-        // it before dropping this cursor, so one column key is unreserved
-        // during that emit.
+        // of its own. The merge keeps `batch` reserved for as long as this
+        // cursor is alive: exhausted cursors drop before `BatchBuilder`
+        // releases their batch, and all cursors drop before `BatchBuilder` on
+        // stream drop.
         let size_in_mem = if self.sort.expr.downcast_ref::<Column>().is_some() {
             0
         } else {
