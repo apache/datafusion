@@ -915,11 +915,10 @@ impl SessionContext {
 
         let input = state.optimize(&Arc::unwrap_or_clone(input))?;
         Self::ensure_unique_column_names(input.schema())?;
-        // Do all that can fail before the drop, so that a failure keeps the
-        // old table. This includes planning the scans of the tables the query
-        // reads, which fails for a dropped table in a catalog that loads tables
-        // by name. `input` is optimized, so skip the optimizer pass of
-        // `SessionState::create_physical_plan`.
+        // Plan the query before the drop, so that a planning error keeps the
+        // old table, and so that the query can scan the table it replaces in
+        // a catalog that loads tables by name. `input` is optimized, so skip
+        // the optimizer pass of `SessionState::create_physical_plan`.
         let input_exec = state
             .query_planner()
             .create_physical_plan(&input, &state)
@@ -940,8 +939,12 @@ impl SessionContext {
                 if !Self::is_empty_relation(&input)
                     && let Err(e) = Self::insert_rows(&state, table, input_exec).await
                 {
-                    // Best effort: the error that matters is the failed insert.
-                    let _ = schema.drop_table(&state, name.table()).await;
+                    // Report the failed insert, which is the error that matters.
+                    if let Err(drop_err) = schema.drop_table(&state, name.table()).await {
+                        log::warn!(
+                            "Failed to drop table {name} after a failed insert: {drop_err}"
+                        );
+                    }
                     return Err(e);
                 }
             }
