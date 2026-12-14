@@ -851,9 +851,9 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct ExecutionOptions {
-        /// Default batch size while creating new batches, it's especially useful for
-        /// buffer-in-memory batches since creating tiny batches would result in too much
-        /// metadata memory consumption
+        /// Target number of rows in output batches and internal processing steps.
+        /// This is especially useful for in-memory batches, as tiny batches increase
+        /// metadata memory overhead.
         pub batch_size: ConfigNonZeroUsize, default = non_zero_usize_default(8192)
 
         /// A perfect hash join (see `HashJoinExec` for more details) will be considered

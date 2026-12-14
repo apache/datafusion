@@ -384,7 +384,7 @@ lag(expression[, offset[, default]])
 
 - **expression**: Expression to operate on
 - **offset**: Integer. Specifies how many rows back the value of expression should be retrieved. Defaults to 1.
-- **default**: The default value if the offset is not within the partition. Must be of the same type as expression.
+- **default**: The default value if the offset is not within the partition. Must be of the same type as expression. Defaults to NULL.
 
 #### Example
 
@@ -450,7 +450,7 @@ lead(expression[, offset[, default]])
 
 - **expression**: Expression to operate on
 - **offset**: Integer. Specifies how many rows forward the value of expression should be retrieved. Defaults to 1.
-- **default**: The default value if the offset is not within the partition. Must be of the same type as expression.
+- **default**: The default value if the offset is not within the partition. Must be of the same type as expression. Defaults to NULL.
 
 #### Example
 

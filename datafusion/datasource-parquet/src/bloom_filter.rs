@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::statistics_expr::ParquetStatisticsKey;
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
@@ -23,6 +24,9 @@ use parquet::data_type::Decimal;
 pub struct BloomFilterStatistics {
     /// Per-column Bloom filters keyed by predicate column name.
     column_sbbf: HashMap<String, ColumnBloomFilter>,
+    /// Bloom filters keyed by the index of their Parquet leaf column. A
+    /// predicate that reads leaf columns finds its filters here.
+    leaf_sbbf: HashMap<usize, ColumnBloomFilter>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,12 +49,13 @@ impl BloomFilterStatistics {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             column_sbbf: HashMap::with_capacity(capacity),
+            leaf_sbbf: HashMap::new(),
         }
     }
 
     /// Returns true if no per-column Bloom filters have been loaded.
     pub fn is_empty(&self) -> bool {
-        self.column_sbbf.is_empty()
+        self.column_sbbf.is_empty() && self.leaf_sbbf.is_empty()
     }
 
     /// Add a Bloom filter for the specified column, along with the column's
@@ -72,11 +77,37 @@ impl BloomFilterStatistics {
         );
     }
 
+    /// Returns an empty set with room for the Bloom filters of `capacity`
+    /// Parquet leaf columns.
+    pub(crate) fn with_leaf_capacity(capacity: usize) -> Self {
+        Self {
+            column_sbbf: HashMap::new(),
+            leaf_sbbf: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Add the Bloom filter of the Parquet leaf column with index `leaf`.
+    pub(crate) fn insert_leaf(
+        &mut self,
+        leaf: usize,
+        sbbf: Sbbf,
+        ty: Type,
+        type_length: i32,
+    ) {
+        self.leaf_sbbf.insert(
+            leaf,
+            ColumnBloomFilter {
+                sbbf,
+                physical_type: ty,
+                type_length,
+            },
+        );
+    }
+
     /// Returns `true` if the Bloom filter definitely does not contain any of the given values.
     ///
     /// If all values are confirmed absent by the Bloom filter, returns `true`.
     /// If any value might be present (or checking is unsupported), returns `false`.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
     fn is_known_not_present(
         sbbf: &Sbbf,
         values: &HashSet<ScalarValue>,
@@ -178,6 +209,37 @@ impl BloomFilterStatistics {
     }
 }
 
+impl ColumnBloomFilter {
+    /// Use the bloom filter to determine if we are sure this column can not
+    /// possibly contain `values`
+    ///
+    /// The `contained` API returns false if the bloom filters knows that *ALL*
+    /// of the values in a column are not present.
+    fn contained(&self, values: &HashSet<ScalarValue>) -> BooleanArray {
+        // Bloom filters are probabilistic data structures that can return false
+        // positives (i.e. it might return true even if the value is not
+        // present) however, the bloom filter will return `false` if the value is
+        // definitely not present.
+        let known_not_present = BloomFilterStatistics::is_known_not_present(
+            &self.sbbf,
+            values,
+            &self.physical_type,
+            self.type_length,
+        );
+
+        let contains = if known_not_present {
+            Some(false)
+        } else {
+            // Given the bloom filter is probabilistic, we can't be sure that
+            // the row group actually contains the values. Return `None` to
+            // indicate this uncertainty
+            None
+        };
+
+        BooleanArray::from(vec![contains])
+    }
+}
+
 impl PruningStatistics for BloomFilterStatistics {
     fn min_values(&self, _column: &Column) -> Option<ArrayRef> {
         None
@@ -199,39 +261,44 @@ impl PruningStatistics for BloomFilterStatistics {
         None
     }
 
-    /// Use bloom filters to determine if we are sure this column can not
-    /// possibly contain `values`
-    ///
-    /// The `contained` API returns false if the bloom filters knows that *ALL*
-    /// of the values in a column are not present.
     fn contained(
         &self,
         column: &Column,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
         let column_bloom_filter = self.column_sbbf.get(column.name.as_str())?;
+        Some(column_bloom_filter.contained(values))
+    }
+}
 
-        // Bloom filters are probabilistic data structures that can return false
-        // positives (i.e. it might return true even if the value is not
-        // present) however, the bloom filter will return `false` if the value is
-        // definitely not present.
-        let known_not_present = Self::is_known_not_present(
-            &column_bloom_filter.sbbf,
-            values,
-            &column_bloom_filter.physical_type,
-            column_bloom_filter.type_length,
-        );
+impl PruningStatistics<ParquetStatisticsKey> for BloomFilterStatistics {
+    fn min_values(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        None
+    }
 
-        let contains = if known_not_present {
-            Some(false)
-        } else {
-            // Given the bloom filter is probabilistic, we can't be sure that
-            // the row group actually contains the values. Return `None` to
-            // indicate this uncertainty
-            None
-        };
+    fn max_values(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        None
+    }
 
-        Some(BooleanArray::from(vec![contains]))
+    fn num_containers(&self) -> usize {
+        1
+    }
+
+    fn null_counts(&self, _key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        None
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        None
+    }
+
+    fn contained(
+        &self,
+        key: &ParquetStatisticsKey,
+        values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        let leaf_bloom_filter = self.leaf_sbbf.get(&key.leaf())?;
+        Some(leaf_bloom_filter.contained(values))
     }
 }
 
