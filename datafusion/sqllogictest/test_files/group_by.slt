@@ -6070,3 +6070,24 @@ physical_plan
 
 statement ok
 DROP TABLE group_by_duplicate_name;
+
+# Regression test for https://github.com/apache/datafusion/issues/28276
+# A repeated GROUP BY expression must not shift the aggregate output columns
+# when no optimizer pass removes the duplicate.
+statement ok
+CREATE TABLE group_by_repeated_key (x INT NOT NULL, y INT) AS VALUES (1, 10), (2, 0);
+
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+query III rowsort
+SELECT x AS c0, x AS c1, COUNT(x) AS c2 FROM group_by_repeated_key GROUP BY x, x;
+----
+1 1 1
+2 2 1
+
+statement ok
+RESET datafusion.optimizer.max_passes;
+
+statement ok
+DROP TABLE group_by_repeated_key;
