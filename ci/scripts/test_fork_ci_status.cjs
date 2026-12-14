@@ -106,7 +106,7 @@ async function execute({
           assert.equal(ref, sha);
           return { data: { statuses: previous ? [previous] : [] } };
         },
-        createStatus: async (payload) => writes.push(payload),
+        createCommitStatus: async (payload) => writes.push(payload),
       },
       actions: {
         listWorkflowRuns: async (params) => {

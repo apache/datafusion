@@ -178,7 +178,7 @@ jobs:
               ) {
                 return;
               }
-              await github.rest.repos.createStatus({
+              await github.rest.repos.createCommitStatus({
                 ...upstream,
                 sha,
                 context: STATUS,
