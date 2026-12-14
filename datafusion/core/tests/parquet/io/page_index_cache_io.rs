@@ -28,10 +28,10 @@ use datafusion::assert_batches_eq;
 use datafusion::execution::cache::CacheKey;
 use datafusion::execution::cache::cache_manager::FileMetadataCacheKey;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{ParquetReadOptions, SessionConfig};
 use insta::assert_snapshot;
 use object_store::path::Path;
-use object_store::{PutOptions, PutPayload};
+use object_store::{ObjectStoreExt, PutOptions, PutPayload};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -198,7 +198,20 @@ async fn test_page_index_cache_io_changed_file() {
     let old = three_page_file([0, 5, 10, 0, 7, 7, 0, 5, 10], true);
     let new = three_page_file([0, 5, 10, 0, 8, 7, 0, 5, 10], true);
     assert_eq!(old.len(), new.len());
-    let test = page_index_cache_test(old).await;
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_collect_statistics(false);
+    let test = ParquetIoTest::new_with_metadata(
+        old,
+        config,
+        ParquetReadOptions::default(),
+        true,
+    )
+    .await;
+    let url = ObjectStoreUrl::parse("mem://").unwrap();
+    let store = test.ctx.runtime_env().object_store(&url).unwrap();
+    let path = Path::from("table.parquet");
+    let old_meta = store.head(&path).await.unwrap();
     let sql = "SELECT * FROM t WHERE id = 5 AND val = 8";
     let cold = test.query(sql).await;
     assert!(cold.contains("(0 rows)"), "{cold}");
@@ -213,18 +226,27 @@ async fn test_page_index_cache_io_changed_file() {
         "{warm}"
     );
 
-    test.ctx
+    let cache = test
+        .ctx
         .runtime_env()
-        .object_store(ObjectStoreUrl::parse("mem://").unwrap())
-        .unwrap()
-        .put_opts(
-            &Path::from("table.parquet"),
-            PutPayload::from(new),
-            PutOptions::default(),
-        )
+        .cache_manager
+        .get_file_metadata_cache();
+    let key = FileMetadataCacheKey::new(&url, path.clone());
+    let cached = cache.get(&key).expect("the old metadata is cached");
+    assert_eq!(cached.meta.last_modified, old_meta.last_modified);
+    assert_eq!(cached.meta.e_tag, old_meta.e_tag);
+
+    store
+        .put_opts(&path, PutPayload::from(new), PutOptions::default())
         .await
         .unwrap();
+    let new_meta = store.head(&path).await.unwrap();
+    assert_eq!(new_meta.size, old_meta.size);
+    assert_eq!(new_meta.last_modified, old_meta.last_modified);
+    assert!(old_meta.e_tag.is_some() && new_meta.e_tag.is_some());
+    assert_ne!(new_meta.e_tag, old_meta.e_tag);
     let (trace, batches) = test.query_with_cached_metadata_and_batches(sql).await;
+    assert!(trace.contains("(1 rows)"), "{trace}");
     assert!(trace.contains("Read Parquet footer"), "{trace}");
     assert!(
         trace.contains("Read ColumnIndex and OffsetIndex"),
@@ -267,12 +289,32 @@ async fn test_page_index_cache_io_rejected_promotion_keeps_footer() {
     assert!(cold.contains("Read Parquet footer"), "{cold}");
     let footer = cache.get(&key).expect("the footer fits");
 
-    let selective = test.query_with_cached_metadata(needs_index).await;
+    let (selective, batches) = test
+        .query_with_cached_metadata_and_batches(needs_index)
+        .await;
     assert!(
         selective.contains("Read ColumnIndex and OffsetIndex"),
         "{selective}"
     );
     assert!(!selective.contains("Read Parquet footer"), "{selective}");
+    assert!(
+        selective.contains("Read data page 1 for column 'id'"),
+        "{selective}"
+    );
+    assert!(
+        selective.contains("Read data page 1 for column 'val'"),
+        "{selective}"
+    );
+    assert_batches_eq!(
+        [
+            "+----+-----+",
+            "| id | val |",
+            "+----+-----+",
+            "| 5  | 7   |",
+            "+----+-----+",
+        ],
+        &batches
+    );
     let retained = cache
         .get(&key)
         .expect("rejected promotion preserves the footer");

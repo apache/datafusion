@@ -546,6 +546,26 @@ mod tests {
     }
 
     #[test]
+    fn test_file_metadata_validation_uses_object_validators() {
+        let (mut meta, value) = generate_test_metadata_with_size("table.parquet", 100);
+        meta.e_tag = Some("etag-1".to_owned());
+        meta.version = Some("1".to_owned());
+        let cached = CachedFileMetadataEntry::new(meta.clone(), value);
+        assert!(cached.is_valid_for(&meta));
+
+        let mut changed = meta.clone();
+        changed.e_tag = Some("etag-2".to_owned());
+        assert!(!cached.is_valid_for(&changed));
+
+        let mut changed = meta.clone();
+        changed.version = Some("2".to_owned());
+        assert!(!cached.is_valid_for(&changed));
+
+        meta.version = None;
+        assert!(!cached.is_valid_for(&meta));
+    }
+
+    #[test]
     fn test_default_file_metadata_cache_with_limit() {
         // Create a cache with 1000 bytes capacity + 4 keys each key 2 bytes
         let cache = DefaultCache::new(1000 + 4 * 2);

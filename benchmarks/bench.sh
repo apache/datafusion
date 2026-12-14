@@ -744,10 +744,10 @@ data_tpch() {
     # Ensure the target data directory exists
     mkdir -p "${TPCH_DIR}"
 
-    # check if tpchgen-cli is installed
-    if ! command -v tpchgen-cli &> /dev/null
+    # check if tpcgen-cli is installed
+    if ! command -v tpcgen-cli &> /dev/null
     then
-        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli --version ^4 --locked'"
+        echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
         exit 1
     fi
 
@@ -767,8 +767,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " parquet files exist ($FILE exists)."
       else
-          echo " creating parquet files using tpchgen-cli ..."
-          tpchgen-cli parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
+          echo " creating parquet files using tpcgen-cli ..."
+          tpcgen-cli tpch parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
       fi
       return
     fi
@@ -779,8 +779,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " csv files exist ($FILE exists)."
       else
-          echo " creating csv files using tpchgen-cli binary ..."
-          tpchgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
+          echo " creating csv files using tpcgen-cli binary ..."
+          tpcgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
       fi
       return
     fi
@@ -1388,7 +1388,7 @@ run_external_aggr() {
 # renamed so alphabetical order does NOT match sort key order.
 # This forces the sort pushdown optimizer to reorder files by statistics.
 #
-# tpchgen produces 3 sorted, non-overlapping parquet files:
+# "tpcgen-cli tpch" produces 3 sorted, non-overlapping parquet files:
 #   lineitem.1.parquet: l_orderkey 1 ~ 2M        (lowest keys)
 #   lineitem.2.parquet: l_orderkey 2M ~ 4M
 #   lineitem.3.parquet: l_orderkey 4M ~ 6M       (highest keys)
@@ -1409,7 +1409,7 @@ data_sort_pushdown() {
     TEMP_DIR="${DATA_DIR}/sort_pushdown_temp"
     mkdir -p "${TEMP_DIR}" "${SORT_PUSHDOWN_DIR}"
 
-    tpchgen-cli parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
+    tpcgen-cli tpch parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
 
     # Rename: reverse alphabetical order vs key order
     mv "${TEMP_DIR}/lineitem/lineitem.3.parquet" "${SORT_PUSHDOWN_DIR}/a_part3.parquet"

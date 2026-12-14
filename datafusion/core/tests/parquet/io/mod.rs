@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow::record_batch::RecordBatch;
+use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -316,6 +316,7 @@ struct InstrumentedObjectStore {
     events: Arc<Mutex<Vec<String>>>,
     /// Number of requests made to the store (reset for each query)
     requests: Arc<AtomicUsize>,
+    fixed_last_modified: bool,
 }
 
 impl InstrumentedObjectStore {
@@ -325,6 +326,7 @@ impl InstrumentedObjectStore {
         file_size: u64,
         events: Arc<Mutex<Vec<String>>>,
         requests: Arc<AtomicUsize>,
+        fixed_last_modified: bool,
     ) -> Self {
         Self {
             inner,
@@ -332,6 +334,7 @@ impl InstrumentedObjectStore {
             file_size,
             events,
             requests,
+            fixed_last_modified,
         }
     }
 
@@ -395,7 +398,11 @@ impl ObjectStore for InstrumentedObjectStore {
     ) -> object_store::Result<GetResult> {
         if options.head {
             self.record_head_request();
-            return self.inner.get_opts(location, options).await;
+            let mut result = self.inner.get_opts(location, options).await?;
+            if self.fixed_last_modified {
+                result.meta.last_modified = chrono::DateTime::UNIX_EPOCH;
+            }
+            return Ok(result);
         }
         let range = match &options.range {
             Some(GetRange::Bounded(r)) => r.start..r.end,
@@ -480,7 +487,27 @@ impl ParquetIoTest {
     /// the first request reads only the footer metadata. Otherwise the default
     /// hint (512 KiB) covers the (small) test files entirely, hiding requests
     /// for the page index and Bloom filters.
-    pub(crate) async fn new(file_bytes: Bytes, mut config: SessionConfig) -> Self {
+    pub(crate) async fn new(file_bytes: Bytes, config: SessionConfig) -> Self {
+        Self::new_with_options(file_bytes, config, ParquetReadOptions::default()).await
+    }
+
+    /// Like [`Self::new`], but registers the table with `options`, for example
+    /// to declare a table schema that differs from the file schema.
+    pub(crate) async fn new_with_options(
+        file_bytes: Bytes,
+        config: SessionConfig,
+        options: ParquetReadOptions<'_>,
+    ) -> Self {
+        Self::new_with_metadata(file_bytes, config, options, false).await
+    }
+
+    /// Optionally hold the HEAD timestamp fixed to model a store with coarse timestamps.
+    async fn new_with_metadata(
+        file_bytes: Bytes,
+        mut config: SessionConfig,
+        options: ParquetReadOptions<'_>,
+        fixed_last_modified: bool,
+    ) -> Self {
         let file_size = file_bytes.len() as u64;
         let layout = ParquetFileLayout::new(&file_bytes);
         config.options_mut().execution.parquet.metadata_size_hint =
@@ -504,11 +531,12 @@ impl ParquetIoTest {
             file_size,
             Arc::clone(&events),
             Arc::clone(&requests),
+            fixed_last_modified,
         ));
 
         let ctx = SessionContext::new_with_config(config);
         ctx.register_object_store(&Url::parse("mem://").unwrap(), instrumented_store);
-        ctx.register_parquet("t", "mem:///table.parquet", ParquetReadOptions::default())
+        ctx.register_parquet("t", "mem:///table.parquet", options)
             .await
             .unwrap();
 
@@ -527,35 +555,34 @@ impl ParquetIoTest {
     /// The file metadata cache is cleared first so each query shows the I/O
     /// of a cold read, including the footer and page index.
     pub(crate) async fn query(&self, sql: &str) -> String {
+        self.query_with_batches(sql).await.0
+    }
+
+    /// Like [`Self::query`], but also returns the output batches, so a test can
+    /// check the results of the same execution that produced the trace.
+    pub(crate) async fn query_with_batches(
+        &self,
+        sql: &str,
+    ) -> (String, Vec<RecordBatch>) {
         self.ctx
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache()
             .clear();
-        self.query_with_cached_metadata(sql).await
+        self.query_with_cached_metadata_and_batches(sql).await
     }
 
     /// Like [`Self::query`], but keeps the file metadata cached by earlier
     /// queries, so the output shows the I/O of a warm read.
-    pub(crate) async fn query_with_cached_metadata(&self, sql: &str) -> String {
-        self.trace_query(sql, |_| {}).await
+    async fn query_with_cached_metadata(&self, sql: &str) -> String {
+        self.query_with_cached_metadata_and_batches(sql).await.0
     }
 
-    /// Returns the trace and batches from the same execution with a warm cache.
+    /// Returns the trace and batches from the same execution without clearing the cache.
     async fn query_with_cached_metadata_and_batches(
         &self,
         sql: &str,
     ) -> (String, Vec<RecordBatch>) {
-        let mut batches = Vec::new();
-        let trace = self.trace_query(sql, |batch| batches.push(batch)).await;
-        (trace, batches)
-    }
-
-    async fn trace_query(
-        &self,
-        sql: &str,
-        mut on_batch: impl FnMut(RecordBatch),
-    ) -> String {
         self.events.lock().unwrap().clear();
         self.requests.store(0, Ordering::SeqCst);
 
@@ -563,6 +590,7 @@ impl ParquetIoTest {
         let mut stream = df.execute_stream().await.unwrap();
 
         let mut row_count = 0;
+        let mut batches = vec![];
         while let Some(batch) = stream.next().await {
             let batch = batch.unwrap();
             row_count += batch.num_rows();
@@ -570,7 +598,7 @@ impl ParquetIoTest {
                 .lock()
                 .unwrap()
                 .push(format!("Produce batch ({} rows)", batch.num_rows()));
-            on_batch(batch);
+            batches.push(batch);
         }
 
         let recorded = self.events.lock().unwrap().clone();
@@ -578,7 +606,7 @@ impl ParquetIoTest {
         for event in recorded {
             let _ = writeln!(output, "{event}");
         }
-        output
+        (output, batches)
     }
 }
 

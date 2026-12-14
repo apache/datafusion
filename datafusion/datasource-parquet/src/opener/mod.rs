@@ -5539,7 +5539,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_delayed_offset_index_does_not_replace_complete_index() {
+    async fn test_deferred_page_index_promotion_preserves_first_complete_index() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
         let schema = batch.schema();
@@ -5583,9 +5583,15 @@ mod test {
             ]),
         );
 
-        // Pause both opens after obtaining the same cached footer, then finish
-        // the complete load before letting the offset-only scan load its index.
+        // Give every opener the same cached footer before allowing the first
+        // full index load to finish.
         let full = predicate_scan
+            .prepare_open_file(file.clone())
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        let competing_full = predicate_scan
             .prepare_open_file(file.clone())
             .unwrap()
             .load()
@@ -5601,6 +5607,10 @@ mod test {
         assert!(Arc::ptr_eq(
             full.reader_metadata.metadata(),
             delayed.reader_metadata.metadata(),
+        ));
+        assert!(Arc::ptr_eq(
+            full.reader_metadata.metadata(),
+            competing_full.reader_metadata.metadata(),
         ));
         let mut full = full.prepare_filters().unwrap().prune_row_groups().unwrap();
         let mut delayed = delayed
@@ -5623,6 +5633,20 @@ mod test {
             .unwrap();
         assert!(partial.has_offset_indexes());
         assert!(!partial.has_column_indexes());
+
+        // This result is complete, so only the atomic original-entry check
+        // prevents it from replacing the first promotion.
+        let competing_full = competing_full
+            .prepare_filters()
+            .unwrap()
+            .prune_row_groups()
+            .unwrap()
+            .load_page_index()
+            .await
+            .unwrap();
+        let competing = competing_full.prepared.loaded.reader_metadata.metadata();
+        assert!(competing.page_index().unwrap().is_complete());
+        assert!(!Arc::ptr_eq(competing, complete));
 
         let before_reopen = counter_metric_value(&metrics, "bytes_scanned");
         let warm = predicate_scan
