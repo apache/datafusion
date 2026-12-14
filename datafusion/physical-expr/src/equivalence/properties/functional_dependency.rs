@@ -74,11 +74,16 @@ impl EquivalenceProperties {
             let valid = !indices.is_empty()
                 && indices.iter().all(|&idx| idx < num_columns)
                 && (matches!(constraint, Constraint::PrimaryKey(_)) || non_nullable());
-            valid.then(|| FunctionalDependency {
+            if !valid {
+                return None;
+            }
+            let dependents = (0..num_columns)
+                .filter(|idx| !indices.contains(idx))
+                .collect::<Vec<_>>();
+            // A key over every column determines nothing.
+            (!dependents.is_empty()).then(|| FunctionalDependency {
                 determinant: indices.clone(),
-                dependents: (0..num_columns)
-                    .filter(|idx| !indices.contains(idx))
-                    .collect(),
+                dependents,
             })
         });
         self.functional_dependencies
@@ -350,6 +355,14 @@ mod tests {
             }]
         );
         Ok(())
+    }
+
+    #[test]
+    fn key_over_every_column_has_no_dependency() {
+        let schema = schema(&[("a", false), ("b", false)]);
+        let properties =
+            EquivalenceProperties::new(schema).with_constraints(primary_key(vec![0, 1]));
+        assert!(properties.all_functional_dependencies().is_empty());
     }
 
     #[test]

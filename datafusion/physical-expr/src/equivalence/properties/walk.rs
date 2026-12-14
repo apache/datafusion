@@ -174,6 +174,8 @@ impl<'a> SortKeyWalk<'a> {
                 .map(|ordering| walk.skip_fixed(ordering, 0))
                 .collect();
         }
+        // Columns that a constant key determines are fixed from the start.
+        walk.pin_determined();
         walk
     }
 

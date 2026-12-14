@@ -381,6 +381,43 @@ FROM items JOIN sales ON s_item = i_id ORDER BY s_item, s_day;
 2 bread 3 8
 3 cheese 2 4
 
+# A filter that makes the join key constant also fixes the columns it determines.
+query TT
+EXPLAIN SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 GROUP BY s_item, i_name;
+----
+physical_plan
+01)AggregateExec: mode=Single, gby=[s_item@1 as s_item, i_name@0 as i_name], aggr=[sum(sales.s_qty)], group_clustering_mode=Full
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[i_name@1, s_item@2, s_qty@3]
+03)----FilterExec: i_id@0 = 1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+05)----FilterExec: s_item@0 = 1
+06)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_qty], output_ordering=[s_item@0 ASC NULLS LAST], file_type=csv, has_header=true
+
+query TT
+EXPLAIN SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 ORDER BY s_item, i_name, s_day;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[s_item@2, i_name@1, s_day@3]
+02)--FilterExec: i_id@0 = 1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+04)--FilterExec: s_item@0 = 1
+05)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_day], output_ordering=[s_item@0 ASC NULLS LAST, s_day@1 ASC NULLS LAST], file_type=csv, has_header=true
+
+query ITI
+SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 GROUP BY s_item, i_name;
+----
+1 apple 8
+
+query ITI
+SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 ORDER BY s_item, i_name, s_day;
+----
+1 apple 1
+1 apple 2
+
 statement ok
 DROP TABLE sales;
 
