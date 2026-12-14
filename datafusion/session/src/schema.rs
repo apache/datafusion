@@ -84,6 +84,11 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// Drops the `name` table or view, for `DROP TABLE`, `DROP VIEW` and
     /// `CREATE OR REPLACE`. Returns `Ok(false)` if it does not exist.
     ///
+    /// `CREATE OR REPLACE TABLE ... AS` plans its query before it calls this
+    /// method and runs the query afterwards, so the query can read the table
+    /// being dropped. If this method deletes the table's data files, that
+    /// query can fail, and DataFusion then drops the new table too.
+    ///
     /// The default calls [`Self::deregister_table`].
     async fn drop_table(&self, state: &dyn Session, name: &str) -> Result<bool> {
         let _ = state;
@@ -123,6 +128,28 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
 }
 
 /// The table that `CREATE TABLE` passes to [`SchemaProvider::create_table`].
+///
+/// # Example
+///
+/// ```
+/// # use std::collections::HashMap;
+/// # use std::sync::Arc;
+/// # use arrow_schema::{DataType, Field, Schema};
+/// # use datafusion_common::{Constraint, Constraints};
+/// # use datafusion_expr::lit;
+/// # use datafusion_session::TableDefinition;
+/// let schema = Arc::new(Schema::new(vec![
+///     Field::new("id", DataType::Int64, false),
+///     Field::new("score", DataType::Float64, true),
+/// ]));
+/// let primary_key = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+/// let definition = TableDefinition::new(schema)
+///     .with_constraints(primary_key)
+///     .with_column_defaults(HashMap::from([("score".to_string(), lit(0.0))]));
+///
+/// assert_eq!(definition.schema.fields().len(), 2);
+/// assert_eq!(definition.column_defaults["score"], lit(0.0));
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TableDefinition {
