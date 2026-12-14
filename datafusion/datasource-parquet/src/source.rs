@@ -323,6 +323,8 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
+    /// See [`Self::with_pushdown_dynamic_filters`].
+    pushdown_dynamic_filters: bool,
 }
 
 impl ParquetSource {
@@ -352,6 +354,7 @@ impl ParquetSource {
             reverse_rows: false,
             memory_pool: None,
             sort_order_for_reorder: None,
+            pushdown_dynamic_filters: true,
         }
     }
 
@@ -443,6 +446,28 @@ impl ParquetSource {
     /// Return the value described in [`Self::with_pushdown_filters`]
     pub(crate) fn pushdown_filters(&self) -> bool {
         self.table_parquet_options.global.pushdown_filters
+    }
+
+    /// If false, dynamic filters (such as a hash join's build-side keys or a
+    /// TopK threshold) stay out of the row filter that
+    /// [`Self::with_pushdown_filters`] enables, and
+    /// [`FileSource::try_pushdown_filters`] reports them as not pushed down.
+    /// The scan still prunes files, row groups and pages by them.
+    ///
+    /// The operator that publishes a dynamic filter applies it to every row
+    /// anyway, so filtering rows by it in the scan as well only pays off when
+    /// it rejects many of them. Defaults to true.
+    pub fn with_pushdown_dynamic_filters(
+        mut self,
+        pushdown_dynamic_filters: bool,
+    ) -> Self {
+        self.pushdown_dynamic_filters = pushdown_dynamic_filters;
+        self
+    }
+
+    /// Return the value described in [`Self::with_pushdown_dynamic_filters`]
+    pub fn pushdown_dynamic_filters(&self) -> bool {
+        self.pushdown_dynamic_filters
     }
 
     /// If true, the `RowFilter` made by `pushdown_filters` may try to
@@ -635,6 +660,7 @@ impl FileSource for ParquetSource {
             parquet_file_reader_factory,
             schema_provider: self.schema_provider.clone(),
             pushdown_filters: self.pushdown_filters(),
+            pushdown_dynamic_filters: self.pushdown_dynamic_filters,
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -924,8 +950,22 @@ impl FileSource for ParquetSource {
             )
             .with_updated_node(source));
         }
+        // A dynamic filter left out of the row filter only prunes, so the
+        // parent still has to apply it.
         Ok(FilterPushdownPropagation::with_parent_pushdown_result(
-            filters.iter().map(|f| f.discriminant).collect(),
+            filters
+                .iter()
+                .map(|f| {
+                    if !self.pushdown_dynamic_filters
+                        && DynamicFilterTracking::classify(&f.predicate)
+                            .contains_dynamic_filter()
+                    {
+                        PushedDown::No
+                    } else {
+                        f.discriminant
+                    }
+                })
+                .collect(),
         )
         .with_updated_node(source))
     }
@@ -1170,6 +1210,7 @@ impl FileSource for ParquetSource {
             // Runtime only: set when the scan is opened.
             memory_pool: _,
             sort_order_for_reorder,
+            pushdown_dynamic_filters,
         } = self;
 
         if schema_provider.is_some() {
@@ -1202,6 +1243,7 @@ impl FileSource for ParquetSource {
             reverse_row_groups: *reverse_row_groups,
             reverse_rows: *reverse_rows,
             metadata_size_hint,
+            pushdown_dynamic_filters: Some(*pushdown_dynamic_filters),
         };
         Ok(Some(protobuf::FileSourceNode {
             file_source_type: Some(FileSourceType::Parquet(node)),
@@ -1237,6 +1279,7 @@ impl ParquetSource {
             reverse_row_groups,
             reverse_rows,
             metadata_size_hint,
+            pushdown_dynamic_filters,
         } = node;
 
         let schema: Arc<Schema> = Arc::new(
@@ -1315,6 +1358,7 @@ impl ParquetSource {
         source.reverse_row_groups = *reverse_row_groups;
         source.reverse_rows = *reverse_rows;
         source.metadata_size_hint = metadata_size_hint;
+        source.pushdown_dynamic_filters = pushdown_dynamic_filters.unwrap_or(true);
 
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
@@ -2380,6 +2424,44 @@ mod tests {
             assert!(
                 out.contains("sort_order_for_reorder=[a@0 ASC]"),
                 "{mode:?} display must surface sort_order_for_reorder, got: {out}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_reports_prune_only_dynamic_filters_unhandled() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{col, lit as logical_lit};
+        use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+        use datafusion_physical_expr::planner::logical2physical;
+        use datafusion_physical_plan::filter_pushdown::PushedDown;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let config = ConfigOptions::default();
+        for pushdown_dynamic_filters in [true, false] {
+            let source = ParquetSource::new(Arc::clone(&schema))
+                .with_pushdown_filters(true)
+                .with_pushdown_dynamic_filters(pushdown_dynamic_filters);
+            let fixed = logical2physical(&col("k").gt(logical_lit(0)), &schema);
+            let dynamic: Arc<dyn PhysicalExpr> =
+                Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![logical2physical(&col("k"), &schema)],
+                    logical2physical(&col("k").eq(logical_lit(1)), &schema),
+                ));
+            let prop = source
+                .try_pushdown_filters(vec![fixed, dynamic], &config)
+                .unwrap();
+
+            assert!(matches!(prop.filters[0], PushedDown::Yes));
+            assert_eq!(
+                matches!(prop.filters[1], PushedDown::Yes),
+                pushdown_dynamic_filters
+            );
+            // The scan keeps the dynamic filter either way, to prune by it.
+            let predicate = prop.updated_node.unwrap().filter().unwrap();
+            assert!(
+                DynamicFilterTracking::classify(&predicate).contains_dynamic_filter()
             );
         }
     }

@@ -796,3 +796,120 @@ async fn pushed_down_predicate_reports_the_original_error() {
         "expected the original cast error, got {root:?}"
     );
 }
+
+/// A probe scan whose dynamic filters only prune
+/// (`ParquetSource::with_pushdown_dynamic_filters(false)`) reports the hash
+/// join's filter as not pushed down, yet the join still fills it: the scan
+/// skips the row groups that hold no build key and filters no row by the keys.
+#[tokio::test]
+async fn hash_join_dynamic_filter_prunes_probe_without_filtering_rows() {
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::ParquetSource;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_common::{JoinType, NullEquality};
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+    use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_physical_expr::expressions::col;
+    use datafusion_physical_optimizer::PhysicalOptimizerRule;
+    use datafusion_physical_optimizer::filter_pushdown::FilterPushdown;
+
+    use crate::parquet::utils::MetricsFinder;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    // Four row groups of ten keys: [0, 10), [10, 20), [20, 30), [30, 40).
+    let probe = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(0..40))],
+    )
+    .unwrap();
+    let tempdir = TempDir::new().unwrap();
+    let path = tempdir.path().join("probe.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(&path).unwrap(),
+        Arc::clone(&schema),
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&probe).unwrap();
+    writer.close().unwrap();
+    let file_size = std::fs::metadata(&path).unwrap().len();
+    let build = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![12, 15]))],
+    )
+    .unwrap();
+
+    let mut config = ConfigOptions::default();
+    config.execution.parquet.pushdown_filters = true;
+    config.optimizer.enable_dynamic_filter_pushdown = true;
+    let ctx = SessionContext::new_with_config(SessionConfig::from(config.clone()));
+
+    // Rows the probe scan's row filter drops, for each setting.
+    for (pushdown_dynamic_filters, expected_rows_pruned) in [(true, 8), (false, 0)] {
+        let source = ParquetSource::new(Arc::clone(&schema))
+            .with_pushdown_filters(true)
+            .with_pushdown_dynamic_filters(pushdown_dynamic_filters);
+        let probe_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(source),
+            )
+            .with_file(PartitionedFile::new(
+                path.to_str().unwrap().to_string(),
+                file_size,
+            ))
+            .build(),
+        );
+        let build_scan = MemorySourceConfig::try_new_exec(
+            &[vec![build.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let join = Arc::new(
+            HashJoinExec::try_new(
+                build_scan,
+                probe_scan,
+                vec![(col("k", &schema).unwrap(), col("k", &schema).unwrap())],
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let plan = FilterPushdown::new_post_optimization()
+            .optimize(join, &config)
+            .unwrap();
+
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+
+        let metrics = MetricsFinder::find_metrics(plan.as_ref()).unwrap();
+        let row_groups_pruned = match metrics.sum_by_name("row_groups_pruned_statistics")
+        {
+            Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) => pruning_metrics.pruned(),
+            other => panic!("unexpected row_groups_pruned_statistics: {other:?}"),
+        };
+        assert_eq!(row_groups_pruned, 3, "{pushdown_dynamic_filters}");
+        assert_eq!(
+            metrics
+                .sum_by_name("pushdown_rows_pruned")
+                .map(|m| m.as_usize()),
+            Some(expected_rows_pruned),
+            "{pushdown_dynamic_filters}"
+        );
+    }
+}
