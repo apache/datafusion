@@ -11,7 +11,6 @@ use crate::DefaultParquetFileReaderFactory;
 use crate::ParquetFileReaderFactory;
 use crate::ParquetFileSchemaProvider;
 use crate::opener::ParquetMorselizer;
-use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use crate::schema_coercion::dictionary_reads_enabled;
@@ -25,6 +24,7 @@ use datafusion_common::config::EncryptionFactoryOptions;
 use datafusion_datasource::as_file_source;
 use datafusion_datasource::file_stream::FileOpener;
 use datafusion_datasource::morsel::Morselizer;
+use datafusion_pruning::PruningPredicateBuilder;
 
 use arrow::datatypes::TimeUnit;
 use datafusion_common::config::TableParquetOptions;
@@ -825,13 +825,14 @@ impl FileSource for ParquetSource {
                 // Instead, we use the logical schema of the file (the table schema without partition columns).
                 if let Some(predicate) = &self.predicate {
                     let predicate_creation_errors = Count::new();
-                    if let Some(pruning_predicate) = build_pruning_predicates(
-                        Some(predicate),
-                        self.table_schema.table_schema(),
-                        ArrowStatisticsResolver::new(self.table_schema.table_schema()),
-                        &predicate_creation_errors,
-                        self.max_in_list_size(),
-                    ) {
+                    let table_schema = self.table_schema.table_schema();
+                    if let Some(pruning_predicate) = PruningPredicateBuilder::new()
+                        .with_file_schema(Arc::clone(table_schema))
+                        .with_resolver(ArrowStatisticsResolver::new(table_schema))
+                        .with_error_counter(&predicate_creation_errors)
+                        .with_max_in_list_size(self.max_in_list_size())
+                        .build(Arc::clone(predicate))
+                    {
                         let mut guarantees = pruning_predicate
                             .literal_guarantees()
                             .iter()
@@ -1295,14 +1296,17 @@ impl ParquetSource {
         let store = ctx
             .task_ctx()
             .runtime_env()
-            .object_store(object_store_url)?;
+            .object_store(&object_store_url)?;
         let metadata_cache = ctx
             .task_ctx()
             .runtime_env()
             .cache_manager
             .get_file_metadata_cache();
-        let reader_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            object_store_url,
+            metadata_cache,
+        ));
 
         let mut source = ParquetSource::new(table_schema)
             .with_parquet_file_reader_factory(reader_factory)
@@ -1512,6 +1516,7 @@ mod tests {
         use datafusion_datasource::PartitionedFile;
         use datafusion_execution::cache::cache_manager::FileMetadataCache;
         use datafusion_execution::cache::default_cache::DefaultCache;
+        use datafusion_execution::object_store::ObjectStoreUrl;
         use object_store::memory::InMemory;
         use parquet::arrow::async_reader::AsyncFileReader;
 
@@ -1536,7 +1541,11 @@ mod tests {
         let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024));
         let source = ParquetSource::new(Arc::new(Schema::empty()))
             .with_parquet_file_reader_factory(Arc::new(
-                CachedParquetFileReaderFactory::new(Arc::clone(&store), cache),
+                CachedParquetFileReaderFactory::new(
+                    Arc::clone(&store),
+                    ObjectStoreUrl::parse("memory://").unwrap(),
+                    cache,
+                ),
             ));
         let factory = source.parquet_file_reader_factory().unwrap();
         assert!(factory.is::<CachedParquetFileReaderFactory>());

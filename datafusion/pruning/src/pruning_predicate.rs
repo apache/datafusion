@@ -26,7 +26,8 @@ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
-use crate::{ColumnResolver, PruningStatisticsSource, StatisticsResolver};
+use crate::{ColumnResolver, StatisticsResolver};
+use crate::{Guarantee, LiteralGuarantee};
 use datafusion_common::error::Result;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
 use datafusion_common::{_internal_datafusion_err, assert_eq_or_internal_err};
@@ -36,7 +37,6 @@ use datafusion_common::{
 };
 use datafusion_expr_common::casts::try_cast_literal_to_type;
 use datafusion_expr_common::operator::Operator;
-use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::joins::HashTableLookupExpr;
@@ -455,7 +455,7 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
     ///
     /// The predicate stores the key that `resolver` returns for an
     /// expression. [`PruningPredicate::prune`] then takes a
-    /// [`PruningStatisticsSource`] for that key type, and passes the key
+    /// [`PruningStatistics`] for that key type, and passes the key
     /// to it. See [`StatisticsResolver`] for the rules.
     pub fn with_resolver<R2: StatisticsResolver>(
         self,
@@ -591,7 +591,7 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         let predicate_expr =
             PhysicalExprSimplifier::new(&predicate_schema).simplify(predicate_expr)?;
         let literal_guarantees =
-            LiteralGuarantee::analyze_with(&predicate, |expr| ctx.resolve(expr));
+            LiteralGuarantee::analyze_with_resolver(&predicate, &self.resolver);
 
         Ok(PruningPredicate {
             schema: file_schema,
@@ -729,7 +729,7 @@ impl PruningPredicate {
         let mut seen = HashSet::with_capacity(self.literal_guarantees.len());
         self.literal_guarantees
             .iter()
-            .map(|guarantee| guarantee.column.name())
+            .map(|guarantee| guarantee.key.name())
             // avoid duplicates
             .filter(|name| seen.insert(*name))
             .map(|s| s.to_string())
@@ -752,7 +752,7 @@ impl<K> PruningPredicate<K> {
     /// simplified version `b`. See [`ExprSimplifier`] to simplify expressions.
     ///
     /// [`ExprSimplifier`]: https://docs.rs/datafusion/latest/datafusion/optimizer/simplify_expressions/struct.ExprSimplifier.html
-    pub fn prune<S: PruningStatisticsSource<K> + ?Sized>(
+    pub fn prune<S: PruningStatistics<K> + ?Sized>(
         &self,
         statistics: &S,
     ) -> Result<Vec<bool>>
@@ -764,7 +764,7 @@ impl<K> PruningPredicate<K> {
         // Try to prove the predicate can't be true for the containers based on
         // literal guarantees
         for LiteralGuarantee {
-            column: key,
+            key,
             guarantee,
             literals,
         } in &self.literal_guarantees
@@ -829,7 +829,7 @@ impl<K> PruningPredicate<K> {
     /// expression is guaranteed to be `null` or `false`.
     ///
     /// [`Self::prune`] checks each guarantee with
-    /// [`PruningStatisticsSource::contained`]. [`LiteralGuarantee::column`]
+    /// [`PruningStatistics::contained`]. [`LiteralGuarantee::key`]
     /// holds the key that `prune` passes to `contained`.
     pub fn literal_guarantees(&self) -> &[LiteralGuarantee<K>] {
         &self.literal_guarantees
@@ -1254,7 +1254,7 @@ impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
 /// -------+--------
 ///   5    | 1000
 /// ```
-fn build_statistics_record_batch<K, S: PruningStatisticsSource<K> + ?Sized>(
+fn build_statistics_record_batch<K, S: PruningStatistics<K> + ?Sized>(
     statistics: &S,
     required_columns: &RequiredColumns<K>,
 ) -> Result<RecordBatch>
@@ -1658,14 +1658,25 @@ fn build_single_column_expr<R: StatisticsResolver>(
     }
 }
 
-/// Given an expression reference to `expr`, if `expr` is a column expression,
-/// returns a pruning expression in terms of IsNull that will evaluate to true
-/// if the column may contain null, and false if definitely does not
-/// contain null.
-/// If `with_not` is true, build a pruning expression for `col IS NOT NULL`: `col_count != col_null_count`
-/// The pruning expression evaluates to true ONLY if the column definitely CONTAINS
-/// at least one NULL value.  In this case we can know that `IS NOT NULL` can not be true and
-/// thus can prune the row group / value
+/// Given an expression reference to `expr`, returns a pruning expression over
+/// the null count statistics of `expr`, or `None` if it has none.
+///
+/// If `with_not` is false, builds the pruning expression for `expr IS NULL`:
+/// `null_count > 0`. It evaluates to true if the container may hold a null,
+/// and to false if it definitely holds none, so that the container can be
+/// pruned.
+///
+/// If `with_not` is true, builds the pruning expression for `expr IS NOT NULL`:
+/// `null_count != row_count`. It evaluates to true if the container may hold a
+/// non-null value, and to false only if every row is known to be null, so only
+/// then can the container be pruned. A container with an unknown null count is
+/// kept.
+///
+/// `expr` is an expression that the statistics resolver has statistics for, such
+/// as a column. If it has none and is a cast that preserves nulls and cannot
+/// introduce any (see `CastExpr::is_bigger_cast`), the null count of the cast
+/// equals that of its input, so the helper looks through the cast to the
+/// expression beneath.
 fn build_is_null_column_expr<R: StatisticsResolver>(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &PredicateBuildContext<'_, R>,
@@ -1708,6 +1719,17 @@ fn build_is_null_column_expr<R: StatisticsResolver>(
                 })
                 .ok()
         }
+    } else if let Some(cast) = expr.downcast_ref::<phys_expr::CastExpr>() {
+        // A cast that preserves nulls and cannot introduce any leaves the null
+        // count unchanged. The schema adapter adds one when a nullable table
+        // column sits over a REQUIRED file column, so look through it to the
+        // expression beneath.
+        let from = cast.expr().data_type(ctx.schema).ok()?;
+        cast.is_bigger_cast(&from)
+            .then(|| {
+                build_is_null_column_expr(cast.expr(), ctx, required_columns, with_not)
+            })
+            .flatten()
     } else {
         None
     }
@@ -6460,6 +6482,124 @@ mod tests {
             &statistics,
             expected_ret,
         );
+    }
+
+    /// `v` cast to a nullable field of its own type, which is what the schema
+    /// adapter builds for a nullable table column over a REQUIRED file column.
+    fn nullable_cast_of_required_column() -> (SchemaRef, Arc<dyn PhysicalExpr>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new_with_target_field(
+                column,
+                Arc::new(Field::new("v", DataType::Int64, true)),
+                None,
+            ));
+        (schema, cast)
+    }
+
+    /// An OPTIONAL `Int32` file column widened to `Int64`, a cast that keeps
+    /// nulls and the null count as they are.
+    fn widened_optional_int32_column() -> (SchemaRef, Arc<dyn PhysicalExpr>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new(column, DataType::Int64, None));
+        (schema, cast)
+    }
+
+    #[test]
+    fn prune_is_null_through_widening_cast() -> Result<()> {
+        let (schema, cast) = widened_optional_int32_column();
+        // Containers hold no nulls, some nulls, only nulls, and unknown nulls
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new()
+                .with_null_counts(vec![Some(0), Some(3), Some(10), None])
+                .with_row_counts(vec![Some(10), Some(10), Some(10), Some(10)]),
+        );
+
+        // IS NULL can only match a container that may hold a null
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(is_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![false, true, true, true]);
+
+        // IS NOT NULL can match unless every row of the container is null
+        let is_not_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNotNullExpr::new(cast));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_not_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true, false, true]);
+        Ok(())
+    }
+
+    /// The shape of a TopK dynamic filter, `v IS NULL OR v < threshold`, over a
+    /// nullable table column whose file column is REQUIRED.
+    #[test]
+    fn prune_topk_filter_through_nullability_only_cast() -> Result<()> {
+        let (schema, cast) = nullable_cast_of_required_column();
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let below_threshold: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::BinaryExpr::new(
+                cast,
+                Operator::Lt,
+                Arc::new(phys_expr::Literal::new(ScalarValue::Int64(Some(100)))),
+            ));
+        let topk: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::BinaryExpr::new(
+            is_null,
+            Operator::Or,
+            below_threshold,
+        ));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(topk)?;
+
+        // Containers hold [500, 600], [10, 20] and [50, 150], none with nulls.
+        // Only the first lies entirely above the threshold.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new_i64(
+                vec![Some(500), Some(10), Some(50)],
+                vec![Some(600), Some(20), Some(150)],
+            )
+            .with_null_counts(vec![Some(0), Some(0), Some(0)])
+            .with_row_counts(vec![Some(10), Some(10), Some(10)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_is_null_through_null_introducing_cast_is_not_pruned() -> Result<()> {
+        // With safe cast options, a string that does not parse becomes NULL, so
+        // a container with no null strings can still yield nulls after the cast.
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::CastExpr::new(
+            column,
+            DataType::Int64,
+            Some(arrow::compute::CastOptions {
+                safe: true,
+                ..Default::default()
+            }),
+        ));
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::IsNullExpr::new(cast));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_null)?;
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_null_counts(vec![Some(0), Some(0)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
     }
 
     #[test]

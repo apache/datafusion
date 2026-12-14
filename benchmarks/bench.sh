@@ -88,7 +88,7 @@ sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries o
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
 topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
 push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
-external_aggr:          External aggregation benchmark on TPC-H dataset (SF=1)
+external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
 wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
                           (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
 predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
@@ -386,8 +386,7 @@ main() {
                     data_h2o_join "BIG" "PARQUET"
                     ;;
                 external_aggr)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
+                    echo "external_aggr: no external data to generate"
                     ;;
                 sort_pushdown|sort_pushdown_sorted)
                     data_sort_pushdown
@@ -745,10 +744,10 @@ data_tpch() {
     # Ensure the target data directory exists
     mkdir -p "${TPCH_DIR}"
 
-    # check if tpchgen-cli is installed
-    if ! command -v tpchgen-cli &> /dev/null
+    # check if tpcgen-cli is installed
+    if ! command -v tpcgen-cli &> /dev/null
     then
-        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli --version ^4 --locked'"
+        echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
         exit 1
     fi
 
@@ -768,8 +767,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " parquet files exist ($FILE exists)."
       else
-          echo " creating parquet files using tpchgen-cli ..."
-          tpchgen-cli parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
+          echo " creating parquet files using tpcgen-cli ..."
+          tpcgen-cli tpch parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
       fi
       return
     fi
@@ -780,8 +779,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " csv files exist ($FILE exists)."
       else
-          echo " creating csv files using tpchgen-cli binary ..."
-          tpchgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
+          echo " creating csv files using tpcgen-cli binary ..."
+          tpcgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
       fi
       return
     fi
@@ -1380,18 +1379,8 @@ run_h2o_window_sorted() {
 
 # Runs the external aggregation benchmark
 run_external_aggr() {
-    # Use TPC-H SF1 dataset
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/external_aggr.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running external aggregation benchmark..."
-
-    # Only parquet is supported.
-    # Since per-operator memory limit is calculated as (total-memory-limit /
-    # number-of-partitions), and by default `--partitions` is set to number of
-    # CPU cores, we set a constant number of partitions to prevent this
-    # benchmark to fail on some machines.
-    debug_run $CARGO_COMMAND --bin external_aggr -- benchmark --partitions 4 --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner external_aggr external_aggr
 }
 
 # Runs the sort pushdown benchmark (without WITH ORDER)
@@ -1399,7 +1388,7 @@ run_external_aggr() {
 # renamed so alphabetical order does NOT match sort key order.
 # This forces the sort pushdown optimizer to reorder files by statistics.
 #
-# tpchgen produces 3 sorted, non-overlapping parquet files:
+# "tpcgen-cli tpch" produces 3 sorted, non-overlapping parquet files:
 #   lineitem.1.parquet: l_orderkey 1 ~ 2M        (lowest keys)
 #   lineitem.2.parquet: l_orderkey 2M ~ 4M
 #   lineitem.3.parquet: l_orderkey 4M ~ 6M       (highest keys)
@@ -1420,7 +1409,7 @@ data_sort_pushdown() {
     TEMP_DIR="${DATA_DIR}/sort_pushdown_temp"
     mkdir -p "${TEMP_DIR}" "${SORT_PUSHDOWN_DIR}"
 
-    tpchgen-cli parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
+    tpcgen-cli tpch parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
 
     # Rename: reverse alphabetical order vs key order
     mv "${TEMP_DIR}/lineitem/lineitem.3.parquet" "${SORT_PUSHDOWN_DIR}/a_part3.parquet"
@@ -1597,14 +1586,11 @@ for file_id in range(n_files):
 }
 
 # Runs the sort pushdown Inexact benchmark (tests RG reorder by statistics).
-# Enables pushdown_filters so TopK's dynamic filter is pushed to the parquet
-# reader for late materialization (only needed for Inexact path).
+# The suite's inexact load file enables pushdown_filters, so TopK's dynamic
+# filter is pushed to the Parquet reader for late materialization.
 run_sort_pushdown_inexact() {
-    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact"
-    RESULTS_FILE="${RESULTS_DIR}/sort_pushdown_inexact.json"
     echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, --sorted DESC)..."
-    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-pushdown --sorted --iterations 5 --path "${INEXACT_DIR}" --queries-path "${SCRIPT_DIR}/queries/sort_pushdown_inexact" -o "${RESULTS_FILE}" ${QUERY_ARG} ${LATENCY_ARG}
+    run_benchmark_runner sort_pushdown_inexact sort_pushdown --subgroup inexact --path "${DATA_DIR}"
 }
 
 # Runs the sort pushdown Inexact benchmark WITHOUT declared ordering.
