@@ -398,3 +398,23 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+[patch.crates-io]
+arrow = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-arith = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-array = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-avro = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-buffer = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-cast = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-cmp = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-csv = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-data = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-flight = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-ipc = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-json = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-ord = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-row = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-schema = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-select = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+arrow-string = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
+parquet = { git = "https://github.com/apache/arrow-rs.git", rev = "bedf5874819d4d7a8c3324809f2d843371716be5" }
