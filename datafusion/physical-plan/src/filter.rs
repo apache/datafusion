@@ -5342,7 +5342,7 @@ mod tests {
     }
 
     // `IS NOT NULL` adds nothing next to a conjunct that already rejects nulls
-    // on the same column, here an OR of LIKEs.
+    // on the same column, here an OR of LIKE predicates.
     #[tokio::test]
     async fn test_filter_statistics_redundant_is_not_null() -> Result<()> {
         let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
