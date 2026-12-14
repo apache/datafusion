@@ -10,7 +10,7 @@ use arrow::datatypes::ArrowNativeTypeOp;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use criterion::Bencher;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use datafusion_common::{ScalarValue, config::Dialect};
@@ -29,7 +29,7 @@ const BENCHMARKS_PATH_1: &str = "../../benchmarks/";
 const BENCHMARKS_PATH_2: &str = "./benchmarks/";
 const CLICKBENCH_DATA_PATH: &str = "data/hits_partitioned/";
 
-/// Create a logical plan from the specified sql (parse + analyze only, NO optimization)
+/// Create a logical plan from the specified sql (parse + SQL planning only, NO analysis or optimization)
 fn logical_plan(ctx: &SessionContext, rt: &Runtime, sql: &str) {
     black_box(rt.block_on(ctx.sql(sql)).unwrap());
 }
@@ -739,13 +739,13 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // ==========================================================================
-    // Optimizer-focused benchmarks
-    // These benchmarks are designed to stress the logical optimizer with
-    // varying plan sizes, expression counts, and node type distributions.
+    // Logical planning benchmarks (parse + SQL-to-logical-plan only)
+    // These stress SQL planning across varying plan sizes, expression counts,
+    // and query shapes; see the `optimizer_*` section below for logical
+    // optimizer benchmarks.
     // ==========================================================================
 
     // --- Deep join trees (many plan nodes, few expressions) ---
-    // Tests optimizer traversal cost as plan node count grows.
     // Each join adds ~3 nodes (Join, TableScan, CrossJoin/Filter).
 
     // Register additional tables for join benchmarks
@@ -810,8 +810,6 @@ fn criterion_benchmark(c: &mut Criterion) {
     });
 
     // --- Wide expressions (few plan nodes, many expressions) ---
-    // Tests expression processing overhead in optimizer rules like
-    // SimplifyExpressions, CommonSubexprEliminate, OptimizeProjections.
 
     // Many WHERE clauses (filter expressions)
     {
@@ -861,8 +859,47 @@ fn criterion_benchmark(c: &mut Criterion) {
         });
     }
 
+    // Nested SELECT statements that each name every column of the one below.
+    // `{depth}_levels` counts the wrappers around the base query over `t700`,
+    // so `8_levels` plans nine SELECT statements.
+    {
+        let named_columns = |qualifier: &str, width: usize| {
+            (0..width)
+                .map(|i| format!("{qualifier}.c{i} AS c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nested_query = |depth: usize, projection: &dyn Fn(&str) -> String| {
+            let mut query = format!("SELECT {} FROM t700", projection("t700"));
+            for level in 0..depth {
+                query = format!(
+                    "SELECT {} FROM ({query}) l{level}",
+                    projection(&format!("l{level}"))
+                );
+            }
+            query
+        };
+        for (width, depth) in [(100, 1), (100, 8), (700, 1), (700, 8)] {
+            let query = nested_query(depth, &|qualifier| named_columns(qualifier, width));
+            c.bench_function(
+                &format!("logical_nested_select_{width}_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+        // Controls for the cases above: the same nesting through qualified
+        // wildcards, whose projections need no USING-column lookup (#26313).
+        // Compare each case with itself across revisions, not with the named
+        // cases, which also differ in parsing and other planning costs.
+        for depth in [1, 8] {
+            let query = nested_query(depth, &|qualifier| format!("{qualifier}.*"));
+            c.bench_function(
+                &format!("logical_nested_qualified_wildcard_700_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+    }
+
     // --- Mixed: deep plan + wide expressions ---
-    // This is the worst case for optimizer: many nodes AND many expressions.
 
     c.bench_function("logical_join_4_with_agg_and_filter", |b| {
         b.iter(|| {
@@ -907,8 +944,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- Subqueries (trigger decorrelation rules) ---
-    // Tests rules like DecorrelatePredicateSubquery, ScalarSubqueryToJoin.
+    // --- Subqueries ---
 
     c.bench_function("logical_correlated_subquery_exists", |b| {
         b.iter(|| {
@@ -956,7 +992,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- UNION queries (test OptimizeUnions, PropagateEmptyRelation) ---
+    // --- UNION queries ---
 
     c.bench_function("logical_union_4_branches", |b| {
         b.iter(|| {
@@ -988,7 +1024,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    // --- DISTINCT (test ReplaceDistinctWithAggregate) ---
+    // --- DISTINCT ---
 
     c.bench_function("logical_distinct_many_columns", |b| {
         let cols: Vec<String> = (0..50).map(|i| format!("a{i}")).collect();
@@ -1247,6 +1283,96 @@ fn criterion_benchmark(c: &mut Criterion) {
                     optimize_plan(&tpcds_ctx, plan)
                 }
             })
+        });
+    }
+
+    let mut queries: Vec<(&str, String)> = vec![
+        (
+            "optimizer_unique_calls",
+            "SELECT sqrt(a0), sqrt(a1) FROM t1".into(),
+        ),
+        (
+            "optimizer_projection_field",
+            "SELECT arrow_field(y)['name'] FROM (SELECT abs(a0) AS y FROM t1) AS t"
+                .into(),
+        ),
+    ];
+    for (name, field) in [
+        ("optimizer_cse_scalar_nested", false),
+        ("optimizer_cse_field_nested", true),
+    ] {
+        let mut expr = "sqrt(a0)".to_string();
+        for level in 1..8 {
+            expr = format!("sqrt({expr} + {level})");
+        }
+        let outer = if field {
+            format!("arrow_field({expr})['name']")
+        } else {
+            format!("{expr} + 1")
+        };
+        queries.push((name, format!("SELECT {outer}, sqrt(a0) FROM t1")));
+    }
+    for (name, sql) in queries {
+        let plan = analyzed_plan(&ctx, &rt, &sql);
+        c.bench_function(name, |b| b.iter(|| optimize_plan(&ctx, &plan)));
+    }
+
+    for (name, signature, value, execute_sql) in [
+        ("parameter", "(BIGINT)", "$1", "EXECUTE bench_stmt(5)"),
+        ("literal", "", "5", "EXECUTE bench_stmt"),
+    ] {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let sql = format!(
+            "PREPARE bench_stmt{signature} AS \
+             SELECT value FROM (SELECT id + {value} AS value, unused \
+             FROM (VALUES (7, 100), (31, 200), (83, 300)) AS t(id, unused)) AS t \
+             WHERE value > 12"
+        );
+        let prepare = rt.block_on(state.create_logical_plan(&sql)).unwrap();
+        rt.block_on(ctx.execute_logical_plan(prepare.clone()))
+            .unwrap();
+        let execute = rt
+            .block_on(ctx.state().create_logical_plan(execute_sql))
+            .unwrap();
+        rt.block_on(async {
+            ctx.execute_logical_plan(execute.clone())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        });
+
+        c.bench_function(&format!("prepare_{name}"), |b| {
+            // PREPARE mutates the session. Exclude fresh-session setup and teardown.
+            b.iter_batched(
+                || {
+                    (
+                        SessionContext::new_with_state(state.clone()),
+                        prepare.clone(),
+                    )
+                },
+                |(ctx, plan)| {
+                    let df = rt.block_on(ctx.execute_logical_plan(plan)).unwrap();
+                    black_box((ctx, df))
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        c.bench_function(&format!("execute_{name}"), |b| {
+            b.iter_batched(
+                || execute.clone(),
+                |plan| {
+                    black_box(
+                        rt.block_on(ctx.execute_logical_plan(plan))
+                            .unwrap()
+                            .into_optimized_plan()
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
+            );
         });
     }
 }
