@@ -745,6 +745,12 @@ struct GenerateSeriesFuncImpl {
 
 impl TableFunctionImpl for GenerateSeriesFuncImpl {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        if let Some(name) = args.arg_names().iter().flatten().next() {
+            return plan_err!(
+                "{} does not support named arguments, got '{name}'",
+                self.name
+            );
+        }
         let exprs = args.exprs();
         if exprs.is_empty() || exprs.len() > 3 {
             return plan_err!("{} function requires 1 to 3 arguments", self.name);

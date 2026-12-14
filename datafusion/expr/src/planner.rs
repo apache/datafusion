@@ -48,6 +48,20 @@ pub trait ContextProvider {
         not_impl_err!("Table Functions are not supported")
     }
 
+    /// Getter for a table function with optional argument names.
+    ///
+    /// When provided, `arg_names` is aligned with `args` where `Some(name)`
+    /// indicates a named argument (`name => value`) and `None` indicates a
+    /// positional argument.
+    fn get_table_function_source_with_names(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        _arg_names: Vec<Option<String>>,
+    ) -> Result<Arc<dyn TableSource>> {
+        self.get_table_function_source(name, args)
+    }
+
     /// Provides an intermediate table that is used to expose a recursive CTE
     /// self-reference during planning and execution.
     ///

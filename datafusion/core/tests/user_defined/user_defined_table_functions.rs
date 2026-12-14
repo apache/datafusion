@@ -230,6 +230,82 @@ async fn test_udtf_type_coercion() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_udtf_named_arguments() -> Result<()> {
+    use datafusion::datasource::MemTable;
+    use std::sync::Mutex;
+
+    type RecordedCall = (Vec<Option<String>>, Vec<Expr>);
+
+    #[derive(Debug, Default)]
+    struct NamedArgsTableFunc {
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+    }
+
+    impl TableFunctionImpl for NamedArgsTableFunc {
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs,
+        ) -> Result<Arc<dyn TableProvider>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((args.arg_names().to_vec(), args.exprs().to_vec()));
+            let schema = Arc::new(arrow::datatypes::Schema::empty());
+            Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
+        }
+    }
+
+    let func = Arc::new(NamedArgsTableFunc::default());
+    let ctx = SessionContext::new();
+    ctx.register_udtf("named_args_udtf", Arc::clone(&func) as _);
+
+    ctx.sql("SELECT * FROM named_args_udtf('a.csv', format => 'csv', header => true)")
+        .await?;
+    ctx.sql("SELECT * FROM named_args_udtf(delimiter => ';', path => 'b.csv')")
+        .await?;
+    ctx.sql("SELECT * FROM named_args_udtf('c.csv')").await?;
+
+    let calls = func.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+
+    assert_eq!(
+        calls[0].0,
+        vec![None, Some("format".to_string()), Some("header".to_string()),]
+    );
+    assert_eq!(
+        calls[0].1,
+        vec![
+            Expr::Literal(ScalarValue::Utf8(Some("a.csv".to_string())), None),
+            Expr::Literal(ScalarValue::Utf8(Some("csv".to_string())), None),
+            Expr::Literal(ScalarValue::Boolean(Some(true)), None),
+        ]
+    );
+
+    assert_eq!(
+        calls[1].0,
+        vec![Some("delimiter".to_string()), Some("path".to_string())]
+    );
+    assert_eq!(
+        calls[1].1,
+        vec![
+            Expr::Literal(ScalarValue::Utf8(Some(";".to_string())), None),
+            Expr::Literal(ScalarValue::Utf8(Some("b.csv".to_string())), None),
+        ]
+    );
+
+    assert_eq!(calls[2].0, vec![None]);
+    assert_eq!(
+        calls[2].1,
+        vec![Expr::Literal(
+            ScalarValue::Utf8(Some("c.csv".to_string())),
+            None
+        )]
+    );
+
+    Ok(())
+}
+
 fn read_csv_batches(csv_path: impl AsRef<Path>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let mut file = File::open(csv_path)?;
     let (schema, _) = Format::default()

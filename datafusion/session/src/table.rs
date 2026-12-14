@@ -733,6 +733,8 @@ pub trait TableProviderFactory: Debug + Sync + Send {
 pub struct TableFunctionArgs<'e, 's> {
     /// Call arguments.
     exprs: &'e [Expr],
+    /// Optional argument names (`Some(name)` for named arguments, `None` for positional).
+    arg_names: &'e [Option<String>],
     /// Session within which the function is called.
     session: &'s dyn Session,
 }
@@ -740,12 +742,32 @@ pub struct TableFunctionArgs<'e, 's> {
 impl<'e, 's> TableFunctionArgs<'e, 's> {
     /// Make a new [`TableFunctionArgs`].
     pub fn new(exprs: &'e [Expr], session: &'s dyn Session) -> Self {
-        Self { exprs, session }
+        Self {
+            exprs,
+            arg_names: &[],
+            session,
+        }
+    }
+
+    /// Attach argument names (`Some(name)` for named arguments, `None` for positional).
+    pub fn with_arg_names(mut self, arg_names: &'e [Option<String>]) -> Self {
+        self.arg_names = arg_names;
+        self
     }
 
     /// Get expressions passed as the called function arguments.
     pub fn exprs(&self) -> &'e [Expr] {
         self.exprs
+    }
+
+    /// Get argument names passed as the called function arguments.
+    ///
+    /// Returns an empty slice when no argument names were supplied, or a slice
+    /// aligned with [`Self::exprs()`] where `Some(name)` indicates a named
+    /// argument (e.g., `name => value`) and `None` indicates a positional
+    /// argument.
+    pub fn arg_names(&self) -> &'e [Option<String>] {
+        self.arg_names
     }
 
     /// Get a session where the table function is called.

@@ -153,25 +153,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if let Some(func_args) = args {
                     let tbl_func_name =
                         name.0.first().unwrap().as_ident().unwrap().to_string();
-                    let args = func_args
-                        .args
-                        .into_iter()
-                        .map(|arg| {
-                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg
-                            {
-                                self.sql_expr_to_logical_expr(
-                                    expr,
-                                    &DFSchema::empty(),
-                                    planner_context,
-                                )
-                            } else {
-                                plan_err!("Unsupported function argument type: {}", arg)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let provider = self
-                        .context_provider
-                        .get_table_function_source(&tbl_func_name, args)?;
+                    let (args, arg_names) = self
+                        .sql_table_function_args_to_logical_expr(
+                            func_args.args,
+                            &DFSchema::empty(),
+                            planner_context,
+                        )?;
+                    let provider =
+                        self.context_provider.get_table_function_source_with_names(
+                            &tbl_func_name,
+                            args,
+                            arg_names,
+                        )?;
                     let plan = LogicalPlanBuilder::scan(
                         TableReference::Bare {
                             table: format!("{tbl_func_name}()").into(),
@@ -270,22 +263,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-                let func_args = args
-                    .into_iter()
-                    .map(|arg| match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(expr),
-                            ..
-                        } => {
-                            self.sql_expr_to_logical_expr(expr, &schema, planner_context)
-                        }
-                        _ => plan_err!("Unsupported function argument: {arg:?}"),
-                    })
-                    .collect::<Result<Vec<Expr>>>()?;
-                let provider = self
-                    .context_provider
-                    .get_table_function_source(tbl_func_ref.table(), func_args)?;
+                let (func_args, arg_names) = self
+                    .sql_table_function_args_to_logical_expr(
+                        args,
+                        &schema,
+                        planner_context,
+                    )?;
+                let provider =
+                    self.context_provider.get_table_function_source_with_names(
+                        tbl_func_ref.table(),
+                        func_args,
+                        arg_names,
+                    )?;
                 let plan =
                     LogicalPlanBuilder::scan(tbl_func_ref.table(), provider, None)?
                         .build()?;
@@ -358,6 +347,42 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 spans: Spans::new(),
             })),
         }
+    }
+
+    fn sql_table_function_args_to_logical_expr(
+        &self,
+        args: Vec<FunctionArg>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<(Vec<Expr>, Vec<Option<String>>)> {
+        let mut func_args = Vec::with_capacity(args.len());
+        let mut arg_names = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    arg_names.push(None);
+                    func_args.push(self.sql_expr_to_logical_expr(
+                        expr,
+                        schema,
+                        planner_context,
+                    )?);
+                }
+                FunctionArg::Named {
+                    name,
+                    arg: FunctionArgExpr::Expr(expr),
+                    ..
+                } => {
+                    arg_names.push(Some(name.value));
+                    func_args.push(self.sql_expr_to_logical_expr(
+                        expr,
+                        schema,
+                        planner_context,
+                    )?);
+                }
+                _ => return plan_err!("Unsupported function argument type: {}", arg),
+            }
+        }
+        Ok((func_args, arg_names))
     }
 }
 
