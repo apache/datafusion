@@ -25,6 +25,8 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
 use datafusion::assert_batches_eq;
+use datafusion::execution::cache::CacheKey;
+use datafusion::execution::cache::cache_manager::FileMetadataCacheKey;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::SessionConfig;
 use insta::assert_snapshot;
@@ -56,7 +58,8 @@ async fn test_page_index_cache_io_repeated_query() {
         Read data page 1 for column 'val' (rg 0) (offsets 120..149)
     Produce batch (1 rows)
     ");
-    assert_snapshot!(test.query_with_cached_metadata(sql).await, @r"
+    let (warm, batches) = test.query_with_cached_metadata_and_batches(sql).await;
+    assert_snapshot!(warm, @r"
     --- Query: SELECT * FROM t WHERE id = 5 (1 rows) ---
     Request 1
         Head (object size and metadata)
@@ -65,7 +68,6 @@ async fn test_page_index_cache_io_repeated_query() {
         Read data page 1 for column 'val' (rg 0) (offsets 120..149)
     Produce batch (1 rows)
     ");
-    let batches = test.ctx.sql(sql).await.unwrap().collect().await.unwrap();
     assert_batches_eq!(
         [
             "+----+-----+",
@@ -95,16 +97,27 @@ async fn test_page_index_cache_io_file_ranges() {
         .to_string();
     assert_eq!(plan.matches("table.parquet:").count(), 2, "{plan}");
 
-    // Partitions run concurrently, so the order of requests (and whether
-    // both ranges read the page index on the first query) varies
-    test.query(sql).await;
-    let warm = test.query_with_cached_metadata(sql).await;
+    // Seed the footer separately: concurrent cold readers may each fill the
+    // cache, whereas this test checks promotion of an existing footer.
+    let seed = test.query("SELECT * FROM t WHERE id >= 0").await;
+    assert!(seed.contains("Read Parquet footer"), "{seed}");
+    assert!(
+        !seed.contains("ColumnIndex") && !seed.contains("OffsetIndex"),
+        "{seed}"
+    );
+    let promoting = test.query_with_cached_metadata(sql).await;
+    assert!(!promoting.contains("Parquet footer"), "{promoting}");
+    assert!(
+        promoting.contains("Read ColumnIndex and OffsetIndex"),
+        "{promoting}"
+    );
+
+    let (warm, batches) = test.query_with_cached_metadata_and_batches(sql).await;
     assert!(!warm.contains("Parquet footer"), "{warm}");
     assert!(!warm.contains("ColumnIndex"), "{warm}");
     assert!(!warm.contains("OffsetIndex"), "{warm}");
     assert!(warm.contains("(rg 0)") && warm.contains("(rg 2)"), "{warm}");
 
-    let batches = test.ctx.sql(sql).await.unwrap().collect().await.unwrap();
     assert_batches_eq!(
         [
             "+------+-----+",
@@ -178,25 +191,27 @@ async fn test_page_index_cache_io_no_column_index() {
 }
 
 /// A cached footer and page index are not reused after the file changes.
-///
-/// The new file has the same layout (only the values of `val` differ), so
-/// the reported byte ranges still describe it.
 #[tokio::test]
 async fn test_page_index_cache_io_changed_file() {
-    let test = page_index_cache_test(three_page_file(VAL, true)).await;
+    // The old middle page excludes val=8. The outer pages keep the row-group
+    // maximum at 10, so row-group statistics cannot exclude the new row.
+    let old = three_page_file([0, 5, 10, 0, 7, 7, 0, 5, 10], true);
+    let new = three_page_file([0, 5, 10, 0, 8, 7, 0, 5, 10], true);
+    assert_eq!(old.len(), new.len());
+    let test = page_index_cache_test(old).await;
     let sql = "SELECT * FROM t WHERE id = 5 AND val = 8";
-    assert_snapshot!(test.query(sql).await, @r"
-    --- Query: SELECT * FROM t WHERE id = 5 AND val = 8 (0 rows) ---
-    Request 1
-        Head (object size and metadata)
-    Request 2
-        Read Parquet footer (offsets 323..836)
-    Request 3
-        Read ColumnIndex and OffsetIndex for columns 'id', 'val' (rg 0) (offsets 178..323)
-    Request 4
-        Read data page 1 for column 'id' (rg 0) (offsets 33..62)
-        Read data page 1 for column 'val' (rg 0) (offsets 120..149)
-    ");
+    let cold = test.query(sql).await;
+    assert!(cold.contains("(0 rows)"), "{cold}");
+    assert!(cold.contains("Read Parquet footer"), "{cold}");
+    assert!(cold.contains("Read ColumnIndex and OffsetIndex"), "{cold}");
+    assert!(!cold.contains("Read data page"), "{cold}");
+    let warm = test.query_with_cached_metadata(sql).await;
+    assert!(warm.contains("(0 rows)"), "{warm}");
+    assert!(!warm.contains("Read Parquet footer"), "{warm}");
+    assert!(
+        !warm.contains("ColumnIndex") && !warm.contains("OffsetIndex"),
+        "{warm}"
+    );
 
     test.ctx
         .runtime_env()
@@ -204,24 +219,71 @@ async fn test_page_index_cache_io_changed_file() {
         .unwrap()
         .put_opts(
             &Path::from("table.parquet"),
-            PutPayload::from(three_page_file(VAL.map(|v| v + 1), true)),
+            PutPayload::from(new),
             PutOptions::default(),
         )
         .await
         .unwrap();
-    assert_snapshot!(test.query_with_cached_metadata(sql).await, @r"
-    --- Query: SELECT * FROM t WHERE id = 5 AND val = 8 (1 rows) ---
-    Request 1
-        Head (object size and metadata)
-    Request 2
-        Read Parquet footer (offsets 323..836)
-    Request 3
-        Read ColumnIndex and OffsetIndex for columns 'id', 'val' (rg 0) (offsets 178..323)
-    Request 4
-        Read data page 1 for column 'id' (rg 0) (offsets 33..62)
-        Read data page 1 for column 'val' (rg 0) (offsets 120..149)
-    Produce batch (1 rows)
-    ");
+    let (trace, batches) = test.query_with_cached_metadata_and_batches(sql).await;
+    assert!(trace.contains("Read Parquet footer"), "{trace}");
+    assert!(
+        trace.contains("Read ColumnIndex and OffsetIndex"),
+        "{trace}"
+    );
+    assert_batches_eq!(
+        [
+            "+----+-----+",
+            "| id | val |",
+            "+----+-----+",
+            "| 5  | 8   |",
+            "+----+-----+",
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
+async fn test_page_index_cache_io_rejected_promotion_keeps_footer() {
+    let test = page_index_cache_test(three_page_file(VAL, true)).await;
+    let footer_only = "SELECT * FROM t WHERE id > 0";
+    let needs_index = "SELECT * FROM t WHERE id = 5";
+    let cache = test
+        .ctx
+        .runtime_env()
+        .cache_manager
+        .get_file_metadata_cache();
+    let key = FileMetadataCacheKey::new(
+        &ObjectStoreUrl::parse("mem://").unwrap(),
+        Path::from("table.parquet"),
+    );
+
+    test.query(footer_only).await;
+    let footer_size = cache.list_entries()[&key].size_bytes;
+    test.query_with_cached_metadata(needs_index).await;
+    assert!(cache.list_entries()[&key].size_bytes > footer_size);
+
+    cache.update_cache_limit(key.size() + footer_size);
+    let cold = test.query(footer_only).await;
+    assert!(cold.contains("Read Parquet footer"), "{cold}");
+    let footer = cache.get(&key).expect("the footer fits");
+
+    let selective = test.query_with_cached_metadata(needs_index).await;
+    assert!(
+        selective.contains("Read ColumnIndex and OffsetIndex"),
+        "{selective}"
+    );
+    assert!(!selective.contains("Read Parquet footer"), "{selective}");
+    let retained = cache
+        .get(&key)
+        .expect("rejected promotion preserves the footer");
+    assert!(Arc::ptr_eq(&footer.file_metadata, &retained.file_metadata));
+
+    let warm = test.query_with_cached_metadata(footer_only).await;
+    assert!(!warm.contains("Read Parquet footer"), "{warm}");
+    assert!(
+        !warm.contains("ColumnIndex") && !warm.contains("OffsetIndex"),
+        "{warm}"
+    );
 }
 
 /// Returns a [`ParquetIoTest`] for `file` that does not collect statistics

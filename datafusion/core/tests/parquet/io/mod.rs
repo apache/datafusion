@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -537,6 +538,24 @@ impl ParquetIoTest {
     /// Like [`Self::query`], but keeps the file metadata cached by earlier
     /// queries, so the output shows the I/O of a warm read.
     pub(crate) async fn query_with_cached_metadata(&self, sql: &str) -> String {
+        self.trace_query(sql, |_| {}).await
+    }
+
+    /// Returns the trace and batches from the same execution with a warm cache.
+    async fn query_with_cached_metadata_and_batches(
+        &self,
+        sql: &str,
+    ) -> (String, Vec<RecordBatch>) {
+        let mut batches = Vec::new();
+        let trace = self.trace_query(sql, |batch| batches.push(batch)).await;
+        (trace, batches)
+    }
+
+    async fn trace_query(
+        &self,
+        sql: &str,
+        mut on_batch: impl FnMut(RecordBatch),
+    ) -> String {
         self.events.lock().unwrap().clear();
         self.requests.store(0, Ordering::SeqCst);
 
@@ -551,6 +570,7 @@ impl ParquetIoTest {
                 .lock()
                 .unwrap()
                 .push(format!("Produce batch ({} rows)", batch.num_rows()));
+            on_batch(batch);
         }
 
         let recorded = self.events.lock().unwrap().clone();

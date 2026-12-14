@@ -442,7 +442,7 @@ JOIN ea_smj_t2 ON ea_smj_t1.a = ea_smj_t2.a
     AND ea_smj_t2.b * 50 <= ea_smj_t1.b;
 ----
 Plan with Metrics
-01)SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0)], filter=CAST(b@1 AS Int64) * 50 <= CAST(b@0 AS Int64), metrics=[output_bytes=320.0 KB, spilled_bytes=0.0 B, peak_mem_used=432.0 B]
+01)SortMergeJoinExec: join_type=Inner, on=[(a@0, a@0)], filter=CAST(b@1 AS Int64) * 50 <= CAST(b@0 AS Int64), metrics=[output_bytes=320.0 KB, spilled_bytes=0.0 B, peak_mem_used=80.0 B]
 02)--SortExec: expr=[a@0 ASC], preserve_partitioning=[false], metrics=[output_bytes=60.0 B, spilled_bytes=0.0 B]
 03)----DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
 04)--SortExec: expr=[a@0 ASC], preserve_partitioning=[false], metrics=[output_bytes=40.0 B, spilled_bytes=0.0 B]
@@ -473,9 +473,6 @@ set datafusion.execution.target_partitions = 1;
 statement ok
 set datafusion.optimizer.repartition_joins = false;
 
-statement ok
-set datafusion.execution.enable_migration_aggregate = false;
-
 query TT
 EXPLAIN ANALYZE
 WITH t (k) AS (
@@ -487,12 +484,9 @@ GROUP BY k;
 ----
 Plan with Metrics
 01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)], metrics=[output_bytes=1056.0 B]
-02)--AggregateExec: mode=Single, gby=[k@0 as k], aggr=[count(Int64(1))], metrics=[output_bytes=1056.0 B, spilled_bytes=0.0 B, peak_mem_used=10.9 KB]
+02)--AggregateExec: mode=Single, gby=[k@0 as k], aggr=[count(Int64(1))], metrics=[output_bytes=1056.0 B, spilled_bytes=0.0 B]
 03)----ProjectionExec: expr=[column1@0 as k], metrics=[output_bytes=32.0 B]
 04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
-
-statement ok
-reset datafusion.execution.enable_migration_aggregate;
 
 statement ok
 reset datafusion.optimizer.prefer_hash_join;

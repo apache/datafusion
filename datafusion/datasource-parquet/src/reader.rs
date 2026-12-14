@@ -11,9 +11,10 @@ use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
 use datafusion_common::HashMap;
 use datafusion_datasource::PartitionedFile;
-use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
-use datafusion_execution::cache::cache_manager::FileMetadata;
-use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadata, FileMetadataCache, FileMetadataCacheKey,
+};
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::TryFutureExt;
@@ -143,34 +144,64 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
 #[derive(Debug)]
 pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
+    object_store_url: ObjectStoreUrl,
     metadata_cache: Arc<FileMetadataCache>,
 }
 
 impl CachedParquetFileReaderFactory {
+    /// Create a factory reading files from `store`, which is the object store
+    /// registered under `object_store_url`.
+    ///
+    /// `object_store_url` is part of the [`FileMetadataCache`] key, so that
+    /// files with the same path in different object stores are cached
+    /// separately.
     pub fn new(
         store: Arc<dyn ObjectStore>,
+        object_store_url: ObjectStoreUrl,
         metadata_cache: Arc<FileMetadataCache>,
     ) -> Self {
         Self {
             store,
+            object_store_url,
             metadata_cache,
         }
     }
 
-    /// Replaces the cached metadata of `object_meta` with `metadata`, which
-    /// was read after [`ParquetFileReader::get_metadata`] (for example a page
-    /// index loaded only once pruning needed it).
-    pub(crate) fn cache_metadata(
+    /// Promote the metadata read by this opener if its original cache entry
+    /// is still current and the complete page index fits in the cache.
+    pub(crate) fn promote_page_index(
         &self,
         object_meta: &ObjectMeta,
+        original: &Arc<ParquetMetaData>,
         metadata: Arc<ParquetMetaData>,
     ) {
-        // `DFParquetMetadata::fetch_metadata` only reuses entries of this type
-        let file_metadata = crate::metadata::CachedParquetMetaData::new(metadata);
-        self.metadata_cache.put(
-            &object_meta.location,
-            CachedFileMetadataEntry::new(object_meta.clone(), Arc::new(file_metadata)),
+        use crate::metadata::CachedParquetMetaData;
+
+        // Offset-only indexes are useful to this reader, but not as a shared upgrade.
+        if !metadata
+            .page_index()
+            .is_some_and(|index| index.is_complete())
+        {
+            return;
+        }
+        let key = FileMetadataCacheKey::new(
+            &self.object_store_url,
+            object_meta.location.clone(),
         );
+        let entry = CachedFileMetadataEntry::new(
+            object_meta.clone(),
+            Arc::new(CachedParquetMetaData::new(metadata)),
+        );
+        self.metadata_cache.replace_if(&key, entry, &|current| {
+            current.is_valid_for(object_meta)
+                && current
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                    .is_some_and(|cached| {
+                        Arc::ptr_eq(original, cached.parquet_metadata())
+                    })
+        });
     }
 }
 
@@ -194,7 +225,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             partitioned_file,
         )
         .with_metadata_hint(metadata_size_hint)
-        .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
+        .with_metadata_cache(Some((
+            Arc::clone(&self.metadata_cache),
+            self.object_store_url.clone(),
+        )));
 
         Ok(Box::new(reader))
     }
@@ -218,7 +252,7 @@ pub struct ParquetFileReader {
     file_metrics: ParquetFileMetrics,
     store: Arc<dyn ObjectStore>,
     partitioned_file: PartitionedFile,
-    metadata_cache: Option<Arc<FileMetadataCache>>,
+    metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     metadata_size_hint: Option<usize>,
 }
 
@@ -255,10 +289,13 @@ impl ParquetFileReader {
         &self.partitioned_file
     }
 
-    /// Set the [`FileMetadataCache`] for this reader
+    /// Set the [`FileMetadataCache`] for this reader, together with the
+    /// [`ObjectStoreUrl`] of the store this file is read from.
+    ///
+    /// See [`DFParquetMetadata::with_file_metadata_cache`] for more details.
     pub fn with_metadata_cache(
         mut self,
-        metadata_cache: Option<Arc<FileMetadataCache>>,
+        metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
     ) -> Self {
         self.metadata_cache = metadata_cache;
         self

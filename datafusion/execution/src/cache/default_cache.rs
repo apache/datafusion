@@ -96,6 +96,17 @@ impl<K: CacheKey, V: CacheValue> DefaultCacheState<K, V> {
             return self.remove(key);
         }
 
+        self.put_admitted(key, value, key_size, total_size, now)
+    }
+
+    fn put_admitted(
+        &mut self,
+        key: &K,
+        value: V,
+        key_size: usize,
+        total_size: usize,
+        now: Instant,
+    ) -> Option<V> {
         let expires = self.ttl.map(|ttl| now + ttl);
         let entry = ValueEntry { value, expires };
 
@@ -206,6 +217,29 @@ impl<K: CacheKey, V: CacheValue> Cache<K, V> for DefaultCache<K, V> {
         state.put(key, value, now)
     }
 
+    fn replace_if(&self, key: &K, value: V, matches: &dyn Fn(&V) -> bool) -> bool {
+        let key_size = key.size();
+        let value_size = value.size();
+        let Some(total_size) = key_size.checked_add(value_size) else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        if value_size == 0 || total_size > state.memory_limit {
+            return false;
+        }
+        let now = self.time_provider.now();
+        let Some(current) = state.lru_queue.peek(key) else {
+            return false;
+        };
+        if current.expires.is_some_and(|expires| now > expires)
+            || !matches(&current.value)
+        {
+            return false;
+        }
+        state.put_admitted(key, value, key_size, total_size, now);
+        true
+    }
+
     fn remove(&self, k: &K) -> Option<V> {
         let mut state = self.state.lock().unwrap();
         state.remove(k)
@@ -292,12 +326,15 @@ mod tests {
     use crate::cache::cache_manager::{
         CachedFileMetadata, DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
     };
-    use crate::cache::cache_manager::{CachedFileMetadataEntry, FileMetadata};
+    use crate::cache::cache_manager::{
+        CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
+    };
     use crate::cache::default_cache::DefaultCache;
     use crate::cache::default_cache::TimeProvider;
     use crate::cache::{Cache, CacheEntryInfo};
     use crate::cache::{CacheKey, CacheValue};
-    use crate::cache::{SchemaFingerprint, TableScopedPath};
+    use crate::cache::{FileMetadataCacheKey, SchemaFingerprint, TableScopedPath};
+    use crate::object_store::ObjectStoreUrl;
     use arrow::array::{Int32Array, ListArray, RecordBatch};
     use arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -413,6 +450,82 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_file_metadata_cache_key_includes_object_store() {
+        let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
+
+        // Same path, size and last modified time in two different stores
+        let object_meta = create_test_object_meta("t/x.parquet", 1024);
+        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
+        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
+        let key_a = FileMetadataCacheKey::new(&url_a, object_meta.location.clone());
+        let key_b = FileMetadataCacheKey::new(&url_b, object_meta.location.clone());
+        assert_ne!(key_a, key_b);
+
+        let metadata_a: Arc<dyn FileMetadata> = Arc::new(TestFileMetadata {
+            metadata: "metadata_a".to_owned(),
+        });
+        let metadata_b: Arc<dyn FileMetadata> = Arc::new(TestFileMetadata {
+            metadata: "metadata_b".to_owned(),
+        });
+
+        // An entry for store A is not visible through store B
+        cache.put(
+            &key_a,
+            CachedFileMetadataEntry::new(object_meta.clone(), metadata_a),
+        );
+        assert!(cache.get(&key_b).is_none());
+
+        cache.put(
+            &key_b,
+            CachedFileMetadataEntry::new(object_meta.clone(), metadata_b),
+        );
+        assert_eq!(cache.len(), 2);
+
+        let cached_metadata = |key: &FileMetadataCacheKey| {
+            let entry = cache.get(key).unwrap();
+            assert!(entry.is_valid_for(&object_meta));
+            Arc::downcast::<TestFileMetadata>(entry.file_metadata)
+                .unwrap()
+                .metadata
+                .clone()
+        };
+        assert_eq!(cached_metadata(&key_a), "metadata_a");
+        assert_eq!(cached_metadata(&key_b), "metadata_b");
+
+        // The same store, through an equal but separately built URL, still hits
+        let key_a_again = FileMetadataCacheKey::new(
+            &ObjectStoreUrl::parse("s3://bucket-a/").unwrap(),
+            Path::from("t/x.parquet"),
+        );
+        assert_eq!(cached_metadata(&key_a_again), "metadata_a");
+
+        // Credentials do not select a different store and are not kept
+        let key_a_with_credentials = FileMetadataCacheKey::new(
+            &ObjectStoreUrl::parse("s3://user:secret@bucket-a").unwrap(),
+            Path::from("t/x.parquet"),
+        );
+        assert_eq!(key_a_with_credentials, key_a);
+        assert_eq!(cached_metadata(&key_a_with_credentials), "metadata_a");
+
+        // Keys list and display with their object store
+        let mut listed: Vec<String> = cache
+            .list_entries()
+            .keys()
+            .map(|key| key.to_string())
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec!["s3://bucket-a/t/x.parquet", "s3://bucket-b/t/x.parquet"]
+        );
+
+        // Removing one store's entry leaves the other
+        cache.remove(&key_a);
+        assert!(cache.get(&key_a).is_none());
+        assert_eq!(cached_metadata(&key_b), "metadata_b");
     }
 
     fn generate_test_metadata_with_size(
@@ -1358,6 +1471,47 @@ mod tests {
             .collect();
         let value = CachedFileList::new(metas);
         (key, value)
+    }
+
+    #[test]
+    fn test_replace_if_preserves_entry_on_rejection() {
+        let key = Path::from("file.parquet");
+        let make_entry = |size| {
+            let (meta, value) = generate_test_metadata_with_size(key.as_ref(), size);
+            CachedFileMetadataEntry::new(meta, value)
+        };
+        let clock = Arc::new(MockTimeProvider::new());
+        let ttl = Duration::from_secs(10);
+        let limit = key.size() + 64;
+        let cache = DefaultCache::new_with_ttl(limit, Some(ttl))
+            .with_time_provider(Arc::<MockTimeProvider>::clone(&clock));
+        let old = make_entry(32);
+        assert!(!cache.replace_if(&key, old.clone(), &|_| true));
+        cache.put(&key, old.clone());
+        cache.get(&key).unwrap();
+        let before = cache.list_entries()[&key].clone();
+        clock.inc(Duration::from_secs(1));
+
+        assert!(!cache.replace_if(&key, make_entry(65), &|_| true));
+        assert!(!cache.replace_if(&key, make_entry(64), &|_| false));
+        let after = cache.list_entries()[&key].clone();
+        assert!(Arc::ptr_eq(&old.file_metadata, &after.value.file_metadata));
+        assert_eq!(before.hits, after.hits);
+        assert_eq!(before.expires, after.expires);
+        assert_eq!(cache.memory_used(), key.size() + 32);
+
+        assert!(cache.replace_if(&key, make_entry(64), &|entry| {
+            Arc::ptr_eq(&old.file_metadata, &entry.file_metadata)
+        }));
+        assert_eq!(cache.memory_used(), limit);
+        clock.inc(ttl + Duration::from_nanos(1));
+        assert!(!cache.replace_if(&key, make_entry(32), &|_| true));
+        assert!(cache.get(&key).is_none());
+
+        // The original put still removes an entry on oversized replacement.
+        cache.put(&key, old);
+        assert!(cache.put(&key, make_entry(65)).is_some());
+        assert!(cache.get(&key).is_none());
     }
 
     #[test]
