@@ -30,6 +30,7 @@ use datafusion_physical_expr_common::physical_expr::{
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use futures::{TryStreamExt, future::poll_fn, stream};
 
+use crate::coop::cooperative;
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{ColumnIndex, JoinOn, OnceAsync, build_join_schema};
 use crate::memory::MemoryStream;
@@ -43,7 +44,8 @@ use crate::{
     ReplaceChildrenOptions, SendableRecordBatchStream, validate_child_count,
 };
 
-use super::stream::{AsOfJoinMetrics, AsOfJoinStream, InputCursor};
+use super::asof_processor::AsOfProcessor;
+use super::stream::{AsOfJoinMetrics, AsOfJoinStream};
 
 /// Physical ordered comparison for an ASOF join.
 #[derive(Debug, Clone)]
@@ -113,36 +115,31 @@ impl AsOfJoinExec {
             build_join_schema(&left_schema, &right_schema, &JoinType::Left);
         let join_schema = Arc::new(join_schema);
         let projection: Option<ProjectionRef> = projection.map(Into::into);
-        let descending = matches!(match_condition.op, Operator::Lt | Operator::LtEq);
-        let equality_options = SortOptions {
+        let sort_options = SortOptions {
             descending: false,
-            nulls_first: true,
-        };
-        let match_options = SortOptions {
-            descending,
             nulls_first: true,
         };
         let mut left_sort_exprs = on
             .iter()
             .map(|(left, _)| PhysicalSortExpr {
                 expr: Arc::clone(left),
-                options: equality_options,
+                options: sort_options,
             })
             .collect::<Vec<_>>();
         left_sort_exprs.push(PhysicalSortExpr {
             expr: Arc::clone(&match_condition.left),
-            options: match_options,
+            options: sort_options,
         });
         let mut right_sort_exprs = on
             .iter()
             .map(|(_, right)| PhysicalSortExpr {
                 expr: Arc::clone(right),
-                options: equality_options,
+                options: sort_options,
             })
             .collect::<Vec<_>>();
         right_sort_exprs.push(PhysicalSortExpr {
             expr: Arc::clone(&match_condition.right),
-            options: match_options,
+            options: sort_options,
         });
         let left_ordering = LexOrdering::new(left_sort_exprs).ok_or_else(|| {
             datafusion_common::internal_datafusion_err!(
@@ -431,9 +428,7 @@ impl ExecutionPlan for AsOfJoinExec {
         let (left_keys, right_keys) = self.on.iter().cloned().unzip();
         let output_schema = self.schema();
         let stream_schema = Arc::clone(&output_schema);
-        let left_match = Arc::clone(&self.match_condition.left);
-        let right_match = Arc::clone(&self.match_condition.right);
-        let match_op = self.match_condition.op;
+        let match_condition = self.match_condition.clone();
         let column_indices = match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
@@ -446,19 +441,25 @@ impl ExecutionPlan for AsOfJoinExec {
             let mut right_fut = right_fut;
             let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
             let right_stream = right_input.stream()?;
-            let stream = AsOfJoinStream::new(
+            let processor = AsOfProcessor::new(
+                left_keys,
+                right_keys,
+                match_condition,
                 Arc::clone(&stream_schema),
-                InputCursor::new(left_stream, left_keys, left_match),
-                InputCursor::new(right_stream, right_keys, right_match),
-                match_op,
                 column_indices,
                 batch_size,
-                metrics,
-                right_input,
             );
-            Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(Box::pin(
-                stream,
-            ))
+            let stream = AsOfJoinStream {
+                schema: stream_schema,
+                left: left_stream,
+                right: right_stream,
+                processor,
+                _right_input: right_input,
+                metrics,
+            };
+            Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(
+                stream.into_stream(),
+            )
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -695,11 +696,9 @@ pub(super) struct BroadcastRightInput {
 
 impl BroadcastRightInput {
     fn stream(&self) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(
-            self.batches.clone(),
-            Arc::clone(&self.schema),
-            None,
-        )?))
+        let stream =
+            MemoryStream::try_new(self.batches.clone(), Arc::clone(&self.schema), None)?;
+        Ok(Box::pin(cooperative(stream)))
     }
 }
 
