@@ -82,9 +82,12 @@ use datafusion_execution::TaskContext;
 use prost::Message;
 use prost::bytes::BufMut;
 
+mod composed;
 pub mod file_formats;
 pub mod from_proto;
 pub mod to_proto;
+
+pub use composed::ComposedLogicalExtensionCodec;
 
 // The wire IDs are local to each payload. Two independent decodes of the same
 // bytes must not cause an optimizer to share observable work across plans.

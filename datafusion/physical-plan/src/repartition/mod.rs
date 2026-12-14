@@ -2113,15 +2113,30 @@ impl ExecutionPlan for RepartitionExec {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        // Delegate to the child and wrap with a new RepartitionExec
-        self.input.try_pushdown_sort(order)?.try_map(|new_input| {
+        // Delegate to the child and wrap with a new RepartitionExec. An `Exact`
+        // child may have split into more partitions; then each output partition
+        // takes rows from several of them and must merge them to stay in order.
+        let result = self.input.try_pushdown_sort(order)?.try_map(|new_input| {
+            let split = new_input.output_partitioning().partition_count() > 1;
             let mut new_repartition =
                 RepartitionExec::try_new(new_input, self.partitioning().clone())?;
-            if self.preserve_order {
+            if self.preserve_order || split {
                 new_repartition = new_repartition.with_preserve_order();
             }
-            Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
-        })
+            Ok::<_, DataFusionError>(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
+        })?;
+        // The merge keeps only the child's output ordering. A child can satisfy
+        // `order` in each partition through a column that is constant there, and
+        // that ordering is lost across partitions, so `Exact` must hold after the
+        // merge too.
+        if let SortOrderPushdownResult::Exact { inner } = &result
+            && !inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(result)
     }
 
     fn repartitioned(

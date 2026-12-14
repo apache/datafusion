@@ -5,12 +5,14 @@
 //! [`LiteralGuarantee`] predicate analysis to determine if a column is a
 //! constant.
 
-use crate::expressions::Column as PhysicalColumn;
-use crate::utils::split_disjunction;
-use crate::{PhysicalExpr, split_conjunction};
 use arrow::array::{Array, RecordBatch};
 use datafusion_common::{Column, HashMap, ScalarValue};
-use datafusion_expr::{Operator, Volatility};
+use datafusion_expr_common::operator::Operator;
+use datafusion_expr_common::signature::Volatility;
+use datafusion_physical_expr::utils::split_disjunction;
+use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+
+use crate::{ColumnResolver, StatisticsResolver};
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
@@ -67,18 +69,15 @@ use std::sync::Arc;
 ///
 /// A guarantee can also be about another expression, for example the struct
 /// field `s.a`. Then `K` is the statistics key of the expression. A
-/// `PruningPredicate<K>` of the `datafusion-pruning` crate creates such
-/// guarantees, and returns them from its `literal_guarantees` method. See
-/// the documentation of that crate for statistics keys.
+/// [`PruningPredicate<K>`](crate::PruningPredicate) creates such guarantees,
+/// and returns them from
+/// [`literal_guarantees`](crate::PruningPredicate::literal_guarantees). See
+/// the [crate documentation](crate) for statistics keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiteralGuarantee<K = Column> {
     /// What the guarantee is about. This is a [`Column`], or the statistics
     /// key of an expression.
-    //
-    // TODO: rename this field to `key`. The name `column` is from the time
-    // when a guarantee was always about a column. A rename breaks every user
-    // of the field, so it needs a release of its own.
-    pub column: K,
+    pub key: K,
     pub guarantee: Guarantee,
     pub literals: HashSet<ScalarValue>,
 }
@@ -100,14 +99,14 @@ impl<K: Clone> LiteralGuarantee<K> {
     /// supported. Returns None otherwise. See [`LiteralGuarantee::analyze`]
     /// to create these structures from an predicate (boolean expression).
     fn new<'a>(
-        column: K,
+        key: K,
         guarantee: Guarantee,
         literals: impl IntoIterator<Item = &'a ScalarValue>,
     ) -> Self {
         let literals: HashSet<_> = literals.into_iter().cloned().collect();
 
         Self {
-            column,
+            key,
             guarantee,
             literals,
         }
@@ -117,11 +116,7 @@ impl<K: Clone> LiteralGuarantee<K> {
     /// to evaluate to `true`.
     ///
     /// This is [`LiteralGuarantee::analyze`] for the expressions that
-    /// `resolve` accepts.
-    ///
-    /// This function is not part of the public API. It is public only
-    /// because `datafusion-pruning` calls it from another crate, and it can
-    /// change without a deprecation.
+    /// `resolver` resolves.
     ///
     /// If more than one `LiteralGuarantee` is returned, they must **all** hold
     /// for the expression to possibly be `true`. If any is not satisfied, the
@@ -130,17 +125,13 @@ impl<K: Clone> LiteralGuarantee<K> {
     /// # Notes:
     /// 1. `expr` must be a boolean expression or inlist expression.
     /// 2. `expr` is not simplified prior to analysis.
-    /// 3. Only the expressions that `resolve` returns a value for get a
-    ///    guarantee. The guarantee stores the value in [`Self::column`].
-    //
-    // TODO: move `LiteralGuarantee` to `datafusion-pruning`. Then this
-    // function is private to that crate and takes a `StatisticsResolver`.
-    #[doc(hidden)]
-    pub fn analyze_with(
+    /// 3. Only the expressions that `resolver` resolves get a guarantee.
+    ///    The guarantee stores the key in [`Self::key`].
+    pub(crate) fn analyze_with_resolver(
         expr: &Arc<dyn PhysicalExpr>,
-        resolve: impl Fn(&Arc<dyn PhysicalExpr>) -> Option<K>,
+        resolver: &impl StatisticsResolver<Key = K>,
     ) -> Vec<Self> {
-        let resolve: Resolve<K> = &resolve;
+        let resolve: Resolve<K> = &|expr| resolver.resolve(expr);
         // split conjunction: <expr> AND <expr> AND ...
         split_conjunction(expr)
             .into_iter()
@@ -149,7 +140,7 @@ impl<K: Clone> LiteralGuarantee<K> {
                 if let Some(cel) = ColOpLit::try_new(expr, resolve) {
                     builder.aggregate_conjunct(&cel)
                 } else if let Some(inlist) =
-                    expr.downcast_ref::<crate::expressions::InListExpr>()
+                    expr.downcast_ref::<datafusion_physical_expr::expressions::InListExpr>()
                 {
                     if let Some(inlist) = ColInList::try_new(inlist, resolve) {
                         builder.aggregate_multi_conjunct(
@@ -294,16 +285,13 @@ impl LiteralGuarantee {
     /// for the expression to possibly be `true`. If any is not satisfied, the
     /// expression is guaranteed to be `null` or `false`.
     ///
-    /// Only columns get a guarantee.
+    /// Only columns get a guarantee. See [`ColumnResolver`].
     ///
     /// # Notes:
     /// 1. `expr` must be a boolean expression or inlist expression.
     /// 2. `expr` is not simplified prior to analysis.
     pub fn analyze(expr: &Arc<dyn PhysicalExpr>) -> Vec<LiteralGuarantee> {
-        Self::analyze_with(expr, |expr| {
-            let column = expr.downcast_ref::<PhysicalColumn>()?;
-            Some(Column::from_name(column.name()))
-        })
+        Self::analyze_with_resolver(expr, &ColumnResolver)
     }
 }
 
@@ -314,10 +302,10 @@ impl<K: Display> Display for LiteralGuarantee<K> {
         sorted_literals.sort();
         match self.guarantee {
             Guarantee::In => {
-                write!(f, "{} in ({})", self.column, sorted_literals.join(", "))
+                write!(f, "{} in ({})", self.key, sorted_literals.join(", "))
             }
             Guarantee::NotIn => {
-                write!(f, "{} not in ({})", self.column, sorted_literals.join(", "))
+                write!(f, "{} not in ({})", self.key, sorted_literals.join(", "))
             }
         }
     }
@@ -449,18 +437,20 @@ struct ProjectedInList<'a, K> {
 
 /// Project necessary per-column guarantees; the original predicate retains tuple correlation.
 fn project_struct_in_list<'a, K>(
-    inlist: &'a crate::expressions::InListExpr,
+    inlist: &'a datafusion_physical_expr::expressions::InListExpr,
     resolve: Resolve<K>,
 ) -> Option<Vec<ProjectedInList<'a, K>>> {
     if inlist.negated() || inlist.is_empty() {
         return None;
     }
-    let expr = inlist.expr().downcast_ref::<crate::ScalarFunctionExpr>()?;
+    let expr = inlist
+        .expr()
+        .downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()?;
     let literal_args = expr
         .args()
         .iter()
         .map(|arg| {
-            arg.downcast_ref::<crate::expressions::Literal>()
+            arg.downcast_ref::<datafusion_physical_expr::expressions::Literal>()
                 .map(|lit| lit.value().clone())
         })
         .collect::<Vec<_>>();
@@ -472,7 +462,8 @@ fn project_struct_in_list<'a, K>(
         .list()
         .iter()
         .map(|value| {
-            let literal = value.downcast_ref::<crate::expressions::Literal>()?;
+            let literal =
+                value.downcast_ref::<datafusion_physical_expr::expressions::Literal>()?;
             let ScalarValue::Struct(array) = literal.value() else {
                 return None;
             };
@@ -490,10 +481,15 @@ fn project_struct_in_list<'a, K>(
     for (accessor_args, source_index) in mapping.fields {
         let column = expr.args().get(source_index)?;
         let key = resolve(column)?;
-        let mut args: Vec<Arc<dyn PhysicalExpr>> =
-            vec![Arc::new(crate::expressions::Column::new("tuple", 0))];
-        args.extend(accessor_args.into_iter().map(crate::expressions::lit));
-        let accessor = crate::ScalarFunctionExpr::try_new(
+        let mut args: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(
+            datafusion_physical_expr::expressions::Column::new("tuple", 0),
+        )];
+        args.extend(
+            accessor_args
+                .into_iter()
+                .map(datafusion_physical_expr::expressions::lit),
+        );
+        let accessor = datafusion_physical_expr::ScalarFunctionExpr::try_new(
             Arc::clone(&mapping.field_accessor),
             args,
             batch.schema_ref(),
@@ -536,7 +532,7 @@ struct ColOpLit<'a, K> {
     expr: &'a Arc<dyn PhysicalExpr>,
     key: K,
     guarantee: Guarantee,
-    lit: &'a crate::expressions::Literal,
+    lit: &'a datafusion_physical_expr::expressions::Literal,
 }
 
 impl<'a, K> ColOpLit<'a, K> {
@@ -547,7 +543,8 @@ impl<'a, K> ColOpLit<'a, K> {
     ///
     /// Returns None otherwise
     fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
-        let binary_expr = expr.downcast_ref::<crate::expressions::BinaryExpr>()?;
+        let binary_expr =
+            expr.downcast_ref::<datafusion_physical_expr::expressions::BinaryExpr>()?;
 
         let (left, op, right) =
             (binary_expr.left(), binary_expr.op(), binary_expr.right());
@@ -556,11 +553,16 @@ impl<'a, K> ColOpLit<'a, K> {
             Operator::NotEq => Guarantee::NotIn,
             _ => return None,
         };
-        let (operand, lit) = match right.downcast_ref::<crate::expressions::Literal>() {
+        let (operand, lit) = match right
+            .downcast_ref::<datafusion_physical_expr::expressions::Literal>()
+        {
             // col <op> literal
             Some(lit) => (left, lit),
             // literal <op> col
-            None => (right, left.downcast_ref::<crate::expressions::Literal>()?),
+            None => (
+                right,
+                left.downcast_ref::<datafusion_physical_expr::expressions::Literal>()?,
+            ),
         };
         Some(Self {
             expr: operand,
@@ -578,7 +580,7 @@ struct ColInList<'a, K> {
     expr: &'a Arc<dyn PhysicalExpr>,
     key: K,
     guarantee: Guarantee,
-    list: Vec<&'a crate::expressions::Literal>,
+    list: Vec<&'a datafusion_physical_expr::expressions::Literal>,
 }
 
 impl<'a, K> ColInList<'a, K> {
@@ -588,7 +590,7 @@ impl<'a, K> ColInList<'a, K> {
     ///
     /// Returns None otherwise
     fn try_new(
-        inlist: &'a crate::expressions::InListExpr,
+        inlist: &'a datafusion_physical_expr::expressions::InListExpr,
         resolve: Resolve<K>,
     ) -> Option<Self> {
         let expr = inlist.expr();
@@ -597,7 +599,7 @@ impl<'a, K> ColInList<'a, K> {
         let literals = inlist
             .list()
             .iter()
-            .map(|e| e.downcast_ref::<crate::expressions::Literal>())
+            .map(|e| e.downcast_ref::<datafusion_physical_expr::expressions::Literal>())
             .collect::<Option<Vec<_>>>()?;
 
         let guarantee = if inlist.negated() {
@@ -623,7 +625,7 @@ enum ColOpLitOrInList<'a, K> {
 
 impl<'a, K> ColOpLitOrInList<'a, K> {
     fn try_new(expr: &'a Arc<dyn PhysicalExpr>, resolve: Resolve<K>) -> Option<Self> {
-        match expr.downcast_ref::<crate::expressions::InListExpr>() {
+        match expr.downcast_ref::<datafusion_physical_expr::expressions::InListExpr>() {
             Some(inlist) => Some(Self::ColInList(ColInList::try_new(inlist, resolve)?)),
             None => ColOpLit::try_new(expr, resolve).map(Self::ColOpLit),
         }
@@ -650,7 +652,7 @@ impl<'a, K> ColOpLitOrInList<'a, K> {
         }
     }
 
-    fn lits(&self) -> Vec<&'a crate::expressions::Literal> {
+    fn lits(&self) -> Vec<&'a datafusion_physical_expr::expressions::Literal> {
         match self {
             Self::ColOpLit(col_op_lit) => vec![col_op_lit.lit],
             Self::ColInList(col_in_list) => col_in_list.list.clone(),
@@ -700,7 +702,7 @@ mod test {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::planner::logical2physical;
+    use datafusion_physical_expr::planner::logical2physical;
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_expr::expr_fn::*;
@@ -714,24 +716,33 @@ mod test {
         test_analyze(lit(true), vec![])
     }
 
+    /// Resolves negations, and no other expression.
+    struct NegativeResolver;
+
+    impl StatisticsResolver for NegativeResolver {
+        type Key = String;
+
+        fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+            expr.is::<datafusion_physical_expr::expressions::NegativeExpr>()
+                .then(|| expr.to_string())
+        }
+    }
+
     #[test]
-    fn test_analyze_with_resolve() {
+    fn test_analyze_with_resolver() {
         let schema = schema();
         // `-b` is the key, and `b` is not
         let analyze = |expr: Expr| {
             let expr = logical2physical(&expr, &schema);
-            LiteralGuarantee::analyze_with(&expr, |expr| {
-                expr.is::<crate::expressions::NegativeExpr>()
-                    .then(|| expr.to_string())
-            })
-            .into_iter()
-            .map(|g| {
-                let mut literals =
-                    g.literals.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-                literals.sort();
-                format!("{} {:?} {}", g.column, g.guarantee, literals.join(","))
-            })
-            .collect::<Vec<_>>()
+            LiteralGuarantee::analyze_with_resolver(&expr, &NegativeResolver)
+                .into_iter()
+                .map(|g| {
+                    let mut literals =
+                        g.literals.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+                    literals.sort();
+                    format!("{} {:?} {}", g.key, g.guarantee, literals.join(","))
+                })
+                .collect::<Vec<_>>()
         };
         let neg = || Expr::Negative(Box::new(col("b")));
 
@@ -1041,9 +1052,9 @@ mod test {
 
     #[test]
     fn test_struct_inlist_guarantees() {
-        use crate::expressions::InListExpr;
         use arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
         use arrow::buffer::NullBuffer;
+        use datafusion_physical_expr::expressions::InListExpr;
 
         let make_expr = |strings: ArrayRef, nulls: Option<NullBuffer>, negated| {
             let schema = Schema::new(vec![
@@ -1375,7 +1386,7 @@ mod test {
 
         let actual = LiteralGuarantee::analyze(&physical_expr)
             .into_iter()
-            .sorted_by_key(|g| g.column.name().to_string())
+            .sorted_by_key(|g| g.key.name().to_string())
             .collect::<Vec<_>>();
         assert_eq!(
             expected, actual,
@@ -1395,7 +1406,7 @@ mod test {
     {
         let literals: Vec<_> = literals.into_iter().map(|s| s.into()).collect();
         LiteralGuarantee {
-            column: Column::from_name(column),
+            key: Column::from_name(column),
             guarantee: Guarantee::In,
             literals: literals.into_iter().collect(),
         }
@@ -1409,7 +1420,7 @@ mod test {
     {
         let literals: Vec<_> = literals.into_iter().map(|s| s.into()).collect();
         LiteralGuarantee {
-            column: Column::from_name(column),
+            key: Column::from_name(column),
             guarantee: Guarantee::NotIn,
             literals: literals.into_iter().collect(),
         }
