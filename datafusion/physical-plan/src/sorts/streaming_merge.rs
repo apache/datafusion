@@ -30,7 +30,7 @@ macro_rules! primitive_merge_helper {
 }
 
 macro_rules! merge_helper {
-    ($t:ty, $sort:ident, $streams:ident, $schema:ident, $tracking_metrics:ident, $batch_size:ident, $max_batch_bytes:ident, $fetch:ident, $reservation:ident, $enable_round_robin_tie_breaker:ident) => {{
+    ($t:ty, $sort:ident, $streams:ident, $schema:ident, $tracking_metrics:ident, $batch_size:ident, $max_batch_bytes:ident, $fetch:ident, $reservation:ident, $enable_round_robin_tie_breaker:ident, $hand_off_pool:ident) => {{
         let streams =
             FieldCursorStream::<$t>::new($sort, $streams, $reservation.new_empty());
         return Ok(SortPreservingMergeStream::new(
@@ -43,6 +43,7 @@ macro_rules! merge_helper {
             $enable_round_robin_tie_breaker,
         )
         .with_max_batch_bytes($max_batch_bytes)
+        .with_hand_off_pool($hand_off_pool)
         .into_stream());
     }};
 }
@@ -92,6 +93,7 @@ pub struct StreamingMergeBuilder<'a> {
     fan_in_headroom: Option<FanInHeadroom>,
     min_spill_batch_rows: Option<usize>,
     enable_round_robin_tie_breaker: bool,
+    hand_off_pool: Option<Arc<MergeMemoryPool>>,
 }
 
 impl<'a> StreamingMergeBuilder<'a> {
@@ -153,6 +155,15 @@ impl<'a> StreamingMergeBuilder<'a> {
 
     pub fn with_reservation(mut self, reservation: MemoryReservation) -> Self {
         self.reservation = Some(reservation);
+        self
+    }
+
+    /// The streams hand their batches over to `pool`, which the reservation of
+    /// the merge is a child of, see [`MergeMemoryPool::hand_off`]. The merge
+    /// ends each hand-off once it reserved the batch. Only for streams, not
+    /// spill files.
+    pub(crate) fn with_hand_off_pool(mut self, pool: Arc<MergeMemoryPool>) -> Self {
+        self.hand_off_pool = Some(pool);
         self
     }
 
@@ -239,6 +250,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             fetch,
             expressions,
             enable_round_robin_tie_breaker,
+            hand_off_pool,
         } = self;
 
         // Early return if expressions are empty:
@@ -259,6 +271,10 @@ impl<'a> StreamingMergeBuilder<'a> {
         }
 
         if !sorted_spill_files.is_empty() {
+            assert_or_internal_err!(
+                hand_off_pool.is_none(),
+                "A merge of spill files takes no hand-offs"
+            );
             // Unwrapping mandatory fields
             let metrics = metrics.expect("Metrics cannot be empty for streaming merge");
             let reservation =
@@ -301,12 +317,12 @@ impl<'a> StreamingMergeBuilder<'a> {
             let sort = expressions[0].clone();
             let data_type = sort.expr.data_type(schema.as_ref())?;
             downcast_primitive! {
-                data_type => (primitive_merge_helper, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker),
-                DataType::Utf8 => merge_helper!(StringArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker)
-                DataType::Utf8View => merge_helper!(StringViewArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker)
-                DataType::LargeUtf8 => merge_helper!(LargeStringArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker)
-                DataType::Binary => merge_helper!(BinaryArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker)
-                DataType::LargeBinary => merge_helper!(LargeBinaryArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker)
+                data_type => (primitive_merge_helper, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool),
+                DataType::Utf8 => merge_helper!(StringArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool)
+                DataType::Utf8View => merge_helper!(StringViewArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool)
+                DataType::LargeUtf8 => merge_helper!(LargeStringArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool)
+                DataType::Binary => merge_helper!(BinaryArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool)
+                DataType::LargeBinary => merge_helper!(LargeBinaryArray, sort, streams, schema, metrics, batch_size, max_batch_bytes, fetch, reservation, enable_round_robin_tie_breaker, hand_off_pool)
                 _ => {}
             }
         }
@@ -327,6 +343,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             enable_round_robin_tie_breaker,
         )
         .with_max_batch_bytes(max_batch_bytes)
+        .with_hand_off_pool(hand_off_pool)
         .into_stream())
     }
 }

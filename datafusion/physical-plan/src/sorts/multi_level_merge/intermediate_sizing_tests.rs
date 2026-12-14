@@ -90,6 +90,11 @@ impl MemoryPool for CompetingMemoryPool {
         self.inner.try_grow(reservation, additional)
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // Nothing is freed, so the contender gets nothing
+        self.inner.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }

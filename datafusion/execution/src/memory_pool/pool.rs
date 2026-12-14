@@ -39,6 +39,15 @@ impl MemoryPool for UnboundedMemoryPool {
         Ok(())
     }
 
+    fn transfer(
+        &self,
+        _from: &MemoryReservation,
+        _to: &MemoryReservation,
+        _bytes: usize,
+    ) {
+        // Only the total is tracked, and a transfer keeps it
+    }
+
     fn reserved(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }
@@ -105,6 +114,15 @@ impl MemoryPool for GreedyMemoryPool {
                 )
             })?;
         Ok(())
+    }
+
+    fn transfer(
+        &self,
+        _from: &MemoryReservation,
+        _to: &MemoryReservation,
+        _bytes: usize,
+    ) {
+        // Only the total is tracked, and a transfer keeps it
     }
 
     fn reserved(&self) -> usize {
@@ -217,6 +235,24 @@ impl MemoryPool for FairSpillPool {
         match reservation.registration.consumer.can_spill {
             true => state.spillable -= shrink,
             false => state.unspillable -= shrink,
+        }
+    }
+
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        let mut state = self.state.lock();
+        match (
+            from.registration.consumer.can_spill,
+            to.registration.consumer.can_spill,
+        ) {
+            (true, false) => {
+                state.spillable -= bytes;
+                state.unspillable += bytes;
+            }
+            (false, true) => {
+                state.unspillable -= bytes;
+                state.spillable += bytes;
+            }
+            _ => {}
         }
     }
 
@@ -603,6 +639,17 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
             tracked_consumer.grow(additional);
         }
         Ok(())
+    }
+
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.inner.transfer(from, to, bytes);
+        let tracked = self.tracked_consumers.read();
+        if let Some(to) = tracked.get(&to.consumer().id()) {
+            to.grow(bytes);
+        }
+        if let Some(from) = tracked.get(&from.consumer().id()) {
+            from.shrink(bytes);
+        }
     }
 
     fn reserved(&self) -> usize {

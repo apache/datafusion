@@ -222,6 +222,15 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // The total, and so the peak, stays the same
+        self.inner.transfer(from, to, bytes);
+        if let Some((tracker, label)) = &self.drift {
+            tracker.grew(label, to.consumer().name(), bytes);
+            tracker.shrank(label, from.consumer().name(), bytes);
+        }
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }

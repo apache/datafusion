@@ -210,6 +210,22 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// On error the `allocation` will not be increased in size
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
+    /// Infallibly move `bytes` from `from` to `to`, two reservations in this
+    /// pool, so that no other consumer can take them in between.
+    ///
+    /// Called by [`MemoryReservation::transfer_to`] when the reservations
+    /// belong to different consumers, before it updates their sizes.
+    ///
+    /// The default grows `to` before shrinking `from`. That never shows the
+    /// bytes as free, but counts them twice in between: a concurrent
+    /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
+    /// against its limit sees the limit exceeded. Pools should override it to
+    /// move the bytes in one step, as the pools in this module do.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.grow(to, bytes);
+        self.shrink(from, bytes);
+    }
+
     /// Return the total amount of memory reserved
     fn reserved(&self) -> usize;
 
@@ -498,6 +514,49 @@ impl MemoryReservation {
         }
     }
 
+    /// Moves `capacity` bytes from this reservation to `other`, without returning
+    /// them to the pool in between, so another consumer cannot take them.
+    ///
+    /// Both reservations must be in the same [`MemoryPool`]. If they share a
+    /// registration, as reservations created from each other with
+    /// [`Self::split`], [`Self::take`] or [`Self::new_empty`] do, the pool sees
+    /// no change. Otherwise the bytes move to `other`'s consumer with
+    /// [`MemoryPool::transfer`].
+    ///
+    /// Returns an error if the pools differ or `capacity` exceeds
+    /// [`Self::size`], and then moves nothing.
+    pub fn transfer_to(&self, other: &MemoryReservation, capacity: usize) -> Result<()> {
+        let same_registration = Arc::ptr_eq(&self.registration, &other.registration);
+        if !same_registration
+            && !std::ptr::addr_eq(
+                Arc::as_ptr(&self.registration.pool),
+                Arc::as_ptr(&other.registration.pool),
+            )
+        {
+            return Err(internal_datafusion_err!(
+                "Cannot transfer memory from {} to {}, which is in another pool",
+                self.consumer().name(),
+                other.consumer().name()
+            ));
+        }
+        self.size
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |prev| prev.checked_sub(capacity),
+            )
+            .map_err(|prev| {
+                internal_datafusion_err!(
+                    "Cannot transfer the capacity {capacity} out of allocated size {prev}"
+                )
+            })?;
+        if !same_registration && capacity != 0 {
+            self.registration.pool.transfer(self, other, capacity);
+        }
+        other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Returns a new empty [`MemoryReservation`] with the same [`MemoryConsumer`]
     pub fn new_empty(&self) -> Self {
         Self {
@@ -580,6 +639,80 @@ mod tests {
         drop(r1);
         assert_eq!(r2.size(), 5);
         assert_eq!(pool.reserved(), 5);
+    }
+
+    #[test]
+    fn test_transfer_to() {
+        let pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let r1 = MemoryConsumer::new("r1").register(&pool);
+        r1.try_grow(30).unwrap();
+        let r2 = r1.new_empty();
+        // Another consumer holds the rest, so nothing is free in the pool
+        let other = MemoryConsumer::new("other").register(&pool);
+        other.try_grow(20).unwrap();
+
+        r1.transfer_to(&r2, 12).unwrap();
+        assert_eq!(r1.size(), 18);
+        assert_eq!(r2.size(), 12);
+        assert_eq!(pool.reserved(), 50);
+        // The pool still has nothing free: the bytes never left the consumer
+        assert!(other.try_grow(1).is_err());
+
+        // More than r1 holds, or into another pool, moves nothing
+        assert!(r1.transfer_to(&r2, 19).is_err());
+        let other_pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let elsewhere = MemoryConsumer::new("elsewhere").register(&other_pool);
+        assert!(r1.transfer_to(&elsewhere, 1).is_err());
+        assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 12, 0));
+
+        // Into another consumer of the pool, still without freeing anything
+        r1.transfer_to(&other, 8).unwrap();
+        assert_eq!((r1.size(), other.size()), (10, 28));
+        assert_eq!(pool.reserved(), 50);
+        assert!(r2.try_grow(1).is_err());
+
+        drop(r1);
+        assert_eq!(pool.reserved(), 40);
+        drop(r2);
+        assert_eq!(pool.reserved(), 28);
+    }
+
+    #[test]
+    fn test_transfer_to_between_spillable_and_unspillable() {
+        // A fair pool keeps separate totals for consumers that can spill
+        let pool = Arc::new(FairSpillPool::new(100)) as _;
+        let spillable = MemoryConsumer::new("spillable")
+            .with_can_spill(true)
+            .register(&pool);
+        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
+        spillable.try_grow(60).unwrap();
+        spillable.transfer_to(&unspillable, 40).unwrap();
+        assert_eq!(pool.reserved(), 60);
+        // 40 unspillable leaves 60 for the one spillable consumer, which holds 20
+        spillable.try_grow(40).unwrap();
+        assert!(spillable.try_grow(1).is_err());
+        drop(unspillable);
+        assert_eq!(pool.reserved(), 60);
+    }
+
+    #[test]
+    fn test_transfer_to_tracked_consumers() {
+        let pool = Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(100),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        ));
+        let dyn_pool = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let a = MemoryConsumer::new("a").register(&dyn_pool);
+        let b = MemoryConsumer::new("b").register(&dyn_pool);
+        a.try_grow(30).unwrap();
+        a.transfer_to(&b, 20).unwrap();
+        assert_eq!(dyn_pool.reserved(), 30);
+        let report = pool.report_top(2);
+        assert!(
+            report.contains("b#") && report.contains("consumed 20.0 B"),
+            "{report}"
+        );
+        assert!(report.contains("consumed 10.0 B"), "{report}");
     }
 
     #[test]

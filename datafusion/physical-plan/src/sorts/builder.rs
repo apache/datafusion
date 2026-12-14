@@ -9,7 +9,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::{MemoryReservation, MergeMemoryPool};
 use log::warn;
 use std::sync::Arc;
 
@@ -63,6 +63,9 @@ pub struct BatchBuilder {
     /// The accumulated stream indexes from which to pull rows
     /// Consists of a tuple of `(batch_idx, row_idx)`
     indices: Vec<(usize, usize)>,
+
+    /// See [`Self::with_hand_off_pool`]
+    hand_off_pool: Option<Arc<MergeMemoryPool>>,
 }
 
 impl BatchBuilder {
@@ -82,7 +85,21 @@ impl BatchBuilder {
             reservation,
             batches_mem_used: 0,
             initial_reservation,
+            hand_off_pool: None,
         }
+    }
+
+    /// The input streams hand their batches over to `pool`, which `reservation`
+    /// is a child of, see [`MergeMemoryPool::hand_off`]. Each hand-off then ends
+    /// once its batch is reserved here, after the cursor over the batch has
+    /// reserved its keys, and the credit that neither used returns to the
+    /// parent pool right away.
+    pub(crate) fn with_hand_off_pool(
+        mut self,
+        pool: Option<Arc<MergeMemoryPool>>,
+    ) -> Self {
+        self.hand_off_pool = pool;
+        self
     }
 
     /// Append a new batch in `stream_idx`, returning its memory size
@@ -92,7 +109,14 @@ impl BatchBuilder {
         // Only request additional memory from the pool when actual batch
         // usage exceeds the current reservation (which may include
         // pre-reserved bytes from sort_spill_reservation_bytes).
-        try_grow_reservation_to_at_least(&mut self.reservation, self.batches_mem_used)?;
+        let reserved = try_grow_reservation_to_at_least(
+            &mut self.reservation,
+            self.batches_mem_used,
+        );
+        if let Some(pool) = &self.hand_off_pool {
+            pool.end_hand_off();
+        }
+        reserved?;
         let batch_idx = self.batches.len();
         self.batches.push((stream_idx, batch));
         self.cursors[stream_idx] = BatchCursor {
