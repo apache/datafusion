@@ -273,49 +273,50 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
                     self.in_progress_bytes += self.avg_row_bytes[winner_stream];
                 }
 
-                // 3.2. If the new row reached the limit
+                // 3.2. advance the winner's cursor. An exhausted cursor drops here, before
+                // `in_progress` releases its batch at an emit or at the flush
+                let should_poll_next_batch_for_stream =
+                    self.advance_cursors(winner_stream);
+
+                // 3.3. If the new row reached the limit
                 if self.fetch_reached() {
                     break;
                 }
 
-                // 3.3. if there is enough to emit for a full record batch
+                // 3.4. if there is enough to emit for a full record batch
                 if self.in_progress.len() >= self.batch_size
                     || self
                         .max_batch_bytes
                         .is_some_and(|max_bytes| self.in_progress_bytes >= max_bytes)
                 {
-                    // 3.3.1 build pending record batch and reset builder
+                    // 3.4.1 build pending record batch and reset builder
                     let Some(batch) = self.emit_in_progress_batch()? else {
                         return internal_err!("must have batch in progress to emit");
                     };
 
-                    // 3.3.2 emit pending record batch
+                    // 3.4.2 emit pending record batch
                     drop(timer);
                     emitter.emit(batch).await;
                     timer = elapsed_compute.timer();
                 }
 
-                // 3.4. advance cursor for the winner stream
-                {
-                    let should_poll_next_batch_for_stream =
-                        self.advance_cursors(winner_stream);
+                // 3.5. Poll after the emit so the poll order does not change
+                // (pinned by the `merge_trace` snapshots). Fast path: skip the
+                // `maybe_poll_stream` call (and its `Poll` plumbing) unless the
+                // winner's cursor is exhausted and needs a fresh batch — it is
+                // live for almost every row.
+                if should_poll_next_batch_for_stream {
+                    assert_or_internal_err!(
+                        self.cursors[winner_stream].is_none(),
+                        "cursor should be exhausted"
+                    );
 
-                    // Fast path: skip the `maybe_poll_stream` call (and its `Poll`
-                    // plumbing) unless the winner's cursor is exhausted and needs a
-                    // fresh batch — it is live for almost every row.
-                    if should_poll_next_batch_for_stream {
-                        assert_or_internal_err!(
-                            self.cursors[winner_stream].is_none(),
-                            "cursor should be exhausted"
-                        );
-
-                        drop(timer);
-                        poll_fn(|cx| self.maybe_poll_stream(cx, winner_stream)).await?;
-                        timer = elapsed_compute.timer();
-                    }
+                    drop(timer);
+                    poll_fn(|cx| self.maybe_poll_stream(cx, winner_stream)).await?;
+                    timer = elapsed_compute.timer();
                 }
 
-                // 3.5. Adjusting the loser tree if necessary
+                // 3.6. Adjusting the loser tree if necessary
                 self.update_loser_tree();
             }
 
@@ -857,5 +858,176 @@ mod tests {
         drop(stream);
         assert_eq!(key_refs.load(atomic::Ordering::Relaxed), 1);
         Ok(())
+    }
+
+    mod column_key_reservation {
+        use super::*;
+        use crate::sorts::streaming_merge::StreamingMergeBuilder;
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::buffer::{Buffer, OffsetBuffer};
+        use datafusion_physical_expr::expressions::col;
+        use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+        use futures::StreamExt;
+        use std::fmt;
+        use std::sync::Mutex;
+
+        const ROWS: usize = 64;
+        const KEY_BYTES: usize = 1024;
+        const KEY_BUF_BYTES: usize = ROWS * KEY_BYTES;
+
+        #[derive(Debug, Default)]
+        struct TrackedKeys(Mutex<Vec<(String, Buffer)>>);
+
+        impl TrackedKeys {
+            fn live(&self) -> Vec<String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, buf)| buf.strong_count() > 1)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            }
+        }
+
+        /// Wraps an [`UnboundedMemoryPool`] and records any `shrink` call where
+        /// the remaining reservation falls below the live key buffers.
+        #[derive(Debug)]
+        struct ObservedPool {
+            inner: UnboundedMemoryPool,
+            keys: Arc<TrackedKeys>,
+            violations: Mutex<Vec<String>>,
+        }
+
+        impl ObservedPool {
+            fn new(keys: Arc<TrackedKeys>) -> Self {
+                Self {
+                    inner: UnboundedMemoryPool::default(),
+                    keys,
+                    violations: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn violations(&self) -> Vec<String> {
+                self.violations.lock().unwrap().clone()
+            }
+        }
+
+        impl fmt::Display for ObservedPool {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "observed")
+            }
+        }
+
+        impl MemoryPool for ObservedPool {
+            fn name(&self) -> &str {
+                "observed"
+            }
+
+            fn grow(&self, r: &MemoryReservation, n: usize) {
+                self.inner.grow(r, n);
+            }
+
+            fn shrink(&self, r: &MemoryReservation, n: usize) {
+                self.inner.shrink(r, n);
+                let live = self.keys.live();
+                let reserved = self.inner.reserved();
+                let live_bytes = live.len() * KEY_BUF_BYTES;
+                if reserved < live_bytes {
+                    self.violations.lock().unwrap().push(format!(
+                        "shrink by {n} left {reserved} bytes reserved with live keys {live:?} ({live_bytes} bytes)"
+                    ));
+                }
+            }
+
+            fn try_grow(&self, r: &MemoryReservation, n: usize) -> Result<()> {
+                self.inner.try_grow(r, n)
+            }
+
+            fn reserved(&self) -> usize {
+                self.inner.reserved()
+            }
+        }
+
+        fn tracked_batch(
+            schema: &SchemaRef,
+            name: &str,
+            keys: &TrackedKeys,
+        ) -> RecordBatch {
+            let mut values = Vec::with_capacity(KEY_BUF_BYTES);
+            for row in 0..ROWS {
+                values.extend(format!("{name}-{row:08}").bytes());
+                values.resize((row + 1) * KEY_BYTES, b'x');
+            }
+            let values = Buffer::from_vec(values);
+            keys.0
+                .lock()
+                .unwrap()
+                .push((name.to_string(), values.clone()));
+            let offsets =
+                OffsetBuffer::from_lengths(std::iter::repeat_n(KEY_BYTES, ROWS));
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(StringArray::new(offsets, values, None)),
+                    Arc::new(Int64Array::from_iter_values(0..ROWS as i64)),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn build_merge(
+            pool: &Arc<ObservedPool>,
+            keys: &Arc<TrackedKeys>,
+            batch_size: usize,
+            fetch: Option<usize>,
+        ) -> SendableRecordBatchStream {
+            let schema: SchemaRef = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("payload", DataType::Int64, false),
+            ]));
+            let input = |names: &'static [&'static str]| -> SendableRecordBatchStream {
+                let (schema, keys) = (Arc::clone(&schema), Arc::clone(keys));
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&schema),
+                    futures::stream::iter(names)
+                        .map(move |name| Ok(tracked_batch(&schema, name, &keys))),
+                ))
+            };
+            let a = input(&["a1", "a2"]);
+            let b = input(&["b1"]);
+            let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(
+                col("key", &schema).unwrap(),
+            )])
+            .unwrap();
+            let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(pool) as _;
+            StreamingMergeBuilder::new()
+                .with_streams(vec![a, b])
+                .with_schema(Arc::clone(&schema))
+                .with_expressions(&ordering)
+                .with_metrics(BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0))
+                .with_batch_size(batch_size)
+                .with_fetch(fetch)
+                .with_reservation(MemoryConsumer::new("merge").register(&dyn_pool))
+                .build()
+                .unwrap()
+        }
+
+        #[rstest::rstest]
+        #[case::emit(ROWS, None)]
+        #[case::fetch(ROWS * 2, Some(ROWS))]
+        #[case::drop_mid_batch(ROWS / 2, None)]
+        #[tokio::test]
+        async fn column_key_cursor_never_outlives_batch_reservation(
+            #[case] batch_size: usize,
+            #[case] fetch: Option<usize>,
+        ) {
+            let keys = Arc::new(TrackedKeys::default());
+            let pool = Arc::new(ObservedPool::new(Arc::clone(&keys)));
+            let mut stream = build_merge(&pool, &keys, batch_size, fetch);
+            stream.next().await.unwrap().unwrap();
+            drop(stream);
+            assert_eq!(pool.violations(), Vec::<String>::new());
+        }
     }
 }
