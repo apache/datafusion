@@ -228,6 +228,28 @@ impl DiskManager {
         DiskManagerBuilder::default()
     }
 
+    /// Returns a builder with the mode, maximum temporary directory size and
+    /// maximum spill merge fan-in of this disk manager, to build one that
+    /// differs from it only in what is then changed on the builder.
+    ///
+    /// The new disk manager does not share this one's temporary directories,
+    /// files or used disk space.
+    pub fn to_builder(&self) -> DiskManagerBuilder {
+        let mode = match &self.factory {
+            Some(factory) => DiskManagerMode::Custom(Arc::clone(factory)),
+            None if self.local_dirs.lock().is_none() => DiskManagerMode::Disabled,
+            None if !self.conf_dirs.is_empty() => {
+                DiskManagerMode::Directories(self.conf_dirs.clone())
+            }
+            None => DiskManagerMode::OsTmpDirectory,
+        };
+        DiskManagerBuilder {
+            mode,
+            max_temp_directory_size: self.max_temp_directory_size(),
+            max_spill_merge_fan_in: self.max_spill_merge_fan_in(),
+        }
+    }
+
     /// Atomically set the max temp directory size at runtime.
     ///
     /// Takes `&self`, so it works through `Arc<DiskManager>` without requiring
@@ -1260,5 +1282,56 @@ mod tests {
             escape_for_temp_file_name_prefix(&"a".repeat(200)),
             format!(".tmp.{}.", "a".repeat(118))
         );
+    }
+
+    /// A disk manager built with another one's `to_builder` spills where that
+    /// one does, with the same limits, in every mode
+    #[test]
+    fn to_builder_keeps_mode_and_limits() -> Result<()> {
+        let rebuild = |dm: &DiskManager| -> Result<Arc<DiskManager>> {
+            Ok(Arc::new(dm.to_builder().build()?))
+        };
+
+        let os = DiskManagerBuilder::default()
+            .with_max_temp_directory_size(1024)
+            .with_max_spill_merge_fan_in(16)
+            .build()?;
+        let copy = rebuild(&os)?;
+        assert!(copy.tmp_files_enabled());
+        assert!(copy.conf_dirs.is_empty());
+        assert_eq!(copy.max_temp_directory_size(), 1024);
+        assert_eq!(copy.max_spill_merge_fan_in(), 16);
+
+        // Also once the configured directory has been created
+        let dir = TempDir::new()?;
+        let dirs = Arc::new(
+            DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![dir.path().into()]))
+                .build()?,
+        );
+        let _file = dirs.create_tmp_file("Testing")?;
+        let file = rebuild(&dirs)?.create_tmp_file("Testing")?;
+        assert_path_in_dirs(file.path().unwrap(), [dir.path()].into_iter());
+
+        let disabled = DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Disabled)
+            .build()?;
+        assert!(!rebuild(&disabled)?.tmp_files_enabled());
+
+        struct Failing;
+        impl TempFileFactory for Failing {
+            fn create_temp_file(&self, _: &str) -> Result<Arc<dyn SpillFile>> {
+                Err(DataFusionError::Execution("from the custom factory".into()))
+            }
+        }
+        let custom = DiskManagerBuilder::default()
+            .with_temp_file_factory(Arc::new(Failing))
+            .build()?;
+        let error = rebuild(&custom)?.create_tmp_file("Testing").err().unwrap();
+        assert!(
+            error.to_string().contains("from the custom factory"),
+            "{error}"
+        );
+        Ok(())
     }
 }

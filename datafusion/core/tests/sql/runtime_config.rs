@@ -220,6 +220,42 @@ async fn test_max_temp_directory_size_enforcement() {
     );
 }
 
+/// `SET` of one disk setting keeps the others, and `RESET` of the temporary
+/// directory keeps the limits
+#[tokio::test]
+async fn test_disk_settings_keep_each_other() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = SessionContext::new();
+    for sql in [
+        format!(
+            "SET datafusion.runtime.temp_directory = '{}'",
+            dir.path().display()
+        ),
+        "SET datafusion.runtime.max_temp_directory_size = '10G'".to_string(),
+        "SET datafusion.runtime.max_spill_merge_fan_in = '16'".to_string(),
+        "SET datafusion.runtime.memory_limit = '1G'".to_string(),
+    ] {
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    }
+    let disk = Arc::clone(&ctx.runtime_env().disk_manager);
+    assert_eq!(disk.max_temp_directory_size(), 10 << 30);
+    assert_eq!(disk.max_spill_merge_fan_in(), 16);
+    let file = disk.create_tmp_file("Testing").unwrap();
+    assert!(file.path().unwrap().starts_with(dir.path()));
+
+    ctx.sql("RESET datafusion.runtime.temp_directory")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let disk = Arc::clone(&ctx.runtime_env().disk_manager);
+    assert_eq!(disk.max_temp_directory_size(), 10 << 30);
+    assert_eq!(disk.max_spill_merge_fan_in(), 16);
+    let file = disk.create_tmp_file("Testing").unwrap();
+    assert!(!file.path().unwrap().starts_with(dir.path()));
+}
+
 #[tokio::test]
 async fn test_max_spill_merge_fan_in_runtime_config() {
     let ctx = SessionContext::new();

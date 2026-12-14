@@ -425,9 +425,24 @@ impl RuntimeEnvBuilder {
         )))
     }
 
+    /// The disk manager builder that the methods below change: the one set
+    /// with [`Self::with_disk_manager_builder`], otherwise one with the
+    /// settings of the disk manager this builder has, as one created with
+    /// [`Self::from_runtime_env`] does, so that changing one setting keeps the
+    /// others, otherwise the default.
+    fn take_disk_manager_builder(&mut self) -> DiskManagerBuilder {
+        self.disk_manager_builder.take().unwrap_or_else(|| {
+            self.disk_manager
+                .as_ref()
+                .map_or_else(DiskManagerBuilder::default, |disk_manager| {
+                    disk_manager.to_builder()
+                })
+        })
+    }
+
     /// Use the specified path to create any needed temporary files
     pub fn with_temp_file_path(mut self, path: impl Into<PathBuf>) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(
             builder.with_mode(DiskManagerMode::Directories(vec![path.into()])),
         )
@@ -435,7 +450,7 @@ impl RuntimeEnvBuilder {
 
     /// Specify a limit on the size of the temporary file directory in bytes
     pub fn with_max_temp_directory_size(mut self, size: u64) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_temp_directory_size(size))
     }
 
@@ -443,8 +458,15 @@ impl RuntimeEnvBuilder {
     ///
     /// A value of 0 means unlimited.
     pub fn with_max_spill_merge_fan_in(mut self, fan_in: usize) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_spill_merge_fan_in(fan_in))
+    }
+
+    /// Spill to a temporary directory chosen by the OS, keeping the other
+    /// settings of the disk manager, see [`Self::take_disk_manager_builder`]
+    pub fn with_os_temp_directory(mut self) -> Self {
+        let builder = self.take_disk_manager_builder();
+        self.with_disk_manager_builder(builder.with_mode(DiskManagerMode::OsTmpDirectory))
     }
 
     /// Specify the limit of the file-embedded metadata cache, in bytes.
@@ -646,5 +668,36 @@ mod tests {
                 .as_deref(),
             Some("custom")
         );
+    }
+
+    /// As `SET` changes one disk setting at a time, each change of a builder
+    /// created from a runtime keeps the disk settings it does not change
+    #[test]
+    fn disk_settings_of_an_existing_runtime_keep_each_other() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let change = |runtime: &RuntimeEnv,
+                      change: fn(RuntimeEnvBuilder) -> RuntimeEnvBuilder|
+         -> Result<RuntimeEnv> {
+            change(RuntimeEnvBuilder::from_runtime_env(runtime)).build()
+        };
+        let mut runtime = RuntimeEnvBuilder::new()
+            .with_temp_file_path(dir.path())
+            .build()?;
+        runtime = change(&runtime, |b| b.with_max_temp_directory_size(1024))?;
+        runtime = change(&runtime, |b| b.with_max_spill_merge_fan_in(16))?;
+        runtime = change(&runtime, |b| b.with_memory_limit(1 << 20, 1.0))?;
+        let disk = &runtime.disk_manager;
+        assert_eq!(disk.max_temp_directory_size(), 1024);
+        assert_eq!(disk.max_spill_merge_fan_in(), 16);
+        let file = disk.create_tmp_file("Testing")?;
+        assert!(file.path().unwrap().starts_with(dir.path()));
+
+        runtime = change(&runtime, |b| b.with_os_temp_directory())?;
+        let disk = &runtime.disk_manager;
+        assert_eq!(disk.max_temp_directory_size(), 1024);
+        assert_eq!(disk.max_spill_merge_fan_in(), 16);
+        let file = disk.create_tmp_file("Testing")?;
+        assert!(!file.path().unwrap().starts_with(dir.path()));
+        Ok(())
     }
 }
