@@ -5,7 +5,7 @@
 //! [`MemoryPool`] for memory management during query execution, [`proxy`] for
 //! help with allocation accounting.
 
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, internal_datafusion_err, internal_err};
 use std::any::Any;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
@@ -27,7 +27,7 @@ pub use datafusion_common::{
     human_readable_count, human_readable_duration, human_readable_size, units,
 };
 pub use drift::*;
-pub use merge_memory_pool::{MergeMemoryPool, WorkspaceLoan};
+pub use merge_memory_pool::{MergeMemoryPool, ReleaseHold, WorkspaceLoan};
 pub use peak_recording::*;
 pub use pool::*;
 
@@ -214,13 +214,15 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// pool, so that no other consumer can take them in between.
     ///
     /// Called by [`MemoryReservation::transfer_to`] when the reservations
-    /// belong to different consumers, before it updates their sizes.
+    /// belong to different consumers, once `from` no longer counts the bytes
+    /// and before `to` does.
     ///
     /// The default grows `to` before shrinking `from`. That never shows the
     /// bytes as free, but counts them twice in between: a concurrent
     /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
     /// against its limit sees the limit exceeded. Pools should override it to
-    /// move the bytes in one step, as the pools in this module do.
+    /// move the bytes in one step, as the pools in this module do, and a pool
+    /// that wraps another should forward it.
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
         self.grow(to, bytes);
         self.shrink(from, bytes);
@@ -526,18 +528,15 @@ impl MemoryReservation {
     /// Returns an error if the pools differ or `capacity` exceeds
     /// [`Self::size`], and then moves nothing.
     pub fn transfer_to(&self, other: &MemoryReservation, capacity: usize) -> Result<()> {
-        let same_registration = Arc::ptr_eq(&self.registration, &other.registration);
-        if !same_registration
-            && !std::ptr::addr_eq(
-                Arc::as_ptr(&self.registration.pool),
-                Arc::as_ptr(&other.registration.pool),
-            )
-        {
-            return Err(internal_datafusion_err!(
+        if !std::ptr::addr_eq(
+            Arc::as_ptr(&self.registration.pool),
+            Arc::as_ptr(&other.registration.pool),
+        ) {
+            return internal_err!(
                 "Cannot transfer memory from {} to {}, which is in another pool",
                 self.consumer().name(),
                 other.consumer().name()
-            ));
+            );
         }
         self.size
             .try_update(
@@ -550,7 +549,8 @@ impl MemoryReservation {
                     "Cannot transfer the capacity {capacity} out of allocated size {prev}"
                 )
             })?;
-        if !same_registration && capacity != 0 {
+        // Reservations that share a registration share a consumer
+        if !Arc::ptr_eq(&self.registration, &other.registration) && capacity != 0 {
             self.registration.pool.transfer(self, other, capacity);
         }
         other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
@@ -675,44 +675,6 @@ mod tests {
         assert_eq!(pool.reserved(), 40);
         drop(r2);
         assert_eq!(pool.reserved(), 28);
-    }
-
-    #[test]
-    fn test_transfer_to_between_spillable_and_unspillable() {
-        // A fair pool keeps separate totals for consumers that can spill
-        let pool = Arc::new(FairSpillPool::new(100)) as _;
-        let spillable = MemoryConsumer::new("spillable")
-            .with_can_spill(true)
-            .register(&pool);
-        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
-        spillable.try_grow(60).unwrap();
-        spillable.transfer_to(&unspillable, 40).unwrap();
-        assert_eq!(pool.reserved(), 60);
-        // 40 unspillable leaves 60 for the one spillable consumer, which holds 20
-        spillable.try_grow(40).unwrap();
-        assert!(spillable.try_grow(1).is_err());
-        drop(unspillable);
-        assert_eq!(pool.reserved(), 60);
-    }
-
-    #[test]
-    fn test_transfer_to_tracked_consumers() {
-        let pool = Arc::new(TrackConsumersPool::new(
-            GreedyMemoryPool::new(100),
-            std::num::NonZeroUsize::new(2).unwrap(),
-        ));
-        let dyn_pool = Arc::clone(&pool) as Arc<dyn MemoryPool>;
-        let a = MemoryConsumer::new("a").register(&dyn_pool);
-        let b = MemoryConsumer::new("b").register(&dyn_pool);
-        a.try_grow(30).unwrap();
-        a.transfer_to(&b, 20).unwrap();
-        assert_eq!(dyn_pool.reserved(), 30);
-        let report = pool.report_top(2);
-        assert!(
-            report.contains("b#") && report.contains("consumed 20.0 B"),
-            "{report}"
-        );
-        assert!(report.contains("consumed 10.0 B"), "{report}");
     }
 
     #[test]

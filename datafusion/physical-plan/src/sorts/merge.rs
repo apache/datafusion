@@ -20,7 +20,7 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, assert_or_internal_err, internal_err};
-use datafusion_execution::memory_pool::{MemoryReservation, MergeMemoryPool};
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::{TryEmitter, async_try_stream};
 use futures::Stream;
 
@@ -149,15 +149,6 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             fetch,
             produced: 0,
         }
-    }
-
-    /// See [`BatchBuilder::with_hand_off_pool`]
-    pub(crate) fn with_hand_off_pool(
-        mut self,
-        pool: Option<Arc<MergeMemoryPool>>,
-    ) -> Self {
-        self.in_progress = self.in_progress.with_hand_off_pool(pool);
-        self
     }
 
     /// Also emits a batch once its rows take about `max_batch_bytes`, as

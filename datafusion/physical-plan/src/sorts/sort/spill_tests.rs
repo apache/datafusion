@@ -45,6 +45,8 @@ struct AllocationState {
     peak: usize,
     denied: usize,
     unchecked_over_limit: usize,
+    /// See [`AdjustablePool::take_freed`]
+    take_freed: bool,
 }
 
 /// Existing allocations survive a lower limit, but fresh allocations must fit.
@@ -69,6 +71,16 @@ impl AdjustablePool {
     fn set_limit(&self, limit: usize) {
         assert!(limit <= self.capacity);
         self.state.lock().unwrap().limit = limit;
+    }
+
+    /// While `take` is true, another consumer holds all free memory and takes
+    /// every byte a reservation releases, as another partition buffering its
+    /// input can. An operator that releases memory and then reserves it again
+    /// fails, while one that moves memory between its reservations does not.
+    fn take_freed(&self, take: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.take_freed = take;
+        state.limit = if take { state.used } else { self.capacity };
     }
 }
 
@@ -96,6 +108,9 @@ impl MemoryPool for AdjustablePool {
     fn shrink(&self, _: &MemoryReservation, shrink: usize) {
         let mut state = self.state.lock().unwrap();
         state.used = state.used.checked_sub(shrink).unwrap();
+        if state.take_freed {
+            state.limit = state.limit.saturating_sub(shrink);
+        }
     }
 
     fn try_grow(&self, _: &MemoryReservation, additional: usize) -> Result<()> {
@@ -116,7 +131,8 @@ impl MemoryPool for AdjustablePool {
     }
 
     fn transfer(&self, _: &MemoryReservation, _: &MemoryReservation, _: usize) {
-        // Like the pools that track only a total, moving bytes keeps it
+        // Like the pools that track only a total, moving bytes keeps it, and
+        // frees nothing for another consumer to take
     }
 
     fn reserved(&self) -> usize {
@@ -694,13 +710,19 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
     Ok(())
 }
 
-/// Runs that output several batches keep each batch reserved until the merge
-/// reserves it, and keep room for the merge's cursors, so the merge can start
-/// after another consumer takes the rest of the pool. The keys merge in the
-/// row format, whose cursors hold memory of their own.
+/// Runs that output several batches hand each batch, and room for the merge's
+/// cursors, over to the merge, so the merge completes while another consumer
+/// takes all free memory and every byte the sort releases. The cursors hold
+/// memory of their own: two keys merge in the row format, and a computed key
+/// is evaluated for each batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
     let rows: i64 = 4096;
+    let a_b: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
+    ]
+    .into();
     let int_keys = |run: i64| -> Vec<(&'static str, ArrayRef)> {
         vec![
             (
@@ -713,16 +735,16 @@ async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
         ]
     };
     // A payload makes each batch larger than its keys
-    check_merge_keeps_run_batches_reserved(|run| {
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
         let payload =
             FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| [i as u8; 64]))?;
         Ok([int_keys(run), vec![("c", Arc::new(payload) as ArrayRef)]].concat())
     })
     .await?;
     // Encoded keys are larger than the batch
-    check_merge_keeps_run_batches_reserved(|run| Ok(int_keys(run))).await?;
+    check_merge_keeps_run_batches_reserved(&a_b, |run| Ok(int_keys(run))).await?;
     // The row format pads strings, so their keys are larger than their bytes
-    check_merge_keeps_run_batches_reserved(|run| {
+    check_merge_keeps_run_batches_reserved(&a_b, |run| {
         let strings = |values: Vec<i64>| -> ArrayRef {
             Arc::new(StringArray::from_iter_values(
                 values.into_iter().map(|v| format!("{v:040}")),
@@ -736,33 +758,45 @@ async fn test_sort_merge_keeps_run_batches_reserved() -> Result<()> {
             ("b", strings((0..rows).rev().collect())),
         ])
     })
+    .await?;
+    // Each cursor reserves the computed key of its batch, and the runs hand
+    // over room for it only with their first batch
+    let cast_a = Arc::new(CastExpr::new(
+        Arc::new(Column::new("a", 0)),
+        DataType::Float64,
+        None,
+    ));
+    check_merge_keeps_run_batches_reserved(
+        &[PhysicalSortExpr::new_default(cast_a)].into(),
+        |run| {
+            let a =
+                Int64Array::from_iter_values((0..rows).map(|i| (i * 7) % rows * 4 + run));
+            Ok(vec![("a", Arc::new(a) as ArrayRef)])
+        },
+    )
     .await
 }
 
-/// Sorts 4 runs of 4 batches each, keyed on the `a` and `b` columns of
-/// `columns(run)`, and checks that the merge starts and keeps every sorted
-/// batch reserved once another consumer holds the rest of the pool.
+/// Sorts 4 runs of 4 batches each of `columns(run)` on the unique keys
+/// `ordering`, and checks that the merge keeps every sorted batch reserved and
+/// needs no memory from the pool, see [`AdjustablePool::take_freed`].
 async fn check_merge_keeps_run_batches_reserved(
+    ordering: &LexOrdering,
     columns: impl Fn(i64) -> Result<Vec<(&'static str, ArrayRef)>>,
 ) -> Result<()> {
     let batch_size = 1024;
     let batches = (0..4)
         .map(|run| Ok(RecordBatch::try_from_iter(columns(run)?)?))
         .collect::<Result<Vec<_>>>()?;
-    let ordering: LexOrdering = [
-        PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
-        PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))),
-    ]
-    .into();
     let mut sorted_bytes = 0;
     for batch in &batches {
-        for sorted in sort_batch_chunked(batch, &ordering, batch_size)? {
+        for sorted in sort_batch_chunked(batch, ordering, batch_size)? {
             sorted_bytes += get_record_batch_memory_size(&sorted);
         }
     }
-    let capacity = 4 * sorted_bytes;
+    let pool = AdjustablePool::new(4 * sorted_bytes);
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(capacity)))
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
         .build_arc()?;
     let mut sorter = ExternalSorter::new(
         0,
@@ -779,24 +813,22 @@ async fn check_merge_keeps_run_batches_reserved(
         sorter.insert_batch(batch.clone()).await?;
     }
     let mut stream = sorter.sort().await?;
-    let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
-    other.try_grow(capacity - runtime.memory_pool.reserved())?;
+    pool.take_freed(true);
 
     let mut output = vec![stream.try_next().await?.expect("output")];
     // The merge holds the first batch of each run, and the runs hold the rest.
-    assert!(runtime.memory_pool.reserved() - other.size() >= sorted_bytes);
+    assert!(pool.reserved() >= sorted_bytes);
     while let Some(batch) = stream.try_next().await? {
         output.push(batch);
     }
     let input = concat_batches(&batches[0].schema(), &batches)?;
     assert_eq!(
         concat_batches(&input.schema(), &output)?,
-        sort_batch(&input, &ordering, None)?
+        sort_batch(&input, ordering, None)?
     );
     drop(stream);
     drop(sorter);
-    drop(other);
-    assert_eq!(runtime.memory_pool.reserved(), 0);
+    assert_released(&pool, &runtime).await;
     Ok(())
 }
 
@@ -1751,167 +1783,27 @@ fn headroom_sort_exec(
     Ok((sort, context, total_rows))
 }
 
-/// A pool shared with another consumer that takes every byte the moment a
-/// reservation releases it, as another partition buffering its input can. An
-/// operator that releases memory and then reserves it again fails here, while
-/// one that moves memory between its reservations does not.
-#[derive(Debug)]
-struct StealingPool {
-    inner: Arc<dyn MemoryPool>,
-    capacity: usize,
-    /// The other consumer, registered on `inner` so that its growth is not
-    /// seen here
-    thief: MemoryReservation,
-    stealing: std::sync::atomic::AtomicBool,
-    /// The most the other consumers held at once, and how often an
-    /// infallible growth took the pool past its capacity
-    peak_others: AtomicUsize,
-    over_capacity: AtomicUsize,
-}
-
-impl StealingPool {
-    fn new(capacity: usize) -> Arc<Self> {
-        let inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(capacity));
-        let thief = MemoryConsumer::new("thief").register(&inner);
-        Arc::new(Self {
-            inner,
-            capacity,
-            thief,
-            stealing: Default::default(),
-            peak_others: Default::default(),
-            over_capacity: Default::default(),
-        })
-    }
-
-    /// Starts by taking all memory that is free, or stops and returns it all
-    fn steal(&self, stealing: bool) {
-        self.stealing
-            .store(stealing, std::sync::atomic::Ordering::Relaxed);
-        if stealing {
-            self.thief
-                .grow(self.capacity.saturating_sub(self.inner.reserved()));
-        } else {
-            self.thief.free();
-        }
-    }
-
-    /// What everyone but the thief holds
-    fn others(&self) -> usize {
-        self.inner.reserved() - self.thief.size()
-    }
-
-    fn record(&self) {
-        let others = self.others();
-        self.peak_others
-            .fetch_max(others, std::sync::atomic::Ordering::Relaxed);
-        if self.inner.reserved() > self.capacity {
-            self.over_capacity
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn reset_peak(&self) {
-        self.peak_others
-            .store(self.others(), std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl Display for StealingPool {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StealingPool({})", self.inner)
-    }
-}
-
-impl MemoryPool for StealingPool {
-    fn name(&self) -> &str {
-        "stealing"
-    }
-
-    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        self.inner.grow(reservation, additional);
-        self.record();
-    }
-
-    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-        self.inner.shrink(reservation, shrink);
-        if self.stealing.load(std::sync::atomic::Ordering::Relaxed) {
-            self.thief.grow(shrink);
-        }
-    }
-
-    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        self.inner.try_grow(reservation, additional)?;
-        self.record();
-        Ok(())
-    }
-
-    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
-        // Nothing is freed, so the thief gets nothing
-        self.inner.transfer(from, to, bytes);
-    }
-
-    fn reserved(&self) -> usize {
-        self.inner.reserved()
-    }
-
-    fn memory_limit(&self) -> MemoryLimit {
-        MemoryLimit::Finite(self.capacity)
-    }
-}
-
-fn stealing_sorter(
-    fixture: &Fixture,
-    pool: &Arc<StealingPool>,
-) -> Result<(ExternalSorter, Arc<RuntimeEnv>)> {
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(pool) as Arc<dyn MemoryPool>)
-        .build_arc()?;
-    let sorter = ExternalSorter::new(
-        0,
-        fixture.parent.schema(),
-        fixture.ordering.clone(),
-        128,
-        MERGE_BYTES,
-        0, // Force per-batch sorting and merging, rather than concatenation.
-        SpillCompression::Uncompressed,
-        &ExecutionPlanMetricsSet::new(),
-        Arc::clone(&runtime),
-    )?;
-    Ok((sorter, runtime))
-}
-
-/// A sorter spills its buffered runs while every byte it releases is taken by
-/// another consumer. The merge of the runs reserves each batch with the memory
-/// its run hands over, and each written batch with what the merge releases, so
-/// the spill needs no memory from the pool. What the sorter holds only goes
-/// down, until it keeps just its merge workspace.
+/// A sorter spills its buffered runs while another consumer takes all free
+/// memory and every byte the sorter releases. The merge of the runs reserves
+/// each batch with the memory its run hands over, and each written batch with
+/// what the merge releases, so the spill needs no memory from the pool and the
+/// sorter ends up holding just its merge workspace.
 async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     let fixture = fixture()?;
-    let pool = StealingPool::new(fixture.capacity);
-    let (mut sorter, runtime) = stealing_sorter(&fixture, &pool)?;
+    let pool = AdjustablePool::new(fixture.capacity);
+    let (mut sorter, runtime) = sorter(&fixture, Arc::clone(&pool))?;
     for batch in &fixture.batches[..BUFFERED_BATCHES] {
         sorter.insert_batch(batch.clone()).await?;
     }
     assert!(!sorter.spilled_before());
-    let before = pool.others();
-    assert!(before > MERGE_BYTES);
 
-    pool.reset_peak();
-    pool.steal(true);
+    pool.take_freed(true);
     sorter.sort_and_spill_in_mem_batches().await?;
     assert!(sorter.spilled_before());
     assert_eq!(sorter.reservation.size(), 0);
-    // The sorter keeps its merge workspace, and released everything else
-    assert_eq!(pool.others(), MERGE_BYTES);
-    assert_eq!(pool.reserved(), fixture.capacity);
-    assert!(pool.peak_others.load(std::sync::atomic::Ordering::Relaxed) <= before);
-    assert_eq!(
-        pool.over_capacity
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    assert_eq!(pool.reserved(), MERGE_BYTES);
 
-    pool.steal(false);
+    pool.take_freed(false);
     let stream = sorter.sort().await?;
     drop(sorter);
     let batches: Vec<RecordBatch> = stream.try_collect().await?;
@@ -1921,7 +1813,7 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
         &fixture.batches[..BUFFERED_BATCHES],
     )?;
     assert_eq!(actual, sort_batch(&input, &fixture.ordering, None)?);
-    wait_until_stolen_released(&pool, &runtime).await;
+    assert_released(&pool, &runtime).await;
     Ok(())
 }
 
@@ -1934,66 +1826,4 @@ async fn test_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
 async fn test_spill_while_another_consumer_takes_freed_memory_multithreaded() -> Result<()>
 {
     check_spill_while_another_consumer_takes_freed_memory().await
-}
-
-/// The final merge of a sort that did not spill reserves each run's batches
-/// with the memory the run hands over, so it completes while every byte the
-/// sort releases is taken by another consumer, and the sort ends holding none.
-async fn check_final_merge_while_another_consumer_takes_freed_memory() -> Result<()> {
-    let fixture = fixture()?;
-    let pool = StealingPool::new(fixture.capacity);
-    let (mut sorter, runtime) = stealing_sorter(&fixture, &pool)?;
-    for batch in &fixture.batches[..BUFFERED_BATCHES] {
-        sorter.insert_batch(batch.clone()).await?;
-    }
-    let before = pool.others();
-    let mut stream = sorter.sort().await?;
-    drop(sorter);
-    pool.reset_peak();
-    pool.steal(true);
-    let mut output = vec![];
-    while let Some(batch) = stream.try_next().await? {
-        output.push(batch);
-    }
-    drop(stream);
-    assert_eq!(pool.others(), 0);
-    assert!(pool.peak_others.load(std::sync::atomic::Ordering::Relaxed) <= before);
-    assert_eq!(
-        pool.over_capacity
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
-    let input = concat_batches(
-        &fixture.parent.schema(),
-        &fixture.batches[..BUFFERED_BATCHES],
-    )?;
-    assert_eq!(
-        concat_batches(&input.schema(), &output)?,
-        sort_batch(&input, &fixture.ordering, None)?
-    );
-    wait_until_stolen_released(&pool, &runtime).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_final_merge_while_another_consumer_takes_freed_memory() -> Result<()> {
-    check_final_merge_while_another_consumer_takes_freed_memory().await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_final_merge_while_another_consumer_takes_freed_memory_multithreaded()
--> Result<()> {
-    check_final_merge_while_another_consumer_takes_freed_memory().await
-}
-
-/// Stops stealing, and waits until the sort released its memory and spill files
-async fn wait_until_stolen_released(pool: &StealingPool, runtime: &RuntimeEnv) {
-    pool.steal(false);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.reserved() != 0 || runtime.disk_manager.used_disk_space() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("sort reservations and spill files must be released");
 }

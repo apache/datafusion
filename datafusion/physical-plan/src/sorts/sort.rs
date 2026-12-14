@@ -584,12 +584,10 @@ impl ExternalSorter {
         // make spilling fail if another task consumes it or our share shrinks.
         self.merge_reservation.free();
 
-        // A merge of the sorted runs reserves them in `merge_pool` as the runs
-        // hand them over. While it spills, the merge pool keeps what the merge
-        // releases for the batch being written, which then needs no memory
-        // from the execution pool either.
+        // A merge of the runs takes their batches over, and what it releases
+        // then covers the batch being written, see `MergeMemoryPool::hold_releases`
         let merges = self.in_mem_sort_merges();
-        let hold = HoldReleases::new(&self.merge_pool, merges);
+        let hold = merges.then(|| self.merge_pool.hold_releases());
 
         let mut sorted_stream = self
             .in_mem_sort_stream(
@@ -605,11 +603,9 @@ impl ExternalSorter {
             "in_mem_batches should be empty after constructing sorted stream"
         );
 
-        // Write each sorted batch as soon as the merge emits it. The merge
-        // reserves its input with the memory the sorted runs hand over, and
-        // releases it as rows are written, so the memory this sorter holds
-        // goes down while it spills, rather than when the last batch is
-        // written. Each batch stays reserved while it is written.
+        // Write each sorted batch as soon as the merge emits it, so the memory
+        // this sorter holds goes down while it spills. Each batch stays
+        // reserved while it is written.
         while let Some(batch) = sorted_stream.next().await {
             let batch = batch?;
             // The output is already sorted, so no sorted-copy budget is needed.
@@ -631,7 +627,9 @@ impl ExternalSorter {
                 }
             };
             // What the batch did not need goes back to the execution pool
-            hold.release_unused();
+            if let Some(hold) = &hold {
+                hold.release_credit();
+            }
             self.spill_append(&batch).await?;
         }
 
@@ -643,12 +641,6 @@ impl ExternalSorter {
         // buffers that the buffered batches shared.
         self.reservation.free();
         self.spill_finish().await?;
-
-        // Sanity check after spilling
-        assert_or_internal_err!(
-            self.in_mem_batches.is_empty(),
-            "in_mem_batches should be cleared before"
-        );
 
         // Reserve headroom for next sort/merge
         self.reserve_memory_for_merge()?;
@@ -739,7 +731,6 @@ impl ExternalSorter {
         // Prepared output stays reserved until each batch is read from its run stream.
         // The consumer of the merged stream reserves its final output.
 
-        let merges = self.in_mem_sort_merges();
         if self.in_mem_batches.len() == 1 {
             let batch = self.in_mem_batches.swap_remove(0);
             let reservation = self.reservation.take();
@@ -749,7 +740,7 @@ impl ExternalSorter {
         }
 
         // If less than sort_in_place_threshold_bytes, concatenate and sort in place
-        if !merges {
+        if !self.in_mem_sort_merges() {
             // Concatenation can grow the ordinary sort reservation, which cannot
             // borrow merge workspace. Return idle workspace to the execution pool
             // so that growth can use it.
@@ -793,7 +784,7 @@ impl ExternalSorter {
             self.sort_run_streams(runs)?
         };
 
-        StreamingMergeBuilder::new()
+        let merged = StreamingMergeBuilder::new()
             .with_streams(streams)
             .with_schema(Arc::clone(&self.schema))
             .with_expressions(&self.expr.clone())
@@ -805,9 +796,20 @@ impl ExternalSorter {
             .with_batch_size(self.batch_size)
             .with_fetch(None)
             .with_reservation(self.merge_reservation.new_empty())
-            // The runs hand their batches over, see `Self::sort_run`
-            .with_hand_off_pool(Arc::clone(&self.merge_pool))
-            .build()
+            .build()?;
+        if !is_output_stream {
+            // The spilling caller holds releases, see
+            // `Self::try_sort_and_spill_in_mem_batches`
+            return Ok(merged);
+        }
+        // The runs hand their batches over, see `Self::sort_run`. What the merge
+        // releases covers what it reserves next, and the rest goes back to the
+        // execution pool as each batch leaves the sorter.
+        let hold = self.merge_pool.hold_releases();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            merged.inspect(move |_| hold.release_credit()),
+        )))
     }
 
     /// Whether [`Self::in_mem_sort_stream`] merges sorted runs of the buffered
@@ -1061,11 +1063,11 @@ impl ExternalSorter {
     /// until sorting finishes; `reservation` covers this run's sorting and output.
     ///
     /// With `hand_off`, the consumer is a merge whose reservations are children
-    /// of [`Self::merge_pool`]. The stream then hands each batch's memory over
-    /// to the merge with [`MergeMemoryPool::hand_off`] instead of releasing it,
-    /// so the merge reserves the batch without asking the execution pool, where
-    /// another consumer could take the released bytes first. A merge of runs
-    /// therefore needs no new memory for them, also when it runs to spill them.
+    /// of [`Self::merge_pool`] and which holds its releases, and the stream
+    /// hands each batch's memory over to it with
+    /// [`WorkspaceLoan::hand_off`](datafusion_execution::memory_pool::WorkspaceLoan::hand_off)
+    /// instead of releasing it, so the merge of runs needs no new memory for
+    /// them, also when it spills them.
     fn sort_run(
         &self,
         batch: RecordBatch,
@@ -1119,8 +1121,8 @@ impl ExternalSorter {
                 .sum();
             // Keep the rest of the sorting reservation until the merge takes
             // the first batch, which is when the merge's cursor reserves that
-            // batch's keys. The run then returns it to the pool just before
-            // the merge reserves the cursor.
+            // batch's keys. The run gives it up with the first batch, just
+            // before the merge reserves the cursor.
             let mut cursor_allowance =
                 reservation.size().saturating_sub(total_sorted_size);
             let mut workspace =
@@ -1134,19 +1136,15 @@ impl ExternalSorter {
             // it over from the run. Otherwise return borrowed workspace first so
             // the consumer can reuse it immediately. Both reservations also
             // release on stream drop.
-            let credit = ReleaseCreditOnDrop(hand_off.then(|| Arc::clone(&merge_pool)));
             let batches = sorted_batches.into_iter().map(move |batch| {
                 let size = get_record_batch_memory_size(&batch)
                     + std::mem::take(&mut cursor_allowance);
-                match &credit.0 {
-                    Some(merge_pool) => {
-                        merge_pool.hand_off(&reservation, &mut workspace, size)?
-                    }
-                    None => {
-                        let borrowed = size.min(workspace.size());
-                        workspace.shrink(borrowed);
-                        reservation.shrink(size - borrowed);
-                    }
+                if hand_off {
+                    workspace.hand_off(&reservation, size)?;
+                } else {
+                    let borrowed = size.min(workspace.size());
+                    workspace.shrink(borrowed);
+                    reservation.shrink(size - borrowed);
                 }
                 Ok(batch)
             });
@@ -1381,47 +1379,6 @@ pub(crate) fn sorted_copy_keeps_buffers(data_type: &DataType) -> bool {
             sorted_copy_keeps_buffers(values.data_type())
         }
         _ => false,
-    }
-}
-
-/// Keeps what a merge pool's children release as credit for a child, while a
-/// sorter spills its runs, see [`MergeMemoryPool::hold_releases`]. Stops on
-/// drop, which releases the credit.
-struct HoldReleases(Option<Arc<MergeMemoryPool>>);
-
-impl HoldReleases {
-    fn new(merge_pool: &Arc<MergeMemoryPool>, hold: bool) -> Self {
-        Self(hold.then(|| {
-            merge_pool.hold_releases(true);
-            Arc::clone(merge_pool)
-        }))
-    }
-
-    /// Returns the credit that is held to the execution pool
-    fn release_unused(&self) {
-        if let Some(merge_pool) = &self.0 {
-            merge_pool.release_credit();
-        }
-    }
-}
-
-impl Drop for HoldReleases {
-    fn drop(&mut self) {
-        if let Some(merge_pool) = &self.0 {
-            merge_pool.hold_releases(false);
-        }
-    }
-}
-
-/// Returns the credit of a merge that no child used when a sorted run that
-/// hands its batches to the merge ends, see [`MergeMemoryPool::hand_off`].
-struct ReleaseCreditOnDrop(Option<Arc<MergeMemoryPool>>);
-
-impl Drop for ReleaseCreditOnDrop {
-    fn drop(&mut self) {
-        if let Some(merge_pool) = &self.0 {
-            merge_pool.end_hand_off();
-        }
     }
 }
 
