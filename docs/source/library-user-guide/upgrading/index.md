@@ -133,26 +133,22 @@ SET spark.map_key_dedup_policy = 'LAST_WIN';
 
 ### `ConfigOptions::entries` and `TableOptions::entries` prefix extension keys
 
-`ConfigOptions::entries` and `TableOptions::entries` now return the entries of
-each registered `ConfigExtension` with the extension's prefix, for example
-`my_ext.batch_limit` instead of `batch_limit`. These are the keys that `SET` and
-`ConfigOptions::set` accept, so the entries of a `ConfigOptions` can be passed to
-`ConfigOptions::set` on another `ConfigOptions` to restore its settings. Before,
-the values of extensions defined with `extensions_options!` were lost on such a
-round trip.
+`ConfigOptions::entries` and `TableOptions::entries` now return the options of
+an extension with the extension's prefix, so that each entry can be passed back
+to `ConfigOptions::set` ([#28300]). Code that looks up an extension's entries by
+their unprefixed keys should use the prefixed keys:
 
-The same keys appear in `SHOW ALL` and `information_schema.df_settings`, and
-`SHOW my_ext.batch_limit` now finds the option. `SHOW batch_limit` no longer
-does: like `SET`, `SHOW` takes the prefixed key.
+```rust
+// Before
+let entry = config.entries().into_iter().find(|e| e.key == "batch_limit");
+// After
+let entry = config.entries().into_iter().find(|e| e.key == "my_ext.batch_limit");
+```
 
-`ExtensionOptions::entries` should return keys relative to the extension's
-prefix, as `extensions_options!` and the extensions in DataFusion do.
-Implementations that already return full keys, such as `my_ext.batch_limit`,
-keep working: a key that starts with the prefix is not prefixed again.
+`SHOW` takes the prefixed key too, as `SET` already does: `SHOW my_ext.batch_limit`
+instead of `SHOW batch_limit`.
 
-Code that looked up extension entries in `ConfigOptions::entries` by their
-unprefixed keys should use the prefixed keys, or call `ExtensionOptions::entries`
-on the extension.
+[#28300]: https://github.com/apache/datafusion/issues/28300
 
 ### `PruningPredicate` has a statistics key type
 
