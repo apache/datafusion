@@ -186,7 +186,7 @@ stacker = "0.1.24"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 tempfile = "3"
-testcontainers-modules = { version = "0.15" }
+testcontainers-modules = { version = "0.16" }
 tokio = { version = "1.52", features = ["macros", "rt", "sync"] }
 tokio-util = "0.7"
 url = "2.5.7"
