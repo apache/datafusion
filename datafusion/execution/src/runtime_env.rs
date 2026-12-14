@@ -5,6 +5,7 @@
 //! Execution [`RuntimeEnv`] environment that manages access to object
 //! store, memory manager, disk manager.
 
+use crate::byte_size::format_byte_size;
 use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
@@ -79,6 +80,7 @@ impl Debug for RuntimeEnv {
 
 struct RuntimeConfigValues {
     memory_limit: Option<String>,
+    memory_pool: Option<String>,
     max_temp_directory_size: Option<String>,
     max_spill_merge_fan_in: Option<String>,
     temp_directory: Option<String>,
@@ -97,6 +99,7 @@ impl RuntimeConfigValues {
     fn into_config_entries(self) -> Vec<ConfigEntry> {
         let Self {
             memory_limit,
+            memory_pool,
             max_temp_directory_size,
             max_spill_merge_fan_in,
             temp_directory,
@@ -109,12 +112,17 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.memory_limit".to_string(),
                 value: memory_limit,
-                description: "Maximum memory limit for query execution. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory limit for query execution. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
+            },
+            ConfigEntry {
+                key: "datafusion.runtime.memory_pool".to_string(),
+                value: memory_pool,
+                description: "The name of the memory pool, such as 'unbounded' when there is no memory limit. SET accepts 'greedy' or 'fair' and requires a memory limit. 'greedy' grants memory first come, first served. 'fair' divides memory evenly between the operators that can spill.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_temp_directory_size".to_string(),
                 value: max_temp_directory_size,
-                description: "Maximum temporary file directory size. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum temporary file directory size. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_spill_merge_fan_in".to_string(),
@@ -129,12 +137,12 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.metadata_cache_limit".to_string(),
                 value: metadata_cache_limit,
-                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_limit".to_string(),
                 value: list_files_cache_limit,
-                description: "Maximum memory to use for list files cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for list files cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_ttl".to_string(),
@@ -144,7 +152,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.file_statistics_cache_limit".to_string(),
                 value: file_statistics_cache_limit,
-                description: "Maximum memory to use for file statistics cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file statistics cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
         ]
     }
@@ -242,20 +250,6 @@ impl RuntimeEnv {
     pub fn config_entries(&self) -> Vec<ConfigEntry> {
         use crate::memory_pool::MemoryLimit;
 
-        /// Convert bytes to a human-readable format
-        fn format_byte_size(size: u64) -> String {
-            const GB: u64 = 1024 * 1024 * 1024;
-            const MB: u64 = 1024 * 1024;
-            const KB: u64 = 1024;
-
-            match size {
-                s if s >= GB => format!("{}G", s / GB),
-                s if s >= MB => format!("{}M", s / MB),
-                s if s >= KB => format!("{}K", s / KB),
-                s => format!("{s}"),
-            }
-        }
-
         fn format_duration(duration: Duration) -> String {
             let total = duration.as_secs();
             let mins = total / 60;
@@ -272,6 +266,8 @@ impl RuntimeEnv {
             MemoryLimit::Infinite => Some("unlimited".to_string()),
             MemoryLimit::Unknown => None,
         };
+
+        let memory_pool_value = Some(self.memory_pool.name().to_string());
 
         let max_temp_dir_size = self.disk_manager.max_temp_directory_size();
         let max_temp_dir_value = format_byte_size(max_temp_dir_size);
@@ -320,6 +316,7 @@ impl RuntimeEnv {
 
         RuntimeConfigValues {
             memory_limit: memory_limit_value,
+            memory_pool: memory_pool_value,
             max_temp_directory_size: Some(max_temp_dir_value),
             max_spill_merge_fan_in: Some(max_spill_merge_fan_in),
             temp_directory: temp_dir_value,
@@ -415,7 +412,13 @@ impl RuntimeEnvBuilder {
     ///
     /// Note DataFusion does not yet respect this limit in all cases.
     pub fn with_memory_limit(self, max_memory: usize, memory_fraction: f64) -> Self {
-        let pool_size = (max_memory as f64 * memory_fraction) as usize;
+        // f64 holds integers exactly only up to 2^53, so skip it for the
+        // common whole-limit case.
+        let pool_size = if memory_fraction == 1.0 {
+            max_memory
+        } else {
+            (max_memory as f64 * memory_fraction) as usize
+        };
         self.with_memory_pool(Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(pool_size),
             NonZeroUsize::new(5).unwrap(),
@@ -537,6 +540,7 @@ impl RuntimeEnvBuilder {
     pub fn entries(&self) -> Vec<ConfigEntry> {
         RuntimeConfigValues {
             memory_limit: None,
+            memory_pool: Some("unbounded".to_string()),
             max_temp_directory_size: Some("100G".to_string()),
             max_spill_merge_fan_in: Some("0".to_string()),
             temp_directory: None,
@@ -569,5 +573,78 @@ impl RuntimeEnvBuilder {
             );
         }
         docs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::{Display, Formatter};
+
+    use super::*;
+    use crate::memory_pool::MemoryReservation;
+
+    fn memory_pool_entry(pool: Arc<dyn MemoryPool>) -> Option<String> {
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build()
+            .unwrap();
+        runtime_env
+            .config_entries()
+            .into_iter()
+            .find(|entry| entry.key == "datafusion.runtime.memory_pool")
+            .unwrap()
+            .value
+    }
+
+    #[derive(Debug)]
+    struct CustomPool(GreedyMemoryPool);
+
+    impl Display for CustomPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "custom")
+        }
+    }
+
+    impl MemoryPool for CustomPool {
+        fn name(&self) -> &str {
+            "custom"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.0.grow(reservation, additional)
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.0.shrink(reservation, shrink)
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.0.try_grow(reservation, additional)
+        }
+        fn reserved(&self) -> usize {
+            self.0.reserved()
+        }
+    }
+
+    #[test]
+    fn memory_pool_entry_reports_the_pool_name() {
+        assert_eq!(
+            memory_pool_entry(Arc::new(UnboundedMemoryPool::default())).as_deref(),
+            Some("unbounded")
+        );
+        assert_eq!(
+            memory_pool_entry(Arc::new(TrackConsumersPool::new(
+                GreedyMemoryPool::new(1024),
+                NonZeroUsize::new(5).unwrap(),
+            )))
+            .as_deref(),
+            Some("greedy")
+        );
+        assert_eq!(
+            memory_pool_entry(Arc::new(CustomPool(GreedyMemoryPool::new(1024))))
+                .as_deref(),
+            Some("custom")
+        );
     }
 }

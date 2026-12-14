@@ -415,7 +415,7 @@ fn build_join(
         // `CASE expr WHEN` comparison rule never applies, and the only type
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
-        let mut expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
+        let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
         let having_arm = pull_up
             .pull_up_having_expr
             .as_ref()
@@ -439,10 +439,8 @@ fn build_join(
                 builder = builder.when(when_expr.clone(), then_expr.clone());
             }
             let compensation_expr = builder.otherwise(Expr::Column(value_col.clone()))?;
-            compensation_exprs.insert(
-                value_col,
-                compensation_expr.rewrite(&mut expr_rewrite).data()?,
-            );
+            compensation_exprs
+                .insert(value_col, expr_rewrite.coerce_expr(compensation_expr)?);
         }
     }
 
