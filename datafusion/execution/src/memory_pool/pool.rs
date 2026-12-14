@@ -39,15 +39,6 @@ impl MemoryPool for UnboundedMemoryPool {
         Ok(())
     }
 
-    fn transfer(
-        &self,
-        _from: &MemoryReservation,
-        _to: &MemoryReservation,
-        _bytes: usize,
-    ) {
-        // Only the total is tracked, and a transfer keeps it
-    }
-
     fn reserved(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }
@@ -239,20 +230,18 @@ impl MemoryPool for FairSpillPool {
     }
 
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        let from_spills = from.registration.consumer.can_spill;
+        // Bytes that stay spillable, or unspillable, change neither total
+        if from_spills == to.registration.consumer.can_spill {
+            return;
+        }
         let mut state = self.state.lock();
-        match (
-            from.registration.consumer.can_spill,
-            to.registration.consumer.can_spill,
-        ) {
-            (true, false) => {
-                state.spillable -= bytes;
-                state.unspillable += bytes;
-            }
-            (false, true) => {
-                state.unspillable -= bytes;
-                state.spillable += bytes;
-            }
-            _ => {}
+        if from_spills {
+            state.spillable -= bytes;
+            state.unspillable += bytes;
+        } else {
+            state.unspillable -= bytes;
+            state.spillable += bytes;
         }
     }
 

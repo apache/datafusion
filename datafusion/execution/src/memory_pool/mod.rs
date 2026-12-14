@@ -220,9 +220,9 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// The default grows `to` before shrinking `from`. That never shows the
     /// bytes as free, but counts them twice in between: a concurrent
     /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
-    /// against its limit sees the limit exceeded. Pools should override it to
-    /// move the bytes in one step, as the pools in this module do, and a pool
-    /// that wraps another should forward it.
+    /// against its limit sees the limit exceeded. Pools with a limit should
+    /// override it to move the bytes in one step, as the bounded pools in this
+    /// module do, and a pool that wraps another should forward it.
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
         self.grow(to, bytes);
         self.shrink(from, bytes);
@@ -538,6 +538,9 @@ impl MemoryReservation {
                 other.consumer().name()
             );
         }
+        if capacity == 0 {
+            return Ok(());
+        }
         self.size
             .try_update(
                 atomic::Ordering::Relaxed,
@@ -550,7 +553,7 @@ impl MemoryReservation {
                 )
             })?;
         // Reservations that share a registration share a consumer
-        if !Arc::ptr_eq(&self.registration, &other.registration) && capacity != 0 {
+        if !Arc::ptr_eq(&self.registration, &other.registration) {
             self.registration.pool.transfer(self, other, capacity);
         }
         other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
