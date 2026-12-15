@@ -108,11 +108,11 @@ fn roundtrip_asof_join() -> Result<()> {
                 projection.clone(),
             )?;
             roundtrip_test(Arc::new(join.with_projection(projection.clone())?))?;
-            let bounded = join.with_bound(Some(AsOfMatchExpr::new(
+            let bounded = join.with_bounds(Arc::from([AsOfMatchExpr::new(
                 Arc::new(Column::new("id", 2)),
                 op,
                 Arc::new(Column::new("price", 2)),
-            )))?;
+            )]))?;
             let bounded: Arc<dyn ExecutionPlan> = Arc::new(bounded);
             #[cfg(feature = "json")]
             super::roundtrip_test_json_and_return(
@@ -151,17 +151,18 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
             .physical_plan_type,
         Some(PhysicalPlanType::AsOfJoin(_))
     ));
-    let bounded =
-        join.with_projection(None)?
-            .with_bound(Some(comparison("v", 1, Operator::Lt)))?;
+    let bounded = join
+        .with_projection(None)?
+        .with_bounds(Arc::from([comparison("v", 1, Operator::Lt)]))?;
     let bytes = physical_plan_to_bytes(Arc::new(bounded))?;
     let mut plan =
         protobuf::PhysicalPlanNode::decode(bytes).expect("encoded plan must decode");
-    let Some(PhysicalPlanType::AsOfJoinWithBound(node)) = &mut plan.physical_plan_type
+    let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) = &mut plan.physical_plan_type
     else {
-        panic!("an older reader could run this join without its bound");
+        panic!("a single ASOF bound requires AsOfJoinWithBounds");
     };
-    node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
+    assert_eq!(node.bounds.len(), 1);
+    node.bounds[0].op = protobuf::AsOfMatchOperator::Unspecified.into();
     let ctx = SessionContext::new();
     assert!(physical_plan_from_bytes(&plan.encode_to_vec(), &ctx.task_ctx()).is_err());
 
@@ -177,7 +178,7 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
         let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
             &mut proto.physical_plan_type
         else {
-            panic!("multiple bounds need a distinct wire variant")
+            panic!("expected AsOfJoinWithBounds")
         };
         edit(node);
         assert!(
@@ -185,7 +186,7 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
         );
     };
     reject(|node| node.bounds.clear());
-    reject(|node| node.bounds.truncate(1));
+    reject(|node| node.join = None);
     reject(|node| node.bounds[1].op = 99);
     reject(|node| node.bounds[1].right = None);
     reject(|node| {
@@ -235,13 +236,13 @@ fn asof_reader_checks_bound_metadata_against_both_children() -> Result<()> {
         comparison("ts", 0),
         None,
     )?
-    .with_bound(Some(comparison("v", 1)))?;
+    .with_bounds(Arc::from([comparison("v", 1)]))?;
     let bytes = physical_plan_to_bytes(Arc::new(join))?;
     let plan = protobuf::PhysicalPlanNode::decode(bytes).unwrap();
     let ctx = SessionContext::new();
     let read = |left, right| {
         let mut plan = plan.clone();
-        let Some(PhysicalPlanType::AsOfJoinWithBound(node)) =
+        let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
             &mut plan.physical_plan_type
         else {
             unreachable!()

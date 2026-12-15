@@ -1329,31 +1329,14 @@ impl AsLogicalPlan for LogicalPlanNode {
             LogicalPlanType::AsOfJoin(join) => Ok(LogicalPlan::AsOfJoin(
                 parse_asof_join(join, ctx, extension_codec)?,
             )),
-            LogicalPlanType::AsOfJoinWithBound(node) => {
-                let join = node
-                    .join
-                    .as_deref()
-                    .ok_or_else(|| proto_error("ASOF join is missing"))?;
-                let bound = parse_asof_comparison(
-                    node.left_bound_expr.as_deref(),
-                    node.bound_operator,
-                    node.right_bound_expr.as_deref(),
-                    ctx,
-                    extension_codec,
-                )?;
-                Ok(LogicalPlan::AsOfJoin(
-                    parse_asof_join(join, ctx, extension_codec)?
-                        .with_bound(Some(bound))?,
-                ))
-            }
             LogicalPlanType::AsOfJoinWithBounds(node) => {
                 let join = node
                     .join
                     .as_deref()
                     .ok_or_else(|| proto_error("ASOF join is missing"))?;
-                if node.bounds.len() < 2 {
+                if node.bounds.is_empty() {
                     return Err(proto_error(
-                        "AsOfJoinWithBoundsNode requires at least two bounds",
+                        "AsOfJoinWithBoundsNode requires at least one bound",
                     ));
                 }
                 let bounds = node
@@ -2251,12 +2234,6 @@ impl AsLogicalPlan for LogicalPlanNode {
                 });
                 let node = match bounds.as_ref() {
                     [] => LogicalPlanType::AsOfJoin(join),
-                    [bound] => LogicalPlanType::AsOfJoinWithBound(Box::new(protobuf::AsOfJoinWithBoundNode {
-                        join: Some(join),
-                        left_bound_expr: operand(&bound.left)?,
-                        right_bound_expr: operand(&bound.right)?,
-                        bound_operator: operator(bound.op)?,
-                    })),
                     bounds => LogicalPlanType::AsOfJoinWithBounds(Box::new(protobuf::AsOfJoinWithBoundsNode {
                         join: Some(join),
                         bounds: bounds.iter().map(|bound| {

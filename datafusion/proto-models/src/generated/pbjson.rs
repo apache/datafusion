@@ -2346,300 +2346,6 @@ impl<'de> serde::Deserialize<'de> for AsOfJoinNode {
         deserializer.deserialize_struct("datafusion.AsOfJoinNode", FIELDS, GeneratedVisitor)
     }
 }
-impl serde::Serialize for AsOfJoinWithBoundExecNode {
-    #[allow(deprecated)]
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut len = 0;
-        if self.join.is_some() {
-            len += 1;
-        }
-        if self.left_bound_expr.is_some() {
-            len += 1;
-        }
-        if self.right_bound_expr.is_some() {
-            len += 1;
-        }
-        if self.bound_operator != 0 {
-            len += 1;
-        }
-        let mut struct_ser = serializer.serialize_struct("datafusion.AsOfJoinWithBoundExecNode", len)?;
-        if let Some(v) = self.join.as_ref() {
-            struct_ser.serialize_field("join", v)?;
-        }
-        if let Some(v) = self.left_bound_expr.as_ref() {
-            struct_ser.serialize_field("leftBoundExpr", v)?;
-        }
-        if let Some(v) = self.right_bound_expr.as_ref() {
-            struct_ser.serialize_field("rightBoundExpr", v)?;
-        }
-        if self.bound_operator != 0 {
-            let v = AsOfMatchOperator::try_from(self.bound_operator)
-                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.bound_operator)))?;
-            struct_ser.serialize_field("boundOperator", &v)?;
-        }
-        struct_ser.end()
-    }
-}
-impl<'de> serde::Deserialize<'de> for AsOfJoinWithBoundExecNode {
-    #[allow(deprecated)]
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        const FIELDS: &[&str] = &[
-            "join",
-            "left_bound_expr",
-            "leftBoundExpr",
-            "right_bound_expr",
-            "rightBoundExpr",
-            "bound_operator",
-            "boundOperator",
-        ];
-
-        #[allow(clippy::enum_variant_names)]
-        enum GeneratedField {
-            Join,
-            LeftBoundExpr,
-            RightBoundExpr,
-            BoundOperator,
-        }
-        impl<'de> serde::Deserialize<'de> for GeneratedField {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct GeneratedVisitor;
-
-                impl serde::de::Visitor<'_> for GeneratedVisitor {
-                    type Value = GeneratedField;
-
-                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        write!(formatter, "expected one of: {:?}", &FIELDS)
-                    }
-
-                    #[allow(unused_variables)]
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        match value {
-                            "join" => Ok(GeneratedField::Join),
-                            "leftBoundExpr" | "left_bound_expr" => Ok(GeneratedField::LeftBoundExpr),
-                            "rightBoundExpr" | "right_bound_expr" => Ok(GeneratedField::RightBoundExpr),
-                            "boundOperator" | "bound_operator" => Ok(GeneratedField::BoundOperator),
-                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
-                        }
-                    }
-                }
-                deserializer.deserialize_identifier(GeneratedVisitor)
-            }
-        }
-        struct GeneratedVisitor;
-        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = AsOfJoinWithBoundExecNode;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct datafusion.AsOfJoinWithBoundExecNode")
-            }
-
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<AsOfJoinWithBoundExecNode, V::Error>
-                where
-                    V: serde::de::MapAccess<'de>,
-            {
-                let mut join__ = None;
-                let mut left_bound_expr__ = None;
-                let mut right_bound_expr__ = None;
-                let mut bound_operator__ = None;
-                while let Some(k) = map_.next_key()? {
-                    match k {
-                        GeneratedField::Join => {
-                            if join__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("join"));
-                            }
-                            join__ = map_.next_value()?;
-                        }
-                        GeneratedField::LeftBoundExpr => {
-                            if left_bound_expr__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("leftBoundExpr"));
-                            }
-                            left_bound_expr__ = map_.next_value()?;
-                        }
-                        GeneratedField::RightBoundExpr => {
-                            if right_bound_expr__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("rightBoundExpr"));
-                            }
-                            right_bound_expr__ = map_.next_value()?;
-                        }
-                        GeneratedField::BoundOperator => {
-                            if bound_operator__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("boundOperator"));
-                            }
-                            bound_operator__ = Some(map_.next_value::<AsOfMatchOperator>()? as i32);
-                        }
-                    }
-                }
-                Ok(AsOfJoinWithBoundExecNode {
-                    join: join__,
-                    left_bound_expr: left_bound_expr__,
-                    right_bound_expr: right_bound_expr__,
-                    bound_operator: bound_operator__.unwrap_or_default(),
-                })
-            }
-        }
-        deserializer.deserialize_struct("datafusion.AsOfJoinWithBoundExecNode", FIELDS, GeneratedVisitor)
-    }
-}
-impl serde::Serialize for AsOfJoinWithBoundNode {
-    #[allow(deprecated)]
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut len = 0;
-        if self.join.is_some() {
-            len += 1;
-        }
-        if self.left_bound_expr.is_some() {
-            len += 1;
-        }
-        if self.right_bound_expr.is_some() {
-            len += 1;
-        }
-        if self.bound_operator != 0 {
-            len += 1;
-        }
-        let mut struct_ser = serializer.serialize_struct("datafusion.AsOfJoinWithBoundNode", len)?;
-        if let Some(v) = self.join.as_ref() {
-            struct_ser.serialize_field("join", v)?;
-        }
-        if let Some(v) = self.left_bound_expr.as_ref() {
-            struct_ser.serialize_field("leftBoundExpr", v)?;
-        }
-        if let Some(v) = self.right_bound_expr.as_ref() {
-            struct_ser.serialize_field("rightBoundExpr", v)?;
-        }
-        if self.bound_operator != 0 {
-            let v = AsOfMatchOperator::try_from(self.bound_operator)
-                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.bound_operator)))?;
-            struct_ser.serialize_field("boundOperator", &v)?;
-        }
-        struct_ser.end()
-    }
-}
-impl<'de> serde::Deserialize<'de> for AsOfJoinWithBoundNode {
-    #[allow(deprecated)]
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        const FIELDS: &[&str] = &[
-            "join",
-            "left_bound_expr",
-            "leftBoundExpr",
-            "right_bound_expr",
-            "rightBoundExpr",
-            "bound_operator",
-            "boundOperator",
-        ];
-
-        #[allow(clippy::enum_variant_names)]
-        enum GeneratedField {
-            Join,
-            LeftBoundExpr,
-            RightBoundExpr,
-            BoundOperator,
-        }
-        impl<'de> serde::Deserialize<'de> for GeneratedField {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct GeneratedVisitor;
-
-                impl serde::de::Visitor<'_> for GeneratedVisitor {
-                    type Value = GeneratedField;
-
-                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        write!(formatter, "expected one of: {:?}", &FIELDS)
-                    }
-
-                    #[allow(unused_variables)]
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        match value {
-                            "join" => Ok(GeneratedField::Join),
-                            "leftBoundExpr" | "left_bound_expr" => Ok(GeneratedField::LeftBoundExpr),
-                            "rightBoundExpr" | "right_bound_expr" => Ok(GeneratedField::RightBoundExpr),
-                            "boundOperator" | "bound_operator" => Ok(GeneratedField::BoundOperator),
-                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
-                        }
-                    }
-                }
-                deserializer.deserialize_identifier(GeneratedVisitor)
-            }
-        }
-        struct GeneratedVisitor;
-        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
-            type Value = AsOfJoinWithBoundNode;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct datafusion.AsOfJoinWithBoundNode")
-            }
-
-            fn visit_map<V>(self, mut map_: V) -> std::result::Result<AsOfJoinWithBoundNode, V::Error>
-                where
-                    V: serde::de::MapAccess<'de>,
-            {
-                let mut join__ = None;
-                let mut left_bound_expr__ = None;
-                let mut right_bound_expr__ = None;
-                let mut bound_operator__ = None;
-                while let Some(k) = map_.next_key()? {
-                    match k {
-                        GeneratedField::Join => {
-                            if join__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("join"));
-                            }
-                            join__ = map_.next_value()?;
-                        }
-                        GeneratedField::LeftBoundExpr => {
-                            if left_bound_expr__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("leftBoundExpr"));
-                            }
-                            left_bound_expr__ = map_.next_value()?;
-                        }
-                        GeneratedField::RightBoundExpr => {
-                            if right_bound_expr__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("rightBoundExpr"));
-                            }
-                            right_bound_expr__ = map_.next_value()?;
-                        }
-                        GeneratedField::BoundOperator => {
-                            if bound_operator__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("boundOperator"));
-                            }
-                            bound_operator__ = Some(map_.next_value::<AsOfMatchOperator>()? as i32);
-                        }
-                    }
-                }
-                Ok(AsOfJoinWithBoundNode {
-                    join: join__,
-                    left_bound_expr: left_bound_expr__,
-                    right_bound_expr: right_bound_expr__,
-                    bound_operator: bound_operator__.unwrap_or_default(),
-                })
-            }
-        }
-        deserializer.deserialize_struct("datafusion.AsOfJoinWithBoundNode", FIELDS, GeneratedVisitor)
-    }
-}
 impl serde::Serialize for AsOfJoinWithBoundsExecNode {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -16410,9 +16116,6 @@ impl serde::Serialize for LogicalPlanNode {
                 logical_plan_node::LogicalPlanType::TableFunctionExpansion(v) => {
                     struct_ser.serialize_field("tableFunctionExpansion", v)?;
                 }
-                logical_plan_node::LogicalPlanType::AsOfJoinWithBound(v) => {
-                    struct_ser.serialize_field("asOfJoinWithBound", v)?;
-                }
                 logical_plan_node::LogicalPlanType::AsOfJoinWithBounds(v) => {
                     struct_ser.serialize_field("asOfJoinWithBounds", v)?;
                 }
@@ -16492,8 +16195,6 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             "setOperation",
             "table_function_expansion",
             "tableFunctionExpansion",
-            "as_of_join_with_bound",
-            "asOfJoinWithBound",
             "as_of_join_with_bounds",
             "asOfJoinWithBounds",
             "table_function_scan",
@@ -16541,7 +16242,6 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
             ScalarOccurrence,
             SetOperation,
             TableFunctionExpansion,
-            AsOfJoinWithBound,
             AsOfJoinWithBounds,
             TableFunctionScan,
         }
@@ -16604,7 +16304,6 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                             "scalarOccurrence" | "scalar_occurrence" => Ok(GeneratedField::ScalarOccurrence),
                             "setOperation" | "set_operation" => Ok(GeneratedField::SetOperation),
                             "tableFunctionExpansion" | "table_function_expansion" => Ok(GeneratedField::TableFunctionExpansion),
-                            "asOfJoinWithBound" | "as_of_join_with_bound" => Ok(GeneratedField::AsOfJoinWithBound),
                             "asOfJoinWithBounds" | "as_of_join_with_bounds" => Ok(GeneratedField::AsOfJoinWithBounds),
                             "tableFunctionScan" | "table_function_scan" => Ok(GeneratedField::TableFunctionScan),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
@@ -16900,13 +16599,6 @@ impl<'de> serde::Deserialize<'de> for LogicalPlanNode {
                                 return Err(serde::de::Error::duplicate_field("tableFunctionExpansion"));
                             }
                             logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::TableFunctionExpansion)
-;
-                        }
-                        GeneratedField::AsOfJoinWithBound => {
-                            if logical_plan_type__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("asOfJoinWithBound"));
-                            }
-                            logical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(logical_plan_node::LogicalPlanType::AsOfJoinWithBound)
 ;
                         }
                         GeneratedField::AsOfJoinWithBounds => {
@@ -25036,9 +24728,6 @@ impl serde::Serialize for PhysicalPlanNode {
                 physical_plan_node::PhysicalPlanType::TableFunctionExpansion(v) => {
                     struct_ser.serialize_field("tableFunctionExpansion", v)?;
                 }
-                physical_plan_node::PhysicalPlanType::AsOfJoinWithBound(v) => {
-                    struct_ser.serialize_field("asOfJoinWithBound", v)?;
-                }
                 physical_plan_node::PhysicalPlanType::AsOfJoinWithBounds(v) => {
                     struct_ser.serialize_field("asOfJoinWithBounds", v)?;
                 }
@@ -25112,8 +24801,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             "scalarDemand",
             "table_function_expansion",
             "tableFunctionExpansion",
-            "as_of_join_with_bound",
-            "asOfJoinWithBound",
             "as_of_join_with_bounds",
             "asOfJoinWithBounds",
         ];
@@ -25157,7 +24844,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
             MaterializedCteScan,
             ScalarDemand,
             TableFunctionExpansion,
-            AsOfJoinWithBound,
             AsOfJoinWithBounds,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -25217,7 +24903,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                             "materializedCteScan" | "materialized_cte_scan" => Ok(GeneratedField::MaterializedCteScan),
                             "scalarDemand" | "scalar_demand" => Ok(GeneratedField::ScalarDemand),
                             "tableFunctionExpansion" | "table_function_expansion" => Ok(GeneratedField::TableFunctionExpansion),
-                            "asOfJoinWithBound" | "as_of_join_with_bound" => Ok(GeneratedField::AsOfJoinWithBound),
                             "asOfJoinWithBounds" | "as_of_join_with_bounds" => Ok(GeneratedField::AsOfJoinWithBounds),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
@@ -25498,13 +25183,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlanNode {
                                 return Err(serde::de::Error::duplicate_field("tableFunctionExpansion"));
                             }
                             physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::TableFunctionExpansion)
-;
-                        }
-                        GeneratedField::AsOfJoinWithBound => {
-                            if physical_plan_type__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("asOfJoinWithBound"));
-                            }
-                            physical_plan_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_plan_node::PhysicalPlanType::AsOfJoinWithBound)
 ;
                         }
                         GeneratedField::AsOfJoinWithBounds => {

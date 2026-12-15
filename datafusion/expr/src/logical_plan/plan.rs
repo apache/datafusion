@@ -5296,20 +5296,8 @@ impl AsOfJoin {
         }
     }
 
-    /// Restricts eligible rows without changing the order of the time search.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn with_bound(self, bound: Option<AsOfMatch>) -> Result<Self> {
-        self.with_bounds(bound.into_iter().collect())
-    }
-
-    /// Replaces all eligibility tests. Every limit must have the exact type
-    /// of the same right column. Execution may support fewer shapes.
+    /// Replaces the eligibility tests without changing the time search order.
+    /// Every limit must have the exact type of the same right column.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -8235,11 +8223,11 @@ mod tests {
                 AsOfMatch::new(col("l.ts"), Operator::GtEq, col("r.ts")),
                 JoinConstraint::On,
             )?
-            .with_bound(Some(AsOfMatch::new(
+            .with_bounds(Arc::from([AsOfMatch::new(
                 col("l.v"),
                 Operator::Lt,
                 col("r.v"),
-            )))
+            )]))
         };
         let utc = Timestamp(Nanosecond, Some("UTC".into()));
         for ty in [

@@ -4482,16 +4482,19 @@ async fn roundtrip_asof_join() -> Result<()> {
         };
         let bound =
             datafusion_expr::AsOfMatch::new(col("trades.id"), op, col("prices.price"));
-        let plan = LogicalPlan::AsOfJoin(join.clone().with_bound(Some(bound.clone()))?);
+        let plan =
+            LogicalPlan::AsOfJoin(join.clone().with_bounds(Arc::from([bound.clone()]))?);
         let bytes = logical_plan_to_bytes(&plan)?;
         let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
-        assert_eq!(format!("{plan:?}"), format!("{decoded:?}"));
+        assert_eq!(plan, decoded);
         let mut proto = protobuf::LogicalPlanNode::decode(bytes).unwrap();
-        let Some(LogicalPlanType::AsOfJoinWithBound(node)) = &mut proto.logical_plan_type
+        let Some(LogicalPlanType::AsOfJoinWithBounds(node)) =
+            &mut proto.logical_plan_type
         else {
-            panic!("bounded ASOF requires a separate wire variant")
+            panic!("a single ASOF bound requires AsOfJoinWithBounds")
         };
-        node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
+        assert_eq!(node.bounds.len(), 1);
+        node.bounds[0].op = protobuf::AsOfMatchOperator::Unspecified.into();
         assert!(
             logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
         );
@@ -4506,14 +4509,15 @@ async fn roundtrip_asof_join() -> Result<()> {
             let Some(LogicalPlanType::AsOfJoinWithBounds(node)) =
                 &mut proto.logical_plan_type
             else {
-                panic!("multiple bounds need a distinct wire variant")
+                panic!("expected AsOfJoinWithBounds")
             };
             edit(node);
             assert!(
                 logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
             );
         };
-        reject(|node| node.bounds.truncate(1));
+        reject(|node| node.bounds.clear());
+        reject(|node| node.join = None);
         reject(|node| node.bounds[1].op = 99);
         reject(|node| node.bounds[1].right = None);
         reject(|node| {

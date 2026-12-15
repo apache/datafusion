@@ -81,7 +81,7 @@ async fn asof_interval_reuses_an_existing_broadcast() -> Result<()> {
     let bounds = Arc::clone(&join.bounds);
     let join = Arc::try_unwrap(join)
         .unwrap()
-        .with_bound(Some(bounds[1].clone()))?;
+        .with_bounds(Arc::from([bounds[1].clone()]))?;
     let ctx = Arc::new(TaskContext::default());
     let first = join
         .execute(0, Arc::clone(&ctx))?

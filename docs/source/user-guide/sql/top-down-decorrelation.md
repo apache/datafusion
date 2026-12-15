@@ -239,6 +239,13 @@ When `plan_to_sql` reconstructs the query, it puts that projection inside
 the lateral input so the filter sees `4` and `6`. Reading the original
 `v` instead would let both readings through and return time `9`.
 
+In DataFusion's [protobuf plans](../../library-user-guide/upgrading/index.md#asof-eligibility-bounds),
+the optimized logical join and its physical join both use `AsOfJoinWithBounds`.
+The list contains one comparison, `l.hi > r.v`. If the request also supplies
+a lower limit `lo`, adding `AND i.v * 2 >= l.lo` to the filter puts
+`l.lo <= r.v` in the same list. The time comparison `l.ts >= r.ts` stays
+in the join's match condition.
+
 The request and the reading can both supply a column named `id`.
 For a projection such as `SELECT r.id, l.id, l.hi AS c0`, the reconstructed
 query must keep both values in that order. Each input keeps its own

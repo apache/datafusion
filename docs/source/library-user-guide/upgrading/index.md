@@ -82,9 +82,10 @@ the whole slice when rebuilding a plan. The join tests every comparison
 before choosing a row.
 
 The logical and physical `try_new` constructors still create ordinary
-joins. The internal `with_bound` methods replace the slice with zero or
-one comparison. Use `AsOfJoin::with_bounds` or `AsOfJoinExec::with_bounds`
-for several comparisons. Clones share the immutable slice.
+joins. The internal `AsOfJoin::with_bounds` and `AsOfJoinExec::with_bounds`
+methods replace the whole slice. If you used the draft builders, replace
+`join.with_bound(Some(test))` with `join.with_bounds(Arc::from([test]))`.
+Pass `Arc::from([])` to clear the bounds. Clones share the immutable slice.
 
 Both builders resolve each comparison against its inputs.
 `AsOfBoundShape::classify` checks the operators and exact column types
@@ -117,12 +118,18 @@ request reference. Building an index requires temporary sorting space.
 The sort releases its space when the index is ready. Moving to another
 group releases the index.
 
-Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
-handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep
-logical tag 35 and physical tag 41. One bound keeps tags 41 and 48.
-Several bounds use tags 42 and 49. Upgrade readers before sending these
-plans. Older readers reject the new variants. Readers with support for
-several limits in only one direction still reject two-sided intervals.
+Ordinary joins keep logical tag 35 and physical tag 41. For one or more
+bounds, handle `AsOfJoinWithBounds` in both `LogicalPlanType` (tag 42)
+and `PhysicalPlanType` (tag 49). The binary and JSON readers reject an
+empty `bounds` list in this variant.
+
+Regenerate any plans saved with the draft `AsOfJoinWithBound` variant
+from the original query. Readers no longer accept its binary tags
+(logical 41 and physical 48) or its JSON field `asOfJoinWithBound`.
+Upgrade readers before sending plans with bounds. A DataFusion reader
+that knows only ordinary ASOF rejects the plan to avoid matching an
+ineligible row. Earlier draft readers can require at least two bounds in
+`AsOfJoinWithBounds` or accept limits in only one direction.
 
 ### ASOF joins in Substrait
 

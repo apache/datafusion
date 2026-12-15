@@ -254,22 +254,10 @@ impl AsOfJoinExec {
         })
     }
 
-    /// Restricts eligible rows with `left.limit op right.value` without changing
-    /// the required sort order. Both columns must satisfy
-    /// [`datafusion_expr::AsOfJoin::supports_bound`]. A NULL operand never matches.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    pub fn with_bound(self, bound: Option<AsOfMatchExpr>) -> Result<Self> {
-        self.with_bounds(bound.into_iter().collect())
-    }
-
     /// Replaces the eligibility tests with any combination of upper and lower
-    /// limits on one right column.
+    /// limits on one right column without changing the required sort order.
+    /// Each `left.limit op right.value` must satisfy
+    /// [`datafusion_expr::AsOfJoin::supports_bound`]. A NULL operand never matches.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -815,14 +803,6 @@ impl ExecutionPlan for AsOfJoinExec {
         });
         let plan = match bounds.as_ref() {
             [] => PhysicalPlanType::AsOfJoin(join),
-            [bound] => PhysicalPlanType::AsOfJoinWithBound(Box::new(
-                protobuf::AsOfJoinWithBoundExecNode {
-                    join: Some(join),
-                    left_bound_expr: Some(ctx.encode_expr(&bound.left)?),
-                    right_bound_expr: Some(ctx.encode_expr(&bound.right)?),
-                    bound_operator: encode_operator(bound.op)?,
-                },
-            )),
             bounds => PhysicalPlanType::AsOfJoinWithBounds(Box::new(
                 protobuf::AsOfJoinWithBoundsExecNode {
                     join: Some(join),
@@ -856,36 +836,18 @@ impl AsOfJoinExec {
         use protobuf::physical_plan_node::PhysicalPlanType;
 
         let (asof_join, bounds) = match &node.physical_plan_type {
-            Some(PhysicalPlanType::AsOfJoin(join)) => (join, vec![]),
-            Some(PhysicalPlanType::AsOfJoinWithBound(node)) => {
-                let protobuf::AsOfJoinWithBoundExecNode {
-                    join,
-                    left_bound_expr,
-                    right_bound_expr,
-                    bound_operator,
-                } = &**node;
-                let Some(join) = join else {
-                    return internal_err!("AsOfJoinWithBoundExecNode requires a join");
-                };
-                (
-                    join,
-                    vec![(left_bound_expr, right_bound_expr, *bound_operator)],
-                )
-            }
+            Some(PhysicalPlanType::AsOfJoin(join)) => (join, &[][..]),
             Some(PhysicalPlanType::AsOfJoinWithBounds(node)) => {
                 let protobuf::AsOfJoinWithBoundsExecNode { join, bounds } = &**node;
                 let Some(join) = join else {
                     return internal_err!("AsOfJoinWithBoundsExecNode requires a join");
                 };
-                if bounds.len() < 2 {
+                if bounds.is_empty() {
                     return internal_err!(
-                        "AsOfJoinWithBoundsExecNode requires at least two bounds"
+                        "AsOfJoinWithBoundsExecNode requires at least one bound"
                     );
                 }
-                (
-                    join,
-                    bounds.iter().map(|b| (&b.left, &b.right, b.op)).collect(),
-                )
+                (join, bounds.as_slice())
             }
             _ => return internal_err!("PhysicalPlanNode is not an AsOfJoinExec"),
         };
@@ -956,21 +918,22 @@ impl AsOfJoinExec {
             })
         };
         let bounds = bounds
-            .into_iter()
-            .map(|(left, right, op)| -> Result<_> {
+            .iter()
+            .map(|bound| -> Result<_> {
+                let protobuf::AsOfBoundExecNode { left, right, op } = bound;
                 Ok(AsOfMatchExpr::new(
                     ctx.decode_required_expr(
                         left.as_ref(),
                         &left_schema,
                         "AsOfJoinExec",
-                        "left_bound_expr",
+                        "bounds.left",
                     )?,
-                    decode_operator(op)?,
+                    decode_operator(*op)?,
                     ctx.decode_required_expr(
                         right.as_ref(),
                         &right_schema,
                         "AsOfJoinExec",
-                        "right_bound_expr",
+                        "bounds.right",
                     )?,
                 ))
             })
@@ -1158,7 +1121,7 @@ fn exact_bound(array: &dyn Array, row: usize) -> i128 {
         DataType::Decimal128(_, _) => value!(Decimal128Type),
         ty => downcast_temporal! {
             ty => (value),
-            _ => unreachable!("with_bound validated {ty}"),
+            _ => unreachable!("with_bounds validated {ty}"),
         },
     }
 }
@@ -2848,18 +2811,17 @@ mod tests {
                 (Some(3), t(6), None),
             ];
             for bound_op in operators {
-                let exec = AsOfJoinExec::try_new(
-                    ordered_input(&requests)?,
-                    ordered_input(&observations)?,
-                    vec![(col("key", 0), col("key", 0))],
-                    AsOfMatchExpr::new(col("ts", 1), time_op, col("ts", 1)),
-                    None,
-                )?
-                .with_bound(Some(AsOfMatchExpr::new(
-                    col("v", 2),
-                    bound_op,
-                    col("v", 2),
-                )))?;
+                let exec =
+                    AsOfJoinExec::try_new(
+                        ordered_input(&requests)?,
+                        ordered_input(&observations)?,
+                        vec![(col("key", 0), col("key", 0))],
+                        AsOfMatchExpr::new(col("ts", 1), time_op, col("ts", 1)),
+                        None,
+                    )?
+                    .with_bounds(Arc::from([
+                        AsOfMatchExpr::new(col("v", 2), bound_op, col("v", 2)),
+                    ]))?;
                 let exec = Arc::new(exec.with_projection(Some(vec![4, 5]))?);
                 let context = TaskContext::default()
                     .with_session_config(SessionConfig::new().with_batch_size(3));
@@ -2984,13 +2946,15 @@ mod tests {
 
     fn price_below_id(left: Vec<i64>, right: Vec<i64>) -> Result<Arc<AsOfJoinExec>> {
         let base = exec_without_equality_keys(left, right, Operator::GtEq)?;
-        Ok(Arc::new(base.with_projection(Some(vec![3]))?.with_bound(
-            Some(AsOfMatchExpr::new(
-                Arc::new(PhysicalColumn::new("id", 1)),
-                Operator::Gt,
-                Arc::new(PhysicalColumn::new("price", 1)),
-            )),
-        )?))
+        let bound = AsOfMatchExpr::new(
+            Arc::new(PhysicalColumn::new("id", 1)),
+            Operator::Gt,
+            Arc::new(PhysicalColumn::new("price", 1)),
+        );
+        Ok(Arc::new(
+            base.with_projection(Some(vec![3]))?
+                .with_bounds(Arc::from([bound]))?,
+        ))
     }
 
     #[tokio::test]
@@ -3165,7 +3129,11 @@ mod tests {
             AsOfMatchExpr::new(left(), Operator::Eq, right()),
             AsOfMatchExpr::new(Arc::new(VolatileExpr), Operator::Gt, right()),
         ] {
-            assert!(base.with_projection(None)?.with_bound(Some(bound)).is_err());
+            assert!(
+                base.with_projection(None)?
+                    .with_bounds(Arc::from([bound]))
+                    .is_err()
+            );
         }
         Ok(())
     }

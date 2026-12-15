@@ -1507,9 +1507,9 @@ async fn lateral_asof_checks_each_provider_in_a_union() -> DFResult<()> {
             .clone()
             .transform_up(|node| match node {
                 LogicalPlan::AsOfJoin(join) => {
-                    Ok(Transformed::yes(LogicalPlan::AsOfJoin(join.with_bound(
-                        Some(AsOfMatch::new(col("l.cap"), op, col("r.v"))),
-                    )?)))
+                    let bound = AsOfMatch::new(col("l.cap"), op, col("r.v"));
+                    let join = join.with_bounds(Arc::from([bound]))?;
+                    Ok(Transformed::yes(LogicalPlan::AsOfJoin(join)))
                 }
                 node => Ok(Transformed::no(node)),
             })

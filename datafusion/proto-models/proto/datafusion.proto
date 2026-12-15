@@ -15,6 +15,8 @@ import "datafusion/proto-common/proto/datafusion_common.proto";
 // logical plan
 // LogicalPlan is a nested type
 message LogicalPlanNode {
+  reserved 41;
+  reserved "as_of_join_with_bound";
   oneof LogicalPlanType {
     ListingTableScanNode listing_scan = 1;
     ProjectionNode projection = 3;
@@ -56,7 +58,6 @@ message LogicalPlanNode {
     SetOperationNode set_operation = 39;
     TableFunctionExpansionNode table_function_expansion = 40;
     // Older readers must reject this plan instead of matching ineligible rows.
-    AsOfJoinWithBoundNode as_of_join_with_bound = 41;
     AsOfJoinWithBoundsNode as_of_join_with_bounds = 42;
     // A reader that drops the call can mistake its qualifier for a table.
     TableFunctionScanNode table_function_scan = 43;
@@ -355,15 +356,9 @@ message AsOfJoinNode {
   datafusion_common.JoinConstraint join_constraint = 8;
 }
 
-message AsOfJoinWithBoundNode {
-  AsOfJoinNode join = 1;
-  LogicalExprNode left_bound_expr = 2;
-  LogicalExprNode right_bound_expr = 3;
-  AsOfMatchOperator bound_operator = 4;
-}
-
 message AsOfJoinWithBoundsNode {
   AsOfJoinNode join = 1;
+  // At least one bound is required. Ordinary joins use as_of_join.
   repeated AsOfBoundNode bounds = 2;
 }
 
@@ -970,6 +965,8 @@ message TableReference {
 
 // PhysicalPlanNode is a nested type
 message PhysicalPlanNode {
+  reserved 48;
+  reserved "as_of_join_with_bound";
   // Were the per-format scan and sink variants. `data_source` and `data_sink` replace them.
   reserved 1, 2, 17, 24, 28, 29, 31, 35, 38;
   reserved "parquet_scan", "csv_scan", "avro_scan", "json_sink", "csv_sink", "parquet_sink", "json_scan", "memory_scan", "arrow_scan";
@@ -1011,8 +1008,7 @@ message PhysicalPlanNode {
     MaterializedCteScanExecNode materialized_cte_scan = 45;
     ScalarDemandExecNode scalar_demand = 46;
     TableFunctionExpansionExecNode table_function_expansion = 47;
-    // A reader without the bound must reject the plan to avoid returning ineligible rows.
-    AsOfJoinWithBoundExecNode as_of_join_with_bound = 48;
+    // Older readers must reject this plan instead of matching ineligible rows.
     AsOfJoinWithBoundsExecNode as_of_join_with_bounds = 49;
   }
 }
@@ -1934,15 +1930,9 @@ message AsOfJoinExecNode {
   repeated uint32 projection = 7;
 }
 
-message AsOfJoinWithBoundExecNode {
-  AsOfJoinExecNode join = 1;
-  PhysicalExprNode left_bound_expr = 2;
-  PhysicalExprNode right_bound_expr = 3;
-  AsOfMatchOperator bound_operator = 4;
-}
-
 message AsOfJoinWithBoundsExecNode {
   AsOfJoinExecNode join = 1;
+  // At least one bound is required. Ordinary joins use as_of_join.
   repeated AsOfBoundExecNode bounds = 2;
 }
 

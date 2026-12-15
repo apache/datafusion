@@ -4070,11 +4070,9 @@ async fn roundtrip_asof_scan_outputs() -> Result<()> {
         let LogicalPlan::AsOfJoin(join) = logical else {
             unreachable!()
         };
-        for bounded in [false, true] {
-            let bound = bounded.then(|| {
-                AsOfMatch::new(col("requests.v"), Operator::Gt, col("readings.v"))
-            });
-            let plan = LogicalPlan::AsOfJoin(join.clone().with_bound(bound)?);
+        let bound = AsOfMatch::new(col("requests.v"), Operator::Gt, col("readings.v"));
+        for (bounds, value) in [(Arc::from([]), 92), (Arc::from([bound]), 91)] {
+            let plan = LogicalPlan::AsOfJoin(join.clone().with_bounds(bounds)?);
             let sql = plan_to_sql(&plan)?.to_string();
             let frame = ctx.sql(&sql).await?;
             assert_output_schema(
@@ -4087,7 +4085,6 @@ async fn roundtrip_asof_scan_outputs() -> Result<()> {
                 col("requests.id").alias("request"),
                 col("readings.id").alias("reading"),
             ])?;
-            let value = if bounded { 91 } else { 92 };
             datafusion::assert_batches_eq!(
                 [
                     "+---------+---------+",
@@ -4130,7 +4127,7 @@ async fn roundtrip_asof_lookup_alias() -> Result<()> {
             unreachable!()
         };
         let bound = AsOfMatch::new(col("a.v"), Operator::Gt, col("i.v"));
-        let plan = LogicalPlan::AsOfJoin(join.with_bound(Some(bound))?);
+        let plan = LogicalPlan::AsOfJoin(join.with_bounds(Arc::from([bound]))?);
         let sql = Unparser::new(&PostgreSqlDialect {})
             .plan_to_sql(&plan)?
             .to_string();
