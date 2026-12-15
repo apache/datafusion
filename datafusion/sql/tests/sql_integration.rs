@@ -5891,6 +5891,47 @@ fn test_using_join_wildcard_schema() {
     );
 }
 
+// Regression test for https://github.com/apache/datafusion/issues/14118.
+//
+// USING columns from a nested subquery must not be applied to the outer
+// query block: they can otherwise match (and incorrectly drop) an unrelated
+// output column when table aliases are reused.
+#[test]
+fn test_using_join_wildcard_schema_does_not_leak_from_subquery() {
+    // Original reproducer from the issue (adapted to the mock `t` table).
+    let sql = "SELECT * FROM (SELECT t.x + 1 AS x FROM t JOIN t t2 USING(x)) AS t2";
+    let plan = logical_plan(sql).unwrap();
+    assert_eq!(plan.schema().field_names(), ["t2.x"]);
+
+    // The outer query is a cross join without USING, so all three columns
+    // must be kept even though a nested join uses the same `t`/`t2` names.
+    let sql = "SELECT * FROM
+        (SELECT t.x AS x FROM t) AS t,
+        (SELECT t.x AS x FROM t) AS t2,
+        (SELECT t.x AS x FROM t JOIN t t2 USING(x)) AS s";
+    let plan = logical_plan(sql).unwrap();
+    assert_eq!(plan.schema().field_names(), ["t.x", "t2.x", "s.x"]);
+
+    // Same alias collision with USING joins on both sides.
+    let sql = "SELECT * FROM
+        (SELECT t.x AS x FROM t JOIN t t2 USING(x)) AS t,
+        (SELECT t.x AS x FROM t JOIN t t2 USING(x)) AS t2";
+    let plan = logical_plan(sql).unwrap();
+    assert_eq!(plan.schema().field_names(), ["t.x", "t2.x"]);
+}
+
+#[test]
+fn test_using_columns_do_not_leak_from_subquery_for_normalization() {
+    // The two outer columns are not bound by an outer USING join, so the
+    // unqualified reference is ambiguous. The nested USING join must not make
+    // it resolve to the first column.
+    let sql = "SELECT x FROM
+        (SELECT t.x AS x FROM t JOIN t t2 USING(x)) AS t,
+        (SELECT t.x AS x FROM t) AS t2";
+    let err = logical_plan(sql).unwrap_err().to_string();
+    assert_contains!(err, "Ambiguous reference");
+}
+
 #[test]
 fn test_using_join_wildcard_schema_semi_anti() {
     let s_columns = &["s.x1", "s.x2", "s.x3"];
