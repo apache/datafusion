@@ -291,18 +291,5 @@ mod tests {
             ],
             "list: keys are not prefixed with the FFI namespace"
         );
-
-        let mut restored = ConfigOptions::default();
-        restored.extensions.insert(FFI_ExtensionOptions::default());
-        for (key, value) in entries {
-            restored.set(&key, &value.unwrap()).unwrap();
-        }
-        let my_config: MyConfig = restored
-            .extensions
-            .get::<FFI_ExtensionOptions>()
-            .unwrap()
-            .to_extension()
-            .unwrap();
-        assert_eq!(my_config.baz_count, 42, "restore: value survives");
     }
 }

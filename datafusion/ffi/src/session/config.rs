@@ -160,11 +160,7 @@ mod tests {
         let foreign_config: SessionConfig = (&ffi_config).try_into()?;
 
         let returned_options = foreign_config.options().entries();
-        assert_eq!(
-            original_options.len(),
-            returned_options.len(),
-            "every entry crosses the boundary"
-        );
+        assert_eq!(original_options.len(), returned_options.len());
 
         let returned: ExternalConfig = foreign_config
             .options()

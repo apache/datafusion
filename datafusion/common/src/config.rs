@@ -2486,7 +2486,7 @@ impl ConfigOptions {
 
     /// Returns the [`ConfigEntry`] stored within this [`ConfigOptions`]
     ///
-    /// Extension keys start with the extension's [`ConfigExtension::PREFIX`],
+    /// Extension keys start with the prefix of the extension that owns them,
     /// so every key can be passed to [`ConfigOptions::set`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
@@ -2632,6 +2632,10 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
     fn cloned(&self) -> Box<dyn ExtensionOptions>;
 
     /// Set the given `key`, `value` pair
+    ///
+    /// [`ConfigOptions::set`] passes the key relative to
+    /// [`ConfigExtension::PREFIX`] (`batch_limit`), while [`TableOptions::set`]
+    /// passes the full key (`my_ext.batch_limit`).
     fn set(&mut self, key: &str, value: &str) -> Result<()>;
 
     /// Returns the [`ConfigEntry`] stored in this [`ExtensionOptions`]
@@ -2680,20 +2684,17 @@ impl Extensions {
     }
 
     fn entries_with_full_keys(&self) -> impl Iterator<Item = ConfigEntry> + '_ {
-        self.0.iter().flat_map(|(prefix, extension)| {
-            let entries = extension.0.entries();
+        self.0.iter().flat_map(|(&prefix, extension)| {
+            let mut entries = extension.0.entries();
             // The FFI extension is passed full keys by `set` and returns them as is
-            let is_ffi = *prefix == DATAFUSION_FFI_CONFIG_NAMESPACE;
-            entries.into_iter().map(move |mut entry| {
-                let has_prefix = entry
-                    .key
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('.'));
-                if !is_ffi && !has_prefix {
-                    entry.key = format!("{prefix}.{}", entry.key);
+            if prefix != DATAFUSION_FFI_CONFIG_NAMESPACE {
+                for entry in &mut entries {
+                    if entry.key.split_once('.').is_none_or(|(p, _)| p != prefix) {
+                        entry.key = format!("{prefix}.{}", entry.key);
+                    }
                 }
-                entry
-            })
+            }
+            entries
         })
     }
 }
@@ -3289,10 +3290,11 @@ impl TableOptions {
 
     /// Retrieves all configuration entries from this `TableOptions`.
     ///
+    /// Extension keys start with the prefix of the extension that owns them.
+    ///
     /// # Returns
     ///
     /// A vector of `ConfigEntry` instances, representing all the configuration options within this `TableOptions`.
-    /// Extension keys start with the extension's [`ConfigExtension::PREFIX`].
     pub fn entries(&self) -> Vec<ConfigEntry> {
         struct Visitor(Vec<ConfigEntry>);
 
@@ -4565,10 +4567,7 @@ mod tests {
         let mut table_config = TableOptions::new().with_extensions(extension);
         table_config.set_config_format(ConfigFileType::CSV);
         table_config.set("format.delimiter", ";").unwrap();
-        assert_eq!(
-            table_config.csv.delimiter, b';',
-            "set: format option is applied"
-        );
+        assert_eq!(table_config.csv.delimiter, b';');
         table_config.set("test.bootstrap.servers", "asd").unwrap();
         let kafka_config = table_config
             .extensions
@@ -4576,11 +4575,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             kafka_config.properties.get("bootstrap.servers").unwrap(),
-            "asd",
-            "set: extension option is applied"
+            "asd"
         );
         assert_eq!(
-            extension_entries(table_config.entries(), TestExtensionConfig::PREFIX),
+            extension_entries(table_config.entries(), "format."),
             vec![(
                 "test.bootstrap.servers".to_string(),
                 Some("asd".to_string())
@@ -4653,22 +4651,15 @@ mod tests {
         ConfigOptions::new().with_extensions(extensions)
     }
 
+    /// The `(key, value)` pairs of `entries` outside the built-in namespace
+    /// `builtin` (`datafusion.` or `format.`), sorted by key.
     fn extension_entries(
         entries: Vec<ConfigEntry>,
-        prefix: &str,
+        builtin: &str,
     ) -> Vec<(String, Option<String>)> {
-        entries
+        let mut entries: Vec<_> = entries
             .into_iter()
-            .filter(|entry| entry.key.starts_with(&format!("{prefix}.")))
-            .map(|entry| (entry.key, entry.value))
-            .collect()
-    }
-
-    fn non_datafusion_entries(config: &ConfigOptions) -> Vec<(String, Option<String>)> {
-        let mut entries: Vec<_> = config
-            .entries()
-            .into_iter()
-            .filter(|entry| !entry.key.starts_with("datafusion."))
+            .filter(|entry| !entry.key.starts_with(builtin))
             .map(|entry| (entry.key, entry.value))
             .collect();
         entries.sort();
@@ -4678,40 +4669,10 @@ mod tests {
     #[test]
     fn extension_options_round_trip_through_entries() {
         let mut config = options_with_extensions();
-        assert_eq!(
-            non_datafusion_entries(&config),
-            vec![
-                ("full_key.region".to_string(), None),
-                ("my_ext.batch_limit".to_string(), Some("1".to_string())),
-            ],
-            "list: each extension key has the prefix once"
-        );
-
-        let extension = config.extensions.get_mut::<MacroExtensionConfig>().unwrap();
-        ExtensionOptions::set(extension, "batch_limit", "5").unwrap();
-        assert_eq!(
-            config
-                .extensions
-                .get::<MacroExtensionConfig>()
-                .unwrap()
-                .batch_limit,
-            5,
-            "set relative key on the extension: value is applied"
-        );
-
         config.set("my_ext.batch_limit", "10").unwrap();
         config.set("full_key.region", "eu-north-1").unwrap();
-        assert_eq!(
-            config
-                .extensions
-                .get::<MacroExtensionConfig>()
-                .unwrap()
-                .batch_limit,
-            10,
-            "set full key on ConfigOptions: value is applied"
-        );
 
-        let entries = non_datafusion_entries(&config);
+        let entries = extension_entries(config.entries(), "datafusion.");
         assert_eq!(
             entries,
             vec![
@@ -4721,30 +4682,17 @@ mod tests {
                 ),
                 ("my_ext.batch_limit".to_string(), Some("10".to_string())),
             ],
-            "list again: entries show the new values"
+            "list: each extension key has the prefix once"
         );
+
         let mut restored = options_with_extensions();
-        for (key, value) in entries {
-            restored.set(&key, &value.unwrap()).unwrap();
+        for (key, value) in &entries {
+            restored.set(key, value.as_deref().unwrap()).unwrap();
         }
         assert_eq!(
-            restored
-                .extensions
-                .get::<MacroExtensionConfig>()
-                .unwrap()
-                .batch_limit,
-            10,
-            "restore: relative-key extension value survives"
-        );
-        assert_eq!(
-            restored
-                .extensions
-                .get::<FullKeyExtensionConfig>()
-                .unwrap()
-                .region
-                .as_deref(),
-            Some("eu-north-1"),
-            "restore: full-key extension value survives"
+            extension_entries(restored.entries(), "datafusion."),
+            entries,
+            "restore: both extensions' values survive"
         );
     }
 

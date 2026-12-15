@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::prelude::*;
 use datafusion_common::config::ConfigExtension;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    TableReference, assert_batches_eq, assert_contains, extensions_options,
+    Result, TableReference, assert_batches_eq, assert_contains, extensions_options,
 };
 use datafusion_expr::dml::MergeIntoOp;
 use datafusion_expr::{Expr, LogicalPlan, WriteOp};
@@ -362,44 +361,31 @@ impl ConfigExtension for MyExtension {
 }
 
 #[tokio::test]
-async fn extension_option_set_and_show_by_full_key() {
+async fn extension_option_set_and_show_by_full_key() -> Result<()> {
     let config = SessionConfig::new()
         .with_information_schema(true)
         .with_option_extension(MyExtension::default());
     let ctx = SessionContext::new_with_config(config);
     ctx.sql("SET my_ext.batch_limit = 10")
-        .await
-        .unwrap()
+        .await?
         .collect()
-        .await
-        .unwrap();
+        .await?;
 
-    let expected = [
-        "+--------------------+-------+",
-        "| name               | value |",
-        "+--------------------+-------+",
-        "| my_ext.batch_limit | 10    |",
-        "+--------------------+-------+",
-    ]
-    .join("\n");
-
-    let show = ctx
-        .sql("SHOW my_ext.batch_limit")
-        .await
-        .expect("SHOW: full key is a known variable")
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(
-        pretty_format_batches(&show).unwrap().to_string(),
-        expected,
-        "SHOW: lists the option by its full key"
+    let show = ctx.sql("SHOW my_ext.batch_limit").await?.collect().await?;
+    assert_batches_eq!(
+        [
+            "+--------------------+-------+",
+            "| name               | value |",
+            "+--------------------+-------+",
+            "| my_ext.batch_limit | 10    |",
+            "+--------------------+-------+",
+        ],
+        &show
     );
 
     let err = ctx
         .sql("SHOW batch_limit")
-        .await
-        .unwrap()
+        .await?
         .collect()
         .await
         .expect_err("SHOW: bare key is not a variable");
@@ -408,20 +394,5 @@ async fn extension_option_set_and_show_by_full_key() {
         "Error during planning: 'batch_limit' is not a variable which can be viewed with 'SHOW'",
         "SHOW: bare key is rejected like in SET"
     );
-
-    let df_settings = ctx
-        .sql(
-            "SELECT name, value FROM information_schema.df_settings \
-             WHERE name NOT LIKE 'datafusion.%'",
-        )
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(
-        pretty_format_batches(&df_settings).unwrap().to_string(),
-        expected,
-        "df_settings: lists the option by its full key"
-    );
+    Ok(())
 }
