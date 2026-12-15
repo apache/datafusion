@@ -45,6 +45,11 @@ These come from building the example with a reviewer new to that code. Follow th
 - **Visuals carry the explanation.** Diagrams and code take most of the screen;
   the caption sidebar sits on the left.
 - **Quotes on demand.** A step lists its thread ids (`th`); a button opens them.
+- **Keep them doing, not reading.** Attention drops on a passive page, so the reader
+  acts. On the steps that carry the idea, ask a one-click guess before showing the
+  answer: where a row goes, which side moves, what happens first. Leave the rest plain:
+  one guess every few steps, not on every one. Guesses test understanding of what the
+  walkthrough shows; they never judge the PR or hint at a verdict.
 
 **Interaction** (the engine does all of this; don't break it)
 
@@ -55,6 +60,10 @@ These come from building the example with a reviewer new to that code. Follow th
 - In "how it works today", the worked example sits above the flow diagram. Clicking a
   box highlights its part of the example, shows a one-line meaning, and opens its
   highlighted code.
+- Every step has **✓ Looks right / ? Question / ! Concern** buttons and a note. They are
+  kept in the browser for this PR and head, so stopping halfway loses nothing. **My
+  review** collects them into a draft grouped by kind, with code links and markdown to
+  copy. The notes are the reader's own words; never prefill them.
 
 **Working with the person**
 
@@ -154,7 +163,7 @@ It must define:
 | `META` | `intro:{h1,parts:[...],text}`, `outro:{h1,sub}`, `duo:{example,flow,label}` (FIG names for the worked example and the flow diagram), optional `lang` for highlight.js (default `rust`) |
 | `FIG`  | Diagram functions returning SVG. `FIG[META.duo.example](st)` draws the worked example at state `st`. Give the parts `data-id`s so steps can light them                                 |
 | `SEL`  | For each `sel` box of the flow diagram: `{m: one-line meaning, st: example state, f: [example data-ids], code: [{k: item key, hi: [pattern, n lines]}]}`                               |
-| `S`    | The steps: `{ch, title, text, vis, th?}`. In `text`, `` `x` `` makes code and `*x*` makes bold                                                                                         |
+| `S`    | The steps: `{ch, title, text, vis, th?, quiz?}`. In `text`, `` `x` `` makes code and `*x*` makes bold                                                                                  |
 | `CH`   | Chapter ids in order, starting with `'Start'`                                                                                                                                          |
 | `CHN`  | Chapter id → display name                                                                                                                                                              |
 
@@ -168,6 +177,13 @@ A step's `vis` is one of:
 - `{code:{k:'diff', hunks:[...]}}`: hunks, which can expand by 20 lines.
 - `{code:{k:'side', before:{file,names}, after:{file,names}}}`: before and after, in resizable columns.
 - `{html: () => '...'}`: anything else, such as `benchBars`.
+
+A step's `quiz` is `{q, options, answer, why, before?}`: a question, two to four short
+options, the index of the right one, and a one-line reason shown after any pick. Until
+the reader answers, the step's text is hidden and `before` (a `vis`, often the same
+figure at an earlier state) is shown instead of `vis`, so the picture must not give the
+answer away. Ask about something the step's own figure or code shows, and make the
+question match the picture `before` shows. Keys 1 to 9 answer, and "just show me" skips.
 
 ### 6. Bundle and test
 
