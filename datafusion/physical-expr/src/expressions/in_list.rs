@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 use crate::expressions::Literal;
 use crate::physical_expr::physical_exprs_bag_equal;
+use crate::simplifier::const_evaluator::create_dummy_batch;
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -115,12 +116,7 @@ fn try_evaluate_constant_list(
         }
     }
 
-    let batch = RecordBatch::try_new_with_options(
-        Arc::new(Schema::empty()),
-        vec![],
-        &RecordBatchOptions::new().with_row_count(Some(1)),
-    )?;
-    match evaluate_list(list, &batch) {
+    match evaluate_list(list, create_dummy_batch()?) {
         Ok(array) => Ok(Some(array)),
         Err(_) => {
             // Fall back to evaluating the list at runtime.
