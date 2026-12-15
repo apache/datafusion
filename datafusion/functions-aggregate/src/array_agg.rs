@@ -30,14 +30,15 @@ use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::utils::proxy::HashTableAllocExt;
 use datafusion_common::utils::{SingleRowListArrayBuilder, offset_span};
 use datafusion_common::{
-    HashMap, HashSet, Result, ScalarValue, assert_eq_or_internal_err, exec_err,
-    internal_datafusion_err, internal_err,
+    HashMap, HashSet, Result, ScalarValue, assert_eq_or_internal_err,
+    exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
-    AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, Signature, Volatility,
+    AggregateUDFImpl, Documentation, EmitTo, GroupSelection, GroupsAccumulator,
+    Signature, Volatility,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filter_to_nulls;
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
@@ -583,6 +584,70 @@ impl ArrayAggGroupsAccumulator {
         }
     }
 
+    fn build_prefix(&self, n: usize) -> Result<ArrayRef> {
+        self.build_groups(n, |g| (g < n).then_some(g))
+    }
+
+    /// Counting sort over the stored batches. A group maps to zero or more
+    /// positions because a selection can repeat groups. The prefix path
+    /// specializes to a bounds check, with no lookup table.
+    #[inline]
+    fn build_groups<I: IntoIterator<Item = usize>>(
+        &self,
+        num_outputs: usize,
+        positions: impl Fn(usize) -> I,
+    ) -> Result<ArrayRef> {
+        if num_outputs == 0 {
+            return Ok(Arc::new(ListArray::new_null(
+                Arc::clone(&self.value_field),
+                0,
+            )));
+        }
+        let mut counts = vec![0usize; num_outputs];
+        for entries in &self.batch_entries {
+            for &(group, _) in entries {
+                for output in positions(group as usize) {
+                    counts[output] += 1;
+                }
+            }
+        }
+
+        let offsets = OffsetBuffer::<i32>::try_from_lengths(counts.iter().copied())
+            .map_err(|e| exec_datafusion_err!("Array aggregation offsets: {e}"))?;
+        let mut nulls = NullBufferBuilder::new(num_outputs);
+        let mut write_positions = counts;
+        for (count, &offset) in write_positions.iter_mut().zip(offsets.iter()) {
+            nulls.append(*count != 0);
+            *count = offset as usize;
+        }
+
+        let total_rows = offsets.last() as usize;
+        let flat_values = if total_rows == 0 {
+            new_empty_array(self.value_field.data_type())
+        } else {
+            let mut indices = vec![(0usize, 0usize); total_rows];
+            for (batch, entries) in self.batch_entries.iter().enumerate() {
+                for &(group, row) in entries {
+                    for output in positions(group as usize) {
+                        let pos = &mut write_positions[output];
+                        indices[*pos] = (batch, row as usize);
+                        *pos += 1;
+                    }
+                }
+            }
+            let sources: Vec<&dyn Array> =
+                self.batches.iter().map(|b| b.as_ref()).collect();
+            arrow::compute::interleave(&sources, &indices)?
+        };
+
+        Ok(Arc::new(ListArray::new(
+            Arc::clone(&self.value_field),
+            offsets,
+            flat_values,
+            nulls.finish(),
+        )))
+    }
+
     fn clear_state(&mut self) {
         // `size()` measures Vec capacity rather than len, so allocate new
         // buffers instead of using `clear()`.
@@ -721,86 +786,51 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
         Ok(())
     }
 
-    /// Produce a `ListArray` ordered by group index: the list at
-    /// position N contains the aggregated values for group N.
-    ///
-    /// Uses a counting sort to rearrange the stored `(group, row)`
-    /// entries into group order, then calls `interleave` to gather
-    /// the values into a flat array that backs the output `ListArray`.
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let emit_groups = match emit_to {
             EmitTo::All => self.num_groups,
             EmitTo::First(n) => n,
         };
-
-        // Step 1: Count entries per group. For EmitTo::First(n), only groups
-        // 0..n are counted; the rest are retained to be emitted in the future.
-        let mut counts = vec![0u32; emit_groups];
-        for entries in &self.batch_entries {
-            for &(g, _) in entries {
-                let g = g as usize;
-                if g < emit_groups {
-                    counts[g] += 1;
-                }
-            }
-        }
-
-        // Step 2: Do a prefix sum over the counts and use it to build ListArray
-        // offsets, null buffer, and write positions for the counting sort.
-        let mut offsets = Vec::<i32>::with_capacity(emit_groups + 1);
-        offsets.push(0);
-        let mut nulls_builder = NullBufferBuilder::new(emit_groups);
-        let mut write_positions = Vec::with_capacity(emit_groups);
-        let mut cur_offset = 0u32;
-        for &count in &counts {
-            if count == 0 {
-                nulls_builder.append_null();
-            } else {
-                nulls_builder.append_non_null();
-            }
-            write_positions.push(cur_offset);
-            cur_offset += count;
-            offsets.push(cur_offset as i32);
-        }
-        let total_rows = cur_offset as usize;
-
-        // Step 3: Scatter entries into group order using the counting sort. The
-        // batch index is implicit from the outer loop position.
-        let flat_values = if total_rows == 0 {
-            new_empty_array(self.value_field.data_type())
-        } else {
-            let mut interleave_indices = vec![(0usize, 0usize); total_rows];
-            for (batch_idx, entries) in self.batch_entries.iter().enumerate() {
-                for &(g, r) in entries {
-                    let g = g as usize;
-                    if g < emit_groups {
-                        let wp = write_positions[g] as usize;
-                        interleave_indices[wp] = (batch_idx, r as usize);
-                        write_positions[g] += 1;
-                    }
-                }
-            }
-
-            let sources: Vec<&dyn Array> =
-                self.batches.iter().map(|b| b.as_ref()).collect();
-            arrow::compute::interleave(&sources, &interleave_indices)?
-        };
-
-        // Step 4: Release state for emitted groups.
+        let result = self.build_prefix(emit_groups)?;
         match emit_to {
             EmitTo::All => self.clear_state(),
             EmitTo::First(_) => self.compact_retained_state(emit_groups)?,
         }
+        Ok(result)
+    }
 
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-        let field = Arc::clone(&self.value_field);
-        let result = ListArray::new(field, offsets, flat_values, nulls_builder.finish());
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.num_groups)?;
+        if selection.is_empty() || selection == GroupSelection::all(self.num_groups) {
+            return self.build_prefix(selection.len());
+        }
 
-        Ok(Arc::new(result))
+        let mut positions = HashMap::<usize, Vec<usize>>::with_capacity(selection.len());
+        for (output, group) in selection.iter().enumerate() {
+            positions.entry(group).or_default().push(output);
+        }
+        self.build_groups(selection.len(), |group| {
+            positions.get(&group).into_iter().flatten().copied()
+        })
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         Ok(vec![self.evaluate(emit_to)?])
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.evaluate_preserving(selection).map(|array| vec![array])
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn merge_batch(
@@ -4294,6 +4324,63 @@ mod tests {
                 "group {group}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_preserving_reads() -> Result<()> {
+        use arrow::datatypes::Metadata;
+
+        let field = Arc::new(
+            Field::new_list_field(DataType::Int32, true)
+                .with_metadata(Metadata::new().with("source", "input")),
+        );
+        let mut acc = ArrayAggGroupsAccumulator::new(Arc::clone(&field), false);
+        let data_type = DataType::List(field);
+        let values: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(10), None, Some(20), Some(30)]));
+        acc.update_batch(&[values], &[0, 1, 0, 2], None, 4)?;
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![40, 50]));
+        acc.update_batch(&[values], &[2, 0], None, 4)?;
+
+        let selection = GroupSelection::try_from_indices(&[2, 0, 2, 3], 4)?;
+        let expected = vec![
+            Some(vec![Some(30), Some(40)]),
+            Some(vec![Some(10), Some(20), Some(50)]),
+            Some(vec![Some(30), Some(40)]),
+            None,
+        ];
+        for _ in 0..2 {
+            let result = acc.evaluate_preserving(selection)?;
+            assert_eq!(result.data_type(), &data_type);
+            assert_eq!(list_array_to_i32_vecs(result.as_list::<i32>()), expected);
+        }
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].data_type(), &data_type);
+        assert_eq!(list_array_to_i32_vecs(state[0].as_list::<i32>()), expected);
+
+        let empty = GroupSelection::try_from_indices(&[], 4)?;
+        let result = acc.evaluate_preserving(empty)?;
+        assert_eq!(result.data_type(), &data_type);
+        assert!(result.is_empty());
+        assert_eq!(acc.state_preserving(empty)?, vec![result]);
+
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![60]));
+        acc.update_batch(&[values], &[3], None, 4)?;
+        let all = acc.evaluate_preserving(GroupSelection::all(4))?;
+        assert_eq!(&all, &acc.evaluate(EmitTo::All)?);
+        assert_eq!(
+            list_array_to_i32_vecs(all.as_list::<i32>()),
+            vec![
+                Some(vec![Some(10), Some(20), Some(50)]),
+                Some(vec![None]),
+                Some(vec![Some(30), Some(40)]),
+                Some(vec![Some(60)]),
+            ]
+        );
+        assert!(acc.supports_evaluate_preserving());
+        assert!(acc.supports_state_preserving());
         Ok(())
     }
 
