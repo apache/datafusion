@@ -11,7 +11,8 @@ use std::sync::Arc;
 use crate::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
 use crate::expr_rewriter::strip_outer_reference;
 use crate::{
-    BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
+    BinaryExpr, Expr, ExprSchemable, FetchType, Filter, GroupingSet, LogicalPlan,
+    Operator, and,
 };
 use datafusion_expr_common::signature::{Signature, TypeSignature};
 
@@ -1608,6 +1609,36 @@ pub fn ordering_state_fields(
                 .with_name(format_state_name(name, &format!("ordering_{idx}"))),
         )
     })
+}
+
+/// Returns true if the plan produces at most one row per invocation.
+/// [`LogicalPlan::max_rows`] can underestimate full joins and grouping sets.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+pub fn at_most_one(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Values(values) => values.values.len() <= 1,
+        LogicalPlan::EmptyRelation(_) => true,
+        LogicalPlan::Projection(projection) => at_most_one(&projection.input),
+        LogicalPlan::Filter(filter) => at_most_one(&filter.input),
+        LogicalPlan::SubqueryAlias(alias) => at_most_one(&alias.input),
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Window(window) => at_most_one(&window.input),
+        LogicalPlan::Sort(sort) => {
+            sort.fetch.is_some_and(|fetch| fetch <= 1) || at_most_one(&sort.input)
+        }
+        LogicalPlan::Limit(limit) => {
+            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
+                || at_most_one(&limit.input)
+        }
+        _ => false,
+    }
 }
 
 /// Determine the set of [`Column`]s produced by the subquery.

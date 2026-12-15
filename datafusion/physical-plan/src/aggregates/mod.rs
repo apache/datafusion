@@ -568,13 +568,10 @@ impl PhysicalGroupBy {
         self.expr.len() + usize::from(self.has_grouping_set)
     }
 
-    /// Returns the Arrow data type of the `__grouping_id` column.
-    ///
-    /// The type is chosen to be wide enough to hold both the semantic bitmask
-    /// (in the low `n` bits, where `n` is the number of grouping expressions)
-    /// and the duplicate ordinal (in the high bits).
     fn grouping_id_data_type(&self) -> DataType {
-        Aggregate::grouping_id_type(self.expr.len(), max_duplicate_ordinal(&self.groups))
+        let max_ordinal =
+            self.groups.iter().counts().into_values().max().unwrap_or(1) - 1;
+        Aggregate::grouping_id_type(self.expr.len(), max_ordinal)
     }
 
     pub fn group_schema(&self, schema: &Schema) -> Result<SchemaRef> {
@@ -3308,75 +3305,14 @@ pub fn evaluate_many(
         .collect()
 }
 
-/// Builds the internal `__grouping_id` array for a single grouping set.
-///
-/// The returned array packs two values into a single integer:
-///
-/// - Low `n` bits (positions 0 .. n-1): the semantic bitmask.  A `1` bit
-///   at position `i` means that the `i`-th grouping column (counting from the
-///   least significant bit, i.e. the *last* column in the `group` slice) is
-///   `NULL` for this grouping set.
-/// - High bits (positions n and above): the duplicate `ordinal`, which
-///   distinguishes multiple occurrences of the same grouping-set pattern.  The
-///   ordinal is `0` for the first occurrence, `1` for the second, and so on.
-///
-/// The integer type is chosen to be the smallest `UInt8 / UInt16 / UInt32 /
-/// UInt64` that can represent both parts.  It matches the type returned by
-/// [`Aggregate::grouping_id_type`].
-pub(crate) fn group_id_array(
-    group: &[bool],
-    ordinal: usize,
-    max_ordinal: usize,
-    num_rows: usize,
-) -> Result<ArrayRef> {
-    let n = group.len();
-    if n > 64 {
-        return not_impl_err!(
-            "Grouping sets with more than 64 columns are not supported"
-        );
+fn group_id_array(id: u64, id_type: &DataType, num_rows: usize) -> Result<ArrayRef> {
+    match id_type {
+        DataType::UInt8 => Ok(Arc::new(UInt8Array::from(vec![id as u8; num_rows]))),
+        DataType::UInt16 => Ok(Arc::new(UInt16Array::from(vec![id as u16; num_rows]))),
+        DataType::UInt32 => Ok(Arc::new(UInt32Array::from(vec![id as u32; num_rows]))),
+        DataType::UInt64 => Ok(Arc::new(UInt64Array::from(vec![id; num_rows]))),
+        _ => internal_err!("unexpected grouping ID type {id_type}"),
     }
-    let ordinal_bits = usize::BITS as usize - max_ordinal.leading_zeros() as usize;
-    let total_bits = n + ordinal_bits;
-    if total_bits > 64 {
-        return not_impl_err!(
-            "Grouping sets with {n} columns and a maximum duplicate ordinal of \
-             {max_ordinal} require {total_bits} bits, which exceeds 64"
-        );
-    }
-    let semantic_id = group
-        .iter()
-        .fold(0u64, |acc, &is_null| (acc << 1) | u64::from(is_null));
-    // A zero ordinal needs no high bits. Avoid shifting it by 64 when all
-    // UInt64 bits belong to the semantic mask.
-    let full_id = if ordinal == 0 {
-        semantic_id
-    } else {
-        semantic_id | ((ordinal as u64) << n)
-    };
-    if total_bits <= 8 {
-        Ok(Arc::new(UInt8Array::from(vec![full_id as u8; num_rows])))
-    } else if total_bits <= 16 {
-        Ok(Arc::new(UInt16Array::from(vec![full_id as u16; num_rows])))
-    } else if total_bits <= 32 {
-        Ok(Arc::new(UInt32Array::from(vec![full_id as u32; num_rows])))
-    } else {
-        Ok(Arc::new(UInt64Array::from(vec![full_id; num_rows])))
-    }
-}
-
-/// Returns the highest duplicate ordinal across all grouping sets.
-///
-/// At the call-site, the ordinal is the 0-based index assigned to each
-/// occurrence of a repeated grouping-set pattern: the first occurrence gets
-/// ordinal 0, the second gets 1, and so on.  If the same `Vec<bool>` appears
-/// three times the ordinals are 0, 1, 2 and this function returns 2.
-/// Returns 0 when no grouping set is duplicated.
-pub(crate) fn max_duplicate_ordinal(groups: &[Vec<bool>]) -> usize {
-    let mut counts: HashMap<&[bool], usize> = HashMap::with_capacity(groups.len());
-    for group in groups {
-        *counts.entry(group).or_insert(0) += 1;
-    }
-    counts.into_values().max().unwrap_or(0).saturating_sub(1)
 }
 
 /// Evaluate a group by expression against a `RecordBatch`
@@ -3419,9 +3355,6 @@ pub fn evaluate_group_by(
     group_by: &PhysicalGroupBy,
     batch: &RecordBatch,
 ) -> Result<Vec<Vec<ArrayRef>>> {
-    let max_ordinal = max_duplicate_ordinal(&group_by.groups);
-    let mut ordinal_per_pattern: HashMap<&[bool], usize> =
-        HashMap::with_capacity(group_by.groups.len());
     let exprs = evaluate_expressions_to_arrays(
         group_by.expr.iter().map(|(expr, _)| expr),
         batch,
@@ -3431,14 +3364,15 @@ pub fn evaluate_group_by(
         batch,
     )?;
 
+    let grouping_ids = group_by
+        .has_grouping_set()
+        .then(|| Aggregate::grouping_ids(group_by.expr.len(), &group_by.groups))
+        .transpose()?;
     group_by
         .groups
         .iter()
-        .map(|group| {
-            let ordinal = ordinal_per_pattern.entry(group).or_insert(0);
-            let current_ordinal = *ordinal;
-            *ordinal += 1;
-
+        .enumerate()
+        .map(|(index, group)| {
             let mut group_values = Vec::with_capacity(group_by.num_group_exprs());
             group_values.extend(group.iter().enumerate().map(|(idx, is_null)| {
                 if *is_null {
@@ -3447,13 +3381,8 @@ pub fn evaluate_group_by(
                     Arc::clone(&exprs[idx])
                 }
             }));
-            if !group_by.is_single() {
-                group_values.push(group_id_array(
-                    group,
-                    current_ordinal,
-                    max_ordinal,
-                    batch.num_rows(),
-                )?);
+            if let Some((id_type, ids)) = &grouping_ids {
+                group_values.push(group_id_array(ids[index], id_type, batch.num_rows())?);
             }
             Ok(group_values)
         })
@@ -3524,9 +3453,48 @@ mod tests {
 
     #[test]
     fn wide_group_id_64_empty_rows() {
-        let array = group_id_array(&[true; 64], 0, 0, 0).unwrap();
+        let nulls = vec![(lit(ScalarValue::Int64(None)), "k".into()); 64];
+        let groups =
+            PhysicalGroupBy::new(nulls.clone(), nulls, vec![vec![true; 64]], true);
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        let values = evaluate_group_by(&groups, &batch).unwrap();
+        let array = &values[0][64];
         assert_eq!(array.data_type(), &DataType::UInt64);
         assert_eq!(array.len(), 0);
+    }
+
+    #[test]
+    fn wide_group_id_ordinal_uses_high_bit() -> Result<()> {
+        let nulls = vec![(lit(ScalarValue::Int64(None)), "k".into()); 63];
+        let groups = PhysicalGroupBy::new(
+            nulls.clone(),
+            nulls,
+            vec![vec![true; 63], vec![false; 63], vec![true; 63]],
+            true,
+        );
+        let batch = RecordBatch::try_from_iter([(
+            "k",
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+        )])?;
+        let values = evaluate_group_by(&groups, &batch)?;
+        for (group, expected) in values.iter().zip([u64::MAX >> 1, 0, u64::MAX]) {
+            assert_eq!(group[63].as_ref(), &UInt64Array::from(vec![expected; 2]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_group_id_rejects_inconsistent_masks() {
+        let nulls = vec![(lit(ScalarValue::Int64(None)), "k".into()); 9];
+        let groups = PhysicalGroupBy::new(
+            nulls.clone(),
+            nulls,
+            vec![vec![false; 8], vec![true; 9]],
+            true,
+        );
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        let error = evaluate_group_by(&groups, &batch).unwrap_err();
+        assert_contains!(error.to_string(), "grouping set mask");
     }
 
     #[cfg(feature = "proto")]

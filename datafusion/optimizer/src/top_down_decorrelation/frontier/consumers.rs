@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use super::super::consumer::{Mark, RightRows};
+use super::super::consumer::Mark;
 use super::*;
 use datafusion_expr::expr::Case;
 
@@ -81,12 +81,8 @@ impl Frontier<'_> {
         }
         let dependency = &self.index.dependencies[id];
         let mut slots = left.output.representatives.clone();
-        for binding in dependency
-            .accesses
-            .values()
-            .flatten()
-            .map(|access| access.binding)
-        {
+        for access in &dependency.accesses {
+            let binding = access.binding;
             let BindingSlot::Value(slot) = binding.slot else {
                 return internal_err!(
                     "an outer expression references a generated occurrence"
@@ -127,7 +123,7 @@ impl Frontier<'_> {
         };
         let left = Arc::new(left);
         if slots.is_empty() {
-            let right = self.rewrite(&dependency.right.plan, incoming, None)?;
+            let right = self.rewrite(&dependency.right, incoming, None)?;
             return Ok(DependentInputs {
                 left,
                 right,
@@ -166,7 +162,7 @@ impl Frontier<'_> {
                 output: domain_output,
             },
         };
-        let right = self.rewrite(&dependency.right.plan, incoming, Some(&domain))?;
+        let right = self.rewrite(&dependency.right, incoming, Some(&domain))?;
         Ok(DependentInputs {
             left: left_scan,
             right,
@@ -298,12 +294,11 @@ impl Frontier<'_> {
                 (with_materialized(joined, inputs.materialized)?, value)
             }
             Consumer::Single { at_most_one: true } => {
-                debug_assert_eq!(dependency.demand.rows, RightRows::SecondRow);
                 let null_equality = inputs.null_equality();
                 let right = alias_right(inputs.right, self.name())?;
                 let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
-                let value_slot = inputs.left.schema().fields().len()
-                    + right.output.visible[dependency.demand.payload.start];
+                let value_slot =
+                    inputs.left.schema().fields().len() + right.output.visible[0];
                 let joined = consumer_join(
                     inputs.left,
                     right.plan,
@@ -316,15 +311,7 @@ impl Frontier<'_> {
                 (with_materialized(joined, inputs.materialized)?, value)
             }
             Consumer::Mark(mark) => {
-                debug_assert_eq!(dependency.demand.rows, RightRows::DecisiveComparison);
-                let right_slots = dependency.demand.payload.clone();
-                self.mark(
-                    inputs,
-                    mark,
-                    right_slots,
-                    dependency.owner.operator,
-                    &left.output,
-                )?
+                self.mark(inputs, mark, dependency.owner.operator, &left.output)?
             }
             _ => return internal_err!("missing admitted projected consumer"),
         };
@@ -341,7 +328,6 @@ impl Frontier<'_> {
         &mut self,
         inputs: DependentInputs,
         mark: &Mark,
-        right_slots: std::ops::Range<usize>,
         operator: OperatorId,
         left_output: &OutputMap,
     ) -> Result<(LogicalPlan, Expr)> {
@@ -356,8 +342,7 @@ impl Frontier<'_> {
         let mut renamed = false;
         // A name-only lookup during filter pushdown must not treat a needle
         // from the left input as the similarly named value from the right.
-        for slot in right_slots.clone() {
-            let slot = right.output.visible[slot];
+        for &slot in &right.output.visible[..mark.left.len()] {
             let name = right.plan.schema().field(slot).name();
             if inputs
                 .left
@@ -401,8 +386,8 @@ impl Frontier<'_> {
             let clauses = mark
                 .left
                 .iter()
-                .zip(right_slots.clone())
-                .map(|(arg, slot)| {
+                .enumerate()
+                .map(|(slot, arg)| {
                     Ok(Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(this.bind(arg, operator, &left)?),
                         mark.comparison,
@@ -497,7 +482,6 @@ impl Frontier<'_> {
                 inputs.right.output.representatives.remove(&binding);
             }
         }
-        debug_assert_eq!(dependency.demand.rows, RightRows::All);
         let null_equality = inputs.null_equality();
         let right = if let LogicalPlan::SubqueryAlias(alias) = right_input {
             alias_right(inputs.right, alias.alias.clone())?

@@ -886,45 +886,23 @@ async fn independent_volatile_occurrences_survive_optimizer_and_cache_by_slot()
 }
 
 #[tokio::test]
-async fn volatile_aggregate_and_window_slots_have_separate_values() -> DFResult<()> {
+async fn independent_volatile_aggregate_and_window_calls() -> DFResult<()> {
     use std::sync::atomic::Ordering;
     let ctx = enabled()?;
     let calls = ticket(&ctx);
-    let input = "FROM (VALUES (1)) AS input(k)";
-    for (sql, aggregate, expected) in [
-        (
-            format!(
-                "SELECT MAX((SELECT ticket())) AS a, MAX((SELECT ticket())) AS b {input}"
-            ),
-            true,
-            2,
-        ),
-        (
-            format!(
-                "SELECT MAX((SELECT ticket())) OVER () AS a, MAX((SELECT ticket())) OVER () AS b {input}"
-            ),
-            false,
-            2,
-        ),
-        (
-            format!("SELECT MAX((SELECT ticket())) AS a {input} ORDER BY a"),
-            true,
-            1,
-        ),
-        (
-            format!("SELECT MAX((SELECT ticket())) OVER () AS a {input} ORDER BY a"),
-            false,
-            1,
-        ),
-    ] {
+    for over in ["", " OVER ()"] {
+        let sql = format!(
+            "SELECT MAX((SELECT ticket())){over} AS a, MAX((SELECT ticket())){over} AS b
+             FROM (VALUES (1)) AS input(k)"
+        );
         calls.store(0, Ordering::Relaxed);
         let raw = ctx.state().create_logical_plan(&sql).await?;
         assert!(
             raw.exists(|plan| Ok(match plan {
-                LogicalPlan::Aggregate(agg) if aggregate =>
-                    agg.aggr_expr.len() == expected,
-                LogicalPlan::Window(window) if !aggregate =>
-                    window.window_expr.len() == expected,
+                LogicalPlan::Aggregate(agg) if over.is_empty() =>
+                    agg.aggr_expr.len() == 2,
+                LogicalPlan::Window(window) if !over.is_empty() =>
+                    window.window_expr.len() == 2,
                 _ => false,
             }))?,
             "{}",
@@ -937,8 +915,61 @@ async fn volatile_aggregate_and_window_slots_have_separate_values() -> DFResult<
             .map(|col| col.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
             .collect();
         values.sort_unstable();
-        assert_eq!(values, (1..=expected as i64).collect::<Vec<_>>(), "{sql}");
-        assert_eq!(calls.load(Ordering::Relaxed), expected, "{sql}");
+        assert_eq!(values, [1, 2], "{sql}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtered_aggregate_keeps_nested_case_demand() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let sql = "SELECT SUM(CASE o.k WHEN 1 THEN
+                    CASE WHEN o.active THEN (SELECT ticket() + o.k FROM (VALUES (10)) o(k))
+                         ELSE (SELECT ticket()) END
+                ELSE (SELECT ticket()) END) FILTER (WHERE o.keep_row) AS total
+            FROM (VALUES (1, true, true), (1, false, false), (2, true, false)) o(k, active, keep_row)
+            ORDER BY total";
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+",
+            "| total |",
+            "+-------+",
+            "| 11    |",
+            "+-------+"
+        ],
+        &rows
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "{sql}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn order_by_reuses_the_selected_volatile_scalar() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    for setting in ["true", "false"] {
+        let mut config = SessionConfig::new();
+        config.options_mut().set(DECORRELATION_OPTION, setting)?;
+        let ctx = SessionContext::new_with_config(config);
+        let calls = ticket(&ctx);
+        for expr in [
+            "(SELECT ticket())",
+            "MAX((SELECT ticket()))",
+            "MAX((SELECT ticket())) OVER ()",
+        ] {
+            let sql =
+                format!("SELECT {expr} AS a FROM (VALUES (1)) AS input(k) ORDER BY a");
+            calls.store(0, Ordering::Relaxed);
+            let rows = run(&ctx, &sql).await?;
+            datafusion::assert_batches_eq!(
+                ["+---+", "| a |", "+---+", "| 1 |", "+---+"],
+                &rows
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{setting}: {sql}");
+        }
     }
     Ok(())
 }

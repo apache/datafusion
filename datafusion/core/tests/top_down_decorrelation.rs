@@ -32,7 +32,6 @@ use datafusion::common::{
     Column, JoinType, NullEquality, Result as DFResult, ScalarValue,
 };
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::expr::SqlExpressionClause;
 use datafusion::logical_expr::{
     ColumnarValue, Expr as LogicalExpr, LogicalPlan, Volatility, col, create_udf, exists,
 };
@@ -246,72 +245,6 @@ async fn native_scalar_cardinality_matches_dependent_oracle() {
 }
 
 const DECORRELATION_OPTION: &str = "datafusion.optimizer.enable_top_down_decorrelation";
-
-#[tokio::test]
-async fn bound_scalar_occurrences_survive_sql_slot_collection() -> DFResult<()> {
-    let ctx = SessionContext::new();
-    ctx.register_udf(create_udf(
-        "ticket",
-        vec![],
-        DataType::Int64,
-        Volatility::Volatile,
-        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))),
-    ));
-    for (sql, expected_slots) in [
-        (
-            "SELECT MAX((SELECT ticket())) + 1 AS a, MAX((SELECT ticket())) + 2 AS b FROM (VALUES (1)) t(c)",
-            &[0, 1][..],
-        ),
-        (
-            "SELECT MAX((SELECT ticket())) OVER () AS a, MAX((SELECT ticket())) OVER () AS b FROM (VALUES (1)) t(c)",
-            &[0, 1],
-        ),
-        (
-            "SELECT MAX((SELECT ticket())) AS a FROM (VALUES (1)) t(c) ORDER BY a",
-            &[0],
-        ),
-        (
-            "SELECT MAX((SELECT ticket())) OVER () AS a FROM (VALUES (1)) t(c) ORDER BY a",
-            &[0],
-        ),
-    ] {
-        let plan = ctx.state().create_logical_plan(sql).await?;
-        let mut annotations = None;
-        plan.apply(|node| {
-            if let LogicalPlan::Projection(projection) = node
-                && let Some(bindings) = projection.sql_bindings()
-            {
-                annotations = Some(Arc::clone(bindings));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        let bindings = annotations.unwrap_or_else(|| panic!("no bound slots for {sql}"));
-        assert_eq!(bindings.slots.len(), expected_slots.len(), "{sql}");
-        let selected = bindings
-            .uses
-            .iter()
-            .filter(|entry| entry.clause == SqlExpressionClause::Select)
-            .collect::<Vec<_>>();
-        for (position, (&slot, entry)) in expected_slots.iter().zip(&selected).enumerate()
-        {
-            assert_eq!(
-                (entry.position, entry.slots.as_slice()),
-                (position, &[slot][..]),
-                "{sql}"
-            );
-        }
-        assert_eq!(selected.len(), expected_slots.len(), "{sql}");
-        if sql.contains("ORDER BY a") {
-            let sort = bindings
-                .uses
-                .iter()
-                .find(|entry| entry.clause == SqlExpressionClause::OrderBy)
-                .expect("ORDER BY uses the selected slot");
-            assert_eq!(sort.slots, [0], "{sql}");
-        }
-    }
-    Ok(())
-}
 
 #[tokio::test]
 async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> {

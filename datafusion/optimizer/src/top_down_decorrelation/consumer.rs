@@ -4,11 +4,10 @@
 
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{JoinType, ScalarValue};
-use datafusion_expr::expr::{
-    SetQuantifier, SqlExpressionClause, in_subquery_tuple_values,
-};
+use datafusion_expr::expr::{SetQuantifier, in_subquery_tuple_values};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::{Distinct, FetchType, Operator, Projection, lit};
+use datafusion_expr::utils::at_most_one;
+use datafusion_expr::{Distinct, Operator, Projection, lit};
 
 use crate::simplify_expressions::{
     ExprSimplifier, SimplifyContext, prune_constant_case_branches,
@@ -41,22 +40,6 @@ impl Mark {
             SetQuantifier::All => (Expr::IsFalse(Box::new(comparison)), self.negated),
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct RightDemand {
-    // A zero-width RHS still contributes rows. SINGLE checks rows, including rows
-    // whose sole value is NULL. Relational APPLY keeps every such occurrence.
-    pub(super) payload: std::ops::Range<usize>,
-    pub(super) rows: RightRows,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum RightRows {
-    FirstWitness,
-    SecondRow,
-    DecisiveComparison,
-    All,
 }
 
 impl Consumer {
@@ -102,86 +85,19 @@ impl Consumer {
             _ => None,
         })
     }
-
-    pub(super) fn right_demand(&self, width: usize) -> RightDemand {
-        let (width, rows) = match self {
-            Self::Exists { .. } => (0, RightRows::FirstWitness),
-            Self::Single { .. } => (1, RightRows::SecondRow),
-            Self::Mark(mark) => (mark.left.len(), RightRows::DecisiveComparison),
-            Self::Apply(_) | Self::AsOf => (width, RightRows::All),
-        };
-        RightDemand {
-            payload: 0..width,
-            rows,
-        }
-    }
-}
-
-#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn at_most_one(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Values(values) => values.values.len() <= 1,
-        LogicalPlan::EmptyRelation(_) => true,
-        LogicalPlan::Projection(projection) => at_most_one(&projection.input),
-        LogicalPlan::Filter(filter) => at_most_one(&filter.input),
-        LogicalPlan::SubqueryAlias(alias) => at_most_one(&alias.input),
-        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
-        LogicalPlan::Window(window) => at_most_one(&window.input),
-        LogicalPlan::Sort(sort) => {
-            sort.fetch.is_some_and(|fetch| fetch <= 1) || at_most_one(&sort.input)
-        }
-        LogicalPlan::Limit(limit) => {
-            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
-                || at_most_one(&limit.input)
-        }
-        _ => false,
-    }
 }
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ExpressionUse {
     pub(super) root: usize,
     pub(super) path: Vec<usize>,
-    pub(super) guards: Vec<(usize, Guard)>,
+    pub(super) guard: Option<Guard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Guard {
-    // WHEN predicates are reached after all previous comparisons were not TRUE.
-    // A simple CASE also skips comparisons when its single evaluated base is NULL.
-    CaseWhen(usize),
-    CaseThen(usize),
-    CaseElse,
-    NullPrefix,
-    FilterTrue,
-    NotTrue,
-    NotFalse,
-    Opaque,
-}
-
-impl ExpressionUse {
-    pub(super) fn guarded_by_case(&self) -> bool {
-        self.guards.iter().any(|(_, guard)| {
-            matches!(
-                guard,
-                Guard::CaseWhen(_) | Guard::CaseThen(_) | Guard::CaseElse
-            )
-        })
-    }
-
-    pub(super) fn child(&mut self, ordinal: usize, guard: Option<Guard>) {
-        if let Some(guard) = guard {
-            self.guards.push((self.path.len(), guard));
-        }
-        self.path.push(ordinal);
-    }
-
-    pub(super) fn leave_child(&mut self, guarded: bool) {
-        self.path.pop();
-        if guarded {
-            self.guards.pop();
-        }
-    }
+    Case,
+    Other,
 }
 
 pub(super) fn prune_unreachable_case_branches(
@@ -329,26 +245,27 @@ pub(super) fn visit_children(
             if let Some(base) = &case.expr {
                 visit(base, 0, None)?;
             }
+            // A NULL base skips even the first comparison in a simple CASE.
             let start = usize::from(case.expr.is_some());
             for (i, (when, then)) in case.when_then_expr.iter().enumerate() {
                 visit(
                     when,
                     start + 2 * i,
-                    (i > 0 || case.expr.is_some()).then_some(Guard::CaseWhen(i)),
+                    (i > 0 || case.expr.is_some()).then_some(Guard::Case),
                 )?;
-                visit(then, start + 2 * i + 1, Some(Guard::CaseThen(i)))?;
+                visit(then, start + 2 * i + 1, Some(Guard::Case))?;
             }
             if let Some(otherwise) = &case.else_expr {
                 visit(
                     otherwise,
                     start + 2 * case.when_then_expr.len(),
-                    Some(Guard::CaseElse),
+                    Some(Guard::Case),
                 )?;
             }
         }
         Expr::ScalarFunction(function) if function.func.evaluates_until_non_null() => {
             for (i, arg) in function.args.iter().enumerate() {
-                visit(arg, i, (i > 0).then_some(Guard::NullPrefix))?;
+                visit(arg, i, (i > 0).then_some(Guard::Other))?;
             }
         }
         Expr::ScalarFunction(function) if function.func.short_circuits() => {
@@ -357,7 +274,7 @@ pub(super) fn visit_children(
                 let eager = partition.as_ref().is_some_and(|(eager, _)| {
                     eager.iter().any(|&a| std::ptr::eq(a, arg))
                 });
-                visit(arg, i, (!eager).then_some(Guard::Opaque))?;
+                visit(arg, i, (!eager).then_some(Guard::Other))?;
             }
         }
         Expr::AggregateFunction(function)
@@ -366,27 +283,22 @@ pub(super) fn visit_children(
             let count = function.params.args.len();
             visit(filter, count, None)?;
             for (i, arg) in function.params.args.iter().enumerate() {
-                visit(arg, i, Some(Guard::FilterTrue))?;
+                visit(arg, i, Some(Guard::Other))?;
             }
             for (i, sort) in function.params.order_by.iter().enumerate() {
-                visit(&sort.expr, count + 1 + i, Some(Guard::FilterTrue))?;
+                visit(&sort.expr, count + 1 + i, Some(Guard::Other))?;
             }
         }
         Expr::BinaryExpr(binary)
             if binary.op == Operator::And || binary.op == Operator::Or =>
         {
             visit(&binary.left, 0, None)?;
-            let guard = if binary.op == Operator::Or {
-                Guard::NotTrue
-            } else {
-                Guard::NotFalse
-            };
-            visit(&binary.right, 1, Some(guard))?;
+            visit(&binary.right, 1, Some(Guard::Other))?;
         }
         _ => {
             let guard =
                 matches!(expression, Expr::Lambda(_) | Expr::HigherOrderFunction(_))
-                    .then_some(Guard::Opaque);
+                    .then_some(Guard::Other);
             let mut ordinal = 0;
             expression.apply_children(|child| {
                 visit(child, ordinal, guard)?;
@@ -398,100 +310,20 @@ pub(super) fn visit_children(
     Ok(())
 }
 
-pub(super) struct SqlUseDemand {
-    clause: SqlExpressionClause,
-    position: usize,
-    slot: usize,
-    occurrences: Arc<[ExpressionUse]>,
-}
-
-impl std::fmt::Debug for SqlUseDemand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlUseDemand")
-            .field("clause", &self.clause)
-            .field("position", &self.position)
-            .field("slot", &self.slot)
-            .field("occurrences", &self.occurrences)
-            .finish()
-    }
-}
-
-pub(super) fn bind_sql_uses(
-    annotations: &SqlBindingAnnotations,
-) -> Result<Vec<SqlUseDemand>> {
-    let slots = annotations
-        .slots
-        .iter()
-        .enumerate()
-        .map(|(root, slot)| {
-            let mut usage = ExpressionUse {
-                root,
-                ..Default::default()
-            };
-            let mut occurrences = Vec::new();
-            scalar_uses(&slot.expression, &mut usage, &mut occurrences)?;
-            Ok(Arc::from(occurrences))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    annotations
-        .uses
-        .iter()
-        .flat_map(|usage| usage.slots.iter().map(move |slot| (usage, *slot)))
-        .map(|(usage, slot)| {
-            let occurrences = slots.get(slot).ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
-                    "missing SQL consumer slot {slot}"
-                )
-            })?;
-            Ok(SqlUseDemand {
-                clause: usage.clause,
-                position: usage.position,
-                slot,
-                occurrences: Arc::clone(occurrences),
-            })
-        })
-        .collect()
-}
-
-#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn scalar_uses(
-    expr: &Expr,
-    usage: &mut ExpressionUse,
-    occurrences: &mut Vec<ExpressionUse>,
-) -> Result<()> {
-    if matches!(expr, Expr::ScalarSubquery(_)) {
-        occurrences.push(usage.clone());
-    }
-    visit_children(expr, |child, i, guard| {
-        usage.child(i, guard);
-        let result = scalar_uses(child, usage, occurrences);
-        usage.leave_child(guard.is_some());
-        result
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use datafusion_common::arrow::datatypes::DataType;
-    use datafusion_expr::expr::{
-        AggregateFunction, Case, SqlExpressionSlot, SqlExpressionUse,
-    };
+    use datafusion_expr::expr::Case;
     use datafusion_expr::{
-        ColumnarValue, EmptyRelation, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF,
-        ScalarUDFImpl, Signature, Volatility,
+        ColumnarValue, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+        Signature, Volatility,
     };
-    use datafusion_functions_aggregate::sum::sum_udaf;
 
     fn scalar() -> Result<Expr> {
-        let empty = LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: true,
-            schema: Arc::new(DFSchema::empty()),
-        });
-        let plan = LogicalPlan::Projection(Projection::try_new(
-            vec![lit(7_i64)],
-            Arc::new(empty),
-        )?);
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![lit(7_i64)])?
+            .build()?;
         Ok(Expr::ScalarSubquery(Subquery {
             subquery: Arc::new(plan),
             outer_ref_columns: Vec::new(),
@@ -499,10 +331,15 @@ mod tests {
         }))
     }
 
-    fn uses(expr: &Expr) -> Result<Vec<ExpressionUse>> {
-        let mut occurrences = Vec::new();
-        scalar_uses(expr, &mut ExpressionUse::default(), &mut occurrences)?;
-        Ok(occurrences)
+    fn uses(expr: Expr) -> Result<Vec<ExpressionUse>> {
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![expr])?
+            .build()?;
+        Ok(BindingIndex::build(&plan)?
+            .dependencies
+            .into_iter()
+            .map(|dependency| dependency.usage)
+            .collect())
     }
 
     #[test]
@@ -518,94 +355,29 @@ mod tests {
                     Some(Box::new(comparison.clone())),
                 ))),
             )],
-            Some(Box::new(comparison)),
+            Some(Box::new(
+                ScalarUDF::new_from_impl(Conditional {
+                    signature: Signature::any(2, Volatility::Volatile),
+                    null_prefix: true,
+                })
+                .call(vec![lit(1_i64), comparison]),
+            )),
         ));
-        let slots = uses(&expression)?;
+        let slots = uses(expression + scalar()?)?;
         assert_eq!(
             slots
                 .iter()
-                .map(|slot| slot.guards.as_slice())
+                .map(|slot| (slot.path.as_slice(), slot.guard))
                 .collect::<Vec<_>>(),
             [
-                &[][..],
-                &[(0, Guard::CaseWhen(0))],
-                &[(0, Guard::CaseThen(0)), (1, Guard::CaseThen(0))],
-                &[(0, Guard::CaseThen(0)), (1, Guard::CaseElse)],
-                &[(0, Guard::CaseElse)],
+                (&[0, 0][..], None),
+                (&[0, 1], Some(Guard::Case)),
+                (&[0, 2, 1], Some(Guard::Case)),
+                (&[0, 2, 2], Some(Guard::Case)),
+                (&[0, 3, 1], Some(Guard::Case)),
+                (&[1], None),
             ],
         );
-        assert_eq!(slots[0].path, vec![0]);
-        Ok(())
-    }
-
-    #[test]
-    fn aggregate_filter_demand_follows_each_original_sql_slot() -> Result<()> {
-        let many = || {
-            let plan =
-                LogicalPlanBuilder::values(vec![vec![lit(7_i64)], vec![lit(8_i64)]])?
-                    .build()?;
-            Ok::<_, DataFusionError>(Expr::ScalarSubquery(Subquery {
-                subquery: Arc::new(plan),
-                outer_ref_columns: Vec::new(),
-                spans: Default::default(),
-            }))
-        };
-        let first = many()?;
-        let second = many()?;
-        let first = Expr::AggregateFunction(AggregateFunction::new_udf(
-            sum_udaf(),
-            vec![first],
-            false,
-            Some(Box::new(lit(false))),
-            vec![],
-            None,
-        ));
-        let second = Expr::AggregateFunction(AggregateFunction::new_udf(
-            sum_udaf(),
-            vec![second],
-            false,
-            Some(Box::new(lit(false))),
-            vec![],
-            None,
-        ));
-        assert_eq!(first, second);
-        let annotations = SqlBindingAnnotations {
-            slots: vec![
-                SqlExpressionSlot {
-                    expression: first.clone(),
-                    scalars: vec![],
-                },
-                SqlExpressionSlot {
-                    expression: second.clone(),
-                    scalars: vec![],
-                },
-            ],
-            uses: vec![
-                SqlExpressionUse {
-                    clause: SqlExpressionClause::Select,
-                    position: 0,
-                    expression: first.clone(),
-                    slots: vec![0],
-                },
-                SqlExpressionUse {
-                    clause: SqlExpressionClause::Select,
-                    position: 1,
-                    expression: second,
-                    slots: vec![1],
-                },
-                SqlExpressionUse {
-                    clause: SqlExpressionClause::OrderBy,
-                    position: 0,
-                    expression: first,
-                    slots: vec![0],
-                },
-            ],
-            ..Default::default()
-        };
-        let bound = bind_sql_uses(&annotations)?;
-        assert_eq!(bound[0].occurrences[0].guards, vec![(0, Guard::FilterTrue)]);
-        assert!(!Arc::ptr_eq(&bound[0].occurrences, &bound[1].occurrences));
-        assert!(Arc::ptr_eq(&bound[0].occurrences, &bound[2].occurrences));
         Ok(())
     }
 
@@ -640,7 +412,7 @@ mod tests {
             &self,
             args: &'a [Expr],
         ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
-            Some((vec![&args[0]], args[1..].iter().collect()))
+            (!self.null_prefix).then(|| (vec![&args[1]], vec![&args[0]]))
         }
 
         fn evaluates_until_non_null(&self) -> bool {
@@ -650,17 +422,17 @@ mod tests {
 
     #[test]
     fn function_selection_uses_the_contract_not_the_name() -> Result<()> {
-        for (null_prefix, expected) in [(true, Guard::NullPrefix), (false, Guard::Opaque)]
-        {
+        for (null_prefix, expected) in [
+            (true, [None, Some(Guard::Other)]),
+            (false, [Some(Guard::Other), None]),
+        ] {
             let udf = ScalarUDF::new_from_impl(Conditional {
                 signature: Signature::any(2, Volatility::Volatile),
                 null_prefix,
             });
             let expr = udf.call(vec![scalar()?, scalar()?]);
-            let slots = uses(&expr)?;
-            assert_eq!(slots[0].path, vec![0]);
-            assert!(slots[0].guards.is_empty());
-            assert_eq!(slots[1].guards, vec![(0, expected)]);
+            let slots = uses(expr)?;
+            assert_eq!([slots[0].guard, slots[1].guard], expected);
         }
         Ok(())
     }

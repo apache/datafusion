@@ -60,7 +60,7 @@ use datafusion_common::{
     FunctionalDependence, FunctionalDependencies, NullEquality, ParamValues, Result,
     ScalarValue, Spans, SplitPoint, TableReference, UnnestOptions,
     aggregate_functional_dependencies_with_computed_inputs, assert_eq_or_internal_err,
-    assert_or_internal_err, internal_err, plan_datafusion_err, plan_err,
+    assert_or_internal_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
     validate_range_split_points,
 };
 use itertools::Itertools as _;
@@ -4541,7 +4541,8 @@ impl Aggregate {
 
         let grouping_expr: Vec<&Expr> = grouping_set_to_exprlist(group_expr.as_slice())?;
 
-        let mut qualified_fields = exprlist_to_fields(grouping_expr, &input)?;
+        let mut qualified_fields =
+            exprlist_to_fields(grouping_expr.iter().copied(), &input)?;
 
         // Even columns that cannot be null will become nullable when used in a grouping set.
         if is_grouping_set {
@@ -4549,7 +4550,8 @@ impl Aggregate {
                 .into_iter()
                 .map(|(q, f)| (q, f.as_ref().clone().with_nullable(true).into()))
                 .collect::<Vec<_>>();
-            let max_ordinal = max_grouping_set_duplicate_ordinal(&group_expr);
+            let max_ordinal =
+                max_grouping_set_duplicate_ordinal(&group_expr, &grouping_expr);
             qualified_fields.push((
                 None,
                 Field::new(
@@ -4638,20 +4640,11 @@ impl Aggregate {
         grouping_set_expr_count(&self.group_expr)
     }
 
-    /// Returns the data type of the grouping id.
-    ///
-    /// The grouping ID packs two pieces of information into a single integer:
-    /// - The low `group_exprs` bits are the semantic bitmask (a set bit means the
-    ///   corresponding grouping expression is NULL for this grouping set).
-    /// - The bits above position `group_exprs` encode a duplicate ordinal that
-    ///   distinguishes multiple occurrences of the same grouping set pattern.
-    ///
-    /// `max_ordinal` is the highest ordinal value that will appear (0 when there
-    /// are no duplicate grouping sets).  The type is chosen to be the smallest
-    /// unsigned integer that can represent both parts.
+    /// Returns the smallest unsigned type that holds [`Self::INTERNAL_GROUPING_ID`]
+    /// for `group_exprs` columns and a maximum duplicate ordinal of `max_ordinal`
+    /// (zero for distinct sets). Widths above 64 bits saturate at `UInt64`.
     pub fn grouping_id_type(group_exprs: usize, max_ordinal: usize) -> DataType {
-        let ordinal_bits = usize::BITS as usize - max_ordinal.leading_zeros() as usize;
-        let total_bits = group_exprs + ordinal_bits;
+        let total_bits = grouping_id_bits(group_exprs, max_ordinal);
         if total_bits <= 8 {
             DataType::UInt8
         } else if total_bits <= 16 {
@@ -4661,6 +4654,67 @@ impl Aggregate {
         } else {
             DataType::UInt64
         }
+    }
+
+    /// Aligns explicit grouping sets to the output columns. A true mask entry
+    /// means the set omits the column, regardless of the input value.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn grouping_set_masks(
+        columns: &[&Expr],
+        sets: &[Vec<Expr>],
+    ) -> impl Iterator<Item = Vec<bool>> {
+        sets.iter()
+            .map(move |set| columns.iter().map(|&expr| !set.contains(expr)).collect())
+    }
+
+    /// Returns the type and values of [`Self::INTERNAL_GROUPING_ID`] in
+    /// [`Self::grouping_set_masks`] order.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn grouping_ids(n: usize, groups: &[Vec<bool>]) -> Result<(DataType, Vec<u64>)> {
+        if n > 64 {
+            return not_impl_err!(
+                "Grouping sets with more than 64 columns are not supported"
+            );
+        }
+        let mut counts: HashMap<&[bool], usize> = HashMap::with_capacity(groups.len());
+        let mut max_ordinal = 0;
+        let mut ids = Vec::with_capacity(groups.len());
+        for group in groups {
+            assert_eq_or_internal_err!(
+                group.len(),
+                n,
+                "Expected a grouping set mask of length {n}, got {}",
+                group.len()
+            );
+            let ordinal = counts.entry(group).or_default();
+            max_ordinal = max_ordinal.max(*ordinal);
+            // Starting with the ordinal avoids a shift by 64 for a full-width mask.
+            let id = group.iter().fold(*ordinal as u64, |id, &omitted| {
+                (id << 1) | u64::from(omitted)
+            });
+            ids.push(id);
+            *ordinal += 1;
+        }
+        let total_bits = grouping_id_bits(n, max_ordinal);
+        if total_bits > 64 {
+            return not_impl_err!(
+                "Grouping sets with {n} columns and a maximum duplicate ordinal of \
+                 {max_ordinal} require {total_bits} bits, which exceeds 64"
+            );
+        }
+        Ok((Self::grouping_id_type(n, max_ordinal), ids))
     }
 
     /// Internal column used when the aggregation is a grouping set.
@@ -4715,19 +4769,25 @@ impl PartialOrd for Aggregate {
     }
 }
 
+fn grouping_id_bits(group_exprs: usize, max_ordinal: usize) -> usize {
+    group_exprs + (usize::BITS - max_ordinal.leading_zeros()) as usize
+}
+
 /// Returns the highest duplicate ordinal across all grouping sets in `group_expr`.
 ///
 /// The ordinal for each occurrence of a grouping set pattern is its 0-based
 /// index among identical entries. For example, if the same set appears three
 /// times, the ordinals are 0, 1, 2 and this function returns 2.
 /// Returns 0 when no grouping set is duplicated.
-fn max_grouping_set_duplicate_ordinal(group_expr: &[Expr]) -> usize {
+fn max_grouping_set_duplicate_ordinal(group_expr: &[Expr], columns: &[&Expr]) -> usize {
     if let Some(Expr::GroupingSet(GroupingSet::GroupingSets(sets))) = group_expr.first() {
-        let mut counts: HashMap<&[Expr], usize> = HashMap::with_capacity(sets.len());
-        for set in sets {
-            *counts.entry(set).or_insert(0) += 1;
-        }
-        counts.into_values().max().unwrap_or(0).saturating_sub(1)
+        // (a, b) and (b, a) share a mask and need distinct ordinals.
+        Aggregate::grouping_set_masks(columns, sets)
+            .counts()
+            .into_values()
+            .max()
+            .unwrap_or(1)
+            - 1
     } else {
         0
     }

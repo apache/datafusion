@@ -3,7 +3,6 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -16,7 +15,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::compact_dictionary;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
-use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
+use datafusion_expr::{Aggregate, AggregateMetrics, EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use log::debug;
@@ -32,7 +31,7 @@ use crate::aggregates::group_values::{
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{
     AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
-    group_id_array, max_duplicate_ordinal,
+    group_id_array,
 };
 
 use super::AggregateTableMetrics;
@@ -447,21 +446,18 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let any_interned = group_by_metrics.time_group_key_preparation(|| {
-            let max_ordinal = max_duplicate_ordinal(state.group_by.groups());
-            let mut ordinals: HashMap<&[bool], usize> =
-                HashMap::with_capacity(state.group_by.groups().len());
-            let group_schema = state.group_by.group_schema(&self.input_schema)?;
+            let groups = state.group_by.groups();
+            if !groups
+                .iter()
+                .any(|group| group.iter().all(|&omitted| omitted))
+            {
+                return Ok(false);
+            }
             let n_expr = state.group_by.expr().len();
-            let mut any_interned = false;
+            let (id_type, ids) = Aggregate::grouping_ids(n_expr, groups)?;
+            let group_schema = state.group_by.group_schema(&self.input_schema)?;
 
-            for group in state.group_by.groups() {
-                let ordinal = {
-                    let entry = ordinals.entry(group.as_slice()).or_insert(0);
-                    let ordinal = *entry;
-                    *entry += 1;
-                    ordinal
-                };
-
+            for (group, id) in groups.iter().zip(ids) {
                 if !group.iter().all(|&is_null| is_null) {
                     continue;
                 }
@@ -472,14 +468,13 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     .take(n_expr)
                     .map(|field| new_null_array(field.data_type(), 1))
                     .collect();
-                cols.push(group_id_array(group, ordinal, max_ordinal, 1)?);
+                cols.push(group_id_array(id, &id_type, 1)?);
 
                 state
                     .group_values
                     .intern(&cols, &mut state.batch_group_indices)?;
-                any_interned = true;
             }
-            Ok::<_, datafusion_common::DataFusionError>(any_interned)
+            Ok::<_, datafusion_common::DataFusionError>(true)
         })?;
 
         if any_interned {

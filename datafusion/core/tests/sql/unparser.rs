@@ -2234,6 +2234,43 @@ async fn roundtrip_correlated_grouping_sets() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_reordered_grouping_sets() -> Result<()> {
+    let ctx = join_context().await?;
+    let frame = ctx
+        .sql(
+            "SELECT s.mask FROM (VALUES (1), (2)) o(k)
+             CROSS JOIN LATERAL (
+                 SELECT GROUPING(a,h) AS mask
+                 FROM (VALUES (CAST(NULL AS BIGINT),2,3,4,5,6,7,8)) i(a,b,c,d,e,f,g,h)
+                 WHERE i.b = o.k
+                 GROUP BY GROUPING SETS ((a,b,c,d,e,f,g,h), (a,b), (b,a))
+             ) s",
+        )
+        .await?;
+    let original = frame.logical_plan();
+    let optimized = ctx.state().optimize(original)?;
+    for plan in [original, &optimized] {
+        let sql = plan_to_sql(plan)?.to_string();
+        let restored = ctx.sql(&sql).await?;
+        assert_output_schema(
+            "round trip",
+            &sql,
+            plan.schema().as_arrow(),
+            restored.schema().as_arrow(),
+        );
+        let rows = restored.collect().await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+------+", "| mask |", "+------+", "| 0    |", "| 1    |", "| 1    |",
+                "+------+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_nearest_using_key() -> Result<()> {
     use arrow::array::AsArray;
     use arrow::datatypes::Int64Type;

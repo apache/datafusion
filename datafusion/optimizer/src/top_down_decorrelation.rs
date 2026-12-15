@@ -19,14 +19,14 @@ use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, HashSet, Result,
     SchemaError, TableReference, internal_err, schema_datafusion_err,
 };
-use datafusion_expr::expr::{SqlBindingAnnotations, SqlOuterReference};
+use datafusion_expr::expr::SqlOuterReference;
 use datafusion_expr::{
     Expr, LogicalPlan, MaterializedCteId, MaterializedCtePlan, Subquery,
 };
 
 use crate::analyzer::AnalyzerRule;
 
-use consumer::{Consumer, ExpressionUse, RightDemand, SqlUseDemand};
+use consumer::{Consumer, ExpressionUse, Guard};
 
 #[derive(Debug)]
 pub(crate) struct TopDownDecorrelation;
@@ -224,10 +224,9 @@ struct Dependency {
     owner: Evaluation,
     parent: Option<usize>,
     consumer: Consumer,
-    demand: RightDemand,
     usage: ExpressionUse,
-    right: RewrittenSubtree,
-    accesses: BTreeMap<InputEdge, Vec<Access>>,
+    right: Arc<LogicalPlan>,
+    accesses: Vec<Access>,
     nested_capture: bool,
 }
 
@@ -278,8 +277,6 @@ impl Scope {
 struct BindingIndex {
     operators: Vec<OperatorOccurrence>,
     dependencies: Vec<Dependency>,
-    evaluation_edges: Vec<Evaluation>,
-    sql_uses: Vec<Vec<SqlUseDemand>>,
     sql_references: HashMap<*const Field, SqlOuterReference>,
     unresolved: Vec<DataFusionError>,
     references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
@@ -293,16 +290,7 @@ impl std::fmt::Debug for BindingIndex {
         let dependencies = self
             .dependencies
             .iter()
-            .map(|dep| {
-                (
-                    dep.owner,
-                    &dep.consumer,
-                    &dep.demand,
-                    &dep.usage,
-                    &dep.right.output,
-                    &dep.accesses,
-                )
-            })
+            .map(|dep| (dep.owner, &dep.consumer, &dep.usage, &dep.accesses))
             .collect::<Vec<_>>();
         let operators = self
             .operators
@@ -312,9 +300,7 @@ impl std::fmt::Debug for BindingIndex {
         f.debug_struct("BindingIndex")
             .field("operators", &operators)
             .field("dependencies", &dependencies)
-            .field("evaluation_edges", &self.evaluation_edges)
             .field("unresolved", &self.unresolved)
-            .field("sql_uses", &self.sql_uses)
             .finish()
     }
 }
@@ -342,9 +328,6 @@ impl BindingIndex {
         if let LogicalPlan::Projection(projection) = plan
             && let Some(sql) = projection.sql_bindings()
         {
-            if !sql.uses.is_empty() {
-                self.sql_uses.push(consumer::bind_sql_uses(sql)?);
-            }
             self.sql_references.extend(
                 sql.references.iter().map(|reference| {
                     (Arc::as_ptr(&reference.reference), reference.clone())
@@ -393,7 +376,7 @@ impl BindingIndex {
                 if scan.source.cte_work_table_name().is_some()),
             volatile_join_evaluation: volatile_join_evaluation(plan)?,
         });
-        self.visit_contents(plan, operator, incoming, scopes)?;
+        self.visit_contents(plan, operator, scopes)?;
         self.operators[operator.0].end = OperatorId(self.operators.len());
         Ok(())
     }
@@ -402,7 +385,6 @@ impl BindingIndex {
         &mut self,
         plan: &LogicalPlan,
         operator: OperatorId,
-        incoming: InputEdge,
         scopes: &mut Vec<Scope>,
     ) -> Result<()> {
         let mut root = 0;
@@ -415,7 +397,6 @@ impl BindingIndex {
             index.expression(
                 expr,
                 Evaluation { operator, edge },
-                incoming,
                 inputs,
                 scopes,
                 &mut usage,
@@ -509,14 +490,10 @@ impl BindingIndex {
         &mut self,
         expr: &Expr,
         evaluation: Evaluation,
-        incoming: InputEdge,
         inputs: Inputs<'_>,
         scopes: &mut Vec<Scope>,
         usage: &mut ExpressionUse,
     ) -> Result<()> {
-        if evaluation.edge != EvaluationEdge::Input && usage.path.is_empty() {
-            self.evaluation_edges.push(evaluation);
-        }
         if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
             self.dependent(
                 subquery,
@@ -550,14 +527,10 @@ impl BindingIndex {
                     {
                         self.float_captures.push((binding, scope.owner));
                     }
-                    self.dependencies[dependency]
-                        .accesses
-                        .entry(incoming)
-                        .or_default()
-                        .push(Access {
-                            at: evaluation,
-                            binding,
-                        });
+                    self.dependencies[dependency].accesses.push(Access {
+                        at: evaluation,
+                        binding,
+                    });
                     self.references
                         .entry(evaluation.operator)
                         .or_default()
@@ -566,11 +539,16 @@ impl BindingIndex {
                 Err(error) => self.unresolved.push(error),
             }
         }
+        let parent_guard = usage.guard;
         consumer::visit_children(expr, |child, ordinal, guard| {
-            usage.child(ordinal, guard);
-            let result =
-                self.expression(child, evaluation, incoming, inputs, scopes, usage);
-            usage.leave_child(guard.is_some());
+            usage.path.push(ordinal);
+            // An enclosing CASE still controls EXISTS inside a short-circuiting function.
+            if parent_guard.is_none() || guard == Some(Guard::Case) {
+                usage.guard = guard;
+            }
+            let result = self.expression(child, evaluation, inputs, scopes, usage);
+            usage.path.pop();
+            usage.guard = parent_guard;
             result
         })
     }
@@ -588,11 +566,10 @@ impl BindingIndex {
         self.dependencies.push(Dependency {
             owner,
             parent: scopes.last().map(|scope| scope.dependency),
-            demand: consumer.right_demand(subquery.subquery.schema().fields().len()),
             consumer,
             usage,
-            right: RewrittenSubtree::unchanged(&subquery.subquery)?,
-            accesses: BTreeMap::new(),
+            right: Arc::clone(&subquery.subquery),
+            accesses: Vec::new(),
             nested_capture: false,
         });
         scopes.push(Scope {
@@ -823,14 +800,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_right_plan_has_two_access_occurrences() -> Result<()> {
+    fn shared_right_plan_preserves_repeated_reads_per_owner() -> Result<()> {
         let left = schema(&[("t", "k"), ("t", "payload")])?;
         // The fresh field reference models a decoded upstream plan.
         let right_field = Arc::new(left.field(0).as_ref().clone());
         let reference =
             Expr::OuterReferenceColumn(right_field, Column::from_qualified_name("t.k"));
         let rhs = Arc::new(LogicalPlan::Filter(Filter::try_new(
-            reference.eq(lit(1)),
+            reference.clone().eq(lit(1)).or(reference.eq(lit(2))),
             relation(Arc::new(DFSchema::empty())),
         )?));
         let first = LogicalPlan::Filter(Filter::try_new(
@@ -850,13 +827,16 @@ mod tests {
         let [first, second] = index.dependencies.as_slice() else {
             unreachable!()
         };
-        assert!(Arc::ptr_eq(&first.right.plan, &second.right.plan));
+        assert!(Arc::ptr_eq(&first.right, &second.right));
         for (id, dependency) in [first, second].into_iter().enumerate() {
             assert!(matches!(
                 dependency.consumer,
                 Consumer::Exists { negated: false }
             ));
-            let access = &dependency.accesses[&InputEdge::Dependent(id)][0];
+            let accesses = &dependency.accesses;
+            assert_eq!(accesses.len(), 2);
+            assert_eq!(accesses[0], accesses[1]);
+            let access = &accesses[0];
             assert_eq!(
                 access.binding,
                 Binding {

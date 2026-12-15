@@ -2447,14 +2447,13 @@ fn merge_grouping_set_physical_expr(
     execution_props: &ExecutionProps,
     planning_ctx: &PhysicalPlanningContext,
 ) -> Result<PhysicalGroupBy> {
-    let num_groups = grouping_sets.len();
-    let mut all_exprs: Vec<Expr> = vec![];
+    let mut all_exprs = vec![];
     let mut grouping_set_expr: Vec<(Arc<dyn PhysicalExpr>, String)> = vec![];
     let mut null_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = vec![];
 
     for expr in grouping_sets.iter().flatten() {
-        if !all_exprs.contains(expr) {
-            all_exprs.push(expr.clone());
+        if !all_exprs.contains(&expr) {
+            all_exprs.push(expr);
 
             grouping_set_expr.push(get_physical_expr_pair(
                 expr,
@@ -2473,16 +2472,7 @@ fn merge_grouping_set_physical_expr(
         }
     }
 
-    let mut merged_sets: Vec<Vec<bool>> = Vec::with_capacity(num_groups);
-
-    for expr_group in grouping_sets.iter() {
-        let group: Vec<bool> = all_exprs
-            .iter()
-            .map(|expr| !expr_group.contains(expr))
-            .collect();
-
-        merged_sets.push(group)
-    }
+    let merged_sets = Aggregate::grouping_set_masks(&all_exprs, grouping_sets).collect();
 
     Ok(PhysicalGroupBy::new(
         grouping_set_expr,

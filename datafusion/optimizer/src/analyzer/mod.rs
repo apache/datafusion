@@ -11,7 +11,6 @@ use log::debug;
 
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::instant::Instant;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -173,11 +172,7 @@ impl Analyzer {
         }
 
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
-        new_plan = lower_set_operations(
-            new_plan,
-            time_zone,
-            config.optimizer.enable_top_down_decorrelation,
-        )?;
+        new_plan = lower_set_operations(new_plan, time_zone)?;
 
         // verify at the end, after the last LP analyzer pass, that the plan is executable.
         new_plan
@@ -193,7 +188,6 @@ impl Analyzer {
 fn lower_set_operations(
     plan: LogicalPlan,
     time_zone: Option<&str>,
-    use_unique_left: bool,
 ) -> Result<LogicalPlan> {
     let mut has_sets = false;
     plan.apply_with_subqueries(|plan| {
@@ -255,24 +249,18 @@ fn lower_set_operations(
         let Some(set) = set_operation(&plan) else {
             return Ok(Transformed::no(plan));
         };
-        let correlated = plan.exists(|node| Ok(node.contains_outer_reference()))?;
-        if (correlated
-            || use_unique_left
-                && plan
-                    .schema()
-                    .fields()
-                    .iter()
-                    .all(|f| !has_float_leaf(f.data_type())))
-            && let Some(membership) = set.lower_unique_left(time_zone)?
-        {
-            return Ok(Transformed::yes(membership));
-        }
-        if correlated {
-            return datafusion_common::not_impl_err!(
-                "correlated INTERSECT ALL / EXCEPT ALL requires per-binding set planning"
-            );
-        }
-        Ok(Transformed::yes(set.lower(time_zone)?))
+        let lowered = if plan.exists(|node| Ok(node.contains_outer_reference()))? {
+            // Without binding keys, occurrence numbers would span different outer rows.
+            let Some(membership) = set.lower_unique_left(time_zone)? else {
+                return datafusion_common::not_impl_err!(
+                    "correlated INTERSECT ALL / EXCEPT ALL requires per-binding set planning"
+                );
+            };
+            membership
+        } else {
+            set.lower(time_zone)?
+        };
+        Ok(Transformed::yes(lowered))
     })
     .data()
 }

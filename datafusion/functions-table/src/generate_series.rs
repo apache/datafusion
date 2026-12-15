@@ -740,7 +740,7 @@ impl TableProvider for GenerateSeriesTable {
         // A nonzero integer step emits strictly monotone values and stops on overflow.
         columns.contains(&0)
             && matches!(self.args, GenSeriesArgs::Int64Args { step, .. } if step != 0)
-            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64)
+            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64 && !field.is_nullable())
     }
 
     fn table_type(&self) -> TableType {
@@ -1090,6 +1090,7 @@ mod generate_series_tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field, IntervalMonthDayNano, Schema};
+    use datafusion_catalog::TableProvider;
     use datafusion_common::Result;
     use datafusion_physical_plan::memory::LazyBatchGenerator;
 
@@ -1106,6 +1107,27 @@ mod generate_series_tests {
             .expect("positive interval should be valid");
         validate_interval_step(IntervalMonthDayNano::new(-1, -29, -1))
             .expect("negative interval should be valid");
+    }
+
+    #[test]
+    fn series_key_requires_nonzero_step_and_nonnull_int64_field() {
+        for (step, data_type, nullable) in [
+            (0, DataType::Int64, false),
+            (1, DataType::Int64, true),
+            (1, DataType::Int32, false),
+        ] {
+            let table = GenerateSeriesTable::new(
+                Arc::new(Schema::new(vec![Field::new("value", data_type, nullable)])),
+                GenSeriesArgs::Int64Args {
+                    start: 1,
+                    end: 3,
+                    step,
+                    include_end: true,
+                    name: "generate_series",
+                },
+            );
+            assert!(!table.scan_has_unique_rows(&[0]), "{table:?}");
+        }
     }
 
     #[test]

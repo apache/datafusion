@@ -718,26 +718,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn distinct_scalar_occurrences_survive_roundtrip() -> Result<()> {
+    async fn scalar_occurrences_survive_roundtrip() -> Result<()> {
         let ctx = create_context().await?;
-        ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
-            .await?;
         let calls = Arc::new(AtomicUsize::new(0));
         ctx.register_udf(ScalarUDF::from(CallCounter::new(Arc::clone(&calls))));
-        let plan = ctx
-            .sql("SELECT CASE WHEN (SELECT call_counter()) = (SELECT call_counter()) THEN 0 ELSE 1 END AS v")
-            .await?
-            .into_unoptimized_plan();
-
-        let encoded = to_substrait_plan(&plan, &ctx.state())?;
-        let decoded = from_substrait_plan(&ctx.state(), &encoded).await?;
-        let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
-
-        datafusion::assert_batches_eq!(
-            ["+---+", "| v |", "+---+", "| 1 |", "+---+"],
-            &rows
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for enabled in [false, true] {
+            ctx.sql(&format!(
+                "SET datafusion.optimizer.enable_top_down_decorrelation = {enabled}"
+            ))
+            .await?;
+            let frame = ctx
+                .sql("SELECT CASE WHEN (SELECT call_counter()) = (SELECT call_counter()) THEN 0 ELSE 1 END AS v")
+                .await?;
+            let encoded = to_substrait_plan(frame.logical_plan(), &ctx.state())?;
+            let decoded = from_substrait_plan(&ctx.state(), &encoded).await?;
+            let original = frame.collect().await?;
+            let count = calls.swap(0, Ordering::SeqCst);
+            let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
+            assert_eq!(rows, original);
+            assert_eq!(calls.swap(0, Ordering::SeqCst), count);
+            if enabled {
+                datafusion::assert_batches_eq!(
+                    ["+---+", "| v |", "+---+", "| 1 |", "+---+"],
+                    &rows
+                );
+                assert_eq!(count, 2);
+            }
+        }
         Ok(())
     }
 

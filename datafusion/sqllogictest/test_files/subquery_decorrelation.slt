@@ -1732,6 +1732,21 @@ NULL 2 0
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
+# The full join and the grouping sets each produce two copies of NULL.
+query I
+SELECT CAST(NULL AS INT) AS k
+FROM (VALUES (1)) a(x) FULL OUTER JOIN (VALUES (2)) b(y) ON x = y
+INTERSECT ALL SELECT CAST(NULL AS INT);
+----
+NULL
+
+query I
+SELECT CAST(NULL AS INT) AS k
+FROM (VALUES (1)) v(x) GROUP BY GROUPING SETS ((x), ())
+EXCEPT ALL SELECT CAST(NULL AS INT);
+----
+NULL
+
 statement ok
 DROP TABLE t1;
 

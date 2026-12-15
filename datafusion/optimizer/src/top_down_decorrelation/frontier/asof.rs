@@ -207,7 +207,7 @@ impl Frontier<'_> {
         id: usize,
     ) -> Result<AsOfInput> {
         let dependency = &self.index.dependencies[id];
-        let right = flat_input(&dependency.right.plan, JoinSide::Right)?;
+        let right = flat_input(&dependency.right, JoinSide::Right)?;
         let mut input = AsOfInput::Domain;
         if !dependency.accesses.is_empty()
             && let Some(path) = &right

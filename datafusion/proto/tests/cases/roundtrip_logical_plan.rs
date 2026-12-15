@@ -3526,6 +3526,44 @@ fn roundtrip_grouping_sets() {
     roundtrip_expr_test(test_expr, ctx);
 }
 
+#[tokio::test]
+async fn roundtrip_reordered_grouping_sets() -> Result<()> {
+    use datafusion_expr::{Aggregate, grouping_set};
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let ctx = SessionContext::new();
+    let input = ctx
+        .sql("SELECT * FROM (VALUES (1,2,3,4,5,6,7,8)) i(a,b,c,d,e,f,g,h)")
+        .await?
+        .into_unoptimized_plan();
+    let groups = grouping_set(vec![
+        ["a", "b", "c", "d", "e", "f", "g", "h"].map(col).to_vec(),
+        vec![col("a"), col("b")],
+        vec![col("b"), col("a")],
+    ]);
+    let plan = LogicalPlanBuilder::from(input)
+        .aggregate([groups], Vec::<Expr>::new())?
+        .project([col(Aggregate::INTERNAL_GROUPING_ID).alias("id")])?
+        .build()?;
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(decoded.schema().field(0).data_type(), &DataType::UInt16);
+
+    let physical = ctx.state().create_physical_plan(&decoded).await?;
+    let bytes = physical_plan_to_bytes(physical)?;
+    let decoded = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(decoded.schema().field(0).data_type(), &DataType::UInt16);
+    let rows = datafusion::physical_plan::collect(decoded, ctx.task_ctx()).await?;
+    // Both short sets omit c through h. The second needs a ninth bit.
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+-----+", "| id  |", "+-----+", "| 0   |", "| 63  |", "| 319 |", "+-----+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
 #[test]
 fn roundtrip_rollup() {
     let test_expr = Expr::GroupingSet(GroupingSet::Rollup(vec![col("a"), col("b")]));

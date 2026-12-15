@@ -136,6 +136,86 @@ async fn lateral_distinct_keeps_one_row_per_binding_from_bounded_tables() -> DFR
 }
 
 #[tokio::test]
+async fn set_all_requires_a_unique_left_key() -> DFResult<()> {
+    let full_join = "(VALUES (1)) a(x) FULL OUTER JOIN (VALUES (2)) b(y) ON x = y";
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        for source in [
+            full_join,
+            "(VALUES (1)) v(x) GROUP BY GROUPING SETS ((x), ())",
+            "(VALUES (1), (2)) v(x)",
+        ] {
+            let mut counts = Vec::new();
+            for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+                let sql = format!("SELECT 7 AS k FROM {source} {op} SELECT 7 AS k");
+                counts.push(ctx.sql(&sql).await?.count().await?);
+            }
+            assert_eq!(counts, [1, 1], "{source}, enabled={enabled}");
+        }
+        let singleton = ctx
+            .sql(
+                "(SELECT -0.0 FROM (VALUES (1), (2)) v(x) LIMIT 1)
+                 INTERSECT ALL SELECT 0.0",
+            )
+            .await?;
+        let plan = singleton.clone().into_optimized_plan()?;
+        assert!(!plan.exists(|node| Ok(matches!(node, LogicalPlan::Window(_))))?);
+        assert_eq!(singleton.count().await?, 1);
+
+        for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+            let sql = format!(
+                "SELECT o.i, (SELECT count(*) FROM (
+                    SELECT 7 AS k FROM {full_join} {op} SELECT 7 AS k
+                ) s WHERE s.k = o.i) AS n
+                FROM (VALUES (7), (8)) o(i) ORDER BY o.i"
+            );
+            datafusion::assert_batches_eq!(
+                &[
+                    "+---+---+",
+                    "| i | n |",
+                    "+---+---+",
+                    "| 7 | 1 |",
+                    "| 8 | 0 |",
+                    "+---+---+"
+                ],
+                &ctx.sql(&sql).await?.collect().await?
+            );
+
+            let sql = format!(
+                "SELECT o.i, (SELECT count(*) FROM (
+                    SELECT 7 AS k FROM {full_join} WHERE o.i = 1 {op} SELECT 7 AS k
+                ) s) AS n
+                FROM (VALUES (1), (2)) o(i) ORDER BY o.i"
+            );
+            let result = ctx.sql(&sql).await?.collect().await;
+            if enabled {
+                datafusion::assert_batches_eq!(
+                    &[
+                        "+---+---+",
+                        "| i | n |",
+                        "+---+---+",
+                        "| 1 | 1 |",
+                        "| 2 | 0 |",
+                        "+---+---+"
+                    ],
+                    &result?
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error.find_root(), DataFusionError::NotImplemented(message)
+                    if message.contains("requires per-binding set planning")),
+                    "{error}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResult<()> {
     for enabled in [false, true] {
         let mut config = SessionConfig::new();
@@ -272,6 +352,45 @@ async fn set_membership_does_not_lower_through_top_n() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn series_keys_do_not_change_scalar_cardinality() -> DFResult<()> {
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        for source in ["(VALUES (1), (2), (3)) t(value)", "generate_series(1, 3)"] {
+            let sql = format!(
+                "SELECT (SELECT value FROM {source} WHERE value = value % o.x)
+                 FROM (VALUES (5)) o(x)"
+            );
+            let error = ctx.sql(&sql).await?.collect().await.unwrap_err();
+            datafusion::common::assert_contains!(
+                error.to_string(),
+                "Correlated scalar subquery must be aggregated to return at most one row"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn series_computed_key_evaluation() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    for source in ["(VALUES (1), (2), (3)) t(value)", "generate_series(1, 3)"] {
+        let keys = format!("SELECT value AS k, 10 / (value - 2) AS p FROM {source}");
+        let grouped = ctx.sql(&keys).await?.aggregate(vec![col("k")], vec![])?;
+        assert_eq!(grouped.schema().field_names(), ["k"]);
+        assert_eq!(grouped.count().await?, 3);
+
+        for clause in ["GROUP BY k, p", "ORDER BY k, p"] {
+            let sql = format!("SELECT k FROM ({keys}) t {clause}");
+            let error = ctx.sql(&sql).await?.collect().await.unwrap_err();
+            datafusion::common::assert_contains!(error.to_string(), "Divide by zero");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn set_all_uses_provider_uniqueness_only_for_compared_keys() -> DFResult<()> {
     use datafusion::common::{Constraint, Constraints};
     use datafusion::datasource::MemTable;
@@ -294,6 +413,14 @@ async fn set_all_uses_provider_uniqueness_only_for_compared_keys() -> DFResult<(
                 INTERSECT ALL SELECT * FROM (VALUES (2), (2), (3)) r(k)
             ) s ORDER BY k",
             vec![Some(2), Some(3)],
+            false,
+        ),
+        (
+            "SELECT k FROM (
+                SELECT g.x AS k FROM (SELECT value AS x FROM generate_series(3, 1, -1)) g
+                EXCEPT ALL SELECT 2
+            ) s ORDER BY k",
+            vec![Some(1), Some(3)],
             false,
         ),
         (

@@ -324,10 +324,8 @@ async fn roundtrip_logical_scalar_occurrences_remaps_each_decode() -> Result<()>
             ))))
         }),
     ));
-    let plan = ctx
-        .state()
-        .create_logical_plan("SELECT (SELECT ticket()) = (SELECT ticket()) AS same")
-        .await?;
+    let sql = "SELECT (SELECT ticket()) = (SELECT ticket()) AS same";
+    let plan = ctx.state().create_logical_plan(sql).await?;
     let LogicalPlan::Projection(projection) = &plan else {
         panic!("expected projection: {plan:?}");
     };
@@ -351,5 +349,17 @@ async fn roundtrip_logical_scalar_occurrences_remaps_each_decode() -> Result<()>
         assert_eq!(actual.to_string(), expected);
         assert_eq!(calls.load(Ordering::Relaxed), count);
     }
+
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = false")
+        .await?;
+    let frame = ctx.sql(sql).await?;
+    let bytes = logical_plan_to_bytes(frame.logical_plan())?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    calls.store(0, Ordering::Relaxed);
+    let original = frame.collect().await?;
+    let original_calls = calls.swap(0, Ordering::Relaxed);
+    let batches = DataFrame::new(ctx.state(), decoded).collect().await?;
+    assert_eq!(batches, original);
+    assert_eq!(calls.load(Ordering::Relaxed), original_calls);
     Ok(())
 }

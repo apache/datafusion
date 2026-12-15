@@ -79,10 +79,10 @@ pub(super) fn rewrite(
         let has_domain =
             dep.is_correlated() || dep.parent.is_some_and(|p| binding_domains[p]);
         binding_domains.push(has_domain);
-        let aggregate = has_domain && has_aggregate(&dep.right.plan)?;
+        let aggregate = has_domain && has_aggregate(&dep.right)?;
         // A final DISTINCT cannot change whether a row exists. A set
         // operation below it may still need a separate input per binding.
-        let set_input = match (&dep.consumer, dep.right.plan.as_ref()) {
+        let set_input = match (&dep.consumer, dep.right.as_ref()) {
             (Consumer::Exists { .. }, LogicalPlan::Distinct(Distinct::All(input))) => {
                 input.as_ref()
             }
@@ -91,11 +91,11 @@ pub(super) fn rewrite(
         let set = has_domain && sets::has_set(set_input)?;
         let join = matches!(dep.consumer, Consumer::AsOf)
             || dep.owner.edge == EvaluationEdge::Pair
-            || has_domain && joins::has_join(&dep.right.plan)?;
-        let ordered = has_domain && ordered::has_ordered(&dep.right.plan)?;
-        let shared = sharing::has_shared_input(&dep.right.plan)?;
+            || has_domain && joins::has_join(&dep.right)?;
+        let ordered = has_domain && ordered::has_ordered(&dep.right)?;
+        let shared = sharing::has_shared_input(&dep.right)?;
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
-            && dep.usage.guarded_by_case();
+            && dep.usage.guard == Some(Guard::Case);
         // A finite scan makes a binding domain possible. Simple lateral
         // filters can still use a direct join without building one.
         domain_scans |= dep.nested_capture
@@ -106,16 +106,13 @@ pub(super) fn rewrite(
             || shared
             || guarded_exists
             || has_domain
-                && matches!(dep.consumer, Consumer::Mark(_))
-                && computed_mark_values_overlap_correlation(
-                    &dep.right.plan,
-                    dep.demand.payload.clone(),
-                );
+                && matches!(&dep.consumer, Consumer::Mark(mark)
+                    if computed_mark_values_overlap_correlation(&dep.right, mark));
         shared_dependency |= shared;
         ordered_dependency |= ordered;
         if join
             && matches!(dep.consumer, Consumer::Apply(_))
-            && sharing::volatile_join_operand(&dep.right.plan)?
+            && sharing::volatile_join_operand(&dep.right)?
         {
             join_applies.insert(id);
         }
@@ -132,11 +129,11 @@ pub(super) fn rewrite(
             Consumer::Single { at_most_one } => {
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
-                        || has_domain && dep.usage.guards.is_empty())
+                        || has_domain && dep.usage.guard.is_none())
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
-                    || has_domain && dep.usage.guards.is_empty()
+                    || has_domain && dep.usage.guard.is_none()
             }
             Consumer::Apply(kind) => {
                 matches!(kind, JoinType::Inner | JoinType::Left)
@@ -398,9 +395,11 @@ pub(super) fn unalias(mut expr: &Expr) -> &Expr {
 // input slot, keep the computation and correlation in their original order.
 fn computed_mark_values_overlap_correlation(
     mut plan: &LogicalPlan,
-    payload: std::ops::Range<usize>,
+    mark: &consumer::Mark,
 ) -> bool {
-    let mut slots = payload.map(|slot| (slot, false)).collect::<BTreeSet<_>>();
+    let mut slots = (0..mark.left.len())
+        .map(|slot| (slot, false))
+        .collect::<BTreeSet<_>>();
     while !slots.is_empty() {
         match plan {
             LogicalPlan::Projection(projection) => {
@@ -687,7 +686,7 @@ fn finite(
                             Consumer::Mark(mark) => {
                                 (computed_mark_values_overlap_correlation(
                                     &subquery.subquery,
-                                    0..mark.left.len(),
+                                    &mark,
                                 ) || has_aggregate(&subquery.subquery)?
                                     || joins::has_join(&subquery.subquery)?
                                     || ordered::has_ordered(&subquery.subquery)?)
@@ -933,7 +932,7 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
         return Ok(None);
     }
 
-    let mut inner = dependency.right.plan.as_ref();
+    let mut inner = dependency.right.as_ref();
     while let LogicalPlan::Projection(projection) = inner {
         for expr in &projection.expr {
             if !total(expr, projection.input.schema(), false)? {
@@ -1059,7 +1058,7 @@ impl<'a> Frontier<'a> {
                 .entry(dependency.owner.operator)
                 .or_default()
                 .push(id);
-            for access in dependency.accesses.values().flatten() {
+            for access in &dependency.accesses {
                 accesses
                     .entry(access.binding)
                     .or_default()

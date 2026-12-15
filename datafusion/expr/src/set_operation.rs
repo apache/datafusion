@@ -18,6 +18,7 @@ use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 use crate::expr::{Cast, WindowFunction};
 use crate::logical_plan::{Extension, UserDefinedLogicalNodeCore};
 use crate::row_number::RowNumber;
+use crate::utils::at_most_one;
 use crate::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, Projection,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -130,9 +131,7 @@ impl SetOperation {
         session_time_zone: Option<&str>,
     ) -> Result<Option<LogicalPlan>> {
         let slots = (0..self.left.schema().fields().len()).collect::<Vec<_>>();
-        if self.left.max_rows().is_none_or(|rows| rows > 1)
-            && !known_unique_rows(&self.left, &slots)
-        {
+        if !at_most_one(&self.left) && !known_unique_rows(&self.left, &slots) {
             return Ok(None);
         }
         self.lower_as_membership(session_time_zone)

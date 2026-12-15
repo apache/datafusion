@@ -257,6 +257,49 @@ async fn raw_lateral_rollup_rebuilds_grouping_id() -> Result<()> {
 }
 
 #[tokio::test]
+async fn lateral_reordered_grouping_sets() -> Result<()> {
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::Aggregate;
+
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT o.k, s.mask FROM (VALUES (1), (2)) o(k)
+             CROSS JOIN LATERAL (
+                SELECT GROUPING(a,h) AS mask
+                FROM (VALUES (CAST(NULL AS BIGINT),2,3,4,5,6,7,8)) i(a,b,c,d,e,f,g,h)
+                WHERE i.b = o.k
+                GROUP BY GROUPING SETS ((a,b,c,d,e,f,g,h), (a,b), (b,a))
+             ) s",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let wire = to_substrait_plan(&plan, &ctx.state())?;
+    let decoded = from_substrait_plan(&ctx.state(), &wire).await?;
+    assert!(
+        decoded.exists(|node| Ok(matches!(node, LogicalPlan::Aggregate(agg)
+        if agg.schema.field(8).name() == Aggregate::INTERNAL_GROUPING_ID
+            && agg.schema.field(8).data_type() == &DataType::UInt16)))?
+    );
+    let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+------+",
+            "| k | mask |",
+            "+---+------+",
+            "| 2 | 0    |",
+            "| 2 | 1    |",
+            "| 2 | 1    |",
+            "+---+------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn resolved_function_is_not_a_named_table() -> Result<()> {
     use datafusion::catalog::{
         MemTable, TableFunctionArgs, TableFunctionImpl, TableProvider,

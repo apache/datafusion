@@ -734,8 +734,9 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
-Writing `SELECT (SELECT random()) AS a, (SELECT random()) AS b` creates two
-independent subqueries. A logical plan can instead use the same scalar
+With top-down decorrelation enabled,
+`SELECT (SELECT random()) AS a, (SELECT random()) AS b` draws two
+independent samples. A logical plan can instead use the same scalar
 occurrence twice. The unparser rejects that plan because copying the SQL
 would draw a second sample. It also rejects a per-row scalar with no outer
 reference when SQL could share one result across rows.

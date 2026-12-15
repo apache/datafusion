@@ -1108,7 +1108,12 @@ pub struct AggregateFunctionParams {
     pub null_treatment: Option<NullTreatment>,
 }
 
-/// Binder observations retained alongside the upstream SQL plan.
+/// Lexical ownership of outer references and aggregate calls in a SQL query.
+///
+/// The reference field identifies a particular capture even when an intervening
+/// scope has the same column name. With top-down decorrelation enabled, SQL
+/// gives each effectful scalar call its own identity on the subquery alias
+/// via [`Subquery::with_scalar_occurrence`].
 ///
 /// # Public Only for Internal Use:
 ///
@@ -1119,50 +1124,15 @@ pub struct AggregateFunctionParams {
 pub struct SqlBindingAnnotations {
     /// The unique field instance allocated when the SQL identifier resolved.
     pub references: Vec<SqlOuterReference>,
-    /// Ordinary aggregate ownership, observed before collecting SQL slots.
+    /// The enclosing queries that own aggregate calls.
     pub aggregates: Vec<SqlAggregateBinding>,
-    /// Aggregate and window slots in syntax order before legacy deduplication.
-    pub slots: Vec<SqlExpressionSlot>,
-    /// Each original SQL consumer points to the bound slots it uses.
-    pub uses: Vec<SqlExpressionUse>,
 }
 
 impl SqlBindingAnnotations {
-    /// Returns true if no SQL binding observations were made.
+    /// Returns true if no outer references or aggregate owners were recorded.
     pub fn is_empty(&self) -> bool {
-        self.references.is_empty() && self.aggregates.is_empty() && self.slots.is_empty()
+        self.references.is_empty() && self.aggregates.is_empty()
     }
-}
-
-/// One SQL clause that consumes expression slots.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlExpressionClause {
-    Select,
-    Having,
-    Qualify,
-    OrderBy,
-    DistinctOn,
-}
-
-/// The original expression for one SQL clause position and its resolved slots.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct SqlExpressionUse {
-    pub clause: SqlExpressionClause,
-    pub position: usize,
-    pub expression: Expr,
-    pub slots: Vec<usize>,
 }
 
 /// A SQL outer reference and its ordinal in the supplying lexical frame.
@@ -1195,33 +1165,6 @@ pub struct SqlAggregateBinding {
     /// The exact field used by the capture when SQL planning moves the
     /// aggregate to its owning query.
     pub capture: Option<FieldRef>,
-}
-
-/// An SQL expression slot identified by its expression and scalar occurrences.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct SqlExpressionSlot {
-    pub expression: Expr,
-    /// The binder allocates a fresh Arc for each scalar syntax site. Resolving
-    /// an alias or ordinal clones its expression and shares the Arc.
-    pub scalars: Vec<Arc<LogicalPlan>>,
-}
-
-impl PartialEq for SqlExpressionSlot {
-    fn eq(&self, other: &Self) -> bool {
-        self.expression == other.expression
-            && self.scalars.len() == other.scalars.len()
-            && self
-                .scalars
-                .iter()
-                .zip(&other.scalars)
-                .all(|(left, right)| Arc::ptr_eq(left, right))
-    }
 }
 
 impl AggregateFunction {

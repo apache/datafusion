@@ -17,7 +17,7 @@ impl Frontier<'_> {
         id: usize,
         slots: &BTreeMap<Binding, usize>,
     ) -> Result<Option<RewrittenSubtree>> {
-        let mut right = &self.index.dependencies[id].right.plan;
+        let mut right = &self.index.dependencies[id].right;
         let mut edge = InputEdge::Dependent(id);
         // EXISTS observes only row presence. Skip projections with no captured work.
         loop {
@@ -47,13 +47,13 @@ impl Frontier<'_> {
     ) -> Result<Option<(RewrittenSubtree, ScalarValue)>> {
         let dependency = &self.index.dependencies[id];
         if !matches!(dependency.consumer, Consumer::Single { at_most_one: true })
-            || !dependency.usage.guards.is_empty()
+            || dependency.usage.guard.is_some()
         {
             return Ok(None);
         }
-        let mut plan = &dependency.right.plan;
+        let mut plan = &dependency.right;
         let mut edge = InputEdge::Dependent(id);
-        let mut slot = dependency.demand.payload.start;
+        let mut slot = 0;
         let aggregate = loop {
             let operator = self.operators[&edge];
             match plan.as_ref() {

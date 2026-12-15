@@ -5,7 +5,10 @@
 use super::*;
 use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::functions_aggregate::expr_fn::count;
-use datafusion::logical_expr::{Accumulator, LogicalPlanBuilder, Subquery, create_udaf};
+use datafusion::logical_expr::{
+    Accumulator, Aggregate, GroupingSet, LogicalPlanBuilder, Subquery, create_udaf,
+};
+use datafusion::prelude::lit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn enabled() -> SessionContext {
@@ -16,6 +19,113 @@ fn enabled() -> SessionContext {
 
 async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
+}
+
+#[tokio::test]
+async fn grouping_budget_matches_physical_ids() -> DFResult<()> {
+    let ctx = enabled();
+    for (width, expected) in [
+        (8, [0_u16, 127, 255, 511].map(ScalarValue::from).to_vec()),
+        (
+            64,
+            [0_u64, u64::MAX >> 1, u64::MAX]
+                .map(ScalarValue::from)
+                .to_vec(),
+        ),
+    ] {
+        let keys = (0..width).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let values = vec!["CAST(NULL AS BIGINT)"; width].join(",");
+        let input = ctx
+            .sql(&format!(
+                "SELECT * FROM (VALUES (1,{values})) i(k,{})",
+                keys.join(",")
+            ))
+            .await?
+            .into_unoptimized_plan();
+        let mut sets = vec![keys.iter().map(col).collect(), vec![col("c0")], vec![]];
+        if width == 8 {
+            sets.push(vec![]);
+        }
+        let grouping = LogicalExpr::GroupingSet(GroupingSet::GroupingSets(sets));
+        for k in [1_i64, 2] {
+            let outer = ctx
+                .sql(&format!("SELECT * FROM (VALUES ({k})) o(k)"))
+                .await?
+                .into_unoptimized_plan();
+            let field = Arc::clone(outer.schema().qualified_field(0).1);
+            let capture =
+                LogicalExpr::OuterReferenceColumn(field, Column::new(Some("o"), "k"));
+            // Only the empty sets emit an ID when the filter has no matches.
+            let expected = if k == 1 {
+                &expected[..]
+            } else {
+                &expected[2..]
+            };
+            for (correlated, key) in [(false, lit(k)), (true, capture.clone())] {
+                let inner = LogicalPlanBuilder::from(input.clone())
+                    .filter(col("i.k").eq(key))?
+                    .aggregate(vec![grouping.clone()], Vec::<LogicalExpr>::new())?
+                    .project(vec![col(Aggregate::INTERNAL_GROUPING_ID)])?
+                    .build()?;
+                let plan = if correlated {
+                    LogicalPlanBuilder::from(outer.clone())
+                        .cross_join(LogicalPlan::Subquery(Subquery {
+                            subquery: Arc::new(inner),
+                            outer_ref_columns: vec![capture.clone()],
+                            spans: Default::default(),
+                        }))?
+                        .project(vec![col(Aggregate::INTERNAL_GROUPING_ID)])?
+                        .build()?
+                } else {
+                    inner
+                };
+                let rows = ctx.execute_logical_plan(plan).await?.collect().await?;
+                let mut actual = vec![];
+                for batch in rows {
+                    for row in 0..batch.num_rows() {
+                        actual.push(ScalarValue::try_from_array(batch.column(0), row)?);
+                    }
+                }
+                actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                assert_eq!(
+                    actual, expected,
+                    "{width} columns, k={k}, correlated={correlated}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouping_budget_counts_reordered_sets() -> DFResult<()> {
+    let ctx = enabled();
+    for correlated in [false, true] {
+        let filter = if correlated { "WHERE i.b = o.k" } else { "" };
+        let mut sql = format!(
+            "SELECT GROUPING(a,h) AS g, COUNT(*) AS n
+             FROM (VALUES (CAST(NULL AS BIGINT),2,3,4,5,6,7,8)) i(a,b,c,d,e,f,g,h)
+             {filter} GROUP BY GROUPING SETS ((a,b,c,d,e,f,g,h), (a,b), (b,a))"
+        );
+        if correlated {
+            sql =
+                format!("SELECT s.* FROM (VALUES (2)) o(k) CROSS JOIN LATERAL ({sql}) s");
+        }
+        let rows = run(&ctx, &sql).await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+",
+                "| g | n |",
+                "+---+---+",
+                "| 0 | 1 |",
+                "| 1 | 1 |",
+                "| 1 | 1 |",
+                "+---+---+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -92,69 +92,49 @@ fn grouping_bits(expr: &Expr) -> Option<u64> {
 }
 
 struct Grouping {
-    columns: Vec<bool>,
+    omitted: Vec<bool>,
     id: Option<ScalarValue>,
 }
 
 fn groupings(aggregate: &Aggregate, columns: &[&Expr]) -> Result<Vec<Grouping>> {
     let [Expr::GroupingSet(grouping_set)] = aggregate.group_expr.as_slice() else {
         return Ok(vec![Grouping {
-            columns: vec![true; columns.len()],
+            omitted: vec![false; columns.len()],
             id: None,
         }]);
     };
     let n = columns.len();
+    // Check before expanding a CUBE into exponentially many masks.
     if n > 64 {
         return not_impl_err!(
             "Grouping sets with more than 64 columns are not supported"
         );
     }
     let sets: Vec<Vec<bool>> = match grouping_set {
-        GroupingSet::GroupingSets(sets) => sets
-            .iter()
-            .map(|set| columns.iter().map(|&column| set.contains(column)).collect())
-            .collect(),
+        GroupingSet::GroupingSets(sets) => {
+            Aggregate::grouping_set_masks(columns, sets).collect()
+        }
         GroupingSet::Rollup(_) => (0..=n)
-            .map(|length| (0..n).map(|slot| slot < length).collect())
+            .map(|length| (0..n).map(|slot| slot >= length).collect())
             .collect(),
         GroupingSet::Cube(_) => {
             use itertools::Itertools;
             (0..=n)
                 .flat_map(|excluded| (0..n).combinations(excluded))
-                .map(|excluded| (0..n).map(|slot| !excluded.contains(&slot)).collect())
+                .map(|excluded| (0..n).map(|slot| excluded.contains(&slot)).collect())
                 .collect()
         }
     };
-    let mut counts = BTreeMap::new();
-    let sets: Vec<_> = sets
-        .into_iter()
-        .map(|presence| {
-            let count = counts.entry(presence.clone()).or_insert(0_usize);
-            let ordinal = *count;
-            *count += 1;
-            (presence, ordinal)
-        })
-        .collect();
-    let max_ordinal = counts.into_values().max().unwrap_or(1) - 1;
-    let total_bits = n + usize::BITS as usize - max_ordinal.leading_zeros() as usize;
-    if total_bits > 64 {
-        return not_impl_err!(
-            "Grouping sets with {n} columns and a maximum duplicate ordinal of \
-             {max_ordinal} require {total_bits} bits, which exceeds 64"
+    let (required_type, ids) = Aggregate::grouping_ids(n, &sets)?;
+    let id_type = aggregate.schema.field(n).data_type();
+    if id_type.primitive_width() < required_type.primitive_width() {
+        return internal_err!(
+            "Grouping IDs require {required_type} but the aggregate schema specifies {id_type}"
         );
     }
-    let id_type = aggregate.schema.field(n).data_type();
     sets.into_iter()
-        .map(|(columns, ordinal)| {
-            let mask = columns
-                .iter()
-                .fold(0_u64, |mask, present| (mask << 1) | u64::from(!present));
-            let id = mask
-                | if ordinal == 0 {
-                    0
-                } else {
-                    (ordinal as u64) << n
-                };
+        .zip(ids)
+        .map(|(omitted, id)| {
             let id = match id_type {
                 DataType::UInt8 => ScalarValue::from(id as u8),
                 DataType::UInt16 => ScalarValue::from(id as u16),
@@ -163,7 +143,7 @@ fn groupings(aggregate: &Aggregate, columns: &[&Expr]) -> Result<Vec<Grouping>> 
                 _ => return internal_err!("unexpected grouping ID type {id_type}"),
             };
             Ok(Grouping {
-                columns,
+                omitted,
                 id: Some(id),
             })
         })
@@ -232,8 +212,8 @@ impl Frontier<'_> {
         for grouping in groupings {
             let mut groups = visible
                 .iter()
-                .zip(&grouping.columns)
-                .filter(|(_, present)| **present)
+                .zip(&grouping.omitted)
+                .filter(|(_, omitted)| !**omitted)
                 .map(|(expr, _)| expr.clone())
                 .collect::<Vec<_>>();
             let group_count = groups.len();
@@ -256,11 +236,11 @@ impl Frontier<'_> {
             }
             let mut present_slots = 0..group_count;
             let mut output = grouping
-                .columns
+                .omitted
                 .iter()
                 .enumerate()
-                .map(|(slot, present)| {
-                    if *present {
+                .map(|(slot, omitted)| {
+                    if !*omitted {
                         let slot =
                             present_slots.next().expect("one slot per present key");
                         Ok(column_at(result.plan.schema(), slot))
@@ -405,4 +385,36 @@ fn combine(
             },
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_expr::{LogicalPlanBuilder, col};
+
+    #[test]
+    fn grouping_budget_rejects_a_stale_schema() -> Result<()> {
+        let input = LogicalPlanBuilder::empty(true)
+            .project((0..8).map(|i| lit(i).alias(format!("c{i}"))))?
+            .build()?;
+        let keys = (0..8).map(|i| col(format!("c{i}"))).collect::<Vec<_>>();
+        let sets = |sets| vec![Expr::GroupingSet(GroupingSet::GroupingSets(sets))];
+        let original = Aggregate::try_new(
+            Arc::new(input),
+            sets(vec![keys.clone(), vec![]]),
+            vec![],
+        )?;
+        let repeated = Aggregate::try_new_with_schema(
+            original.input,
+            sets(vec![keys, vec![], vec![]]),
+            vec![],
+            original.schema,
+        )?;
+        let columns = grouping_set_to_exprlist(&repeated.group_expr)?;
+        let result = groupings(&repeated, &columns);
+        assert!(
+            matches!(result, Err(DataFusionError::Internal(message)) if message.contains("UInt16"))
+        );
+        Ok(())
+    }
 }

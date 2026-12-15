@@ -31,10 +31,7 @@ use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::Unnest as UnnestExpr;
-use datafusion_expr::expr::{
-    PlannedReplaceSelectItem, SqlBindingAnnotations, SqlExpressionClause,
-    SqlExpressionSlot, SqlExpressionUse, WildcardOptions,
-};
+use datafusion_expr::expr::{PlannedReplaceSelectItem, WildcardOptions};
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
 };
@@ -397,41 +394,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             })
             .transpose()?
             .flatten();
-
-        // The outer expressions we will search through for aggregates.
-        for (clause, exprs) in [
-            (SqlExpressionClause::Select, select_exprs.as_slice()),
-            (SqlExpressionClause::Having, having_expr_opt.as_slice()),
-            (SqlExpressionClause::Qualify, qualify_expr_opt.as_slice()),
-            (
-                SqlExpressionClause::DistinctOn,
-                on_exprs_pre_aggr.as_slice(),
-            ),
-        ] {
-            for (position, expr) in exprs.iter().enumerate() {
-                collect_sql_slots(
-                    expr,
-                    clause,
-                    position,
-                    &mut planner_context.sql_bindings,
-                )?;
-            }
-        }
-        for (position, sort) in order_by_rex.iter().enumerate() {
-            let mut expression = &sort.expr;
-            if let Expr::Column(column) = expression
-                && column.relation.is_none()
-                && let Some(alias) = alias_map.get(&column.name)
-            {
-                expression = alias;
-            }
-            collect_sql_slots(
-                expression,
-                SqlExpressionClause::OrderBy,
-                position,
-                &mut planner_context.sql_bindings,
-            )?;
-        }
 
         // First, find aggregates in SELECT, HAVING, and QUALIFY
         let select_having_qualify_aggrs = find_aggregate_exprs(
@@ -1742,56 +1704,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             window_frame: spec.window_frame.clone(),
         })
     }
-}
-
-fn collect_sql_slots(
-    expression: &Expr,
-    clause: SqlExpressionClause,
-    position: usize,
-    bindings: &mut Arc<SqlBindingAnnotations>,
-) -> Result<()> {
-    if !expression.contains_scalar_subquery() {
-        return Ok(());
-    }
-    let mut slots = vec![];
-    expression.apply(|node| {
-        if matches!(node, Expr::AggregateFunction(_) | Expr::WindowFunction(_)) {
-            let mut scalars = vec![];
-            node.apply(|child| {
-                if let Expr::ScalarSubquery(subquery) = child {
-                    scalars.push(Arc::clone(&subquery.subquery));
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            if !scalars.is_empty() {
-                let slot = SqlExpressionSlot {
-                    expression: node.clone(),
-                    scalars,
-                };
-                let bindings = Arc::make_mut(bindings);
-                let index = bindings
-                    .slots
-                    .iter()
-                    .position(|entry| entry == &slot)
-                    .unwrap_or_else(|| {
-                        let index = bindings.slots.len();
-                        bindings.slots.push(slot);
-                        index
-                    });
-                slots.push(index);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if !slots.is_empty() {
-        Arc::make_mut(bindings).uses.push(SqlExpressionUse {
-            clause,
-            position,
-            expression: expression.clone(),
-            slots,
-        });
-    }
-    Ok(())
 }
 
 /// Resolves named window references in the expressions of a single `SELECT`.
