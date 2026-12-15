@@ -115,7 +115,6 @@ fn try_evaluate_constant_list(
         }
     }
 
-    // On zero rows, a CASE condition can vacuously match every row and return THEN.
     let batch = RecordBatch::try_new_with_options(
         Arc::new(Schema::empty()),
         vec![],
