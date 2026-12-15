@@ -1625,18 +1625,15 @@ impl BoundedWindowAggStream {
                     partition_window_agg_states.get_mut(partition_key)
                 {
                     let out_col = &state.out_col;
-                    let n_to_keep = out_col.len() - n_emitted;
                     // Kept results are extended by `concat` too.
-                    state.out_col = match self.view_watermarks.out_col_mut(
-                        expr_index,
-                        partition_key,
-                        n_to_keep,
-                    ) {
-                        Some(watermark) => {
-                            prune_array_prefix(out_col, n_emitted, watermark)
-                        }
-                        None => out_col.slice(n_emitted, n_to_keep),
-                    };
+                    state.out_col =
+                        match self.view_watermarks.out_col_mut(expr_index, partition_key)
+                        {
+                            Some(watermark) => {
+                                prune_array_prefix(out_col, n_emitted, watermark)
+                            }
+                            None => out_col.slice(n_emitted, out_col.len() - n_emitted),
+                        };
                 }
             }
         }
@@ -1695,21 +1692,13 @@ impl ViewBufferWatermarks {
     }
 
     /// The watermark of the results of window expression `expr_index` for
-    /// `partition`, or `None` when they are not a view array or none are kept
-    /// (`WindowAggState::update` replaces an empty `out_col`).
+    /// `partition`, or `None` when they are not a view array.
     fn out_col_mut(
         &mut self,
         expr_index: usize,
         partition: &PartitionKey,
-        n_to_keep: usize,
     ) -> Option<&mut usize> {
         let map = self.out_cols[expr_index].as_mut()?;
-        if n_to_keep == 0 {
-            if !map.is_empty() {
-                map.remove(partition);
-            }
-            return None;
-        }
         Some(map.entry_ref(partition).or_insert(0))
     }
 
@@ -3591,15 +3580,15 @@ mod tests {
         Ok(())
     }
 
-    /// Partitions of 3 rows in batches of 10: most partitions start and end
+    /// Partitions of 7 rows in batches of 10: some partitions start and end
     /// inside a batch and are evaluated directly, the first and last of each
-    /// batch continue across batches and are buffered. `last_value(s)` over
+    /// batch may continue across batches and are buffered. `last_value(s)` over
     /// `ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING` waits for the next row, so
     /// string results and rows stay buffered at the batch boundaries.
     #[tokio::test]
     async fn direct_partitions_and_buffered_view_columns() -> Result<()> {
         use arrow::array::{ArrayRef, StringViewArray, UInt64Array};
-        const ROWS_PER_PARTITION: u64 = 3;
+        const ROWS_PER_PARTITION: u64 = 7;
         const ROWS_PER_BATCH: u64 = 10;
         const BATCHES: u64 = 30;
         let schema = Arc::new(Schema::new(vec![
@@ -3622,7 +3611,7 @@ mod tests {
         let frames = [
             WindowFrame::new_bounds(
                 WindowFrameUnits::Rows,
-                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
                 WindowFrameBound::CurrentRow,
             ),
             WindowFrame::new_bounds(
@@ -3678,6 +3667,7 @@ mod tests {
             None,
         )?;
         let (mut output, mut max) = (vec![], [0; 3]);
+        let (mut n_partition_watermarks, mut n_out_col_watermarks) = (0, 0);
         while let Some(batch) = stream.next().await {
             output.push(batch?);
             let kept = [
@@ -3692,28 +3682,36 @@ mod tests {
             ];
             max = std::array::from_fn(|i| max[i].max(kept[i]));
             // Watermarks are kept only for partitions that are still buffered.
-            let watermarks = &stream.view_watermarks.partitions;
+            let watermarks = &stream.view_watermarks;
             assert!(
                 watermarks
+                    .partitions
                     .keys()
-                    .all(|key| stream.partition_buffers.contains_key(key)),
-                "{} watermarks, {} buffered partitions",
-                watermarks.len(),
-                stream.partition_buffers.len()
+                    .all(|key| stream.partition_buffers.contains_key(key))
             );
-            assert!(watermarks.len() <= 2, "{} watermarks", watermarks.len());
+            assert!(watermarks.partitions.len() <= 2);
+            for (map, states) in watermarks.out_cols.iter().zip(&stream.window_agg_states)
+            {
+                let map = map.as_ref().unwrap();
+                assert!(map.keys().all(|key| states.contains_key(key)));
+                n_out_col_watermarks = n_out_col_watermarks.max(map.len());
+            }
+            n_partition_watermarks =
+                n_partition_watermarks.max(watermarks.partitions.len());
         }
         assert!(max.iter().all(|&n| n <= 4), "{max:?} buffers");
+        // Both kinds of watermark were made, so the checks above ran on some.
+        assert!(n_partition_watermarks > 0 && n_out_col_watermarks > 0);
 
         let output = concat_batches(&exec.schema, &output)?;
         assert_eq!(output.num_rows() as u64, BATCHES * ROWS_PER_BATCH);
         let pk = output.column(0).as_primitive::<UInt64Type>();
         let ts = output.column(1).as_primitive::<UInt64Type>();
-        let running = output.column(3).as_string_view();
+        let current = output.column(3).as_string_view();
         let next = output.column(4).as_string_view();
         for i in 0..output.num_rows() {
             let t = ts.value(i);
-            assert_eq!(running.value(i), view_value(t));
+            assert_eq!(current.value(i), view_value(t));
             let last_in_partition =
                 i + 1 == output.num_rows() || pk.value(i + 1) != pk.value(i);
             let expected = if last_in_partition { t } else { t + 1 };

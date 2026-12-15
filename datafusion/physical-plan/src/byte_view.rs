@@ -15,17 +15,19 @@ use datafusion_common::HashMap;
 
 /// The data buffers the views of an array reference, each once, in order of
 /// first reference, and the new index of every referenced entry. Entries are
-/// the same buffer when they have the same pointer and length.
-pub(crate) struct ReferencedBuffers {
+/// the same buffer when they have the same pointer and length. It holds the
+/// array it scanned, so the remap can only be applied to that array.
+pub(crate) struct ReferencedBuffers<'a, T: ByteViewType> {
+    array: &'a GenericByteViewArray<T>,
     remap: Vec<u32>,
     kept: Vec<Buffer>,
 }
 
-impl ReferencedBuffers {
+impl<'a, T: ByteViewType> ReferencedBuffers<'a, T> {
     const UNREFERENCED: u32 = u32::MAX;
 
     /// Scans the views of `array`; reads no values.
-    pub(crate) fn of<T: ByteViewType>(array: &GenericByteViewArray<T>) -> Self {
+    pub(crate) fn of(array: &'a GenericByteViewArray<T>) -> Self {
         let buffers = array.data_buffers();
         let mut remap = vec![Self::UNREFERENCED; buffers.len()];
         let mut kept: Vec<Buffer> = Vec::new();
@@ -45,7 +47,7 @@ impl ReferencedBuffers {
                     });
             }
         }
-        Self { remap, kept }
+        Self { array, remap, kept }
     }
 
     /// The referenced buffers.
@@ -53,24 +55,18 @@ impl ReferencedBuffers {
         &self.kept
     }
 
-    /// Whether `array`, the array scanned, already references every entry it
-    /// lists and lists no buffer twice, so [`Self::apply`] would change nothing.
-    pub(crate) fn is_unchanged<T: ByteViewType>(
-        &self,
-        array: &GenericByteViewArray<T>,
-    ) -> bool {
-        self.kept.len() == array.data_buffers().len()
+    /// Whether the array scanned already references every entry it lists and
+    /// lists no buffer twice, so [`Self::apply`] would drop no entry.
+    pub(crate) fn is_unchanged(&self) -> bool {
+        self.kept.len() == self.remap.len()
     }
 
-    /// `array`, the array scanned, listing only the kept buffers. No bytes are
+    /// The array scanned, listing only the kept buffers. No bytes are
     /// copied: the kept entries are the original `Buffer`s and only the views
     /// are rewritten. Null views may point at a dropped entry, so they are
     /// zeroed.
-    pub(crate) fn apply<T: ByteViewType>(
-        self,
-        array: &GenericByteViewArray<T>,
-    ) -> GenericByteViewArray<T> {
-        debug_assert_eq!(self.remap.len(), array.data_buffers().len());
+    pub(crate) fn apply(self) -> GenericByteViewArray<T> {
+        let Self { array, remap, kept } = self;
         let views: Vec<u128> = array
             .views()
             .iter()
@@ -85,14 +81,14 @@ impl ReferencedBuffers {
                 }
                 let view = ByteView::from(*raw);
                 ByteView {
-                    buffer_index: self.remap[view.buffer_index as usize],
+                    buffer_index: remap[view.buffer_index as usize],
                     ..view
                 }
                 .as_u128()
             })
             .collect();
         let views = ScalarBuffer::from(views);
-        let buffers: Arc<[Buffer]> = self.kept.into();
+        let buffers: Arc<[Buffer]> = kept.into();
 
         #[cfg(debug_assertions)]
         T::validate(&views, &buffers).expect("remapped views stay valid");
@@ -124,5 +120,5 @@ pub(crate) fn referenced_buffers<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
 ) -> Option<GenericByteViewArray<T>> {
     let referenced = ReferencedBuffers::of(array);
-    (!referenced.is_unchanged(array)).then(|| referenced.apply(array))
+    (!referenced.is_unchanged()).then(|| referenced.apply())
 }

@@ -986,10 +986,10 @@ fn compact_view_array<T: ByteViewType>(
     {
         return Some(array.gc());
     }
-    if referenced.is_unchanged(array) {
+    if referenced.is_unchanged() {
         return None;
     }
-    Some(referenced.apply(array))
+    Some(referenced.apply())
 }
 
 /// Returns, for each entry of `buffers`, its index in a list without repeated

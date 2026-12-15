@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatchOptions, new_empty_array};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatchOptions};
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{HashMap, Result};
@@ -45,8 +45,8 @@ pub(super) fn view_column_indices(schema: &SchemaRef) -> Vec<usize> {
 /// since the previous attempt (a frame referencing `W` buffers is rescanned
 /// only after `W` new entries) and grown by one entry per
 /// `ROWS_PER_NEW_ENTRY` kept rows (the scan is charged to the entries added).
-/// A list that stops growing is not re-examined, even if its rows no longer
-/// reference its buffers.
+/// A list that stops growing is re-examined only when pruning lowers the
+/// row term enough, so it can keep buffers its rows no longer reference.
 fn should_compact(n_rows: usize, n_buffers: usize, watermark: usize) -> bool {
     n_buffers >= (2 * watermark).max(watermark + n_rows / ROWS_PER_NEW_ENTRY + 1)
 }
@@ -66,18 +66,14 @@ pub(super) fn prune_batch_prefix(
     debug_assert_eq!(view_columns.len(), watermarks.len());
     let n_keep = batch.num_rows() - n_prune;
     let kept = batch.slice(n_prune, n_keep);
+    // A zero-row slice still lists every buffer, so it is always due.
     if n_keep == 0 {
         watermarks.fill(0);
     }
     let due: Vec<usize> = (0..view_columns.len())
         .filter(|&i| {
             let n_buffers = view_buffer_count(batch.column(view_columns[i]));
-            // A zero-row slice still lists every buffer.
-            if n_keep == 0 {
-                n_buffers > 0
-            } else {
-                should_compact(n_keep, n_buffers, watermarks[i])
-            }
+            should_compact(n_keep, n_buffers, watermarks[i])
         })
         .collect();
     if due.is_empty() {
@@ -93,12 +89,8 @@ pub(super) fn prune_batch_prefix(
         let compacted = rewritten
             .entry(Arc::as_ptr(batch.column(column)).cast::<()>())
             .or_insert_with(|| {
-                if n_keep == 0 {
-                    new_empty_array(columns[column].data_type())
-                } else {
-                    compact_view_column(&columns[column])
-                        .unwrap_or_else(|| Arc::clone(&columns[column]))
-                }
+                compact_view_column(&columns[column])
+                    .unwrap_or_else(|| Arc::clone(&columns[column]))
             });
         watermarks[i] = view_buffer_count(compacted);
         columns[column] = Arc::clone(compacted);
@@ -119,16 +111,10 @@ pub(super) fn prune_array_prefix(
 ) -> ArrayRef {
     let n_keep = array.len() - n_prune;
     let kept = array.slice(n_prune, n_keep);
-    let n_buffers = view_buffer_count(&kept);
     if n_keep == 0 {
         *watermark = 0;
-        return if n_buffers > 0 {
-            new_empty_array(array.data_type())
-        } else {
-            kept
-        };
     }
-    if !should_compact(n_keep, n_buffers, *watermark) {
+    if !should_compact(n_keep, view_buffer_count(&kept), *watermark) {
         return kept;
     }
     let pruned = compact_view_column(&kept).unwrap_or(kept);
@@ -281,8 +267,8 @@ mod tests {
             let pruned = prune_batch_prefix(&numbers, n_prune, &[], &mut [])?;
             assert_eq!(pruned, numbers.slice(n_prune, 3 - n_prune));
         }
-        // Four buffers, none referenced by the kept row, but the list has
-        // not doubled since an attempt that left three.
+        // Four buffers, only one referenced by the kept row, but the list
+        // has not doubled since an attempt that left three.
         let b = batch_of(vec![one_buffer_per_row(0..4)]);
         let mut watermarks = [3];
         let pruned = prune_batch_prefix(&b, 3, &[0], &mut watermarks)?;
@@ -331,6 +317,33 @@ mod tests {
         }
         let expected: Vec<_> = (100..200).map(|i| Some(long(i))).collect();
         assert_eq!(strings(&kept, 0), expected);
+        Ok(())
+    }
+
+    /// `prune_array_prefix` amortizes its attempts like `prune_batch_prefix`
+    /// and empties a fully pruned array.
+    #[test]
+    fn array_attempts_are_amortized() -> Result<()> {
+        let mut watermark = 0;
+        let mut kept = prune_array_prefix(&one_buffer_per_row(0..100), 0, &mut watermark);
+        assert_eq!(watermark, 100);
+        for i in 100..200 {
+            let extended =
+                concat(&[kept.as_ref(), one_buffer_per_row(i..i + 1).as_ref()])?;
+            kept = prune_array_prefix(&extended, 1, &mut watermark);
+            // Untouched until the 100th addition doubles the list.
+            let expected = if i < 199 { i + 1 } else { 100 };
+            assert_eq!(view_buffer_count(&kept), expected, "after row {i}");
+        }
+        let s = kept.as_string_view();
+        let expected: Vec<_> = (100..200).map(long).collect();
+        assert_eq!(s.iter().map(Option::unwrap).collect::<Vec<_>>(), expected);
+
+        let emptied = prune_array_prefix(&kept, 100, &mut watermark);
+        assert_eq!(
+            (emptied.len(), view_buffer_count(&emptied), watermark),
+            (0, 0, 0)
+        );
         Ok(())
     }
 }
