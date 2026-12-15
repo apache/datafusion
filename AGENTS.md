@@ -23,20 +23,27 @@ Violations may result in PR closure or contributor restrictions.
 
 ## Filing Issues
 
-When filing an issue under human supervision, find and link to the specific Epic
-that tracks the work. Linking to the Epic helps determine how your issue fits
-into the broader DataFusion project, other related issues, and potential
-reviewers. and your agent If you cannot identify a relevant Epic, ask the
-supervising contributor before filing.
+Issues should only be filed under specific human supervision. 
+
+Before filing a new issue, search the DataFusion issue tracker for an existing
+issue that covers the same bug or feature request rather than opening a duplicate.
+
+When filing a new issue, use the instructions in [Planning Epics] documentation
+to find and link specific Epic that tracks the work. Linking Epic helps
+determine how your issue fits into the broader DataFusion project, find similar
+issues, and understand how likely your feature is to be reviewed. If you cannot
+identify a relevant Epic, ask the supervising human before filing.
 
 For a feature request, put the Epic link on the first line under **Is your
-feature request related to a problem or challenge?**, before describing the
-problem. Use one `- Part of` bullet per relevant Epic, followed by its bare
-issue URL so GitHub renders the reference. For example:
+feature request related to a problem or challenge?**. 
+Use one `- Part of` bullet per relevant Epic, followed by its bare
+issue URL so GitHub GUI renders the reference. For example:
 
 ```markdown
 - Part of https://github.com/apache/datafusion/issues/25804
 ```
+
+[Planning Epics]: https://datafusion.apache.org/contributor-guide/roadmap.html#planning-epics
 
 ## Developer Documentation
 
