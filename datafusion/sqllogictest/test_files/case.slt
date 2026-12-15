@@ -1105,5 +1105,32 @@ physical_plan
 01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE lower(s@0) WHEN a THEN x WHEN b THEN y WHEN c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 
+
+## When function is volitale, it can't be pulled up
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN random()::STRING = 'a' THEN 'x' WHEN random()::STRING = 'b' THEN 'y' WHEN random()::STRING = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN CAST(random() AS Utf8View) = Utf8View("a") THEN Utf8("x") WHEN CAST(random() AS Utf8View) = Utf8View("b") THEN Utf8("y") WHEN CAST(random() AS Utf8View) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN CAST(random() AS Utf8View) = a THEN x WHEN CAST(random() AS Utf8View) = b THEN y WHEN CAST(random() AS Utf8View) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+## When the branches are different are different, they can't be optimized
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN upper(s) = 'B' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8View("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8View("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN lower(s@0) = a THEN x WHEN upper(s@0) = B THEN y WHEN lower(s@0) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
 statement ok
 DROP TABLE case_eq;
