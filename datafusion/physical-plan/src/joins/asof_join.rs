@@ -1165,13 +1165,11 @@ impl AsOfJoinStream {
             self.input_match_comparator = None;
         }
         if matches!(self.input_memory, InputMemory::Streamed { .. }) {
-            let candidate_batch = self.candidate.as_ref().map(|c| Arc::as_ptr(&c.batch));
-            if self
-                .pending_right
-                .sources
-                .iter()
-                .any(|batch| Some(Arc::as_ptr(batch)) != candidate_batch)
-            {
+            if self.pending_right.sources.iter().any(|batch| {
+                self.candidate
+                    .as_ref()
+                    .is_none_or(|candidate| !Arc::ptr_eq(batch, &candidate.batch))
+            }) {
                 return self.flush().map(Some);
             }
             if had_batch {
@@ -1362,6 +1360,11 @@ impl AsOfJoinStream {
         loop {
             if self.pending_left.len() >= self.batch_size {
                 return Poll::Ready(Some(self.flush()));
+            }
+            // Replacing a candidate can release a right batch. Return its
+            // reservation before the left input needs memory for its next batch.
+            if self.left.batch.is_some() && !self.left.has_row() {
+                self.update_reservation()?;
             }
             if !ready!(
                 self.left
@@ -2683,6 +2686,27 @@ mod tests {
             combined_peak > batch_size,
             "expected combined key validity bitmap to be counted: {combined_peak} <= {batch_size}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_releases_replaced_candidate_before_polling_left() -> Result<()> {
+        let (left, right) = sparse_inputs(100)?;
+        // The first left row skips past batch 0 and replaces its candidate in batch 1.
+        let expected = get_record_batch_memory_size(&right[1]);
+        let left = pending_exec(vec![left.slice(1, 1), left.slice(2, 1)])?;
+        let right = TestMemoryExec::try_new_exec(
+            std::slice::from_ref(&right),
+            right[0].schema(),
+            None,
+        )?;
+        let exec = sparse_join(left, right)?;
+        let ctx = Arc::new(TaskContext::default());
+        let mut output = exec.execute(0, Arc::clone(&ctx))?;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(output.poll_next_unpin(&mut cx).is_pending());
+        assert!(output.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(ctx.memory_pool().reserved(), expected);
         Ok(())
     }
 }
