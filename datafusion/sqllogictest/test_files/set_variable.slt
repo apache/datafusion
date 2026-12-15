@@ -516,6 +516,27 @@ caused by
 Invalid or Unsupported Configuration: Invalid duration format: milliseconds. Valid values are pretty or iso8601
 
 
+# asof_join_mode is validated at SET time
+statement ok
+SET datafusion.optimizer.asof_join_mode = 'Partitioned'
+
+query TT
+SHOW datafusion.optimizer.asof_join_mode
+----
+datafusion.optimizer.asof_join_mode partitioned
+
+statement error
+SET datafusion.optimizer.asof_join_mode = hash
+----
+DataFusion error: Error setting config datafusion.optimizer.asof_join_mode
+caused by
+Invalid or Unsupported Configuration: Invalid ASOF join mode: hash. Valid values are auto, broadcast or partitioned
+
+
+statement ok
+RESET datafusion.optimizer.asof_join_mode
+
+
 # null display string
 statement ok
 SET datafusion.format.null = 'NuLL'

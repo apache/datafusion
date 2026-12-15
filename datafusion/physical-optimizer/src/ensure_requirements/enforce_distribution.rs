@@ -27,7 +27,7 @@ use crate::utils::{
 };
 
 use arrow::compute::SortOptions;
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{AsOfJoinMode, ConfigOptions};
 use datafusion_common::error::Result;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::Transformed;
@@ -47,7 +47,7 @@ use datafusion_physical_plan::execution_plan::{
     EmissionType, replace_children_if_necessary,
 };
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, PartitionMode, SortMergeJoinExec,
+    AsOfJoinExec, CrossJoinExec, HashJoinExec, PartitionMode, SortMergeJoinExec,
 };
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -1158,8 +1158,8 @@ struct ChildPolicyConfig {
     /// `optimizer.preserve_file_partitions`; `0` disables it.
     preserve_file_partitions: usize,
     enable_round_robin: bool,
-    /// Partitioned hash joins and sort-merge joins match partition `N` of
-    /// each side, so they need exact hash satisfaction.
+    /// Partitioned hash joins, sort-merge joins and partitioned ASOF joins
+    /// match partition `N` of each side, so they need exact hash satisfaction.
     is_partitioned_join: bool,
 }
 
@@ -1805,7 +1805,10 @@ pub fn ensure_distribution_with_stats(
     let is_partitioned_join = plan
         .downcast_ref::<HashJoinExec>()
         .is_some_and(|join| join.mode == PartitionMode::Partitioned)
-        || plan.is::<SortMergeJoinExec>();
+        || plan.is::<SortMergeJoinExec>()
+        || plan
+            .downcast_ref::<AsOfJoinExec>()
+            .is_some_and(|join| join.mode() == AsOfJoinMode::Partitioned);
 
     let policy_config = ChildPolicyConfig {
         target_partitions,
