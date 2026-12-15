@@ -67,10 +67,16 @@ impl RegularJoinLeftData {
     /// Report actual probe EOF; a fetch cutoff must not call this.
     pub(super) fn finish_probe(&self) -> Option<BooleanBuffer> {
         let mut unmatched = self.unmatched.as_ref()?.lock();
-        // Counting and snapshotting under the same lock ensures the last probe
+        // Counting and taking the bitmap under the same lock ensures the last probe
         // sees every sibling's matches and is the only one to emit unmatched rows.
         unmatched.remaining_probes -= 1;
-        (unmatched.remaining_probes == 0).then(|| unmatched.visited.finish_cloned())
+        (unmatched.remaining_probes == 0).then(|| unmatched.visited.finish())
+    }
+
+    /// The bit capacity of the shared visited bitmap, for tests.
+    #[cfg(test)]
+    pub(super) fn visited_capacity(&self) -> Option<usize> {
+        Some(self.unmatched.as_ref()?.lock().visited.capacity())
     }
 }
 
