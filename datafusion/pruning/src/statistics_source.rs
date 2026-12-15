@@ -2,13 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray};
-use datafusion_common::pruning::PruningStatistics;
-use datafusion_common::{Column, ScalarValue};
+use datafusion_common::Column;
 use datafusion_physical_expr::expressions as phys_expr;
 use datafusion_physical_plan::PhysicalExpr;
 
@@ -21,7 +18,7 @@ use datafusion_physical_plan::PhysicalExpr;
 /// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) calls
 /// [`Self::resolve`] while it builds a
 /// [`PruningPredicate`](crate::PruningPredicate). The predicate stores each
-/// key, and passes it back to the [`PruningStatisticsSource`] when it
+/// key, and passes it back to the [`PruningStatistics`](crate::PruningStatistics) when it
 /// prunes. So the source does not inspect expressions.
 ///
 /// | Resolver           | Key        | Expressions with statistics |
@@ -62,7 +59,7 @@ impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
 /// The default [`StatisticsResolver`]: every column has statistics, and no
 /// other expression has.
 ///
-/// The key is the [`Column`] that [`PruningStatistics`] takes. It holds
+/// The key is the [`Column`] that [`PruningStatistics`](crate::PruningStatistics) takes. It holds
 /// the name of the column, and no relation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnResolver;
@@ -76,94 +73,17 @@ impl StatisticsResolver for ColumnResolver {
     }
 }
 
-/// Statistics for a set of containers (such as files, row groups or pages),
-/// read by key.
-///
-/// A key names the statistics of one expression of a predicate. A
-/// [`StatisticsResolver`] creates the keys. See the
-/// [crate documentation](crate) for an overview.
-///
-/// This is the key based form of [`PruningStatistics`]. Every type that
-/// implements [`PruningStatistics`] also implements this trait for the
-/// [`Column`] key, which is the default. Implement this trait for another
-/// key to provide statistics for expressions other than columns. One type
-/// can implement both.
-///
-/// The project plans to make this trait the only one, and to deprecate
-/// [`PruningStatistics`] after a long notice period. The methods for the
-/// [`Column`] key have the signatures of the [`PruningStatistics`]
-/// methods, so a new statistics source can implement this trait directly.
-pub trait PruningStatisticsSource<K = Column> {
-    /// Returns the minimum values of `key`, if known.
-    ///
-    /// The requirements on the values are those of
-    /// [`PruningStatistics::min_values`].
-    fn min_values(&self, key: &K) -> Option<ArrayRef>;
-
-    /// Returns the maximum values of `key`, if known.
-    ///
-    /// The requirements on the values are those of
-    /// [`PruningStatistics::max_values`].
-    fn max_values(&self, key: &K) -> Option<ArrayRef>;
-
-    /// Returns the number of containers that these statistics describe.
-    ///
-    /// Every returned array must have this length.
-    fn num_containers(&self) -> usize;
-
-    /// Returns the number of rows for which `key` is null, as a
-    /// [`UInt64Array`](arrow::array::UInt64Array), if known.
-    fn null_counts(&self, key: &K) -> Option<ArrayRef>;
-
-    /// Returns the number of rows in each container, as a
-    /// [`UInt64Array`](arrow::array::UInt64Array), if known.
-    fn row_counts(&self) -> Option<ArrayRef>;
-
-    /// Returns what is known about whether the values of `key` are in
-    /// `values`.
-    ///
-    /// The meaning of the result is that of [`PruningStatistics::contained`].
-    fn contained(&self, key: &K, values: &HashSet<ScalarValue>) -> Option<BooleanArray>;
-}
-
-impl<S: PruningStatistics + ?Sized> PruningStatisticsSource<Column> for S {
-    fn min_values(&self, column: &Column) -> Option<ArrayRef> {
-        PruningStatistics::min_values(self, column)
-    }
-
-    fn max_values(&self, column: &Column) -> Option<ArrayRef> {
-        PruningStatistics::max_values(self, column)
-    }
-
-    fn num_containers(&self) -> usize {
-        PruningStatistics::num_containers(self)
-    }
-
-    fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
-        PruningStatistics::null_counts(self, column)
-    }
-
-    fn row_counts(&self) -> Option<ArrayRef> {
-        PruningStatistics::row_counts(self)
-    }
-
-    fn contained(
-        &self,
-        column: &Column,
-        values: &HashSet<ScalarValue>,
-    ) -> Option<BooleanArray> {
-        PruningStatistics::contained(self, column, values)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Guarantee;
     use crate::{PruningPredicate, PruningPredicateBuilder};
-    use arrow::array::{Int32Array, UInt64Array};
+    use arrow::array::{ArrayRef, BooleanArray, Int32Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
+    use datafusion_common::pruning::PruningStatistics;
     use datafusion_expr_common::operator::Operator;
+    use std::collections::HashSet;
 
     /// Column `a` has the bounds `[1, 5]` and `[10, 20]`, and `contained`
     /// rules out the second container for every column.
@@ -236,7 +156,7 @@ mod tests {
     /// | 1         | 10  | 20  | 5     | 5    | unknown      |
     struct SumStats;
 
-    impl PruningStatisticsSource<Sum> for SumStats {
+    impl PruningStatistics<Sum> for SumStats {
         fn min_values(&self, _sum: &Sum) -> Option<ArrayRef> {
             Some(Arc::new(Int32Array::from(vec![1, 10])))
         }
@@ -443,27 +363,53 @@ mod tests {
         }
     }
 
+    /// Reads every statistic of column `a` through the method syntax that
+    /// code written for the trait without a key parameter uses.
+    fn read_column_a<S: PruningStatistics + ?Sized>(stats: &S) {
+        let a = Column::from_name("a");
+        let values = HashSet::from([ScalarValue::from(1)]);
+        let min = stats.min_values(&a).unwrap();
+        assert_eq!(min.as_ref(), &Int32Array::from(vec![1, 10]));
+        let max = stats.max_values(&a).unwrap();
+        assert_eq!(max.as_ref(), &Int32Array::from(vec![5, 20]));
+        let nulls = stats.null_counts(&a).unwrap();
+        assert_eq!(nulls.as_ref(), &UInt64Array::from(vec![3, 4]));
+        let rows = stats.row_counts().unwrap();
+        assert_eq!(rows.as_ref(), &UInt64Array::from(vec![100, 200]));
+        assert_eq!(
+            stats.contained(&a, &values),
+            Some(BooleanArray::from(vec![None, Some(false)]))
+        );
+        assert_eq!(stats.num_containers(), 2);
+    }
+
     #[test]
-    fn blanket_impl_forwards_columns() {
-        let stats: &dyn PruningStatistics = &ColumnStats;
+    fn column_key_is_the_default() {
         // The key holds the name of the column only
         let a = ColumnResolver.resolve(&col("a", 7)).unwrap();
         assert_eq!(a, Column::from_name("a"));
-        let values = HashSet::from([ScalarValue::from(1)]);
 
-        let min = PruningStatisticsSource::min_values(stats, &a).unwrap();
+        read_column_a(&ColumnStats);
+        let boxed: Box<dyn PruningStatistics> = Box::new(ColumnStats);
+        read_column_a(boxed.as_ref());
+        let shared: Arc<dyn PruningStatistics + Send + Sync> = Arc::new(ColumnStats);
+        read_column_a(shared.as_ref());
+    }
+
+    #[test]
+    fn source_with_two_keys_needs_the_key_for_keyless_methods() {
+        // `SumStats` implements the trait for two keys. A method that takes
+        // a key infers the impl from it. `row_counts` and `num_containers`
+        // take no key, so the caller must name the impl.
+        let min = SumStats.min_values(&Sum).unwrap();
         assert_eq!(min.as_ref(), &Int32Array::from(vec![1, 10]));
-        let max = PruningStatisticsSource::max_values(stats, &a).unwrap();
-        assert_eq!(max.as_ref(), &Int32Array::from(vec![5, 20]));
-        let nulls = PruningStatisticsSource::null_counts(stats, &a).unwrap();
-        assert_eq!(nulls.as_ref(), &UInt64Array::from(vec![3, 4]));
-        let rows = PruningStatisticsSource::row_counts(stats).unwrap();
-        assert_eq!(rows.as_ref(), &UInt64Array::from(vec![100, 200]));
+        let min = SumStats.min_values(&Column::from_name("a")).unwrap();
+        assert_eq!(min.as_ref(), &Int32Array::from(vec![1, 10]));
+        assert_eq!(PruningStatistics::<Sum>::num_containers(&SumStats), 2);
         assert_eq!(
-            PruningStatisticsSource::contained(stats, &a, &values),
-            Some(BooleanArray::from(vec![None, Some(false)]))
+            <SumStats as PruningStatistics>::num_containers(&SumStats),
+            2
         );
-        assert_eq!(PruningStatisticsSource::num_containers(stats), 2);
     }
 
     #[test]

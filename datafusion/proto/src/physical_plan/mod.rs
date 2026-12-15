@@ -1906,7 +1906,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = vec![];
         let mut encoder_position = None;
 
         // find the encoder
@@ -1916,16 +1916,32 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
         let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
+            let Some(last_error) = errors.pop() else {
+                return DataFusionError::NotImplemented(
                     "Empty list of composed codecs".to_owned(),
-                )
-            })
+                );
+            };
+            if errors.is_empty() {
+                return last_error;
+            }
+
+            let failures = errors
+                .iter()
+                .enumerate()
+                .map(|(position, err)| {
+                    format!("codec {position}: {}", err.strip_backtrace())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            last_error.context(format!(
+                "None of the {} composed codecs could encode the input\n{failures}",
+                errors.len() + 1
+            ))
         })?;
 
         // encode with encoder position

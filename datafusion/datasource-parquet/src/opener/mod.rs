@@ -24,7 +24,6 @@ use crate::push_decoder::{
     RowFilterContext, RowGroupPruner, RowGroupReverser,
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
-use crate::statistics_expr::ParquetStatisticsResolver;
 use crate::{
     Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
     ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
@@ -63,9 +62,7 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
 };
-use datafusion_pruning::{
-    FilePruner, PruningPredicate, PruningPredicateBuilder, StatisticsResolver,
-};
+use datafusion_pruning::FilePruner;
 
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::config::EncryptionFactoryOptions;
@@ -82,7 +79,6 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
-use parquet::schema::types::SchemaDescriptor;
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -1231,25 +1227,37 @@ impl MetadataLoadedParquetOpen {
         }
 
         // Build predicates for this specific file
-        let parquet_schema = reader_metadata.metadata().file_metadata().schema_descr();
-        let pruning_predicate = build_pruning_predicates(
-            prepared.predicate.as_ref(),
-            &physical_file_schema,
-            ParquetStatisticsResolver::new(&physical_file_schema, parquet_schema),
-            &prepared.predicate_creation_errors,
-            prepared.max_in_list_size,
-        );
+        let parquet_schema = &reader_metadata
+            .metadata()
+            .file_metadata()
+            .schema_descr_ptr();
+        let pruning_predicate = prepared.predicate.as_ref().and_then(|predicate| {
+            match ParquetPruningPredicate::try_new(
+                Arc::clone(predicate),
+                &physical_file_schema,
+                parquet_schema,
+                prepared.max_in_list_size,
+            ) {
+                Ok(pp) => pp.map(Arc::new),
+                Err(e) => {
+                    debug!("Could not create pruning predicate for: {e}");
+                    prepared.predicate_creation_errors.add(1);
+                    None
+                }
+            }
+        });
 
         // Only build page pruning predicate if page index is enabled
         let page_pruning_predicate = if prepared.enable_page_index {
             prepared.predicate.as_ref().and_then(|predicate| {
-                let p = build_page_pruning_predicate(
+                let p = PagePruningAccessPlanFilterBuilder::new(
                     predicate,
                     &physical_file_schema,
                     parquet_schema,
-                    prepared.max_in_list_size,
-                );
-                (p.filter_number() > 0).then_some(p)
+                )
+                .with_max_in_list_size(prepared.max_in_list_size)
+                .build();
+                (p.filter_number() > 0).then(|| Arc::new(p))
             })
         } else {
             None
@@ -1327,8 +1335,7 @@ impl FiltersPreparedParquetOpen {
         // If there is a predicate that can be evaluated against the metadata
         if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
             if prepared.enable_row_group_stats_pruning {
-                row_groups.prune_by_leaf_statistics(
-                    &prepared.physical_file_schema,
+                row_groups.prune_by_statistics_with_metadata(
                     &file_metadata,
                     predicate,
                     &prepared.file_metrics,
@@ -1533,7 +1540,7 @@ impl RowGroupsPrunedParquetOpen {
             // Keys that read the same leaf share its Bloom filter.
             let parquet_schema = builder.parquet_schema();
             let mut bloom_filter_leaves = vec![];
-            for guarantee in predicate.literal_guarantees() {
+            for guarantee in predicate.predicate().literal_guarantees() {
                 let leaf = guarantee.key.leaf();
                 if !bloom_filter_leaves.contains(&leaf) {
                     bloom_filter_leaves.push(leaf);
@@ -1654,7 +1661,6 @@ impl RowGroupsPrunedParquetOpen {
             let page_pruning_result = page_pruning_predicate
                 .prune_plan_with_page_index_and_metrics(
                     access_plan,
-                    &prepared.physical_file_schema,
                     reader_metadata.parquet_schema(),
                     file_metadata.as_ref(),
                     &prepared.file_metrics,
@@ -2095,44 +2101,6 @@ fn create_initial_plan(
     }
 }
 
-/// Build a page pruning predicate from an optional predicate expression.
-/// If the predicate is None or the predicate cannot be converted to a page pruning
-/// predicate, return None.
-pub(crate) fn build_page_pruning_predicate(
-    predicate: &Arc<dyn PhysicalExpr>,
-    file_schema: &SchemaRef,
-    parquet_schema: &SchemaDescriptor,
-    max_in_list_size: usize,
-) -> Arc<PagePruningAccessPlanFilter> {
-    Arc::new(
-        PagePruningAccessPlanFilterBuilder::new(predicate, file_schema, parquet_schema)
-            .with_max_in_list_size(max_in_list_size)
-            .build(),
-    )
-}
-
-/// Builds the pruning predicate of the files with `file_schema`.
-///
-/// | `resolver`                    | The predicate                                         |
-/// |-------------------------------|-------------------------------------------------------|
-/// | [`ParquetStatisticsResolver`] | Prunes the file that the resolver was created for     |
-/// | `ArrowStatisticsResolver`     | Shows which statistics a scan reads. It prunes nothing |
-pub(crate) fn build_pruning_predicates<R: StatisticsResolver>(
-    predicate: Option<&Arc<dyn PhysicalExpr>>,
-    file_schema: &SchemaRef,
-    resolver: R,
-    predicate_creation_errors: &Count,
-    max_in_list_size: usize,
-) -> Option<Arc<PruningPredicate<R::Key>>> {
-    let predicate = predicate.as_ref()?;
-    PruningPredicateBuilder::new()
-        .with_file_schema(Arc::clone(file_schema))
-        .with_resolver(resolver)
-        .with_error_counter(predicate_creation_errors)
-        .with_max_in_list_size(max_in_list_size)
-        .build(Arc::clone(predicate))
-}
-
 /// Returns a `ArrowReaderMetadata` with the page index loaded, loading
 /// it from the underlying `AsyncFileReader` if necessary.
 async fn load_page_index<T: AsyncFileReader>(
@@ -2443,11 +2411,13 @@ mod test {
         );
         let page_pruning_predicate = predicate.map(|expr| {
             let predicate = logical2physical(&expr, &arrow_schema);
-            build_page_pruning_predicate(
-                &predicate,
-                &arrow_schema,
-                metadata.file_metadata().schema_descr(),
-                MAX_IN_LIST_SIZE,
+            Arc::new(
+                PagePruningAccessPlanFilterBuilder::new(
+                    &predicate,
+                    &arrow_schema,
+                    &metadata.file_metadata().schema_descr_ptr(),
+                )
+                .build(),
             )
         });
 

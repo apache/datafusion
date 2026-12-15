@@ -244,7 +244,7 @@ impl ExprSimplifier {
     /// See the [type coercion module](datafusion_expr::type_coercion)
     /// documentation for more details on type coercion
     pub fn coerce(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        let mut expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
+        let expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
             self.info
                 .config_options()
                 .execution
@@ -252,7 +252,7 @@ impl ExprSimplifier {
                 .as_ref()
                 .map(|tz| tz.as_str()),
         );
-        expr.rewrite(&mut expr_rewrite).data()
+        expr_rewrite.coerce_expr(expr)
     }
 
     /// Input guarantees about the values of columns.
@@ -4387,18 +4387,15 @@ mod tests {
         // CASE WHEN c2 THEN true ELSE c2
         // -->
         // c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(
                     Box::new(col("c2_non_null").not_eq(lit(false))),
                     Box::new(lit("ok").eq(lit("ok"))),
                 )],
                 Some(Box::new(col("c2_non_null").eq(lit(true)))),
-            )))),
+            ))),
             col("c2_non_null")
         );
 
@@ -4412,11 +4409,11 @@ mod tests {
             Some(Box::new(col("c2"))),
         ));
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c2").is_null()), Box::new(lit(true)),)],
                 Some(Box::new(col("c2"))),
-            )))),
+            ))),
             expected
         );
 
@@ -4424,18 +4421,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND FALSE) OR (NOT(c1 OR c2) AND TRUE)
         // --> c1 OR (NOT(c1) AND NOT(c2))
         // --> c1 OR NOT(c2)
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4443,18 +4437,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND TRUE) OR (NOT(c1 OR c2) AND FALSE)
         // --> c1 OR (NOT(c1) AND c2)
         // --> c1 OR c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4471,7 +4462,7 @@ mod tests {
                 Some(Box::new(lit(false))),
             )),
         ] {
-            assert_eq!(simplify(simplify(expr.clone())), expr);
+            assert_eq!(simplify(expr.clone()), expr);
         }
     }
 
