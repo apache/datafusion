@@ -1462,6 +1462,113 @@ impl OptimizerRule for PushDownFilter {
 ///  Filter(foo=5)
 ///   ...
 /// ```
+/// Maximum number of additional [`Expr`] AST nodes introduced by duplicating
+/// projected expressions when pushing a filter past a projection (matching
+/// Apache Calcite's default bloat limit).
+const MAX_PROJECTION_INLINING_BLOAT: usize = 100;
+
+/// Counts the number of [`Expr`] AST nodes in `expr`.
+fn expr_node_count(expr: &Expr) -> usize {
+    let mut count = 0;
+    expr.apply(|_| {
+        count += 1;
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    count
+}
+
+/// Partitions `predicates` into those that can be inlined without exceeding
+/// [`MAX_PROJECTION_INLINING_BLOAT`] and those that stay above the projection
+/// (appended to `keep_predicates`).
+///
+/// For each projected column `c` with AST size `s_c`, referencing `c` `k` times
+/// introduces `(k - 1) * (s_c - 1)` extra AST nodes beyond a single evaluation:
+/// plain columns and literals (`s_c == 1`) and single references (`k == 1`)
+/// contribute zero bloat.
+fn filter_bloated_predicates(
+    predicates: Vec<Expr>,
+    pushable_map: &HashMap<Column, &Expr>,
+    keep_predicates: &mut Vec<Expr>,
+) -> Vec<Expr> {
+    if predicates.is_empty() {
+        return predicates;
+    }
+
+    let mut expr_sizes: HashMap<&Column, usize> = HashMap::new();
+    let mut size_of = |col: &Column| -> usize {
+        if let Some(&size) = expr_sizes.get(col) {
+            return size;
+        }
+        let Some((key, expr)) = pushable_map.get_key_value(col) else {
+            return 1;
+        };
+        let size = expr_node_count(expr);
+        expr_sizes.insert(key, size);
+        size
+    };
+
+    // Pass 1: count references per conjunct and reject any single conjunct
+    // whose inlining bloat exceeds the limit.
+    let mut remaining: Vec<(Expr, HashMap<&Column, usize>)> =
+        Vec::with_capacity(predicates.len());
+    let mut total_ref_counts: HashMap<&Column, usize> = HashMap::new();
+
+    for expr in predicates {
+        let mut ref_counts: HashMap<&Column, usize> = HashMap::new();
+        expr.apply(|e| {
+            if let Expr::Column(c) = e
+                && let Some((key, _)) = pushable_map.get_key_value(c)
+            {
+                *ref_counts.entry(key).or_insert(0) += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+
+        let conjunct_bloat: usize =
+            ref_counts.iter().fold(0usize, |acc, (&col, &cnt)| {
+                let extra_nodes = size_of(col).saturating_sub(1);
+                acc.saturating_add(cnt.saturating_sub(1).saturating_mul(extra_nodes))
+            });
+
+        if conjunct_bloat > MAX_PROJECTION_INLINING_BLOAT {
+            keep_predicates.push(expr);
+        } else {
+            for (&col, &cnt) in &ref_counts {
+                *total_ref_counts.entry(col).or_insert(0) += cnt;
+            }
+            remaining.push((expr, ref_counts));
+        }
+    }
+
+    // Pass 2: check combined bloat across the remaining conjuncts so many
+    // separate AND conjuncts referencing the same projected expression cannot
+    // bypass the limit or oscillate across optimizer passes.
+    let total_bloat: usize = total_ref_counts.iter().fold(0usize, |acc, (&col, &cnt)| {
+        let extra_nodes = size_of(col).saturating_sub(1);
+        acc.saturating_add(cnt.saturating_sub(1).saturating_mul(extra_nodes))
+    });
+
+    if total_bloat <= MAX_PROJECTION_INLINING_BLOAT {
+        return remaining.into_iter().map(|(expr, _)| expr).collect();
+    }
+
+    let mut push_predicates = Vec::with_capacity(remaining.len());
+    for (expr, ref_counts) in remaining {
+        let references_duplicated_expr = ref_counts.keys().any(|&col| {
+            total_ref_counts.get(col).copied().unwrap_or(0) > 1 && size_of(col) > 1
+        });
+        if references_duplicated_expr {
+            keep_predicates.push(expr);
+        } else {
+            push_predicates.push(expr);
+        }
+    }
+
+    push_predicates
+}
+
 fn rewrite_projection(
     predicates: Vec<Expr>,
     mut projection: Projection,
@@ -1512,15 +1619,21 @@ fn rewrite_projection(
                 || value.placement() == ExpressionPlacement::MoveTowardsLeafNodes
         });
 
-    let mut push_predicates = vec![];
+    let mut candidate_predicates = Vec::with_capacity(predicates.len());
     let mut keep_predicates = vec![];
     for expr in predicates {
         if contains_column(&expr, &non_pushable_map) {
             keep_predicates.push(expr);
         } else {
-            push_predicates.push(expr);
+            candidate_predicates.push(expr);
         }
     }
+
+    let push_predicates = filter_bloated_predicates(
+        candidate_predicates,
+        &pushable_map,
+        &mut keep_predicates,
+    );
 
     let projection = if let Some(expr) = conjunction(push_predicates) {
         // re-write all filters based on this projection
@@ -5490,5 +5603,206 @@ mod tests {
             TableScan: test
         "
         )
+    }
+
+    fn balanced_or(mut exprs: Vec<Expr>) -> Expr {
+        while exprs.len() > 1 {
+            let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+            let mut iter = exprs.into_iter();
+            while let Some(lhs) = iter.next() {
+                if let Some(rhs) = iter.next() {
+                    next.push(or(lhs, rhs));
+                } else {
+                    next.push(lhs);
+                }
+            }
+            exprs = next;
+        }
+        exprs.pop().unwrap()
+    }
+
+    fn optimize_push_down_filter(plan: LogicalPlan) -> Result<LogicalPlan> {
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        optimizer.optimize(plan, &OptimizerContext::new(), |_, _| {})
+    }
+
+    #[test]
+    fn filter_not_pushed_past_projection_when_bloat_exceeds_limit() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        // u = a + 1 (3 nodes), v = b + 1 (3 nodes).
+        // 30 OR branches referencing both u and v => bloat = 29 * 2 + 29 * 2 = 116 > 100.
+        let predicate = balanced_or(
+            (0..30u32)
+                .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+                .collect(),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                (col("a") + lit(1u32)).alias("u"),
+                (col("b") + lit(1u32)).alias("v"),
+            ])?
+            .filter(predicate)?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan)?;
+        assert!(
+            matches!(
+                &optimized,
+                LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::Projection(_))
+            ),
+            "expected bloated OR filter to stay above projection, got:\n{optimized}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_pushed_past_projection_when_bloat_within_limit() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let predicate = (0..2u32)
+            .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                (col("a") + lit(1u32)).alias("u"),
+                (col("b") + lit(1u32)).alias("v"),
+            ])?
+            .filter(predicate)?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a + UInt32(1) AS u, test.b + UInt32(1) AS v
+          TableScan: test, full_filters=[test.a + UInt32(1) = UInt32(0) AND test.b + UInt32(1) = UInt32(0) OR test.a + UInt32(1) = UInt32(1) AND test.b + UInt32(1) = UInt32(1)]
+        "
+        )
+    }
+
+    #[test]
+    fn filter_mixed_bloated_and_pushable_conjuncts() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let bloated_or = balanced_or(
+            (0..30u32)
+                .map(|i| col("u").eq(lit(i)).and(col("v").eq(lit(i))))
+                .collect(),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                (col("a") + lit(1u32)).alias("u"),
+                (col("b") + lit(1u32)).alias("v"),
+                col("c"),
+            ])?
+            .filter(bloated_or.and(col("c").eq(lit(5u32))))?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan)?;
+        let LogicalPlan::Filter(outer_filter) = &optimized else {
+            panic!("expected outer Filter for bloated OR, got:\n{optimized}");
+        };
+        let LogicalPlan::Projection(proj) = outer_filter.input.as_ref() else {
+            panic!("expected Projection under outer Filter, got:\n{optimized}");
+        };
+        let LogicalPlan::TableScan(scan) = proj.input.as_ref() else {
+            panic!(
+                "expected pushed c = 5 in TableScan under Projection, got:\n{optimized}"
+            );
+        };
+        assert_eq!(scan.filters, vec![col("test.c").eq(lit(5u32))]);
+        Ok(())
+    }
+
+    #[test]
+    fn filter_plain_columns_and_literals_never_cause_bloat() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        // 60 OR branches referencing both u and k (120 total column references):
+        // if u/k were non-trivial expressions, bloat would exceed the limit, but
+        // plain columns and literals have size 1 and contribute 0 bloat.
+        let predicate = balanced_or(
+            (0..60u32)
+                .map(|i| col("u").eq(lit(i)).and(col("k").eq(lit(1u32))))
+                .collect(),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![col("a").alias("u"), lit(1u32).alias("k")])?
+            .filter(predicate)?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan)?;
+        assert!(
+            matches!(optimized, LogicalPlan::Projection(_)),
+            "expected filter on plain column/literal to push past projection, got:\n{optimized}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_single_reference_large_expr_pushed_but_duplicated_kept() -> Result<()> {
+        // Build an expression with > MAX_PROJECTION_INLINING_BLOAT AST nodes:
+        // a + 1 + 1 + ... (60 additions => 121 nodes).
+        let large_expr = (0..60u32).fold(col("a"), |acc, _| acc + lit(1u32));
+        assert!(expr_node_count(&large_expr) > MAX_PROJECTION_INLINING_BLOAT);
+
+        // Single reference: bloat is 0, so the filter is pushed down.
+        let single_ref_plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large_expr.clone().alias("u")])?
+            .filter(col("u").gt(lit(0u32)))?
+            .build()?;
+        let single_opt = optimize_push_down_filter(single_ref_plan)?;
+        assert!(
+            matches!(single_opt, LogicalPlan::Projection(_)),
+            "expected single-reference filter to push past projection, got:\n{single_opt}"
+        );
+
+        // Two references: bloat = (2 - 1) * (121 - 1) = 120 > 100, so filter stays above.
+        let dup_ref_plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large_expr.alias("u")])?
+            .filter(col("u").gt(lit(0u32)).or(col("u").lt(lit(10u32))))?
+            .build()?;
+        let dup_opt = optimize_push_down_filter(dup_ref_plan)?;
+        assert!(
+            matches!(
+                &dup_opt,
+                LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::Projection(_))
+            ),
+            "expected duplicated large-expr filter to stay above projection, got:\n{dup_opt}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_many_and_conjuncts_bloat_reaches_fixed_point() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        // 60 separate AND conjuncts on u = a + 1 (3 nodes): combined bloat = 59 * 2 = 118 > 100.
+        let u_conjuncts = (0..60u32)
+            .map(|i| col("u").not_eq(lit(i)))
+            .reduce(and)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![(col("a") + lit(1u32)).alias("u"), col("c")])?
+            .filter(u_conjuncts.and(col("c").eq(lit(5u32))))?
+            .build()?;
+
+        let optimized = optimize_push_down_filter(plan.clone())?;
+        let LogicalPlan::Filter(outer_filter) = &optimized else {
+            panic!(
+                "expected bloated AND conjuncts to stay above projection, got:\n{optimized}"
+            );
+        };
+        let LogicalPlan::Projection(proj) = outer_filter.input.as_ref() else {
+            panic!("expected Projection under outer Filter, got:\n{optimized}");
+        };
+        let LogicalPlan::TableScan(scan) = proj.input.as_ref() else {
+            panic!("expected c = 5 pushed into TableScan, got:\n{optimized}");
+        };
+        assert_eq!(scan.filters, vec![col("test.c").eq(lit(5u32))]);
+
+        // Verify the full optimizer converges to a fixed point without oscillating.
+        let passes = rules_that_changed_plan_per_pass(plan)?;
+        assert!(
+            passes.last().is_some_and(|p| p.is_empty()),
+            "expected optimizer to reach a fixed point, passes: {passes:?}"
+        );
+        Ok(())
     }
 }

@@ -1087,3 +1087,67 @@ drop table case_key_pushdown;
 
 statement ok
 reset datafusion.execution.parquet.pushdown_filters;
+
+# Regression test for https://github.com/apache/datafusion/issues/27631
+# PushDownFilter must not copy projected expressions into every OR branch when
+# doing so exceeds the projection inlining bloat limit.
+
+statement ok
+CREATE TABLE bloat_t(s VARCHAR) AS VALUES ('a'), ('b'), ('c');
+
+statement ok
+set datafusion.sql_parser.dialect = databricks;
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT u, v FROM (
+  SELECT array_transform(make_array(s), x -> upper(x))[1] AS u,
+         array_transform(make_array(s), x -> lower(x))[1] AS v
+  FROM bloat_t
+)
+WHERE (u = 'A' AND v = 'a')
+   OR (u = 'B' AND v = 'x')
+   OR (u = 'C' AND v = 'y')
+   OR (u = 'D' AND v = 'd')
+   OR (u = 'E' AND v = 'e')
+   OR (u = 'F' AND v = 'f')
+   OR (u = 'G' AND v = 'g')
+   OR (u = 'H' AND v = 'h')
+   OR (u = 'I' AND v = 'i')
+   OR (u = 'J' AND v = 'j');
+----
+logical_plan
+01)Filter: u = Utf8View("A") AND v = Utf8View("a") OR u = Utf8View("B") AND v = Utf8View("x") OR u = Utf8View("C") AND v = Utf8View("y") OR u = Utf8View("D") AND v = Utf8View("d") OR u = Utf8View("E") AND v = Utf8View("e") OR u = Utf8View("F") AND v = Utf8View("f") OR u = Utf8View("G") AND v = Utf8View("g") OR u = Utf8View("H") AND v = Utf8View("h") OR u = Utf8View("I") AND v = Utf8View("i") OR u = Utf8View("J") AND v = Utf8View("j")
+02)--Projection: array_element(array_transform(__common_expr_1, (x) -> upper(x)), Int64(1)) AS u, array_element(array_transform(__common_expr_1, (x) -> lower(x)), Int64(1)) AS v
+03)----Projection: make_array(bloat_t.s) AS __common_expr_1
+04)------TableScan: bloat_t projection=[s]
+
+query TT
+SELECT u, v FROM (
+  SELECT array_transform(make_array(s), x -> upper(x))[1] AS u,
+         array_transform(make_array(s), x -> lower(x))[1] AS v
+  FROM bloat_t
+)
+WHERE (u = 'A' AND v = 'a')
+   OR (u = 'B' AND v = 'x')
+   OR (u = 'C' AND v = 'y')
+   OR (u = 'D' AND v = 'd')
+   OR (u = 'E' AND v = 'e')
+   OR (u = 'F' AND v = 'f')
+   OR (u = 'G' AND v = 'g')
+   OR (u = 'H' AND v = 'h')
+   OR (u = 'I' AND v = 'i')
+   OR (u = 'J' AND v = 'j');
+----
+A a
+
+statement ok
+set datafusion.explain.logical_plan_only = false;
+
+statement ok
+reset datafusion.sql_parser.dialect;
+
+statement ok
+drop table bloat_t;
