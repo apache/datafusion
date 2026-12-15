@@ -173,7 +173,7 @@ SELECT evaluations();
 20
 
 # https://github.com/apache/datafusion/issues/27683
-# A redundant comparison must not change how often the volatile call runs.
+# A redundant comparison must not make the volatile call run more often.
 
 query I
 SELECT a FROM t WHERE a > 9 AND counted_volatile(a) > 0;

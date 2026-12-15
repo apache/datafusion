@@ -160,8 +160,9 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         return Ok(predicates);
     }
 
-    // Group predicates by their column reference. A column's simplified predicates
-    // take the place of its first one, so no predicate moves ahead of one before it.
+    // A column's simplified comparisons take the place of its first comparison. Only
+    // its later comparisons move ahead of other conjuncts, and the simplified ones are
+    // at least as strict as those they replace, so no conjunct runs on more rows.
     let mut groups: Vec<Vec<Expr>> = Vec::with_capacity(predicates.len());
     let mut column_groups: BTreeMap<Column, usize> = BTreeMap::new();
 
