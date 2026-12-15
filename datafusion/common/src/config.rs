@@ -2161,7 +2161,8 @@ config_namespace! {
         pub null: String, default = "".into()
         /// Date format for date arrays
         pub date_format: Option<String>, default = Some("%Y-%m-%d".to_string())
-        /// Format for DateTime arrays
+        /// Chrono format for Arrow Date64 output. For example, `%F` is valid
+        /// while `%z` is incompatible with timezone-naive values.
         pub datetime_format: Option<DateTimeFormat>, default = Some(DateTimeFormat("%Y-%m-%dT%H:%M:%S%.f".to_string()))
         /// Timestamp format for timestamp arrays
         pub timestamp_format: Option<String>, default = Some("%Y-%m-%dT%H:%M:%S%.f".to_string())
@@ -2175,7 +2176,11 @@ config_namespace! {
         pub types_info: bool, default = false
     }
 }
-
+/// A validated Chrono format string for Arrow Date64 output.
+///
+/// Construct a value by parsing a string. Parsing fails if the string contains
+/// invalid Chrono directives or directives incompatible with a timezone-naive
+/// datetime.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct DateTimeFormat(String);
 
@@ -2191,27 +2196,7 @@ impl FromStr for DateTimeFormat {
     type Err = DataFusionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let items = chrono::format::StrftimeItems::new(s)
-            .parse()
-            .map_err(|error| {
-                DataFusionError::Configuration(format!(
-                    "Invalid datafusion.format.datetime_format: {error}"
-                ))
-            })?;
-
-        let mut rendered = String::new();
-        let result = chrono::NaiveDate::from_ymd_opt(2001, 2, 3)
-            .expect("valid sample date")
-            .and_hms_opt(4, 5, 6)
-            .expect("valid sample time")
-            .format_with_items(items.iter())
-            .write_to(&mut rendered);
-        if result.is_err() {
-            return Err(DataFusionError::Configuration(
-                "Invalid datafusion.format.datetime_format: format is incompatible with its temporal type"
-                    .to_string(),
-            ));
-        }
+        validate_datetime_format(s)?;
         Ok(DateTimeFormat(s.to_owned()))
     }
 }
@@ -2254,6 +2239,28 @@ impl ConfigField for Option<DateTimeFormat> {
             )
         }
     }
+}
+
+fn validate_datetime_format(s: &str) -> Result<(), DataFusionError> {
+    let items = chrono::format::StrftimeItems::new(s)
+        .parse()
+        .map_err(|error| {
+            DataFusionError::Configuration(format!("Invalid format: {error}"))
+        })?;
+
+    let mut rendered = String::new();
+    let result = chrono::NaiveDate::from_ymd_opt(2001, 2, 3)
+        .expect("valid sample date")
+        .and_hms_opt(4, 5, 6)
+        .expect("valid sample time")
+        .format_with_items(items.iter())
+        .write_to(&mut rendered);
+    if result.is_err() {
+        return _config_err!(
+            "Invalid format {s:?}: contains directives incompatible with a timezone-naive datetime"
+        );
+    }
+    Ok(())
 }
 
 impl<'a> TryFrom<&'a FormatOptions> for arrow::util::display::FormatOptions<'a> {
