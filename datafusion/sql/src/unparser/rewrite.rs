@@ -228,7 +228,7 @@ fn restore_scalar_subquery(
         })
         .data()?;
     let captures = input.all_out_ref_exprs();
-    if captures.is_empty() && !demand.memoize() {
+    if captures.is_empty() && !demand.allows_memoization() {
         return not_impl_err!(
             "SQL would share a per-row scalar without a captured column"
         );

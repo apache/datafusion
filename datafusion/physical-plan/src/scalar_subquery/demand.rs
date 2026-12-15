@@ -217,7 +217,7 @@ impl DemandCache {
         link: &ScalarSubqueryLink,
         args: &[ArrayRef],
         rows: usize,
-        memoize: bool,
+        allow_memoization: bool,
         context: &Arc<TaskContext>,
     ) -> Result<ArrayRef> {
         let index = link.index.as_usize();
@@ -242,7 +242,13 @@ impl DemandCache {
                 if !arrow::compute::kernels::cmp::neq(&keys, &first_key)?.has_true() {
                     let binding = vec![ScalarValue::try_from_array(&args[0], first)?];
                     let value = self
-                        .get_bound_value(template, index, binding, memoize, context)
+                        .get_bound_value(
+                            template,
+                            index,
+                            binding,
+                            allow_memoization,
+                            context,
+                        )
                         .await?;
                     return if keys.null_count() == 0 {
                         value.to_array_of_size(rows)
@@ -281,8 +287,14 @@ impl DemandCache {
         for row in 0..rows {
             let binding = get_row_at_idx(args, row)?;
             values.push(
-                self.get_bound_value(template, index, binding, memoize, context)
-                    .await?,
+                self.get_bound_value(
+                    template,
+                    index,
+                    binding,
+                    allow_memoization,
+                    context,
+                )
+                .await?,
             );
         }
         ScalarValue::iter_to_array(values)
@@ -293,7 +305,7 @@ impl DemandCache {
         template: &Arc<dyn ExecutionPlan>,
         index: usize,
         binding: Vec<ScalarValue>,
-        memoize: bool,
+        allow_memoization: bool,
         context: &TaskContext,
     ) -> Result<ScalarValue> {
         // Reset mutates the native scalar result slots in this RHS template.
@@ -303,7 +315,7 @@ impl DemandCache {
         if lookup_rejected() && !cache.disabled {
             cache.disable();
         }
-        if memoize && let Some(value) = cache.entries.get(&binding) {
+        if allow_memoization && let Some(value) = cache.entries.get(&binding) {
             return Ok(value.clone());
         }
         let bound_context = Arc::new(
@@ -333,7 +345,7 @@ impl DemandCache {
         }
         // A bounded snapshot can be probed by an unbounded outer input. A
         // rejected lookup also disables memoization of potentially large values.
-        if memoize
+        if allow_memoization
             && !lookup_rejected()
             && let Ok(value) = &result
         {
@@ -704,7 +716,13 @@ fn evaluate<'a>(
             }
             return scope
                 .cache
-                .get_bound(link, &args, batch.num_rows(), dependent.memoize(), context)
+                .get_bound(
+                    link,
+                    &args,
+                    batch.num_rows(),
+                    dependent.allows_memoization(),
+                    context,
+                )
                 .await
                 .map(ColumnarValue::Array);
         }

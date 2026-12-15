@@ -17,24 +17,24 @@ pub(super) fn has_join(plan: &LogicalPlan) -> Result<bool> {
     })
 }
 
-pub(super) fn finite_operands(
+pub(super) fn supports_operands(
     left: &LogicalPlan,
     right: &LogicalPlan,
     allow_volatile: bool,
     dependencies: bool,
-    admission: BoundedAdmission,
+    context: RewriteContext,
 ) -> Result<bool> {
-    let admission = if allow_volatile {
-        BoundedAdmission {
+    let context = if allow_volatile {
+        RewriteContext {
             join_operand: true,
             cte_demand: false,
-            ..admission
+            ..context
         }
     } else {
-        admission.total()
+        context.total()
     };
-    Ok(finite(left, dependencies, false, admission)?
-        && finite(right, dependencies, false, admission)?)
+    Ok(can_use_frontier(left, dependencies, false, context)?
+        && can_use_frontier(right, dependencies, false, context)?)
 }
 
 pub(super) fn volatile_scalar(
@@ -56,10 +56,10 @@ pub(super) fn volatile_scalar(
     Ok(true)
 }
 
-pub(super) fn finite_join(
+pub(super) fn supports_join(
     join: &Join,
     dependencies: bool,
-    admission: BoundedAdmission,
+    context: RewriteContext,
 ) -> Result<bool> {
     if join.null_aware
         || !matches!(
@@ -73,7 +73,7 @@ pub(super) fn finite_join(
                 | JoinType::LeftAnti
                 | JoinType::RightAnti
         )
-        || !finite_join_keys(
+        || !supports_join_keys(
             &join.on,
             join.left.schema(),
             join.right.schema(),
@@ -84,7 +84,7 @@ pub(super) fn finite_join(
     }
     if let Some(filter) = &join.filter {
         let schema = join.left.schema().join(join.right.schema())?;
-        let allow_volatile = admission.fallible_operands
+        let allow_volatile = context.fallible_operands
             && !filter.exists(|expr| Ok(subquery(expr).is_some()))?
             && matches!(
                 join.join_type,
@@ -96,7 +96,7 @@ pub(super) fn finite_join(
             {
                 let safe = match consumer {
                     Consumer::Exists { .. } => true,
-                    Consumer::Mark(mark) => finite_mark(&mark, subquery, &schema)?,
+                    Consumer::Mark(mark) => supports_mark(&mark, subquery, &schema)?,
                     Consumer::Single { at_most_one: true } => {
                         subquery.subquery.schema().fields().len() == 1
                             && subquery.subquery.schema().field(0).data_type()
@@ -104,7 +104,14 @@ pub(super) fn finite_join(
                     }
                     _ => false,
                 };
-                if !safe || !finite(&subquery.subquery, true, false, admission.total())? {
+                if !safe
+                    || !can_use_frontier(
+                        &subquery.subquery,
+                        true,
+                        false,
+                        context.total(),
+                    )?
+                {
                     return Ok(false);
                 }
             } else if !(total(clause, &schema, dependencies)?
@@ -117,7 +124,7 @@ pub(super) fn finite_join(
     Ok(true)
 }
 
-pub(super) fn finite_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
+pub(super) fn supports_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
     for condition in
         std::iter::once(join.match_condition.as_ref()).chain(join.bounds.iter())
     {
@@ -127,7 +134,7 @@ pub(super) fn finite_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
             return Ok(false);
         }
     }
-    finite_join_keys(
+    supports_join_keys(
         &join.on,
         join.left.schema(),
         join.right.schema(),
@@ -135,7 +142,7 @@ pub(super) fn finite_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
     )
 }
 
-fn finite_join_keys(
+fn supports_join_keys(
     keys: &[(Expr, Expr)],
     left: &DFSchema,
     right: &DFSchema,

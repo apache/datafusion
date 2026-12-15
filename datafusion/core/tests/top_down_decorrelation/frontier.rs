@@ -35,7 +35,7 @@ use super::{
     native_sql,
 };
 
-const BOUNDED: &str = "top_down_decorrelation_exact_domain";
+const EXACT_DOMAIN: &str = "top_down_decorrelation_exact_domain";
 const EQUALITY: &str = "top_down_decorrelation_equality";
 const STREAMING: &str = "top_down_decorrelation_streaming_equality";
 
@@ -59,7 +59,7 @@ async fn analyzed(
             if rule.name() == "top_down_decorrelation" {
                 plan.apply(|node| {
                     match node {
-                        LogicalPlan::MaterializedCte(_) => route = Some(BOUNDED),
+                        LogicalPlan::MaterializedCte(_) => route = Some(EXACT_DOMAIN),
                         LogicalPlan::Join(join)
                             if join.join_type == JoinType::RightSemi =>
                         {
@@ -115,7 +115,7 @@ async fn independent_output_expressions_keep_the_grouped_rewrite() -> DFResult<(
         FROM (VALUES (BIGINT '1', 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, NULL, 'd')) o(id, k, label)
     ) AS projected ORDER BY id";
     let (_, route) = analyzed(&ctx, sql).await?;
-    assert_eq!(route, Some(BOUNDED));
+    assert_eq!(route, Some(EXACT_DOMAIN));
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_eq!(
         [
@@ -189,7 +189,7 @@ async fn sparse_scalar_bindings_keep_the_domain_filter() -> DFResult<()> {
     let sql = "SELECT o.k, (SELECT COUNT(*) FROM keys i WHERE i.k = o.k) AS n
                FROM (VALUES (1), (2)) o(k) ORDER BY o.k";
     let (plan, route) = analyzed(&ctx, sql).await?;
-    assert_eq!(route, Some(BOUNDED), "{plan}");
+    assert_eq!(route, Some(EXACT_DOMAIN), "{plan}");
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_eq!(
         [
@@ -216,7 +216,7 @@ async fn output_projection_admission_stops_at_binding_inputs_and_limits() -> DFR
          FROM (VALUES (1, 'a'), (2, 'b')) o(k, label) ORDER BY o.k LIMIT 1",
     ] {
         let (_, route) = analyzed(&ctx, sql).await?;
-        assert_ne!(route, Some(BOUNDED), "{sql}");
+        assert_ne!(route, Some(EXACT_DOMAIN), "{sql}");
     }
     Ok(())
 }
@@ -273,9 +273,9 @@ async fn transitive_equalities_remove_the_domain() -> DFResult<()> {
 async fn unproven_equalities_do_not_supply_representatives() -> DFResult<()> {
     let ctx = enabled_context()?;
     for (predicate, route) in [
-        ("i.k = o.k OR i.p = o.k", Some(BOUNDED)),
-        ("i.k IS NOT DISTINCT FROM o.k", Some(BOUNDED)),
-        ("CAST(i.k AS BIGINT) = o.k", Some(BOUNDED)),
+        ("i.k = o.k OR i.p = o.k", Some(EXACT_DOMAIN)),
+        ("i.k IS NOT DISTINCT FROM o.k", Some(EXACT_DOMAIN)),
+        ("CAST(i.k AS BIGINT) = o.k", Some(EXACT_DOMAIN)),
         ("CAST(i.k AS INTEGER) = o.k", None),
     ] {
         let sql = format!(
@@ -367,7 +367,7 @@ async fn incomplete_proof_keeps_the_full_binding_tuple() -> DFResult<()> {
         WHERE EXISTS (SELECT 1 FROM (VALUES (1, 3)) i(k, p)
             WHERE i.k = o.k AND i.p < o.cap)";
     let (plan, route) = analyzed(&ctx, sql).await?;
-    assert_eq!(route, Some(BOUNDED));
+    assert_eq!(route, Some(EXACT_DOMAIN));
     let mut key_count = None;
     plan.apply(|node| {
         if let LogicalPlan::Join(join) = node
@@ -401,7 +401,7 @@ async fn exact_domain_keeps_qualified_duplicate_names_and_public_order() -> DFRe
         WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) i(k) WHERE i.k IS NOT DISTINCT FROM o.k)
         ORDER BY o.k DESC";
     let (plan, route) = analyzed(&ctx, sql).await?;
-    assert_eq!(route, Some(BOUNDED));
+    assert_eq!(route, Some(EXACT_DOMAIN));
     assert_eq!(plan.schema().field_names(), ["j.k", "o.k", "o.payload"]);
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_eq!(
@@ -444,7 +444,7 @@ async fn exists_reads_correlated_values() -> DFResult<()> {
         ["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
         &rows
     );
-    assert_eq!(analyzed(&ctx, sql).await?.1, Some(BOUNDED));
+    assert_eq!(analyzed(&ctx, sql).await?.1, Some(EXACT_DOMAIN));
     Ok(())
 }
 
@@ -466,7 +466,7 @@ async fn nested_exists_uses_parent_and_grandparent() -> DFResult<()> {
         ],
         &rows
     );
-    assert_eq!(analyzed(&ctx, sql).await?.1, Some(BOUNDED));
+    assert_eq!(analyzed(&ctx, sql).await?.1, Some(EXACT_DOMAIN));
     Ok(())
 }
 
@@ -539,7 +539,7 @@ async fn deep_exists_owns_each_dependency_and_reads_each_domain_once() -> DFResu
             order_by: vec![],
         };
         let (plan, route) = analyzed(&ctx, &query.sql()).await?;
-        assert_eq!(route, Some(BOUNDED), "depth {depth}");
+        assert_eq!(route, Some(EXACT_DOMAIN), "depth {depth}");
         let mut domains = 0;
         let mut semis = 0;
         plan.apply(|node| {
@@ -584,7 +584,7 @@ async fn independent_frontier_finishes_local_exists_before_attaching_parent()
             ) m
             WHERE m.k = o.k
         )";
-    assert_eq!(analyzed(&ctx, sql).await?.1, Some(BOUNDED));
+    assert_eq!(analyzed(&ctx, sql).await?.1, Some(EXACT_DOMAIN));
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_eq!(["+---+", "| k |", "+---+", "| 2 |", "+---+"], &rows);
     Ok(())
@@ -596,7 +596,7 @@ async fn null_safe_user_comparison_keeps_null_binding() -> DFResult<()> {
     let sql = "SELECT o.k FROM (VALUES (1), (NULL), (NULL)) o(k)
         WHERE EXISTS (SELECT 1 FROM (VALUES (2), (NULL)) i(k)
                       WHERE i.k IS NOT DISTINCT FROM o.k)";
-    assert_eq!(analyzed(&ctx, sql).await?.1, Some(BOUNDED));
+    assert_eq!(analyzed(&ctx, sql).await?.1, Some(EXACT_DOMAIN));
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_eq!(
         ["+---+", "| k |", "+---+", "|   |", "|   |", "+---+"],
@@ -633,7 +633,7 @@ async fn correlated_values_constructor_rows_are_a_bag() -> DFResult<()> {
         WHERE EXISTS (SELECT * FROM (VALUES (o.k), (o.k)) i(k))",
     )
     .await?;
-    assert_eq!(route, Some(BOUNDED));
+    assert_eq!(route, Some(EXACT_DOMAIN));
     let LogicalPlan::Projection(projection) = plan else {
         panic!("expected a public projection");
     };

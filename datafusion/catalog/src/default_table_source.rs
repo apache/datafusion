@@ -64,7 +64,7 @@ impl TableSource for DefaultTableSource {
         self.table_provider.supports_skip_pushdown()
     }
 
-    fn is_unbounded_stream(&self) -> bool {
+    fn declares_unbounded_stream(&self) -> bool {
         self.table_provider.is::<StreamTable>()
             || self
                 .table_provider
@@ -148,8 +148,8 @@ impl TableSource for TableFunctionSource {
         self.source.supports_skip_pushdown()
     }
 
-    fn is_unbounded_stream(&self) -> bool {
-        self.source.is_unbounded_stream()
+    fn declares_unbounded_stream(&self) -> bool {
+        self.source.declares_unbounded_stream()
     }
 
     fn is_bounded_memory_scan(&self) -> bool {

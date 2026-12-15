@@ -96,8 +96,8 @@ pub(super) fn rewrite(
         let shared = sharing::has_shared_input(&dep.right)?;
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
             && dep.usage.guard == Some(Guard::Case);
-        // A finite scan makes a binding domain possible. Simple lateral
-        // filters can still use a direct join without building one.
+        // Simple lateral filters can use a direct join without collecting
+        // the distinct bindings first.
         domain_scans |= dep.nested_capture
             || aggregate
             || set
@@ -142,7 +142,7 @@ pub(super) fn rewrite(
             Consumer::AsOf => true,
         };
     }
-    let aggregate_admission = BoundedAdmission {
+    let context = RewriteContext {
         scans: if domain_scans {
             ScanMode::Single
         } else {
@@ -169,8 +169,8 @@ pub(super) fn rewrite(
         ),
     };
     join_applies.extend(&cte_applies);
-    let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
-        Admission::Bounded
+    let admission = if admissible && can_use_frontier(&plan, true, true, context)? {
+        Admission::Frontier
     } else if let Some(join) = streaming_equality(&plan, index)? {
         Admission::StreamingEquality(join)
     } else {
@@ -178,7 +178,7 @@ pub(super) fn rewrite(
     };
 
     let result = match admission {
-        Admission::Bounded => {
+        Admission::Frontier => {
             let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
@@ -242,7 +242,7 @@ pub(super) fn unsupported_shadowed_capture<T>() -> Result<T> {
 }
 
 enum Admission {
-    Bounded,
+    Frontier,
     StreamingEquality(Join),
     Original,
 }
@@ -267,8 +267,8 @@ fn exact_type(data_type: &DataType) -> bool {
     )
 }
 
-// The eager bounded route can change which rows evaluate an expression.
-// Restrict it to repeatable operations that cannot fail on those rows.
+// The rewrite can evaluate an expression on extra rows. It must be
+// repeatable and cannot fail on those rows.
 pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
     total_with_consumers(expr, schema, Totality::Domain { outer }, &|_| Ok(false))
 }
@@ -460,7 +460,7 @@ impl ScanMode {
                 // Keep the streaming route for known live inputs. Providers
                 // report the actual boundedness when they plan the scan.
                 Self::Single => {
-                    !scan.source.is_unbounded_stream()
+                    !scan.source.declares_unbounded_stream()
                         && scan.source.cte_work_table_name().is_none()
                 }
             }
@@ -468,7 +468,7 @@ impl ScanMode {
 }
 
 #[derive(Clone, Copy, Default)]
-struct BoundedAdmission {
+struct RewriteContext {
     scans: ScanMode,
     defer_asof_inputs: bool,
     retained_output: bool,
@@ -483,7 +483,7 @@ struct BoundedAdmission {
     speculative: bool,
 }
 
-impl BoundedAdmission {
+impl RewriteContext {
     fn total(self) -> Self {
         Self {
             retained_output: false,
@@ -507,11 +507,11 @@ impl BoundedAdmission {
 }
 
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn finite(
+fn can_use_frontier(
     plan: &LogicalPlan,
     dependencies: bool,
     outside: bool,
-    aggregate_admission: BoundedAdmission,
+    context: RewriteContext,
 ) -> Result<bool> {
     match plan {
         LogicalPlan::Values(values) => {
@@ -526,69 +526,67 @@ fn finite(
         | LogicalPlan::Distinct(Distinct::All(_))
         | LogicalPlan::Union(_) => {}
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
-            if !aggregate_admission.speculative => {}
+            if !context.speculative => {}
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
-            if !aggregate_admission.speculative =>
+            if !context.speculative =>
         {
             let volatile = sharing::observable_cte(cte)?;
             if volatile
-                && !(aggregate_admission.cte_demand
-                    && sharing::volatile_body(cte.body())
+                && !(context.cte_demand
+                    && sharing::supports_volatile_cte_body(cte.body())
                     && sharing::demands_cte(cte.continuation(), cte.id()))
             {
                 return Ok(false);
             }
-            return Ok(finite(
+            return Ok(can_use_frontier(
                 cte.body(),
                 dependencies,
                 false,
-                BoundedAdmission {
+                RewriteContext {
                     volatile_cte_body: volatile,
-                    ..aggregate_admission.total()
+                    ..context.total()
                 },
-            )? && finite(
+            )? && can_use_frontier(
                 cte.continuation(),
                 dependencies,
                 false,
-                aggregate_admission,
+                context,
             )?);
         }
         LogicalPlan::RecursiveQuery(query)
-            if !aggregate_admission.speculative
-                && sharing::working_table(query)?.is_some() =>
+            if !context.speculative && sharing::working_table(query)?.is_some() =>
         {
-            return Ok(finite(
+            return Ok(can_use_frontier(
                 &query.static_term,
                 dependencies,
                 false,
-                aggregate_admission.total(),
-            )? && finite(
+                context.total(),
+            )? && can_use_frontier(
                 &query.recursive_term,
                 dependencies,
                 false,
-                BoundedAdmission {
+                RewriteContext {
                     defer_asof_inputs: false,
-                    scans: aggregate_admission.scans.snapshot_only(),
-                    recursive_step: aggregate_admission.fallible_operands,
-                    ..aggregate_admission.total()
+                    scans: context.scans.snapshot_only(),
+                    recursive_step: context.fallible_operands,
+                    ..context.total()
                 },
             )?);
         }
         LogicalPlan::TableScan(scan)
-            if !aggregate_admission.speculative
-                && scan.source.cte_work_table_name().is_some() => {}
+            if !context.speculative && scan.source.cte_work_table_name().is_some() => {}
         plan if set_operation(plan).is_some_and(sets::total_set_comparisons) => {}
         LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
-        LogicalPlan::TableScan(scan) if aggregate_admission.scans.admits(scan) => {}
+        LogicalPlan::TableScan(scan) if context.scans.admits(scan) => {}
         LogicalPlan::Projection(projection) => {
             let schema = projection.input.schema();
-            let retained_output = outside && aggregate_admission.retained_output;
+            let retained_output = outside && context.retained_output;
             let mut input_retained_output = retained_output;
             for expr in &projection.expr {
                 let independent = outside
                     && (retained_output
-                        || aggregate_admission.ordered_dependency
-                        || aggregate_admission.shared_dependency)
+                        || context.ordered_dependency
+                        || context.shared_dependency)
                     && independent_expression(expr)?;
                 input_retained_output &= independent;
                 let admit_consumer = |child: &Expr| {
@@ -600,17 +598,17 @@ fn finite(
                         Consumer::Single { at_most_one } => {
                             at_most_one && subquery.subquery.schema().fields().len() == 1
                         }
-                        Consumer::Mark(mark) => finite_mark(&mark, subquery, schema)?,
+                        Consumer::Mark(mark) => supports_mark(&mark, subquery, schema)?,
                         Consumer::Apply(_) | Consumer::AsOf => false,
                     };
-                    let admission = if std::ptr::eq(unalias(expr), child) {
-                        aggregate_admission.total()
+                    let context = if std::ptr::eq(unalias(expr), child) {
+                        context.total()
                     } else {
-                        aggregate_admission.speculative()
+                        context.speculative()
                     };
                     Ok(dependencies
                         && admitted
-                        && finite(&subquery.subquery, true, false, admission)?)
+                        && can_use_frontier(&subquery.subquery, true, false, context)?)
                 };
                 if !(independent
                     || outside && retained_projection(expr, &admit_consumer)?
@@ -622,14 +620,14 @@ fn finite(
                         },
                         &admit_consumer,
                     )?
-                    || aggregate_admission.recursive_step
+                    || context.recursive_step
                         && sharing::iteration_projection(
                             expr,
                             &projection.input,
                             dependencies,
                         )?
-                    || aggregate_admission.volatile_cte_body
-                        && (aggregate_admission.occurrence_payloads
+                    || context.volatile_cte_body
+                        && (context.occurrence_payloads
                             && matches!(unalias(expr), Expr::OuterReferenceColumn(field, _)
                                 if dependencies && field.data_type() == &DataType::Float64)
                             || joins::volatile_scalar(
@@ -637,8 +635,8 @@ fn finite(
                                 projection.input.schema(),
                                 dependencies,
                             )?)
-                    || aggregate_admission.fallible_operands
-                        && aggregate_admission.join_operand
+                    || context.fallible_operands
+                        && context.join_operand
                         && joins::volatile_scalar(
                             unalias(expr),
                             projection.input.schema(),
@@ -651,23 +649,23 @@ fn finite(
             // An output expression stays above its rewritten input. A projection
             // that owns a subquery can materialize that input to build bindings,
             // so expressions below it still need the ordinary admission proof.
-            return finite(
+            return can_use_frontier(
                 &projection.input,
                 dependencies,
                 outside,
-                BoundedAdmission {
+                RewriteContext {
                     retained_output: input_retained_output,
-                    ..aggregate_admission
+                    ..context
                 },
             );
         }
         // An immutable custom accumulator can still fail, even on total inputs.
         LogicalPlan::Aggregate(aggregate)
-            if !aggregate_admission.speculative
-                && aggregate::finite(
+            if !context.speculative
+                && aggregate::supports_aggregate(
                     aggregate,
                     dependencies,
-                    aggregate_admission.fallible_operands,
+                    context.fallible_operands,
                 )? => {}
         LogicalPlan::Filter(filter) => {
             for expr in split_conjunction(&filter.predicate) {
@@ -682,7 +680,7 @@ fn finite(
                                 ) || has_aggregate(&subquery.subquery)?
                                     || joins::has_join(&subquery.subquery)?
                                     || ordered::has_ordered(&subquery.subquery)?)
-                                    && finite_mark(
+                                    && supports_mark(
                                         &mark,
                                         subquery,
                                         filter.input.schema(),
@@ -690,11 +688,11 @@ fn finite(
                             }
                             _ => false,
                         }
-                        || !finite(
+                        || !can_use_frontier(
                             &subquery.subquery,
                             dependencies,
                             false,
-                            aggregate_admission.total(),
+                            context.total(),
                         )?
                     {
                         return Ok(false);
@@ -705,13 +703,13 @@ fn finite(
             }
             // A shared left bag has no order guarantee. An explicit sort can
             // surround this rewrite but cannot be absorbed into that bag.
-            return finite(
+            return can_use_frontier(
                 &filter.input,
                 dependencies,
                 false,
-                BoundedAdmission {
+                RewriteContext {
                     cte_demand: false,
-                    ..aggregate_admission
+                    ..context
                 },
             );
         }
@@ -724,13 +722,11 @@ fn finite(
                 && join.filter.as_ref().is_none_or(|filter| {
                     matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
                 })
-                && finite(&join.left, true, false, aggregate_admission.total())?
-                && finite(&subquery.subquery, true, false, aggregate_admission)?);
+                && can_use_frontier(&join.left, true, false, context.total())?
+                && can_use_frontier(&subquery.subquery, true, false, context)?);
         }
-        LogicalPlan::Join(join)
-            if joins::finite_join(join, dependencies, aggregate_admission)? =>
-        {
-            return joins::finite_operands(
+        LogicalPlan::Join(join) if joins::supports_join(join, dependencies, context)? => {
+            return joins::supports_operands(
                 &join.left,
                 &join.right,
                 matches!(
@@ -738,79 +734,78 @@ fn finite(
                     JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
                 ),
                 dependencies,
-                aggregate_admission,
+                context,
             );
         }
-        LogicalPlan::AsOfJoin(join) if joins::finite_asof(join, dependencies)? => {
+        LogicalPlan::AsOfJoin(join) if joins::supports_asof(join, dependencies)? => {
             if let Some(subquery) = lateral_subquery(&join.right) {
                 // Only the actual lowering sees inherited bindings and the final
                 // USING keys. It must approve each deferred input at that occurrence.
                 let operand = |plan: &Arc<LogicalPlan>, side| -> Result<bool> {
-                    Ok(finite(
+                    Ok(can_use_frontier(
                         plan,
                         true,
                         false,
-                        BoundedAdmission {
+                        RewriteContext {
                             defer_asof_inputs: false,
-                            ..aggregate_admission.total()
+                            ..context.total()
                         },
-                    )? || aggregate_admission.defer_asof_inputs
+                    )? || context.defer_asof_inputs
                         && asof::can_defer_input(plan, side)?)
                 };
                 return Ok(dependencies
                     && operand(&join.left, JoinSide::Left)?
                     && operand(&subquery.subquery, JoinSide::Right)?);
             }
-            return joins::finite_operands(
+            return joins::supports_operands(
                 &join.left,
                 &join.right,
                 true,
                 dependencies,
-                aggregate_admission,
+                context,
             );
         }
         LogicalPlan::Window(window)
-            if !aggregate_admission.speculative
-                && ordered::finite_window(
+            if !context.speculative
+                && ordered::supports_window(
                     window,
                     dependencies,
-                    aggregate_admission.fallible_operands,
+                    context.fallible_operands,
                 )? => {}
         LogicalPlan::Distinct(Distinct::On(distinct))
-            if ordered::finite_distinct_on(distinct, dependencies)? => {}
+            if ordered::supports_distinct_on(distinct, dependencies)? => {}
         LogicalPlan::Limit(limit)
             if outside || ordered::slice_bounds(limit)?.is_some() =>
         {
-            return finite(
+            return can_use_frontier(
                 &limit.input,
                 dependencies,
                 outside,
-                aggregate_admission.total(),
+                context.total(),
             );
         }
         LogicalPlan::Sort(sort)
             if (outside
-                && (aggregate_admission.ordered_dependency
-                    || aggregate_admission.shared_dependency)
+                && (context.ordered_dependency || context.shared_dependency)
                 && ordered::independent_sort(&sort.expr)?)
-                || ordered::finite_sort(
+                || ordered::supports_sort(
                     &sort.expr,
                     sort.input.schema(),
                     dependencies,
                 )? =>
         {
-            let admission = if sort.fetch.is_some() {
-                aggregate_admission.total()
+            let context = if sort.fetch.is_some() {
+                context.total()
             } else {
-                aggregate_admission
+                context
             };
-            return finite(&sort.input, dependencies, outside, admission);
+            return can_use_frontier(&sort.input, dependencies, outside, context);
         }
         _ => return Ok(false),
     }
     let outside = outside && matches!(plan, LogicalPlan::SubqueryAlias(_));
     for input in plan.inputs() {
-        if !finite(input, dependencies, outside, aggregate_admission)? {
+        if !can_use_frontier(input, dependencies, outside, context)? {
             return Ok(false);
         }
     }
@@ -849,7 +844,7 @@ fn retained_projection(
     Ok(has_consumer && !unsupported)
 }
 
-fn finite_mark(
+fn supports_mark(
     mark: &consumer::Mark,
     subquery: &Subquery,
     schema: &DFSchema,
@@ -952,7 +947,7 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
     };
     if !exact_type(field.data_type())
         || field.data_type() != inner.input.schema().field_from_column(local)?.data_type()
-        || !finite(&inner.input, false, false, BoundedAdmission::default())?
+        || !can_use_frontier(&inner.input, false, false, RewriteContext::default())?
     {
         return Ok(None);
     }
@@ -1244,13 +1239,13 @@ impl<'a> Frontier<'a> {
                 let mut result = child(self, &projection.input, 0)?;
                 let mut expressions = Vec::with_capacity(projection.expr.len());
                 let owners = self.owners.get(&operator).cloned().unwrap_or_default();
-                let outer_rows = if owners.iter().any(|&id| {
+                let estimated_outer_rows = if owners.iter().any(|&id| {
                     matches!(
                         self.index.dependencies[id].consumer,
                         Consumer::Single { .. }
                     )
                 }) {
-                    equality::bounded_rows(&projection.input)
+                    equality::estimated_input_rows(&projection.input)
                 } else {
                     None
                 };
@@ -1261,7 +1256,7 @@ impl<'a> Frontier<'a> {
                         .next_if(|&id| self.index.dependencies[id].usage.root == slot)
                     {
                         let (rewritten, value) =
-                            self.projected_consumer(result, id, outer_rows)?;
+                            self.projected_consumer(result, id, estimated_outer_rows)?;
                         result = rewritten;
                         replacements.insert(
                             self.index.dependencies[id].usage.path.clone(),

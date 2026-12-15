@@ -99,7 +99,7 @@ impl UserDefinedLogicalNodeCore for ScalarCapture {
 pub struct DependentScalar {
     signature: Signature,
     name: String,
-    memoize: bool,
+    allow_memoization: bool,
     allow_lookup: bool,
 }
 
@@ -108,26 +108,34 @@ impl DependentScalar {
     #[doc(hidden)]
     pub fn expression(
         name: String,
-        memoize: bool,
+        allow_memoization: bool,
         allow_lookup: bool,
         args: Vec<Expr>,
     ) -> Expr {
         ScalarUDF::from(Self {
             signature: Signature::variadic_any(Volatility::Volatile),
             name,
-            memoize,
+            allow_memoization,
             allow_lookup,
         })
         .call(args)
     }
 
-    /// Whether execution can memoize results of the bound template.
+    /// Whether execution may cache a scalar result for repeated bindings.
+    /// A memory limit can still prevent reuse.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn memoize(&self) -> bool {
-        self.memoize
+    pub fn allows_memoization(&self) -> bool {
+        self.allow_memoization
     }
 
-    /// Whether a finite lookup may scan the RHS independently of each binding.
+    /// Whether execution may build a lookup over the inner input independently
+    /// of the current binding.
     #[doc(hidden)]
     pub fn allows_lookup(&self) -> bool {
         self.allow_lookup

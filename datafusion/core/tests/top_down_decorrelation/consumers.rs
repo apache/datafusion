@@ -534,7 +534,7 @@ async fn conditional_exists_accepts_duplicate_matches_in_a_bounded_snapshot()
 }
 
 #[tokio::test]
-async fn bounded_marks_keep_unknown_and_empty_bindings() -> DFResult<()> {
+async fn frontier_marks_keep_unknown_and_empty_bindings() -> DFResult<()> {
     let ctx = enabled()?;
     let sql = "SELECT o.k, o.a,
         (o.a, CAST(NULL AS BIGINT)) IN (SELECT i.a, i.b
@@ -573,7 +573,7 @@ async fn bounded_marks_keep_unknown_and_empty_bindings() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn bounded_lateral_values_keep_constructor_and_outer_multiplicity() -> DFResult<()>
+async fn frontier_lateral_values_keep_constructor_and_outer_multiplicity() -> DFResult<()>
 {
     let ctx = enabled()?;
     let sql = "SELECT o.k, r.v
@@ -607,7 +607,7 @@ async fn bounded_lateral_values_keep_constructor_and_outer_multiplicity() -> DFR
 }
 
 #[tokio::test]
-async fn bounded_single_preserves_missing_and_null_payloads() -> DFResult<()> {
+async fn frontier_single_preserves_missing_and_null_payloads() -> DFResult<()> {
     let ctx = enabled()?;
     let sql = "SELECT o.k, (SELECT o.v WHERE o.k IS NOT NULL) AS single_value
         FROM (VALUES (1, CAST(NULL AS BIGINT)), (1, NULL), (2, 7), (NULL, 9)) o(k,v)";

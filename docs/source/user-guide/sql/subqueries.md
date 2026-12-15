@@ -600,6 +600,11 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 RESET datafusion.sql_parser.dialect;
 ```
 
+To see why the scope matters, replace `o.k + 1` with `random()` and
+select `l.y AS lx, r.y AS ry`. For each outer row with a non-null key,
+both readers see the same sample. Requests `2` and `3` each draw a
+sample even though both have key `20`.
+
 When you convert the logical plan back to SQL, `plan_to_sql` emits one
 `AS MATERIALIZED` definition for both readers inside `LATERAL`. Each reader
 can select different columns. The optimizer can also introduce a materialized
@@ -733,6 +738,11 @@ FROM (VALUES (false), (NULL)) AS o(active);
 
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
+
+For a repeatable correlated scalar subquery, DataFusion may cache a result
+for the next row with the same binding. It can discard those results under
+memory pressure. For a supported equality comparison, DataFusion can also
+build a lookup on the inner key even when it skips caching individual results.
 
 When `plan_to_sql` reconstructs a scalar subquery from an optimized projection
 or filter, it keeps the subquery in the branch that needs its value. In this

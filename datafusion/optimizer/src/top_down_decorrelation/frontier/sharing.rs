@@ -113,7 +113,7 @@ pub(super) fn volatile_join_operand(plan: &LogicalPlan) -> Result<bool> {
     Ok(false)
 }
 
-pub(super) fn volatile_body(mut plan: &LogicalPlan) -> bool {
+pub(super) fn supports_volatile_cte_body(mut plan: &LogicalPlan) -> bool {
     loop {
         match plan {
             LogicalPlan::Projection(p) => plan = &p.input,

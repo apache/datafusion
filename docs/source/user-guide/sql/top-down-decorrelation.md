@@ -185,6 +185,30 @@ If there are no requests, the inner scan never starts. Planning can still
 read file metadata and report an error. Saving the outer rows consumes
 memory and can spill to disk.
 
+## Grouping by the inner key
+
+When a scalar subquery matches on equality, DataFusion can sometimes group
+the inner rows by key before joining them to the outer rows. Here both
+requests for key `1` get a count of `2`. Key `2` has no matches, so its
+count is `0`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, (SELECT count(*) FROM (VALUES (1), (1), (3)) AS i(k)
+             WHERE i.k = o.k) AS n
+FROM (VALUES (1), (1), (2)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Grouping the whole input would also count key `3`, which no request uses.
+DataFusion checks that evaluating the extra groups is safe. It uses row
+estimates to decide whether to group all keys or only the requested ones.
+An in-memory table can grow after planning, so the scan can return more
+rows than the optimizer estimated.
+
 ## Reconstructing a lateral comparison
 
 You can use `plan_to_sql` before or after optimization. The original
@@ -376,12 +400,12 @@ original values. Using the same key for sorting would let `v = 1` win.
   Parquet, Arrow IPC, CSV, JSON and Avro file listings. A file written in
   Arrow's streaming format still has an end. A live feed may never finish.
   Some equality-correlated `EXISTS` queries can use a streaming semi join.
-- A custom provider uses the existing `Boundedness` property of its
-  physical scan. A `StreamingTable` can supply a finite input too.
-  Use `with_infinite_table(true)` for a feed that may never finish.
-  A materialized binding relation or ASOF join rejects an unbounded
-  input before execution. An unrelated stream in another branch of
-  `UNION ALL` can still run.
+- A `StreamingTable` can supply a finite input. Use `with_infinite_table(true)`
+  to tell the optimizer that a feed may never finish. A custom provider
+  may first report an unbounded stream in its physical scan. Before
+  execution, DataFusion checks the physical input's `Boundedness` and
+  rejects an unbounded input to a materialized binding relation or ASOF
+  join. An unrelated stream in another branch of `UNION ALL` can still run.
 - A finite scan can fail or consume its input. DataFusion can reuse the
   rows it saves without assuming it can open that scan speculatively
   or repeat it at each step of a recursive query.

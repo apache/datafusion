@@ -81,7 +81,7 @@ pub(in crate::top_down_decorrelation) fn prune_zero_fetches(
     .data()
 }
 
-pub(super) fn finite_window(
+pub(super) fn supports_window(
     window: &Window,
     dependencies: bool,
     fully_demanded: bool,
@@ -113,7 +113,7 @@ pub(super) fn finite_window(
     Ok(true)
 }
 
-pub(super) fn finite_distinct_on(
+pub(super) fn supports_distinct_on(
     distinct: &DistinctOn,
     dependencies: bool,
 ) -> Result<bool> {
@@ -123,7 +123,7 @@ pub(super) fn finite_distinct_on(
             return Ok(false);
         }
     }
-    finite_sort(
+    supports_sort(
         distinct.sort_expr.as_deref().unwrap_or_default(),
         schema,
         dependencies,
@@ -139,7 +139,7 @@ pub(super) fn independent_sort(exprs: &[SortExpr]) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn finite_sort(
+pub(super) fn supports_sort(
     exprs: &[SortExpr],
     schema: &DFSchema,
     dependencies: bool,

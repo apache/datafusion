@@ -9,7 +9,7 @@ use datafusion_expr::{Aggregate, EmptyRelation, GroupingSet, Volatility};
 
 use super::*;
 
-pub(in crate::top_down_decorrelation) fn finite(
+pub(in crate::top_down_decorrelation) fn supports_aggregate(
     aggregate: &Aggregate,
     outer: bool,
     fallible: bool,

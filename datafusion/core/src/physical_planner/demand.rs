@@ -372,7 +372,9 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
                 let (input, test) = match &expr {
                     Expr::Exists(exists)
                         if exists.subquery.outer_ref_columns.is_empty()
-                            && live_stream(&exists.subquery.subquery)? =>
+                            && has_declared_unbounded_stream(
+                                &exists.subquery.subquery,
+                            )? =>
                     {
                         let input = Arc::clone(&exists.subquery.subquery);
                         (
@@ -385,7 +387,9 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
                     Expr::SetComparison(comparison)
                         if comparison.subquery.outer_ref_columns.is_empty()
                             && matches!(comparison.expr.as_ref(), Expr::Literal(..))
-                            && live_stream(&comparison.subquery.subquery)? =>
+                            && has_declared_unbounded_stream(
+                                &comparison.subquery.subquery,
+                            )? =>
                     {
                         let input = Arc::clone(&comparison.subquery.subquery);
                         let right = Expr::Column(input.schema().columns()[0].clone());
@@ -433,10 +437,10 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
     .data()
 }
 
-fn live_stream(plan: &LogicalPlan) -> Result<bool> {
+fn has_declared_unbounded_stream(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|node| {
         Ok(matches!(node, LogicalPlan::TableScan(scan)
-        if scan.source.is_unbounded_stream()))
+        if scan.source.declares_unbounded_stream()))
     })
 }
 

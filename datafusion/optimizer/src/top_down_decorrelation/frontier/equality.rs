@@ -43,7 +43,7 @@ impl Frontier<'_> {
         &mut self,
         id: usize,
         slots: &BTreeMap<Binding, usize>,
-        outer_rows: usize,
+        estimated_outer_rows: usize,
     ) -> Result<Option<(RewrittenSubtree, ScalarValue)>> {
         let dependency = &self.index.dependencies[id];
         if !matches!(dependency.consumer, Consumer::Single { at_most_one: true })
@@ -103,9 +103,9 @@ impl Frontier<'_> {
         }
         // The binding-domain route groups only requested keys. Prefer it if
         // grouping the whole inner input could create far more groups.
-        let max_rows = outer_rows.saturating_mul(2);
+        let threshold = estimated_outer_rows.saturating_mul(2);
         let Some(right) =
-            self.equality_right(&aggregate.input, edge, slots, Some(max_rows))?
+            self.equality_right(&aggregate.input, edge, slots, Some(threshold))?
         else {
             return Ok(None);
         };
@@ -161,7 +161,7 @@ impl Frontier<'_> {
         mut right: &Arc<LogicalPlan>,
         mut edge: InputEdge,
         slots: &BTreeMap<Binding, usize>,
-        max_group_input_rows: Option<usize>,
+        grouping_threshold: Option<usize>,
     ) -> Result<Option<RewrittenSubtree>> {
         let mut equalities = BTreeMap::<EqualitySlot, Vec<EqualitySlot>>::new();
         let mut predicates = Vec::new();
@@ -172,7 +172,7 @@ impl Frontier<'_> {
             let input = filter.input.schema();
             for predicate in split_conjunction(&filter.predicate) {
                 if matches!(predicate, Expr::Exists(_))
-                    || max_group_input_rows.is_some() && !total(predicate, input, true)?
+                    || grouping_threshold.is_some() && !total(predicate, input, true)?
                 {
                     return Ok(None);
                 }
@@ -199,8 +199,8 @@ impl Frontier<'_> {
             edge = InputEdge::Child(operator, 0);
         }
 
-        if let Some(max_rows) = max_group_input_rows
-            && bounded_rows(right).is_none_or(|rows| rows > max_rows)
+        if let Some(threshold) = grouping_threshold
+            && estimated_input_rows(right).is_none_or(|rows| rows > threshold)
         {
             return Ok(None);
         }
@@ -209,17 +209,17 @@ impl Frontier<'_> {
             || !slots
                 .keys()
                 .all(|binding| representatives.contains_key(binding))
-            || !finite(
+            || !can_use_frontier(
                 right,
                 false,
                 false,
-                BoundedAdmission {
-                    scans: if max_group_input_rows.is_some() {
+                RewriteContext {
+                    scans: if grouping_threshold.is_some() {
                         ScanMode::Snapshot
                     } else {
                         ScanMode::None
                     },
-                    ..BoundedAdmission::default()
+                    ..RewriteContext::default()
                 },
             )?
         {
@@ -275,7 +275,7 @@ impl Frontier<'_> {
     }
 }
 
-pub(super) fn bounded_rows(mut plan: &LogicalPlan) -> Option<usize> {
+pub(super) fn estimated_input_rows(mut plan: &LogicalPlan) -> Option<usize> {
     loop {
         plan = match plan {
             LogicalPlan::Projection(projection) => &projection.input,

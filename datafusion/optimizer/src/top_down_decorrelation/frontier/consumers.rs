@@ -231,14 +231,14 @@ impl Frontier<'_> {
         &mut self,
         left: RewrittenSubtree,
         id: usize,
-        outer_rows: Option<usize>,
+        estimated_outer_rows: Option<usize>,
     ) -> Result<(RewrittenSubtree, Expr)> {
         let slots = self.binding_slots(&left, id)?;
         if !slots.is_empty()
             && left.output.representatives.is_empty()
-            && let Some(outer_rows) = outer_rows
+            && let Some(estimated_outer_rows) = estimated_outer_rows
             && let Some((grouped, empty)) =
-                self.equality_scalar(id, &slots, outer_rows)?
+                self.equality_scalar(id, &slots, estimated_outer_rows)?
         {
             let grouped = alias_right(grouped, self.name())?;
             let keys = binding_keys(&left.plan, &grouped, &slots)?;

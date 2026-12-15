@@ -111,8 +111,9 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
-    /// Whether the source declares a live stream before physical planning.
-    /// A false result leaves boundedness to the physical plan.
+    /// Whether the source declares an unbounded stream before physical planning.
+    /// A custom provider can return `false` here and still produce an unbounded
+    /// scan. Check the physical input before materializing it.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -120,7 +121,7 @@ pub trait TableSource: Any + Sync + Send {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    fn is_unbounded_stream(&self) -> bool {
+    fn declares_unbounded_stream(&self) -> bool {
         false
     }
 

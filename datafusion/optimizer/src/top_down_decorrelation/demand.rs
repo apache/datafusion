@@ -171,7 +171,8 @@ fn dependent(
                 }
             }
             LogicalPlan::Aggregate(aggregate) => {
-                repeatable &= frontier::aggregate::finite(aggregate, true, false)?;
+                repeatable &=
+                    frontier::aggregate::supports_aggregate(aggregate, true, false)?;
             }
             LogicalPlan::TableScan(scan)
                 if scan.filters.is_empty() && scan.source.is_bounded_memory_scan() =>
@@ -256,7 +257,7 @@ fn dependent(
         spans: query.spans.clone(),
     }
     .with_scalar_occurrence()?;
-    let memoize = repeatable
+    let allow_memoization = repeatable
         && (snapshot_scan || bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
     let allow_lookup = matches!(output, ScalarOutput::Value)
         && repeatable
@@ -267,7 +268,7 @@ fn dependent(
         .collect();
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),
-        memoize,
+        allow_memoization,
         allow_lookup,
         args,
     )))
