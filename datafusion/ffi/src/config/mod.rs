@@ -4,10 +4,8 @@
 
 pub mod extension_options;
 
-use std::fmt::Write;
-
 use datafusion_common::config::{
-    ConfigExtension, ConfigOptions, ExtensionOptions, TableOptions,
+    ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions, TableOptions,
 };
 use datafusion_common::{DataFusionError, Result};
 use stabby::string::String as SString;
@@ -28,28 +26,31 @@ pub struct FFI_ConfigOptions {
     extensions: FFI_ExtensionOptions,
 }
 
+/// Splits `entries` into the built-in options, whose keys start with
+/// `builtin` (`datafusion.` or `format.`), and the extensions' options, whose
+/// full keys go into one [`FFI_ExtensionOptions`].
+fn split_entries(
+    entries: Vec<ConfigEntry>,
+    builtin: &str,
+) -> (SVec<(SString, SString)>, FFI_ExtensionOptions) {
+    let mut base_options = SVec::new();
+    let mut extensions = FFI_ExtensionOptions::default();
+    for entry in entries {
+        let Some(value) = entry.value else { continue };
+        if entry.key.starts_with(builtin) {
+            base_options.push((entry.key.into(), value.into()));
+        } else {
+            extensions
+                .set(entry.key.as_str(), value.as_str())
+                .expect("FFI_ExtensionOptions set should always return Ok");
+        }
+    }
+    (base_options, extensions)
+}
+
 impl From<&ConfigOptions> for FFI_ConfigOptions {
     fn from(options: &ConfigOptions) -> Self {
-        let base_options: SVec<(SString, SString)> = options
-            .entries()
-            .into_iter()
-            .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
-            .collect();
-
-        let mut extensions = FFI_ExtensionOptions::default();
-        let mut key = String::new();
-        for (extension_name, extension) in options.extensions.iter() {
-            for entry in extension.entries().iter() {
-                if let Some(value) = entry.value.as_ref() {
-                    key.clear();
-                    write!(key, "{extension_name}.{}", entry.key).unwrap();
-                    extensions
-                        .set(key.as_str(), value)
-                        .expect("FFI_ExtensionOptions set should always return Ok");
-                }
-            }
-        }
-
+        let (base_options, extensions) = split_entries(options.entries(), "datafusion.");
         Self {
             base_options,
             extensions,
@@ -120,26 +121,7 @@ pub struct FFI_TableOptions {
 
 impl From<&TableOptions> for FFI_TableOptions {
     fn from(options: &TableOptions) -> Self {
-        let base_options: SVec<(SString, SString)> = options
-            .entries()
-            .into_iter()
-            .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
-            .collect();
-
-        let mut extensions = FFI_ExtensionOptions::default();
-        let mut key = String::new();
-        for (extension_name, extension) in options.extensions.iter() {
-            for entry in extension.entries().iter() {
-                if let Some(value) = entry.value.as_ref() {
-                    key.clear();
-                    write!(key, "{extension_name}.{}", entry.key).unwrap();
-                    extensions
-                        .set(key.as_str(), value)
-                        .expect("FFI_ExtensionOptions set should always return Ok");
-                }
-            }
-        }
-
+        let (base_options, extensions) = split_entries(options.entries(), "format.");
         Self {
             base_options,
             extensions,
@@ -158,5 +140,71 @@ impl TryFrom<FFI_TableOptions> for TableOptions {
         }
 
         Ok(options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use datafusion_common::config::{
+        ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions,
+    };
+
+    use super::{ExtensionOptionsFFIProvider, FFI_ConfigOptions};
+
+    /// An extension like Ballista's: `entries` returns full keys, `set` takes
+    /// relative ones.
+    #[derive(Default, Debug, Clone)]
+    struct FullKeyConfig {
+        job_name: Option<String>,
+    }
+
+    impl ExtensionOptions for FullKeyConfig {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn cloned(&self) -> Box<dyn ExtensionOptions> {
+            Box::new(self.clone())
+        }
+
+        fn set(&mut self, key: &str, value: &str) -> datafusion_common::Result<()> {
+            assert_eq!(key, "job.name");
+            self.job_name = Some(value.to_owned());
+            Ok(())
+        }
+
+        fn entries(&self) -> Vec<ConfigEntry> {
+            vec![ConfigEntry {
+                key: format!("{}.job.name", Self::PREFIX),
+                value: self.job_name.clone(),
+                description: "",
+            }]
+        }
+    }
+
+    impl ConfigExtension for FullKeyConfig {
+        const PREFIX: &'static str = "full_key";
+    }
+
+    #[test]
+    fn full_key_extension_crosses_the_boundary() -> datafusion_common::Result<()> {
+        let mut options = ConfigOptions::default();
+        options.extensions.insert(FullKeyConfig::default());
+        options.set("full_key.job.name", "nightly")?;
+
+        let ffi_options = FFI_ConfigOptions::from(&options);
+        let foreign = ConfigOptions::try_from(ffi_options)?;
+
+        let returned: FullKeyConfig = foreign
+            .local_or_ffi_extension()
+            .expect("foreign options have the extension");
+        assert_eq!(returned.job_name.as_deref(), Some("nightly"));
+        Ok(())
     }
 }

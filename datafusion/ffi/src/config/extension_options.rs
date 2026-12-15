@@ -189,8 +189,16 @@ impl FFI_ExtensionOptions {
     pub fn add_config<C: ConfigExtension>(&mut self, config: &C) -> Result<()> {
         for entry in config.entries() {
             if let Some(value) = entry.value {
-                let key = format!("{}.{}", C::PREFIX, entry.key);
-                self.set(key.as_str(), value.as_str())?;
+                if entry
+                    .key
+                    .split_once('.')
+                    .is_some_and(|(prefix, _)| prefix == C::PREFIX)
+                {
+                    self.set(entry.key.as_str(), value.as_str())?;
+                } else {
+                    let key = format!("{}.{}", C::PREFIX, entry.key);
+                    self.set(key.as_str(), value.as_str())?;
+                }
             }
         }
 
