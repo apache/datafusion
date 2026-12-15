@@ -42,7 +42,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, Signature,
     TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion_expr::{EmitTo, GroupsAccumulator};
+use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_expr::{
     expr::{AggregateFunction, Sort},
     function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs},
@@ -648,6 +648,54 @@ impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
         }
         Ok(())
     }
+
+    fn build_state(
+        &self,
+        groups: &[Vec<T::Native>],
+        percentiles: Option<&[Option<f64>]>,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        let offsets = OffsetBuffer::<i32>::try_from_lengths(
+            selection.iter().map(|i| groups[i].len()),
+        )
+        .map_err(|e| exec_datafusion_err!("Percentile state offsets: {e}"))?;
+        let mut flattened = Vec::with_capacity(offsets.last() as usize);
+        for i in selection.iter() {
+            flattened.extend_from_slice(&groups[i]);
+        }
+        let values = PrimitiveArray::<T>::new(flattened.into(), None)
+            .with_data_type(self.data_type.clone());
+        let lists = ListArray::new(
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
+            offsets,
+            Arc::new(values),
+            None,
+        );
+        let percentiles = match percentiles {
+            Some(p) => arrow::array::Float64Array::from_iter(
+                selection.iter().map(|i| p.get(i).copied().flatten()),
+            ),
+            None => arrow::array::Float64Array::from(vec![
+                self.percentile.get().ok();
+                selection.len()
+            ]),
+        };
+        Ok(vec![Arc::new(lists), Arc::new(percentiles)])
+    }
+
+    fn evaluate_with_group_percentile(
+        &self,
+        values: &mut [T::Native],
+        percentile: Option<f64>,
+    ) -> Result<Option<T::Native>> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let percentile = self
+            .percentile
+            .apply_order(self.percentile.get_group_value(percentile)?);
+        calculate_percentile::<T, I>(values, percentile)
+    }
 }
 
 impl<T, I> GroupsAccumulator for PercentileContGroupsAccumulator<T, I>
@@ -722,89 +770,84 @@ where
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        // Emit values
-        let emit_group_values = emit_to.take_needed(&mut self.group_values);
-        let num_groups = emit_group_values.len();
+        let groups = emit_to.take_needed(&mut self.group_values);
+        let percentiles = self
+            .group_percentiles
+            .as_mut()
+            .map(|p| emit_to.take_needed(p));
+        self.build_state(
+            &groups,
+            percentiles.as_deref(),
+            GroupSelection::all(groups.len()),
+        )
+    }
 
-        // Build offsets
-        let mut offsets = Vec::with_capacity(emit_group_values.len() + 1);
-        offsets.push(0);
-        let mut cur_len = 0_i32;
-        for group_value in &emit_group_values {
-            cur_len += group_value.len() as i32;
-            offsets.push(cur_len);
-        }
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        selection.validate_num_groups(self.group_values.len())?;
+        self.build_state(
+            &self.group_values,
+            self.group_percentiles.as_deref(),
+            selection,
+        )
+    }
 
-        // Build inner array
-        let mut flatten_group_values: Vec<T::Native> =
-            Vec::with_capacity(cur_len as usize);
-        flatten_group_values.extend(emit_group_values.into_iter().flatten());
-        let group_values_array =
-            PrimitiveArray::<T>::new(ScalarBuffer::from(flatten_group_values), None)
-                .with_data_type(self.data_type.clone());
-
-        // Build the result list array
-        let result_list_array = ListArray::new(
-            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
-            offsets,
-            Arc::new(group_values_array),
-            None,
-        );
-
-        let percentile_array: ArrayRef = match self.group_percentiles.as_mut() {
-            Some(group_percentiles) => Arc::new(arrow::array::Float64Array::from(
-                emit_to.take_needed(group_percentiles),
-            )),
-            None => Arc::new(arrow::array::Float64Array::from(vec![
-                self.percentile
-                    .get()
-                    .ok();
-                num_groups
-            ])),
-        };
-
-        Ok(vec![Arc::new(result_list_array), percentile_array])
+    fn supports_state_preserving(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        // Emit values
-        let mut emit_group_values = emit_to.take_needed(&mut self.group_values);
-
-        // Calculate percentile for each group
-        let mut evaluate_result_builder =
-            PrimitiveBuilder::<T>::with_capacity(emit_group_values.len())
-                .with_data_type(self.data_type.clone());
-        match self.group_percentiles.as_mut() {
-            Some(group_percentiles) => {
-                let mut emit_group_percentiles = emit_to.take_needed(group_percentiles);
-                emit_group_percentiles.resize(emit_group_values.len(), None);
-                for (values, percentile) in
-                    emit_group_values.iter_mut().zip(emit_group_percentiles)
-                {
-                    if values.is_empty() {
-                        evaluate_result_builder.append_null();
-                        continue;
-                    }
-                    let percentile = self
-                        .percentile
-                        .apply_order(self.percentile.get_group_value(percentile)?);
-                    let value =
-                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
-                    evaluate_result_builder.append_option(value);
-                }
+        let mut groups = emit_to.take_needed(&mut self.group_values);
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(groups.len())
+            .with_data_type(self.data_type.clone());
+        if let Some(percentiles) = &mut self.group_percentiles {
+            let mut percentiles = emit_to.take_needed(percentiles);
+            percentiles.resize(groups.len(), None);
+            for (values, percentile) in groups.iter_mut().zip(percentiles) {
+                builder.append_option(
+                    self.evaluate_with_group_percentile(values, percentile)?,
+                );
             }
-            None => {
-                let percentile = self.percentile.effective_percentile()?;
-                for values in &mut emit_group_values {
-                    let value =
-                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
-                    evaluate_result_builder.append_option(value);
-                }
+        } else {
+            let percentile = self.percentile.effective_percentile()?;
+            for values in &mut groups {
+                builder.append_option(calculate_percentile::<T, I>(values, percentile)?);
             }
         }
+        Ok(Arc::new(builder.finish()))
+    }
 
-        Ok(Arc::new(evaluate_result_builder.finish()))
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.group_values.len())?;
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(selection.len())
+            .with_data_type(self.data_type.clone());
+        // calculate_percentile partitions in place. Reuse one scratch allocation.
+        let mut scratch = Vec::new();
+        if let Some(percentiles) = &self.group_percentiles {
+            for i in selection.iter() {
+                scratch.clone_from(&self.group_values[i]);
+                builder.append_option(self.evaluate_with_group_percentile(
+                    &mut scratch,
+                    percentiles.get(i).copied().flatten(),
+                )?);
+            }
+        } else {
+            let percentile = self.percentile.effective_percentile()?;
+            for i in selection.iter() {
+                scratch.clone_from(&self.group_values[i]);
+                builder.append_option(calculate_percentile::<T, I>(
+                    &mut scratch,
+                    percentile,
+                )?);
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
     }
 
     fn convert_to_state(
@@ -1255,7 +1298,7 @@ fn calculate_percentile<T: ArrowPrimitiveType, I: PercentileInterpolator<T>>(
 mod tests {
     use super::*;
     use crate::utils::PercentileParamState;
-    use arrow::array::Float64Array;
+    use arrow::array::{Decimal128Array, Float64Array};
     use arrow::datatypes::{Decimal64Type, Decimal128Type, Float16Type, Float64Type};
     use half::f16;
 
@@ -1357,6 +1400,143 @@ mod tests {
                 "lower={lower} upper={upper} num={num}"
             );
         }
+    }
+
+    fn float_groups(
+        state: PercentileParamState,
+        is_desc: bool,
+    ) -> PercentileContGroupsAccumulator<Float64Type, FloatInterpolator> {
+        PercentileContGroupsAccumulator::new(
+            PercentileParam {
+                aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                state,
+                is_desc,
+            },
+            DataType::Float64,
+        )
+    }
+
+    #[test]
+    fn groups_preserving_reads_keep_percentile_state() -> Result<()> {
+        let mut acc = float_groups(PercentileParamState::Resolved(0.25), false);
+        let values = Float64Array::from(vec![4.0, 8.0, 0.0, 20.0, 0.0, 10.0]);
+        acc.update_batch(&[Arc::new(values)], &[0, 1, 0, 3, 3, 3], None, 4)?;
+
+        let selection = GroupSelection::try_from_indices(&[3, 0, 3, 2], 4)?;
+        let expected = Float64Array::from(vec![Some(5.0), Some(1.0), Some(5.0), None]);
+        for _ in 0..2 {
+            assert_eq!(
+                acc.evaluate_preserving(selection)?
+                    .as_primitive::<Float64Type>(),
+                &expected
+            );
+        }
+
+        // Percentile selection partitions its input in place. The snapshot must
+        // still contain the original insertion order, including duplicates.
+        let state = acc.state_preserving(selection)?;
+        let lists = state[0].as_list::<i32>();
+        assert_eq!(lists.value_offsets(), &[0, 3, 5, 8, 8]);
+        assert_eq!(lists.null_count(), 0);
+        assert_eq!(
+            lists.values().as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![20.0, 0.0, 10.0, 4.0, 0.0, 20.0, 0.0, 10.0])
+        );
+        assert_eq!(
+            state[1].as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![0.25; 4])
+        );
+
+        let empty = GroupSelection::try_from_indices(&[], 4)?;
+        let result = acc.evaluate_preserving(empty)?;
+        assert_eq!(result.data_type(), &DataType::Float64);
+        assert!(result.is_empty());
+        let empty_state = acc.state_preserving(empty)?;
+        assert_eq!(empty_state.len(), 2);
+        for (empty, full) in empty_state.iter().zip(state) {
+            assert!(empty.is_empty());
+            assert_eq!(empty.data_type(), full.data_type());
+        }
+
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![4.0, 12.0]));
+        acc.update_batch(&[values], &[2, 2], None, 4)?;
+        assert_eq!(
+            acc.evaluate(EmitTo::All)?.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![1.0, 8.0, 6.0, 5.0])
+        );
+        assert!(acc.supports_evaluate_preserving());
+        assert!(acc.supports_state_preserving());
+        Ok(())
+    }
+
+    #[test]
+    fn groups_preserving_reads_keep_decimal_type() -> Result<()> {
+        let data_type = DataType::Decimal128(10, 2);
+        let mut acc =
+            PercentileContGroupsAccumulator::<Decimal128Type, DecimalInterpolator>::new(
+                PercentileParam {
+                    aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                    state: PercentileParamState::Resolved(0.5),
+                    is_desc: false,
+                },
+                data_type.clone(),
+            );
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![100, 300, 250]).with_data_type(data_type.clone()),
+        );
+        acc.update_batch(&[values], &[0, 0, 1], None, 2)?;
+
+        let selection = GroupSelection::try_from_indices(&[1, 0], 2)?;
+        let result = acc.evaluate_preserving(selection)?;
+        assert_eq!(result.data_type(), &data_type);
+        assert_eq!(
+            result.as_primitive::<Decimal128Type>(),
+            &Decimal128Array::from(vec![250, 200]).with_data_type(data_type.clone())
+        );
+
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(
+            state[0].data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(data_type.clone(), true)))
+        );
+
+        // The preserving reads left the state intact for the destructive read.
+        assert_eq!(
+            acc.evaluate(EmitTo::All)?.as_primitive::<Decimal128Type>(),
+            &Decimal128Array::from(vec![200, 250]).with_data_type(data_type)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn groups_preserving_reads_use_per_group_percentiles() -> Result<()> {
+        let mut acc = float_groups(PercentileParamState::Pending, true);
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 10.0, 0.0, 100.0]));
+        let percentiles: ArrayRef =
+            Arc::new(Float64Array::from(vec![0.25, 0.25, 0.5, 0.5]));
+        acc.update_batch(&[values, percentiles], &[0, 0, 1, 1], None, 3)?;
+
+        let selection = GroupSelection::try_from_indices(&[1, 0, 2, 1], 3)?;
+        let expected = Float64Array::from(vec![Some(50.0), Some(7.5), None, Some(50.0)]);
+        assert_eq!(
+            acc.evaluate_preserving(selection)?
+                .as_primitive::<Float64Type>(),
+            &expected
+        );
+
+        // DESC flips the percentile at evaluation, not in the serialized state.
+        let state = acc.state_preserving(selection)?;
+        assert_eq!(
+            state[1].as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![Some(0.5), Some(0.25), None, Some(0.5)])
+        );
+        let mut merged = float_groups(PercentileParamState::Pending, true);
+        merged.merge_batch(&state, &[0, 1, 2, 3], 4)?;
+        assert_eq!(
+            merged.evaluate(EmitTo::All)?.as_primitive::<Float64Type>(),
+            &expected
+        );
+        Ok(())
     }
 
     #[test]
