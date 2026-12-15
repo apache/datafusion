@@ -2302,7 +2302,10 @@ fn project_with_validation(
                 _ => {
                     let current = output_name(expr);
                     let is_dup = name_counts[&current] > 1;
-                    if !reserved.contains(field.name()) || is_dup {
+                    if !reserved.contains(field.name())
+                        || is_dup
+                        || reserved.contains(&current)
+                    {
                         let name = next_unique_name(field.name(), i, &mut reserved);
                         *expr = std::mem::take(expr).alias(name);
                     } else {

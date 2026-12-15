@@ -1541,5 +1541,29 @@ SELECT 10 AS x, 20 AS x, b AS a FROM set_alias_t GROUP BY a;
 10 20 1
 10 20 2
 
+# Earlier position aliased to a later unaliased expression's default name while
+# the later position's left-branch field name is reserved.
+query III rowsort
+SELECT 0 AS "Int64(2)", 0 AS z, 0 AS w
+UNION ALL
+SELECT 5, 2, 7 AS z;
+----
+0 0 0
+5 2 7
+
+# Swapped and overlapping aliases in INTERSECT / EXCEPT still pair by position.
+query II
+SELECT 1 AS p, 2 AS q
+INTERSECT
+SELECT 1 AS q, 2 AS p;
+----
+1 2
+
+query III
+SELECT 1 AS p, 2 AS q, 3 AS r
+EXCEPT
+SELECT 1 AS q, 2 AS z, 3 AS p;
+----
+
 statement ok
 DROP TABLE set_alias_t;
