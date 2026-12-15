@@ -105,6 +105,8 @@ fn evaluate_list(
 fn try_evaluate_constant_list(
     list: &[Arc<dyn PhysicalExpr>],
 ) -> Result<Option<ArrayRef>> {
+    // A CASE that reads a column can still return a scalar for a particular
+    // batch, so require literal leaves before treating the list as constant.
     for expr in list {
         if expr.exists(|e| {
             Ok(e.is_volatile_node() || (e.children().is_empty() && !e.is::<Literal>()))
@@ -119,7 +121,13 @@ fn try_evaluate_constant_list(
         vec![],
         &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
-    Ok(evaluate_list(list, &batch).ok())
+    match evaluate_list(list, &batch) {
+        Ok(array) => Ok(Some(array)),
+        Err(_) => {
+            // Fall back to evaluating the list at runtime.
+            Ok(None)
+        }
+    }
 }
 
 /// Asserts that the InList expression's data type matches a list element's
