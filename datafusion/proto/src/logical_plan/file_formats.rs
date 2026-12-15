@@ -301,10 +301,7 @@ mod parquet {
         #[test]
         fn try_decode_file_format_defaults_empty_writer_version() {
             let proto = TableParquetOptionsProto {
-                global: Some(ParquetOptionsProto {
-                    max_row_group_size: 1,
-                    ..Default::default()
-                }),
+                global: Some(ParquetOptionsProto::default()),
                 ..Default::default()
             };
 
