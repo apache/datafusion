@@ -183,6 +183,35 @@ WHERE arrow_field(s['value'])['name'] = 'value'
 statement ok
 DROP TABLE arrow_field_leaves;
 
+# Merging projections must preserve the fields of the replaced column references.
+statement ok
+CREATE TABLE arrow_field_merge(id INT NOT NULL, x TEXT) AS VALUES (1, 'ab'), (2, 'Cd'), (3, NULL);
+
+query ITT rowsort
+SELECT id, arrow_field(y)['name'], arrow_field(z)['name']
+FROM (SELECT id, upper(x) AS y, lower(x) AS z FROM arrow_field_merge);
+----
+1 y z
+2 y z
+3 y z
+
+# Physical projection merging must preserve fields without logical optimization.
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+query TI rowsort
+SELECT arrow_field(y)['name'], id + 1 FROM (SELECT upper(x) AS y, id FROM arrow_field_merge);
+----
+y 2
+y 3
+y 4
+
+statement ok
+SET datafusion.optimizer.max_passes = 3;
+
+statement ok
+DROP TABLE arrow_field_merge;
+
 # Boolean lowering clones expressions and changes the physical tree shape.
 query TT
 SELECT concat(CAST((arrow_field(upper(x))['name'] = 'upper') IS TRUE AS TEXT), '!'), upper(x)
