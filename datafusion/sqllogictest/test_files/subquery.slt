@@ -5184,11 +5184,26 @@ SELECT win_outer.k, (SELECT b.x FROM (SELECT 1 AS x FROM (SELECT count(*) AS c F
 2 1
 5 1
 
-# An aggregate without `GROUP BY` returns a row for an outer row without a match.
-# A window above it keeps the subquery correlated, whatever node sits between
-# them. The right answer for each scalar case is `(1, 1), (2, 1), (5, 1)`.
+# A global count produces one row per binding, even for the unmatched key 5.
+# DISTINCT keeps that row, so the window counts one row for every key.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT DISTINCT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT DISTINCT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # A Filter that cannot be evaluated on an empty input.
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery

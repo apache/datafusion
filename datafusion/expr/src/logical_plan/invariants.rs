@@ -12,7 +12,7 @@ use crate::{
     Aggregate, DmlStatement, Expr, Filter, Join, JoinType, LogicalPlan, Window, WriteOp,
     expr::{Exists, InSubquery, SetComparison, in_subquery_tuple_values},
     expr_rewriter::strip_outer_reference,
-    utils::{collect_subquery_cols, split_conjunction},
+    utils::{at_most_one, collect_subquery_cols, split_conjunction},
 };
 
 use super::Extension;
@@ -189,7 +189,7 @@ pub fn check_subquery_expr(
                     }
                 }
                 _ => {
-                    if inner_plan.max_rows().is_some_and(|max_row| max_row <= 1) {
+                    if at_most_one(inner_plan) {
                         Ok(())
                     } else {
                         plan_err!(

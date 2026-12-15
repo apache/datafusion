@@ -4,6 +4,8 @@
 
 #[path = "top_down_decorrelation/aggregates.rs"]
 mod aggregates;
+#[path = "top_down_decorrelation/cardinality.rs"]
+mod cardinality;
 #[path = "top_down_decorrelation/cases.rs"]
 mod cases;
 #[path = "top_down_decorrelation/consumers.rs"]

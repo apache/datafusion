@@ -52,6 +52,7 @@ use datafusion_common::format::{ExplainAnalyzeCategories, ExplainFormat, MetricT
 use datafusion_common::metadata::{
     check_metadata_with_storage_equal, merge_metadata_for_union,
 };
+use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -1549,43 +1550,33 @@ impl LogicalPlan {
         )
     }
 
-    /// Returns the maximum number of rows that this plan can output, if known.
+    /// Returns a guaranteed upper bound on the rows produced by one invocation.
     ///
-    /// If `None`, the plan can return any number of rows.
-    /// If `Some(n)` then the plan can return at most `n` rows but may return fewer.
+    /// Each invocation of a correlated subquery has its own outer row. A bound
+    /// of `Some(1)` permits zero or one result for each such row. `None` means
+    /// no bound is known, including when a bound would overflow [`usize`].
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     pub fn max_rows(self: &LogicalPlan) -> Option<usize> {
         match self {
-            LogicalPlan::Projection(Projection { input, .. }) => input.max_rows(),
-            LogicalPlan::Filter(filter) => {
-                if filter.is_scalar() {
-                    Some(1)
-                } else {
-                    filter.input.max_rows()
-                }
-            }
-            LogicalPlan::Window(Window { input, .. }) => input.max_rows(),
-            LogicalPlan::Aggregate(Aggregate {
-                input, group_expr, ..
-            }) => {
-                // Empty group_expr will return Some(1)
-                if group_expr
-                    .iter()
-                    .all(|expr| matches!(expr, Expr::Literal(_, _)))
-                {
-                    Some(1)
-                } else {
-                    input.max_rows()
-                }
-            }
-            LogicalPlan::Sort(Sort { input, fetch, .. }) => {
-                match (fetch, input.max_rows()) {
-                    (Some(fetch_limit), Some(input_max)) => {
-                        Some(input_max.min(*fetch_limit))
-                    }
-                    (Some(fetch_limit), None) => Some(*fetch_limit),
-                    (None, Some(input_max)) => Some(input_max),
-                    (None, None) => None,
-                }
+            LogicalPlan::Projection(Projection { input, .. })
+            | LogicalPlan::Window(Window { input, .. })
+            | LogicalPlan::Repartition(Repartition { input, .. })
+            | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+            | LogicalPlan::Distinct(
+                Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
+            ) => input.max_rows(),
+            LogicalPlan::Filter(filter) if filter.is_scalar() => Some(1),
+            LogicalPlan::Filter(filter) => filter.input.max_rows(),
+            LogicalPlan::Aggregate(aggregate) => aggregate.max_rows(),
+            LogicalPlan::Sort(Sort { input, .. })
+            | LogicalPlan::Limit(Limit { input, .. }) => {
+                let skip = self.skip().ok().flatten().unwrap_or(0);
+                input
+                    .max_rows()
+                    .map(|rows| rows.saturating_sub(skip))
+                    .into_iter()
+                    .chain(self.fetch().ok().flatten())
+                    .min()
             }
             LogicalPlan::Join(Join {
                 left,
@@ -1593,14 +1584,14 @@ impl LogicalPlan {
                 join_type,
                 ..
             }) => match join_type {
-                JoinType::Inner => Some(left.max_rows()? * right.max_rows()?),
-                JoinType::Left | JoinType::Right | JoinType::Full => {
-                    match (left.max_rows()?, right.max_rows()?, join_type) {
-                        (0, 0, _) => Some(0),
-                        (max_rows, 0, JoinType::Left | JoinType::Full) => Some(max_rows),
-                        (0, max_rows, JoinType::Right | JoinType::Full) => Some(max_rows),
-                        (left_max, right_max, _) => Some(left_max * right_max),
-                    }
+                JoinType::Inner => left.max_rows()?.checked_mul(right.max_rows()?),
+                JoinType::Left => left.max_rows()?.checked_mul(right.max_rows()?.max(1)),
+                JoinType::Right => right.max_rows()?.checked_mul(left.max_rows()?.max(1)),
+                JoinType::Full => {
+                    let (l, r) = (left.max_rows()?, right.max_rows()?);
+                    // With m and n matched rows, at most m*n + (l-m) + (r-n)
+                    // rows survive. The maximum occurs with all or no rows matched.
+                    Some(l.checked_mul(r)?.max(l.checked_add(r)?))
                 }
                 JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
                     left.max_rows()
@@ -1610,27 +1601,17 @@ impl LogicalPlan {
                 }
             },
             LogicalPlan::AsOfJoin(AsOfJoin { left, .. }) => left.max_rows(),
-            LogicalPlan::Repartition(Repartition { input, .. }) => input.max_rows(),
-            LogicalPlan::Union(Union { inputs, .. }) => {
-                inputs.iter().try_fold(0usize, |mut acc, plan| {
-                    acc += plan.max_rows()?;
-                    Some(acc)
-                })
-            }
-            LogicalPlan::TableScan(TableScan { fetch, .. }) => *fetch,
+            LogicalPlan::Union(Union { inputs, .. }) => inputs
+                .iter()
+                .try_fold(0usize, |rows, plan| rows.checked_add(plan.max_rows()?)),
+            // Some providers ignore a pushed-down fetch. The enclosing Limit
+            // enforces the bound even when a scan returns extra rows.
+            LogicalPlan::TableScan(_) => None,
             LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row, ..
             }) => Some(usize::from(*produce_one_row)),
             LogicalPlan::RecursiveQuery(_) => None,
             LogicalPlan::Subquery(_) => None,
-            LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => input.max_rows(),
-            LogicalPlan::Limit(limit) => match limit.get_fetch_type() {
-                Ok(FetchType::Literal(s)) => s,
-                _ => None,
-            },
-            LogicalPlan::Distinct(
-                Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
-            ) => input.max_rows(),
             LogicalPlan::Values(v) => Some(v.values.len()),
             LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<ScalarCapture>() =>
@@ -1656,6 +1637,7 @@ impl LogicalPlan {
     /// value guarantees that the plan produces at least that many rows.
     ///
     /// See [`Self::max_rows`] for the corresponding upper bound.
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     pub fn min_rows(&self) -> usize {
         match self {
             LogicalPlan::Projection(Projection { input, .. })
@@ -3192,39 +3174,14 @@ impl Filter {
         })
     }
 
-    /// Is this filter guaranteed to return 0 or 1 row in a given instantiation?
-    ///
-    /// This function will return `true` if its predicate contains a conjunction of
-    /// `col(a) = <expr>`, where its schema has a unique filter that is covered
-    /// by this conjunction.
-    ///
-    /// For example, for the table:
-    /// ```sql
-    /// CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER);
-    /// ```
-    /// `Filter(a = 2).is_scalar() == true`
-    /// , whereas
-    /// `Filter(b = 2).is_scalar() == false`
-    /// and
-    /// `Filter(a = 2 OR b = 2).is_scalar() == false`
     fn is_scalar(&self) -> bool {
-        let schema = self.input.schema();
+        let dependencies = self.input.schema().functional_dependencies();
+        if dependencies.is_empty() {
+            return false;
+        }
 
-        let functional_dependencies = self.input.schema().functional_dependencies();
-        let unique_keys = functional_dependencies.iter().filter(|dep| {
-            let nullable = dep.nullable
-                && dep
-                    .source_indices
-                    .iter()
-                    .any(|&source| schema.field(source).is_nullable());
-            !nullable
-                && dep.mode == Dependency::Single
-                && dep.target_indices.len() == schema.fields().len()
-        });
-
-        let exprs = split_conjunction(&self.predicate);
-        let eq_pred_cols: HashSet<_> = exprs
-            .iter()
+        let fixed: HashSet<_> = split_conjunction(&self.predicate)
+            .into_iter()
             .filter_map(|expr| {
                 let Expr::BinaryExpr(BinaryExpr {
                     left,
@@ -3234,29 +3191,58 @@ impl Filter {
                 else {
                     return None;
                 };
-                // This is a no-op filter expression
-                if left == right {
-                    return None;
-                }
-
-                match (left.as_ref(), right.as_ref()) {
-                    (Expr::Column(_), Expr::Column(_)) => None,
-                    (Expr::Column(c), _) | (_, Expr::Column(c)) => {
-                        Some(schema.index_of_column(c).unwrap())
-                    }
-                    _ => None,
-                }
+                self.fixed_column(left, right)
+                    .or_else(|| self.fixed_column(right, left))
             })
             .collect();
 
-        // If we have a functional dependence that is a subset of our predicate,
-        // this filter is scalar
-        for key in unique_keys {
-            if key.source_indices.iter().all(|c| eq_pred_cols.contains(c)) {
-                return true;
-            }
+        // Ordinary equality excludes NULLs from every matched key component,
+        // even when the constraint permits multiple NULLs.
+        dependencies.iter().any(|dep| {
+            dep.mode == Dependency::Single
+                && !dep.source_indices.is_empty()
+                && dep.source_indices.iter().all(|c| fixed.contains(c))
+        })
+    }
+
+    fn fixed_column(&self, key: &Expr, value: &Expr) -> Option<usize> {
+        let schema = self.input.schema();
+        let source = match key {
+            Expr::Cast(cast) => cast.expr.as_ref(),
+            _ => key,
+        };
+        let index = passthrough_field_index(source, schema)?;
+        let original = schema.field(index).data_type();
+        let key_type = key.get_type(schema).ok()?;
+        let value_type = value.get_type(schema).ok()?;
+        // Before analysis the cast to the comparison type can still be implicit.
+        let common =
+            crate::type_coercion::binary::comparison_coercion(&key_type, &value_type)?;
+        if (original != &key_type && !is_injective_cast(original, &key_type))
+            || (key_type != common && !is_injective_cast(&key_type, &common))
+        {
+            return None;
         }
-        false
+
+        // An outer reference is fixed for this invocation. A subquery can
+        // capture the current inner row without a visible column reference.
+        let varies = value
+            .exists(|expr| {
+                Ok(expr.is_volatile_node()
+                    || matches!(
+                        expr,
+                        Expr::Column(_)
+                            | Expr::ScalarSubquery(_)
+                            | Expr::Exists(_)
+                            | Expr::InSubquery(_)
+                            | Expr::SetComparison(_)
+                            | Expr::AggregateFunction(_)
+                            | Expr::WindowFunction(_)
+                            | Expr::Unnest(_)
+                    ))
+            })
+            .ok()?;
+        (!varies).then_some(index)
     }
 }
 
@@ -4613,6 +4599,32 @@ impl Aggregate {
             aggr_expr,
             schema,
         })
+    }
+
+    fn max_rows(&self) -> Option<usize> {
+        // Every empty set contributes one row, even for empty input. Each
+        // other set can contribute one group per input row.
+        let (nonempty, empty) = match self.group_expr.as_slice() {
+            [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] => {
+                let empty = sets.iter().filter(|set| set.is_empty()).count();
+                (sets.len() - empty, empty)
+            }
+            [Expr::GroupingSet(GroupingSet::Rollup(keys))] => (keys.len(), 1),
+            [Expr::GroupingSet(GroupingSet::Cube(keys))] => {
+                (1usize.checked_shl(keys.len().try_into().ok()?)? - 1, 1)
+            }
+            keys if keys.iter().all(|key| matches!(key, Expr::Literal(_, _))) => {
+                return Some(1);
+            }
+            _ => return self.input.max_rows(),
+        };
+        if nonempty == 0 {
+            return Some(empty);
+        }
+        self.input
+            .max_rows()?
+            .checked_mul(nonempty)?
+            .checked_add(empty)
     }
 
     fn is_grouping_set(&self) -> bool {
@@ -7064,6 +7076,24 @@ mod tests {
             .unwrap()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn max_rows_does_not_wrap() -> Result<()> {
+        let large = table_scan(Some("employee"), &employee_schema(), None)?
+            .limit(0, Some(usize::MAX / 2))?
+            .build()?;
+        let union = LogicalPlanBuilder::from(large.clone())
+            .union(large.clone())?
+            .union(large.clone())?
+            .build()?;
+        let three =
+            LogicalPlanBuilder::values(vec![vec![lit(1)], vec![lit(2)], vec![lit(3)]])?
+                .build()?;
+        let product = LogicalPlanBuilder::from(large).cross_join(three)?.build()?;
+        assert_eq!(union.max_rows(), None);
+        assert_eq!(product.max_rows(), None);
+        Ok(())
     }
 
     #[test]

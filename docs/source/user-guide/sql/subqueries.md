@@ -698,6 +698,25 @@ query. An independent scalar subquery can share its result across outer rows.
 A **scalar** subquery returns a single value (one column of one row).
 If no rows are returned, the subquery returns NULL.
 
+A correlated scalar subquery must return at most one row **for each outer
+row**. Suppose both tables use `BIGINT` identifiers and `items.id` is unique.
+Then `WHERE items.id = o.id + 1` looks up at most one item because `o.id + 1`
+has one value throughout that lookup. For a composite key, the filter must
+fix every part of the key to establish the same bound.
+
+An expression that reads the inner row can match several unique keys.
+If `items.id` contains 1, 2 and 3, all three rows pass the following filter
+because `id % 5` equals `id` for each of them.
+
+```sql
+SELECT (SELECT id FROM items WHERE id = id % o.x)
+FROM (VALUES (5)) AS o(x);
+```
+
+DataFusion previously returned all three rows for this scalar expression.
+It rejects the query during planning when it cannot guarantee at most one
+row or check the row count at execution.
+
 With top-down decorrelation enabled, a scalar subquery in a `CASE` arm in a
 projection runs when an input row selects that arm. In this example both
 rows return `7`. If a row selects the `THEN` arm, the subquery raises a

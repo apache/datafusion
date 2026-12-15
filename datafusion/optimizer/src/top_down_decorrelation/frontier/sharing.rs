@@ -144,30 +144,18 @@ pub(super) fn demands_cte(plan: &LogicalPlan, id: MaterializedCteId) -> bool {
         {
             let left = demands_cte(&join.left, id);
             if let Some(right) = lateral_subquery(&join.right) {
-                left || (nonempty(&join.left) && demands_cte(&right.subquery, id))
+                left || (join.left.min_rows() > 0 && demands_cte(&right.subquery, id))
             } else {
                 let right = demands_cte(&join.right, id);
                 match (left, right) {
                     (true, true) => true,
-                    (true, false) => nonempty(&join.right),
-                    (false, true) => nonempty(&join.left),
+                    (true, false) => join.right.min_rows() > 0,
+                    (false, true) => join.left.min_rows() > 0,
                     (false, false) => false,
                 }
             }
         }
         _ => false,
-    }
-}
-
-fn nonempty(mut plan: &LogicalPlan) -> bool {
-    loop {
-        match plan {
-            LogicalPlan::Projection(p) => plan = &p.input,
-            LogicalPlan::SubqueryAlias(a) => plan = &a.input,
-            LogicalPlan::Values(v) => return !v.values.is_empty(),
-            LogicalPlan::EmptyRelation(r) => return r.produce_one_row,
-            _ => return false,
-        }
     }
 }
 

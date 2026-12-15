@@ -637,3 +637,39 @@ async fn materialized_sql_shares_one_volatile_producer() -> DFResult<()> {
     assert_eq!(calls.0.load(Ordering::Relaxed), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn cardinality_of_cte_sibling_controls_volatile_demand() -> DFResult<()> {
+    let ctx = enabled(4)?;
+    let calls = tickets(&ctx, "ticket");
+    for (sibling, consumed) in [
+        ("SELECT 1 WHERE false", false),
+        ("SELECT 1 LIMIT 0", false),
+        (
+            "SELECT COUNT(*) FROM (SELECT 1 WHERE false) empty_input",
+            true,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT o.id, s.x
+            FROM (VALUES (1), (2)) o(id)
+            CROSS JOIN LATERAL (
+                WITH shared(x) AS MATERIALIZED (SELECT ticket() WHERE o.id IS NOT NULL)
+                SELECT x FROM shared CROSS JOIN ({sibling}) sibling
+            ) s"
+        );
+        let result = ctx.sql(&sql).await?.collect().await;
+        if consumed {
+            assert_eq!(rows(&result?)?.len(), 2);
+            assert_eq!(calls.0.load(Ordering::Relaxed), 2);
+        } else {
+            let error = result.unwrap_err();
+            datafusion::common::assert_contains!(
+                error.to_string(),
+                "occurrence-preserving plan"
+            );
+            assert_eq!(calls.0.load(Ordering::Relaxed), 0);
+        }
+    }
+    Ok(())
+}
