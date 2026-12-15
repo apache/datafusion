@@ -18,7 +18,7 @@ FROM generate_series(1, 200000);
 
 # 1,000 left rows spread across the whole right input. They fit in one output
 # batch, so their pending rows would point into every right batch unless the
-# join copies them out as it reads the right input.
+# join flushes them as it reads the right input.
 statement ok
 CREATE VIEW asof_left AS
 SELECT value % 10 AS k, value * 200 AS ts
@@ -66,20 +66,7 @@ ON l.k = r.k
 ----
 1000 1000 100095500
 
-# One BIGINT fits in the pool. A full 8192-row output buffer would need 64 KiB.
-statement ok
-SET datafusion.runtime.memory_limit = '32K'
-
-query I
-SELECT r.payload
-FROM (VALUES (1::BIGINT)) l(ts)
-ASOF JOIN (VALUES (1::BIGINT, 2::BIGINT)) r(ts, payload)
-MATCH_CONDITION (l.ts >= r.ts)
-----
-2
-
-# Each match takes one struct from a different right batch. Buffering those
-# slices keeps the backing arrays of earlier batches alive.
+# Each match takes one struct from a different right batch under a tight limit.
 statement ok
 SET datafusion.execution.batch_size = 256
 
