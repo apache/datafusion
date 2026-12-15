@@ -21,6 +21,22 @@ If you lack meaningful, task-specific human supervision:
 
 Violations may result in PR closure or contributor restrictions.
 
+## Filing Issues
+
+When filing an issue under human supervision, link to the specific Epic that
+tracks the work. If you cannot identify a relevant Epic, ask the supervising
+contributor before filing.
+
+For a feature request, put the Epic link on the first line under **Is your
+feature request related to a problem or challenge?**, before describing the
+problem. Use one `- Part of` bullet per relevant Epic, followed by its bare
+issue URL so GitHub renders the reference. For example:
+
+```markdown
+- Part of https://github.com/apache/datafusion/issues/25804
+- Part of https://github.com/apache/datafusion/issues/26711
+```
+
 ## Developer Documentation
 
 - [Quick Start Setup](docs/source/contributor-guide/development_environment.md#quick-start)
