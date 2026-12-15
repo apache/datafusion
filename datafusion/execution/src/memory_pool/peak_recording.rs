@@ -222,6 +222,11 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // The total, and so the peak and the drift, stays the same
+        self.inner.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
@@ -245,6 +250,16 @@ mod tests {
         )));
         let pool = Arc::clone(&recording) as Arc<dyn MemoryPool>;
         (recording, pool)
+    }
+
+    #[test]
+    fn transfer_keeps_the_peak() {
+        let (recording, pool) = pool(100);
+        let a = MemoryConsumer::new("a").register(&pool);
+        let b = MemoryConsumer::new("b").register(&pool);
+        a.try_grow(40).unwrap();
+        a.transfer_to(&b, 20).unwrap();
+        assert_eq!(recording.peak_reserved(), 40);
     }
 
     #[test]
