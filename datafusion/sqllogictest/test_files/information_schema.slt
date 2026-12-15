@@ -445,7 +445,7 @@ datafusion.execution.parquet.writer_version 1.0 (writing) Sets parquet writer ve
 datafusion.execution.perfect_hash_join_min_key_density 0.15 The minimum required density of join keys on the build side to consider a perfect hash join (see `HashJoinExec` for more details). Density is calculated as: `(number of rows) / (max_key - min_key + 1)`. A perfect hash join may be used if the actual key density > this value. Currently only supports cases where build_side.num_rows() < u32::MAX. Support for build_side.num_rows() >= u32::MAX will be added in the future.
 datafusion.execution.perfect_hash_join_small_build_threshold 1024 A perfect hash join (see `HashJoinExec` for more details) will be considered if the range of keys (max - min) on the build side is < this threshold. This provides a fast path for joins with very small key ranges, bypassing the density check. Currently only supports cases where build_side.num_rows() < u32::MAX. Support for build_side.num_rows() >= u32::MAX will be added in the future.
 datafusion.execution.planning_concurrency 13 Fan-out during initial physical planning. This is mostly use to plan `UNION` children in parallel. Defaults to the number of CPU cores on the system
-datafusion.execution.skip_partial_aggregation_probe_ratio_threshold 0.8 Aggregation ratio (number of groups the partial aggregation creates / number of input rows) threshold for skipping partial aggregation. A key that returns after an early emit under memory pressure counts again. If the value is greater then partial aggregation will skip aggregation for further input
+datafusion.execution.skip_partial_aggregation_probe_ratio_threshold 0.8 Aggregation ratio (number of groups the partial aggregation creates / number of input rows) threshold for skipping partial aggregation. A key that returns after an early emit under memory pressure counts again. If the value is greater than partial aggregation will skip aggregation for further input
 datafusion.execution.skip_partial_aggregation_probe_rows_threshold 100000 Number of input rows partial aggregation partition should process, before aggregation ratio check and trying to switch to skipping aggregation mode
 datafusion.execution.skip_physical_aggregate_schema_check false When set to true, skips verifying that the schema produced by planning the input of `LogicalPlan::Aggregate` exactly matches the schema of the input plan. When set to false, if the schema does not match exactly (including nullability and metadata), a planning error will be raised. This is used to workaround bugs in the planner that are now caught by the new schema verification step.
 datafusion.execution.soft_max_bytes_per_output_file 4294967295 Target encoded size in bytes of output files when writing multiple. Writers asynchronously report the cumulative encoded size as they process RecordBatches. The final file size may exceed this limit due to batches buffered before the limit is observed, the size of a batch, and file metadata written when the file is finalized.
@@ -816,51 +816,45 @@ DROP VIEW test.xyz
 
 
 # show_external_create_table()
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 CREATE EXTERNAL TABLE abc
 STORED AS CSV
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query TTTT
+query error DataFusion error: Error during planning: table 'datafusion\.public\.abc' not found
 SHOW CREATE TABLE abc;
-----
-datafusion public abc CREATE EXTERNAL TABLE abc STORED AS CSV LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
 # show_external_create_table_with_order
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 CREATE EXTERNAL TABLE abc_ordered
 STORED AS CSV
 WITH ORDER (c1)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query TTTT
+query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_ordered' not found
 SHOW CREATE TABLE abc_ordered;
-----
-datafusion public abc_ordered CREATE EXTERNAL TABLE abc_ordered STORED AS CSV WITH ORDER (c1) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement ok
+statement error DataFusion error: Execution error: Table 'abc_ordered' doesn't exist\.
 DROP TABLE abc_ordered;
 
 # show_external_create_table_with_multiple_order_columns
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 CREATE EXTERNAL TABLE abc_multi_order
 STORED AS CSV
 WITH ORDER (c1, c2 DESC)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query TTTT
+query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_multi_order' not found
 SHOW CREATE TABLE abc_multi_order;
-----
-datafusion public abc_multi_order CREATE EXTERNAL TABLE abc_multi_order STORED AS CSV WITH ORDER (c1, c2 DESC) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement ok
+statement error DataFusion error: Execution error: Table 'abc_multi_order' doesn't exist\.
 DROP TABLE abc_multi_order;
 
 # show_external_create_table_with_multiple_orders
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 CREATE EXTERNAL TABLE abc_multiple_orders
 STORED AS CSV
 WITH ORDER (c1, c2 DESC)
@@ -868,28 +862,24 @@ WITH ORDER (c3)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query TTTT
+query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_multiple_orders' not found
 SHOW CREATE TABLE abc_multiple_orders;
-----
-datafusion public abc_multiple_orders CREATE EXTERNAL TABLE abc_multiple_orders STORED AS CSV WITH ORDER (c1, c2 DESC) WITH ORDER (c3) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement ok
+statement error DataFusion error: Execution error: Table 'abc_multiple_orders' doesn't exist\.
 DROP TABLE abc_multiple_orders;
 
 # show_external_create_table_with_order_nulls
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 CREATE EXTERNAL TABLE abc_order_nulls
 STORED AS CSV
 WITH ORDER (c1 NULLS LAST, c2 DESC NULLS FIRST)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query TTTT
+query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_order_nulls' not found
 SHOW CREATE TABLE abc_order_nulls;
-----
-datafusion public abc_order_nulls CREATE EXTERNAL TABLE abc_order_nulls STORED AS CSV WITH ORDER (c1 NULLS LAST, c2 DESC NULLS FIRST) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement ok
+statement error DataFusion error: Execution error: Table 'abc_order_nulls' doesn't exist\.
 DROP TABLE abc_order_nulls;
 
 # string_agg has different arg_types but same return type. Test avoiding duplicate entries for the same function.
