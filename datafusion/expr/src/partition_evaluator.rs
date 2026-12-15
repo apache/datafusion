@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Partition evaluation module
 
@@ -80,7 +67,14 @@ use crate::window_state::WindowAggState;
 /// |false                |true/false                    |true              | [`evaluate_all_with_rank`] |
 /// |true                 |true/false                    |true/false        | [`evaluate`]               |
 ///
+/// A function that uses the window frame can also implement
+/// [`evaluate_ranges`] and return `true` from
+/// [`evaluates_frames_independently`], so that the frames of several
+/// partitions are evaluated in one call.
+///
 /// [`evaluate`]: Self::evaluate
+/// [`evaluate_ranges`]: Self::evaluate_ranges
+/// [`evaluates_frames_independently`]: Self::evaluates_frames_independently
 /// [`evaluate_all`]: Self::evaluate_all
 /// [`evaluate_all_with_rank`]: Self::evaluate_all_with_rank
 /// [`uses_window_frame`]: Self::uses_window_frame
@@ -198,6 +192,47 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
         _range: &Range<usize>,
     ) -> Result<ScalarValue> {
         not_impl_err!("evaluate is not implemented by default")
+    }
+
+    /// Evaluate window function on the window frames of consecutive rows
+    /// in an input partition, returning one result per range.
+    ///
+    /// This is called instead of [`Self::evaluate`] for window functions
+    /// that [use the window frame](Self::uses_window_frame), with the same
+    /// `values`.
+    ///
+    /// The default implementation calls [`Self::evaluate`] for each range.
+    /// Implementing this function is an optimization: a function such as
+    /// `FIRST_VALUE`, whose result is one of the input rows, can gather
+    /// all results with a single `take` instead of creating a
+    /// [`ScalarValue`] for every row.
+    fn evaluate_ranges(
+        &mut self,
+        values: &[ArrayRef],
+        ranges: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        if let [range] = ranges {
+            return self.evaluate(values, range)?.to_array();
+        }
+        let mut results = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            results.push(self.evaluate(values, range)?);
+        }
+        ScalarValue::iter_to_array(results)
+    }
+
+    /// Returns `true` if, until [`Self::memoize`] is called, the result of
+    /// [`Self::evaluate_ranges`] for a frame depends only on the rows of
+    /// `values` inside that frame. A new evaluator can then evaluate the
+    /// frames of several partitions, concatenated in `values`, in one call.
+    ///
+    /// The default [`Self::evaluate_ranges`] builds its result with
+    /// [`ScalarValue::iter_to_array`], which gives every row of a dictionary
+    /// its own key. A function with a dictionary return type that sets this
+    /// flag should override `evaluate_ranges`, or the keys can overflow once
+    /// the partitions of one call hold more rows than the key type can index.
+    fn evaluates_frames_independently(&self) -> bool {
+        false
     }
 
     /// [`PartitionEvaluator::evaluate_all_with_rank`] is called for window

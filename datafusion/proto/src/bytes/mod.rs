@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Serialization / Deserialization to Bytes
 use crate::logical_plan::to_proto::{serialize_expr, serialize_exprs};
@@ -317,4 +304,46 @@ pub fn physical_plan_from_bytes_with_proto_converter(
         .map_err(|e| plan_datafusion_err!("Error decoding expr as protobuf: {e}"))?;
     let decode_ctx = PhysicalPlanDecodeContext::new(ctx, extension_codec);
     proto_converter.proto_to_execution_plan(&protobuf, &decode_ctx)
+}
+
+#[cfg(all(test, not(feature = "parquet")))]
+mod tests {
+    use super::logical_plan_from_bytes;
+    use crate::protobuf;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{DataFusionError, Result, TableReference, assert_contains};
+    use datafusion_execution::TaskContext;
+    use prost::Message;
+    use protobuf::listing_table_scan_node::FileFormatType;
+    use protobuf::logical_plan_node::LogicalPlanType;
+
+    #[test]
+    fn listing_scan_parquet_feature_disabled() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let node = protobuf::LogicalPlanNode {
+            logical_plan_type: Some(LogicalPlanType::ListingScan(
+                protobuf::ListingTableScanNode {
+                    table_name: Some(protobuf::TableReference::from(
+                        TableReference::bare("t"),
+                    )),
+                    paths: vec!["file:///data/t.parquet".to_owned()],
+                    file_extension: ".parquet".to_owned(),
+                    schema: Some((&schema).try_into()?),
+                    file_format_type: Some(FileFormatType::Parquet(
+                        protobuf::ParquetFormat::default(),
+                    )),
+                    ..Default::default()
+                },
+            )),
+        };
+
+        let error =
+            logical_plan_from_bytes(&node.encode_to_vec(), &TaskContext::default())
+                .unwrap_err();
+        let DataFusionError::NotImplemented(message) = error else {
+            panic!("expected NotImplemented, got {error}");
+        };
+        assert_contains!(message, "`parquet` feature is not enabled");
+        Ok(())
+    }
 }

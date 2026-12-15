@@ -1,24 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::error::{_plan_datafusion_err, _plan_err};
 use crate::metadata::{ScalarAndMetadata, check_metadata_with_storage_equal};
 use crate::{Result, ScalarValue};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::FieldRef;
 use std::collections::HashMap;
 
 /// The parameter value corresponding to the placeholder
@@ -31,20 +18,6 @@ pub enum ParamValues {
 }
 
 impl ParamValues {
-    /// Verify parameter list length and DataType
-    ///
-    /// Use [`ParamValues::verify_fields`] to ensure field metadata is considered when
-    /// computing type equality.
-    #[deprecated(since = "51.0.0", note = "Use verify_fields instead")]
-    pub fn verify(&self, expect: &[DataType]) -> Result<()> {
-        // make dummy Fields
-        let expect = expect
-            .iter()
-            .map(|dt| Field::new("", dt.clone(), true).into())
-            .collect::<Vec<_>>();
-        self.verify_fields(&expect)
-    }
-
     /// Verify parameter list length and type
     pub fn verify_fields(&self, expect: &[FieldRef]) -> Result<()> {
         match self {

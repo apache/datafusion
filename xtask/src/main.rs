@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! # DataFusion repository development tools
 //!
@@ -53,6 +40,21 @@
 //! Use `cargo xtask ci step help` to list the available steps and
 //! `cargo xtask ci step <step-name> help` for step-specific arguments.
 //!
+//! ## CI jobs and workflows
+//!
+//! A job groups CI steps; a workflow groups jobs.
+//!
+//! ```sh
+//! # Run a job
+//! cargo xtask ci job linux-datafusion-common-features
+//!
+//! # Explain its inner steps
+//! cargo xtask ci job linux-datafusion-common-features --explain
+//!
+//! # Continue after failures
+//! cargo xtask ci workflow rust --keep-going
+//! ```
+//!
 //! # Examples
 //!
 //! Show all available CI steps:
@@ -80,6 +82,8 @@
 //! ```
 
 mod ci_steps;
+mod ci_workflows;
+mod command;
 
 use std::env;
 use std::path::PathBuf;
@@ -118,17 +122,34 @@ impl Xtask {
     fn run(&self, args: &[String]) -> Result<()> {
         match args {
             [] => {
-                print!("{}", ci_steps::help());
+                print!("{}", help());
                 Ok(())
             }
             [help_arg] if ci_steps::is_help_arg(help_arg) => {
-                print!("{}", ci_steps::help());
+                print!("{}", help());
+                Ok(())
+            }
+            [ci] if ci == "ci" => {
+                print!("{}", help());
+                Ok(())
+            }
+            [ci, help_arg] if ci == "ci" && ci_steps::is_help_arg(help_arg) => {
+                print!("{}", help());
                 Ok(())
             }
             [ci, step, step_args @ ..] if ci == "ci" && step == "step" => {
-                ci_steps::run(&self.root, step_args)
+                ci_steps::run(&self.root, step_args).map_err(|error| error.to_string())
             }
-            _ => Err(format!("unknown command\n\n{}", ci_steps::help())),
+            [ci, scope, args @ ..]
+                if ci == "ci" && matches!(scope.as_str(), "job" | "workflow") =>
+            {
+                ci_workflows::run(&self.root, scope, args)
+            }
+            _ => Err(format!("unknown command\n\n{}", help())),
         }
     }
+}
+
+fn help() -> String {
+    format!("{}\n{}", ci_steps::help(), ci_workflows::help())
 }

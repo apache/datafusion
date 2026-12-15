@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Execution plan for writing data to [`DataSink`]s
 
@@ -37,6 +24,11 @@ use datafusion_physical_plan::{
     ReplaceChildrenOptions, SendableRecordBatchStream, execute_input_stream,
 };
 
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionDataSinkFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_data_sink;
 use async_trait::async_trait;
 use datafusion_physical_plan::execution_plan::{EvaluationType, SchedulingType};
 use futures::StreamExt;
@@ -73,18 +65,23 @@ pub trait DataSink: Any + DisplayAs + Debug + Send + Sync {
         context: &Arc<TaskContext>,
     ) -> Result<u64>;
 
-    /// Serialize this sink into a full protobuf plan node, if it knows how.
+    /// Serialize this sink into a [`DataSinkNode`], if it knows how.
+    /// [`DataSinkExec`] encodes its input and sort order alongside it.
     ///
-    /// Implementations can use `ctx` to encode the input plan, sink-specific
-    /// expressions, and [`DataSinkExec::encode_sort_order`].
+    /// A sink defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
+    /// Implement [`ExtensionDataSinkFromProto`] and register it so that the
+    /// decoding session can rebuild the sink from that payload.
     ///
-    /// Returning `Ok(None)` lets the caller try its extension codec instead.
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSinkExec`] with its extension codec.
+    ///
+    /// [`DataSinkNode`]: datafusion_proto_models::protobuf::DataSinkNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_sink(
         &self,
-        _exec: &DataSinkExec,
         _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSinkNode>> {
         Ok(None)
     }
 }
@@ -372,13 +369,29 @@ impl ExecutionPlan for DataSinkExec {
         self.sink.metrics()
     }
 
-    /// Delegates protobuf serialization to the underlying sink.
+    /// Wraps the [`DataSinkNode`] emitted by the underlying sink in a
+    /// `DataSinkExecNode`.
+    ///
+    /// [`DataSinkNode`]: datafusion_proto_models::protobuf::DataSinkNode
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.sink().try_to_proto(self, ctx)
+        use datafusion_proto_models::protobuf;
+        let Some(sink) = self.sink().try_to_proto_sink(ctx)? else {
+            return Ok(None);
+        };
+        let node = protobuf::DataSinkExecNode {
+            input: Some(Box::new(ctx.encode_child(self.input())?)),
+            sink: Some(sink),
+            sort_order: self.encode_sort_order(ctx)?,
+        };
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::DataSink(Box::new(node)),
+            ),
+        }))
     }
 }
 

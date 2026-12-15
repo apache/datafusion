@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for built-in mapping of SQL types to Arrow canonical extension types.
+# See: https://arrow.apache.org/docs/format/CanonicalExtensions.html
+#
+# The test context registers the canonical extension types for this file, so schema
+# introspection shows their display names, such as UUID and JSON.
+
+#######
+# UUID Extension Type
+#######
+
+# CAST to UUID preserves extension metadata
+query ?T
+SELECT CAST(X'00010203040506070809000102030506' AS UUID),
+       arrow_metadata(CAST(X'00010203040506070809000102030506' AS UUID), 'ARROW:extension:name');
+----
+00010203040506070809000102030506 arrow.uuid
+
+# Test table creation and various insertion methods (Null, Naked Binary, and Cast)
+statement ok
+CREATE TABLE test_uuid (value UUID);
+
+query TTT
+DESCRIBE test_uuid;
+----
+value UUID YES
+
+# 1. NULL insertion
+statement ok
+INSERT INTO test_uuid VALUES (NULL);
+
+# 2. Exercises Implicit Promotion to UUID from binary
+statement ok
+INSERT INTO test_uuid VALUES (X'00010203040506070809000102030506');
+
+# 3. Explicit CAST
+statement ok
+INSERT INTO test_uuid VALUES (CAST(X'00010203040506070809000102030507' AS UUID));
+
+query T
+SELECT arrow_metadata(value, 'ARROW:extension:name') FROM test_uuid;
+----
+arrow.uuid
+arrow.uuid
+arrow.uuid
+
+# Batch of multiple values (some NULL)
+statement ok
+INSERT INTO test_uuid VALUES 
+  (CAST(X'00010203040506070809000102030506' AS UUID)),
+  (NULL),
+  (CAST(X'00010203040506070809000102030507' AS UUID));
+
+query I
+SELECT COUNT(*) FROM test_uuid;
+----
+6
+
+statement ok
+DROP TABLE test_uuid;
+
+#######
+# JSON Extension Type
+#######
+
+# CAST to JSON preserves extension metadata
+query TT
+SELECT CAST('{"a": 1}' AS JSON),
+       arrow_metadata(CAST('{"a": 1}' AS JSON), 'ARROW:extension:name');
+----
+{"a": 1} arrow.json
+
+statement ok
+CREATE TABLE test_json (data JSON);
+
+query TTT
+DESCRIBE test_json;
+----
+data JSON YES
+
+# 1. NULL insertion
+statement ok
+INSERT INTO test_json VALUES (NULL);
+
+# 2. Bare string literal (Implicit Promotion)
+statement ok
+INSERT INTO test_json VALUES ('{"bare": "literal"}');
+
+# 3. Explicit CAST
+statement ok
+INSERT INTO test_json VALUES (CAST('{"hello": "world"}' AS JSON));
+
+query T
+SELECT arrow_metadata(data, 'ARROW:extension:name') FROM test_json;
+----
+arrow.json
+arrow.json
+arrow.json
+
+# Verify Type Decay: Concatenation results in a bare Utf8 string
+query T
+SELECT arrow_metadata(data || '{"extra": 1}', 'ARROW:extension:name') FROM test_json;
+----
+NULL
+NULL
+NULL
+
+statement ok
+DROP TABLE test_json;
+
+#######
+# Schema introspection
+#######
+
+statement ok
+set datafusion.catalog.information_schema = true;
+
+statement ok
+CREATE TABLE test_ext (u UUID, j JSON, i INT NOT NULL);
+
+query TTTTTT
+SHOW COLUMNS FROM test_ext;
+----
+datafusion public test_ext u UUID YES
+datafusion public test_ext j JSON YES
+datafusion public test_ext i Int32 NO
+
+query TT
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_name = 'test_ext'
+ORDER BY ordinal_position;
+----
+u UUID
+j JSON
+i Int32
+
+# `DESCRIBE` of a query shows the display name of its output columns. Columns computed
+# from an extension type column keep its display name only if they keep the extension type
+query TTT
+DESCRIBE SELECT u, arrow_cast(u, 'FixedSizeBinary(16)') AS raw, j, i FROM test_ext;
+----
+u UUID YES
+raw FixedSizeBinary(16) YES
+j JSON YES
+i Int32 NO
+
+statement ok
+CREATE VIEW test_ext_view AS SELECT u, arrow_cast(u, 'FixedSizeBinary(16)') AS raw FROM test_ext;
+
+query TTT
+DESCRIBE test_ext_view;
+----
+u UUID YES
+raw FixedSizeBinary(16) YES
+
+statement ok
+DROP VIEW test_ext_view;
+
+statement ok
+DROP TABLE test_ext;
+
+statement ok
+RESET datafusion.catalog.information_schema;
+
+#######
+# Error Handling
+#######
+
+# Error: Cannot cast an integer to UUID
+statement error Unsupported CAST from Int64 to FixedSizeBinary\(16\)
+SELECT CAST(12345 AS UUID);
+
+# Error: Cannot cast a short string to UUID
+statement error Unsupported CAST from Utf8 to FixedSizeBinary\(16\)
+SELECT CAST('too-short' AS UUID);
+
+# This should trigger cast plan_err: "Types don't match and no valid cast exists"
+# Because 'not-a-uuid' is Utf8, and it's being compared to a UUID target in a VALUES list.
+statement ok
+CREATE TABLE t1 (id UUID);
+
+# Then, try to insert the invalid type
+statement error Types don't match and no valid cast exists, received data of type Utf8 for field of type FixedSizeBinary\(16\)
+INSERT INTO t1 VALUES ('not-a-uuid');
+
+statement ok
+INSERT INTO t1 VALUES (NULL);
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+CREATE TABLE t (id UUID);
+
+statement ok
+INSERT INTO t VALUES
+  (CAST(arrow_cast(X'00010203040506070809000102030506', 'FixedSizeBinary(16)') AS UUID));
+
+# Verify t.id actually has arrow.uuid metadata
+query T
+SELECT arrow_metadata(id, 'ARROW:extension:name') FROM t;
+----
+arrow.uuid
+
+# UUID with a bare Binary literal is Binary, as in 56.0.0, until #27383 can
+# coerce the literal to UUID; UNION no longer fails with an internal error
+query ?TT
+SELECT id, arrow_typeof(id), arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION
+  SELECT X'00010203040506070809000102030507'
+) ORDER BY id;
+----
+00010203040506070809000102030506 Binary NULL
+00010203040506070809000102030507 Binary NULL
+
+query ?TT
+SELECT id, arrow_typeof(id), arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION ALL
+  SELECT X'00010203040506070809000102030507'
+) ORDER BY id;
+----
+00010203040506070809000102030506 Binary NULL
+00010203040506070809000102030507 Binary NULL
+
+# A plain FixedSizeBinary(16) keeps the UUID type, as in 56.0.0
+query ?T
+SELECT id, arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION ALL
+  SELECT arrow_cast(X'00010203040506070809000102030507', 'FixedSizeBinary(16)')
+) ORDER BY id;
+----
+00010203040506070809000102030506 arrow.uuid
+00010203040506070809000102030507 arrow.uuid
+
+# The coerced storage type (Utf8View) already carries arrow.json in one input
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+  UNION ALL
+  SELECT with_metadata(arrow_cast('{"b":2}', 'Utf8View'), 'ARROW:extension:name', 'arrow.json')
+) ORDER BY j;
+----
+{"a":1} arrow.json
+{"b":2} arrow.json
+
+# Extension metadata that differs only in its bytes is not an error (#26810)
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION ALL
+  SELECT with_metadata(with_metadata('{"b":2}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{ }')
+);
+----
+arrow.json
+arrow.json
+
+# As in the physical union, the last input's extension metadata wins
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:metadata') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION
+  SELECT with_metadata(with_metadata('{"b":2}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{ }')
+);
+----
+{ }
+{ }
+
+# Utf8View never carried arrow.json in any input, so the result drops it
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json') AS j
+  UNION ALL
+  SELECT arrow_cast('{"b":2}', 'Utf8View')
+) ORDER BY j;
+----
+{"a":1} NULL
+{"b":2} NULL
+
+# Extension metadata of an input cast to Utf8View is not kept
+query TT
+SELECT j, arrow_metadata(j, 'ARROW:extension:metadata') FROM (
+  SELECT with_metadata(with_metadata('{"a":1}', 'ARROW:extension:name', 'arrow.json'), 'ARROW:extension:metadata', '{}') AS j
+  UNION
+  SELECT with_metadata(arrow_cast('{"b":2}', 'Utf8View'), 'ARROW:extension:name', 'arrow.json')
+) ORDER BY j;
+----
+{"a":1} NULL
+{"b":2} NULL
+
+# NULL inputs keep their extension type when every input is NULL
+query T
+SELECT arrow_metadata(j, 'ARROW:extension:name') FROM (
+  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque') AS j
+  UNION
+  SELECT with_metadata(NULL, 'ARROW:extension:name', 'arrow.opaque')
+);
+----
+arrow.opaque
+
+# NULL branch does not force incompatibility and preserves extension metadata
+query T
+SELECT arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION ALL
+  SELECT NULL
+) LIMIT 1;
+----
+arrow.uuid
+
+# UNION between two UUID columns works and preserves arrow.uuid
+query T
+SELECT arrow_metadata(id, 'ARROW:extension:name') FROM (
+  SELECT id FROM t
+  UNION
+  SELECT CAST(arrow_cast(X'00010203040506070809000102030507', 'FixedSizeBinary(16)') AS UUID)
+);
+----
+arrow.uuid
+arrow.uuid
+
+statement ok
+DROP TABLE t;

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Shared test helpers for the colocated `try_to_proto` / `try_from_proto`
 //! plan unit tests.
@@ -54,6 +41,7 @@ use datafusion_proto_models::protobuf::{
 
 use crate::ExecutionPlan;
 use crate::empty::EmptyExec;
+use crate::materialized_cte::MaterializedCteBuffer;
 use crate::proto::{ExecutionPlanDecode, ExecutionPlanEncode};
 
 /// The schema shared by the stub child plans: `a: Int32, b: Int32`.
@@ -318,6 +306,14 @@ impl ExecutionPlanDecode for StubPlanDecoder {
     fn decode_udwf(&self, name: &str, _payload: Option<&[u8]>) -> Result<Arc<WindowUDF>> {
         internal_err!("stub decoder cannot decode the window UDF {name}")
     }
+
+    fn materialized_cte_buffer(
+        &self,
+        _encoded_id: u64,
+        name: &str,
+    ) -> Result<Arc<MaterializedCteBuffer>> {
+        internal_err!("stub decoder cannot decode the materialized CTE {name}")
+    }
 }
 
 /// Minimal extension plans for the [`crate::proto::registry`] tests.
@@ -525,5 +521,15 @@ impl ExecutionPlanDecode for UnreachablePlanDecoder {
         _payload: Option<&[u8]>,
     ) -> Result<Arc<WindowUDF>> {
         unreachable!("decode_udwf must not be reached when the node is rejected")
+    }
+
+    fn materialized_cte_buffer(
+        &self,
+        _encoded_id: u64,
+        _name: &str,
+    ) -> Result<Arc<MaterializedCteBuffer>> {
+        unreachable!(
+            "materialized_cte_buffer must not be reached when the node is rejected"
+        )
     }
 }

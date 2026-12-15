@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::{Arc, Weak};
 
@@ -94,15 +81,15 @@ impl DynamicObjectStoreCatalogProvider {
 }
 
 impl CatalogProvider for DynamicObjectStoreCatalogProvider {
-    fn schema_names(&self) -> Vec<String> {
+    fn schema_names(&self) -> Result<Vec<String>> {
         self.inner.schema_names()
     }
 
-    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+    fn schema(&self, name: &str) -> Result<Option<Arc<dyn SchemaProvider>>> {
         let state = self.state.clone();
-        self.inner.schema(name).map(|schema| {
+        Ok(self.inner.schema(name)?.map(|schema| {
             Arc::new(DynamicObjectStoreSchemaProvider::new(schema, state)) as _
-        })
+        }))
     }
 
     fn register_schema(
@@ -133,7 +120,7 @@ impl DynamicObjectStoreSchemaProvider {
 
 #[async_trait]
 impl SchemaProvider for DynamicObjectStoreSchemaProvider {
-    fn table_names(&self) -> Vec<String> {
+    fn table_names(&self) -> Result<Vec<String>> {
         self.inner.table_names()
     }
 
@@ -208,7 +195,7 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
         self.inner.deregister_table(name)
     }
 
-    fn table_exist(&self, name: &str) -> bool {
+    fn table_exist(&self, name: &str) -> Result<bool> {
         self.inner.table_exist(name)
     }
 }
@@ -243,12 +230,22 @@ mod tests {
             ctx.state().catalog_list().clone(),
             ctx.state_weak_ref(),
         ) as &dyn CatalogProviderList;
+        let catalog_name = provider
+            .catalog_names()
+            .first()
+            .expect("default catalog should exist")
+            .clone();
         let catalog = provider
-            .catalog(provider.catalog_names().first().unwrap())
-            .unwrap();
+            .catalog(&catalog_name)
+            .expect("default catalog should be retrievable");
+        let schema_names = catalog
+            .schema_names()
+            .expect("schema names lookup should succeed");
+        let schema_name = schema_names.first().expect("default schema should exist");
         let schema = catalog
-            .schema(catalog.schema_names().first().unwrap())
-            .unwrap();
+            .schema(schema_name)
+            .expect("schema lookup should succeed")
+            .expect("default schema should be retrievable");
         (ctx, schema)
     }
 

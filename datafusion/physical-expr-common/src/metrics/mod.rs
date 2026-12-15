@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Metrics for recording information about execution
 
@@ -102,28 +89,17 @@ impl Display for Metric {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.value.name())?;
 
-        let mut iter = self
-            .partition
-            .iter()
-            .map(|partition| Label::new("partition", partition.to_string()))
-            .chain(self.labels().iter().cloned())
-            .peekable();
-
-        // print out the labels specially
-        if iter.peek().is_some() {
-            write!(f, "{{")?;
-
-            let mut is_first = true;
-            for i in iter {
-                if !is_first {
-                    write!(f, ", ")?;
-                } else {
-                    is_first = false;
-                }
-
-                write!(f, "{i}")?;
-            }
-
+        let mut is_first = true;
+        if let Some(partition) = self.partition {
+            write!(f, "{{partition={partition}")?;
+            is_first = false;
+        }
+        for label in &self.labels {
+            f.write_str(if is_first { "{" } else { ", " })?;
+            is_first = false;
+            write!(f, "{label}")?;
+        }
+        if !is_first {
             write!(f, "}}")?;
         }
 
@@ -622,10 +598,9 @@ impl Display for Label {
 
 /// A label name or value.
 ///
-/// String literals preserve the existing allocation-free path. Dynamic strings
-/// can be stored behind [`Arc<str>`], so cloning a [`Label`] only increments an
-/// atomic reference count and does not allocate or copy the underlying string
-/// data.
+/// String literals preserve the existing allocation-free path. Short integer
+/// values are stored inline, and dynamic strings are stored behind [`Arc<str>`],
+/// so cloning a [`Label`] does not allocate or copy the underlying string data.
 #[derive(Clone)]
 pub struct LabelValue(LabelValueInner);
 
@@ -638,14 +613,30 @@ pub struct LabelValue(LabelValueInner);
 enum LabelValueInner {
     Static(&'static str),
     Shared(Arc<str>),
+    Inline { len: u8, buf: [u8; 22] },
 }
 
 impl LabelValue {
+    fn from_u64(value: u64) -> Self {
+        use std::io::Write;
+
+        let mut buf = [0; 22];
+        let mut unused = &mut buf[..];
+        // u64::MAX has 20 digits, so the write always fits
+        write!(unused, "{value}").expect("integer label fits inline");
+        let len = (22 - unused.len()) as u8;
+        Self(LabelValueInner::Inline { len, buf })
+    }
+
     /// Return this label value as a string slice.
     pub fn as_str(&self) -> &str {
         match &self.0 {
             LabelValueInner::Static(value) => value,
             LabelValueInner::Shared(value) => value.as_ref(),
+            LabelValueInner::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)])
+                    .expect("inline label values contain only ASCII digits")
+            }
         }
     }
 }
@@ -665,6 +656,12 @@ impl From<String> for LabelValue {
 impl From<Arc<str>> for LabelValue {
     fn from(value: Arc<str>) -> Self {
         Self(LabelValueInner::Shared(value))
+    }
+}
+
+impl From<usize> for LabelValue {
+    fn from(value: usize) -> Self {
+        Self::from_u64(value as u64)
     }
 }
 
@@ -769,6 +766,19 @@ mod tests {
         assert_eq!(borrowed, shared);
         assert_eq!(borrowed.to_string(), owned.to_string());
         assert_eq!(borrowed.to_string(), shared.to_string());
+    }
+
+    #[test]
+    fn test_label_integer_values_are_inline_and_string_compatible() {
+        let zero = Label::new("partition", 0usize);
+        let max = Label::new("partition", usize::MAX);
+        let string = Label::new("partition", usize::MAX.to_string());
+
+        assert!(matches!(max.value.0, LabelValueInner::Inline { .. }));
+        assert_eq!(zero.value(), "0");
+        assert_eq!(max.value(), usize::MAX.to_string());
+        assert_eq!(max, string);
+        assert_eq!(max.to_string(), format!("partition={}", usize::MAX));
     }
 
     #[test]

@@ -1,27 +1,25 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! # Examples demonstrating DataFusion's plan serialization via the `datafusion-proto` crate
 //!
-//! These examples show how to use multiple extension codecs for serialization / deserialization.
+//! These examples show how to serialize plans that contain extension types defined
+//! outside the core DataFusion crate.
+//!
+//! Start with [`extension_crate`]. It shows the recommended path: each type
+//! serializes itself, and a crate registers all of its types with one function.
+//! [`extension_plan_registry`] uses the same path for plans from two independent
+//! crates. [`composed_extension_codec`] and [`expression_deduplication`] use a
+//! [`PhysicalExtensionCodec`], the older path, which also serves types that
+//! cannot serialize themselves. <https://github.com/apache/datafusion/issues/28177>
+//! tracks unifying the two paths.
+//!
+//! [`PhysicalExtensionCodec`]: datafusion_proto::physical_plan::PhysicalExtensionCodec
 //!
 //! ## Usage
 //! ```bash
-//! cargo run --example proto -- [all|composed_extension_codec|expression_deduplication|extension_plan_registry]
+//! cargo run --example proto -- [all|composed_extension_codec|expression_deduplication|extension_crate|extension_plan_registry]
 //! ```
 //!
 //! Each subcommand runs a corresponding example:
@@ -33,11 +31,18 @@
 //! - `expression_deduplication`
 //!   (file: expression_deduplication.rs, desc: Example of expression caching/deduplication using the codec decorator pattern)
 //!
+//! - `extension_crate`
+//!   (file: extension_crate.rs, desc: Recommended path. A crate whose custom expression, plan, file source and UDF serialize, with one function that registers them)
+//!
 //! - `extension_plan_registry`
 //!   (file: extension_plan_registry.rs, desc: Decode two crates' extension plans by name, with no composed codec)
 
+// The module docs link to the example modules, which are private
+#![allow(rustdoc::private_intra_doc_links)]
+
 mod composed_extension_codec;
 mod expression_deduplication;
+mod extension_crate;
 mod extension_plan_registry;
 
 use datafusion::error::{DataFusionError, Result};
@@ -50,6 +55,7 @@ enum ExampleKind {
     All,
     ComposedExtensionCodec,
     ExpressionDeduplication,
+    ExtensionCrate,
     ExtensionPlanRegistry,
 }
 
@@ -74,6 +80,7 @@ impl ExampleKind {
             ExampleKind::ExpressionDeduplication => {
                 expression_deduplication::expression_deduplication()?
             }
+            ExampleKind::ExtensionCrate => extension_crate::extension_crate().await?,
             ExampleKind::ExtensionPlanRegistry => {
                 extension_plan_registry::extension_plan_registry()?
             }

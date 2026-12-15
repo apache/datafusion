@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
     Array, ArrowPrimitiveType, AsArray, Float32Array, Float64Array, PrimitiveArray,
@@ -32,6 +19,7 @@ use datafusion::logical_expr::registry::{
     ExtensionTypeRegistration, ExtensionTypeRegistry, MemoryExtensionTypeRegistry,
 };
 use datafusion::prelude::SessionContext;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::sync::Arc;
@@ -41,6 +29,9 @@ use std::sync::Arc;
 pub async fn temperature_example() -> Result<()> {
     let ctx = create_session_context()?;
     register_temperature_table(&ctx).await?;
+
+    // Print the schema of the example table
+    ctx.sql("DESCRIBE example").await?.show().await?;
 
     // Print the example table with the custom pretty-printer.
     ctx.table("example").await?.show().await
@@ -223,6 +214,10 @@ impl DFExtensionType for TemperatureExtensionType {
         Some(self.temperature_unit.serialize())
     }
 
+    fn display_name(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed("TEMPERATURE"))
+    }
+
     fn create_array_formatter<'fmt>(
         &self,
         array: &'fmt dyn Array,
@@ -308,6 +303,27 @@ mod tests {
         | New York | 18.98 °C | 66.16 °F   | 292.13 K |
         | Sydney   | 25.00 °C | 77.00 °F   | 298.15 K |
         +----------+----------+------------+----------+
+        "
+        );
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_print_describe() -> Result<()> {
+        let ctx = create_session_context()?;
+        register_temperature_table(&ctx).await?;
+
+        assert_snapshot!(
+            ctx.sql("DESCRIBE example").await?.to_string().await?,
+            @"
+        +-------------+-------------+-------------+
+        | column_name | data_type   | is_nullable |
+        +-------------+-------------+-------------+
+        | city        | Utf8        | NO          |
+        | celsius     | TEMPERATURE | NO          |
+        | fahrenheit  | TEMPERATURE | NO          |
+        | kelvin      | TEMPERATURE | NO          |
+        +-------------+-------------+-------------+
         "
         );
 

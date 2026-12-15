@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! DataFusion SQL benchmark runner.
 
@@ -57,6 +44,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() {
+    datafusion_benchmarks::util::configure_allocator();
     env_logger::init();
     if let Err(error) = run_cli().await {
         eprintln!("Error: {error}");
@@ -762,10 +750,14 @@ async fn run_simple_benchmark(
     run.set_memory_pool(&ctx.runtime_env().memory_pool);
     run.start_new_case(&case_name);
 
-    for iteration in 0..config.common.iterations {
+    let mut sampler = config.common.sampler();
+    while let Some(iteration) = sampler.next_iteration() {
         let start = Instant::now();
         let row_count = benchmark.run(ctx, false).await?;
         let elapsed = start.elapsed();
+        if !sampler.record(elapsed) {
+            continue;
+        }
         let ms = elapsed.as_secs_f64() * 1000.0;
 
         println!("{case_name} iteration {iteration}: {ms:.1} ms, {row_count} rows");
@@ -916,6 +908,11 @@ mod tests {
     fn common(iterations: usize) -> CommonOpt {
         CommonOpt {
             iterations,
+            max_time: None,
+            target_precision: 0.02,
+            max_iterations: 1000,
+            lockstep_in: None,
+            lockstep_out: None,
             partitions: None,
             batch_size: None,
             mem_pool_type: "fair".to_string(),

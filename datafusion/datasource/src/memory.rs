@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -271,15 +258,14 @@ impl DataSource for MemorySourceConfig {
     }
 
     /// Serialize this `MemorySourceConfig` as a `MemoryScanExecNode` wrapped
-    /// in a [`PhysicalPlanNode`]. Byte-compatible with the former central
-    /// `MemoryScan` arm in `datafusion-proto`.
+    /// in a [`DataSourceNode`].
     ///
-    /// [`PhysicalPlanNode`]: datafusion_proto_models::protobuf::PhysicalPlanNode
+    /// [`DataSourceNode`]: datafusion_proto_models::protobuf::DataSourceNode
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_source(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSourceNode>> {
         use datafusion_common::utils::usize_to_wire;
         use datafusion_physical_expr_common::sort_expr::sort_exprs_try_to_proto;
         use datafusion_proto_models::protobuf;
@@ -320,23 +306,19 @@ impl DataSource for MemorySourceConfig {
             });
         }
 
-        Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(
-                protobuf::physical_plan_node::PhysicalPlanType::MemoryScan(
-                    protobuf::MemoryScanExecNode {
-                        partitions: proto_partitions,
-                        schema: Some(schema.as_ref().try_into()?),
-                        projection: proto_projection,
-                        sort_information: proto_sort_information,
-                        show_sizes: *show_sizes,
-                        fetch: fetch
-                            .map(|fetch| {
-                                usize_to_wire(fetch, "MemoryScanExecNode", "fetch")
-                            })
-                            .transpose()?,
-                    },
-                ),
-            ),
+        Ok(Some(protobuf::DataSourceNode {
+            source_type: Some(protobuf::data_source_node::SourceType::Memory(
+                protobuf::MemoryScanExecNode {
+                    partitions: proto_partitions,
+                    schema: Some(schema.as_ref().try_into()?),
+                    projection: proto_projection,
+                    sort_information: proto_sort_information,
+                    show_sizes: *show_sizes,
+                    fetch: fetch
+                        .map(|fetch| usize_to_wire(fetch, "MemoryScanExecNode", "fetch"))
+                        .transpose()?,
+                },
+            )),
         }))
     }
 }
@@ -701,23 +683,16 @@ impl MemorySourceConfig {
 
 #[cfg(feature = "proto")]
 impl MemorySourceConfig {
-    /// Reconstruct a [`DataSourceExec`] wrapping a `MemorySourceConfig` from
-    /// its protobuf representation. Byte-compatible with the former central
-    /// `MemoryScan` arm in `datafusion-proto`.
-    pub fn try_from_proto(
-        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+    /// Reconstruct a `MemorySourceConfig` from its protobuf representation,
+    /// the inverse of [`DataSource::try_to_proto_source`].
+    pub fn try_from_proto_source(
+        scan: &datafusion_proto_models::protobuf::MemoryScanExecNode,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
-    ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+    ) -> Result<Self> {
         use datafusion_common::internal_datafusion_err;
         use datafusion_common::utils::usize_from_wire;
         use datafusion_physical_expr_common::sort_expr::optional_ordering_try_from_proto;
         use datafusion_proto_models::protobuf;
-
-        let scan = datafusion_physical_plan::expect_plan_variant!(
-            node,
-            protobuf::physical_plan_node::PhysicalPlanType::MemoryScan,
-            "MemorySourceConfig",
-        );
 
         // Destructure exhaustively so a newly added protobuf field must be
         // handled here instead of being silently ignored.
@@ -776,7 +751,7 @@ impl MemorySourceConfig {
         )?;
         source.sort_information = decoded_sort_information;
 
-        Ok(DataSourceExec::from_data_source(source))
+        Ok(source)
     }
 }
 

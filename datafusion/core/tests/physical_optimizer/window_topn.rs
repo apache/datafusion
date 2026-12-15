@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Tests for the WindowTopN physical optimizer rule.
 
@@ -22,6 +9,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
 use datafusion_common::ScalarValue;
@@ -39,6 +27,8 @@ use datafusion_physical_expr::expressions::{BinaryExpr, Column, col, lit};
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_physical_optimizer::window_topn::WindowTopN;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::displayable;
@@ -46,10 +36,13 @@ use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::MetricValue;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
-use datafusion_physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
+use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::partitioned_topk::{
+    PartitionedTopKExec, WindowFnKind,
+};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, create_udwf_window_expr};
-use datafusion_physical_plan::{ExecutionPlan, InputOrderMode};
+use datafusion_physical_plan::{ExecutionPlan, InputOrderMode, Partitioning};
 use insta::assert_snapshot;
 
 fn schema() -> Arc<Schema> {
@@ -458,6 +451,149 @@ fn two_window_exprs_keep_the_window_node() -> Result<()> {
     Ok(())
 }
 
+/// `ROW_NUMBER() AS rn, RANK() AS rk` over `PARTITION BY pk ORDER BY val`.
+/// Output: `[pk@0, val@1, rn@2, rk@3]`.
+fn build_rn_rk_window() -> Result<Arc<dyn ExecutionPlan>> {
+    let s = schema();
+    let input: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(Arc::clone(&s)));
+    let partition_by = vec![col("pk", &s)?];
+    let order_by = vec![PhysicalSortExpr::new_default(col("val", &s)?).asc()];
+    let window_expr = |udwf: Arc<datafusion_expr::WindowUDF>, name: &str| {
+        Ok::<_, datafusion_common::DataFusionError>(Arc::new(StandardWindowExpr::new(
+            create_udwf_window_expr(&udwf, &[], &s, name.to_string(), false)?,
+            &partition_by,
+            &order_by,
+            Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::CurrentRow,
+            )),
+        )))
+    };
+    Ok(Arc::new(BoundedWindowAggExec::try_new(
+        vec![
+            window_expr(row_number_udwf(), "rn")?,
+            window_expr(rank_udwf(), "rk")?,
+        ],
+        input,
+        InputOrderMode::Sorted,
+        true,
+    )?))
+}
+
+/// A `ProjectionExec` passing through `input`'s columns at `indices`.
+fn project(
+    input: Arc<dyn ExecutionPlan>,
+    indices: &[usize],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let exprs: Vec<(Arc<dyn datafusion_physical_expr::PhysicalExpr>, String)> = indices
+        .iter()
+        .map(|&i| {
+            let name = schema.field(i).name();
+            (
+                Arc::new(Column::new(name, i))
+                    as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                name.to_string(),
+            )
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+}
+
+/// `FilterExec(<column idx of input> <= 3)`, with the literal in the column's type.
+fn filter_lteq_3(
+    input: Arc<dyn ExecutionPlan>,
+    idx: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let field = schema.field(idx);
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new(field.name(), idx)),
+        Operator::LtEq,
+        lit(ScalarValue::UInt64(Some(3)).cast_to(field.data_type())?),
+    ));
+    Ok(Arc::new(FilterExec::try_new(predicate, input)?))
+}
+
+/// The ranking function the rewrite chose, or `None` if it did not fire.
+fn rewritten_fn(plan: Arc<dyn ExecutionPlan>) -> Result<Option<WindowFnKind>> {
+    let optimized = optimize(plan)?;
+    Ok(find_partitioned_topk(&optimized).map(|p| {
+        p.downcast_ref::<PartitionedTopKExec>()
+            .expect("find_partitioned_topk returns a PartitionedTopKExec")
+            .fn_kind()
+    }))
+}
+
+/// Stacked projections are resolved top-down: each one maps an index into its
+/// output to one into its input. Bottom-up, `rk@0` would follow `pk@0` and then
+/// `rk@2` to `rn` in the window's output.
+#[test]
+fn stacked_projections_resolve_top_down() -> Result<()> {
+    let lower = project(build_rn_rk_window()?, &[0, 2, 3])?; // [pk, rn, rk]
+    let upper = project(lower, &[2, 0])?; // [rk, pk]
+    assert_eq!(
+        rewritten_fn(filter_lteq_3(upper, 0)?)?,
+        Some(WindowFnKind::Rank)
+    );
+    Ok(())
+}
+
+/// A `RepartitionExec` keeps its input's schema, so the index passes through it.
+#[test]
+fn repartition_between_passes_the_index_through() -> Result<()> {
+    let repartition: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+        build_rn_rk_window()?,
+        Partitioning::RoundRobinBatch(4),
+    )?);
+    let projection = project(repartition, &[0, 3])?; // [pk, rk]
+    assert_eq!(
+        rewritten_fn(filter_lteq_3(projection, 1)?)?,
+        Some(WindowFnKind::Rank)
+    );
+    Ok(())
+}
+
+/// A projection that reorders the window's columns: the filter's `pk@2` maps
+/// back to `pk@0`, an input column, so the rule leaves the plan alone. Read as
+/// an index into the window's output, it would be `rn`.
+#[test]
+fn reordered_projection_input_column_no_change() -> Result<()> {
+    let projection = project(build_rn_rk_window()?, &[2, 3, 0])?; // [rn, rk, pk]
+    let plan = filter_lteq_3(projection, 2)?;
+    let before = plan_str(plan.as_ref());
+    assert_eq!(plan_str(optimize(plan)?.as_ref()), before);
+    Ok(())
+}
+
+/// A column the projection computes has no single window column behind it,
+/// so the rule leaves the plan alone. `x` sits at index 2 so that treating it
+/// as a pass-through would land on `rn` rather than be rejected as an input
+/// column.
+#[test]
+fn computed_projection_column_no_change() -> Result<()> {
+    let window = build_rn_rk_window()?;
+    let rk_plus_one: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("rk", 3)),
+            Operator::Plus,
+            lit(ScalarValue::UInt64(Some(1))),
+        ));
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            (Arc::new(Column::new("pk", 0)) as _, "pk".to_string()),
+            (Arc::new(Column::new("val", 1)) as _, "val".to_string()),
+            (rk_plus_one, "x".to_string()),
+        ],
+        window,
+    )?);
+    let plan = filter_lteq_3(projection, 2)?;
+    let before = plan_str(plan.as_ref());
+    assert_eq!(plan_str(optimize(plan)?.as_ref()), before);
+    Ok(())
+}
+
 // ----------------------------------------------------------------------
 // RANK rule tests
 // ----------------------------------------------------------------------
@@ -772,6 +908,36 @@ async fn partitioned_topk_exec_exposes_metrics() -> Result<()> {
         .as_usize();
     assert_eq!(output_batches, 5);
 
+    Ok(())
+}
+
+/// `FilterExec::fetch` is applied after the predicate, and the rewritten plan
+/// has nowhere to carry it — a `PartitionedTopKExec` bounds rows *per
+/// partition*, which is a different thing. The rule must decline rather than
+/// return more rows than were asked for.
+///
+/// Not reachable from the default rule list, which runs `LimitPushdown` after
+/// `WindowTopN`; this pins the behaviour for pipelines that reorder the two.
+#[test]
+fn filter_with_fetch_is_declined() -> Result<()> {
+    let filter = build_window_topn_plan(3, Operator::LtEq)?;
+
+    // Non-vacuity: without the fetch, this very shape is rewritten.
+    assert!(
+        find_partitioned_topk(&optimize(Arc::clone(&filter))?).is_some(),
+        "the fixture must be a shape the rule rewrites, or the assertion below \
+         would hold for the wrong reason"
+    );
+
+    let with_fetch = filter
+        .with_fetch(Some(1))
+        .expect("FilterExec accepts a fetch");
+    let optimized = optimize(Arc::clone(&with_fetch))?;
+    assert_eq!(
+        plan_str(optimized.as_ref()),
+        plan_str(with_fetch.as_ref()),
+        "a FilterExec carrying a fetch must be left alone"
+    );
     Ok(())
 }
 
@@ -1165,5 +1331,68 @@ async fn custom_udwf_sibling_with_ranking_name_blocks_rewrite() -> Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(rks, vec![2; 10], "{return_type}");
     }
+    Ok(())
+}
+
+/// A session whose physical optimizer runs [`WindowTopN`] right after
+/// [`EnsureRequirements`] instead of before it.
+fn session_with_window_topn_after_enforcement() -> SessionContext {
+    let mut rules = PhysicalOptimizer::new().rules;
+    let position = |rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
+                    name: &str| {
+        rules.iter().position(|rule| rule.name() == name).unwrap()
+    };
+    let window_topn = rules.remove(position(&rules, WindowTopN::new().name()));
+    let enforcement = position(&rules, EnsureRequirements::new().name());
+    rules.insert(enforcement + 1, window_topn);
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().optimizer.enable_window_topn = true;
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
+}
+
+/// `EnsureRequirements` sorts the window's input by `pk ASC NULLS LAST` and
+/// relies on that order for the query's `ORDER BY pk`. `PartitionedTopKExec`
+/// would emit `pk` with `NULLS FIRST`, so after enforcement the window is kept
+/// and the NULL row comes last.
+#[tokio::test]
+async fn window_topn_after_enforcement_keeps_order_relied_on() -> Result<()> {
+    let ctx = session_with_window_topn_after_enforcement();
+    ctx.sql(
+        "CREATE TABLE t (pk INT, v INT, id INT) AS VALUES \
+         (1, 0, 1), (1, 1, 2), (NULL, 0, 3), (NULL, 1, 4), (2, 0, 5), (2, 1, 6)",
+    )
+    .await?
+    .collect()
+    .await?;
+
+    let batches = ctx
+        .sql(
+            "SELECT pk, rk, rn, id FROM (
+               SELECT pk, v, id,
+                      rank() OVER (PARTITION BY pk ORDER BY v) AS rk,
+                      row_number() OVER (PARTITION BY pk ORDER BY v) AS rn
+               FROM t
+             ) WHERE rn <= 1 ORDER BY pk",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_snapshot!(
+        datafusion_common::test_util::batches_to_string(&batches),
+        @r"
+    +----+----+----+----+
+    | pk | rk | rn | id |
+    +----+----+----+----+
+    | 1  | 1  | 1  | 1  |
+    | 2  | 1  | 1  | 5  |
+    |    | 1  | 1  | 3  |
+    +----+----+----+----+
+    "
+    );
     Ok(())
 }

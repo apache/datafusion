@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Final aggregate stream for partial-state input with group-clustering
 //! guarantees.
@@ -27,12 +14,12 @@ use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
-use super::AggregateExec;
 use super::aggregate_hash_table::{
     ClusteredAggregateTable, ClusteredAggregateTableMetrics, FinalMarker,
 };
 use super::order::GroupClusteringMode;
 use super::spill::AggregateSpill;
+use super::{AggregateExec, incoming_state_batch_reservation_bytes};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
@@ -53,8 +40,8 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 ///   extra index array is used in later sorting before spilling.
 /// - On memory pressure, materialize all group states into one batch.
 /// - Use [`IncrementalSortIterator`](crate::sorts::IncrementalSortIterator) to compute the full-batch index, then
-///   materialize and write one sorted `batch_size` slice at a time. The original
-///   batch and full index remain live until the run is written.
+///   materialize and write one sorted slice at a time. The original batch and
+///   full index remain live until the run is written.
 /// - After input ends, merge the sorted runs and replay them through a fully
 ///   ordered final aggregate stream.
 pub(crate) struct ClusteredFinalAggregateStream {
@@ -261,7 +248,9 @@ impl ClusteredFinalAggregateStream {
     /// 1. Start.
     /// 2. Merge one input batch:
     ///    - If memory fits and no groups are complete, continue reading input.
-    ///    - If OOM, spill.
+    ///    - If OOM with a spill context, spill.
+    ///    - If OOM without one, emit the completed groups (edge 3), or return
+    ///      the error when no group is complete.
     /// 3. Prepare output:
     ///    - Before any spill, a prefix of groups is complete: materialize the
     ///      entire prefix once, retaining the input and active groups to resume
@@ -334,29 +323,61 @@ impl Aggregating {
 
         while let Some(batch) = self.input.next().await.transpose()? {
             let timer = elapsed_compute.timer();
-            self.table.aggregate_batch(&batch)?;
-
-            match reservation.try_resize(self.reservation_size()) {
+            let batch_memory = incoming_state_batch_reservation_bytes(&batch);
+            let admission = if batch_memory > 0 {
+                reservation.try_grow(batch_memory)
+            } else {
+                Ok(())
+            };
+            match admission {
                 Ok(()) => {}
-                Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
+                Err(e @ DataFusionError::ResourcesExhausted(_)) => {
                     let Some(spill_context) = self.spill_context.as_mut() else {
-                        return Err(oom);
+                        return Err(e);
                     };
-                    if self.table.is_empty() {
-                        return Err(oom);
+                    if !self.table.is_empty() {
+                        spill_context.sort_and_spill(self.table.take_state_batch()?)?;
+                        reservation.try_resize(self.table.memory_size())?;
                     }
-                    spill_context.sort_and_spill(self.table.take_state_batch()?)?;
-                    reservation
-                        .try_resize(self.table.memory_size())
-                        .map_err(|e| {
-                            e.context(
-                                "Decreasing allocation after spilling should succeed",
-                            )
-                        })?;
-                    continue;
+                    if reservation.try_grow(batch_memory).is_err() {
+                        // The batch itself cannot fit into the pool even with an empty table.
+                        // Spill the incoming state batch directly so execution can proceed via
+                        // spill replay.
+                        spill_context.sort_and_spill(Some(batch))?;
+                        continue;
+                    }
                 }
                 Err(e) => return Err(e),
             }
+            self.table.aggregate_batch(&batch)?;
+
+            // Replace the input-batch reservation with the table footprint before
+            // taking completed groups, as the partial stream does. A table growth
+            // refusal can still be resolved by emitting completed groups.
+            let oom = match reservation.try_resize(self.reservation_size()) {
+                Ok(()) => None,
+                Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
+                    match self.spill_context.as_mut() {
+                        None => Some(oom),
+                        Some(spill_context) => {
+                            if self.table.is_empty() {
+                                return Err(oom);
+                            }
+                            spill_context
+                                .sort_and_spill(self.table.take_state_batch()?)?;
+                            reservation.try_resize(self.table.memory_size()).map_err(
+                                |e| {
+                                    e.context(
+                                        "Decreasing allocation after spilling should succeed",
+                                    )
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
 
             if self.spill_context.as_ref().is_some_and(|s| s.has_spills()) {
                 // Spilled groups may recur, so all remaining states must go
@@ -364,8 +385,16 @@ impl Aggregating {
                 continue;
             }
             let Some(batch) = self.table.take_completed_result_batch()? else {
-                continue;
+                match oom {
+                    Some(oom) => return Err(oom),
+                    None => continue,
+                }
             };
+            if oom.is_some() {
+                // Release the capacity the table grew for this batch so that
+                // reserving the remaining groups can succeed.
+                self.table.shrink_to_fit();
+            }
             timer.done();
             return Ok(Some(ExecutionStage::Outputting(Outputting {
                 batch,
@@ -460,9 +489,14 @@ mod tests {
     use crate::ExecutionPlan;
     use crate::aggregates::GroupClusteringMode;
     use crate::aggregates::PhysicalGroupBy;
+    use crate::aggregates::clustered_test_util::{
+        assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
+        assert_resources_exhausted_under_limit, distinct_key_batches, full_batches,
+        held_memory, single_key_batches, sum_over_sorted_input,
+    };
     use crate::common::collect;
     use crate::test::TestMemoryExec;
-    use arrow::array::{Int64Array, StringViewArray};
+    use arrow::array::{ArrayRef, Int64Array, StringArray, StringViewArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -568,12 +602,7 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
         let context = Arc::new(
             TaskContext::default()
-                .with_session_config(
-                    SessionConfig::new().with_batch_size(128).set_bool(
-                        "datafusion.execution.enable_migration_aggregate",
-                        true,
-                    ),
-                )
+                .with_session_config(SessionConfig::new().with_batch_size(128))
                 .with_runtime(
                     RuntimeEnvBuilder::new()
                         .with_max_spill_merge_fan_in(2)
@@ -730,6 +759,247 @@ mod tests {
         }
         drop(second);
         assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fully_clustered_completed_groups_under_memory_pressure() -> Result<()> {
+        let plan = sum_over_sorted_input(AggregateMode::Final, &["k"], full_batches())?;
+        assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+        assert_completed_groups_emitted_under_limit(&plan).await
+    }
+
+    /// The limit fits the active group, but not the capacity the table grows
+    /// for one batch, so the table must release it after the completed groups
+    /// are emitted.
+    #[tokio::test]
+    async fn completed_groups_release_batch_capacity() -> Result<()> {
+        let plan =
+            sum_over_sorted_input(AggregateMode::Final, &["k"], distinct_key_batches())?;
+        assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+        assert_output_unchanged_under_limit(&plan, 100 * 1024).await
+    }
+
+    /// A single key never completes a group before the input ends. The limit
+    /// fits only the initial table.
+    #[tokio::test]
+    async fn memory_pressure_without_completed_groups() -> Result<()> {
+        let plan =
+            sum_over_sorted_input(AggregateMode::Final, &["k"], single_key_batches())?;
+        let limit = held_memory(&plan).await?;
+        assert_resources_exhausted_under_limit(&plan, limit).await
+    }
+
+    /// The table stays small: only the incoming batch can exceed the limit.
+    #[tokio::test]
+    async fn clustered_final_refuses_large_state_batch() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum")
+                .build()?,
+        );
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let state = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        // 64 rows of 16 KB string keys (1 MB), like the few rows of a `median` state.
+        let key_str = "a".repeat(16 * 1024);
+        let keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..64).map(|_| key_str.as_str()),
+        ));
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1_i64; 64]));
+        let batch = RecordBatch::try_new(Arc::clone(&state), vec![keys, values])?;
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k", &state)?)]).unwrap();
+        let input = TestMemoryExec::try_new(&[vec![batch]], Arc::clone(&state), None)?
+            .try_with_sort_information(vec![ordering])?;
+        let plan = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input))),
+            state,
+        )?;
+        assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+        assert_resources_exhausted_under_limit(&plan, 512 * 1024).await?;
+        assert_output_unchanged_under_limit(&plan, 4 * 1024 * 1024).await
+    }
+
+    /// Spilling the table makes room for a state batch that did not fit next to it.
+    #[tokio::test]
+    async fn clustered_final_spills_to_admit_large_state_batch() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int64, false),
+            Field::new("k2", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (col("k1", &schema)?, "k1".into()),
+            (col("k2", &schema)?, "k2".into()),
+        ]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum")
+                .build()?,
+        );
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let state = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        let regular_batch = {
+            let k1: ArrayRef = Arc::new(Int64Array::from(vec![0_i64; 4000]));
+            let k2: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..4000).map(|i| format!("k_{i:04}")),
+            ));
+            let v: ArrayRef = Arc::new(Int64Array::from(vec![1_i64; 4000]));
+            RecordBatch::try_new(Arc::clone(&state), vec![k1, k2, v])?
+        };
+        // 64 rows of 32 KB string keys (2 MB), like the few rows of a `median` state.
+        let large_batch = {
+            let large_str = "x".repeat(32 * 1024);
+            let k1: ArrayRef = Arc::new(Int64Array::from(vec![0_i64; 64]));
+            let k2: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("large_{i:02}_{large_str}")),
+            ));
+            let v: ArrayRef = Arc::new(Int64Array::from(vec![1_i64; 64]));
+            RecordBatch::try_new(Arc::clone(&state), vec![k1, k2, v])?
+        };
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k1", &state)?)])
+                .unwrap();
+        let input = TestMemoryExec::try_new(
+            &[vec![regular_batch, large_batch]],
+            Arc::clone(&state),
+            None,
+        )?
+        .try_with_sort_information(vec![ordering])?;
+        let plan = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input))),
+            state,
+        )?);
+        assert_eq!(
+            plan.group_clustering_mode(),
+            &GroupClusteringMode::Partial(vec![0])
+        );
+
+        // Fits the large batch, but not next to the table of 4000 groups.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(2300 * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let output = collect(plan.execute(0, context)?).await?;
+        assert!(plan.metrics().unwrap().spill_count().unwrap() > 0);
+        let rows: usize = output.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 4064);
+        let mut total = 0;
+        for b in &output {
+            total += arrow::compute::sum(
+                b.column(2).as_any().downcast_ref::<Int64Array>().unwrap(),
+            )
+            .unwrap_or(0);
+        }
+        assert_eq!(total, 4064);
+        Ok(())
+    }
+
+    /// When an incoming state batch itself exceeds the memory pool, it is spilled
+    /// directly to disk and processed via spill replay.
+    #[tokio::test]
+    async fn clustered_final_spills_when_state_batch_exceeds_pool() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int64, false),
+            Field::new("k2", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (col("k1", &schema)?, "k1".into()),
+            (col("k2", &schema)?, "k2".into()),
+        ]);
+        let aggregate = Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum")
+                .build()?,
+        );
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let state = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            vec![Arc::clone(&aggregate)],
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        // 64 rows of 32 KB string keys (2 MB).
+        let large_str = "x".repeat(32 * 1024);
+        let k1: ArrayRef = Arc::new(Int64Array::from(vec![0_i64; 64]));
+        let k2: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..64).map(|i| format!("large_{i:02}_{large_str}")),
+        ));
+        let v: ArrayRef = Arc::new(Int64Array::from(vec![1_i64; 64]));
+        let large_batch = RecordBatch::try_new(Arc::clone(&state), vec![k1, k2, v])?;
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k1", &state)?)])
+                .unwrap();
+        let input =
+            TestMemoryExec::try_new(&[vec![large_batch]], Arc::clone(&state), None)?
+                .try_with_sort_information(vec![ordering])?;
+        let plan = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            vec![aggregate],
+            vec![None],
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(input))),
+            state,
+        )?);
+        assert_eq!(
+            plan.group_clustering_mode(),
+            &GroupClusteringMode::Partial(vec![0])
+        );
+
+        // Pool is 1500 KB, smaller than the 2 MB incoming batch.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(1500 * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let output = collect(plan.execute(0, context)?).await?;
+        assert!(plan.metrics().unwrap().spill_count().unwrap() > 0);
+        let rows: usize = output.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 64);
+        let mut total = 0;
+        for b in &output {
+            total += arrow::compute::sum(
+                b.column(2).as_any().downcast_ref::<Int64Array>().unwrap(),
+            )
+            .unwrap_or(0);
+        }
+        assert_eq!(total, 64);
         Ok(())
     }
 }

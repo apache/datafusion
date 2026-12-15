@@ -1,27 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module contains tests for limiting memory at runtime in DataFusion
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 
-#[cfg(feature = "extended_tests")]
-mod memory_limit_validation;
 mod nlj_spill_unmatched;
 mod repartition_mem_limit;
 mod union_nullable_spill;
@@ -227,33 +212,21 @@ mod count_distinct_spill {
     }
 }
 
-/// `GROUP BY` on a single nested key under a memory limit, on both the legacy
-/// `GroupedHashAggregateStream` and the migrated streams. The legacy stream used
-/// to emit duplicate groups after spilling.
+/// `GROUP BY` on a single nested key must not emit duplicate groups after spilling.
 #[tokio::test]
 async fn nested_key_spill_keeps_groups_unique() {
     const NESTED_KEY_ROWS: usize = 200_000;
     const NESTED_KEY_GROUPS: i64 = 16;
     const NESTED_KEY_BATCH_ROWS: usize = 8_192;
 
-    /// Small enough that the final stage must spill its `count(distinct)` state
-    /// under the plan shape each stream implementation runs with, see
-    /// `nested_key_session_config` for why they differ.
-    const LEGACY_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
-    const MIGRATED_MEMORY_LIMIT: usize = 2 * 1024 * 1024;
+    /// Small enough that the final stage must spill its `count(distinct)` state.
+    const MEMORY_LIMIT: usize = 2 * 1024 * 1024;
 
     /// A `FairSpillPool` splits the limit evenly between the spillable consumers
     /// registered at the time of each allocation, so what a stream may hold
-    /// depends on which other streams are still alive. Each implementation gets
-    /// a plan shape under which that does not matter.
+    /// depends on which other streams are still alive.
     ///
-    /// The legacy bug needs several new groups per merged batch: 64 row batches
-    /// over 4 hash partitioned final streams reproduce it, and the legacy replay
-    /// of the merged spill holds at most ~340 KiB, within the ~680 KiB share it
-    /// gets even while all 12 consumers (partials, repartitions and finals) are
-    /// registered.
-    ///
-    /// The migrated final stream replays the merged spill through an ordered
+    /// The final stream replays the merged spill through an ordered
     /// table that accounts for every group of a merged batch before emitting
     /// the completed ones, and one group's `count(distinct)` state here is
     /// ~675 KiB. With 64 row batches over 4 partitions that reached ~2.7 MiB,
@@ -262,19 +235,11 @@ async fn nested_key_spill_keeps_groups_unique() {
     /// single final stream (no hash repartition), which is the only spillable
     /// consumer left once the partials are done, with 8 row batches so a
     /// merged batch holds one or two groups.
-    fn nested_key_session_config(legacy: bool) -> SessionConfig {
-        let config = SessionConfig::new()
+    fn nested_key_session_config() -> SessionConfig {
+        SessionConfig::new()
             .with_target_partitions(4)
-            .set_bool("datafusion.execution.enable_migration_aggregate", !legacy);
-        if legacy {
-            // small batches: the merged spill stream arrives in many batches and
-            // groups span batch boundaries
-            config.with_batch_size(64)
-        } else {
-            config
-                .with_batch_size(8)
-                .set_bool("datafusion.optimizer.repartition_aggregations", false)
-        }
+            .with_batch_size(8)
+            .set_bool("datafusion.optimizer.repartition_aggregations", false)
     }
 
     fn nested_key_struct_fields() -> Fields {
@@ -330,14 +295,14 @@ async fn nested_key_spill_keeps_groups_unique() {
         MemTable::try_new(schema, vec![batches]).unwrap()
     }
 
-    async fn run_nested_key_query(memory_limit: Option<usize>, legacy: bool) -> String {
+    async fn run_nested_key_query(memory_limit: Option<usize>) -> String {
         let mut runtime = RuntimeEnvBuilder::new()
             .with_disk_manager_builder(DiskManagerBuilder::default());
         if let Some(limit) = memory_limit {
             runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(limit)));
         }
         let ctx = SessionContext::new_with_config_rt(
-            nested_key_session_config(legacy),
+            nested_key_session_config(),
             runtime.build_arc().unwrap(),
         );
         ctx.register_table("t", Arc::new(nested_key_table()))
@@ -366,22 +331,12 @@ async fn nested_key_spill_keeps_groups_unique() {
         batches_to_sort_string(&batches)
     }
 
-    let expected = run_nested_key_query(None, false).await;
+    let expected = run_nested_key_query(None).await;
     assert_eq!(
-        run_nested_key_query(None, true).await,
+        run_nested_key_query(Some(MEMORY_LIMIT)).await,
         expected,
-        "unbounded, legacy=true"
+        "spilling"
     );
-
-    for (legacy, memory_limit) in
-        [(true, LEGACY_MEMORY_LIMIT), (false, MIGRATED_MEMORY_LIMIT)]
-    {
-        assert_eq!(
-            run_nested_key_query(Some(memory_limit), legacy).await,
-            expected,
-            "spilling, legacy={legacy}"
-        );
-    }
 }
 
 /// A grouped `COUNT(DISTINCT <string>)` gets one accumulator per group, and
@@ -446,6 +401,46 @@ async fn group_by_count_distinct_utf8_view() {
         .await
 }
 
+/// TopK keeps its input batches as they are, so zero-copy slices of one batch
+/// share its buffers and must reserve them once rather than once per slice.
+/// The 2,000 one-row slices below retain one ~280 KB batch, but reserving it
+/// per slice needs ~560 MB.
+#[tokio::test]
+async fn topk_reserves_shared_input_buffers_once() -> Result<()> {
+    let num_rows = 2_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..num_rows as i64)),
+            Arc::new(StringArray::from_iter_values(
+                (0..num_rows).map(|i| format!("{i:0>100}")),
+            )),
+        ],
+    )?;
+    let slices = (0..num_rows).map(|i| batch.slice(i, 1)).collect();
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(16 * 1024 * 1024, 1.0)
+        .build_arc()?;
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![slices])?))?;
+
+    // The limit is larger than the input, so TopK retains every slice
+    let batches = ctx
+        .sql("SELECT k, v FROM t ORDER BY k DESC LIMIT 100000")
+        .await?
+        .collect()
+        .await?;
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, num_rows);
+    Ok(())
+}
+
 /// A grouped aggregate emits its output as zero-copy slices of one batch, and
 /// the sort that buffers them must reserve their shared buffers once rather
 /// than once per slice. For 100,000 groups that needs about 6 MB instead of
@@ -453,6 +448,10 @@ async fn group_by_count_distinct_utf8_view() {
 /// the buffered slices are sorted: coalesced into runs for a single sort key,
 /// and one run per slice otherwise. The in-place threshold is below the slice
 /// size, so that coalescing keeps the slices as separate runs.
+///
+/// Skipped under `force_hash_collisions`, where the 100,000 colliding group
+/// keys make the aggregate quadratic and the test take many minutes.
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn sort_after_group_by_reserves_shared_output_once() {
     for order_by in ["group_key", "s desc, group_key"] {
@@ -549,7 +548,7 @@ async fn sort_merge_join_no_spill() {
         ])
         .with_memory_limit(1_000)
         .with_config(config)
-        .with_scenario(Scenario::AccessLogStreaming)
+        .with_scenario(Scenario::AccessLogStreamingByPodTime)
         .run()
         .await
 }
@@ -568,7 +567,7 @@ async fn sort_merge_join_spill() {
         .with_memory_limit(1_000)
         .with_config(config)
         .with_disk_manager_builder(DiskManagerBuilder::default())
-        .with_scenario(Scenario::AccessLogStreaming)
+        .with_scenario(Scenario::AccessLogStreamingByPodTime)
         .with_expected_success()
         .run()
         .await
@@ -805,9 +804,9 @@ async fn test_stringview_external_sort() {
     for _ in 0..num_batches {
         let strings: Vec<String> = (0..array_length)
             .map(|_| {
-                (0..100)
-                    .map(|_| rng.random_range(0..=u8::MAX) as char)
-                    .collect()
+                let mut bytes = [0_u8; 100];
+                rng.fill(&mut bytes);
+                bytes.into_iter().map(char::from).collect()
             })
             .collect();
 
@@ -892,15 +891,19 @@ async fn test_external_sort_zero_merge_reservation() {
 
     let ctx = SessionContext::new_with_config_rt(config, runtime);
 
-    let query = "select * from generate_series(1,10000000) as t1(v1) order by v1 desc;";
+    // The input and its sorted copy exceed the 10 MiB pool.
+    let query = "select * from generate_series(1,1048576) as t1(v1) order by v1 desc;";
     let df = ctx.sql(query).await.unwrap();
 
     let physical_plan = df.create_physical_plan().await.unwrap();
     let task_ctx = Arc::new(TaskContext::from(&ctx.state()));
     let stream = physical_plan.execute(0, task_ctx).unwrap();
 
-    // Ensures execution succeed
-    let _result = collect(stream).await;
+    let result = collect(stream).await.unwrap();
+    assert_eq!(
+        result.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1_048_576
+    );
 
     // Ensures the query spilled during execution
     let spill_count = plan_spill_count(physical_plan.as_ref());
@@ -1428,6 +1431,11 @@ enum Scenario {
     /// [`StreamingTable`]
     AccessLogStreaming,
 
+    /// [`Self::AccessLogStreaming`], sorted by `pod, time`, with a
+    /// [`StreamingTable`] that declares that order. A sort merge join on
+    /// `pod, time` then needs no sort.
+    AccessLogStreamingByPodTime,
+
     /// N partitions of sorted, dictionary encoded strings.
     DictionaryStrings {
         partitions: usize,
@@ -1489,6 +1497,23 @@ impl Scenario {
                 .with_infinite_table(true);
                 Arc::new(table)
             }
+            Self::AccessLogStreamingByPodTime => {
+                let batches = access_log_batches_by_pod_time();
+                let table = StreamingTable::try_new(
+                    batches[0].schema(),
+                    vec![Arc::new(DummyStreamPartition {
+                        schema: batches[0].schema(),
+                        batches,
+                    })],
+                )
+                .unwrap()
+                .with_infinite_table(true)
+                .with_sort_order(vec![
+                    datafusion_expr::col("pod").sort(true, true),
+                    datafusion_expr::col("time").sort(true, true),
+                ]);
+                Arc::new(table)
+            }
             Self::DictionaryStrings {
                 partitions,
                 single_row_batches,
@@ -1537,7 +1562,7 @@ impl Scenario {
                 // has a memory budget which we'll likely hit first)
                 Some(vec![Arc::new(JoinSelection::new())])
             }
-            Self::AccessLogStreaming => {
+            Self::AccessLogStreaming | Self::AccessLogStreamingByPodTime => {
                 // Disable all physical optimizer rules except the
                 // JoinSelection rule to avoid sorts or repartition,
                 // as they also have memory budgets that may be hit
@@ -1610,6 +1635,26 @@ fn access_log_batches() -> Vec<RecordBatch> {
     AccessLogGenerator::new()
         .with_row_limit(1000)
         .with_max_batch_size(50)
+        .collect()
+}
+
+/// [`access_log_batches`] sorted by `pod, time`, in batches of 50 rows
+fn access_log_batches_by_pod_time() -> Vec<RecordBatch> {
+    let batches = access_log_batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let sort_column = |name: &str| arrow::compute::SortColumn {
+        values: Arc::clone(batch.column_by_name(name).unwrap()),
+        options: Some(SortOptions::default()),
+    };
+    let indices = arrow::compute::lexsort_to_indices(
+        &[sort_column("pod"), sort_column("time")],
+        None,
+    )
+    .unwrap();
+    let batch = arrow::compute::take_record_batch(&batch, &indices).unwrap();
+    (0..batch.num_rows())
+        .step_by(50)
+        .map(|offset| batch.slice(offset, 50.min(batch.num_rows() - offset)))
         .collect()
 }
 

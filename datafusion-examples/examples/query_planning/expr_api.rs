@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! See `main.rs` for how to run it.
 
@@ -520,7 +507,7 @@ fn expression_type_demo() -> Result<()> {
 /// The codes in this function shows various ways to perform type coercion on expressions:
 /// 1. Using `SessionContext::create_physical_expr`
 /// 2. Using `ExprSimplifier::coerce`
-/// 3. Using `TreeNodeRewriter::rewrite` based on `TypeCoercionRewriter`
+/// 3. Using `TypeCoercionRewriter::coerce_expr`
 /// 4. Using `TreeNode::transform`
 ///
 /// Note, this list may not be complete and there may be other methods to apply type coercion to expressions.
@@ -576,10 +563,7 @@ fn type_coercion_demo() -> Result<()> {
     assert!(physical_expr.evaluate(&batch).is_ok());
 
     // 3. Type coercion with `TypeCoercionRewriter`.
-    let coerced_expr = expr
-        .clone()
-        .rewrite(&mut TypeCoercionRewriter::new(&df_schema))?
-        .data;
+    let coerced_expr = TypeCoercionRewriter::new(&df_schema).coerce_expr(expr.clone())?;
     let physical_expr = datafusion::physical_expr::create_physical_expr(
         &coerced_expr,
         &df_schema,

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ArrowTryCastFunc`]: Implementation of the `arrow_try_cast`
 
@@ -21,7 +8,8 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::error::ArrowError;
 use datafusion_common::{
     Result, arrow_datafusion_err, datatype::DataTypeExt, exec_datafusion_err, exec_err,
-    internal_err, types::logical_string, utils::take_function_args,
+    internal_err, metadata::has_extension_type_metadata, types::logical_string,
+    utils::take_function_args,
 };
 
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -139,13 +127,8 @@ impl ScalarUDFImpl for ArrowTryCastFunc {
         // 1. The source and target types are the same
         // 2. The source has no extension metadata that needs to be stripped
         let new_expr = if source_type == target_type {
-            // Check if source has extension metadata
-            let source_field = source_arg.to_field(info.schema())?;
-            let has_extension_metadata = source_field
-                .1
-                .metadata()
-                .contains_key("ARROW:extension:name");
-            if has_extension_metadata {
+            let (_, source_field) = source_arg.to_field(info.schema())?;
+            if has_extension_type_metadata(source_field.metadata()) {
                 // Need to create a try_cast to strip extension metadata
                 Expr::TryCast(datafusion_expr::TryCast {
                     expr: Box::new(source_arg),

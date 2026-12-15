@@ -1,23 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::mem::size_of;
 
-use crate::aggregates::group_values::GroupValues;
+use crate::aggregates::group_values::{GroupValues, MISSING_GROUP};
 
 use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
 use datafusion_common::Result;
@@ -74,6 +61,19 @@ impl<O: OffsetSizeTrait> GroupValues for GroupValuesBytes<O> {
         // ensure we assigned a group to for each row
         assert_eq!(groups.len(), arr.len());
         Ok(())
+    }
+
+    fn lookup(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        assert_eq!(cols.len(), 1);
+        groups.clear();
+        self.map.find(&cols[0], |group_idx| {
+            groups.push(group_idx.unwrap_or(MISSING_GROUP));
+        });
+        Ok(())
+    }
+
+    fn supports_lookup(&self) -> bool {
+        true
     }
 
     fn size(&self) -> usize {
@@ -212,6 +212,15 @@ mod tests {
         group_values
             .intern(&[Arc::clone(&values)], &mut groups)
             .unwrap();
+        assert_eq!(group_values.len(), 10);
+        let probe: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("group value number 3"),
+            Some("not stored"),
+            None,
+        ]));
+        assert!(group_values.supports_lookup());
+        group_values.lookup(&[probe], &mut groups).unwrap();
+        assert_eq!(groups, vec![3, MISSING_GROUP, MISSING_GROUP]);
         assert_eq!(group_values.len(), 10);
         group_values.clear_shrink(0);
         assert_eq!(group_values.len(), 0);

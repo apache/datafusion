@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 // Include tests in dataframe_functions
 mod dataframe_functions;
@@ -27,6 +14,7 @@ use arrow::array::{
     UInt16Array, UInt32Array, UInt32Builder, UInt64Array, UnionArray, record_batch,
 };
 use arrow::buffer::ScalarBuffer;
+use arrow::compute::kernels::numeric::add;
 use arrow::datatypes::{
     DataType, Field, Float32Type, Int32Type, Schema, UInt64Type, UnionFields, UnionMode,
 };
@@ -35,6 +23,7 @@ use arrow::util::pretty::pretty_format_batches;
 use arrow_schema::{SortOptions, TimeUnit};
 use datafusion::{assert_batches_eq, dataframe};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_expr::select_expr::SelectExpr;
 use datafusion_functions_aggregate::count::{count_all, count_all_window};
 use datafusion_functions_aggregate::expr_fn::{
     array_agg, avg, avg_distinct, count, count_distinct, max, median, min, sum,
@@ -74,7 +63,9 @@ use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file_format::format_as_file_type;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnv;
-use datafusion_expr::expr::{GroupingSet, NullTreatment, Sort, WindowFunction};
+use datafusion_expr::expr::{
+    GroupingSet, NullTreatment, Sort, WildcardOptions, WindowFunction,
+};
 use datafusion_expr::var_provider::{VarProvider, VarType};
 use datafusion_expr::{
     CreateMemoryTable, CreateView, DdlStatement, Expr, ExprFunctionExt, ExprSchemable,
@@ -4483,6 +4474,210 @@ async fn unnest_dict_encoded_columns() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::list(DataType::List)]
+#[case::large_list(DataType::LargeList)]
+#[case::fixed_size_list(|field| DataType::FixedSizeList(field, 2))]
+#[case::list_view(DataType::ListView)]
+#[case::large_list_view(DataType::LargeListView)]
+#[tokio::test]
+async fn unnest_list_item_metadata(
+    #[case] list_type: fn(Arc<Field>) -> DataType,
+) -> Result<()> {
+    use arrow::array::BinaryArray;
+    use arrow::buffer::OffsetBuffer;
+    use arrow::compute::cast;
+    use datafusion_common::RecursionUnnestOption;
+
+    let item = Arc::new(Field::new("wkb", DataType::Binary, false).with_metadata(
+        HashMap::from([
+            ("ARROW:extension:name".into(), "geoarrow.wkb".into()),
+            (
+                "ARROW:extension:metadata".into(),
+                r#"{"crs":"EPSG:4326"}"#.into(),
+            ),
+            ("custom".into(), "item".into()),
+        ]),
+    ));
+    let values: ArrayRef =
+        Arc::new(BinaryArray::from_iter_values([b"a", b"b", b"c", b"d"]));
+    let lists = ListArray::new(
+        Arc::clone(&item),
+        OffsetBuffer::new(vec![0, 2, 4].into()),
+        Arc::clone(&values),
+        None,
+    );
+    let lists = cast(&lists, &list_type(Arc::clone(&item)))?;
+    let nested_item = Arc::new(
+        Field::new("lists", lists.data_type().clone(), false)
+            .with_metadata(HashMap::from([("custom".into(), "nested item".into())])),
+    );
+    let nested = ListArray::new(
+        Arc::clone(&nested_item),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::clone(&lists),
+        None,
+    );
+    let nested = cast(&nested, &list_type(Arc::clone(&nested_item)))?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("input", nested.data_type().clone(), false)
+            .with_metadata(HashMap::from([("custom".into(), "container".into())])),
+    ]));
+    let ctx = SessionContext::new();
+    let batch = RecordBatch::try_new(schema, vec![nested])?;
+    ctx.register_batch("t", batch.clone())?;
+    let df = ctx.read_batch(batch)?;
+
+    // Each recursion depth must use that element's metadata, rather than the
+    // outer list's metadata. Renaming the result must retain it as well.
+    for (depth, field, expected_values) in
+        [(1, &nested_item, &lists), (2, &item, &values)]
+    {
+        let options = UnnestOptions::new().with_recursions(RecursionUnnestOption {
+            input_column: "input".into(),
+            output_column: "expanded".into(),
+            depth,
+        });
+        let unnested = df
+            .clone()
+            .unnest_columns_with_options(&["input"], options)?
+            .select(vec![col("expanded").alias("output")])?;
+        let expected_field = field
+            .as_ref()
+            .clone()
+            .with_name("output")
+            .with_nullable(true);
+        let sql = if depth == 1 {
+            "SELECT unnest(input) AS output FROM t"
+        } else {
+            "SELECT unnest(unnest(input)) AS output FROM t"
+        };
+        for unnested in [unnested, ctx.sql(sql).await?] {
+            assert_eq!(unnested.schema().field(0).as_ref(), &expected_field);
+            let batches = unnested.collect().await?;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema().field(0), &expected_field);
+            assert_eq!(batches[0].column(0), expected_values);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unnest_list_item_metadata_in_udf() -> Result<()> {
+    use arrow::buffer::OffsetBuffer;
+    use datafusion_expr::{
+        ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    };
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct RequireItemMetadata(Signature);
+
+    impl ScalarUDFImpl for RequireItemMetadata {
+        fn name(&self) -> &str {
+            "require_item_metadata"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+            let field = &args.arg_fields[0];
+            if field.metadata().get("custom").map(String::as_str) != Some("item") {
+                return datafusion_common::plan_err!("Missing item metadata");
+            }
+            Ok(Arc::clone(field))
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    let item = Arc::new(
+        Field::new("item", DataType::Int32, false)
+            .with_metadata(HashMap::from([("custom".into(), "item".into())])),
+    );
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    let list = ListArray::new(
+        Arc::clone(&item),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::clone(&values),
+        None,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "input",
+        list.data_type().clone(),
+        false,
+    )]));
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", RecordBatch::try_new(schema, vec![Arc::new(list)])?)?;
+    ctx.register_udf(ScalarUDF::from(RequireItemMetadata(Signature::any(
+        1,
+        Volatility::Immutable,
+    ))));
+    let expected_field = item
+        .as_ref()
+        .clone()
+        .with_name("output")
+        .with_nullable(true);
+
+    // A UDF can inspect argument metadata before SQL rewrites UNNEST into a plan.
+    for sql in [
+        "SELECT require_item_metadata(unnest(input)) AS output FROM t",
+        "SELECT require_item_metadata(output) AS output \
+         FROM (SELECT unnest(input) AS output FROM t)",
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(df.schema().field(0).as_ref(), &expected_field);
+        let batches = df.collect().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema().field(0), &expected_field);
+        assert_eq!(batches[0].column(0), &values);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unnest_list_item_metadata_with_nulls() -> Result<()> {
+    let item = Arc::new(
+        Field::new("item", DataType::Int32, false)
+            .with_metadata(HashMap::from([("custom".into(), "item".into())])),
+    );
+    let mut builder = ListBuilder::new(Int32Builder::new()).with_field(Arc::clone(&item));
+    builder.values().append_slice(&[1, 2]);
+    builder.append(true);
+    builder.append(true); // Empty list
+    builder.append(false); // NULL list
+    let list = builder.finish();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "input",
+        list.data_type().clone(),
+        true,
+    )]));
+    let ctx = SessionContext::new();
+    let options = UnnestOptions::new()
+        .with_null_handling(datafusion_common::NullHandling::PreserveAndExpandEmpty);
+    let df = ctx
+        .read_batch(RecordBatch::try_new(schema, vec![Arc::new(list)])?)?
+        .unnest_columns_with_options(&["input"], options)?;
+    let expected_field = item.as_ref().clone().with_name("input").with_nullable(true);
+    assert_eq!(df.schema().field(0).as_ref(), &expected_field);
+    let batches = df.collect().await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].schema().field(0), &expected_field);
+    assert_eq!(
+        batches[0].column(0).as_ref(),
+        &Int32Array::from(vec![Some(1), Some(2), None, None]) as &dyn Array
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn unnest_column_nulls() -> Result<()> {
     let df = table_with_lists_and_nulls().await?;
@@ -7029,6 +7224,132 @@ async fn test_fill_nan_uncastable_value() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_fill_special_column_names(
+    #[values(false, true)] fill_nan: bool,
+    #[values("Name", "a.b")] name: &str,
+    #[values(false, true)] uncastable: bool,
+) -> Result<()> {
+    let fill = if fill_nan {
+        DataFrame::fill_nan
+    } else {
+        DataFrame::fill_null
+    };
+    let missing = if fill_nan { Some(f64::NAN) } else { None };
+    let other_name = if name == "Name" { "a.b" } else { "Name" };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(name, DataType::Float64, true),
+        Field::new(other_name, DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Float64Array::from(vec![Some(1.0), missing, Some(3.0)])),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+        ],
+    )?;
+    let ctx = SessionContext::new();
+    let df = ctx.read_batch(batch.clone())?;
+    let value = if uncastable {
+        ScalarValue::from("abc")
+    } else {
+        ScalarValue::from(0.0)
+    };
+
+    let results = fill(&df, &value, &[name])?.collect().await?;
+    let expected = if uncastable {
+        // An uncastable replacement leaves the selected column unchanged.
+        batch
+    } else {
+        RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(Float64Array::from(vec![1.0, 0.0, 3.0])),
+                Arc::clone(batch.column(1)),
+            ],
+        )?
+    };
+    // Check names and types directly without requiring unchanged nullability.
+    for result in &results {
+        let schema = result.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| (field.name().as_str(), field.data_type()))
+                .collect::<Vec<_>>(),
+            vec![(name, &DataType::Float64), (other_name, &DataType::Utf8)]
+        );
+    }
+    assert_eq!(batches_to_string(&results), batches_to_string(&[expected]));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_preserves_qualified_columns(
+    #[values(false, true)] fill_nan: bool,
+) -> Result<()> {
+    let fill = if fill_nan {
+        DataFrame::fill_nan
+    } else {
+        DataFrame::fill_null
+    };
+    let missing = if fill_nan { Some(f64::NAN) } else { None };
+    let ctx = SessionContext::new();
+    let left = ctx
+        .read_batch(record_batch!(
+            ("id", Int32, [1, 2]),
+            ("value", Float64, [missing, Some(3.0)])
+        )?)?
+        .alias("t1")?;
+    let right = ctx
+        .read_batch(record_batch!(("id", Int32, [1, 2]))?)?
+        .alias("t2")?;
+    let joined = left.join(right, JoinType::Inner, &["t1.id"], &["t2.id"], None)?;
+    let filled = fill(&joined, &ScalarValue::from(0.0), &["value"])?;
+
+    assert_eq!(
+        filled.schema().qualified_field(0).0,
+        Some(&TableReference::bare("t1"))
+    );
+    assert_eq!(
+        filled.schema().qualified_field(2).0,
+        Some(&TableReference::bare("t2"))
+    );
+    let results = filled.collect().await?;
+    for result in &results {
+        let schema = result.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| (field.name().as_str(), field.data_type()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("id", &DataType::Int32),
+                ("value", &DataType::Float64),
+                ("id", &DataType::Int32),
+            ]
+        );
+    }
+    insta::allow_duplicates! {
+        assert_snapshot!(
+            batches_to_sort_string(&results),
+            @r"
+        +----+-------+----+
+        | id | value | id |
+        +----+-------+----+
+        | 1  | 0.0   | 1  |
+        | 2  | 3.0   | 2  |
+        +----+-------+----+
+        "
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_insert_into_casting_support() -> Result<()> {
     // Testing case1:
@@ -7113,7 +7434,7 @@ async fn test_insert_into_casting_support() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_dataframe_from_columns() -> Result<()> {
+async fn test_dataframe_from_arrays() -> Result<()> {
     let bools: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
     let i8s: ArrayRef = Arc::new(Int8Array::from(vec![-1, 0, 1]));
     let i16s: ArrayRef = Arc::new(Int16Array::from(vec![-1, 0, 1]));
@@ -7152,8 +7473,11 @@ async fn test_dataframe_from_columns() -> Result<()> {
         ("str", strings),
     ];
 
-    let df1 = DataFrame::from_columns(columns.clone())?;
-    let df2 = DataFrame::from_columns(columns.to_vec())?;
+    // any `IntoIterator<Item = (&str, ArrayRef)>` is accepted
+    let empty = dataframe!()?;
+    let df1 = empty.from_arrays(columns.clone())?;
+    let df2 = empty.from_arrays(columns.to_vec())?;
+    let df3 = empty.from_arrays(columns.into_iter())?;
 
     let expected_types = [
         ("bool", DataType::Boolean),
@@ -7171,7 +7495,7 @@ async fn test_dataframe_from_columns() -> Result<()> {
         ("str", DataType::Utf8),
     ];
 
-    for df in [df1, df2] {
+    for df in [df1, df2, df3] {
         assert_eq!(df.schema().fields().len(), expected_types.len());
         assert_eq!(df.clone().count().await?, 3);
 
@@ -7201,72 +7525,105 @@ async fn test_dataframe_from_columns() -> Result<()> {
 }
 
 #[test]
-fn test_dataframe_from_columns_empty() {
-    let result = DataFrame::from_columns(vec![]);
-    assert!(result.is_err());
+fn test_dataframe_from_arrays_invalid_input() {
+    let empty = dataframe!().unwrap();
 
-    let result = DataFrame::from_columns([]);
-    assert!(result.is_err());
+    // no columns
+    assert!(empty.from_arrays(vec![]).is_err());
+    assert!(empty.from_arrays([]).is_err());
+
+    // columns of different lengths
+    let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let b: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    let err = empty.from_arrays([("a", a), ("b", b)]).unwrap_err();
+    assert_contains!(err.to_string(), "must have the same length");
 }
 
 #[tokio::test]
-async fn test_dataframe_from_columns_with_iterator() -> Result<()> {
-    let bools: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
-    let i8s: ArrayRef = Arc::new(Int8Array::from(vec![-1, 0, 1]));
-    let i16s: ArrayRef = Arc::new(Int16Array::from(vec![-1, 0, 1]));
-    let i32s: ArrayRef = Arc::new(Int32Array::from(vec![-1, 0, 1]));
-    let i64s: ArrayRef = Arc::new(Int64Array::from(vec![-1, 0, 1]));
+async fn test_dataframe_from_arrays_nullability_follows_arrays() -> Result<()> {
+    let no_nulls: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let with_nulls: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+    // `null_count()` is 0 because the nulls live in the dictionary values, but
+    // a key may point at them, so the column must still be nullable. This is
+    // why nullability comes from `Array::is_nullable`, not `null_count() > 0`.
+    let keys = Int32Array::from(vec![0, 1, 0]);
+    let values = StringArray::from(vec![Some("a"), None]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::new(values)));
+    assert_eq!(dict.null_count(), 0);
 
-    let u8s: ArrayRef = Arc::new(UInt8Array::from(vec![0, 1, 2]));
-    let u16s: ArrayRef = Arc::new(UInt16Array::from(vec![0, 1, 2]));
-    let u32s: ArrayRef = Arc::new(UInt32Array::from(vec![0, 1, 2]));
-    let u64s: ArrayRef = Arc::new(UInt64Array::from(vec![0, 1, 2]));
+    let df =
+        dataframe!()?.from_arrays([("a", no_nulls), ("b", with_nulls), ("d", dict)])?;
 
-    let f16s: ArrayRef = Arc::new(Float16Array::from(vec![
-        half::f16::from_f64(1.0),
-        half::f16::from_f64(2.0),
-        half::f16::from_f64(3.0),
-    ]));
-    let f32s: ArrayRef = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
-    let f64s: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+    let schema = df.schema();
+    assert!(!schema.field_with_unqualified_name("a")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("b")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("d")?.is_nullable());
 
-    let strings: ArrayRef =
-        Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
+    // A non-nullable column lets the optimizer prove `a IS NULL` is never true
+    let plan = df
+        .clone()
+        .filter(col("a").is_null())?
+        .into_optimized_plan()?;
+    assert_contains!(plan.display_indent().to_string(), "EmptyRelation");
+    // while the dictionary column really does contain a logical null
+    assert_eq!(df.filter(col("d").is_null())?.count().await?, 1);
 
-    let columns = [
-        ("bool", bools),
-        ("i8", i8s),
-        ("i16", i16s),
-        ("i32", i32s),
-        ("i64", i64s),
-        ("u8", u8s),
-        ("u16", u16s),
-        ("u32", u32s),
-        ("u64", u64s),
-        ("f16", f16s),
-        ("f32", f32s),
-        ("f64", f64s),
-        ("str", strings),
-    ];
+    Ok(())
+}
 
-    let df = DataFrame::from_columns(columns.into_iter())?;
+#[tokio::test]
+async fn test_dataframe_from_arrays_uses_session() -> Result<()> {
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_udf(create_udf(
+        "add_one",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Immutable,
+        Arc::new(|args: &[ColumnarValue]| {
+            let args = ColumnarValue::values_to_arrays(args)?;
+            let result = add(&args[0], &Int32Array::new_scalar(1))?;
+            Ok(ColumnarValue::Array(result))
+        }),
+    ));
 
-    assert_eq!(df.schema().fields().len(), 13);
-    assert_eq!(df.clone().count().await?, 3);
-    let rows = df.sort(vec![col("i32").sort(true, true)])?;
-    assert_batches_eq!(
-        &[
-            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-            "| bool  | i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | f16 | f32 | f64 | str |",
-            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-            "| true  | -1 | -1  | -1  | -1  | 0  | 0   | 0   | 0   | 1   | 1.0 | 1.0 | foo |",
-            "| false | 0  | 0   | 0   | 0   | 1  | 1   | 1   | 1   | 2   | 2.0 | 2.0 | bar |",
-            "| true  | 1  | 1   | 1   | 1   | 2  | 2   | 2   | 2   | 3   | 3.0 | 3.0 |     |",
-            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
-        ],
-        &rows.collect().await?
+    let x: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let df = ctx.read_empty()?.from_arrays([("x", x)])?;
+
+    // The DataFrame is bound to `ctx`, not to a fresh default session ...
+    let task_ctx = df.task_ctx();
+    assert_eq!(task_ctx.session_id(), ctx.session_id());
+    assert_eq!(task_ctx.session_config().target_partitions(), 1);
+
+    // ... so functions registered on `ctx` resolve and run
+    let expr = df.parse_sql_expr("add_one(x)")?.alias("y");
+    let batches = df.select(vec![expr])?.collect().await?;
+    assert_snapshot!(
+        batches_to_string(&batches),
+        @r"
+    +---+
+    | y |
+    +---+
+    | 2 |
+    | 3 |
+    | 4 |
+    +---+
+    "
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    deprecated,
+    reason = "`DataFrame::from_columns` is a deprecated wrapper"
+)]
+async fn test_dataframe_from_columns_deprecated() -> Result<()> {
+    let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let df = DataFrame::from_columns([("id", id)])?;
+    assert_eq!(df.schema().fields().len(), 1);
+    assert_eq!(df.count().await?, 3);
     Ok(())
 }
 
@@ -7319,26 +7676,30 @@ async fn test_dataframe_macro() -> Result<()> {
     assert_eq!(df.schema().fields().len(), 13);
     assert_eq!(df.clone().count().await?, 3);
 
-    let expected_types = [
-        ("bool", DataType::Boolean),
-        ("i8", DataType::Int8),
-        ("i16", DataType::Int16),
-        ("i32", DataType::Int32),
-        ("i64", DataType::Int64),
-        ("u8", DataType::UInt8),
-        ("u16", DataType::UInt16),
-        ("u32", DataType::UInt32),
-        ("u64", DataType::UInt64),
-        ("f16", DataType::Float16),
-        ("f32", DataType::Float32),
-        ("f64", DataType::Float64),
-        ("str", DataType::Utf8),
+    // (name, type, nullable): a column is nullable only when its input
+    // contained a `None`
+    let expected_fields = [
+        ("bool", DataType::Boolean, false),
+        ("i8", DataType::Int8, false),
+        ("i16", DataType::Int16, false),
+        ("i32", DataType::Int32, false),
+        ("i64", DataType::Int64, true),
+        ("u8", DataType::UInt8, true),
+        ("u16", DataType::UInt16, true),
+        ("u32", DataType::UInt32, false),
+        ("u64", DataType::UInt64, false),
+        ("f16", DataType::Float16, false),
+        ("f32", DataType::Float32, true),
+        ("f64", DataType::Float64, true),
+        ("str", DataType::Utf8, true),
     ];
 
     let schema = df.schema();
 
-    for (name, data_type) in expected_types {
-        assert_eq!(schema.field_with_name(None, name)?.data_type(), &data_type);
+    for (name, data_type, nullable) in expected_fields {
+        let field = schema.field_with_name(None, name)?;
+        assert_eq!(field.data_type(), &data_type);
+        assert_eq!(field.is_nullable(), nullable, "column {name}");
     }
 
     let rows = df.sort(vec![col("i32").sort(true, true)])?;
@@ -7360,6 +7721,27 @@ async fn test_dataframe_macro() -> Result<()> {
     assert_eq!(df_empty.schema().fields().len(), 0);
     assert_eq!(df_empty.count().await?, 0);
 
+    // columns of different lengths are an error
+    let err = dataframe!("a" => [1, 2, 3], "b" => [1, 2]).unwrap_err();
+    assert_contains!(err.to_string(), "must have the same length");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dataframe_macro_does_not_shadow_caller_items() -> Result<()> {
+    // A caller type named like one the macro uses internally, referenced by
+    // path inside a macro argument. If the macro imported `SessionContext`
+    // by name, this would resolve to the wrong type and fail to compile.
+    struct SessionContext;
+    impl SessionContext {
+        fn ids() -> Vec<i32> {
+            vec![1, 2, 3]
+        }
+    }
+
+    let df = dataframe!("id" => SessionContext::ids())?;
+    assert_eq!(df.count().await?, 3);
     Ok(())
 }
 
@@ -7440,7 +7822,7 @@ async fn test_copy_to_preserves_order() -> Result<()> {
       DataSinkExec: sink=CsvSink(file_groups=[])
         SortExec: expr=[column1@0 DESC], preserve_partitioning=[false]
           DataSourceExec: partitions=1, partition_sizes=[1]
-      ProjectionExec: expr=[CAST(column1@0 AS UInt64) as count]
+      ProjectionExec: expr=[column1@0 as count]
         DataSourceExec: partitions=1, partition_sizes=[1]
     "
     );
@@ -7791,6 +8173,495 @@ async fn test_unresolved_lambda_variable() -> Result<()> {
         "+-----------+----------+",
     ];
     assert_batches_eq!(expected, &results);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dataframe_api_select_semantics() -> Result<()> {
+    let df = test_table().await?;
+
+    // ----------------------------------------------------------------------
+    // Aggregate functions in SELECT (no GROUP BY)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   COUNT(c9) AS count_c9,
+    //   COUNT(CAST(c9 AS Utf8View)) AS count_c9_str,
+    //   SUM(c9) AS sum_c9,
+    //   COUNT(c8) AS count_c8,
+    //   SUM(c9) + COUNT(c8) AS total1,
+    //   (COUNT(c9) + 1) * 2 AS total2,
+    //   COUNT(c9) + 1 AS count_c9_add_1
+    // FROM t
+    let res = df.clone().select(vec![
+        count(col("c9")).alias("count_c9"),
+        count(cast(col("c9"), DataType::Utf8View)).alias("count_c9_str"),
+        sum(col("c9")).alias("sum_c9"),
+        count(col("c8")).alias("count_c8"),
+        (sum(col("c9")) + count(col("c8"))).alias("total1"),
+        ((count(col("c9")) + lit(1)) * lit(2)).alias("total2"),
+        (count(col("c9")) + lit(1)).alias("count_c9_add_1"),
+    ])?;
+
+    assert_batches_eq!(
+        &[
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+            "| count_c9 | count_c9_str | sum_c9       | count_c8 | total1       | total2 | count_c9_add_1 |",
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+            "| 100      | 100          | 222089770060 | 100      | 222089770160 | 202    | 101            |",
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Aggregate + literal (still one row)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT SUM(c9) AS sum_c9, 1 AS one FROM t
+    let res = df
+        .clone()
+        .select(vec![sum(col("c9")).alias("sum_c9"), lit(1).alias("one")])?;
+
+    assert_batches_eq!(
+        &[
+            "+--------------+-----+",
+            "| sum_c9       | one |",
+            "+--------------+-----+",
+            "| 222089770060 | 1   |",
+            "+--------------+-----+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Empty input (global aggregate still returns exactly one row)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT COUNT(c9) AS cnt, SUM(c9) AS sum_c9, 1 AS one FROM t WHERE false
+    let res = df.clone().filter(lit(false))?.select(vec![
+        count(col("c9")).alias("cnt"),
+        sum(col("c9")).alias("sum_c9"),
+        lit(1).alias("one"),
+    ])?;
+
+    assert_batches_eq!(
+        &[
+            "+-----+--------+-----+",
+            "| cnt | sum_c9 | one |",
+            "+-----+--------+-----+",
+            "| 0   |        | 1   |",
+            "+-----+--------+-----+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Duplicate output names are rejected, like any other projection
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT COUNT(c9) AS count_c9, COUNT(c9) AS count_c9 FROM t
+    let err = df
+        .clone()
+        .select(vec![
+            count(col("c9")).alias("count_c9"),
+            count(col("c9")).alias("count_c9"),
+        ])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("require unique expression names"),
+        "duplicate aliases must be rejected at planning time, got: {msg}"
+    );
+
+    // SQL:
+    // SELECT COUNT(c9), COUNT(c9) FROM t
+    let err = df
+        .clone()
+        .select(vec![count(col("c9")), count(col("c9"))])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("require unique expression names"),
+        "duplicate unaliased aggregates must be rejected at planning time, got: {msg}"
+    );
+
+    // ----------------------------------------------------------------------
+    // Mixed column + aggregate (no implicit GROUP BY)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT c1, SUM(c9) AS sum_c9 FROM t
+    // Must not become GROUP BY c1. Planning succeeds; execution still fails.
+    let res = df
+        .clone()
+        .select(vec![col("c1"), sum(col("c9")).alias("sum_c9")])?;
+    let err = res.collect().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("not supported in this position"),
+        "mixed list must not run as grouped aggregation, got: {msg}"
+    );
+
+    // ----------------------------------------------------------------------
+    // Wildcard handling
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT *, 42 FROM t
+    let res = df
+        .clone()
+        .select(vec![
+            SelectExpr::Wildcard(WildcardOptions::default()),
+            lit(42).into(),
+        ])?
+        .limit(0, None)?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 14));
+
+    // SQL:
+    // SELECT aggregate_test_100.*, 42 FROM t
+    let res = df.clone().select(vec![
+        SelectExpr::QualifiedWildcard(
+            "aggregate_test_100".into(),
+            WildcardOptions::default(),
+        ),
+        lit(42).into(),
+    ])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 14));
+
+    // ----------------------------------------------------------------------
+    // Window functions
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   COUNT(c9) OVER (PARTITION BY c1) AS cnt,
+    //   SUM(c9) OVER (PARTITION BY c1) AS sum_c9,
+    //   AVG(c9) OVER (PARTITION BY c1) AS avg_c9
+    // FROM t
+    // ORDER BY c1
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let sum_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let avg_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::average::avg_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![
+            col("c1"),
+            count_window_function.alias("cnt"),
+            sum_window_function.alias("sum_c9"),
+            avg_window_function.alias("avg_c9"),
+        ])?
+        .sort(vec![col("c1").sort(true, true)])?;
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 4));
+    let batch = &batches[0];
+    assert_batches_eq!(
+        &[
+            "+----+-----+-------------+--------------------+",
+            "| c1 | cnt | sum_c9      | avg_c9             |",
+            "+----+-----+-------------+--------------------+",
+            "| a  | 21  | 42619217323 | 2029486539.1904762 |",
+            "| b  | 19  | 42365566310 | 2229766647.894737  |",
+            "| c  | 21  | 46381998762 | 2208666607.714286  |",
+            "| d  | 18  | 39910269981 | 2217237221.1666665 |",
+            "| e  | 21  | 50812717684 | 2419653223.047619  |",
+            "+----+-----+-------------+--------------------+",
+        ],
+        &[
+            batch.slice(0, 1),  // a
+            batch.slice(21, 1), // b
+            batch.slice(40, 1), // c
+            batch.slice(61, 1), // d
+            batch.slice(79, 1)  // e
+        ]
+    );
+
+    // ----------------------------------------------------------------------
+    // Window with ORDER BY
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   ROW_NUMBER() OVER (PARTITION BY c1 ORDER BY c9) AS rn
+    // FROM t
+    // ORDER BY c1
+    let row_number_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::WindowUDF(
+            datafusion::functions_window::row_number::row_number_udwf(),
+        ),
+        vec![],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![col("c9").sort(true, true)])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![col("c1"), row_number_window_function.alias("rn")])?
+        .sort(vec![col("c1").sort(true, true)])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 2));
+    assert_batches_eq!(
+        &[
+            "+----+----+",
+            "| c1 | rn |",
+            "+----+----+",
+            "| a  | 1  |",
+            "| a  | 2  |",
+            "| a  | 3  |",
+            "| a  | 4  |",
+            "| a  | 5  |",
+            "| a  | 6  |",
+            "| a  | 7  |",
+            "| a  | 8  |",
+            "| a  | 9  |",
+            "| a  | 10 |",
+            "| a  | 11 |",
+            "| a  | 12 |",
+            "| a  | 13 |",
+            "| a  | 14 |",
+            "| a  | 15 |",
+            "| a  | 16 |",
+            "| a  | 17 |",
+            "| a  | 18 |",
+            "| a  | 19 |",
+            "| a  | 20 |",
+            "| a  | 21 |",
+            "| b  | 1  |",
+            "| b  | 2  |",
+            "| b  | 3  |",
+            "| b  | 4  |",
+            "| b  | 5  |",
+            "| b  | 6  |",
+            "| b  | 7  |",
+            "| b  | 8  |",
+            "| b  | 9  |",
+            "| b  | 10 |",
+            "| b  | 11 |",
+            "| b  | 12 |",
+            "| b  | 13 |",
+            "| b  | 14 |",
+            "| b  | 15 |",
+            "| b  | 16 |",
+            "| b  | 17 |",
+            "| b  | 18 |",
+            "| b  | 19 |",
+            "| c  | 1  |",
+            "| c  | 2  |",
+            "| c  | 3  |",
+            "| c  | 4  |",
+            "| c  | 5  |",
+            "| c  | 6  |",
+            "| c  | 7  |",
+            "| c  | 8  |",
+            "| c  | 9  |",
+            "| c  | 10 |",
+            "| c  | 11 |",
+            "| c  | 12 |",
+            "| c  | 13 |",
+            "| c  | 14 |",
+            "| c  | 15 |",
+            "| c  | 16 |",
+            "| c  | 17 |",
+            "| c  | 18 |",
+            "| c  | 19 |",
+            "| c  | 20 |",
+            "| c  | 21 |",
+            "| d  | 1  |",
+            "| d  | 2  |",
+            "| d  | 3  |",
+            "| d  | 4  |",
+            "| d  | 5  |",
+            "| d  | 6  |",
+            "| d  | 7  |",
+            "| d  | 8  |",
+            "| d  | 9  |",
+            "| d  | 10 |",
+            "| d  | 11 |",
+            "| d  | 12 |",
+            "| d  | 13 |",
+            "| d  | 14 |",
+            "| d  | 15 |",
+            "| d  | 16 |",
+            "| d  | 17 |",
+            "| d  | 18 |",
+            "| e  | 1  |",
+            "| e  | 2  |",
+            "| e  | 3  |",
+            "| e  | 4  |",
+            "| e  | 5  |",
+            "| e  | 6  |",
+            "| e  | 7  |",
+            "| e  | 8  |",
+            "| e  | 9  |",
+            "| e  | 10 |",
+            "| e  | 11 |",
+            "| e  | 12 |",
+            "| e  | 13 |",
+            "| e  | 14 |",
+            "| e  | 15 |",
+            "| e  | 16 |",
+            "| e  | 17 |",
+            "| e  | 18 |",
+            "| e  | 19 |",
+            "| e  | 20 |",
+            "| e  | 21 |",
+            "+----+----+",
+        ],
+        &batches
+    );
+
+    // ----------------------------------------------------------------------
+    // Window inside expression
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   COUNT(c9) OVER (PARTITION BY c1) + 1 AS cnt_plus
+    // FROM t
+    // ORDER BY c1
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let cnt_plus_expr = count_window_function + lit(1);
+
+    let res = df
+        .clone()
+        .select(vec![col("c1"), cnt_plus_expr.alias("cnt_plus")])?
+        .sort(vec![col("c1").sort(true, true)])?;
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 2));
+    let batch = &batches[0];
+    assert_batches_eq!(
+        &[
+            "+----+----------+",
+            "| c1 | cnt_plus |",
+            "+----+----------+",
+            "| a  | 22       |",
+            "| b  | 20       |",
+            "| c  | 22       |",
+            "| d  | 19       |",
+            "| e  | 22       |",
+            "+----+----------+",
+        ],
+        &[
+            batch.slice(0, 1),  // a
+            batch.slice(21, 1), // b
+            batch.slice(40, 1), // c
+            batch.slice(61, 1), // d
+            batch.slice(79, 1)  // e
+        ]
+    );
+
+    // ----------------------------------------------------------------------
+    // Window functions with mixed frames
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   SUM(c9) OVER () AS total_sum,
+    //   COUNT(c9) OVER (PARTITION BY c1) AS cnt
+    // FROM t
+    let sum_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![
+            col("c1"),
+            sum_window_function.alias("total_sum"),
+            count_window_function.alias("cnt"),
+        ])?
+        .sort(vec![col("c1").sort(true, true)])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 3));
+    let batch = &batches[0];
+
+    assert_batches_eq!(
+        &[
+            "+----+--------------+-----+",
+            "| c1 | total_sum    | cnt |",
+            "+----+--------------+-----+",
+            "| a  | 222089770060 | 21  |",
+            "+----+--------------+-----+"
+        ],
+        &[batch.slice(0, 1)]
+    );
 
     Ok(())
 }

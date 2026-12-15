@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Estimating the heap-allocated memory owned by a value.
 //!
@@ -479,7 +466,8 @@ macro_rules! impl_array_heap_size {
         $(
             impl DFHeapSize for $t {
                 fn heap_size(&self, _: &mut DFHeapSizeCtx) -> usize {
-                    self.get_array_memory_size()
+                    // Arrow includes the inline array size, which the owner accounts for.
+                    self.get_array_memory_size() - size_of::<Self>()
                 }
             }
         )+
@@ -732,16 +720,38 @@ mod tests {
             Some(vec![Some(1), Some(2), Some(3)]),
             Some(vec![Some(4)]),
         ]);
-        assert_eq!(size(&array), array.get_array_memory_size());
-        assert!(size(&array) > 0);
+        assert_eq!(
+            size(&array),
+            array.get_array_memory_size() - size_of::<ListArray>()
+        );
 
         let large =
             LargeListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![
                 Some(1),
                 Some(2),
             ])]);
-        assert_eq!(size(&large), large.get_array_memory_size());
-        assert!(size(&large) > 0);
+        assert_eq!(
+            size(&large),
+            large.get_array_memory_size() - size_of::<LargeListArray>()
+        );
+    }
+
+    #[test]
+    fn test_list_view_array() {
+        use arrow::array::types::Int32Type;
+
+        let rows = [Some([Some(1), None]), None];
+        let array = ListViewArray::from_iter_primitive::<Int32Type, _, _>(rows);
+        let large = LargeListViewArray::from_iter_primitive::<Int32Type, _, _>(rows);
+
+        assert_eq!(
+            size(&array),
+            array.get_array_memory_size() - size_of::<ListViewArray>()
+        );
+        assert_eq!(
+            size(&large),
+            large.get_array_memory_size() - size_of::<LargeListViewArray>()
+        );
     }
 
     #[test]
@@ -750,10 +760,20 @@ mod tests {
 
         let array = StructArray::from(vec![(
             Arc::new(Field::new("a", DataType::Int32, true)),
-            Arc::new(Int32Array::from(vec![1, 2, 3])) as _,
+            Arc::new(Int32Array::from(vec![42])) as _,
         )]);
-        assert_eq!(size(&array), array.get_array_memory_size());
-        assert!(size(&array) > 0);
+        let array_size = array.get_array_memory_size();
+        assert_eq!(size(&array), array_size - size_of::<StructArray>());
+
+        let shared = Arc::new(array);
+        let shared_size = array_size + 2 * size_of::<usize>();
+        assert_eq!(size(&shared), shared_size);
+
+        let scalar = ScalarValue::Struct(shared);
+        let alias = scalar.clone();
+        let mut ctx = DFHeapSizeCtx::default();
+        assert_eq!(scalar.heap_size(&mut ctx), shared_size);
+        assert_eq!(alias.heap_size(&mut ctx), 0);
     }
 
     #[test]
@@ -763,8 +783,10 @@ mod tests {
         let values = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
         let field = Arc::new(Field::new("item", DataType::Int32, true));
         let array = FixedSizeListArray::new(field, 2, values, None);
-        assert_eq!(size(&array), array.get_array_memory_size());
-        assert!(size(&array) > 0);
+        assert_eq!(
+            size(&array),
+            array.get_array_memory_size() - size_of::<FixedSizeListArray>()
+        );
     }
 
     #[test]
@@ -777,7 +799,11 @@ mod tests {
         builder.values().append_value(1);
         builder.append(true).unwrap();
         let array = builder.finish();
-        assert_eq!(size(&array), array.get_array_memory_size());
-        assert!(size(&array) > 0);
+        let array_size = array.get_array_memory_size();
+        assert_eq!(size(&array), array_size - size_of::<MapArray>());
+        assert_eq!(
+            size(&ScalarValue::Map(Arc::new(array))),
+            array_size + 2 * size_of::<usize>()
+        );
     }
 }

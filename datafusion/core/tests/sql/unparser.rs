@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! SQL Unparser Roundtrip Integration Tests
 //!
@@ -43,15 +30,18 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
+use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
 };
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionContext, lit};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
 use datafusion_expr::Expr;
-use datafusion_sql::unparser::dialect::{DefaultDialect, DuckDBDialect, MySqlDialect};
+use datafusion_sql::unparser::dialect::{
+    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
+};
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
 use recursive::{set_minimum_stack_size, set_stack_allocation_size};
@@ -769,6 +759,57 @@ async fn optimized_filter_with_subquery_alias() -> Result<()> {
         sql,
         "SELECT * FROM (SELECT t.a FROM t WHERE (t.a = 1)) AS t2"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_count_over_filter_empty_projection() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (id int)").await?.collect().await?;
+    let plan = ctx
+        .sql("select count(*) from t where id > 10")
+        .await?
+        .into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        r#"SELECT count(1) AS "count(*)" FROM (SELECT 1 FROM t WHERE (t.id > 10))"#
+    );
+
+    let dialect = BigQueryDialect {};
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT count(1) AS `count_40_42_41` FROM (SELECT 1 FROM `t` WHERE (`t`.`id` > 10))"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unparse_projection_without_columns_over_global_aggregate() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (id int) as values (1), (5), (11)")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("create table empty (id int)")
+        .await?
+        .collect()
+        .await?;
+
+    for table in ["t", "empty"] {
+        for projection in [vec![], vec![lit(1)]] {
+            let plan = ctx
+                .table(table)
+                .await?
+                .aggregate(vec![], vec![count(lit(1))])?
+                .select(projection)?
+                .into_unoptimized_plan();
+            let sql = plan_to_sql(&plan)?.to_string();
+            assert_eq!(ctx.sql(&sql).await?.count().await?, 1, "{sql}");
+        }
+    }
     Ok(())
 }
 
