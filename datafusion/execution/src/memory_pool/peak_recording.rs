@@ -253,6 +253,16 @@ mod tests {
     }
 
     #[test]
+    fn transfer_keeps_the_peak() {
+        let (recording, pool) = pool(100);
+        let a = MemoryConsumer::new("a").register(&pool);
+        let b = MemoryConsumer::new("b").register(&pool);
+        a.try_grow(40).unwrap();
+        a.transfer_to(&b, 20).unwrap();
+        assert_eq!(recording.peak_reserved(), 40);
+    }
+
+    #[test]
     fn records_high_water_mark_across_reservations() {
         let (recording, pool) = pool(1024);
 

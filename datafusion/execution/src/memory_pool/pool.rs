@@ -743,6 +743,27 @@ mod tests {
     }
 
     #[test]
+    fn test_transfer_to_fair_pool() {
+        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
+        let a = MemoryConsumer::new("a")
+            .with_can_spill(true)
+            .register(&pool);
+        let b = MemoryConsumer::new("b")
+            .with_can_spill(true)
+            .register(&pool);
+        // Bytes that become spillable leave 100 - 20 to share between a and b
+        unspillable.try_grow(40).unwrap();
+        unspillable.transfer_to(&a, 20).unwrap();
+        a.try_grow(20).unwrap();
+        assert!(a.try_grow(1).is_err());
+        // Bytes that stay spillable leave the shares as they are
+        a.transfer_to(&b, 30).unwrap();
+        b.try_grow(10).unwrap();
+        assert!(b.try_grow(1).is_err());
+    }
+
+    #[test]
     fn test_transfer_to_tracked_fair_pool() {
         // A fair pool keeps separate totals for consumers that can spill, and
         // the tracking pool keeps one for each consumer

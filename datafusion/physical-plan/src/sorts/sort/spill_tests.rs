@@ -605,6 +605,8 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     sorter.insert_batch(batch.clone()).await?;
     sorter.insert_batch(batch.clone()).await?;
     sorter.merge_reservation.free();
+    // The runs hand their batches over, so hold releases as a spill does
+    let hold = sorter.merge_pool.hold_releases();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
     // Verify every sort task exits before merging. Tokio can update its task
     // count shortly after the join completes.
@@ -633,6 +635,7 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     } else {
         drop(stream);
     }
+    drop(hold);
     drop(sorter);
     assert_eq!(runtime.memory_pool.reserved(), 0);
     Ok(())
@@ -687,6 +690,8 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         sorter.insert_batch(batch.clone()).await?;
     }
     sorter.merge_reservation.free();
+    // The runs hand their batches over, so hold releases as a spill does
+    let hold = sorter.merge_pool.hold_releases();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
     assert_eq!(
         runtime.memory_pool.reserved(),
@@ -704,6 +709,7 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         None,
     )?;
     assert_eq!(concat_batches(&batches[0].schema(), &output)?, expected);
+    drop(hold);
     drop(sorter);
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
@@ -817,10 +823,18 @@ async fn check_merge_keeps_run_batches_reserved(
 
     let mut output = vec![stream.try_next().await?.expect("output")];
     // The merge holds the first batch of each run, and the runs hold the rest.
-    assert!(pool.reserved() >= sorted_bytes);
+    // The runs returned what the cursors did not take of their sorting
+    // reservations, which hold about twice their sorted batches.
+    let reserved = pool.reserved();
+    assert!(
+        (sorted_bytes..2 * sorted_bytes).contains(&reserved),
+        "{reserved} reserved for {sorted_bytes} sorted"
+    );
     while let Some(batch) = stream.try_next().await? {
         output.push(batch);
     }
+    // Every batch has left the sorter
+    assert_eq!(pool.reserved(), 0);
     let input = concat_batches(&batches[0].schema(), &batches)?;
     assert_eq!(
         concat_batches(&input.schema(), &output)?,
@@ -1802,6 +1816,9 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     assert!(sorter.spilled_before());
     assert_eq!(sorter.reservation.size(), 0);
     assert_eq!(pool.reserved(), MERGE_BYTES);
+    // The spill asked the pool for nothing
+    let denied = pool.state.lock().unwrap().denied;
+    assert_eq!(denied, 0);
 
     pool.take_freed(false);
     let stream = sorter.sort().await?;

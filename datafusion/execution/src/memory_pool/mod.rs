@@ -213,9 +213,9 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// Infallibly move `bytes` from `from` to `to`, two reservations in this
     /// pool, so that no other consumer can take them in between.
     ///
-    /// Called by [`MemoryReservation::transfer_to`] when the reservations
-    /// belong to different consumers, once `from` no longer counts the bytes
-    /// and before `to` does.
+    /// Called when bytes move between reservations of different consumers, as
+    /// when a [`MergeMemoryPool`] takes over what a producer hands off, once
+    /// `from` no longer counts the bytes and before `to` does.
     ///
     /// The default grows `to` before shrinking `from`. That never shows the
     /// bytes as free, but counts them twice in between: a concurrent
@@ -527,7 +527,11 @@ impl MemoryReservation {
     ///
     /// Returns an error if the pools differ or `capacity` exceeds
     /// [`Self::size`], and then moves nothing.
-    pub fn transfer_to(&self, other: &MemoryReservation, capacity: usize) -> Result<()> {
+    pub(crate) fn transfer_to(
+        &self,
+        other: &MemoryReservation,
+        capacity: usize,
+    ) -> Result<()> {
         if !std::ptr::addr_eq(
             Arc::as_ptr(&self.registration.pool),
             Arc::as_ptr(&other.registration.pool),

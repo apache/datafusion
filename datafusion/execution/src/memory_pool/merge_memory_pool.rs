@@ -7,7 +7,7 @@
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
-use datafusion_common::{Result, resources_err};
+use datafusion_common::{Result, internal_err, resources_err};
 use parking_lot::Mutex;
 
 use super::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
@@ -92,8 +92,8 @@ struct MergeMemoryState {
     /// them before asking the parent. See [`WorkspaceLoan::hand_off`] and
     /// [`MergeMemoryPool::hold_releases`].
     credit: usize,
-    /// See [`MergeMemoryPool::hold_releases`]
-    hold_releases: bool,
+    /// Live [`ReleaseHold`]s, see [`MergeMemoryPool::hold_releases`]
+    holds: usize,
 }
 
 impl MergeMemoryState {
@@ -149,18 +149,20 @@ impl WorkspaceLoan {
     /// memory for the keys of the cursor over it, to a merge whose reservations
     /// are children of the pool. The bytes never return to the parent pool in
     /// between, so another consumer of the parent cannot take them while the
-    /// merge reserves the batch. Hand off while releases are held, see
-    /// [`MergeMemoryPool::hold_releases`], which returns the credit that no
-    /// child uses to the parent.
+    /// merge reserves the batch.
     ///
     /// Up to `size` bytes come from this loan, and the rest from `from`, a
-    /// reservation in the parent pool, which they move to with
-    /// [`MemoryReservation::transfer_to`].
+    /// reservation in the parent pool.
     ///
-    /// Returns an error if `from` is not in the parent pool or holds less than
-    /// its share, and then moves nothing.
+    /// Returns an error, and then moves nothing, if `from` is not in the parent
+    /// pool or holds less than its share, or if no releases are held: only a
+    /// [`ReleaseHold`] returns the credit that no child uses to the parent, see
+    /// [`MergeMemoryPool::hold_releases`].
     pub fn hand_off(&mut self, from: &MemoryReservation, size: usize) -> Result<()> {
         let mut state = self.pool.state.lock();
+        if state.holds == 0 {
+            return internal_err!("Cannot hand off memory while no releases are held");
+        }
         let loaned = size.min(self.size);
         from.transfer_to(&state.reservation, size - loaned)?;
         self.size -= loaned;
@@ -179,15 +181,15 @@ impl Drop for WorkspaceLoan {
 /// Keeps what the children of a [`MergeMemoryPool`] release as credit for their
 /// next growths, instead of returning it to the parent.
 ///
-/// Created by [`MergeMemoryPool::hold_releases`]. Dropping it stops holding
-/// and returns the credit that no child used to the parent.
+/// Created by [`MergeMemoryPool::hold_releases`]. Dropping the last hold
+/// returns the credit that no child used to the parent.
 #[derive(Debug)]
 pub struct ReleaseHold {
     pool: Arc<MergeMemoryPool>,
 }
 
 impl ReleaseHold {
-    /// Returns the credit that no child used to the parent, and keeps holding.
+    /// Returns all credit that no child used to the parent, and keeps holding.
     pub fn release_credit(&self) {
         self.pool.state.lock().release_credit();
     }
@@ -196,8 +198,10 @@ impl ReleaseHold {
 impl Drop for ReleaseHold {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock();
-        state.hold_releases = false;
-        state.release_credit();
+        state.holds -= 1;
+        if state.holds == 0 {
+            state.release_credit();
+        }
     }
 }
 
@@ -215,7 +219,7 @@ impl MergeMemoryPool {
                 used: 0,
                 retained: 0,
                 credit: 0,
-                hold_releases: false,
+                holds: 0,
             }),
         }
     }
@@ -245,7 +249,7 @@ impl MergeMemoryPool {
     /// any outstanding bytes.
     pub fn borrow(self: &Arc<Self>, size: usize) -> WorkspaceLoan {
         let mut state = self.state.lock();
-        let size = size.min(state.reservation.size().saturating_sub(state.used));
+        let size = size.min(state.reservation.size() - state.used);
         state.credit = state.credit.saturating_sub(size);
         state.used += size;
         WorkspaceLoan {
@@ -264,7 +268,7 @@ impl MergeMemoryPool {
         state.resize();
     }
 
-    /// Until the returned [`ReleaseHold`] is dropped, what children release
+    /// While any returned [`ReleaseHold`] is alive, what children release
     /// stays credit for the next growths of children, instead of returning to
     /// the parent. A sorter holds releases while it merges its runs, which hand
     /// their batches over with [`WorkspaceLoan::hand_off`]. What the merge then
@@ -273,7 +277,7 @@ impl MergeMemoryPool {
     /// [`ReleaseHold::release_credit`] returns the rest as each output batch
     /// leaves the sorter. The memory never passes through the parent.
     pub fn hold_releases(self: &Arc<Self>) -> ReleaseHold {
-        self.state.lock().hold_releases = true;
+        self.state.lock().holds += 1;
         ReleaseHold {
             pool: Arc::clone(self),
         }
@@ -282,7 +286,7 @@ impl MergeMemoryPool {
     fn release(&self, size: usize) {
         let mut state = self.state.lock();
         state.used = state.used.checked_sub(size).expect("memory underflow");
-        if state.hold_releases {
+        if state.holds > 0 {
             state.credit += size;
         }
         state.resize();
@@ -716,6 +720,41 @@ mod tests {
         // Nothing moves when the run holds less than its share
         assert!(loan.hand_off(&run, 1).is_err());
         assert_eq!(parent.reserved(), 0);
+        Ok(())
+    }
+
+    /// Releases stay credit while any hold is alive, and a hand-off needs one
+    #[test]
+    fn overlapping_holds() -> Result<()> {
+        let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let (pool, merge) = reservation(&parent);
+        let run = MemoryConsumer::new("run").register(&parent);
+        run.try_grow(10)?;
+        assert!(pool.borrow(0).hand_off(&run, 10).is_err());
+        assert_eq!(run.size(), 10);
+
+        merge.try_grow(30)?;
+        let first = pool.hold_releases();
+        let second = pool.hold_releases();
+        drop(first);
+        merge.shrink(10);
+        assert_eq!(parent.reserved(), 40);
+        drop(second);
+        assert_eq!(parent.reserved(), 30);
+        Ok(())
+    }
+
+    /// The infallible `grow` also uses credit before the parent
+    #[test]
+    fn grow_uses_credit() -> Result<()> {
+        let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let (pool, merge) = reservation(&parent);
+        let run = MemoryConsumer::new("run").register(&parent);
+        run.try_grow(20)?;
+        let _hold = pool.hold_releases();
+        pool.borrow(0).hand_off(&run, 20)?;
+        merge.grow(15);
+        assert_eq!(parent.reserved(), 20);
         Ok(())
     }
 }
