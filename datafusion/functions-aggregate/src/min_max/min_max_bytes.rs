@@ -470,22 +470,21 @@ impl MinMaxBytesState {
         F: FnMut(&[u8], &[u8]) -> bool + Send + Sync,
         I: IntoIterator<Item = Option<&'a [u8]>>,
     {
+        if group_indices.len() >= NO_ROW as usize {
+            return internal_err!(
+                "MinMaxBytesAccumulator batch of {} rows exceeds u32::MAX",
+                group_indices.len()
+            );
+        }
         self.min_max.resize(total_num_groups, None);
         if self.batch_best_row.len() < total_num_groups {
             self.batch_best_row.resize(total_num_groups, NO_ROW);
         }
         let values: Vec<Option<&[u8]>> = iter.into_iter().collect();
-        if values.len() >= NO_ROW as usize {
-            return internal_err!(
-                "MinMaxBytesAccumulator batch of {} rows",
-                values.len()
-            );
-        }
 
-        // Find the new min/max of each group in this batch, the existing value or a row of the
-        // batch, so that each group's owned value is replaced at most once. Unlike a hash map
-        // keyed by group, the scratch is indexed directly and only the entries this batch set
-        // are reset, so each batch costs time in its own rows, not in the number of groups.
+        // Find each group's winning row in this batch so owned values are replaced at most once.
+        // Only entries touched by this batch are reset afterward, keeping work proportional to
+        // batch rows rather than total groups.
         for (row, (new_val, &group_index)) in values.iter().zip(group_indices).enumerate()
         {
             let Some(new_val) = new_val else {
@@ -543,9 +542,8 @@ impl MinMaxBytesState {
             }
             EmitTo::First(n) => {
                 let first_min_maxes = split_vec_min_alloc(&mut self.min_max, n);
-                // Every entry is `NO_ROW` between batches, so drop the emitted groups' entries.
-                self.batch_best_row
-                    .truncate(self.batch_best_row.len().saturating_sub(n));
+                // Every entry is `NO_ROW` between batches; release scratch capacity on early emit.
+                self.batch_best_row = vec![];
                 let (first_data_bytes, first_data_capacity) = first_min_maxes
                     .iter()
                     .flatten()
@@ -799,6 +797,26 @@ mod tests {
                 .as_string::<i32>(),
             &expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn emit_first_releases_batch_best_row_capacity() -> Result<()> {
+        let mut state = MinMaxBytesState::new(DataType::Binary);
+        let groups: Vec<usize> = (0..1024).collect();
+        state.update_batch(
+            (0..1024).map(|_| Some(b"v".as_slice())),
+            &groups,
+            1024,
+            |a, b| a < b,
+        )?;
+        assert!(state.batch_best_row.capacity() >= 1024);
+        let size_before = state.size();
+
+        let _ = state.emit_to(EmitTo::First(512));
+        assert_eq!(state.batch_best_row.capacity(), 0);
+        assert_eq!(state.size(), expected_size(&state));
+        assert!(state.size() < size_before);
         Ok(())
     }
 }
