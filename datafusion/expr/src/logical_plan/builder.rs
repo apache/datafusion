@@ -2270,9 +2270,7 @@ fn project_with_validation(
             .iter()
             .filter_map(|expr| match expr {
                 Expr::Column(c) => Some(c.name.clone()),
-                Expr::Alias(a) if name_counts.get(&a.name).copied().unwrap_or(0) == 1 => {
-                    Some(a.name.clone())
-                }
+                Expr::Alias(a) if name_counts[&a.name] == 1 => Some(a.name.clone()),
                 _ => None,
             })
             .collect();
@@ -2297,13 +2295,13 @@ fn project_with_validation(
             match expr {
                 Expr::Column(_) => {}
                 Expr::Alias(alias) => {
-                    if name_counts.get(&alias.name).copied().unwrap_or(0) > 1 {
+                    if name_counts[&alias.name] > 1 {
                         alias.name = next_unique_name(field.name(), i, &mut reserved);
                     }
                 }
                 _ => {
                     let current = output_name(expr);
-                    let is_dup = name_counts.get(&current).copied().unwrap_or(0) > 1;
+                    let is_dup = name_counts[&current] > 1;
                     if !reserved.contains(field.name()) || is_dup {
                         let name = next_unique_name(field.name(), i, &mut reserved);
                         *expr = std::mem::take(expr).alias(name);
