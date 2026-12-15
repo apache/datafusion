@@ -79,7 +79,7 @@ struct CriterionHarnessEnv {
     criterion_namespace: Option<String>,
 
     /// Write each case's peak memory pool reservation to this path, in the
-    /// results JSON format `dfbench -o` writes. Timings stay with Criterion,
+    /// results JSON format that the plain (non-Criterion) mode writes. Timings stay with Criterion,
     /// so every case's `iterations` list is empty.
     #[arg(env = "BENCH_RESULTS_FILE", long = "results-file")]
     results_file: Option<PathBuf>,

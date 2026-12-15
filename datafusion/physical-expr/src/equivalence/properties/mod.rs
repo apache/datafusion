@@ -10,6 +10,7 @@ mod walk; // Submodule containing SortKeyWalk
 pub use joins::*;
 pub use union::*;
 
+use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::mem;
 use std::sync::Arc;
@@ -1401,10 +1402,12 @@ impl EquivalenceProperties {
         projectable
     }
 
-    /// Returns a new `ProjectionMapping` where source expressions are in normal
-    /// form. Normalization ensures that source expressions are transformed into
-    /// a consistent representation, which is beneficial for algorithms that rely
-    /// on exact equalities, as it allows for more precise and reliable comparisons.
+    /// Returns a `ProjectionMapping` with volatile sources removed and remaining
+    /// source expressions in normal form, borrowing `mapping` when no changes
+    /// are needed. Normalization ensures that source expressions are transformed
+    /// into a consistent representation, which is beneficial for algorithms that
+    /// rely on exact equalities, as it allows for more precise and reliable
+    /// comparisons.
     ///
     /// # Parameters
     ///
@@ -1412,18 +1415,31 @@ impl EquivalenceProperties {
     ///
     /// # Returns
     ///
-    /// A new `ProjectionMapping` with source expressions in normal form.
-    fn normalize_mapping(&self, mapping: &ProjectionMapping) -> ProjectionMapping {
-        mapping
-            .iter()
-            // A volatile source is evaluated again by the projection, so it
-            // does not carry any ordering from the input.
-            .filter(|(source, _)| !is_volatile(source))
-            .map(|(source, target)| {
-                let normal_source = self.eq_group.normalize_expr(Arc::clone(source));
-                (normal_source, target.clone())
-            })
-            .collect()
+    /// A `ProjectionMapping` with volatile sources removed and source expressions
+    /// in normal form.
+    fn normalize_mapping<'a>(
+        &self,
+        mapping: &'a ProjectionMapping,
+    ) -> Cow<'a, ProjectionMapping> {
+        // When `eq_group` is empty, `normalize_expr` is the identity, so if no
+        // source is volatile we can borrow `mapping` directly without rebuilding it.
+        if self.eq_group.is_empty()
+            && !mapping.iter().any(|(source, _)| is_volatile(source))
+        {
+            return Cow::Borrowed(mapping);
+        }
+        Cow::Owned(
+            mapping
+                .iter()
+                // A volatile source is evaluated again by the projection, so it
+                // does not carry any ordering from the input.
+                .filter(|(source, _)| !is_volatile(source))
+                .map(|(source, target)| {
+                    let normal_source = self.eq_group.normalize_expr(Arc::clone(source));
+                    (normal_source, target.clone())
+                })
+                .collect(),
+        )
     }
 
     /// Computes projected orderings based on a given projection mapping.
@@ -1450,15 +1466,16 @@ impl EquivalenceProperties {
     ) -> Vec<LexOrdering> {
         // Normalize source expressions in the mapping:
         let mapping = self.normalize_mapping(mapping);
+        let mapping = mapping.as_ref();
         // Substitution examines every source that refers to an ordered column, and building the
         // orderings examines every source, even one that refers to no ordered column (it then
         // gets an empty set of dependencies). Sharing one cache across both steps builds the
         // unbounded range of a wide column referenced by many sources only once.
         let column_ranges = ColumnRanges::default();
         oeq_class =
-            Self::substitute_oeq_class(&self.schema, &mapping, oeq_class, &column_ranges);
+            Self::substitute_oeq_class(&self.schema, mapping, oeq_class, &column_ranges);
         // Get dependency map for existing orderings:
-        let dependency_map = self.construct_dependency_map(oeq_class, &mapping);
+        let dependency_map = self.construct_dependency_map(oeq_class, mapping);
         let orderings = mapping.iter().flat_map(|(source, targets)| {
             referred_dependencies(&dependency_map, source)
                 .into_iter()
