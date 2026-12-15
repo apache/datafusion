@@ -2508,42 +2508,29 @@ async fn join_selection_after_enforcement_keeps_group_layout_for_partitioned_par
     use datafusion_physical_expr::GroupedPartitioning;
     use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
 
-    let grouped =
-        |batches: [RecordBatch; 2], ids: [u8; 2]| -> Result<Arc<dyn ExecutionPlan>> {
-            let schema = batches[0].schema();
-            let key = col(schema.field(0).name(), &schema)?;
-            let groups = GroupedPartitioning::try_new(
-                vec![key],
-                "test:modulo:2".into(),
-                ids.into_iter().map(|id| vec![id]).collect(),
-            )?;
-            let scan = MemorySourceConfig::try_new_exec(
-                &batches.map(|batch| vec![batch]),
-                schema,
-                None,
-            )?;
-            Ok(Arc::new(
-                scan.as_ref()
-                    .clone()
-                    .with_partitioning(Partitioning::Grouped(groups)),
-            ))
-        };
-    let big = grouped(
-        [
-            record_batch!(("a", Int32, [1, 3]))?,
-            record_batch!(("a", Int32, [0, 2]))?,
-        ],
-        [1, 0],
+    let scan = |batches: [RecordBatch; 2]| {
+        let schema = batches[0].schema();
+        MemorySourceConfig::try_new_exec(&batches.map(|batch| vec![batch]), schema, None)
+    };
+    let big = scan([
+        record_batch!(("a", Int32, [0, 1]))?,
+        record_batch!(("a", Int32, [2, 3]))?,
+    ])?;
+    let probe = scan([
+        record_batch!(("k", Int32, [0]))?,
+        record_batch!(("k", Int32, [1]))?,
+    ])?;
+    let key = col("k", &probe.schema())?;
+    let groups = GroupedPartitioning::try_new(
+        vec![Arc::clone(&key)],
+        "test:modulo:2".into(),
+        vec![vec![0], vec![1]],
     )?;
-    let probe = grouped(
-        [
-            record_batch!(("k", Int32, [0]))?,
-            record_batch!(("k", Int32, [1]))?,
-        ],
-        [0, 1],
-    )?;
+    let probe: Arc<dyn ExecutionPlan> = Arc::new(
+        Arc::unwrap_or_clone(probe).with_partitioning(Partitioning::Grouped(groups)),
+    );
     let cross = enforced_cross_join(big, Arc::clone(&probe));
-    let on = vec![(col("k", &probe.schema())?, col("k", &cross.schema())?)];
+    let on = vec![(key, col("k", &cross.schema())?)];
     let parent: Arc<dyn ExecutionPlan> = Arc::new(
         HashJoinExecBuilder::new(probe, cross, on, JoinType::Inner)
             .with_partition_mode(PartitionMode::Partitioned)
