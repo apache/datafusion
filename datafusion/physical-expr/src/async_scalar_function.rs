@@ -117,11 +117,14 @@ impl AsyncFuncExpr {
             );
         };
 
-        let arg_fields = scalar_function_expr
-            .args()
-            .iter()
-            .map(|e| e.return_field(batch.schema_ref()))
-            .collect::<Result<Vec<_>>>()?;
+        let arg_fields = match scalar_function_expr.arg_fields() {
+            Some(fields) => fields.to_vec(),
+            None => scalar_function_expr
+                .args()
+                .iter()
+                .map(|e| e.return_field(batch.schema_ref()))
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let mut result_batches = vec![];
         if let Some(ideal_batch_size) = self.ideal_batch_size()? {

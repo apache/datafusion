@@ -5860,7 +5860,7 @@ arrow_cast(expression, datatype)
 
 ### `arrow_field`
 
-Returns a struct containing the Arrow field information of the expression, including name, data type, nullability, and metadata.
+Returns a struct containing the Arrow field information of the expression, including name, data type, nullability, and metadata. Column and nested-field names are preserved. Names of computed expressions are unspecified and can change with query optimization.
 
 ```sql
 arrow_field(expression)

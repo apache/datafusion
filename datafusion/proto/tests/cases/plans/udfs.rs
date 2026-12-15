@@ -198,6 +198,33 @@ fn roundtrip_scalar_udf_return_field_metadata() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn roundtrip_scalar_udf_preserves_argument_fields_after_projection_merge()
+-> Result<()> {
+    use datafusion::execution::session_state::SessionStateBuilder;
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rules(vec![])
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.sql("CREATE TABLE t(id BIGINT NOT NULL, x TEXT NOT NULL) AS VALUES (1, 'ab'), (2, 'Cd')")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT arrow_field(y)['name'] AS name, id + 1 AS n FROM (SELECT upper(x) AS y, id FROM t)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+
+    #[cfg(feature = "json")]
+    super::roundtrip_test_json_and_return(Arc::clone(&plan), &ctx)?;
+    roundtrip_test_with_context(plan, &ctx)
+}
+
 #[derive(Debug)]
 struct UDFExtensionCodec;
 
@@ -606,12 +633,14 @@ async fn roundtrip_async_func_exec() -> Result<()> {
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct TestAsyncUDF {
         signature: Signature,
+        uses_argument_fields: bool,
     }
 
     impl TestAsyncUDF {
-        fn new() -> Self {
+        fn new(arg_types: Vec<DataType>, uses_argument_fields: bool) -> Self {
             Self {
-                signature: Signature::exact(vec![DataType::Int64], Volatility::Volatile),
+                signature: Signature::exact(arg_types, Volatility::Volatile),
+                uses_argument_fields,
             }
         }
     }
@@ -623,6 +652,10 @@ async fn roundtrip_async_func_exec() -> Result<()> {
 
         fn signature(&self) -> &Signature {
             &self.signature
+        }
+
+        fn uses_argument_fields(&self) -> bool {
+            self.uses_argument_fields
         }
 
         fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -640,21 +673,35 @@ async fn roundtrip_async_func_exec() -> Result<()> {
             &self,
             args: ScalarFunctionArgs,
         ) -> Result<ColumnarValue> {
-            Ok(args.args[0].clone())
+            Ok(args
+                .args
+                .into_iter()
+                .next()
+                .unwrap_or(ColumnarValue::Scalar(ScalarValue::Int64(Some(0)))))
         }
     }
 
-    let ctx = SessionContext::new();
-    let async_udf = AsyncScalarUDF::new(Arc::new(TestAsyncUDF::new()));
-    ctx.register_udf(async_udf.into_scalar_udf());
+    for (uses_argument_fields, arg_types, sql) in [
+        (false, vec![DataType::Int64], "SELECT test_async_udf(1)"),
+        (true, vec![], "SELECT test_async_udf()"),
+        (
+            true,
+            vec![DataType::Int64, DataType::Utf8],
+            "SELECT test_async_udf(1, 'second')",
+        ),
+    ] {
+        let ctx = SessionContext::new();
+        let async_udf = AsyncScalarUDF::new(Arc::new(TestAsyncUDF::new(
+            arg_types,
+            uses_argument_fields,
+        )));
+        ctx.register_udf(async_udf.into_scalar_udf());
 
-    let physical_plan = ctx
-        .sql("select test_async_udf(1)")
-        .await?
-        .create_physical_plan()
-        .await?;
-
-    roundtrip_test_with_context(physical_plan, &ctx)?;
+        let physical_plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        #[cfg(feature = "json")]
+        super::roundtrip_test_json_and_return(Arc::clone(&physical_plan), &ctx)?;
+        roundtrip_test_with_context(physical_plan, &ctx)?;
+    }
 
     Ok(())
 }
