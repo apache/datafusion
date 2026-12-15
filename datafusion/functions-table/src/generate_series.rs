@@ -14,7 +14,9 @@ use async_trait::async_trait;
 use datafusion_catalog::TableFunctionImpl;
 use datafusion_catalog::TableProvider;
 use datafusion_catalog::{Session, TableFunctionArgs};
-use datafusion_common::{Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion_common::{
+    Constraint, Constraints, Result, ScalarValue, plan_datafusion_err, plan_err,
+};
 use datafusion_expr::table_function_expansion::TableFunctionKind;
 use datafusion_expr::{Expr, TableType};
 use datafusion_physical_expr::PhysicalSortExpr;
@@ -25,7 +27,7 @@ use parking_lot::RwLock;
 use std::any::Any;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(feature = "proto")]
 pub mod proto;
@@ -736,11 +738,14 @@ impl TableProvider for GenerateSeriesTable {
         Arc::clone(&self.schema)
     }
 
-    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
+    fn constraints(&self) -> Option<&Constraints> {
+        static KEY: LazyLock<Constraints> = LazyLock::new(|| {
+            Constraints::new_unverified(vec![Constraint::Unique(vec![0])])
+        });
         // A nonzero integer step emits strictly monotone values and stops on overflow.
-        columns.contains(&0)
-            && matches!(self.args, GenSeriesArgs::Int64Args { step, .. } if step != 0)
-            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64 && !field.is_nullable())
+        (matches!(self.args, GenSeriesArgs::Int64Args { step, .. } if step != 0)
+            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64 && !field.is_nullable()))
+            .then_some(&KEY)
     }
 
     fn table_type(&self) -> TableType {
@@ -1126,7 +1131,7 @@ mod generate_series_tests {
                     name: "generate_series",
                 },
             );
-            assert!(!table.scan_has_unique_rows(&[0]), "{table:?}");
+            assert!(table.constraints().is_none(), "{table:?}");
         }
     }
 

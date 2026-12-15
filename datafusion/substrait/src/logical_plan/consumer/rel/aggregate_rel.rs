@@ -3,6 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::SubstraitConsumerContext;
+use crate::logical_plan::{IMPLICIT_GROUP_EXPRS_TYPE, ImplicitGroupExprs};
+use datafusion::common::utils::usize_from_wire;
+use datafusion::common::{substrait_datafusion_err, substrait_err};
+use prost::Message;
 
 use crate::logical_plan::consumer::{NameTracker, SubstraitConsumer};
 use crate::logical_plan::consumer::{from_substrait_agg_func, from_substrait_sorts};
@@ -123,7 +127,30 @@ pub async fn from_aggregate_rel(
             .map(|e| name_tracker.get_uniquely_named_expr(e))
             .collect::<Result<Vec<Expr>, _>>()?;
 
-        let plan = input.aggregate(group_exprs, aggr_exprs)?.build()?;
+        let mut plan = input.aggregate(group_exprs, aggr_exprs)?.build()?;
+        let mut hints = agg
+            .advanced_extension
+            .iter()
+            .flat_map(|extension| &extension.optimization)
+            .filter(|hint| hint.type_url == IMPLICIT_GROUP_EXPRS_TYPE);
+        if let Some(hint) = hints.next() {
+            if hints.next().is_some() {
+                return substrait_err!("Duplicate implicit GROUP BY column count");
+            }
+            let count = ImplicitGroupExprs::decode(hint.value.clone())
+                .map_err(|e| {
+                    substrait_datafusion_err!(
+                        "Invalid implicit GROUP BY column count: {e}"
+                    )
+                })?
+                .count;
+            let LogicalPlan::Aggregate(plan) = &mut plan else {
+                return internal_err!("Expected an aggregate for AggregateRel");
+            };
+            plan.implicit_group_expr_count =
+                usize_from_wire(count, "AggregateRel", "implicit_group_expr_count")?;
+            plan.explicit_group_exprs()?;
+        }
         if agg.groupings.len() > 1 {
             reorder_grouping_set_output(plan, agg.measures.len())
         } else {

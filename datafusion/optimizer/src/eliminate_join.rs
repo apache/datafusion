@@ -59,14 +59,13 @@
 //! node types just forward the context to their single child via
 //! `rewrite_single_input`; nodes that alter column requirements or
 //! duplicate-sensitivity (projection, aggregate, sort, ...) adjust it first.
-use crate::utils::{
-    for_each_referenced_index, is_duplicate_insensitive_aggregate, is_repeatable,
-};
+use crate::utils::{is_duplicate_insensitive_aggregate, is_repeatable};
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, Dependency, HashSet, NullEquality, Result, ScalarValue,
 };
+use datafusion_expr::utils::for_each_referenced_index;
 use datafusion_expr::{
     Expr, JoinType,
     logical_plan::{
@@ -242,6 +241,7 @@ fn rewrite_node(
         LogicalPlan::Aggregate(Aggregate {
             input,
             group_expr,
+            implicit_group_expr_count,
             aggr_expr,
             schema,
             ..
@@ -267,9 +267,11 @@ fn rewrite_node(
                 child_live,
                 child_duplicate_insensitive,
                 |input| {
-                    Ok(LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
+                    let mut aggregate = Aggregate::try_new_with_schema(
                         input, group_expr, aggr_expr, schema,
-                    )?))
+                    )?;
+                    aggregate.implicit_group_expr_count = implicit_group_expr_count;
+                    Ok(LogicalPlan::Aggregate(aggregate))
                 },
             )
         }

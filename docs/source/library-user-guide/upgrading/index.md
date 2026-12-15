@@ -14,6 +14,24 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Grouping by a key
+
+`DataFrame::aggregate` still exposes stored columns determined by a grouping
+key. If you need a calculated column or a second alias of a grouped field
+in the result, include it in `group_expr`. An unused calculation in the
+input can otherwise be skipped.
+
+The logical protobuf messages `AggregateNode` and `ListingTableScanNode`
+now carry `implicit_group_expr_count` (field 4) and `constraints` (field 19).
+Update Rust struct literals with `0` and `None` for the previous defaults.
+Substrait carries the same count in the `ImplicitGroupExprs` optimization
+hint. Without a count, readers treat all grouping keys as explicit.
+Regenerate stored plans from SQL to recover which keys the planner added.
+
+Earlier protobuf writers encoded `UNIQUE` as `PRIMARY KEY`. Regenerate
+affected plans from the original declarations to preserve the behavior
+of nullable unique columns.
+
 ### Table function scans
 
 An ordinary call such as `FROM Range(2)` prefers an exact registration

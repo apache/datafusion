@@ -105,7 +105,9 @@ async fn consume_plan(
                                     p.input,
                                 )?))
                             }
-                            LogicalPlan::Aggregate(a) => {
+                            LogicalPlan::Aggregate(a)
+                                if a.implicit_group_expr_count == 0 =>
+                            {
                                 let (group_fields, expr_fields) =
                                     renamed_schema.fields().split_at(a.group_expr.len());
                                 let new_group_exprs = rename_expressions(

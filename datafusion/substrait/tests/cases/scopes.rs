@@ -383,3 +383,63 @@ async fn resolved_function_is_not_a_named_table() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn implicit_group_keys_roundtrip() -> Result<()> {
+    let ctx = SessionContext::new();
+    let input = "(SELECT x AS k, sum(10 / (x - 2)) AS p
+                  FROM (VALUES (1), (2), (3)) v(x) GROUP BY x) q";
+    for (sql, explicit) in [
+        (format!("SELECT k FROM {input} GROUP BY k"), false),
+        (
+            format!("SELECT k FROM (SELECT k, p FROM {input} GROUP BY k) g"),
+            false,
+        ),
+        (format!("SELECT k FROM {input} GROUP BY k, p"), true),
+    ] {
+        let plan = ctx.sql(&sql).await?.into_unoptimized_plan();
+        let wire = to_substrait_plan(&plan, &ctx.state())?;
+        let decoded = from_substrait_plan(&ctx.state(), &wire).await?;
+        let result = ctx.execute_logical_plan(decoded).await?.collect().await;
+        if explicit {
+            datafusion::common::assert_contains!(
+                result.unwrap_err().to_string(),
+                "Divide by zero"
+            );
+        } else {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+", "| k |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+                ],
+                &result?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn projected_scan_preserves_group_key() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE keyed (a INT, k INT PRIMARY KEY) AS VALUES (1, 10), (2, 20)")
+        .await?;
+    let plan = ctx
+        .sql("SELECT k, p FROM (SELECT k, k + 1 AS p FROM keyed) t GROUP BY k")
+        .await?
+        .into_optimized_plan()?;
+    let wire = to_substrait_plan(&plan, &ctx.state())?;
+    let decoded = from_substrait_plan(&ctx.state(), &wire).await?;
+    let result = ctx.execute_logical_plan(decoded).await?.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| k  | p  |",
+            "+----+----+",
+            "| 10 | 11 |",
+            "| 20 | 21 |",
+            "+----+----+"
+        ],
+        &result
+    );
+    Ok(())
+}

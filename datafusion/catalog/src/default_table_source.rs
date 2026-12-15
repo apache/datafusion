@@ -46,10 +46,6 @@ impl TableSource for DefaultTableSource {
         self.table_provider.constraints()
     }
 
-    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
-        self.table_provider.scan_has_unique_rows(columns)
-    }
-
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         self.table_provider.table_type()
@@ -135,10 +131,6 @@ impl TableSource for TableFunctionSource {
 
     fn constraints(&self) -> Option<&Constraints> {
         self.source.constraints()
-    }
-
-    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
-        self.source.scan_has_unique_rows(columns)
     }
 
     fn table_type(&self) -> TableType {

@@ -29,7 +29,9 @@ use datafusion_common::{
 };
 use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
-use datafusion_expr::builder::get_struct_unnested_columns;
+use datafusion_expr::builder::{
+    add_group_by_exprs_from_dependencies, get_struct_unnested_columns,
+};
 use datafusion_expr::expr::Unnest as UnnestExpr;
 use datafusion_expr::expr::{PlannedReplaceSelectItem, WildcardOptions};
 use datafusion_expr::expr_rewriter::{
@@ -38,7 +40,7 @@ use datafusion_expr::expr_rewriter::{
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
     conjunction, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
-    split_conjunction_owned,
+    for_each_referenced_index, passthrough_field_index, split_conjunction_owned,
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -920,9 +922,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 Ok(input)
             }
             LogicalPlan::Aggregate(agg) => {
+                let implicit_count = agg.implicit_group_expr_count;
                 let agg_expr = agg.aggr_expr.clone();
-                let (new_input, new_group_by_exprs) =
+                let (new_input, mut new_group_by_exprs) =
                     self.try_process_group_by_unnest(agg)?;
+                // The builder resolves the dependent fields against the unnested input.
+                new_group_by_exprs.truncate(new_group_by_exprs.len() - implicit_count);
                 let options = LogicalPlanBuilderOptions::new()
                     .with_add_implicit_group_by_exprs(true);
                 LogicalPlanBuilder::from(new_input)
@@ -1394,9 +1399,56 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let options =
             LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);
         let named_aggregates = name_effectful_slot_collisions(aggr_exprs, input.schema());
+        let mut groups = group_by_exprs.to_vec();
+        if groups.len() > 1
+            && groups
+                .iter()
+                .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+        {
+            // Expansion fixes the GROUPING bitmap. Add only the fields read
+            // above this aggregate, and never promote a set member to a key
+            // shared by every set.
+            groups = add_group_by_exprs_from_dependencies(groups, input.schema())?;
+            if groups.len() > group_by_exprs.len() {
+                let candidates = groups.split_off(group_by_exprs.len());
+                let mut needed = HashSet::new();
+                let aliases = extract_aliases(select_exprs);
+                let orders = order_by_exprs
+                    .iter()
+                    .map(|sort| resolve_aliases_to_exprs(sort.expr.clone(), &aliases))
+                    .collect::<Result<Vec<_>>>()?;
+                for expr in select_exprs
+                    .iter()
+                    .chain(having_expr_opt)
+                    .chain(qualify_expr_opt)
+                    .chain(&orders)
+                    .chain(on_exprs)
+                {
+                    let expr = rebase_slots(expr, aggr_exprs, &named_aggregates, input)?;
+                    for_each_referenced_index(&expr, input.schema(), |i| {
+                        needed.insert(i);
+                    })?;
+                }
+                for expr in group_by_exprs {
+                    if let Expr::GroupingSet(set) = expr {
+                        for member in set.distinct_expr() {
+                            if let Some(index) =
+                                passthrough_field_index(member, input.schema())
+                            {
+                                needed.remove(&index);
+                            }
+                        }
+                    }
+                }
+                groups.extend(candidates.into_iter().filter(|expr| {
+                    passthrough_field_index(expr, input.schema())
+                        .is_some_and(|i| needed.contains(&i))
+                }));
+            }
+        }
         let plan = LogicalPlanBuilder::from(input.clone())
             .with_options(options)
-            .aggregate(group_by_exprs.to_vec(), named_aggregates.clone())?
+            .aggregate(groups, named_aggregates.clone())?
             .build()?;
         let group_by_exprs = if let LogicalPlan::Aggregate(agg) = &plan {
             &agg.group_expr

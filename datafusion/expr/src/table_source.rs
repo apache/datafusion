@@ -83,22 +83,9 @@ pub trait TableSource: Any + Sync + Send {
     /// Get a reference to the schema for this table
     fn schema(&self) -> SchemaRef;
 
-    /// Get primary key indices, if any
+    /// Get the declared primary and unique keys, if any.
     fn constraints(&self) -> Option<&Constraints> {
         None
-    }
-
-    /// Whether a scan has at most one row per tuple of source column values,
-    /// with NULLs treated as equal by set operations.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    fn scan_has_unique_rows(&self, _columns: &[usize]) -> bool {
-        false
     }
 
     /// Get the type of this table for metadata/catalog purposes.

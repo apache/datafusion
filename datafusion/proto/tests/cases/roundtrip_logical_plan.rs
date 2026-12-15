@@ -666,7 +666,7 @@ async fn roundtrip_logical_plan_aggregation_with_pk() -> Result<()> {
     ctx.sql(
         "CREATE EXTERNAL TABLE multiple_ordered_table_with_pk (
               a0 INTEGER,
-              a INTEGER,
+              a INTEGER UNIQUE,
               b INTEGER,
               c INTEGER,
               d INTEGER,
@@ -679,6 +679,17 @@ async fn roundtrip_logical_plan_aggregation_with_pk() -> Result<()> {
             OPTIONS ('format.has_header' 'true')",
     )
     .await?;
+
+    let scan = ctx
+        .table("multiple_ordered_table_with_pk")
+        .await?
+        .into_unoptimized_plan();
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&scan)?, &ctx.task_ctx())?;
+    assert_eq!(
+        decoded.schema().functional_dependencies(),
+        scan.schema().functional_dependencies()
+    );
 
     let query = "SELECT c, b, SUM(d)
             FROM multiple_ordered_table_with_pk
@@ -4818,6 +4829,72 @@ async fn set_all_preserves_raw_intent_and_optimized_comparison_keys() -> Result<
             actual.sort();
             assert_eq!(actual, expected);
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn implicit_group_keys_roundtrip() -> Result<()> {
+    let ctx = SessionContext::new();
+    let input = "(SELECT x AS k, sum(10 / (x - 2)) AS p
+                  FROM (VALUES (1), (2), (3)) v(x) GROUP BY x) q";
+    for (sql, explicit) in [
+        (format!("SELECT k FROM {input} GROUP BY k"), false),
+        (
+            format!("SELECT k FROM (SELECT k, p FROM {input} GROUP BY k) g"),
+            false,
+        ),
+        (format!("SELECT k FROM {input} GROUP BY k, p"), true),
+    ] {
+        let plan = ctx.sql(&sql).await?.into_unoptimized_plan();
+        let decoded =
+            logical_plan_from_bytes(&logical_plan_to_bytes(&plan)?, &ctx.task_ctx())?;
+        let result = ctx.execute_logical_plan(decoded).await?.collect().await;
+        if explicit {
+            datafusion::common::assert_contains!(
+                result.unwrap_err().to_string(),
+                "Divide by zero"
+            );
+        } else {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+", "| k |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+                ],
+                &result?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reject_invalid_implicit_group_keys() -> Result<()> {
+    use protobuf::logical_plan_node::LogicalPlanType;
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql("SELECT x, y FROM (VALUES (1, 2), (1, 3)) v(x, y) GROUP BY x, y")
+        .await?
+        .into_unoptimized_plan();
+    let LogicalPlan::Projection(project) = plan else {
+        panic!("expected projection")
+    };
+    let mut wire = protobuf::LogicalPlanNode::try_from_logical_plan(
+        &project.input,
+        &DefaultLogicalExtensionCodec {},
+    )?;
+    assert_eq!(
+        logical_plan_from_bytes(&wire.encode_to_vec(), &ctx.task_ctx())?,
+        *project.input
+    );
+    for count in [1, 2, u64::MAX] {
+        let Some(LogicalPlanType::Aggregate(aggregate)) = &mut wire.logical_plan_type
+        else {
+            panic!("expected aggregate")
+        };
+        aggregate.implicit_group_expr_count = count;
+        let error =
+            logical_plan_from_bytes(&wire.encode_to_vec(), &ctx.task_ctx()).unwrap_err();
+        datafusion::common::assert_contains!(error.to_string(), "implicit");
     }
     Ok(())
 }

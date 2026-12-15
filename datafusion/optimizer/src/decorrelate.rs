@@ -28,8 +28,8 @@ use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Cast, Distinct, EmptyRelation, Expr, ExprSchemable, FetchType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, Operator, SkipType, Window,
-    expr, lit,
+    LogicalPlan, LogicalPlanBuilder, LogicalPlanBuilderOptions, MaterializedCtePlan,
+    Operator, SkipType, Window, expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -718,9 +718,9 @@ impl PullUpCorrelatedExpr {
                         }
                     }
                 } else {
-                    // add missing columns to Aggregation's group expressions
+                    // Pulled-up columns must precede the optional outputs.
                     self.collect_missing_exprs(
-                        &aggregate.group_expr,
+                        aggregate.explicit_group_exprs()?,
                         &local_correlated_cols,
                         aggregate.input.schema(),
                     )?
@@ -748,7 +748,12 @@ impl PullUpCorrelatedExpr {
                     self.pulled_up_scalar_agg = true;
                     self.regrouped_scalar_agg |= !local_correlated_cols.is_empty();
                 }
+                let options = LogicalPlanBuilderOptions::new()
+                    .with_add_implicit_group_by_exprs(
+                        aggregate.implicit_group_expr_count != 0,
+                    );
                 let new_plan = LogicalPlanBuilder::from((*aggregate.input).clone())
+                    .with_options(options)
                     .aggregate(missing_exprs, aggregate.aggr_expr.to_vec())?
                     .build()?;
                 if !expr_result_map_for_count_bug.is_empty() {

@@ -774,7 +774,7 @@ impl Unparser<'_> {
 
                 select.projection(items);
                 select.group_by(ast::GroupByExpr::Expressions(
-                    agg.group_expr
+                    agg.explicit_group_exprs()?
                         .iter()
                         .cloned()
                         .map(|expr| {
@@ -1936,7 +1936,7 @@ impl Unparser<'_> {
                     select.projection(exprs);
 
                     select.group_by(ast::GroupByExpr::Expressions(
-                        agg.group_expr
+                        agg.explicit_group_exprs()?
                             .iter()
                             .cloned()
                             .map(|expr| {

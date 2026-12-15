@@ -104,12 +104,14 @@ impl TreeNode for LogicalPlan {
             LogicalPlan::Aggregate(Aggregate {
                 input,
                 group_expr,
+                implicit_group_expr_count,
                 aggr_expr,
                 schema,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Aggregate(Aggregate {
                     input,
                     group_expr,
+                    implicit_group_expr_count,
                     aggr_expr,
                     schema,
                 })
@@ -645,6 +647,7 @@ impl LogicalPlan {
             LogicalPlan::Aggregate(Aggregate {
                 input,
                 group_expr,
+                implicit_group_expr_count,
                 aggr_expr,
                 schema,
             }) => (group_expr, aggr_expr).map_elements(f)?.update_data(
@@ -652,6 +655,7 @@ impl LogicalPlan {
                     LogicalPlan::Aggregate(Aggregate {
                         input,
                         group_expr,
+                        implicit_group_expr_count,
                         aggr_expr,
                         schema,
                     })

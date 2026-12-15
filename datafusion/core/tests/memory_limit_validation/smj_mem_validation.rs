@@ -24,8 +24,9 @@ fn smj_session_config() -> SessionConfig {
 
 /// Build a join with one large buffered key group and scalar output.
 fn smj_sum_query(series_len: usize) -> String {
+    // Reading both sides keeps the inner join, even when the planner knows l.k is unique.
     format!(
-        "SELECT sum(rr.v) FROM generate_series(0, 0) AS l(k) \
+        "SELECT sum(rr.v + l.k) FROM generate_series(0, 0) AS l(k) \
          JOIN (SELECT i % 1 AS k, i AS v FROM generate_series(1, {series_len}) AS r(i)) rr \
          ON l.k = rr.k"
     )

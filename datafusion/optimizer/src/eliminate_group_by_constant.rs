@@ -34,9 +34,9 @@ impl OptimizerRule for EliminateGroupByConstant {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
-                // Collect bare column references in GROUP BY
+                // An implicit column may have no readers after projection pruning.
                 let group_by_columns: HashSet<&datafusion_common::Column> = aggregate
-                    .group_expr
+                    .explicit_group_exprs()?
                     .iter()
                     .filter_map(|expr| match expr {
                         Expr::Column(c) => Some(c),
@@ -69,8 +69,10 @@ impl OptimizerRule for EliminateGroupByConstant {
                     .filter(|(_, redundant)| !**redundant)
                     .map(|(expr, _)| expr.clone())
                     .collect();
-                let simplified_aggregate =
+                let mut simplified_aggregate =
                     Aggregate::try_new(aggregate.input, required, aggregate.aggr_expr)?;
+                simplified_aggregate.implicit_group_expr_count =
+                    aggregate.implicit_group_expr_count;
                 let simplified_schema = Arc::clone(&simplified_aggregate.schema);
 
                 // Refer to the output columns of the simplified aggregate by

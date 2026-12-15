@@ -5,11 +5,14 @@
 use crate::logical_plan::producer::{
     SubstraitProducer, from_aggregate_function, substrait_field_ref,
 };
+use crate::logical_plan::{IMPLICIT_GROUP_EXPRS_TYPE, ImplicitGroupExprs};
 use datafusion::common::{DFSchemaRef, internal_err, not_impl_err};
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::utils::powerset;
 use datafusion::logical_expr::{Aggregate, Distinct, Expr, GroupingSet};
+use prost::Message;
 use substrait::proto::aggregate_rel::{Grouping, Measure};
+use substrait::proto::extensions::AdvancedExtension;
 use substrait::proto::rel::RelType;
 use substrait::proto::rel_common::EmitKind;
 use substrait::proto::{AggregateRel, Expression, Rel, RelCommon, rel_common};
@@ -36,7 +39,18 @@ pub fn from_aggregate(
             grouping_expressions,
             groupings,
             measures,
-            advanced_extension: None,
+            advanced_extension: (agg.implicit_group_expr_count > 0).then(|| {
+                let hint = ImplicitGroupExprs {
+                    count: agg.implicit_group_expr_count as u64,
+                };
+                AdvancedExtension {
+                    optimization: vec![pbjson_types::Any {
+                        type_url: IMPLICIT_GROUP_EXPRS_TYPE.into(),
+                        value: hint.encode_to_vec().into(),
+                    }],
+                    enhancement: None,
+                }
+            }),
         }))),
     }))
 }

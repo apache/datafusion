@@ -969,6 +969,19 @@ SELECT a AS key, COUNT(*) FROM table_name GROUP BY key;
 SELECT a, b, COUNT(*) FROM table_name GROUP BY 1, 2;
 ```
 
+If `customer_id` is the primary key of `customers`, each group below has a
+single `name`. DataFusion can return that name without listing it in
+`GROUP BY`.
+
+```sql
+SELECT customer_id, name FROM customers GROUP BY customer_id;
+```
+
+The distinction matters when a subquery computes a column. An outer query
+that groups only by `customer_id` can skip an unused calculation. Naming the
+computed column in `GROUP BY` or `ORDER BY` can require evaluating it even
+when the result omits that column.
+
 `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list.
 
 ```sql

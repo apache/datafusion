@@ -144,6 +144,8 @@ message ListingTableScanNode {
   optional uint64 fetch = 17;
   // Optional number of rows to skip.
   optional uint64 skip = 18;
+  // A parent aggregate can rely on declared keys to infer grouping columns.
+  datafusion_common.Constraints constraints = 19;
 }
 
 message ViewTableScanNode {
@@ -308,6 +310,8 @@ message AggregateNode {
   LogicalPlanNode input = 1;
   repeated LogicalExprNode group_expr = 2;
   repeated LogicalExprNode aggr_expr = 3;
+  // Trailing dependent columns added for optional output, not explicit keys.
+  uint64 implicit_group_expr_count = 4;
 }
 
 message WindowNode {

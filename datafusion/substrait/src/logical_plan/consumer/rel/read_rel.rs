@@ -280,7 +280,7 @@ fn apply_projection(
     let df_schema = df_schema.to_owned();
 
     match plan {
-        LogicalPlan::TableScan(mut scan) => {
+        LogicalPlan::TableScan(scan) => {
             let column_indices: Vec<usize> = substrait_schema
                 .strip_qualifiers()
                 .fields()
@@ -292,18 +292,9 @@ fn apply_projection(
                 })
                 .collect::<datafusion::common::Result<_>>()?;
 
-            let fields = column_indices
-                .iter()
-                .map(|i| df_schema.qualified_field(*i))
-                .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
-                .collect();
-
-            scan.projected_schema = DFSchemaRef::new(DFSchema::new_with_metadata(
-                fields,
-                df_schema.metadata().clone(),
-            )?);
-            scan.projection = Some(column_indices);
-
+            let scan = TableScanBuilder::from(scan)
+                .with_projection(Some(column_indices))
+                .build()?;
             Ok(LogicalPlan::TableScan(scan))
         }
         _ => plan_err!("DataFrame passed to apply_projection must be a TableScan"),

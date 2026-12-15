@@ -160,12 +160,13 @@ impl Frontier<'_> {
         domain: Option<&Domain>,
     ) -> Result<RewrittenSubtree> {
         let Some(domain) = domain else {
-            let rebuilt = Aggregate::try_new_with_schema(
+            let mut rebuilt = Aggregate::try_new_with_schema(
                 input.plan,
                 aggregate.group_expr.clone(),
                 aggregate.aggr_expr.clone(),
                 Arc::clone(&aggregate.schema),
             )?;
+            rebuilt.implicit_group_expr_count = aggregate.implicit_group_expr_count;
             return checked(original, LogicalPlan::Aggregate(rebuilt), BTreeMap::new());
         };
         let columns = grouping_set_to_exprlist(&aggregate.group_expr)?;

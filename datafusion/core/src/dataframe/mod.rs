@@ -18,11 +18,12 @@ use crate::datasource::{
 use crate::error::Result;
 use crate::execution::FunctionRegistry;
 use crate::execution::context::{SessionState, TaskContext};
-use crate::logical_expr::utils::find_window_exprs;
+use crate::logical_expr::utils::{find_window_exprs, passthrough_field_index};
 use crate::logical_expr::{
     Expr, JoinType, LogicalPlan, LogicalPlanBuilder, LogicalPlanBuilderOptions,
     Partitioning, TableType, col, ident,
 };
+use crate::optimizer::optimize_projections::stored_field;
 use crate::physical_plan::{
     ExecutionPlan, SendableRecordBatchStream, collect, collect_partitioned,
     execute_stream, execute_stream_partitioned,
@@ -764,6 +765,9 @@ impl DataFrame {
     /// Return a new `DataFrame` that aggregates the rows of the current
     /// `DataFrame`, first optionally grouping by the given expressions.
     ///
+    /// A key can also expose other stored columns it determines. Include
+    /// calculated columns in `group_expr` to request them in the result.
+    ///
     /// # Example
     /// ```
     /// # use datafusion::prelude::*;
@@ -815,25 +819,42 @@ impl DataFrame {
             .with_options(options)
             .aggregate(group_expr, aggr_expr)?
             .build()?;
-        let plan = if is_grouping_set {
-            let grouping_id_pos = plan.schema().fields().len() - 1 - aggr_expr_len;
-            // For grouping sets we do a project to not expose the internal grouping id
+        let mut hidden = HashSet::new();
+        if is_grouping_set {
+            hidden.insert(plan.schema().fields().len() - 1 - aggr_expr_len);
+        } else if let LogicalPlan::Aggregate(agg) = &plan
+            && agg.implicit_group_expr_count != 0
+        {
+            // A DataFrame exposes stored dependents for later select and filter
+            // calls. A second alias of the same source adds no new field.
+            let explicit = agg.explicit_group_exprs()?.len();
+            let mut seen = HashSet::new();
+            for (position, expr) in agg.group_expr.iter().enumerate() {
+                let distinct = passthrough_field_index(expr, agg.input.schema())
+                    .and_then(|index| stored_field(&agg.input, index))
+                    .is_some_and(|source| seen.insert(source));
+                if position >= explicit && !distinct {
+                    hidden.insert(position);
+                }
+            }
+        }
+        let plan = if hidden.is_empty() {
+            plan
+        } else {
             let exprs = plan
                 .schema()
                 .columns()
                 .into_iter()
                 .enumerate()
-                .filter(|(idx, _)| *idx != grouping_id_pos)
+                .filter(|(idx, _)| !hidden.contains(idx))
                 .map(|(_, column)| Expr::Column(column))
                 .collect::<Vec<_>>();
             LogicalPlanBuilder::from(plan).project(exprs)?.build()?
-        } else {
-            plan
         };
         Ok(DataFrame {
             session_state: self.session_state,
             plan,
-            projection_requires_validation: !is_grouping_set,
+            projection_requires_validation: hidden.is_empty(),
         })
     }
 

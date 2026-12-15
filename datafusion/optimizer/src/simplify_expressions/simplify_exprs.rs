@@ -162,6 +162,7 @@ fn rewrite_aggregate_non_aggregate_aggr_expr(
     let LogicalPlan::Aggregate(Aggregate {
         input,
         group_expr,
+        implicit_group_expr_count,
         mut aggr_expr,
         schema,
         ..
@@ -174,9 +175,10 @@ fn rewrite_aggregate_non_aggregate_aggr_expr(
 
     // Ensure that all Aggregate arguments are AggregateExpr
     if aggr_expr.iter().all(is_top_level_aggregate_expr) {
-        let new_plan = LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
-            input, group_expr, aggr_expr, schema,
-        )?);
+        let mut aggregate =
+            Aggregate::try_new_with_schema(input, group_expr, aggr_expr, schema)?;
+        aggregate.implicit_group_expr_count = implicit_group_expr_count;
+        let new_plan = LogicalPlan::Aggregate(aggregate);
         return if !rewrote_aggs {
             Ok(Transformed::no(new_plan))
         } else {
@@ -188,12 +190,10 @@ fn rewrite_aggregate_non_aggregate_aggr_expr(
     // the final output expressions.
 
     let inner_aggr_expr = find_aggregate_exprs(aggr_expr.iter());
-    let inner_aggregate = LogicalPlan::Aggregate(Aggregate::try_new(
-        Arc::clone(&input),
-        group_expr.clone(),
-        inner_aggr_expr,
-    )?);
-    let inner_aggregate = Arc::new(inner_aggregate);
+    let mut inner_aggregate =
+        Aggregate::try_new(input, group_expr.clone(), inner_aggr_expr)?;
+    inner_aggregate.implicit_group_expr_count = implicit_group_expr_count;
+    let inner_aggregate = Arc::new(LogicalPlan::Aggregate(inner_aggregate));
 
     let mut projection_exprs = aggregate_output_exprs(&group_expr)?;
     projection_exprs.extend(aggr_expr);

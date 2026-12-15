@@ -1560,15 +1560,19 @@ impl LogicalPlanBuilder {
         let group_expr = normalize_cols(group_expr, &self.plan)?;
         let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
 
-        let group_expr = if self.options.add_implicit_group_by_exprs {
+        let explicit = group_expr.len();
+        let group_expr = if self.options.add_implicit_group_by_exprs
+            && !group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)))
+        {
             add_group_by_exprs_from_dependencies(group_expr, self.plan.schema())?
         } else {
             group_expr
         };
 
-        Aggregate::try_new(self.plan, group_expr, aggr_expr)
-            .map(LogicalPlan::Aggregate)
-            .map(Self::new)
+        let implicit = group_expr.len() - explicit;
+        let mut aggregate = Aggregate::try_new(self.plan, group_expr, aggr_expr)?;
+        aggregate.implicit_group_expr_count = implicit;
+        Ok(Self::new(LogicalPlan::Aggregate(aggregate)))
     }
 
     /// Create an expression to represent the explanation of the plan

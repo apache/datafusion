@@ -241,11 +241,16 @@ impl CommonSubexprEliminate {
     ) -> Result<Transformed<LogicalPlan>> {
         let Aggregate {
             group_expr,
+            implicit_group_expr_count,
             aggr_expr,
             input,
             schema,
             ..
         } = aggregate;
+        let rebuild = |mut agg: Aggregate| {
+            agg.implicit_group_expr_count = implicit_group_expr_count;
+            LogicalPlan::Aggregate(agg)
+        };
         let input = Arc::unwrap_or_clone(input);
         // Extract common sub-expressions from the aggregate and grouping expressions.
         match CSE::new(ExprCSEController::new(
@@ -378,7 +383,7 @@ impl CommonSubexprEliminate {
                             }
                         }
 
-                        let agg = LogicalPlan::Aggregate(Aggregate::try_new(
+                        let agg = rebuild(Aggregate::try_new(
                             new_input,
                             new_group_expr,
                             agg_exprs,
@@ -421,7 +426,7 @@ impl CommonSubexprEliminate {
                             // Since `group_expr` may have changed, schema may also.
                             // Use `try_new()` method.
                             Aggregate::try_new(new_input, new_group_expr, new_aggr_expr)
-                                .map(LogicalPlan::Aggregate)
+                                .map(rebuild)
                                 .map(Transformed::no)
                         } else {
                             Aggregate::try_new_with_schema(
@@ -430,7 +435,7 @@ impl CommonSubexprEliminate {
                                 rewritten_aggr_expr,
                                 schema,
                             )
-                            .map(LogicalPlan::Aggregate)
+                            .map(rebuild)
                             .map(Transformed::no)
                         }
                     }

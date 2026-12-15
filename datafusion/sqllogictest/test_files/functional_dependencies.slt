@@ -874,10 +874,10 @@ logical_plan
 04)------TableScan: orders projection=[o_item_sk, o_amount]
 05)------SubqueryAlias: g
 06)--------Projection: item.i_item_sk
-07)----------Aggregate: groupBy=[[item.i_item_sk, random() > Float64(0.5), item.i_desc]], aggr=[[]]
-08)------------Projection: item.i_item_sk, item.i_desc
+07)----------Aggregate: groupBy=[[item.i_item_sk, random() > Float64(0.5)]], aggr=[[]]
+08)------------Projection: item.i_item_sk
 09)--------------Inner Join: item.i_item_sk = sales.s_item_sk
-10)----------------TableScan: item projection=[i_item_sk, i_desc]
+10)----------------TableScan: item projection=[i_item_sk]
 11)----------------TableScan: sales projection=[s_item_sk]
 
 statement ok

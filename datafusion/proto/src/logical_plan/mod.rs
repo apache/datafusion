@@ -28,9 +28,9 @@ use datafusion_common::format::{
 };
 use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{
-    DFSchema, Dependency, FunctionalDependence, FunctionalDependencies, NullEquality,
-    Result, TableReference, assert_or_internal_err, context, internal_datafusion_err,
-    internal_err, not_impl_err, plan_err,
+    Constraint, Constraints, DFSchema, Dependency, FunctionalDependence,
+    FunctionalDependencies, NullEquality, Result, TableReference, assert_or_internal_err,
+    context, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_datasource::file_format::FileFormat;
 use datafusion_datasource::file_format::{
@@ -781,11 +781,15 @@ impl AsLogicalPlan for LogicalPlanNode {
                     from_proto::parse_exprs(&aggregate.group_expr, ctx, extension_codec)?;
                 let aggr_expr =
                     from_proto::parse_exprs(&aggregate.aggr_expr, ctx, extension_codec)?;
-                Ok(LogicalPlan::Aggregate(Aggregate::try_new(
-                    Arc::new(input),
-                    group_expr,
-                    aggr_expr,
-                )?))
+                let mut plan =
+                    Aggregate::try_new(Arc::new(input), group_expr, aggr_expr)?;
+                plan.implicit_group_expr_count = usize_from_wire(
+                    aggregate.implicit_group_expr_count,
+                    "Aggregate",
+                    "implicit_group_expr_count",
+                )?;
+                plan.explicit_group_exprs()?;
+                Ok(LogicalPlan::Aggregate(plan))
             }
             LogicalPlanType::ListingScan(scan) => {
                 let schema: Schema = convert_required!(scan.schema)?;
@@ -888,9 +892,23 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_listing_options(options)
                         .with_schema(Arc::new(schema));
 
-                let provider = ListingTable::try_new(config)?.with_cache(
+                let mut provider = ListingTable::try_new(config)?.with_cache(
                     ctx.runtime_env().cache_manager.get_file_statistic_cache(),
                 );
+                if let Some(constraints) = &scan.constraints {
+                    let constraints = Constraints::try_from(constraints)?;
+                    let width = provider.schema().fields().len();
+                    for constraint in constraints.iter() {
+                        let (Constraint::PrimaryKey(indices)
+                        | Constraint::Unique(indices)) = constraint;
+                        if indices.is_empty() || indices.iter().any(|&i| i >= width) {
+                            return plan_err!(
+                                "Invalid listing table constraint {constraint:?}"
+                            );
+                        }
+                    }
+                    provider = provider.with_constraints(constraints);
+                }
 
                 let table_name =
                     from_table_reference(scan.table_name.as_ref(), "ListingTableScan")?;
@@ -1902,6 +1920,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 projection,
                                 filters,
                                 file_sort_order: exprs_vec,
+                                constraints: listing_table.constraints()
+                                    .filter(|keys| !keys.is_empty()).cloned().map(Into::into),
                                 fetch: fetch.map(|f| f as u64),
                                 skip: skip.map(|o| o as u64),
                             },
@@ -2091,6 +2111,7 @@ impl AsLogicalPlan for LogicalPlanNode {
             }
             LogicalPlan::Aggregate(Aggregate {
                 group_expr,
+                implicit_group_expr_count,
                 aggr_expr,
                 input,
                 ..
@@ -2104,6 +2125,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                         protobuf::AggregateNode {
                             input: Some(Box::new(input)),
                             group_expr: serialize_exprs(group_expr, extension_codec)?,
+                            implicit_group_expr_count: usize_to_wire(
+                                *implicit_group_expr_count, "Aggregate", "implicit_group_expr_count",
+                            )?,
                             aggr_expr: serialize_exprs(aggr_expr, extension_codec)?,
                         },
                     ))),

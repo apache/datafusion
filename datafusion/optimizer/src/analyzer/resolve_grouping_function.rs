@@ -7,16 +7,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use crate::analyzer::AnalyzerRule;
 
 use arrow::datatypes::DataType;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, internal_datafusion_err, plan_err,
-};
+use datafusion_common::{Column, Result, ScalarValue, internal_datafusion_err, plan_err};
 use datafusion_expr::expr::{AggregateFunction, Alias};
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::utils::grouping_set_to_exprlist;
@@ -59,12 +56,15 @@ fn group_expr_to_bitmap_index(group_expr: &[Expr]) -> Result<HashMap<&Expr, usiz
         .collect::<HashMap<_, _>>())
 }
 
-fn replace_grouping_exprs(
-    input: Arc<LogicalPlan>,
-    schema: &DFSchema,
-    group_expr: Vec<Expr>,
-    aggr_expr: Vec<Expr>,
-) -> Result<LogicalPlan> {
+fn replace_grouping_exprs(aggregate: Aggregate) -> Result<LogicalPlan> {
+    let Aggregate {
+        input,
+        schema,
+        group_expr,
+        aggr_expr,
+        implicit_group_expr_count,
+        ..
+    } = aggregate;
     // Create HashMap from Expr to index in the grouping_id bitmap
     let is_grouping_set = matches!(group_expr.as_slice(), [Expr::GroupingSet(_)]);
     let group_expr_to_bitmap_index = group_expr_to_bitmap_index(&group_expr)?;
@@ -128,8 +128,9 @@ fn replace_grouping_exprs(
         }
     }
     // Recreate aggregate without grouping functions
-    let new_aggregate =
-        LogicalPlan::Aggregate(Aggregate::try_new(input, group_expr, new_agg_expr)?);
+    let mut new_aggregate = Aggregate::try_new(input, group_expr, new_agg_expr)?;
+    new_aggregate.implicit_group_expr_count = implicit_group_expr_count;
+    let new_aggregate = LogicalPlan::Aggregate(new_aggregate);
     // Create projection with grouping functions calculations
     let projection = LogicalPlan::Projection(Projection::try_new(
         projection_exprs,
@@ -144,15 +145,9 @@ fn analyze_internal(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         plan.map_subqueries(|plan| plan.transform_up(analyze_internal))?;
 
     let transformed_plan = transformed_plan.transform_data(|plan| match plan {
-        LogicalPlan::Aggregate(Aggregate {
-            input,
-            group_expr,
-            aggr_expr,
-            schema,
-            ..
-        }) if contains_grouping_function(&aggr_expr) => Ok(Transformed::yes(
-            replace_grouping_exprs(input, schema.as_ref(), group_expr, aggr_expr)?,
-        )),
+        LogicalPlan::Aggregate(agg) if contains_grouping_function(&agg.aggr_expr) => {
+            Ok(Transformed::yes(replace_grouping_exprs(agg)?))
+        }
         _ => Ok(Transformed::no(plan)),
     })?;
 

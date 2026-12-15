@@ -61,8 +61,8 @@ use datafusion_common::{
     FunctionalDependence, FunctionalDependencies, NullEquality, ParamValues, Result,
     ScalarValue, Spans, SplitPoint, TableReference, UnnestOptions,
     aggregate_functional_dependencies_with_computed_inputs, assert_eq_or_internal_err,
-    assert_or_internal_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
-    validate_range_split_points,
+    assert_or_internal_err, get_target_functional_dependencies, internal_err,
+    not_impl_err, plan_datafusion_err, plan_err, validate_range_split_points,
 };
 use itertools::Itertools as _;
 
@@ -745,10 +745,14 @@ impl LogicalPlan {
             LogicalPlan::Aggregate(Aggregate {
                 input,
                 group_expr,
+                implicit_group_expr_count,
                 aggr_expr,
                 schema: _,
-            }) => Aggregate::try_new(input, group_expr, aggr_expr)
-                .map(LogicalPlan::Aggregate),
+            }) => {
+                let mut agg = Aggregate::try_new(input, group_expr, aggr_expr)?;
+                agg.implicit_group_expr_count = implicit_group_expr_count;
+                Ok(LogicalPlan::Aggregate(agg))
+            }
             LogicalPlan::Sort(_) => Ok(self),
             LogicalPlan::Join(Join {
                 left,
@@ -1052,13 +1056,18 @@ impl LogicalPlan {
                 let input = self.only_input(inputs)?;
                 Window::try_new(expr, Arc::new(input)).map(LogicalPlan::Window)
             }
-            LogicalPlan::Aggregate(Aggregate { group_expr, .. }) => {
+            LogicalPlan::Aggregate(Aggregate {
+                group_expr,
+                implicit_group_expr_count,
+                ..
+            }) => {
                 let input = self.only_input(inputs)?;
                 // group exprs are the first expressions
                 let agg_expr = expr.split_off(group_expr.len());
 
-                Aggregate::try_new(Arc::new(input), expr, agg_expr)
-                    .map(LogicalPlan::Aggregate)
+                let mut agg = Aggregate::try_new(Arc::new(input), expr, agg_expr)?;
+                agg.implicit_group_expr_count = *implicit_group_expr_count;
+                Ok(LogicalPlan::Aggregate(agg))
             }
             LogicalPlan::Sort(Sort {
                 expr: sort_expr,
@@ -4502,6 +4511,15 @@ pub struct Aggregate {
     pub input: Arc<LogicalPlan>,
     /// Grouping expressions
     pub group_expr: Vec<Expr>,
+    /// Number of trailing keys added for access to functionally dependent fields.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub implicit_group_expr_count: usize,
     /// Aggregate expressions.
     ///
     /// Note these *must* be either [`Expr::AggregateFunction`] or [`Expr::Alias`]
@@ -4511,6 +4529,47 @@ pub struct Aggregate {
 }
 
 impl Aggregate {
+    /// Return the grouping keys requested by the caller. Only a suffix of
+    /// columns determined by those keys can be omitted when it has no readers.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn explicit_group_exprs(&self) -> Result<&[Expr]> {
+        let count = self.implicit_group_expr_count;
+        if count == 0 {
+            return Ok(&self.group_expr);
+        }
+        if count >= self.group_expr.len() {
+            return plan_err!("Invalid implicit GROUP BY column count {count}");
+        }
+        let (explicit, implicit) =
+            self.group_expr.split_at(self.group_expr.len() - count);
+        let schema = self.input.schema();
+        let fields = explicit
+            .iter()
+            .map(|expr| passthrough_field_index(expr, schema))
+            .collect::<Vec<_>>();
+        let targets =
+            get_target_functional_dependencies(schema, &fields).unwrap_or_default();
+        for expr in implicit {
+            if !matches!(expr, Expr::Column(_))
+                || !passthrough_field_index(expr, schema).is_some_and(|index| {
+                    targets.binary_search(&index).is_ok()
+                        && !fields.contains(&Some(index))
+                })
+            {
+                return plan_err!(
+                    "Invalid implicit GROUP BY column {expr}, not determined by the explicit keys"
+                );
+            }
+        }
+        Ok(explicit)
+    }
+
     /// Create a new aggregate operator.
     pub fn try_new(
         input: Arc<LogicalPlan>,
@@ -4596,6 +4655,7 @@ impl Aggregate {
         Ok(Self {
             input,
             group_expr,
+            implicit_group_expr_count: 0,
             aggr_expr,
             schema,
         })
@@ -4767,17 +4827,21 @@ impl Aggregate {
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
 impl PartialOrd for Aggregate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.input.partial_cmp(&other.input) {
-            Some(Ordering::Equal) => {
-                match self.group_expr.partial_cmp(&other.group_expr) {
-                    Some(Ordering::Equal) => self.aggr_expr.partial_cmp(&other.aggr_expr),
-                    cmp => cmp,
-                }
-            }
-            cmp => cmp,
-        }
-        // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields
-        .filter(|cmp| *cmp != Ordering::Equal || self == other)
+        let left = (
+            &self.input,
+            &self.group_expr,
+            self.implicit_group_expr_count,
+            &self.aggr_expr,
+        );
+        let right = (
+            &other.input,
+            &other.group_expr,
+            other.implicit_group_expr_count,
+            &other.aggr_expr,
+        );
+        left.partial_cmp(&right)
+            // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields
+            .filter(|cmp| *cmp != Ordering::Equal || self == other)
     }
 }
 

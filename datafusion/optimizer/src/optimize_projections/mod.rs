@@ -24,7 +24,8 @@ use std::sync::Arc;
 
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, HashMap, JoinType, Result, assert_eq_or_internal_err,
-    get_required_group_by_exprs_indices, internal_datafusion_err, internal_err,
+    get_required_group_by_exprs_indices, get_required_sort_exprs_indices,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_expr::expr::Alias;
 use datafusion_expr::utils::passthrough_field_index;
@@ -100,6 +101,68 @@ impl OptimizerRule for OptimizeProjections {
     }
 }
 
+/// Return the path through joins and the source column for a field read
+/// without computing an expression. Two sides of a self-join can share
+/// the same scan, so the column index alone cannot identify a field.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn stored_field(
+    mut plan: &LogicalPlan,
+    mut index: usize,
+) -> Option<(Vec<usize>, usize)> {
+    let mut path = Vec::new();
+    loop {
+        plan = match plan {
+            LogicalPlan::TableScan(scan) => {
+                let source = scan.projection.as_ref().map_or(index, |slots| slots[index]);
+                return Some((path, source));
+            }
+            LogicalPlan::Projection(projection) => {
+                index = passthrough_field_index(
+                    &projection.expr[index],
+                    projection.input.schema(),
+                )?;
+                &projection.input
+            }
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::Limit(limit) => &limit.input,
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Sort(sort) => &sort.input,
+            LogicalPlan::Repartition(repartition) => &repartition.input,
+            LogicalPlan::Window(window)
+                if index < window.input.schema().fields().len() =>
+            {
+                &window.input
+            }
+            LogicalPlan::Join(join) => {
+                let (left, right) = split_join_requirements(
+                    join.left.schema().fields().len(),
+                    join.right.schema().fields().len(),
+                    RequiredIndices::new_from_indices(vec![index]),
+                    &join.join_type,
+                );
+                if let [i] = left.indices() {
+                    path.push(0);
+                    index = *i;
+                    &join.left
+                } else if let [i] = right.indices() {
+                    path.push(1);
+                    index = *i;
+                    &join.right
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Removes unnecessary columns (e.g. columns that do not appear in the output
 /// schema and/or are not used during any computation step such as expression
 /// evaluation) from the logical plan and its inputs.
@@ -142,41 +205,37 @@ fn optimize_projections(
             // `aggregate.aggr_expr`:
             let (group_by_reqs, aggregate_reqs) = indices.split_off(n_group_exprs);
 
-            // Get absolutely necessary GROUP BY fields.
-            //
-            // When the input has no functional dependencies, we can
-            // short-circuit this analysis.
-            let new_group_bys = if aggregate
-                .input
-                .schema()
-                .functional_dependencies()
-                .is_empty()
+            let schema = aggregate.input.schema();
+            let explicit = aggregate.explicit_group_exprs()?.len();
+            let mut retained_implicit = 0;
+            let new_group_bys = if schema.functional_dependencies().is_empty()
+                || matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)])
             {
                 aggregate.group_expr
             } else {
-                let group_by_input_indices = aggregate
-                    .group_expr
+                let fields = aggregate.group_expr[..explicit]
                     .iter()
-                    .map(|group_by_expr| {
-                        passthrough_field_index(group_by_expr, aggregate.input.schema())
+                    .map(|expr| passthrough_field_index(expr, schema))
+                    .collect::<Vec<_>>();
+                let minimum = get_required_group_by_exprs_indices(schema, &fields);
+                let needed = fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, field)| {
+                        (minimum.as_ref().is_none_or(|keys| keys.contains(&position))
+                            || field.is_none_or(|index| {
+                                stored_field(&aggregate.input, index).is_none()
+                            }))
+                        .then_some(position)
                     })
                     .collect::<Vec<_>>();
-
-                if let Some(simplest_groupby_indices) =
-                    get_required_group_by_exprs_indices(
-                        aggregate.input.schema(),
-                        &group_by_input_indices,
-                    )
-                {
-                    // Some of the fields in the GROUP BY may be required by
-                    // the parent even if these fields are unnecessary in
-                    // terms of functional dependency.
-                    group_by_reqs
-                        .append(&simplest_groupby_indices)
-                        .get_at_indices(&aggregate.group_expr)
-                } else {
-                    aggregate.group_expr
-                }
+                let keys = group_by_reqs.append(&needed);
+                retained_implicit = keys
+                    .indices()
+                    .iter()
+                    .filter(|&&key| key >= explicit)
+                    .count();
+                keys.get_at_indices(&aggregate.group_expr)
             };
 
             // Only use the absolutely necessary aggregate expressions required
@@ -214,12 +273,13 @@ fn optimize_projections(
             .map_data(|aggregate_input| {
                 // Create a new aggregate plan with the updated input and only the
                 // absolutely necessary fields:
-                Aggregate::try_new(
+                let mut agg = Aggregate::try_new(
                     Arc::new(aggregate_input),
                     new_group_bys,
                     new_aggr_expr,
-                )
-                .map(LogicalPlan::Aggregate)
+                )?;
+                agg.implicit_group_expr_count = retained_implicit;
+                Ok(LogicalPlan::Aggregate(agg))
             })?
             .transform_data(|plan| optimize_subqueries(plan, config));
         }
@@ -291,6 +351,35 @@ fn optimize_projections(
         }
         // Other node types are handled below
         _ => {}
+    }
+
+    let mut plan = plan;
+    let mut pruned_sort = false;
+    if let LogicalPlan::Sort(sort) = &mut plan
+        && sort.expr.len() > 1
+        && !sort.input.schema().functional_dependencies().is_empty()
+    {
+        let fields = sort
+            .expr
+            .iter()
+            .map(|key| passthrough_field_index(&key.expr, sort.input.schema()))
+            .collect::<Vec<_>>();
+        let required = get_required_sort_exprs_indices(sort.input.schema(), &fields);
+        if required.len() < fields.len() {
+            sort.expr = std::mem::take(&mut sort.expr)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(position, key)| {
+                    (required.contains(&position)
+                        || fields[position].is_none_or(|field| {
+                            !indices.indices().contains(&field)
+                                && stored_field(&sort.input, field).is_none()
+                        }))
+                    .then_some(key)
+                })
+                .collect();
+            pruned_sort = sort.expr.len() < fields.len();
+        }
     }
 
     // For other plan node types, calculate indices for columns they use and
@@ -475,7 +564,7 @@ fn optimize_projections(
     );
 
     // Rewrite children of the plan
-    let transformed_plan = plan.map_children(|child| {
+    let mut transformed_plan = plan.map_children(|child| {
         let required_indices = child_required_indices.pop().ok_or_else(|| {
             internal_datafusion_err!(
                 "Unexpected number of required_indices in OptimizeProjections rule"
@@ -496,6 +585,7 @@ fn optimize_projections(
         )
     })?;
 
+    transformed_plan.transformed |= pruned_sort;
     let transformed_plan =
         transformed_plan.transform_data(|plan| optimize_subqueries(plan, config))?;
 

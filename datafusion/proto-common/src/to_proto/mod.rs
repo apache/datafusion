@@ -736,9 +736,9 @@ impl From<Constraint> for protobuf::Constraint {
             }
             Constraint::Unique(indices) => {
                 let indices = indices.into_iter().map(|item| item as u64).collect();
-                protobuf::constraint::ConstraintMode::PrimaryKey(
-                    protobuf::PrimaryKeyConstraint { indices },
-                )
+                protobuf::constraint::ConstraintMode::Unique(protobuf::UniqueConstraint {
+                    indices,
+                })
             }
         };
         protobuf::Constraint {

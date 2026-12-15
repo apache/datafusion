@@ -1388,3 +1388,265 @@ async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn computed_key_evaluation() -> DFResult<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.sql("CREATE TABLE keyed (k BIGINT PRIMARY KEY) AS VALUES (1), (2), (3)")
+        .await?;
+    let mut failures = Vec::new();
+    for source in [
+        "keyed",
+        "(VALUES (1), (2), (3)) t(k)",
+        "generate_series(1, 3) t(k)",
+    ] {
+        let projection = format!("SELECT k, 10 / (k - 2) AS p FROM {source}");
+        for (input, required) in [
+            (projection.clone(), false),
+            (format!("SELECT k, p FROM ({projection}) t"), false),
+            (
+                format!("SELECT k, sum(10 / (k - 2)) AS p FROM {source} GROUP BY k"),
+                false,
+            ),
+            (
+                format!("SELECT k, sum(p) AS p FROM ({projection}) t GROUP BY k"),
+                false,
+            ),
+            (
+                format!("SELECT k, sum(10 / (k - 2)) OVER () AS p FROM {source}"),
+                false,
+            ),
+            (
+                format!("SELECT k, p, unnest([1]) AS i FROM ({projection}) t"),
+                false,
+            ),
+            (
+                format!(
+                    "SELECT k, p FROM ({projection}) t JOIN (VALUES (1), (2), (3)) r(x) ON k = x"
+                ),
+                false,
+            ),
+            (format!("({projection}) UNION ALL ({projection})"), false),
+            (
+                format!("SELECT k, p FROM ({projection}) t GROUP BY k, p"),
+                true,
+            ),
+            (format!("SELECT DISTINCT k, p FROM ({projection}) t"), true),
+        ] {
+            for clause in ["GROUP BY k", "ORDER BY k", "GROUP BY k, p", "ORDER BY k, p"] {
+                let sql = format!("SELECT k FROM ({input}) t {clause}");
+                let result = ctx.sql(&sql).await?.collect().await;
+                let must_fail = required || clause.ends_with(", p");
+                match result {
+                    Err(e) if must_fail && e.to_string().contains("Divide by zero") => (),
+                    Ok(_) if !must_fail => (),
+                    other => failures.push(format!("{sql}: {other:?}")),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn computed_key_volatile_calls() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.sql("CREATE TABLE keyed (k BIGINT PRIMARY KEY) AS VALUES (1), (2), (3)")
+        .await?;
+    let calls = ticket(&ctx);
+    for (query, expected) in [
+        ("SELECT k FROM t GROUP BY k, p", 1),
+        ("SELECT k FROM t ORDER BY k, p", 1),
+        ("SELECT k FROM t GROUP BY k", 0),
+        ("SELECT k FROM t GROUP BY k, k", 0),
+        ("SELECT k FROM t GROUP BY k, 1 + 1", 0),
+        ("SELECT grouping(k) FROM t GROUP BY k", 0),
+        ("SELECT count(DISTINCT k) FROM t GROUP BY k", 0),
+        ("SELECT k FROM t ORDER BY k", 0),
+        ("SELECT k FROM (SELECT k, p FROM t GROUP BY k) g", 0),
+        ("SELECT k, 1 AS p FROM t GROUP BY k ORDER BY p", 0),
+        ("SELECT k FROM t GROUP BY k ORDER BY k, p", 1),
+        ("SELECT k, p FROM t GROUP BY k", 1),
+    ] {
+        let sql = format!("WITH t AS (SELECT k, ticket() AS p FROM keyed) {query}");
+        ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(calls.swap(0, Ordering::Relaxed), expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn computed_key_dataframe() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE keyed (k BIGINT PRIMARY KEY) AS VALUES (1), (2), (3)")
+        .await?;
+    let frame = ctx
+        .sql("SELECT k, 10 / (k - 2) AS p, k AS k2 FROM keyed")
+        .await?;
+    let grouped = frame.clone().aggregate(vec![col("k")], vec![])?;
+    assert_eq!(grouped.schema().field_names(), ["keyed.k"]);
+    assert_eq!(grouped.count().await?, 3);
+    for plan in [
+        frame.clone().aggregate(vec![col("k"), col("p")], vec![])?,
+        frame.sort(vec![col("k").sort(true, true), col("p").sort(true, true)])?,
+    ] {
+        let error = plan.select(vec![col("k")])?.collect().await.unwrap_err();
+        datafusion::common::assert_contains!(error.to_string(), "Divide by zero");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn implicit_group_keys_roundtrip() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    let input = "(SELECT x AS k, sum(10 / (x - 2)) AS p
+                  FROM (VALUES (1), (2), (3)) v(x) GROUP BY x) q";
+    for (sql, explicit) in [
+        (format!("SELECT k FROM {input} GROUP BY k"), false),
+        (
+            format!("SELECT k FROM (SELECT k, p FROM {input} GROUP BY k) g"),
+            false,
+        ),
+        (format!("SELECT k FROM {input} GROUP BY k, p"), true),
+    ] {
+        let plan = ctx.sql(&sql).await?.into_unoptimized_plan();
+        let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+        let decoded = ctx.sql(&sql).await?.into_unoptimized_plan();
+        let result = ctx.execute_logical_plan(decoded).await?.collect().await;
+        if explicit {
+            datafusion::common::assert_contains!(
+                result.unwrap_err().to_string(),
+                "Divide by zero"
+            );
+        } else {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+", "| k |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+                ],
+                &result?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_series_key() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    for (source, unique) in [
+        ("generate_series(3, 1, -1)", true),
+        ("range(1, 4)", true),
+        (
+            "generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1' DAY)",
+            false,
+        ),
+        (
+            "generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-03', INTERVAL '1' DAY)",
+            false,
+        ),
+    ] {
+        let frame = ctx.sql(&format!("SELECT * FROM {source}")).await?;
+        assert_eq!(
+            !frame.schema().functional_dependencies().is_empty(),
+            unique,
+            "{source}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn computed_key_after_pull_up() -> DFResult<()> {
+    for ctx in [SessionContext::new(), enabled()?] {
+        ctx.sql("CREATE TABLE keyed (k BIGINT PRIMARY KEY) AS VALUES (1), (2), (3)")
+            .await?;
+        for source in ["keyed", "generate_series(1, 3) t(k)"] {
+            let input = format!("(SELECT k, 10 / (k - 2) AS p FROM {source}) z");
+            let outer = "(VALUES (2), (2), (3)) o(x)";
+            for (keys, explicit) in [("k", false), ("k, p", true)] {
+                let inner =
+                    format!("SELECT k, p FROM {input} WHERE k = o.x GROUP BY {keys}");
+                for sql in [
+                    format!("SELECT x FROM {outer} WHERE EXISTS ({inner})"),
+                    format!("SELECT x FROM {outer} CROSS JOIN LATERAL ({inner}) s"),
+                    format!(
+                        "SELECT x FROM {outer} WHERE (SELECT count(*) FROM ({inner}) s) = 1"
+                    ),
+                ] {
+                    let result = run(&ctx, &sql).await;
+                    if explicit {
+                        datafusion::common::assert_contains!(
+                            result.unwrap_err().to_string(),
+                            "Divide by zero"
+                        );
+                    } else {
+                        datafusion::assert_batches_sorted_eq!(
+                            [
+                                "+---+", "| x |", "+---+", "| 2 |", "| 2 |", "| 3 |",
+                                "+---+"
+                            ],
+                            &result?
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dataframe_stored_group_columns() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE keyed (k INT PRIMARY KEY, v INT) AS VALUES (1, 10), (2, 20)")
+        .await?;
+    let frame = ctx.sql(
+        "SELECT l.k AS lk, r.k AS rk, l.v AS lv, r.v AS rv, l.v AS repeated, 10 / (l.k - 2) AS p
+         FROM keyed l CROSS JOIN keyed r WHERE r.k > 0",
+    ).await?.aggregate(vec![col("lk"), col("rk")], vec![])?;
+    assert_eq!(frame.schema().field_names(), ["lk", "rk", "lv", "rv"]);
+    assert_eq!(frame.filter(col("lv").lt(col("rv")))?.count().await?, 1);
+    let series = ctx
+        .sql("SELECT value AS k, value AS k2 FROM generate_series(1, 3)")
+        .await?
+        .aggregate(vec![col("k")], vec![])?;
+    assert_eq!(series.schema().field_names(), ["k"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_grouping_sets_keep_their_masks() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE keyed (k INT PRIMARY KEY, v INT, z INT) AS VALUES (1, 10, 7), (2, 20, 8)").await?;
+    let input = "(SELECT *, 10 / (k - 2) AS p FROM keyed) t";
+    for sets in ["ROLLUP(z)", "CUBE(z)", "GROUPING SETS ((z), ())"] {
+        let sql =
+            format!("SELECT k, v, z, grouping(z) AS g FROM {input} GROUP BY k, {sets}");
+        let batches = run(&ctx, &sql).await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+----+---+---+",
+                "| k | v  | z | g |",
+                "+---+----+---+---+",
+                "| 1 | 10 | 7 | 0 |",
+                "| 1 | 10 |   | 1 |",
+                "| 2 | 20 | 8 | 0 |",
+                "| 2 | 20 |   | 1 |",
+                "+---+----+---+---+"
+            ],
+            &batches
+        );
+    }
+    let err = run(
+        &ctx,
+        &format!("SELECT k FROM {input} GROUP BY k, ROLLUP(z), p"),
+    )
+    .await
+    .unwrap_err();
+    datafusion::common::assert_contains!(err.to_string(), "Divide by zero");
+    Ok(())
+}

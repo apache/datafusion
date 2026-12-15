@@ -284,6 +284,9 @@ pub struct ListingTableScanNode {
     /// Optional number of rows to skip.
     #[prost(uint64, optional, tag = "18")]
     pub skip: ::core::option::Option<u64>,
+    /// A parent aggregate can rely on declared keys to infer grouping columns.
+    #[prost(message, optional, tag = "19")]
+    pub constraints: ::core::option::Option<super::datafusion_common::Constraints>,
     #[prost(
         oneof = "listing_table_scan_node::FileFormatType",
         tags = "10, 11, 12, 15, 16"
@@ -568,6 +571,9 @@ pub struct AggregateNode {
     pub group_expr: ::prost::alloc::vec::Vec<LogicalExprNode>,
     #[prost(message, repeated, tag = "3")]
     pub aggr_expr: ::prost::alloc::vec::Vec<LogicalExprNode>,
+    /// Trailing dependent columns added for optional output, not explicit keys.
+    #[prost(uint64, tag = "4")]
+    pub implicit_group_expr_count: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WindowNode {

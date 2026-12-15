@@ -20,3 +20,12 @@ struct ScalarOccurrence {
     #[prost(string, tag = "2")]
     alias: String,
 }
+
+const IMPLICIT_GROUP_EXPRS_TYPE: &str =
+    "type.googleapis.com/datafusion.substrait.v1.ImplicitGroupExprs";
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ImplicitGroupExprs {
+    #[prost(uint64, tag = "1")]
+    count: u64,
+}

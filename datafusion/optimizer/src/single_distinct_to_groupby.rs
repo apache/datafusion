@@ -264,6 +264,9 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 aggr_expr,
                 schema,
                 group_expr,
+                // Splitting the aggregate would turn unused dependent fields into
+                // explicit grouping keys. Let projection pruning remove them first.
+                implicit_group_expr_count: 0,
                 ..
             }) if is_single_distinct_agg(
                 &aggr_expr,

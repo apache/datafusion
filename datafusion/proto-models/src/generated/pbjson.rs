@@ -533,6 +533,9 @@ impl serde::Serialize for AggregateNode {
         if !self.aggr_expr.is_empty() {
             len += 1;
         }
+        if self.implicit_group_expr_count != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.AggregateNode", len)?;
         if let Some(v) = self.input.as_ref() {
             struct_ser.serialize_field("input", v)?;
@@ -542,6 +545,11 @@ impl serde::Serialize for AggregateNode {
         }
         if !self.aggr_expr.is_empty() {
             struct_ser.serialize_field("aggrExpr", &self.aggr_expr)?;
+        }
+        if self.implicit_group_expr_count != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("implicitGroupExprCount", ToString::to_string(&self.implicit_group_expr_count).as_str())?;
         }
         struct_ser.end()
     }
@@ -558,6 +566,8 @@ impl<'de> serde::Deserialize<'de> for AggregateNode {
             "groupExpr",
             "aggr_expr",
             "aggrExpr",
+            "implicit_group_expr_count",
+            "implicitGroupExprCount",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -565,6 +575,7 @@ impl<'de> serde::Deserialize<'de> for AggregateNode {
             Input,
             GroupExpr,
             AggrExpr,
+            ImplicitGroupExprCount,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -589,6 +600,7 @@ impl<'de> serde::Deserialize<'de> for AggregateNode {
                             "input" => Ok(GeneratedField::Input),
                             "groupExpr" | "group_expr" => Ok(GeneratedField::GroupExpr),
                             "aggrExpr" | "aggr_expr" => Ok(GeneratedField::AggrExpr),
+                            "implicitGroupExprCount" | "implicit_group_expr_count" => Ok(GeneratedField::ImplicitGroupExprCount),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -611,6 +623,7 @@ impl<'de> serde::Deserialize<'de> for AggregateNode {
                 let mut input__ = None;
                 let mut group_expr__ = None;
                 let mut aggr_expr__ = None;
+                let mut implicit_group_expr_count__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Input => {
@@ -631,12 +644,21 @@ impl<'de> serde::Deserialize<'de> for AggregateNode {
                             }
                             aggr_expr__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ImplicitGroupExprCount => {
+                            if implicit_group_expr_count__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("implicitGroupExprCount"));
+                            }
+                            implicit_group_expr_count__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(AggregateNode {
                     input: input__,
                     group_expr: group_expr__.unwrap_or_default(),
                     aggr_expr: aggr_expr__.unwrap_or_default(),
+                    implicit_group_expr_count: implicit_group_expr_count__.unwrap_or_default(),
                 })
             }
         }
@@ -14951,6 +14973,9 @@ impl serde::Serialize for ListingTableScanNode {
         if self.skip.is_some() {
             len += 1;
         }
+        if self.constraints.is_some() {
+            len += 1;
+        }
         if self.file_format_type.is_some() {
             len += 1;
         }
@@ -14988,6 +15013,9 @@ impl serde::Serialize for ListingTableScanNode {
             #[allow(clippy::needless_borrow)]
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("skip", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.constraints.as_ref() {
+            struct_ser.serialize_field("constraints", v)?;
         }
         if let Some(v) = self.file_format_type.as_ref() {
             match v {
@@ -15032,6 +15060,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             "fileSortOrder",
             "fetch",
             "skip",
+            "constraints",
             "csv",
             "parquet",
             "avro",
@@ -15051,6 +15080,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
             FileSortOrder,
             Fetch,
             Skip,
+            Constraints,
             Csv,
             Parquet,
             Avro,
@@ -15087,6 +15117,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                             "fileSortOrder" | "file_sort_order" => Ok(GeneratedField::FileSortOrder),
                             "fetch" => Ok(GeneratedField::Fetch),
                             "skip" => Ok(GeneratedField::Skip),
+                            "constraints" => Ok(GeneratedField::Constraints),
                             "csv" => Ok(GeneratedField::Csv),
                             "parquet" => Ok(GeneratedField::Parquet),
                             "avro" => Ok(GeneratedField::Avro),
@@ -15121,6 +15152,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                 let mut file_sort_order__ = None;
                 let mut fetch__ = None;
                 let mut skip__ = None;
+                let mut constraints__ = None;
                 let mut file_format_type__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -15188,6 +15220,12 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::Constraints => {
+                            if constraints__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("constraints"));
+                            }
+                            constraints__ = map_.next_value()?;
+                        }
                         GeneratedField::Csv => {
                             if file_format_type__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("csv"));
@@ -15236,6 +15274,7 @@ impl<'de> serde::Deserialize<'de> for ListingTableScanNode {
                     file_sort_order: file_sort_order__.unwrap_or_default(),
                     fetch: fetch__,
                     skip: skip__,
+                    constraints: constraints__,
                     file_format_type: file_format_type__,
                 })
             }
