@@ -252,7 +252,7 @@ mod tests {
         let func = ToJsonFunc::new();
         for t in &types {
             assert_eq!(
-                func.return_type(&[t.clone()]).unwrap(),
+                func.return_type(std::slice::from_ref(t)).unwrap(),
                 DataType::Utf8,
                 "{t}"
             );
