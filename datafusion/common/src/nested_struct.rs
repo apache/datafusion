@@ -202,10 +202,15 @@ fn cast_union_column(
     let mut children = Vec::with_capacity(target_fields.len());
 
     for (target_type_id, target_field) in target_fields.iter() {
-        let (_, source_field) = source_fields
+        let Some((_, source_field)) = source_fields
             .iter()
             .find(|(source_type_id, _)| *source_type_id == target_type_id)
-            .expect("union fields were validated");
+        else {
+            return _plan_err!(
+                "Cannot adapt Union schema: target type ID {target_type_id} ('{}') is missing from source",
+                target_field.name()
+            );
+        };
         let source_child = source_union.child(target_type_id);
 
         children.push(
