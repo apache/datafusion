@@ -743,8 +743,14 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_to_fair_pool() {
-        let pool = Arc::new(FairSpillPool::new(100)) as Arc<dyn MemoryPool>;
+    fn test_transfer_to_tracked_fair_pool() {
+        // A fair pool keeps separate totals for consumers that can spill, and
+        // the tracking pool keeps one for each consumer
+        let tracked = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(100),
+            NonZeroUsize::new(3).unwrap(),
+        ));
+        let pool = Arc::clone(&tracked) as Arc<dyn MemoryPool>;
         let unspillable = MemoryConsumer::new("unspillable").register(&pool);
         let a = MemoryConsumer::new("a")
             .with_can_spill(true)
@@ -761,24 +767,12 @@ mod tests {
         a.transfer_to(&b, 30).unwrap();
         b.try_grow(10).unwrap();
         assert!(b.try_grow(1).is_err());
-    }
+        // Bytes that become unspillable leave 100 - 50 to share
+        b.transfer_to(&unspillable, 30).unwrap();
+        a.try_grow(15).unwrap();
+        assert!(a.try_grow(1).is_err());
 
-    #[test]
-    fn test_transfer_to_tracked_fair_pool() {
-        // A fair pool keeps separate totals for consumers that can spill, and
-        // the tracking pool keeps one for each consumer
-        let tracked = Arc::new(TrackConsumersPool::new(
-            FairSpillPool::new(100),
-            NonZeroUsize::new(2).unwrap(),
-        ));
-        let pool = Arc::clone(&tracked) as Arc<dyn MemoryPool>;
-        let spillable = MemoryConsumer::new("spillable")
-            .with_can_spill(true)
-            .register(&pool);
-        let unspillable = MemoryConsumer::new("unspillable").register(&pool);
-        spillable.try_grow(60).unwrap();
-        spillable.transfer_to(&unspillable, 40).unwrap();
-        assert_eq!(pool.reserved(), 60);
+        assert_eq!(pool.reserved(), 85);
         let mut reserved = tracked
             .metrics()
             .into_iter()
@@ -788,15 +782,11 @@ mod tests {
         assert_eq!(
             reserved,
             [
-                ("spillable".to_string(), 20),
-                ("unspillable".to_string(), 40)
+                ("a".to_string(), 25),
+                ("b".to_string(), 10),
+                ("unspillable".to_string(), 50)
             ]
         );
-        // 40 unspillable leaves 60 for the one spillable consumer, which holds 20
-        spillable.try_grow(40).unwrap();
-        assert!(spillable.try_grow(1).is_err());
-        drop(unspillable);
-        assert_eq!(pool.reserved(), 60);
     }
 
     #[test]

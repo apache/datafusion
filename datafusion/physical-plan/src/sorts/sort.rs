@@ -1068,7 +1068,7 @@ impl ExternalSorter {
     /// With `hand_off`, the consumer is a merge whose reservations are children
     /// of [`Self::merge_pool`] and which holds its releases, and the stream
     /// hands each batch's memory over to it with
-    /// [`WorkspaceLoan::hand_off`](datafusion_execution::memory_pool::WorkspaceLoan::hand_off)
+    /// [`MergeMemoryPool::hand_off`]
     /// instead of releasing it, so the merge of runs needs no new memory for
     /// them, also when it spills them.
     fn sort_run(
@@ -1142,11 +1142,11 @@ impl ExternalSorter {
             let batches = sorted_batches.into_iter().map(move |batch| {
                 let size = get_record_batch_memory_size(&batch)
                     + std::mem::take(&mut cursor_allowance);
+                let borrowed = size.min(workspace.size());
+                workspace.shrink(borrowed);
                 if hand_off {
-                    workspace.hand_off(&reservation, size)?;
+                    merge_pool.hand_off(&reservation, size - borrowed)?;
                 } else {
-                    let borrowed = size.min(workspace.size());
-                    workspace.shrink(borrowed);
                     reservation.shrink(size - borrowed);
                 }
                 Ok(batch)

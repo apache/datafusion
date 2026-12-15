@@ -516,14 +516,8 @@ impl MemoryReservation {
         }
     }
 
-    /// Moves `capacity` bytes from this reservation to `other`, without returning
-    /// them to the pool in between, so another consumer cannot take them.
-    ///
-    /// Both reservations must be in the same [`MemoryPool`]. If they share a
-    /// registration, as reservations created from each other with
-    /// [`Self::split`], [`Self::take`] or [`Self::new_empty`] do, the pool sees
-    /// no change. Otherwise the bytes move to `other`'s consumer with
-    /// [`MemoryPool::transfer`].
+    /// Moves `capacity` bytes from this reservation to `other`, a reservation of
+    /// another consumer in the same pool, with [`MemoryPool::transfer`].
     ///
     /// Returns an error if the pools differ or `capacity` exceeds
     /// [`Self::size`], and then moves nothing.
@@ -532,16 +526,14 @@ impl MemoryReservation {
         other: &MemoryReservation,
         capacity: usize,
     ) -> Result<()> {
-        if !std::ptr::addr_eq(
-            Arc::as_ptr(&self.registration.pool),
-            Arc::as_ptr(&other.registration.pool),
-        ) {
+        if !Arc::ptr_eq(&self.registration.pool, &other.registration.pool) {
             return internal_err!(
                 "Cannot transfer memory from {} to {}, which is in another pool",
                 self.consumer().name(),
                 other.consumer().name()
             );
         }
+        debug_assert!(!Arc::ptr_eq(&self.registration, &other.registration));
         if capacity == 0 {
             return Ok(());
         }
@@ -556,10 +548,7 @@ impl MemoryReservation {
                     "Cannot transfer the capacity {capacity} out of allocated size {prev}"
                 )
             })?;
-        // Reservations that share a registration share a consumer
-        if !Arc::ptr_eq(&self.registration, &other.registration) {
-            self.registration.pool.transfer(self, other, capacity);
-        }
+        self.registration.pool.transfer(self, other, capacity);
         other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -653,35 +642,24 @@ mod tests {
         let pool = Arc::new(GreedyMemoryPool::new(50)) as _;
         let r1 = MemoryConsumer::new("r1").register(&pool);
         r1.try_grow(30).unwrap();
-        let r2 = r1.new_empty();
         // Another consumer holds the rest, so nothing is free in the pool
-        let other = MemoryConsumer::new("other").register(&pool);
-        other.try_grow(20).unwrap();
+        let r2 = MemoryConsumer::new("r2").register(&pool);
+        r2.try_grow(20).unwrap();
 
         r1.transfer_to(&r2, 12).unwrap();
-        assert_eq!(r1.size(), 18);
-        assert_eq!(r2.size(), 12);
-        assert_eq!(pool.reserved(), 50);
-        // The pool still has nothing free: the bytes never left the consumer
-        assert!(other.try_grow(1).is_err());
+        assert_eq!((r1.size(), r2.size(), pool.reserved()), (18, 32, 50));
+        // The pool still has nothing free: the bytes never left it
+        assert!(r1.try_grow(1).is_err());
 
         // More than r1 holds, or into another pool, moves nothing
         assert!(r1.transfer_to(&r2, 19).is_err());
         let other_pool = Arc::new(GreedyMemoryPool::new(50)) as _;
         let elsewhere = MemoryConsumer::new("elsewhere").register(&other_pool);
         assert!(r1.transfer_to(&elsewhere, 1).is_err());
-        assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 12, 0));
-
-        // Into another consumer of the pool, still without freeing anything
-        r1.transfer_to(&other, 8).unwrap();
-        assert_eq!((r1.size(), other.size()), (10, 28));
-        assert_eq!(pool.reserved(), 50);
-        assert!(r2.try_grow(1).is_err());
+        assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 32, 0));
 
         drop(r1);
-        assert_eq!(pool.reserved(), 40);
-        drop(r2);
-        assert_eq!(pool.reserved(), 28);
+        assert_eq!(pool.reserved(), 32);
     }
 
     #[test]
