@@ -493,7 +493,6 @@ impl FileGroup {
     /// Values are sorted with [`SortOptions::default()`] and cut into at most
     /// `max_target_partitions` contiguous chunks so routing a file's `partition_values`
     /// through the split points yields the group it was placed in.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
     pub fn group_by_partition_values_with_split_points(
         self,
         max_target_partitions: usize,

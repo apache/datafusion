@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -478,7 +479,17 @@ impl ParquetIoTest {
     /// the first request reads only the footer metadata. Otherwise the default
     /// hint (512 KiB) covers the (small) test files entirely, hiding requests
     /// for the page index and Bloom filters.
-    pub(crate) async fn new(file_bytes: Bytes, mut config: SessionConfig) -> Self {
+    pub(crate) async fn new(file_bytes: Bytes, config: SessionConfig) -> Self {
+        Self::new_with_options(file_bytes, config, ParquetReadOptions::default()).await
+    }
+
+    /// Like [`Self::new`], but registers the table with `options`, for example
+    /// to declare a table schema that differs from the file schema.
+    pub(crate) async fn new_with_options(
+        file_bytes: Bytes,
+        mut config: SessionConfig,
+        options: ParquetReadOptions<'_>,
+    ) -> Self {
         let file_size = file_bytes.len() as u64;
         let layout = ParquetFileLayout::new(&file_bytes);
         config.options_mut().execution.parquet.metadata_size_hint =
@@ -506,7 +517,7 @@ impl ParquetIoTest {
 
         let ctx = SessionContext::new_with_config(config);
         ctx.register_object_store(&Url::parse("mem://").unwrap(), instrumented_store);
-        ctx.register_parquet("t", "mem:///table.parquet", ParquetReadOptions::default())
+        ctx.register_parquet("t", "mem:///table.parquet", options)
             .await
             .unwrap();
 
@@ -525,6 +536,15 @@ impl ParquetIoTest {
     /// The file metadata cache is cleared first so each query shows the I/O
     /// of a cold read, including the footer and page index.
     pub(crate) async fn query(&self, sql: &str) -> String {
+        self.query_with_batches(sql).await.0
+    }
+
+    /// Like [`Self::query`], but also returns the output batches, so a test can
+    /// check the results of the same execution that produced the trace.
+    pub(crate) async fn query_with_batches(
+        &self,
+        sql: &str,
+    ) -> (String, Vec<RecordBatch>) {
         self.ctx
             .runtime_env()
             .cache_manager
@@ -537,6 +557,7 @@ impl ParquetIoTest {
         let mut stream = df.execute_stream().await.unwrap();
 
         let mut row_count = 0;
+        let mut batches = vec![];
         while let Some(batch) = stream.next().await {
             let batch = batch.unwrap();
             row_count += batch.num_rows();
@@ -544,6 +565,7 @@ impl ParquetIoTest {
                 .lock()
                 .unwrap()
                 .push(format!("Produce batch ({} rows)", batch.num_rows()));
+            batches.push(batch);
         }
 
         let recorded = self.events.lock().unwrap().clone();
@@ -551,7 +573,7 @@ impl ParquetIoTest {
         for event in recorded {
             let _ = writeln!(output, "{event}");
         }
-        output
+        (output, batches)
     }
 }
 
