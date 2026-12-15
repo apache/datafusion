@@ -977,10 +977,20 @@ single `name`. DataFusion can return that name without listing it in
 SELECT customer_id, name FROM customers GROUP BY customer_id;
 ```
 
-The distinction matters when a subquery computes a column. An outer query
-that groups only by `customer_id` can skip an unused calculation. Naming the
-computed column in `GROUP BY` or `ORDER BY` can require evaluating it even
-when the result omits that column.
+Joining a customer to several orders can repeat the name and the order
+amount. The name still depends only on `customer_id`. In this query,
+`STDDEV` counts each distinct amount once per customer, even if several
+orders have the same amount.
+
+```sql
+SELECT c.customer_id, c.name, STDDEV(DISTINCT o.amount) AS spread
+FROM customers c JOIN orders o ON c.customer_id = o.customer_id
+GROUP BY c.customer_id;
+```
+
+If a subquery computes a column, DataFusion can skip the calculation when
+no outer query uses it. Naming the computed column in `GROUP BY` or
+`ORDER BY` can require evaluating it even when the result omits it.
 
 `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list.
 

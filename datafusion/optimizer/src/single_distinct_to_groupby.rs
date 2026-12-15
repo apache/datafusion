@@ -10,12 +10,13 @@ use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::{
-    DFSchema, DataFusionError, HashSet, Result, assert_or_internal_err,
+    Column, DFSchema, DataFusionError, HashSet, Result, internal_err,
     tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::AggregateFunctionParams;
 use datafusion_expr::expr_schema::ExprSchemable;
+use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{
     AggregateUDF, DistinctHandling, Expr, cast, col,
     expr::AggregateFunction,
@@ -74,8 +75,6 @@ use datafusion_expr::{
 #[derive(Default, Debug)]
 pub struct SingleDistinctToGroupBy {}
 
-const SINGLE_DISTINCT_ALIAS: &str = "alias1";
-
 impl SingleDistinctToGroupBy {
     #[expect(missing_docs)]
     pub fn new() -> Self {
@@ -110,15 +109,14 @@ impl CountRollup {
     }
 }
 
-/// Check whether all aggregate exprs are distinct on a single field.
-fn is_single_distinct_agg(
+/// The shared DISTINCT argument if this aggregate can use a two-stage GROUP BY.
+fn single_distinct_argument(
     aggr_expr: &[Expr],
     input_schema: &DFSchema,
     count_rollup: Option<&CountRollup>,
     use_native_grouped_distinct: bool,
-) -> Result<bool> {
-    let mut fields_set = HashSet::new();
-    let mut aggregate_count = 0;
+) -> Result<Option<Expr>> {
+    let mut argument = None;
     let mut distinct_aggs = vec![];
     let mut has_count_rollup = false;
     for expr in aggr_expr {
@@ -135,12 +133,15 @@ fn is_single_distinct_agg(
         }) = expr
         {
             if filter.is_some() || !order_by.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
-            aggregate_count += 1;
             if *distinct {
-                for e in args {
-                    fields_set.insert(e);
+                let Some(first) = args.first() else {
+                    return Ok(None);
+                };
+                let shared = *argument.get_or_insert(first);
+                if args.iter().any(|arg| arg != shared) {
+                    return Ok(None);
                 }
                 distinct_aggs.push((func, args.as_slice()));
             } else if count_rollup.is_some_and(|rollup| rollup.is_count(func)) {
@@ -149,22 +150,22 @@ fn is_single_distinct_agg(
                 && func.name().to_lowercase() != "min"
                 && func.name().to_lowercase() != "max"
             {
-                return Ok(false);
+                return Ok(None);
             }
         } else {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    if aggregate_count != aggr_expr.len() || fields_set.len() != 1 {
-        return Ok(false);
-    }
+    let Some(argument) = argument else {
+        return Ok(None);
+    };
     // Aggregates with DistinctHandling::Unsupported (e.g. stddev, approx_median) cannot
     // run natively with DISTINCT; they must always be rewritten.
     if distinct_aggs
         .iter()
         .any(|(func, _)| func.distinct_handling() == DistinctHandling::Unsupported)
     {
-        return Ok(true);
+        return Ok(Some(argument.clone()));
     }
     // With one target partition, a native GroupsAccumulator avoids building an
     // extra aggregate with a row per (group, distinct value) pair. With multiple
@@ -176,18 +177,18 @@ fn is_single_distinct_agg(
     // This is opt-in: the rule cannot see memory limits or cost the input, and
     // native DISTINCT must fit each group's distinct values in memory.
     if use_native_grouped_distinct
-        && distinct_aggs.len() == aggregate_count
+        && distinct_aggs.len() == aggr_expr.len()
         // An unknown answer must preserve the existing rewrite.
         && distinct_groups_support(&distinct_aggs, input_schema)?
             .iter()
             .all(|support| *support == Some(true))
     {
-        return Ok(false);
+        return Ok(None);
     }
     if has_count_rollup && !rewrite_pays_for_count(&distinct_aggs, input_schema)? {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(argument.clone()))
 }
 
 /// Each distinct aggregate's specialized GroupsAccumulator support for its types.
@@ -254,220 +255,151 @@ impl OptimizerRule for SingleDistinctToGroupBy {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
-        if !matches!(plan, LogicalPlan::Aggregate(_)) {
+        let LogicalPlan::Aggregate(aggregate) = plan else {
             return Ok(Transformed::no(plan));
+        };
+        if contains_grouping_set(&aggregate.group_expr) {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
         let count_rollup = CountRollup::try_new(config);
-        match plan {
-            LogicalPlan::Aggregate(Aggregate {
-                input,
-                aggr_expr,
-                schema,
-                group_expr,
-                // Splitting the aggregate would turn unused dependent fields into
-                // explicit grouping keys. Let projection pruning remove them first.
-                implicit_group_expr_count: 0,
-                ..
-            }) if is_single_distinct_agg(
-                &aggr_expr,
-                input.schema(),
-                count_rollup.as_ref(),
-                !group_expr.is_empty()
-                    && config.options().execution.target_partitions == 1
-                    && config.options().optimizer.single_distinct_prefer_native,
-            )? && !contains_grouping_set(&group_expr) =>
-            {
-                let group_size = group_expr.len();
-                // alias all original group_by exprs
-                let (mut inner_group_exprs, out_group_expr_with_alias): (
-                    Vec<Expr>,
-                    Vec<(Expr, _)>,
-                ) = group_expr
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, group_expr)| {
-                        if let Expr::Column(_) = group_expr {
-                            // For Column expressions we can use existing expression as is.
-                            (group_expr.clone(), (group_expr, None))
-                        } else {
-                            // For complex expression write is as alias, to be able to refer
-                            // if from parent operators successfully.
-                            // Consider plan below.
-                            //
-                            // Aggregate: groupBy=[[group_alias_0]], aggr=[[count(alias1)]] [group_alias_0:Int32, count(alias1):Int64;N]\
-                            // --Aggregate: groupBy=[[test.a + Int32(1) AS group_alias_0, test.c AS alias1]], aggr=[[]] [group_alias_0:Int32, alias1:UInt32]\
-                            // ----TableScan: test [a:UInt32, b:UInt32, c:UInt32]
-                            //
-                            // First aggregate(from bottom) refers to `test.a` column.
-                            // Second aggregate refers to the `group_alias_0` column, Which is a valid field in the first aggregate.
+        let Some(argument) = single_distinct_argument(
+            &aggregate.aggr_expr,
+            aggregate.input.schema(),
+            count_rollup.as_ref(),
+            !aggregate.group_expr.is_empty()
+                && config.options().execution.target_partitions == 1
+                && config.options().optimizer.single_distinct_prefer_native,
+        )?
+        else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        };
 
-                            // If we were to write plan above as below without alias
-                            //
-                            // Aggregate: groupBy=[[test.a + Int32(1)]], aggr=[[count(alias1)]] [group_alias_0:Int32, count(alias1):Int64;N]\
-                            // --Aggregate: groupBy=[[test.a + Int32(1), test.c AS alias1]], aggr=[[]] [group_alias_0:Int32, alias1:UInt32]\
-                            // ----TableScan: test [a:UInt32, b:UInt32, c:UInt32]
-                            //
-                            // Second aggregate refers to the `test.a + Int32(1)` expression However, its input do not have `test.a` expression in it.
-                            let alias_str = format!("group_alias_{i}");
-                            let (qualifier, field) = schema.qualified_field(i);
-                            (
-                                group_expr.alias(alias_str.clone()),
-                                (col(alias_str), Some((qualifier, field.name()))),
-                            )
-                        }
-                    })
-                    .unzip();
-
-                // replace the distinct arg with alias
-                let mut index = 1;
-                let mut group_fields_set = HashSet::new();
-                let mut inner_aggr_exprs = vec![];
-                // Each aggregate yields the expression the outer `Aggregate`
-                // computes and the expression the projection above it selects.
-                // They differ only for `count`, whose projection restores the
-                // zero that `sum` reports as NULL over an empty input.
-                let (outer_aggr_exprs, outer_proj_exprs): (Vec<Expr>, Vec<Expr>) = aggr_expr
-                    .into_iter()
-                    .map(|aggr_expr| match aggr_expr {
-                        Expr::AggregateFunction(AggregateFunction {
-                            func,
-                            params:
-                                AggregateFunctionParams {
-                                    mut args,
-                                    distinct,
-                                    filter,
-                                    order_by,
-                                    null_treatment,
-                                },
-                        }) => {
-                            if distinct {
-                                // `is_single_distinct_agg` checked that every
-                                // distinct argument in the plan is the same
-                                // expression. A call may still take it more than
-                                // once, as `corr(DISTINCT x, x)` does, and keeps
-                                // its arity here: its distinct argument tuples
-                                // are the distinct values of that expression.
-                                assert_or_internal_err!(
-                                    args.first()
-                                        .is_some_and(|f| args.iter().all(|a| a == f)),
-                                    "DISTINCT aggregate arguments should be the same expression"
-                                );
-                                let arity = args.len();
-                                let arg = args.swap_remove(0);
-
-                                if group_fields_set.insert(arg.schema_name().to_string())
-                                {
-                                    inner_group_exprs
-                                        .push(arg.alias(SINGLE_DISTINCT_ALIAS));
-                                }
-                                let outer =
-                                    Expr::AggregateFunction(AggregateFunction::new_udf(
-                                        func,
-                                        vec![col(SINGLE_DISTINCT_ALIAS); arity],
-                                        false, // intentional to remove distinct here
-                                        filter,
-                                        order_by,
-                                        null_treatment,
-                                    ));
-                                Ok((outer.clone(), outer))
-                                // if the aggregate function is not distinct, we need to rewrite it like two phase aggregation
-                            } else {
-                                index += 1;
-                                let alias_str = format!("alias{index}");
-                                // `count`'s outer phase is `sum`, over the
-                                // partial counts the inner group-by produced.
-                                let rollup = count_rollup
-                                    .as_ref()
-                                    .filter(|rollup| rollup.is_count(&func));
-                                let outer_func = match rollup {
-                                    Some(rollup) => Arc::clone(&rollup.sum),
-                                    None => Arc::clone(&func),
-                                };
-                                inner_aggr_exprs.push(
-                                    Expr::AggregateFunction(AggregateFunction::new_udf(
-                                        Arc::clone(&func),
-                                        args,
-                                        false,
-                                        filter,
-                                        order_by,
-                                        null_treatment,
-                                    ))
-                                    .alias(&alias_str),
-                                );
-                                let outer =
-                                    Expr::AggregateFunction(AggregateFunction::new_udf(
-                                        outer_func,
-                                        vec![col(&alias_str)],
-                                        false,
-                                        None,
-                                        vec![],
-                                        None,
-                                    ));
-                                if rollup.is_none() {
-                                    return Ok((outer.clone(), outer));
-                                }
-                                // `sum` of no rows is NULL where `count` is 0.
-                                // Restoring the 0 also keeps the column
-                                // non-nullable, as `count` had it.
-                                let proj =
-                                    when(outer.clone().is_not_null(), outer.clone())
-                                        .otherwise(lit(0_i64))?;
-                                Ok((outer, proj))
-                            }
-                        }
-                        _ => Ok((aggr_expr.clone(), aggr_expr)),
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .unzip();
-
-                // construct the inner AggrPlan
-                let inner_agg = LogicalPlan::Aggregate(Aggregate::try_new(
-                    input,
-                    inner_group_exprs,
-                    inner_aggr_exprs,
-                )?);
-
-                let outer_group_exprs = out_group_expr_with_alias
-                    .iter()
-                    .map(|(expr, _)| expr.clone())
-                    .collect();
-
-                let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
-                    Arc::new(inner_agg),
-                    outer_group_exprs,
-                    outer_aggr_exprs,
-                )?);
-
-                // so the aggregates are displayed in the same way even after the rewrite
-                // this optimizer has two kinds of alias:
-                // - group_by aggr
-                // - aggr expr
-                let alias_expr: Vec<_> = out_group_expr_with_alias
-                    .into_iter()
-                    .map(|(group_expr, original_name)| match original_name {
-                        Some((qualifier, name)) => {
-                            group_expr.alias_qualified(qualifier.cloned(), name)
-                        }
-                        None => group_expr,
-                    })
-                    .chain(outer_proj_exprs.into_iter().enumerate().map(|(idx, expr)| {
-                        let idx = idx + group_size;
-                        let (qualifier, field) = schema.qualified_field(idx);
-                        let current_type = outer_aggr.schema().field(idx).data_type();
-                        let expr = if current_type != field.data_type() {
-                            cast(expr, field.data_type().clone())
-                        } else {
-                            expr
-                        };
-                        expr.alias_qualified(qualifier.cloned(), field.name())
-                    }))
-                    .collect();
-
-                Ok(Transformed::yes(project(outer_aggr, alias_expr)?))
+        let explicit = aggregate.explicit_group_exprs()?.len();
+        let Aggregate {
+            input,
+            aggr_expr,
+            schema,
+            group_expr,
+            implicit_group_expr_count,
+            ..
+        } = aggregate;
+        let group_size = group_expr.len();
+        // Each generated name ends in a different number or has a
+        // different prefix. A suffix keeps it distinct from user columns.
+        let fresh_alias = |mut name: String| {
+            while schema.has_column_with_unqualified_name(&name) {
+                name.push('_');
             }
-            _ => Ok(Transformed::no(plan)),
+            name
+        };
+        let (mut inner_group_exprs, outer_group_exprs): (Vec<_>, Vec<_>) = group_expr
+            .into_iter()
+            .enumerate()
+            .map(|(i, group_expr)| {
+                if let Expr::Column(_) = group_expr {
+                    (group_expr.clone(), group_expr)
+                } else {
+                    // The outer aggregate sees the result of a computed
+                    // key, but may no longer see its input columns.
+                    let alias = fresh_alias(format!("group_alias_{i}"));
+                    (group_expr.alias(&alias), col(alias))
+                }
+            })
+            .unzip();
+
+        // A DISTINCT argument that also occurs among the inferred columns
+        // already has a name in the inner aggregate.
+        let distinct_column = if implicit_group_expr_count > 0
+            && let Some(index) = passthrough_field_index(&argument, input.schema())
+            && let Some(group) = inner_group_exprs[explicit..]
+                .iter()
+                .find(|expr| passthrough_field_index(expr, input.schema()) == Some(index))
+        {
+            group.clone()
+        } else {
+            // Keep inferred fields at the end of both grouping lists.
+            let alias = fresh_alias("alias1".to_owned());
+            inner_group_exprs
+                .insert(explicit, argument.unalias_nested().data.alias(&alias));
+            col(alias)
+        };
+
+        let mut inner_aggr_exprs = vec![];
+        let mut outer_aggr_exprs = Vec::with_capacity(aggr_expr.len());
+        let mut count_outputs = HashSet::new();
+        for (i, expr) in aggr_expr.into_iter().enumerate() {
+            let Expr::AggregateFunction(mut agg) = expr else {
+                return internal_err!("Expected an aggregate function, got {expr}");
+            };
+            let mut outer = if agg.params.distinct {
+                // corr(DISTINCT x, x) uses the same column twice.
+                agg.params.args.fill(distinct_column.clone());
+                agg.params.distinct = false;
+                Expr::AggregateFunction(agg)
+            } else {
+                let alias = fresh_alias(format!("alias{}", inner_aggr_exprs.len() + 2));
+                let outer_func = if let Some(rollup) = count_rollup
+                    .as_ref()
+                    .filter(|rollup| rollup.is_count(&agg.func))
+                {
+                    count_outputs.insert(group_size + i);
+                    Arc::clone(&rollup.sum)
+                } else {
+                    Arc::clone(&agg.func)
+                };
+                agg.params.args = agg
+                    .params
+                    .args
+                    .into_iter()
+                    .map(|arg| arg.unalias_nested().data)
+                    .collect();
+                inner_aggr_exprs.push(Expr::AggregateFunction(agg).alias(&alias));
+                Expr::AggregateFunction(AggregateFunction::new_udf(
+                    outer_func,
+                    vec![col(alias)],
+                    false,
+                    None,
+                    vec![],
+                    None,
+                ))
+            };
+            // A grouping column can itself be named "count(alias1)".
+            if schema.has_column_with_unqualified_name(&outer.schema_name().to_string()) {
+                outer = outer.alias(fresh_alias(format!("agg_alias_{i}")));
+            }
+            outer_aggr_exprs.push(outer);
         }
+
+        let new_aggregate = |input, groups, aggr| -> Result<_> {
+            let mut agg = Aggregate::try_new(input, groups, aggr)?;
+            agg.implicit_group_expr_count = implicit_group_expr_count;
+            Ok(LogicalPlan::Aggregate(agg))
+        };
+        let inner_agg = new_aggregate(input, inner_group_exprs, inner_aggr_exprs)?;
+
+        let outer_aggr =
+            new_aggregate(Arc::new(inner_agg), outer_group_exprs, outer_aggr_exprs)?;
+
+        let mut projection = Vec::with_capacity(schema.fields().len());
+        for (i, (qualifier, field)) in schema.iter().enumerate() {
+            let (source_qualifier, source_field) = outer_aggr.schema().qualified_field(i);
+            let mut expr = Expr::Column(Column::from((source_qualifier, source_field)));
+            if count_outputs.contains(&i) {
+                // SUM of no rows is NULL, while COUNT must return zero.
+                expr = when(expr.clone().is_not_null(), expr).otherwise(lit(0_i64))?;
+            }
+            if source_field.data_type() != field.data_type() {
+                expr = cast(expr, field.data_type().clone());
+            }
+            if i >= group_size
+                || source_qualifier != qualifier
+                || source_field.name() != field.name()
+            {
+                expr = expr.alias_qualified(qualifier.cloned(), field.name());
+            }
+            projection.push(expr);
+        }
+        Ok(Transformed::yes(project(outer_aggr, projection)?))
     }
 }
 

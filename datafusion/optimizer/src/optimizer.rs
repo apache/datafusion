@@ -265,12 +265,12 @@ impl OptimizerConfig for OptimizerContext {
 /// | `push_down_limit`                         | [`PushDownLimit`]                | Pushes limits toward scans and merges adjacent limits.                                                                           |
 /// | `push_down_filter`                        | [`PushDownFilter`]               | Pushes filters as close to the sources as possible.                                                                              |
 /// | `eliminate_aggregate_distinct`            | [`EliminateAggregateDistinct`]   | Drops `DISTINCT` from aggregates it cannot affect, such as `min` and `max`.                                                      |
-/// | `single_distinct_aggregation_to_group_by` | [`SingleDistinctToGroupBy`]      | Rewrites single-column `DISTINCT` aggregates into two-stage `GROUP BY` plans.                                                    |
 /// | `eliminate_group_by_constant`             | [`EliminateGroupByConstant`]     | Removes constant expressions from `GROUP BY`.                                                                                    |
 /// | `common_sub_expression_eliminate`         | [`CommonSubexprEliminate`]       | Computes repeated subexpressions once.                                                                                           |
 /// | `extract_leaf_expressions`                | [`ExtractLeafExpressions`]       | Moves cheap leaf expressions closer to the sources.                                                                              |
 /// | `push_down_leaf_projections`              | [`PushDownLeafProjections`]      | Pushes the projections created by leaf extraction toward the sources.                                                            |
 /// | `optimize_projections`                    | [`OptimizeProjections`]          | Prunes unused columns and redundant projections.                                                                                 |
+/// | `single_distinct_aggregation_to_group_by` | [`SingleDistinctToGroupBy`]      | Rewrites single-column `DISTINCT` aggregates into two-stage `GROUP BY` plans.                                                    |
 /// | `replace_filter_top1`                     | [`ReplaceFilterTop1`]            | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
 #[derive(Clone, Debug)]
 pub struct Optimizer {
@@ -330,7 +330,6 @@ impl Optimizer {
             Arc::new(PushDownLimit::new()),
             Arc::new(PushDownFilter::new()),
             Arc::new(EliminateAggregateDistinct::new()),
-            Arc::new(SingleDistinctToGroupBy::new()),
             // The previous optimizations added expressions and projections,
             // that might benefit from the following rules
             Arc::new(EliminateGroupByConstant::new()),
@@ -338,6 +337,9 @@ impl Optimizer {
             Arc::new(ExtractLeafExpressions::new()),
             Arc::new(PushDownLeafProjections::new()),
             Arc::new(OptimizeProjections::new()),
+            // Prune unused aggregate calls before their DISTINCT arguments
+            // become grouping keys that must run even without a reader.
+            Arc::new(SingleDistinctToGroupBy::new()),
             Arc::new(ReplaceFilterTop1::new()),
         ];
 

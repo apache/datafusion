@@ -484,3 +484,81 @@ physical_plan
 
 statement ok
 DROP TABLE t_decimal_distinct;
+
+statement ok
+CREATE TABLE p(k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE TABLE q(k BIGINT, z BIGINT) AS VALUES (1, 1), (1, 1), (1, 4), (2, 2), (2, 5), (2, NULL);
+
+# p.k determines p.v, but the join can repeat q.z within a group.
+query IIR rowsort
+SELECT p.k, p.v, stddev(DISTINCT q.z)
+FROM p JOIN q ON p.k = q.k
+GROUP BY p.k;
+----
+1 10 2.12132034356
+2 20 2.12132034356
+
+statement ok
+SET datafusion.optimizer.max_passes = 1;
+
+# The outer query drops the last use of bad. The computed key still needs
+# an alias for the second aggregate.
+query IIR rowsort
+SELECT bucket, v, m FROM (
+  SELECT p.k + 1 AS bucket, p.v, p.bad, approx_median(DISTINCT q.z) AS m
+  FROM (SELECT k, v, 10 / (k - 2) AS bad FROM p) p JOIN q ON p.k = q.k
+  GROUP BY p.k, bucket
+) r;
+----
+2 10 2.5
+3 20 3.5
+
+query error Divide by zero
+SELECT p.v, approx_median(DISTINCT q.z)
+FROM (SELECT k, v, 10 / (k - 2) AS bad FROM p) p JOIN q ON p.k = q.k
+GROUP BY p.k, p.bad;
+
+# The DISTINCT argument can itself be an inferred column.
+query III rowsort
+SELECT k, v, count(DISTINCT v) FROM p GROUP BY k;
+----
+1 10 1
+2 20 1
+
+# Without a reader of the aggregate, its argument can be dropped too.
+query II rowsort
+SELECT k, v FROM (
+  SELECT p.k, p.v, stddev(DISTINCT 10 / (q.z - 2)) AS s
+  FROM p JOIN q ON p.k = q.k
+  GROUP BY p.k
+) r;
+----
+1 10
+2 20
+
+# All three generated names would collide with columns selected from p.
+query IIIIRI rowsort
+SELECT p.alias1, p.alias2, p.group_alias_1, q.z % 3 AS bucket,
+       approx_median(DISTINCT q.z), count(*)
+FROM (SELECT k, v AS alias1, v + 1 AS alias2, v + 2 AS group_alias_1 FROM p) p
+JOIN q ON p.k = q.k
+WHERE q.z IS NOT NULL
+GROUP BY p.k, bucket;
+----
+10 11 12 1 2.5 3
+20 21 22 2 3.5 2
+
+# A generated aggregate name can itself be a grouping column.
+query IIII rowsort
+SELECT p."count(alias1)", p."sum(alias2)", count(DISTINCT CAST(q.z AS VARCHAR)), count(*)
+FROM (SELECT k, v AS "count(alias1)", v + 1 AS "sum(alias2)" FROM p) p
+JOIN q ON p.k = q.k
+GROUP BY p.k;
+----
+10 11 2 3
+20 21 2 3
+
+statement ok
+RESET datafusion.optimizer.max_passes;

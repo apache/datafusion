@@ -953,6 +953,35 @@ async fn aggregate_after_calculations_and_aliases() -> Result<()> {
 }
 
 #[tokio::test]
+async fn drop_inferred_column_after_distinct_rewrite() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE p (k BIGINT PRIMARY KEY) AS VALUES (1)")
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT p.bad, approx_median(DISTINCT q.z) AS m
+             FROM (SELECT k, 10 / (k - 1) AS bad FROM p) p
+             CROSS JOIN (VALUES (1), (1), (4)) q(z)
+             GROUP BY p.k",
+        )
+        .await?
+        .into_optimized_plan()?;
+
+    // Both stages of the rewritten aggregate must still be able to drop bad.
+    let rows = ctx
+        .execute_logical_plan(plan)
+        .await?
+        .select(vec![col("m")])?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        ["+-----+", "| m   |", "+-----+", "| 2.5 |", "+-----+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn aggregate_after_unnest() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.sql("CREATE TABLE p (k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20)")
