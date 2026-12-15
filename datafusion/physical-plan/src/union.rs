@@ -461,8 +461,8 @@ impl ExecutionPlan for UnionExec {
     ///
     /// A union with several partitions sits below a per-partition sort under a
     /// [`SortPreservingMergeExec`], so the merge across partitions is already
-    /// in place, or below a [`CoalescePartitionsExec`], which keeps an `Exact`
-    /// input over several partitions as it was.
+    /// in place, or below a [`CoalescePartitionsExec`], which gives way to a
+    /// merge.
     ///
     /// [`SortPreservingMergeExec`]: crate::sorts::sort_preserving_merge::SortPreservingMergeExec
     /// [`CoalescePartitionsExec`]: crate::coalesce_partitions::CoalescePartitionsExec

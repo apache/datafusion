@@ -15,6 +15,7 @@
 //! DataFusion execution configuration and runtime structures
 
 mod async_stream;
+pub mod byte_size;
 pub mod cache;
 pub mod config;
 pub mod disk_manager;
