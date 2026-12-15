@@ -209,6 +209,42 @@ y 4
 statement ok
 SET datafusion.optimizer.max_passes = 3;
 
+# Filter pushdown must not replace the named argument with upper(x).
+query IT rowsort
+SELECT id, y FROM (SELECT id, upper(x) AS y FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y' AND id < 3;
+----
+1 AB
+2 CD
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, y FROM (SELECT id, upper(x) AS y FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y' AND id < 3;
+----
+logical_plan
+01)Filter: get_field(arrow_field(y), Utf8("name")) = Utf8("y")
+02)--Projection: arrow_field_merge.id, upper(arrow_field_merge.x) AS y
+03)----Filter: arrow_field_merge.id < Int32(3)
+04)------TableScan: arrow_field_merge projection=[id, x]
+
+statement ok
+SET datafusion.explain.logical_plan_only = false;
+
+# UNION inputs can have different names and nullability from its output.
+query I rowsort
+SELECT y FROM (SELECT id AS y FROM arrow_field_merge UNION ALL SELECT id AS z FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y';
+----
+1
+1
+2
+2
+3
+3
+
 statement ok
 DROP TABLE arrow_field_merge;
 
