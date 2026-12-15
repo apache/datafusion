@@ -23,6 +23,9 @@ use datafusion_common::{Constraint, HashMap};
 /// a column that a join key equates with another therefore does not order the
 /// two zeros either, and a dependency inherits that: it does not distinguish
 /// them.
+///
+/// This overlaps with [`datafusion_common::FunctionalDependencies`]; see
+/// <https://github.com/apache/datafusion/issues/28365> for merging the two.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FunctionalDependency {
     pub(super) determinant: Vec<usize>,
