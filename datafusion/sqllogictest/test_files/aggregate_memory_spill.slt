@@ -643,6 +643,9 @@ statement ok
 RESET datafusion.runtime.memory_limit
 
 statement ok
+RESET datafusion.execution.target_partitions
+
+statement ok
 RESET datafusion.runtime.max_spill_merge_fan_in
 
 statement ok

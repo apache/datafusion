@@ -8,7 +8,7 @@ use arrow::array::{
     AnyDictionaryArray, Array, ArrayRef, AsArray, RecordBatch, downcast_integer_array,
     make_array,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowNativeType, DataType};
 use arrow_data::MAX_INLINE_VIEW_LEN;
 
@@ -112,10 +112,11 @@ enum ColumnSize {
     /// the key is null. Only dictionaries that are compacted are sized this
     /// way, the others take the bytes of their keys only.
     Dictionary(usize, ArrayRef, Box<ColumnSize>),
-    /// Per-row byte sizes for a compacted list of dictionary values, counting
-    /// each row's offset, keys, and each distinct dictionary value referenced
-    /// by that row once.
-    CompactedListDictionary(Vec<usize>),
+    /// Saturating prefix sums (length `num_rows + 1`) and maximum single-row
+    /// byte size for a compacted list of dictionary values, counting each
+    /// row's offset, keys, and each distinct dictionary value referenced by
+    /// that row once.
+    CompactedListDictionary(Vec<usize>, usize),
 }
 
 impl ColumnSize {
@@ -134,7 +135,6 @@ impl ColumnSize {
                 list_column_size(
                     list.offsets().into(),
                     list.len(),
-                    list.nulls(),
                     list.values().as_ref(),
                 )
             }
@@ -143,7 +143,6 @@ impl ColumnSize {
                 list_column_size(
                     list.offsets().into(),
                     list.len(),
-                    list.nulls(),
                     list.values().as_ref(),
                 )
             }
@@ -156,15 +155,15 @@ impl ColumnSize {
                 let size = *size as usize;
                 if matches!(list.values().data_type(), DataType::Dictionary(_, _)) {
                     let dictionary = list.values().as_any_dictionary();
-                    let base = list.offset() * size;
+                    let key_width = dictionary_key_width(dictionary);
                     list_dictionary_column_size(
                         0,
                         list.len(),
-                        list.nulls(),
-                        |row| (base + row * size, base + (row + 1) * size),
+                        |row| (row * size, (row + 1) * size),
                         dictionary,
+                        key_width,
                     )
-                    .unwrap_or_else(|key_width| {
+                    .unwrap_or_else(|| {
                         Self::FixedSizeList(size, Box::new(Self::Fixed(key_width)))
                     })
                 } else {
@@ -205,7 +204,7 @@ impl ColumnSize {
     /// Returns whether this column has a dictionary that is compacted.
     fn compacted(&self) -> bool {
         match self {
-            Self::Dictionary(_, _, _) | Self::CompactedListDictionary(_) => true,
+            Self::Dictionary(_, _, _) | Self::CompactedListDictionary(_, _) => true,
             Self::List(_, values) | Self::FixedSizeList(_, values) => values.compacted(),
             Self::Struct(fields) => fields.iter().any(Self::compacted),
             Self::Fixed(_) | Self::Bytes(_) | Self::Views(_) => false,
@@ -222,7 +221,7 @@ impl ColumnSize {
             | Self::Views(_)
             | Self::List(_, _)
             | Self::Dictionary(_, _, _)
-            | Self::CompactedListDictionary(_) => None,
+            | Self::CompactedListDictionary(_, _) => None,
         }
     }
 
@@ -245,9 +244,7 @@ impl ColumnSize {
                 .iter()
                 .fold(0, |bytes, field| bytes.saturating_add(field.max_row())),
             Self::Dictionary(width, _, values) => width.saturating_add(values.max_row()),
-            Self::CompactedListDictionary(per_row) => {
-                per_row.iter().copied().max().unwrap_or_default()
-            }
+            Self::CompactedListDictionary(_, max_row) => *max_row,
         }
     }
 
@@ -281,27 +278,32 @@ impl ColumnSize {
                 );
                 num_rows * width + value_bytes
             }
-            Self::CompactedListDictionary(per_row) => per_row[start..end].iter().sum(),
+            Self::CompactedListDictionary(prefix, _) => {
+                prefix[end].saturating_sub(prefix[start])
+            }
         }
     }
 }
 
-fn list_column_size(
-    offsets: Offsets,
-    len: usize,
-    nulls: Option<&NullBuffer>,
-    values: &dyn Array,
-) -> ColumnSize {
+fn dictionary_key_width(dictionary: &dyn AnyDictionaryArray) -> usize {
+    let DataType::Dictionary(key, _) = dictionary.data_type() else {
+        unreachable!()
+    };
+    key.primitive_width().unwrap_or_default()
+}
+
+fn list_column_size(offsets: Offsets, len: usize, values: &dyn Array) -> ColumnSize {
     if matches!(values.data_type(), DataType::Dictionary(_, _)) {
         let dictionary = values.as_any_dictionary();
+        let key_width = dictionary_key_width(dictionary);
         list_dictionary_column_size(
             offsets.width(),
             len,
-            nulls,
             |row| (offsets.get(row), offsets.get(row + 1)),
             dictionary,
+            key_width,
         )
-        .unwrap_or_else(|key_width| {
+        .unwrap_or_else(|| {
             ColumnSize::List(offsets, Box::new(ColumnSize::Fixed(key_width)))
         })
     } else {
@@ -311,26 +313,22 @@ fn list_column_size(
 
 /// Decides whether a list of dictionary values should be compacted by counting
 /// how many list rows reference each dictionary value on average, rather than
-/// total keys per value. Values that repeat within one group but are not shared
-/// across groups have fewer than two referencing rows per value and are
-/// compacted; values shared across many groups stay shared.
+/// total keys per value. Values that repeat within one list row but are not
+/// shared across list rows have fewer than two referencing rows per value and
+/// are compacted; values shared across many list rows stay shared.
 ///
-/// Returns `Ok(ColumnSize::CompactedListDictionary)` when compacting, or
-/// `Err(key_width)` when keeping the dictionary shared.
+/// Returns `Some(ColumnSize::CompactedListDictionary)` when compacting, or
+/// `None` when keeping the dictionary shared.
 fn list_dictionary_column_size(
     offset_width: usize,
     num_rows: usize,
-    nulls: Option<&NullBuffer>,
     range: impl Fn(usize) -> (usize, usize),
     dictionary: &dyn AnyDictionaryArray,
-) -> Result<ColumnSize, usize> {
-    let key_width = match dictionary.data_type() {
-        DataType::Dictionary(key, _) => key.primitive_width().unwrap_or_default(),
-        _ => unreachable!(),
-    };
+    key_width: usize,
+) -> Option<ColumnSize> {
     let num_values = dictionary.values().len();
     if num_values == 0 || num_rows == 0 || num_rows >= u32::MAX as usize {
-        return Err(key_width);
+        return None;
     }
 
     let keys = dictionary.keys();
@@ -338,17 +336,18 @@ fn list_dictionary_column_size(
     let max_refs = 2usize.saturating_mul(num_values);
     let mut last_seen = vec![u32::MAX; num_values];
     let mut row_value_refs = 0usize;
-    let mut per_row = Vec::with_capacity(num_rows);
+    let mut prefix: Vec<usize> = Vec::with_capacity(num_rows + 1);
+    prefix.push(0);
+    let mut max_row = 0usize;
     downcast_integer_array!(
         keys => {
             for row in 0..num_rows {
                 let (start, end) = range(row);
-                let mut bytes = offset_width + (end - start) * key_width;
-                if nulls.is_some_and(|n| n.is_null(row)) {
-                    per_row.push(bytes);
-                    continue;
-                }
+                let mut bytes = offset_width.saturating_add((end - start).saturating_mul(key_width));
                 let tag = row as u32;
+                // Count valid child keys even on null parent list rows because
+                // dictionary GC compacts the child values array directly and
+                // retains values referenced by masked slots (e.g. FixedSizeList).
                 for idx in start..end {
                     if keys.is_valid(idx) {
                         let v = keys.value(idx).as_usize();
@@ -356,18 +355,20 @@ fn list_dictionary_column_size(
                             last_seen[v] = tag;
                             row_value_refs += 1;
                             if row_value_refs >= max_refs {
-                                return Err(key_width);
+                                return None;
                             }
-                            bytes += values_size.rows(v, v + 1);
+                            bytes = bytes.saturating_add(values_size.rows(v, v + 1));
                         }
                     }
                 }
-                per_row.push(bytes);
+                max_row = max_row.max(bytes);
+                let total = prefix.last().unwrap().saturating_add(bytes);
+                prefix.push(total);
             }
         },
         data_type => unreachable!("dictionary keys of type {data_type}")
     );
-    Ok(ColumnSize::CompactedListDictionary(per_row))
+    Some(ColumnSize::CompactedListDictionary(prefix, max_row))
 }
 
 /// Returns whether to compact the batches of `dictionary`, which is when fewer
@@ -445,7 +446,7 @@ mod tests {
         ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, Int32Array,
         Int64Array, ListArray, StringArray, StringViewArray, StructArray,
     };
-    use arrow::buffer::Buffer;
+    use arrow::buffer::{Buffer, NullBuffer};
     use arrow::datatypes::{Field, Int32Type, Int64Type};
     use std::sync::Arc;
 
@@ -675,9 +676,10 @@ mod tests {
 
     #[test]
     fn sliced_and_nullable_nested_dictionaries() {
-        // Sliced List<Dictionary> with a null list row and a null dictionary key.
+        // Sliced List<Dictionary> with a null list row and a null dictionary key
+        // inside the kept slice.
         let values = DictionaryArray::new(
-            Int32Array::from(vec![Some(0), None, Some(1), Some(1)]),
+            Int32Array::from(vec![Some(0), Some(1), None, Some(1)]),
             Arc::new(StringArray::from(vec!["a".repeat(10), "b".repeat(25)])),
         );
         let list = ListArray::new(
@@ -698,7 +700,7 @@ mod tests {
             [0]
         );
 
-        // Sliced FixedSizeList<Dictionary>: offset must shift into the child dictionary.
+        // Sliced FixedSizeList<Dictionary>: values are already sliced to row 0.
         let fsl_values = DictionaryArray::new(
             Int32Array::from(vec![0, 0, 1, 1]),
             Arc::new(StringArray::from(vec!["x".repeat(5), "y".repeat(40)])),
@@ -719,6 +721,30 @@ mod tests {
             SpilledRowSizes::new(&batch(vec![sliced_fsl])).compacted_columns(),
             [0]
         );
+
+        // Null FixedSizeList<Dictionary> row with valid underlying keys still
+        // counts the referenced dictionary values retained by dictionary GC.
+        let null_fsl_values = DictionaryArray::new(
+            Int32Array::from(vec![0, 0, 1, 1]),
+            Arc::new(StringArray::from(vec!["p".repeat(15), "q".repeat(35)])),
+        );
+        let null_fsl: ArrayRef = Arc::new(arrow::array::FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(
+                null_fsl_values.data_type().clone(),
+                true,
+            )),
+            2,
+            Arc::new(null_fsl_values),
+            Some(NullBuffer::from(vec![false, true])),
+        ));
+        let null_row = 2 * 4 + (4 + 15);
+        let valid_row = 2 * 4 + (4 + 35);
+        assert_eq!(
+            row_sizes(vec![Arc::clone(&null_fsl)]),
+            (vec![null_row, valid_row], valid_row)
+        );
+        let col_size = ColumnSize::new(null_fsl.as_ref());
+        assert_eq!(col_size.rows(0, 2), null_row + valid_row);
     }
 
     #[test]
