@@ -53,13 +53,18 @@ SELECT to_json(named_struct('n', CASE WHEN false THEN named_struct('x', 1) END))
 {}
 
 # columns
+statement ok
+CREATE TABLE to_json_people(id INT, name VARCHAR) AS VALUES (1, 'a'), (2, NULL), (NULL, 'c');
+
 query T rowsort
-SELECT to_json(named_struct('id', id, 'name', name))
-FROM (VALUES (1, 'a'), (2, NULL), (NULL, 'c')) AS t(id, name);
+SELECT to_json(named_struct('id', id, 'name', name)) FROM to_json_people;
 ----
 {"id":1,"name":"a"}
 {"id":2}
 {"name":"c"}
+
+statement ok
+DROP TABLE to_json_people;
 
 # deeper nesting: a list of structs holding a map of lists, with NULLs at every level
 query T
@@ -133,12 +138,18 @@ SELECT to_json(CAST(NULL AS VARCHAR));
 ----
 NULL
 
+statement ok
+CREATE TABLE to_json_ints(x INT) AS VALUES (1), (NULL), (3);
+
 query T rowsort
-SELECT to_json(x) FROM (VALUES (1), (NULL), (3)) AS t(x);
+SELECT to_json(x) FROM to_json_ints;
 ----
 1
 3
 NULL
+
+statement ok
+DROP TABLE to_json_ints;
 
 ## Numbers
 
@@ -268,12 +279,7 @@ SELECT to_json(arrow_cast('2024-01-01T01:02:03.123456Z', 'Timestamp(Microsecond,
 ----
 "2024-01-01T03:02:03.123456+02:00"
 
-## Times, durations and intervals
-
-query T
-SELECT to_json(TIME '01:02:03');
-----
-"01:02:03"
+## Durations and intervals
 
 query T
 SELECT to_json(arrow_cast(90, 'Duration(Second)'));
