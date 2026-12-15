@@ -29,6 +29,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         };
         let old_outer_from_schema = planner_context.outer_from_schema();
         for join in t.joins {
+            // Each left input already includes the earlier joins, with the
+            // nullability and visible columns of their outputs.
+            planner_context.set_outer_from_schema(old_outer_from_schema.clone());
             planner_context.extend_outer_from_schema(left.schema())?;
             left = self.parse_relation_join(left, join, planner_context)?;
         }
@@ -113,6 +116,21 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         constraint: JoinConstraint,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        let right_input = match &right {
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            _ => &right,
+        };
+        if matches!(right_input, LogicalPlan::Subquery(_))
+            && !self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation
+        {
+            return plan_err!(
+                "ASOF JOIN does not support a correlated LATERAL right operand"
+            );
+        }
         let join_schema = left.schema().join(right.schema())?;
         let match_condition =
             self.sql_to_expr(sql_match_condition, &join_schema, planner_context)?;
@@ -151,9 +169,26 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                LogicalPlanBuilder::from(left)
-                    .asof_join_using(right, keys, match_condition)?
-                    .build()
+                let conditions = planner_context.bind_using_keys(
+                    left.schema(),
+                    right.schema(),
+                    &keys,
+                    JoinType::Left,
+                )?;
+                let builder = LogicalPlanBuilder::from(left);
+                if let Some(conditions) = conditions {
+                    builder
+                        .asof_join_on(
+                            right,
+                            datafusion_expr::utils::conjunction(conditions),
+                            match_condition,
+                        )?
+                        .build()
+                } else {
+                    builder
+                        .asof_join_using(right, keys, match_condition)?
+                        .build()
+                }
             }
             JoinConstraint::None => LogicalPlanBuilder::from(left)
                 .asof_join_on(right, None, match_condition)?
@@ -168,6 +203,28 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         right: LogicalPlan,
     ) -> Result<LogicalPlan> {
         LogicalPlanBuilder::from(left).cross_join(right)?.build()
+    }
+
+    fn join_using(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        keys: Vec<Column>,
+        join_type: JoinType,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let conditions = planner_context.bind_using_keys(
+            left.schema(),
+            right.schema(),
+            &keys,
+            join_type,
+        )?;
+        let builder = LogicalPlanBuilder::from(left);
+        if let Some(conditions) = conditions {
+            builder.join_on(right, join_type, conditions)?.build()
+        } else {
+            builder.join_using(right, join_type, keys)?.build()
+        }
     }
 
     fn parse_join(
@@ -214,9 +271,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                LogicalPlanBuilder::from(left)
-                    .join_using(right, join_type, keys)?
-                    .build()
+                self.join_using(left, right, keys, join_type, planner_context)
             }
             JoinConstraint::Natural => {
                 let left_cols: HashSet<&String> =
@@ -232,9 +287,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if keys.is_empty() {
                     self.parse_cross_join(left, right)
                 } else {
-                    LogicalPlanBuilder::from(left)
-                        .join_using(right, join_type, keys)?
-                        .build()
+                    self.join_using(left, right, keys, join_type, planner_context)
                 }
             }
             JoinConstraint::None => LogicalPlanBuilder::from(left)

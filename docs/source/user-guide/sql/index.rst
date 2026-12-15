@@ -12,6 +12,7 @@ SQL Reference
    struct_coercion
    select
    subqueries
+   top-down-decorrelation
    ddl
    dml
    explain

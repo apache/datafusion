@@ -420,15 +420,218 @@ a `USING` clause, divides rows into equality groups before the ordered match.
 An unqualified `USING` key appears once in wildcard output, while both qualified
 input keys remain addressable.
 
-Without equality keys, all rows belong to one group. The initial execution
-strategy collects one ordered right partition and shares it across every left
-partition, so output partitioning follows the left input. The complete right
-input must fit in memory and may be scanned once per left partition; spilling
-and repartitioned ASOF execution are not yet supported.
+Without equality keys, all rows belong to one group. The first left partition
+to produce a row starts the right input. If the left input is empty, the join
+never starts the right input. Planning can still list files, read metadata
+and report errors before execution.
+
+The join collects one ordered right partition in memory. Each left partition
+can scan those shared batches independently, so output partitioning follows
+the left input. The complete right input must fit in memory. ASOF execution
+does not yet support spilling or repartitioning the join.
 
 A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys
 and ordered value, which tied row is selected is nondeterministic.
+For example, if two prices for the same symbol have the latest eligible
+timestamp, either price can appear in the result.
+
+### ASOF JOIN LATERAL
+
+With the experimental `datafusion.optimizer.enable_top_down_decorrelation`
+option enabled, a bounded lateral query can filter observations using the
+current left row. The filter applies **before** the nearest match is chosen.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT l.id, r.ts
+FROM (VALUES (1, 10, 2), (2, 10, 4), (3, 10, NULL)) AS l(id, ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM (VALUES (7, 1), (9, 3)) AS i(ts, v)
+  WHERE i.v < l.upper_v
+) AS r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The first request rejects the value `3` at time `9` and matches time `7`.
+Filtering the result of an ordinary ASOF join would lose that match.
+The second request accepts time `9`. The third has a `NULL` limit, so it
+keeps its left row with `NULL` in `r.ts`.
+
+For this query, `EXPLAIN` shows a `bound` on `AsOf Join` and `AsOfJoinExec`.
+The time comparison orders the search. The bound tests eligibility without
+copying observations for each distinct limit. An `ON` or `USING` clause
+still restricts the search to matching keys. Each left partition keeps
+a list of candidates that can grow to the size of the largest key group.
+
+The direct search supports several upper limits or several lower limits on
+the same reading. For example, suppose the request has an inclusive cap
+and an exclusive cutoff.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 3, 3), (2, 10, 3, 4), (3, 10, NULL, 4), (4, 10, 4, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v <= l.cap AND l.cutoff > i.v
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The first request needs `v < 3` because the limits tie and the cutoff
+excludes `3`. It gets time `7`. The second needs `v <= 3` and gets time
+`9`. The last two keep their left rows with no match. A `NULL` in **any**
+limit or in the reading prevents a match. For lower limits, the largest
+limit wins and a strict comparison still wins a tie.
+
+A request can also set both ends of an interval on the same reading.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, NULL, 5), (2, 11, 3, 5), (3, 12, 3, 5), (4, 13, 1, 3)
+) l(id, ts, lo, hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (8, 3), (9, 2)) i(ts, v)
+  WHERE l.lo <= i.v AND i.v < l.hi
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The first request has no match. The next two require `[3, 5)`, so the
+reading at time `8` wins. The last request changes the interval to
+`[1, 3)` and gets the reading at time `9`.
+
+Within each key group, a partition keeps one winner while the interval
+stays the same. Changing an endpoint or its strictness can admit a row
+the previous interval rejected. The partition can revisit all readings
+that satisfy the time condition, even after the right scan ends.
+
+The join still buffers the entire right input. Only the time cursor
+evaluates equality keys as it reaches each batch. When the estimated
+savings from avoiding repeated scans exceed the cost of sorting the
+eligible rows, the partition indexes those rows. Building the index
+takes temporary space to sort the positions of non-NULL readings. The
+index keeps one entry per distinct value until the key changes.
+
+A newly eligible reading can win immediately. When the interval changes,
+the join searches the index and scans the newer readings. It adds those
+readings to the index only when the estimated savings from repeated
+scans exceed the cost of inserting them.
+
+A rename can expose the same reading at two levels of a subquery.
+Here the inner query applies the cap and the outer query applies the
+cutoff. Both compare twice the original value.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 6, 6), (2, 10, 6, 7), (3, 10, 6, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT s.t AS ts, s.raw_v * 2 AS reading FROM (
+    SELECT i.v AS raw_v, i.ts AS t FROM (VALUES (7, 1), (9, 3), (10, -1)) i(ts, v)
+    WHERE i.v * 2 <= l.cap AND i.v * 2 > 0
+  ) s WHERE l.cutoff > s.raw_v * 2
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The local filter `i.v * 2 > 0` removes time `10` before matching.
+The planner follows `raw_v` back to `i.v`, so both limits use one
+computed reading. The requests match times `7`, `9` and `NULL`.
+Renaming a different column to `raw_v` would give the second comparison
+a different input, even if the types were identical.
+
+Every bound uses `<`, `<=`, `>` or `>=`. The reading and all its limits
+must have the same Arrow type, including its parameters. You can use
+the following types.
+
+- Signed and unsigned integers, `Date32` and `Date64`.
+- `Timestamp` and `Duration` in seconds, milliseconds, microseconds or
+  nanoseconds. Timestamps must also have identical time zone metadata.
+- `Time32` in seconds or milliseconds and `Time64` in microseconds or
+  nanoseconds.
+- `Decimal32`, `Decimal64` and `Decimal128` with matching precision and scale.
+  The search compares the stored coefficients without rounding.
+- `Utf8`, `LargeUtf8` and `Utf8View` in UTF-8 byte order.
+- `Binary`, `LargeBinary`, `BinaryView` and `FixedSizeBinary` in lexicographic
+  byte order. Fixed-size columns must have the same width.
+- `Boolean`, with `false` before `true`.
+
+For example, if the observations at times `7` and `9` have tags `'a'` and
+`'c'`, a request with `WHERE i.tag < l.tag` and limit `'b'` matches time `7`.
+Each candidate stores the batch and row where the tag appears. The memory
+pool accounts for the shared right buffers once and for each partition's
+candidate list separately.
+
+`MATCH_CONDITION (l.ts >= r.ts)` can order readings by
+timestamp while `WHERE i.price < l.budget` tests a decimal price. The
+timestamp comparison says nothing about the two price columns. If their
+scales differ, the direct search cannot use them as a bound.
+
+The same rule applies to encodings. A Parquet scan can produce `Utf8View`
+even if the original table used `Utf8`. Use `arrow_typeof` to check both
+columns. The direct search also excludes floating-point bounds, which
+need special handling for signed zero and NaN.
+
+Each side can compute its own comparison value. For example, suppose
+`i.v` is an `Int32` reading and `l.upper_v` is an `Int64` limit.
+
+```sql
+SELECT l.id, r.ts
+FROM requests l
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM readings i
+  WHERE i.verified
+    AND CAST(i.v AS BIGINT) < CASE WHEN l.active THEN l.upper_v END
+) r MATCH_CONDITION (l.ts >= r.ts);
+```
+
+The direct plan filters out unverified readings, widens the remaining
+values on the right and computes the limit on the left. If `l.active`
+is false or `NULL`, the limit is `NULL` and the request survives with
+no match. The predicate `CAST(i.v AS BIGINT) < l.upper_v AND l.active`
+has the same effect. Moving `l.active` to a filter on the join result
+would remove the request.
+
+A condition on the request alone, such as `WHERE l.hi - l.lo > 0`,
+can also prevent a match without a limit on a reading. A false or
+`NULL` condition leaves all right columns `NULL`. The planner can
+guard the left time with `CASE`, which may require sorting the left
+input again. When a captured equality supplies a key, the planner can
+test that key instead and preserve the input ordering.
+
+The planner can move an expression only when it gives repeatable results
+and cannot fail on any additional row. This includes integer widening
+that preserves the full input range, `CASE` with safe conditions and
+branches, and `+`, `-` and `*` on two `Int64` operands. Those integer
+operations wrap on overflow. An expression such as
+`CAST(i.text_value AS BIGINT)` can fail on a reading that no request
+would use. The direct search excludes such casts, division and
+`abs` on signed integers.
+
+You can replace either or both `VALUES` inputs above with in-memory tables
+or file tables. The direct search can read each table once, including
+through aliases, safe projections and safe filters. A scan may read
+multiple files and partitions. The physical plan for each ASOF input
+must report `Boundedness::Bounded`. This includes finite streams.
+
+The complete right input must fit in memory, including readings later
+than every request in a backward search. For a two-sided interval,
+the join can build an index over eligible readings that it would
+otherwise scan repeatedly. The index and temporary sort positions
+use additional memory. A small index can still accompany a large
+right input.
+
+Bounds on different readings or a right-side `LIMIT` can require the
+[correlated subquery](subqueries.md#correlated-subqueries) rewrite to
+evaluate the right input for distinct tuples of captured values. This
+rewrite can [share a single file scan](top-down-decorrelation.md#reading-a-file-once-for-several-outer-rows)
+across requests. The planner rejects a correlated filter containing a
+volatile expression such as `random()`.
 
 ### RIGHT OUTER JOIN
 
@@ -549,8 +752,8 @@ the left-hand side. Conceptually, the subquery on the right is evaluated once
 for each row of the left-hand table, which makes it possible to "parameterize" a
 subquery with values from preceding tables.
 
-The `LATERAL` keyword is required; DataFusion does not implicitly detect
-correlation in `FROM` clause subqueries.
+Use the `LATERAL` keyword when a `FROM` clause subquery refers to columns
+from the left side.
 
 The following examples use these tables:
 
@@ -664,6 +867,73 @@ ORDER BY dept;
 | Sales | NULL |
 +-------+------+
 ```
+
+#### Row-dependent table functions
+
+With top-down decorrelation enabled, the built-in `generate_series` and
+`range` table functions can take arguments from the current left row.
+`generate_series` includes its endpoint when the step reaches it, while
+`range` excludes it. Both accept ascending and descending integer or
+temporal series. They emit bounded batches as the caller reads them.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.value, s.ordinal
+FROM (VALUES (1, 0, 4, 2), (2, 4, 0, -2), (3, NULL, 4, 2))
+  AS o(id, start_value, stop_value, stride)
+LEFT JOIN LATERAL
+  generate_series(o.start_value, o.stop_value, o.stride)
+  WITH ORDINALITY AS s(value, ordinal) ON TRUE
+ORDER BY o.id, s.ordinal;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+`WITH ORDINALITY` numbers the generated rows from one for each input row,
+before applying the `ON` predicate. A `NULL` series argument produces no rows,
+so row `3` gets one padded row with `NULL` in both right columns.
+
+Relational `UNNEST` keeps duplicates and `NULL` elements. In the next query,
+row `1` contains a list with one `NULL` element. It gets ordinal `1`. The
+empty list and the `NULL` list produce no elements, so the left join supplies
+a row with a `NULL` ordinal for each. A cross join would omit both rows.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, u.value, u.ordinal
+FROM (VALUES (1, ARRAY[NULL::INT]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
+  AS o(id, items)
+LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY AS u(value, ordinal) ON TRUE
+ORDER BY o.id, u.ordinal;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+#### Plan transport
+
+Native Protobuf can serialize optimized logical and physical plans for
+row-dependent `generate_series`, `range`, and `UNNEST`. The optimized plan
+records which input row supplies the function arguments. The physical plan
+also records ordinality, the `ON` predicate, `LEFT` padding, and any output
+projection or limit on the expansion. A reader needs support for the
+table-function expansion node.
+
+The SQL unparser can reconstruct lateral `generate_series`, `range`, and
+`UNNEST` calls from the original and optimized plans. The default and PostgreSQL
+dialects support this syntax. To run the SQL in DataFusion, enable top-down
+decorrelation and register the same functions. Function arguments can reference
+the left input. The `ON` predicate can also reference generated values and
+ordinals, including when the final projection omits them.
+
+When a `CASE` arm counts rows from `generate_series(0, o.stop, o.stride)`,
+the unparser keeps the scalar subquery in that arm. A zero stride raises an
+error only when the row selects that arm.
+
+Native serialization rejects unresolved outer bindings in function arguments
+and optimized dependent scalars. Substrait cannot represent row-dependent
+expansion.
 
 #### Limitations
 
@@ -814,6 +1084,12 @@ FROM table2
 `INTERSECT` returns rows that appear in both inputs. `EXCEPT` returns rows from
 the left input that do not appear in the right input. Both support `ALL` and
 `DISTINCT`.
+
+For each row value, `INTERSECT ALL` returns the smaller of its two input
+counts. `EXCEPT ALL` subtracts its right input count from its left input count,
+with a minimum of zero. If a row appears twice on the left and once on the
+right, each of these operations returns it once. Matching rows can contain
+`NULL` in the same positions.
 
 ```sql
 SELECT a FROM table1

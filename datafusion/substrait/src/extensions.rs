@@ -8,6 +8,10 @@ use substrait::proto::extensions::simple_extension_declaration::{
     ExtensionFunction, ExtensionType, ExtensionTypeVariation, MappingType,
 };
 
+pub(crate) const FUNCTION_IMPLEMENTATION_OPTION: &str = "datafusion_implementation";
+pub(crate) const SET_KEY_IMPLEMENTATION: &str = "normalize_set_key";
+pub(crate) const REGISTRY_UDF_IMPLEMENTATION: &str = "registered_udf";
+
 /// Substrait uses [SimpleExtensions](https://substrait.io/extensions/#simple-extensions) to define
 /// behavior of plans in addition to what's supported directly by the protobuf definitions.
 /// That includes functions, but also provides support for custom types and variations for existing

@@ -774,9 +774,9 @@ impl PullUpCorrelatedExpr {
                 let new_plan = if alias.input.schema().fields().len()
                     != alias.schema.fields().len()
                 {
-                    LogicalPlanBuilder::from((*alias.input).clone())
-                        .alias(alias.alias.clone())?
-                        .build()?
+                    LogicalPlan::SubqueryAlias(
+                        alias.with_input(Arc::clone(&alias.input))?,
+                    )
                 } else {
                     plan.clone()
                 };

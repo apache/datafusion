@@ -2209,6 +2209,7 @@ dependencies = [
  "datafusion-expr-common",
  "datafusion-functions-aggregate-common",
  "datafusion-functions-window-common",
+ "datafusion-macros",
  "datafusion-physical-expr-common",
  "datafusion-proto-common",
  "datafusion-proto-models",
@@ -2397,12 +2398,15 @@ dependencies = [
  "async-trait",
  "datafusion-catalog",
  "datafusion-common",
+ "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
  "datafusion-proto-common",
  "datafusion-proto-models",
+ "futures",
  "parking_lot 0.13.0",
+ "tokio",
 ]
 
 [[package]]

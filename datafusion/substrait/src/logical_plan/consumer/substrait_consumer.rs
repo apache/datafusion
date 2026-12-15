@@ -13,6 +13,9 @@ use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
     field_from_substrait_type_without_names, from_lambda,
 };
+use crate::logical_plan::{
+    SCALAR_OCCURRENCE_TYPE, ScalarOccurrence, asof, expansion, input, materialized_cte,
+};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::catalog::TableProvider;
@@ -22,10 +25,11 @@ use datafusion::common::{
     DFSchema, ScalarValue, TableReference, not_impl_err, substrait_err,
 };
 use datafusion::execution::{FunctionRegistry, SessionState};
-use datafusion::logical_expr::expr::LambdaVariable;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use datafusion::logical_expr::expr::{LambdaVariable, SqlOuterReference};
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SubqueryAlias};
+use prost::Message;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use substrait::proto::expression as substrait_expression;
 use substrait::proto::expression::{
     Enum, FieldReference, IfThen, Literal, MultiOrList, Nested, ScalarFunction,
@@ -169,6 +173,14 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
     //   See: https://github.com/apache/datafusion/issues/13863
     fn get_extensions(&self) -> &Extensions;
     fn get_function_registry(&self) -> &impl FunctionRegistry;
+
+    /// Returns the context for the outermost relation of a plan.
+    ///
+    /// Override this to attach application-specific state shared by relation
+    /// and expression handlers.
+    fn root_context(&self) -> SubstraitConsumerContext {
+        SubstraitConsumerContext::default()
+    }
 
     // Relation Methods
     // There is one method per Substrait relation to allow for easy overriding of consumer behaviour.
@@ -546,6 +558,10 @@ impl<'a> DefaultSubstraitConsumer<'a> {
 
 #[async_trait]
 impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
+    fn root_context(&self) -> SubstraitConsumerContext {
+        SubstraitConsumerContext::for_session(self.state)
+    }
+
     async fn resolve_table_ref(
         &self,
         table_ref: &TableReference,
@@ -567,11 +583,14 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
     async fn consume_extension_leaf(
         &self,
         rel: &ExtensionLeafRel,
-        _context: &SubstraitConsumerContext,
+        context: &SubstraitConsumerContext,
     ) -> datafusion::common::Result<LogicalPlan> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionLeafRel");
         };
+        if ext_detail.type_url == materialized_cte::SCAN_TYPE {
+            return materialized_cte::consume_scan(&ext_detail.value, context);
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -587,6 +606,46 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionSingleRel");
         };
+        if ext_detail.type_url == expansion::TYPE_URL {
+            return expansion::consume(self, rel, &ext_detail.value, context).await;
+        }
+        if ext_detail.type_url == input::TYPE_URL {
+            let schema =
+                input::InputSchema::decode(ext_detail.value.clone()).map_err(|e| {
+                    datafusion::common::substrait_datafusion_err!(
+                        "Invalid qualified input: {e}"
+                    )
+                })?;
+            let Some(input) = &rel.input else {
+                return substrait_err!("Qualified input is missing its relation");
+            };
+            return Ok(Arc::unwrap_or_clone(
+                schema.bind(self, self.consume_rel(input, context).await?)?,
+            ));
+        }
+        if ext_detail.type_url == SCALAR_OCCURRENCE_TYPE {
+            let occurrence = match ScalarOccurrence::decode(ext_detail.value.clone()) {
+                Ok(occurrence) => occurrence,
+                Err(error) => {
+                    return substrait_err!("Invalid scalar occurrence: {error}");
+                }
+            };
+            let Some(id) = occurrence.id else {
+                return substrait_err!("Missing scalar occurrence ID");
+            };
+            if occurrence.alias.is_empty() {
+                return substrait_err!("Missing scalar occurrence alias");
+            }
+            let Some(input) = &rel.input else {
+                return substrait_err!("Missing scalar occurrence input");
+            };
+            let input = Arc::new(self.consume_rel(input, context).await?);
+            let alias = SubqueryAlias::try_new(input, occurrence.alias)?;
+            let mut identities = context.scalar_occurrences.lock().unwrap();
+            return Ok(LogicalPlan::SubqueryAlias(
+                alias.with_decoded_scalar_occurrence(id, &mut identities),
+            ));
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -609,6 +668,18 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionMultiRel");
         };
+        if ext_detail.type_url == materialized_cte::CTE_TYPE {
+            return materialized_cte::consume(
+                self,
+                &rel.inputs,
+                &ext_detail.value,
+                context,
+            )
+            .await;
+        }
+        if ext_detail.type_url == asof::TYPE_URL {
+            return asof::consume(self, &rel.inputs, &ext_detail.value, context).await;
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -631,12 +702,26 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct SubstraitConsumerContext {
     outer_schemas: Vec<Arc<DFSchema>>,
+    legacy_outer_scopes: bool,
+    outer_references: Arc<Mutex<Vec<SqlOuterReference>>>,
     lambda_parameters: VecDeque<Vec<FieldRef>>,
     next_lambda_parameter: usize,
     extensions: ContextExtensions,
+    scalar_occurrences: Arc<Mutex<HashMap<u64, u64>>>,
+    pub(crate) declared_ctes: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl SubstraitConsumerContext {
+    pub(crate) fn for_session(state: &SessionState) -> Self {
+        Self {
+            legacy_outer_scopes: !state
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation,
+            ..Self::default()
+        }
+    }
+
     /// Derives a child scope with an application-specific value, keyed by its type.
     ///
     /// Children inherit these values, including through lambda and subquery scopes.
@@ -659,6 +744,7 @@ impl SubstraitConsumerContext {
     pub fn with_outer_schema(&self, schema: Arc<DFSchema>) -> Self {
         let mut child = self.clone();
         child.outer_schemas.push(schema);
+        child.outer_references = Arc::default();
         child
     }
 
@@ -672,6 +758,44 @@ impl SubstraitConsumerContext {
             .len()
             .checked_sub(steps_out)
             .map(|index| Arc::clone(&self.outer_schemas[index]))
+    }
+
+    pub(crate) fn scoped_outer_reference(
+        &self,
+        column: &datafusion::common::Column,
+        source: &FieldRef,
+        field_idx: usize,
+        steps_out: usize,
+    ) -> datafusion::common::Result<FieldRef> {
+        let matches =
+            |schema: &Arc<DFSchema>| schema.maybe_index_of_column(column).is_some();
+        let mut scopes = self.outer_schemas.iter().rev();
+        if scopes.by_ref().take(steps_out - 1).any(matches) {
+            if self.legacy_outer_scopes {
+                return not_impl_err!(
+                    "Substrait outer reference '{column}' to a shadowed field requires scope-preserving decorrelation"
+                );
+            }
+        } else if !scopes.skip(1).any(matches) {
+            return Ok(Arc::clone(source));
+        }
+        // Two occurrences of a named table can expose the same Arrow field.
+        // Give this reference its own identity and retain the wire's scope ordinal.
+        let reference = Arc::new(source.as_ref().clone());
+        self.outer_references
+            .lock()
+            .unwrap()
+            .push(SqlOuterReference {
+                reference: Arc::clone(&reference),
+                source: Arc::clone(source),
+                slot: field_idx,
+                levels_out: steps_out,
+            });
+        Ok(reference)
+    }
+
+    pub(crate) fn take_outer_references(&self) -> Vec<SqlOuterReference> {
+        std::mem::take(&mut *self.outer_references.lock().unwrap())
     }
 
     /// Derives a child lambda scope and returns its assigned parameter names.

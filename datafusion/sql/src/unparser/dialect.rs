@@ -39,6 +39,33 @@ pub trait Dialect: Send + Sync {
     /// Return the character used to quote identifiers.
     fn identifier_quote_style(&self, _identifier: &str) -> Option<char>;
 
+    /// Does the target planner reserve this name for internal columns?
+    fn is_reserved_column_name(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Can `WITH ... AS MATERIALIZED` share one evaluation among all readers?
+    fn supports_materialized_cte(&self) -> bool {
+        false
+    }
+
+    /// Can a `WITH RECURSIVE` definition name the columns of its working table?
+    fn supports_recursive_cte(&self) -> bool {
+        false
+    }
+
+    /// Can lateral calls to `generate_series`, `range` and `UNNEST` use
+    /// positional column aliases and `WITH ORDINALITY`?
+    fn supports_lateral_table_functions(&self) -> bool {
+        false
+    }
+
+    /// Whether the target supports DataFusion's `arrow_cast` and `named_struct`
+    /// for literals whose Arrow type has no exact SQL spelling.
+    fn supports_datafusion_literals(&self) -> bool {
+        false
+    }
+
     /// Whether array literals should be rendered with the `ARRAY[...]` keyword.
     fn use_array_keyword_for_array_literals(&self) -> bool {
         false
@@ -400,6 +427,26 @@ pub enum ArrayTypeStyle {
 pub struct DefaultDialect {}
 
 impl Dialect for DefaultDialect {
+    fn supports_recursive_cte(&self) -> bool {
+        true
+    }
+
+    fn supports_lateral_table_functions(&self) -> bool {
+        true
+    }
+
+    fn is_reserved_column_name(&self, name: &str) -> bool {
+        crate::statement::reserved_column_name(name)
+    }
+
+    fn supports_materialized_cte(&self) -> bool {
+        true
+    }
+
+    fn supports_datafusion_literals(&self) -> bool {
+        true
+    }
+
     fn array_type_style(&self) -> ArrayTypeStyle {
         ArrayTypeStyle::SquareBracket
     }
@@ -421,6 +468,22 @@ impl Dialect for DefaultDialect {
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    fn supports_recursive_cte(&self) -> bool {
+        true
+    }
+
+    fn supports_lateral_table_functions(&self) -> bool {
+        true
+    }
+
+    fn is_reserved_column_name(&self, name: &str) -> bool {
+        crate::statement::reserved_column_name(name)
+    }
+
+    fn supports_materialized_cte(&self) -> bool {
+        true
+    }
+
     fn array_type_style(&self) -> ArrayTypeStyle {
         ArrayTypeStyle::SquareBracket
     }

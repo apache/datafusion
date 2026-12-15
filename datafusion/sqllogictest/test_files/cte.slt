@@ -1821,6 +1821,9 @@ statement ok
 create external table test stored as parquet location 'test_files/scratch/cte/test.parquet';
 
 # check that both the static and recursive terms are optimized
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain
 with recursive r as (
@@ -1864,6 +1867,57 @@ physical_plan
 10)--FilterExec: k@0 = 2, projection=[v2@1]
 11)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
 12)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/cte/test.parquet]]}, projection=[k, v2], output_ordering=[k@0 ASC NULLS LAST], file_type=parquet, predicate=k@0 = 2, pruning_predicate=k_null_count@2 != row_count@3 AND k_min@0 <= 2 AND 2 <= k_max@1, required_guarantees=[k in (2)]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+explain
+with recursive r as (
+    select k, v1 -- only needs to project k and v1 from table test
+    from test
+    union all
+    select k * 10, v1
+    from r
+    where k < ( -- only needs to project k and v2 from table test
+      select v2
+      from test
+      where k = 2
+    )
+)
+select *
+from r
+order by 1, 2;
+----
+logical_plan
+01)Sort: r.k ASC NULLS LAST, r.v1 ASC NULLS LAST
+02)--SubqueryAlias: r
+03)----RecursiveQuery: is_distinct=false
+04)------TableScan: test projection=[k, v1]
+05)------Projection: r.k * Int64(10), r.v1
+06)--------Filter: r.k < (<subquery>)
+07)----------Subquery:
+08)------------Projection: test.v2
+09)--------------Filter: test.k = Int64(2)
+10)----------------TableScan: test projection=[k, v2], partial_filters=[test.k = Int64(2)]
+11)----------TableScan: r projection=[k, v1]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--SortExec: expr=[k@0 ASC NULLS LAST, v1@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----RecursiveQueryExec: name=r, is_distinct=false
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/cte/test.parquet]]}, projection=[CAST(k@0 AS Int64;N) as k, CAST(v1@1 AS Int64;N) as v1], output_ordering=[k@0 ASC NULLS LAST], file_type=parquet
+05)------CoalescePartitionsExec
+06)--------ProjectionExec: expr=[k@0 * 10 as k, v1@1 as v1]
+07)----------FilterExec: __scalar_demand_0@2, projection=[k@0, v1@1]
+08)------------ScalarDemandExec: exprs=1
+09)--------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)----------------WorkTableExec: name=r
+11)--FilterExec: k@0 = 2, projection=[v2@1]
+12)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+13)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/cte/test.parquet]]}, projection=[k, v2], output_ordering=[k@0 ASC NULLS LAST], file_type=parquet, predicate=k@0 = 2, pruning_predicate=k_null_count@2 != row_count@3 AND k_min@0 <= 2 AND 2 <= k_max@1, required_guarantees=[k in (2)]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query II
 with recursive r as (

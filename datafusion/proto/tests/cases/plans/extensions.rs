@@ -791,3 +791,314 @@ fn the_codecs_own_error_survives_the_missing_registration_hint() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn roundtrip_table_function_expansion() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{
+        logical_plan_from_bytes, logical_plan_to_bytes, physical_plan_from_bytes,
+        physical_plan_to_bytes,
+    };
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let frame = ctx
+        .sql(
+            "SELECT o.id, u.value, u.ordinal
+             FROM (VALUES (1, ARRAY[5, NULL, 5]), (2, ARRAY[4])) o(id, items)
+             LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY u(value, ordinal)
+               ON u.ordinal > 1 ORDER BY o.id, u.ordinal",
+        )
+        .await?;
+    let receiver = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    let expected = [
+        "+----+-------+---------+",
+        "| id | value | ordinal |",
+        "+----+-------+---------+",
+        "| 1  |       | 2       |",
+        "| 1  | 5     | 3       |",
+        "| 2  |       |         |",
+        "+----+-------+---------+",
+    ];
+    let err = logical_plan_to_bytes(frame.logical_plan()).unwrap_err();
+    datafusion_common::assert_contains!(err.to_string(), "unresolved lexical binding");
+    let logical = frame.clone().into_optimized_plan()?;
+    let encoded = logical_plan_to_bytes(&logical)?;
+    let decoded = logical_plan_from_bytes(&encoded, &receiver.task_ctx())?;
+    assert_eq!(logical.schema(), decoded.schema());
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+
+    let physical = frame.create_physical_plan().await?;
+    let encoded = physical_plan_to_bytes(Arc::clone(&physical))?;
+    let decoded = physical_plan_from_bytes(&encoded, &receiver.task_ctx())?;
+    assert_eq!(physical.schema(), decoded.schema());
+    let rows = collect(decoded, receiver.task_ctx()).await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_asof_expansion_child() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion::sql::unparser::plan_to_sql;
+    use datafusion_proto::bytes::{
+        logical_plan_from_bytes, logical_plan_to_bytes, physical_plan_from_bytes,
+        physical_plan_to_bytes,
+    };
+
+    let sender = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let receiver = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    let frame = sender
+        .sql(
+            "SELECT a.n, b.v, b.pos
+         FROM (VALUES (1),(3)) a(n) ASOF JOIN (
+             SELECT o.n, s.v, s.pos FROM (VALUES (2),(3)) o(n)
+             CROSS JOIN LATERAL generate_series(1, o.n) WITH ORDINALITY s(v,pos)
+         ) b MATCH_CONDITION (a.n >= b.v) ON a.n = b.n ORDER BY a.n",
+        )
+        .await?;
+    let expected = [
+        "+---+---+-----+",
+        "| n | v | pos |",
+        "+---+---+-----+",
+        "| 1 |   |     |",
+        "| 3 | 3 | 3   |",
+        "+---+---+-----+",
+    ];
+    let logical = frame.clone().into_optimized_plan()?;
+    let decoded =
+        logical_plan_from_bytes(&logical_plan_to_bytes(&logical)?, &receiver.task_ctx())?;
+    assert_eq!(logical.schema(), decoded.schema());
+    let sql = plan_to_sql(&decoded)?.to_string();
+    let restored = sender.sql(&sql).await?;
+    assert_eq!(logical.schema().as_arrow(), restored.schema().as_arrow());
+    datafusion::assert_batches_eq!(expected, &restored.collect().await?);
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+
+    let physical = frame.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(Arc::clone(&physical))?;
+    let decoded = physical_plan_from_bytes(&bytes, &receiver.task_ctx())?;
+    assert_eq!(physical.schema(), decoded.schema());
+    datafusion::assert_batches_eq!(
+        expected,
+        &collect(decoded, receiver.task_ctx()).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_table_function_prefix_and_check_wire_fields() -> Result<()> {
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    // The first series is larger than memory; the next occurrence would
+    // raise a zero-step error if opened after the requested prefix.
+    let physical = ctx
+        .sql(
+            "SELECT g.v AS payload, g.n AS pos
+         FROM (VALUES (9223372036854775807::BIGINT, 1), (1, 0)) o(hi, step)
+         CROSS JOIN LATERAL generate_series(1, o.hi, o.step) WITH ORDINALITY AS g(v,n)
+         LIMIT 2",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let receiver = SessionContext::new();
+    let encoded = physical_plan_to_bytes(Arc::clone(&physical))?;
+    let decoded = physical_plan_from_bytes(&encoded, &receiver.task_ctx())?;
+    assert_eq!(physical.schema(), decoded.schema());
+    let rows = collect(decoded, receiver.task_ctx()).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+-----+",
+            "| payload | pos |",
+            "+---------+-----+",
+            "| 1       | 1   |",
+            "| 2       | 2   |",
+            "+---------+-----+"
+        ],
+        &rows
+    );
+
+    let mut nodes = vec![&physical];
+    let expansion = loop {
+        let node = nodes.pop().unwrap_or_else(|| {
+            panic!(
+                "missing expansion in {}",
+                displayable(physical.as_ref()).indent(true)
+            )
+        });
+        if node.name() == "TableFunctionExpansionExec" {
+            break node;
+        }
+        nodes.extend(node.children());
+    };
+    let encoded = physical_plan_to_bytes(Arc::clone(expansion))?;
+    let node = PhysicalPlanNode::decode(encoded)
+        .map_err(|err| DataFusionError::External(Box::new(err)))?;
+    let Some(PhysicalPlanType::TableFunctionExpansion(expansion)) =
+        node.physical_plan_type
+    else {
+        panic!("expected required expansion variant");
+    };
+    let mut missing = expansion.clone();
+    missing.options.as_mut().unwrap().ordinality = None;
+    let mut unknown = expansion.clone();
+    unknown.options.as_mut().unwrap().kind = i32::MAX;
+    let mut invalid = expansion;
+    invalid
+        .projection
+        .as_mut()
+        .expect("projected physical expansion")
+        .indices[0] = u64::MAX;
+
+    for (node, expected) in [
+        (missing, "required field 'ordinality'"),
+        (unknown, "Unknown TableFunctionExpansion kind"),
+        (invalid, "out of bounds"),
+    ] {
+        let bytes = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::TableFunctionExpansion(node)),
+        }
+        .encode_to_vec();
+        let err = physical_plan_from_bytes(&bytes, &receiver.task_ctx()).unwrap_err();
+        datafusion_common::assert_contains!(err.to_string(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_dependent_scalar_wire_reports_demand_and_preserves_error() -> Result<()>
+{
+    use datafusion_proto::bytes::{logical_plan_to_bytes, physical_plan_to_bytes};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    for requested in [false, true] {
+        let frame = ctx
+            .sql(&format!(
+                "SELECT CASE WHEN o.active THEN
+                (SELECT i.v FROM (VALUES (1, 2), (1, 3)) i(k, v) WHERE i.k = o.k)
+                ELSE 7 END AS v FROM (VALUES (1, {requested})) o(k, active)",
+            ))
+            .await?;
+        let raw = logical_plan_to_bytes(frame.logical_plan()).unwrap_err();
+        datafusion_common::assert_contains!(raw.to_string(), "outer_ref(o.k)");
+        let logical =
+            logical_plan_to_bytes(&frame.clone().into_optimized_plan()?).unwrap_err();
+        datafusion_common::assert_contains!(
+            logical.to_string(),
+            "dependent scalar demand"
+        );
+        let physical =
+            physical_plan_to_bytes(frame.clone().create_physical_plan().await?)
+                .unwrap_err();
+        datafusion_common::assert_contains!(
+            physical.to_string(),
+            "dependent scalar demand"
+        );
+        if requested {
+            let err = frame.collect().await.unwrap_err();
+            datafusion_common::assert_contains!(err.to_string(), "more than one row");
+        } else {
+            let rows = frame.collect().await?;
+            datafusion::assert_batches_eq!(
+                ["+---+", "| v |", "+---+", "| 7 |", "+---+"],
+                &rows
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prefix_subquery_reports_unsupported_physical_wire() -> Result<()> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::physical_plan::memory::MemoryStream;
+    use datafusion::physical_plan::streaming::PartitionStream;
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion_proto::bytes::physical_plan_to_bytes;
+
+    #[derive(Debug)]
+    struct PrefixInput(RecordBatch);
+
+    impl PartitionStream for PrefixInput {
+        fn schema(&self) -> &SchemaRef {
+            self.0.schema_ref()
+        }
+
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            Box::pin(
+                MemoryStream::try_new(vec![self.0.clone()], self.0.schema(), None)
+                    .unwrap(),
+            )
+        }
+    }
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let input =
+        RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(vec![1]))])?;
+    ctx.register_table(
+        "live_input",
+        Arc::new(
+            StreamingTable::try_new(input.schema(), vec![Arc::new(PrefixInput(input))])?
+                .with_infinite_table(true),
+        ),
+    )?;
+    let physical = ctx
+        .sql("SELECT 1 = ANY (SELECT a FROM live_input) AS matched")
+        .await?
+        .create_physical_plan()
+        .await?;
+    datafusion_common::assert_contains!(
+        displayable(physical.as_ref()).indent(false).to_string(),
+        "PrefixSubqueryExec"
+    );
+    let error = physical_plan_to_bytes(Arc::clone(&physical)).unwrap_err();
+    datafusion_common::assert_contains!(error.to_string(), "live prefix subquery demand");
+    let rows = collect(physical, ctx.task_ctx()).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+",
+            "| matched |",
+            "+---------+",
+            "| true    |",
+            "+---------+"
+        ],
+        &rows
+    );
+    Ok(())
+}

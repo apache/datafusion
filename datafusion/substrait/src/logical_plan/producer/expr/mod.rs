@@ -120,6 +120,14 @@ pub fn to_substrait_rex(
         Expr::Case(expr) => producer.handle_case(expr, schema),
         Expr::Cast(expr) => producer.handle_cast(expr, schema),
         Expr::TryCast(expr) => producer.handle_try_cast(expr, schema),
+        Expr::ScalarFunction(expr)
+            if expr
+                .func
+                .inner()
+                .is::<datafusion::logical_expr::dependent_scalar::DependentScalar>() =>
+        {
+            not_impl_err!("Substrait cannot encode dependent scalar demand")
+        }
         Expr::ScalarFunction(expr) => producer.handle_scalar_function(expr, schema),
         Expr::AggregateFunction(_) => {
             internal_err!(

@@ -21,6 +21,7 @@ use arrow::datatypes::Schema;
 use datafusion_common::display::GraphvizBuilder;
 use datafusion_common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_common::{Column, DataFusionError, internal_datafusion_err};
+use itertools::Itertools as _;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
@@ -56,6 +57,11 @@ impl<'n> TreeNodeVisitor<'n> for IndentVisitor<'_, '_> {
         &mut self,
         plan: &'n LogicalPlan,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
+        if !self.with_schema
+            && matches!(plan, LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence())
+        {
+            return Ok(TreeNodeRecursion::Continue);
+        }
         if self.indent > 0 {
             writeln!(self.f)?;
         }
@@ -71,9 +77,13 @@ impl<'n> TreeNodeVisitor<'n> for IndentVisitor<'_, '_> {
 
     fn f_up(
         &mut self,
-        _plan: &'n LogicalPlan,
+        plan: &'n LogicalPlan,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
-        self.indent -= 1;
+        if self.with_schema
+            || !matches!(plan, LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence())
+        {
+            self.indent -= 1;
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 }
@@ -560,17 +570,22 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bounds,
                 join_constraint,
                 ..
             }) => {
                 let join_expr: Vec<String> =
                     on.iter().map(|(l, r)| format!("{l} = {r}")).collect();
-                pg_fields!(
+                let mut fields = pg_fields!(
                     "Node Type": "AsOf Join",
                     "Join Constraint": format!("{join_constraint:?}"),
                     "Join Keys": join_expr.join(", "),
                     "Match Condition": match_condition.to_string()
-                )
+                );
+                if !bounds.is_empty() {
+                    fields.push("Bound", bounds.iter().join(", "));
+                }
+                fields
             }
             LogicalPlan::Repartition(Repartition {
                 partitioning_scheme,

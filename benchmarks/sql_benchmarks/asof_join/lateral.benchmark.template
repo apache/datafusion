@@ -1,0 +1,23 @@
+name Q${QUERY_NUMBER}
+group asof_join
+subgroup lateral
+
+load sql_benchmarks/asof_join/init/load_lateral.sql
+
+init
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+expect_plan AsOfJoinExec
+expect_plan bound=[
+
+run
+SELECT count(*) AS requests,
+       count(r.ts) AS matches,
+       sum(r.ts) AS sum_ts,
+       sum(r.v) AS sum_v
+FROM requests l
+ASOF JOIN LATERAL (
+    SELECT k, ts, v FROM observations i WHERE ${PREDICATE}
+) r MATCH_CONDITION (l.ts >= r.ts) ${KEY_EQUALITY};
+
+result sql_benchmarks/asof_join/results/q${QUERY_NUMBER}.csv

@@ -42,7 +42,8 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, Statistics, exec_err, internal_err, plan_err};
+use datafusion_common::utils::memory::RecordBatchMemoryTracker;
+use datafusion_common::{Result, Statistics, exec_err, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
@@ -80,6 +81,7 @@ struct BufferedPartition {
     max_spilled_batch_size: usize,
     /// Holds `batches`. Released when the buffer is dropped.
     reservation: MemoryReservation,
+    memory: RecordBatchMemoryTracker,
 }
 
 /// A plan to move the in-memory batches `split..` of a [`BufferedPartition`]
@@ -104,7 +106,7 @@ impl BufferedPartition {
     ///
     /// Returns `None` when no move releases more memory than it adds.
     fn plan_spill(
-        &self,
+        &mut self,
         bytes: usize,
         piece_size: usize,
         added_replay_memory: impl Fn(usize) -> usize,
@@ -113,9 +115,12 @@ impl BufferedPartition {
         let mut released = 0;
         let mut max_size = self.max_spilled_batch_size;
         let mut added = 0;
+        let mut inspected = self.batches.len();
         for (split, batch) in self.batches.iter().enumerate().rev() {
+            inspected = split;
             let size = batch.get_array_memory_size();
-            released += size;
+            // A slice releases a buffer only when the remaining batches no longer use it.
+            released += self.memory.uncount_batch_with_array_overhead(batch);
             // A batch of one row cannot be written in pieces.
             let spilled_size = match batch.num_rows() {
                 0 | 1 => size,
@@ -137,6 +142,9 @@ impl BufferedPartition {
                 break;
             }
         }
+        for batch in &self.batches[inspected..] {
+            self.memory.count_batch_with_array_overhead(batch);
+        }
         best
     }
 
@@ -147,9 +155,9 @@ impl BufferedPartition {
         let suffix = self.batches.split_off(plan.split);
         let mut file = spill_manager.create_in_progress_file("MaterializedCte")?;
         let mut released = 0;
-        for batch in &suffix {
+        for batch in suffix {
             let size = batch.get_array_memory_size();
-            released += size;
+            released += self.memory.uncount_batch_with_array_overhead(&batch);
             let rows = batch.num_rows();
             // Rows per piece, so that a piece is about `piece_size`.
             let piece_rows = rows.div_ceil(size.div_ceil(plan.piece_size).max(1)).max(1);
@@ -228,7 +236,7 @@ fn reserve_replay_memory(
         // `required` is not zero, so at least one partition has a spill file.
         let largest = sizes.iter().copied().max().unwrap_or(0).max(1);
         let plan = partitions
-            .iter()
+            .iter_mut()
             .enumerate()
             .filter_map(|(i, partition)| {
                 let piece_size = match sizes[i] {
@@ -435,14 +443,18 @@ async fn buffer_partition(
     let mut batches = vec![];
     let mut spill = None;
     let mut max_spilled_batch_size = 0;
+    let mut memory = RecordBatchMemoryTracker::new();
     while let Some(batch) = stream.next().await.transpose()? {
         buffered_rows.add(batch.num_rows());
         // Once a partition spills, every later batch goes to the same file,
         // so replay keeps the order of the partition.
-        if spill.is_none() && reservation.try_grow(batch.get_array_memory_size()).is_ok()
-        {
-            batches.push(batch);
-            continue;
+        if spill.is_none() {
+            let bytes = memory.count_batch_with_array_overhead(&batch);
+            if reservation.try_grow(bytes).is_ok() {
+                batches.push(batch);
+                continue;
+            }
+            memory.uncount_batch_with_array_overhead(&batch);
         }
         if spill.is_none() {
             spill = Some(spill_manager.create_in_progress_file("MaterializedCte")?);
@@ -461,6 +473,7 @@ async fn buffer_partition(
         spill_files: spill_file.into_iter().collect(),
         max_spilled_batch_size,
         reservation,
+        memory,
     })
 }
 
@@ -773,7 +786,7 @@ impl MaterializedCteExec {
         // bytes can cause this, and so can a decode context that is used for
         // two plans, so it is not an internal error.
         if buffer.body.lock().is_some() {
-            return plan_err!(
+            return datafusion_common::plan_err!(
                 "Two MaterializedCteExec nodes have the id {id} in one decode context. An encoded plan must have one MaterializedCteExec for each id, and each plan must be decoded with a new decode context"
             );
         }
@@ -1483,6 +1496,73 @@ mod tests {
             assert_eq!(values, (0..10_000).collect::<Vec<_>>());
         }
         assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_slices_keep_one_reservation_and_release_it_when_spilled() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |range| {
+            let values = Int32Array::from_iter_values(range);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+        };
+        let shared = batch(0..4096)?;
+        let mut batches = (0..16)
+            .map(|part| shared.slice(part * 256, 256))
+            .collect::<Vec<_>>();
+        batches.push(batch(4096..5120)?);
+
+        for (memory_limit, spill_expected) in [(24_000, false), (20_000, true)] {
+            let body = TestMemoryExec::try_new_exec(
+                std::slice::from_ref(&batches),
+                Arc::clone(&schema),
+                None,
+            )?;
+            let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+            let exec = MaterializedCteExec::new(
+                body,
+                Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                Arc::clone(&buffer),
+            );
+            let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+            let scans = [
+                scan.bind(Arc::clone(&buffer)),
+                scan.bind(Arc::clone(&buffer)),
+            ];
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_limit(memory_limit, 1.0)
+                .build_arc()?;
+            let context = Arc::new(TaskContext::default().with_runtime(runtime));
+            let mut once = buffer.materialize(Arc::clone(&context))?;
+            let output = std::future::poll_fn(|cx| once.get_shared(cx)).await?;
+            let partition = &output.partitions[0];
+            if spill_expected {
+                assert!(partition.spill_files.len() > 1);
+            } else {
+                assert!(partition.spill_files.is_empty());
+            }
+
+            for scan in &scans {
+                let batches = collect(scan.execute(0, Arc::clone(&context))?).await?;
+                let values: Vec<i32> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                assert_eq!(values, (0..5120).collect::<Vec<_>>());
+            }
+            drop((once, output, scans, exec, buffer));
+            assert_eq!(context.memory_pool().reserved(), 0);
+        }
         Ok(())
     }
 

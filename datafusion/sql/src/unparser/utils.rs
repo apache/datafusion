@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::{cmp::Ordering, collections::HashSet, str::FromStr, sync::Arc, vec};
+use std::{cmp::Ordering, str::FromStr, sync::Arc, vec};
 
 use super::{
     Unparser, dialect::CharacterLengthStyle, dialect::DateFieldExtractStyle,
@@ -116,13 +116,9 @@ pub(crate) fn find_window_nodes_within_select<'a>(
     mut prev_windows: Option<Vec<&'a Window>>,
     already_projected: bool,
 ) -> Option<Vec<&'a Window>> {
-    // Note that none of the nodes that have a corresponding node can have more
-    // than 1 input node. E.g. Projection / Filter always have 1 input node.
-    let input = plan.inputs();
-    let input = if input.len() > 1 {
+    let inputs = plan.inputs();
+    let [input] = inputs.as_slice() else {
         return prev_windows;
-    } else {
-        input.first()?
     };
 
     // Window nodes accumulate in a vec until encountering a TableScan or 2nd projection
@@ -597,26 +593,17 @@ pub(crate) fn sqlite_date_trunc_to_sql(
     Ok(None)
 }
 
-/// Returns true if any column used by a `Filter` depends on aliased expressions by its input. This
-/// should only happen when we have a Filter + Projection plan.
-pub(crate) fn filter_depends_on_input_alias(filter: &Filter) -> bool {
-    match filter.input.as_ref() {
-        LogicalPlan::Projection(projection) => {
-            let alias = projection
-                .expr
-                .iter()
-                .filter_map(|e| match e {
-                    Expr::Alias(a) => Some((&a.relation, &a.name)),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
-
-            filter
-                .predicate
-                .column_refs()
-                .iter()
-                .any(|c| alias.contains(&(&c.relation, &c.name)))
-        }
-        _ => false,
-    }
+/// A relation alias changes qualifiers but preserves field order. WHERE
+/// can read a column directly only if flattening the projection still
+/// exposes the same value under that name.
+pub(super) fn filter_uses_projection(filter: &Filter, input: &LogicalPlan) -> bool {
+    let LogicalPlan::Projection(projection) = input else {
+        return false;
+    };
+    filter.predicate.column_refs().into_iter().any(|column| {
+        let Some(index) = filter.input.schema().maybe_index_of_column(column) else {
+            return false;
+        };
+        !matches!(&projection.expr[index], Expr::Column(input) if input.name == column.name)
+    })
 }

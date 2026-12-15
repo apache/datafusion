@@ -17,8 +17,10 @@ use super::invariants::{
 };
 use super::{DdlStatement, information_schema};
 use crate::builder::{unique_field_aliases, unnest_with_options};
+use crate::dependent_scalar::ScalarCapture;
 use crate::expr::{
-    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Alias, Placeholder, Sort as SortExpr, SqlBindingAnnotations, WindowFunction,
+    WindowFunctionParams,
 };
 use crate::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
@@ -719,7 +721,11 @@ impl LogicalPlan {
                 expr,
                 input,
                 schema: _,
-            }) => Projection::try_new(expr, input).map(LogicalPlan::Projection),
+                sql_bindings,
+            }) => Projection::try_new(expr, input).map(|mut projection| {
+                projection.sql_bindings = sql_bindings;
+                LogicalPlan::Projection(projection)
+            }),
             LogicalPlan::Dml(_) => Ok(self),
             LogicalPlan::Copy(_) => Ok(self),
             LogicalPlan::Values(Values { schema, values }) => {
@@ -784,27 +790,37 @@ impl LogicalPlan {
                 right,
                 on,
                 match_condition,
+                bounds,
                 join_constraint,
                 schema: _,
-            }) => Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                left,
-                right,
-                on.into_iter()
-                    .map(|(left, right)| (left.unalias(), right.unalias()))
-                    .collect(),
-                AsOfMatch {
-                    left: match_condition.left.unalias(),
-                    op: match_condition.op,
-                    right: match_condition.right.unalias(),
-                },
-                join_constraint,
-            )?)),
+            }) => Ok(LogicalPlan::AsOfJoin(
+                AsOfJoin::try_new(
+                    left,
+                    right,
+                    on.into_iter()
+                        .map(|(left, right)| (left.unalias(), right.unalias()))
+                        .collect(),
+                    AsOfMatch {
+                        left: match_condition.left.unalias(),
+                        op: match_condition.op,
+                        right: match_condition.right.unalias(),
+                    },
+                    join_constraint,
+                )?
+                .with_bounds(
+                    bounds
+                        .iter()
+                        .cloned()
+                        .map(|b| {
+                            AsOfMatch::new(b.left.unalias(), b.op, b.right.unalias())
+                        })
+                        .collect(),
+                )?,
+            )),
             LogicalPlan::Subquery(_) => Ok(self),
-            LogicalPlan::SubqueryAlias(SubqueryAlias {
-                input,
-                alias,
-                schema: _,
-            }) => SubqueryAlias::try_new(input, alias).map(LogicalPlan::SubqueryAlias),
+            LogicalPlan::SubqueryAlias(alias) => alias
+                .with_input(Arc::clone(&alias.input))
+                .map(LogicalPlan::SubqueryAlias),
             LogicalPlan::Limit(_) => Ok(self),
             LogicalPlan::Ddl(_) => Ok(self),
             // A `Cte` takes the schema of its continuation, and does not store
@@ -913,9 +929,12 @@ impl LogicalPlan {
         match self {
             // Since expr may be different than the previous expr, schema of the projection
             // may change. We need to use try_new method instead of try_new_with_schema method.
-            LogicalPlan::Projection(Projection { .. }) => {
+            LogicalPlan::Projection(Projection { sql_bindings, .. }) => {
                 let input = self.only_input(inputs)?;
-                Projection::try_new(expr, Arc::new(input)).map(LogicalPlan::Projection)
+                Projection::try_new(expr, Arc::new(input)).map(|mut projection| {
+                    projection.sql_bindings.clone_from(sql_bindings);
+                    LogicalPlan::Projection(projection)
+                })
             }
             LogicalPlan::Dml(DmlStatement {
                 table_name,
@@ -1111,11 +1130,12 @@ impl LogicalPlan {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bounds,
                 join_constraint,
                 ..
             }) => {
                 let (left, right) = self.only_two_inputs(inputs)?;
-                let expected = on.len() * 2 + 2;
+                let expected = on.len() * 2 + 2 + 2 * bounds.len();
                 assert_eq_or_internal_err!(
                     expected,
                     expr.len(),
@@ -1131,21 +1151,23 @@ impl LogicalPlan {
                     let right = iter.next().expect("expression count checked").unalias();
                     new_on.push((left, right));
                 }
-                let match_left = iter.next().expect("expression count checked").unalias();
-                let match_right =
-                    iter.next().expect("expression count checked").unalias();
-
-                Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                    Arc::new(left),
-                    Arc::new(right),
-                    new_on,
-                    AsOfMatch {
-                        left: match_left,
-                        op: match_condition.op,
-                        right: match_right,
-                    },
-                    *join_constraint,
-                )?))
+                let mut comparison = |op| {
+                    AsOfMatch::new(
+                        iter.next().expect("expression count checked").unalias(),
+                        op,
+                        iter.next().expect("expression count checked").unalias(),
+                    )
+                };
+                Ok(LogicalPlan::AsOfJoin(
+                    AsOfJoin::try_new(
+                        Arc::new(left),
+                        Arc::new(right),
+                        new_on,
+                        comparison(match_condition.op),
+                        *join_constraint,
+                    )?
+                    .with_bounds(bounds.iter().map(|b| comparison(b.op)).collect())?,
+                ))
             }
             LogicalPlan::Subquery(Subquery {
                 outer_ref_columns,
@@ -1161,10 +1183,11 @@ impl LogicalPlan {
                     spans: spans.clone(),
                 }))
             }
-            LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
+            LogicalPlan::SubqueryAlias(alias) => {
                 self.assert_no_expressions(expr)?;
                 let input = self.only_input(inputs)?;
-                SubqueryAlias::try_new(Arc::new(input), alias.clone())
+                alias
+                    .with_input(Arc::new(input))
                     .map(LogicalPlan::SubqueryAlias)
             }
             LogicalPlan::Limit(Limit { skip, fetch, .. }) => {
@@ -1609,6 +1632,11 @@ impl LogicalPlan {
                 Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
             ) => input.max_rows(),
             LogicalPlan::Values(v) => Some(v.values.len()),
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<ScalarCapture>() =>
+            {
+                Some(1)
+            }
             LogicalPlan::Unnest(_) => None,
             LogicalPlan::Ddl(_)
             | LogicalPlan::Explain(_)
@@ -1685,6 +1713,11 @@ impl LogicalPlan {
                 Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
             ) => usize::from(input.min_rows() > 0),
             LogicalPlan::Values(values) => values.values.len(),
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<ScalarCapture>() =>
+            {
+                1
+            }
             LogicalPlan::TableScan(_)
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_)
@@ -2420,6 +2453,7 @@ impl LogicalPlan {
                     LogicalPlan::AsOfJoin(AsOfJoin {
                         on,
                         match_condition,
+                        bounds,
                         join_constraint,
                         ..
                     }) => {
@@ -2433,6 +2467,9 @@ impl LogicalPlan {
                         )?;
                         if !equality.is_empty() {
                             write!(f, ", on=[{equality}]")?;
+                        }
+                        if !bounds.is_empty() {
+                            write!(f, ", bound=[{}]", bounds.iter().format(", "))?;
                         }
                         Ok(())
                     }
@@ -2769,7 +2806,7 @@ impl PartialOrd for Values {
 
 /// Evaluates an arbitrary list of expressions (essentially a
 /// SELECT with an expression list) on its input.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
 pub struct Projection {
@@ -2779,6 +2816,36 @@ pub struct Projection {
     pub input: Arc<LogicalPlan>,
     /// The schema description of the output
     pub schema: DFSchemaRef,
+    pub(crate) sql_bindings: Option<Arc<SqlBindingAnnotations>>,
+}
+
+impl Debug for Projection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Projection")
+            .field("expr", &self.expr)
+            .field("input", &self.input)
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+// SQL binding observations are consumed before the ordinary optimizer rules.
+impl PartialEq for Projection {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr == other.expr
+            && self.input == other.input
+            && self.schema == other.schema
+    }
+}
+
+impl Eq for Projection {}
+
+impl Hash for Projection {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.expr.hash(state);
+        self.input.hash(state);
+        self.schema.hash(state);
+    }
 }
 
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
@@ -2794,6 +2861,29 @@ impl PartialOrd for Projection {
 }
 
 impl Projection {
+    /// Returns the original SQL binding observations if this projection carries them.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn sql_bindings(&self) -> Option<&Arc<SqlBindingAnnotations>> {
+        self.sql_bindings.as_ref()
+    }
+
+    /// Stores SQL binding observations without affecting the projection schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn set_sql_bindings(&mut self, bindings: SqlBindingAnnotations) {
+        debug_assert!(self.sql_bindings.is_none());
+        self.sql_bindings = (!bindings.is_empty()).then(|| Arc::new(bindings));
+    }
+
     /// Create a new Projection
     pub fn try_new(expr: Vec<Expr>, input: Arc<LogicalPlan>) -> Result<Self> {
         let projection_schema = projection_schema(&input, &expr)?;
@@ -2817,6 +2907,7 @@ impl Projection {
             expr,
             input,
             schema,
+            sql_bindings: None,
         })
     }
 
@@ -2827,6 +2918,7 @@ impl Projection {
             expr,
             input,
             schema,
+            sql_bindings: None,
         }
     }
 }
@@ -2875,6 +2967,7 @@ pub struct SubqueryAlias {
     pub alias: TableReference,
     /// The schema with qualified field names
     pub schema: DFSchemaRef,
+    pub(crate) scalar_occurrence: Option<u64>,
 }
 
 impl SubqueryAlias {
@@ -2930,13 +3023,78 @@ impl SubqueryAlias {
             input: plan,
             alias,
             schema,
+            scalar_occurrence: None,
         })
+    }
+
+    /// Rebuilds an alias, preserving its scalar occurrence if present.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_input(&self, input: Arc<LogicalPlan>) -> Result<Self> {
+        let mut alias = Self::try_new(input, self.alias.clone())?;
+        alias.scalar_occurrence = self.scalar_occurrence;
+        Ok(alias)
+    }
+
+    /// Whether this alias retains an observable scalar occurrence for which a
+    /// semantic wire representation is required.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn has_scalar_occurrence(&self) -> bool {
+        self.scalar_occurrence.is_some()
+    }
+
+    /// Returns the native wire identity, if this alias owns a scalar occurrence.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn scalar_occurrence(&self) -> Option<u64> {
+        self.scalar_occurrence
+    }
+
+    /// Remaps a wire identity into this process using the map for its decoded plan.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_decoded_scalar_occurrence(
+        mut self,
+        wire_id: u64,
+        remapped: &mut HashMap<u64, u64>,
+    ) -> Self {
+        self.scalar_occurrence = Some(
+            *remapped
+                .entry(wire_id)
+                .or_insert_with(next_scalar_occurrence),
+        );
+        self
     }
 }
 
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
 impl PartialOrd for SubqueryAlias {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let occurrence = self.scalar_occurrence.cmp(&other.scalar_occurrence);
+        if occurrence != Ordering::Equal {
+            return Some(occurrence);
+        }
         match self.input.partial_cmp(&other.input) {
             Some(Ordering::Equal) => self.alias.partial_cmp(&other.alias),
             cmp => cmp,
@@ -3337,6 +3495,7 @@ impl Debug for TableScan {
 impl PartialEq for TableScan {
     fn eq(&self, other: &Self) -> bool {
         self.table_name == other.table_name
+            && self.source.table_function_call() == other.source.table_function_call()
             && self.projection == other.projection
             && self.projected_schema == other.projected_schema
             && self.filters == other.filters
@@ -3355,6 +3514,7 @@ impl PartialOrd for TableScan {
         struct ComparableTableScan<'a> {
             /// The name of the table
             pub table_name: &'a TableReference,
+            call: Option<(&'a str, &'a [Expr])>,
             /// Optional column indices to use as a projection
             pub projection: &'a Option<Vec<usize>>,
             /// Optional expressions to be used as filters by the table provider
@@ -3366,6 +3526,7 @@ impl PartialOrd for TableScan {
         }
         let comparable_self = ComparableTableScan {
             table_name: &self.table_name,
+            call: self.source.table_function_call(),
             projection: &self.projection,
             filters: &self.filters,
             fetch: &self.fetch,
@@ -3373,6 +3534,7 @@ impl PartialOrd for TableScan {
         };
         let comparable_other = ComparableTableScan {
             table_name: &other.table_name,
+            call: other.source.table_function_call(),
             projection: &other.projection,
             filters: &other.filters,
             fetch: &other.fetch,
@@ -3388,6 +3550,7 @@ impl PartialOrd for TableScan {
 impl Hash for TableScan {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.table_name.hash(state);
+        self.source.table_function_call().hash(state);
         self.projection.hash(state);
         self.projected_schema.hash(state);
         self.filters.hash(state);
@@ -4776,6 +4939,79 @@ impl Display for AsOfMatch {
     }
 }
 
+/// Limits on the right value in `left.limit op right.value`.
+/// A single-column search identifies its right input by position.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsOfBoundShape {
+    /// No eligibility tests.
+    Ordinary,
+    /// Every comparison sets an upper limit.
+    Upper(usize),
+    /// Every comparison sets a lower limit.
+    Lower(usize),
+    /// The value must satisfy both lower and upper limits.
+    Interval(usize),
+    /// No single search can enforce the comparisons on different columns.
+    MultipleColumns,
+}
+
+impl AsOfBoundShape {
+    /// Validate resolved `(left column, operator, right column)` comparisons.
+    /// The original sequence retains each endpoint and its strictness.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn classify(
+        left: &Schema,
+        right: &Schema,
+        bounds: impl IntoIterator<Item = Result<(usize, Operator, usize)>>,
+    ) -> Result<Self> {
+        let mut column = None;
+        let mut multiple = false;
+        let mut lower = false;
+        let mut upper = false;
+        for bound in bounds {
+            let (limit, op, value) = bound?;
+            match op {
+                Operator::Gt | Operator::GtEq => upper = true,
+                Operator::Lt | Operator::LtEq => lower = true,
+                _ => return plan_err!("ASOF bound requires <, <=, >, or >=, found {op}"),
+            }
+            multiple |= *column.get_or_insert(value) != value;
+            let (Some(limit), Some(value)) =
+                (left.fields().get(limit), right.fields().get(value))
+            else {
+                return plan_err!("ASOF bound column outside its input");
+            };
+            let left = limit.data_type();
+            let right = value.data_type();
+            if !AsOfJoin::supports_bound(left, right) {
+                return plan_err!(
+                    "ASOF bound requires identical supported column types, found {left} and {right}"
+                );
+            }
+        }
+        Ok(match column {
+            None => Self::Ordinary,
+            Some(_) if multiple => Self::MultipleColumns,
+            Some(slot) if upper && lower => Self::Interval(slot),
+            Some(slot) if upper => Self::Upper(slot),
+            Some(slot) => Self::Lower(slot),
+        })
+    }
+}
+
 /// Match each left row with at most one ordered row from the right input.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AsOfJoin {
@@ -4787,6 +5023,9 @@ pub struct AsOfJoin {
     pub on: Vec<(Expr, Expr)>,
     /// Ordered match condition.
     pub match_condition: Box<AsOfMatch>,
+    /// Eligibility tests in expression traversal order. All must hold before
+    /// the join can select the nearest match. Ordinary joins have no bounds.
+    pub bounds: Arc<[AsOfMatch]>,
     /// Whether equality keys came from `ON` or `USING`.
     pub join_constraint: JoinConstraint,
     /// Output schema.
@@ -4871,9 +5110,124 @@ impl AsOfJoin {
             right,
             on,
             match_condition: Box::new(match_condition),
+            bounds: Arc::from([]),
             join_constraint,
             schema: Arc::new(schema),
         })
+    }
+
+    /// True when the candidate search can compare the two columns without conversion.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn supports_bound(left: &DataType, right: &DataType) -> bool {
+        use arrow::datatypes::{
+            Decimal32Type, Decimal64Type, Decimal128Type, TimeUnit,
+            validate_decimal_precision_and_scale,
+        };
+        if left != right {
+            return false;
+        }
+        match *left {
+            DataType::Boolean
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+            | DataType::Duration(_) => true,
+            DataType::FixedSizeBinary(width) => width >= 0,
+            DataType::Decimal32(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal32Type>(p, s).is_ok()
+            }
+            DataType::Decimal64(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal64Type>(p, s).is_ok()
+            }
+            DataType::Decimal128(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal128Type>(p, s).is_ok()
+            }
+            _ => left.is_integer(),
+        }
+    }
+
+    /// Restricts eligible rows without changing the order of the time search.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_bound(self, bound: Option<AsOfMatch>) -> Result<Self> {
+        self.with_bounds(bound.into_iter().collect())
+    }
+
+    /// Replaces all eligibility tests. Every limit must have the exact type
+    /// of the same right column. Execution may support fewer shapes.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_bounds(mut self, bounds: Arc<[AsOfMatch]>) -> Result<Self> {
+        self.bounds = bounds;
+        if self.bound_shape()? == AsOfBoundShape::MultipleColumns {
+            return plan_err!("ASOF bounds require one right column");
+        }
+        Ok(self)
+    }
+
+    /// Resolve the eligibility tests against both inputs. The optimizer can
+    /// inspect a proposed set of bounds before selecting a search.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn bound_shape(&self) -> Result<AsOfBoundShape> {
+        let left = self.left.schema();
+        let right = self.right.schema();
+        let resolve = |expr: &Expr, schema: &DFSchema| {
+            let Expr::Column(column) = expr else {
+                return plan_err!("ASOF bound operands must be columns");
+            };
+            let index = schema.index_of_column(column)?;
+            // Physical planning uses the first matching index. Type resolution
+            // can prefer an unqualified alias or reject an ambiguous name.
+            if column.relation.is_none() {
+                let (qualifier, _) =
+                    schema.qualified_field_with_unqualified_name(&column.name)?;
+                if schema.qualified_field(index).0 != qualifier {
+                    return plan_err!("ASOF bound has an ambiguous column {column}");
+                }
+            }
+            Ok(index)
+        };
+        AsOfBoundShape::classify(
+            left.as_arrow(),
+            right.as_arrow(),
+            self.bounds.iter().map(|bound| {
+                Ok((
+                    resolve(&bound.left, left)?,
+                    bound.op,
+                    resolve(&bound.right, right)?,
+                ))
+            }),
+        )
     }
 
     fn validate_side(expr: &Expr, schema: &DFSchema, name: &str) -> Result<()> {
@@ -4901,6 +5255,7 @@ impl PartialOrd for AsOfJoin {
             &self.right,
             &self.on,
             &self.match_condition,
+            &self.bounds,
             &self.join_constraint,
         )
             .partial_cmp(&(
@@ -4908,6 +5263,7 @@ impl PartialOrd for AsOfJoin {
                 &other.right,
                 &other.on,
                 &other.match_condition,
+                &other.bounds,
                 &other.join_constraint,
             ))
             .filter(|cmp| *cmp != Ordering::Equal || self == other)
@@ -5102,7 +5458,38 @@ impl NormalizeEq for Subquery {
     }
 }
 
+fn next_scalar_occurrence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Subquery {
+    /// Gives an effectful SQL scalar its own evaluation identity before expression
+    /// collectors compare otherwise identical plans. The ordinary relation alias
+    /// carries the identity through rewrites and transport.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_scalar_occurrence(mut self) -> Result<Self> {
+        if self.has_scalar_occurrence() {
+            return Ok(self);
+        }
+        let mut alias = SubqueryAlias::try_new(self.subquery, "__datafusion_scalar")?;
+        alias.scalar_occurrence = Some(next_scalar_occurrence());
+        self.subquery = Arc::new(LogicalPlan::SubqueryAlias(alias));
+        Ok(self)
+    }
+
+    pub(crate) fn has_scalar_occurrence(&self) -> bool {
+        matches!(self.subquery.as_ref(), LogicalPlan::SubqueryAlias(alias)
+            if alias.has_scalar_occurrence())
+    }
+
     pub fn try_from_expr(plan: &Expr) -> Result<&Subquery> {
         match plan {
             Expr::ScalarSubquery(it) => Ok(it),
@@ -7668,6 +8055,195 @@ mod tests {
             2
         );
         assert!(join.schema.field(2).is_nullable());
+        Ok(())
+    }
+
+    #[test]
+    fn asof_bound_preserves_type_metadata() -> Result<()> {
+        use DataType::{
+            Decimal32, Decimal64, Decimal128, Decimal256, Duration, Time32, Time64,
+            Timestamp,
+        };
+        use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+
+        let input = |name, ty| {
+            let schema = Schema::new(vec![
+                Field::new("ts", DataType::Int64, false),
+                Field::new("v", ty, true),
+            ]);
+            table_scan(Some(name), &schema, None)?.build().map(Arc::new)
+        };
+        let bound = |left, right| {
+            AsOfJoin::try_new(
+                input("l", left)?,
+                input("r", right)?,
+                vec![],
+                AsOfMatch::new(col("l.ts"), Operator::GtEq, col("r.ts")),
+                JoinConstraint::On,
+            )?
+            .with_bound(Some(AsOfMatch::new(
+                col("l.v"),
+                Operator::Lt,
+                col("r.v"),
+            )))
+        };
+        let utc = Timestamp(Nanosecond, Some("UTC".into()));
+        for ty in [
+            utc.clone(),
+            Time32(Second),
+            Time64(Microsecond),
+            Duration(Millisecond),
+            Decimal32(9, 2),
+            Decimal64(18, -1),
+            Decimal128(38, 12),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::FixedSizeBinary(2),
+            DataType::Boolean,
+        ] {
+            bound(ty.clone(), ty)?;
+        }
+        for (left, right) in [
+            (utc.clone(), Timestamp(Nanosecond, None)),
+            (utc, Timestamp(Microsecond, Some("UTC".into()))),
+            (Duration(Second), Duration(Millisecond)),
+            (Time32(Microsecond), Time32(Microsecond)),
+            (Time64(Second), Time64(Second)),
+            (Decimal32(9, 2), Decimal64(9, 2)),
+            (Decimal128(15, 2), Decimal128(16, 2)),
+            (Decimal128(15, 2), Decimal128(15, 3)),
+            (Decimal128(39, 2), Decimal128(39, 2)),
+            (Decimal256(38, 2), Decimal256(38, 2)),
+            (DataType::Utf8, DataType::Utf8View),
+            (DataType::Binary, DataType::Utf8),
+            (DataType::FixedSizeBinary(1), DataType::FixedSizeBinary(2)),
+            (DataType::FixedSizeBinary(-1), DataType::FixedSizeBinary(-1)),
+            (DataType::Float64, DataType::Float64),
+        ] {
+            assert!(
+                bound(left.clone(), right.clone()).is_err(),
+                "{left}, {right}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asof_bounds_resolve_each_reading_after_a_join() -> Result<()> {
+        let input = |name| {
+            table_scan(
+                Some(name),
+                &Schema::new(vec![
+                    Field::new("ts", DataType::Int64, false),
+                    Field::new("v", DataType::Int64, true),
+                ]),
+                None,
+            )
+        };
+        let left = input("l")?.build()?;
+        let right = input("a")?.cross_join(input("b")?.build()?)?.build()?;
+        let mut join = AsOfJoin::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            vec![],
+            AsOfMatch::new(col("l.ts"), Operator::GtEq, col("a.ts")),
+            JoinConstraint::On,
+        )?;
+        let bounds = |name| {
+            Arc::from([
+                AsOfMatch::new(col("l.ts"), Operator::Gt, col("a.v")),
+                AsOfMatch::new(col("l.v"), Operator::LtEq, col(name)),
+            ])
+        };
+        let interval = join.clone().with_bounds(bounds("a.v"))?;
+        assert_eq!(interval.bound_shape()?, AsOfBoundShape::Interval(1));
+        assert!(join.clone().with_bounds(bounds("b.v")).is_err());
+        assert!(join.clone().with_bounds(bounds("v")).is_err());
+
+        let schema = join.right.schema();
+        for pair in [(usize::MAX, Operator::Lt, 1), (1, Operator::Gt, usize::MAX)] {
+            assert!(
+                AsOfBoundShape::classify(
+                    join.left.schema().as_arrow(),
+                    schema.as_arrow(),
+                    [Ok(pair)]
+                )
+                .is_err()
+            );
+        }
+        // A replacement can leave one unqualified alias after a qualified
+        // field of the same name. Resolving a type and an index must agree.
+        let schema = schema.with_field_specific_qualified_schema(vec![
+            Some("a".into()),
+            Some("a".into()),
+            Some("b".into()),
+            None,
+        ])?;
+        join.right = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(schema),
+        }));
+        assert!(join.with_bounds(bounds("v")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn asof_rebuild_uses_rewritten_bound_columns() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("replacement", DataType::Int64, false),
+        ]);
+        let left = table_scan(Some("l"), &schema, None)?.build()?;
+        let right = table_scan(Some("r"), &schema, None)?.build()?;
+        let plan = LogicalPlan::AsOfJoin(
+            AsOfJoin::try_new(
+                Arc::new(left.clone()),
+                Arc::new(right.clone()),
+                vec![],
+                AsOfMatch::new(col("l.ts"), Operator::GtEq, col("r.ts")),
+                JoinConstraint::On,
+            )?
+            .with_bounds(Arc::from([
+                AsOfMatch::new(col("l.ts"), Operator::LtEq, col("r.v")),
+                AsOfMatch::new(col("l.v"), Operator::Gt, col("r.v")),
+            ]))?,
+        );
+        let mapped = plan
+            .clone()
+            .map_expressions(|expr| {
+                Ok(if expr == col("l.v") {
+                    Transformed::yes(col("l.replacement"))
+                } else {
+                    Transformed::no(expr)
+                })
+            })?
+            .data;
+        let mut exprs = mapped.expressions();
+        assert_eq!(exprs.len(), 6);
+        exprs[3] = col("r.replacement");
+        assert!(
+            plan.with_new_exprs(exprs.clone(), vec![left.clone(), right.clone()])
+                .is_err()
+        );
+        exprs[5] = col("r.replacement");
+        let rebuilt = plan
+            .with_new_exprs(exprs, vec![left, right])?
+            .recompute_schema()?;
+        let LogicalPlan::AsOfJoin(join) = rebuilt else {
+            unreachable!()
+        };
+        assert_eq!(
+            join.bounds.as_ref(),
+            [
+                AsOfMatch::new(col("l.ts"), Operator::LtEq, col("r.replacement")),
+                AsOfMatch::new(col("l.replacement"), Operator::Gt, col("r.replacement")),
+            ]
+        );
         Ok(())
     }
 

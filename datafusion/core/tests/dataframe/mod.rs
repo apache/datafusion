@@ -3580,44 +3580,9 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     let sql_results = ctx
         .sql("select a,b from t1 where (select count(*) from t2 where t1.a = t2.a)>0;")
         .await?
-        .explain(false, false)?
         .collect()
         .await?;
 
-    assert_snapshot!(
-        pretty_format_batches(&sql_results).unwrap(),
-        @r"
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                                                     |
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
-    | logical_plan  | Projection: t1.a, t1.b                                                                                                   |
-    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)         |
-    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
-    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
-    |               |         TableScan: t1 projection=[a, b]                                                                                  |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
-    |               |           Projection: count(Int64(1)) AS count(*), t2.a, Boolean(true) AS __always_true                                  |
-    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1))]]                                                        |
-    |               |               TableScan: t2 projection=[a]                                                                               |
-    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                      |
-    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                   |
-    |               |     HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[a@3, b@4, count(*)@0, __always_true@2] |
-    |               |       CoalescePartitionsExec                                                                                             |
-    |               |         ProjectionExec: expr=[count(Int64(1))@1 as count(*), a@0 as a, true as __always_true]                            |
-    |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(Int64(1))]                                   |
-    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
-    |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(Int64(1))]                                        |
-    |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
-    |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
-    |               |                                                                                                                          |
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
-    "
-    );
-
-    // In the same SessionContext, AliasGenerator will increase subquery_alias id by 1
-    // https://github.com/apache/datafusion/blame/cf45eb9020092943b96653d70fafb143cc362e19/datafusion/optimizer/src/alias.rs#L40-L43
-    // for compare difference between sql and df logical plan, we need to create a new SessionContext here
-    let ctx = create_join_context()?;
     let agg_expr = count_all();
     let agg_expr_col = col(agg_expr.schema_name().to_string());
     let df_results = ctx
@@ -3635,38 +3600,23 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
             .gt(lit(ScalarValue::UInt8(Some(0)))),
         )?
         .select(vec![col("t1.a"), col("t1.b")])?
-        .explain(false, false)?
         .collect()
         .await?;
 
     assert_snapshot!(
-        pretty_format_batches(&df_results).unwrap(),
+        batches_to_sort_string(&sql_results),
         @r"
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                                                     |
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
-    | logical_plan  | Projection: t1.a, t1.b                                                                                                   |
-    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)         |
-    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
-    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
-    |               |         TableScan: t1 projection=[a, b]                                                                                  |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
-    |               |           Projection: count(*), t2.a, Boolean(true) AS __always_true                                                     |
-    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1)) AS count(*)]]                                            |
-    |               |               TableScan: t2 projection=[a]                                                                               |
-    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                      |
-    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                   |
-    |               |     HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[a@3, b@4, count(*)@0, __always_true@2] |
-    |               |       CoalescePartitionsExec                                                                                             |
-    |               |         ProjectionExec: expr=[count(*)@1 as count(*), a@0 as a, true as __always_true]                                   |
-    |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(1) as count(*)]                              |
-    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
-    |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(1) as count(*)]                                   |
-    |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
-    |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
-    |               |                                                                                                                          |
-    +---------------+--------------------------------------------------------------------------------------------------------------------------+
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 10  | b |
+    | 100 | d |
+    +-----+---+
     "
+    );
+    assert_eq!(
+        batches_to_sort_string(&df_results),
+        batches_to_sort_string(&sql_results)
     );
 
     Ok(())

@@ -15,6 +15,7 @@ use datafusion_catalog::TableFunctionImpl;
 use datafusion_catalog::TableProvider;
 use datafusion_catalog::{Session, TableFunctionArgs};
 use datafusion_common::{Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion_expr::table_function_expansion::TableFunctionKind;
 use datafusion_expr::{Expr, TableType};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
@@ -371,6 +372,28 @@ impl GenerateSeriesTable {
         Self { schema, args }
     }
 
+    /// Create a native series from the values of a demanded input row.
+    pub(super) fn generator_for_expansion(
+        kind: TableFunctionKind,
+        args: Vec<ScalarValue>,
+        batch_size: usize,
+    ) -> Result<Arc<RwLock<dyn LazyBatchGenerator>>> {
+        let (name, include_end) = match kind {
+            TableFunctionKind::GenerateSeries => ("generate_series", true),
+            TableFunctionKind::Range => ("range", false),
+            TableFunctionKind::Unnest => {
+                return datafusion_common::internal_err!("UNNEST is not a series");
+            }
+        };
+        let args = args
+            .into_iter()
+            .map(|value| Expr::Literal(value, None))
+            .collect::<Vec<_>>();
+        GenerateSeriesFuncImpl { name, include_end }
+            .table(&args)?
+            .as_generator(batch_size)
+    }
+
     pub fn as_generator(
         &self,
         batch_size: usize,
@@ -713,6 +736,13 @@ impl TableProvider for GenerateSeriesTable {
         Arc::clone(&self.schema)
     }
 
+    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
+        // A nonzero integer step emits strictly monotone values and stops on overflow.
+        columns.contains(&0)
+            && matches!(self.args, GenSeriesArgs::Int64Args { step, .. } if step != 0)
+            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64)
+    }
+
     fn table_type(&self) -> TableType {
         TableType::Base
     }
@@ -745,7 +775,12 @@ struct GenerateSeriesFuncImpl {
 
 impl TableFunctionImpl for GenerateSeriesFuncImpl {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let exprs = args.exprs();
+        Ok(Arc::new(self.table(args.exprs())?))
+    }
+}
+
+impl GenerateSeriesFuncImpl {
+    fn table(&self, exprs: &[Expr]) -> Result<GenerateSeriesTable> {
         if exprs.is_empty() || exprs.len() > 3 {
             return plan_err!("{} function requires 1 to 3 arguments", self.name);
         }
@@ -772,14 +807,12 @@ impl TableFunctionImpl for GenerateSeriesFuncImpl {
             _ => plan_err!("Arguments must be literals"),
         }
     }
-}
 
-impl GenerateSeriesFuncImpl {
-    fn call_int64(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+    fn call_int64(&self, exprs: &[Expr]) -> Result<GenerateSeriesTable> {
         let mut normalize_args = Vec::with_capacity(exprs.len());
         for (expr_index, expr) in exprs.iter().enumerate() {
             match expr {
-                Expr::Literal(ScalarValue::Null, _) => {}
+                Expr::Literal(ScalarValue::Null | ScalarValue::Int64(None), _) => {}
                 Expr::Literal(ScalarValue::Int64(Some(n)), _) => normalize_args.push(*n),
                 other => {
                     return plan_err!(
@@ -799,10 +832,10 @@ impl GenerateSeriesFuncImpl {
 
         if normalize_args.len() != exprs.len() {
             // contain null
-            return Ok(Arc::new(GenerateSeriesTable {
+            return Ok(GenerateSeriesTable {
                 schema,
                 args: GenSeriesArgs::ContainsNull { name: self.name },
-            }));
+            });
         }
 
         let (start, end, step) = match &normalize_args[..] {
@@ -818,7 +851,7 @@ impl GenerateSeriesFuncImpl {
             return plan_err!("Step cannot be zero");
         }
 
-        Ok(Arc::new(GenerateSeriesTable {
+        Ok(GenerateSeriesTable {
             schema,
             args: GenSeriesArgs::Int64Args {
                 start,
@@ -827,10 +860,10 @@ impl GenerateSeriesFuncImpl {
                 include_end: self.include_end,
                 name: self.name,
             },
-        }))
+        })
     }
 
-    fn call_timestamp(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+    fn call_timestamp(&self, exprs: &[Expr]) -> Result<GenerateSeriesTable> {
         if exprs.len() != 3 {
             return plan_err!(
                 "{} function with timestamps requires exactly 3 arguments",
@@ -875,16 +908,16 @@ impl GenerateSeriesFuncImpl {
         // Check if any argument is null
         let (Some(start), Some(end), Some(step)) = (start_ts, end_ts, step_interval)
         else {
-            return Ok(Arc::new(GenerateSeriesTable {
+            return Ok(GenerateSeriesTable {
                 schema,
                 args: GenSeriesArgs::ContainsNull { name: self.name },
-            }));
+            });
         };
 
         // Validate step interval
         validate_interval_step(step)?;
 
-        Ok(Arc::new(GenerateSeriesTable {
+        Ok(GenerateSeriesTable {
             schema,
             args: GenSeriesArgs::TimestampArgs {
                 start,
@@ -894,10 +927,10 @@ impl GenerateSeriesFuncImpl {
                 include_end: self.include_end,
                 name: self.name,
             },
-        }))
+        })
     }
 
-    fn call_date(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+    fn call_date(&self, exprs: &[Expr]) -> Result<GenerateSeriesTable> {
         if exprs.len() != 3 {
             return plan_err!(
                 "{} function with dates requires exactly 3 arguments",
@@ -916,10 +949,10 @@ impl GenerateSeriesFuncImpl {
             Expr::Literal(ScalarValue::Date32(Some(date)), _) => *date,
             Expr::Literal(ScalarValue::Date32(None), _)
             | Expr::Literal(ScalarValue::Null, _) => {
-                return Ok(Arc::new(GenerateSeriesTable {
+                return Ok(GenerateSeriesTable {
                     schema,
                     args: GenSeriesArgs::ContainsNull { name: self.name },
-                }));
+                });
             }
             Expr::Literal(scalar, _) => {
                 return plan_err!(
@@ -942,10 +975,10 @@ impl GenerateSeriesFuncImpl {
             Expr::Literal(ScalarValue::Date32(Some(date)), _) => *date,
             Expr::Literal(ScalarValue::Date32(None), _)
             | Expr::Literal(ScalarValue::Null, _) => {
-                return Ok(Arc::new(GenerateSeriesTable {
+                return Ok(GenerateSeriesTable {
                     schema,
                     args: GenSeriesArgs::ContainsNull { name: self.name },
-                }));
+                });
             }
             Expr::Literal(scalar, _) => {
                 return plan_err!(
@@ -970,10 +1003,10 @@ impl GenerateSeriesFuncImpl {
             }
             Expr::Literal(ScalarValue::IntervalMonthDayNano(None), _)
             | Expr::Literal(ScalarValue::Null, _) => {
-                return Ok(Arc::new(GenerateSeriesTable {
+                return Ok(GenerateSeriesTable {
                     schema,
                     args: GenSeriesArgs::ContainsNull { name: self.name },
-                }));
+                });
             }
             Expr::Literal(scalar, _) => {
                 return plan_err!(
@@ -1013,7 +1046,7 @@ impl GenerateSeriesFuncImpl {
         // Validate step interval
         validate_interval_step(step_interval)?;
 
-        Ok(Arc::new(GenerateSeriesTable {
+        Ok(GenerateSeriesTable {
             schema,
             args: GenSeriesArgs::DateArgs {
                 start: start_ts,
@@ -1022,7 +1055,7 @@ impl GenerateSeriesFuncImpl {
                 include_end: self.include_end,
                 name: self.name,
             },
-        }))
+        })
     }
 }
 

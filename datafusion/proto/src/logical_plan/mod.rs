@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::protobuf::{
     ColumnUnnestListItem, ColumnUnnestListRecursion, CteWorkTableScanNode,
@@ -46,6 +46,8 @@ use datafusion_datasource_json::file_format::{
 #[cfg(feature = "parquet")]
 use datafusion_datasource_parquet::file_format::{ParquetFormat, ParquetFormatFactory};
 use datafusion_expr::dml::InsertOp;
+use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, MaterializedCte,
     MaterializedCtePlan, MaterializedCteScan, Operator, RangePartitioning,
@@ -61,13 +63,18 @@ use datafusion_expr::{
         TableScan, TableScanBuilder, Values, Window,
     },
 };
+use datafusion_functions_table::table_function_expansion::proto::{
+    decode_options, encode_options,
+};
 use datafusion_proto_common::protobuf_common;
 
 use self::to_proto::{serialize_expr, serialize_exprs};
 use crate::logical_plan::to_proto::serialize_range_split_point;
 use crate::logical_plan::to_proto::serialize_sorts;
 use datafusion_catalog::TableProvider;
-use datafusion_catalog::default_table_source::{provider_as_source, source_as_provider};
+use datafusion_catalog::default_table_source::{
+    provider_as_source, source_as_provider, table_function_provider_as_source,
+};
 use datafusion_catalog::view::ViewTable;
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
 use datafusion_datasource::ListingTableUrl;
@@ -81,6 +88,26 @@ pub mod from_proto;
 pub mod to_proto;
 
 pub use composed::ComposedLogicalExtensionCodec;
+
+// The wire IDs are local to each payload. Two independent decodes of the same
+// bytes must not cause an optimizer to share observable work across plans.
+#[derive(Debug, Default)]
+struct DecodedScalarOccurrences(Mutex<HashMap<u64, u64>>);
+
+fn scalar_occurrence_decode_context(ctx: &TaskContext) -> Option<Box<TaskContext>> {
+    let config = ctx.session_config();
+    if config.get_extension::<DecodedScalarOccurrences>().is_some() {
+        None
+    } else {
+        Some(Box::new(
+            ctx.clone().with_session_config(
+                config
+                    .clone()
+                    .with_extension(Arc::new(DecodedScalarOccurrences::default())),
+            ),
+        ))
+    }
+}
 
 pub trait AsLogicalPlan: Debug + Send + Sync + Clone {
     fn try_decode(buf: &[u8]) -> Result<Self>
@@ -533,6 +560,84 @@ fn functional_dependencies_from_proto(
         .map(FunctionalDependencies::new)
 }
 
+fn decode_subquery_alias(
+    plan: &protobuf::SubqueryAliasNode,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<SubqueryAlias> {
+    let input: LogicalPlan = into_logical_plan!(plan.input, ctx, extension_codec)?;
+    let alias = from_table_reference(plan.alias.as_ref(), "SubqueryAlias")?;
+    SubqueryAlias::try_new(Arc::new(input), alias)
+}
+
+fn parse_asof_comparison(
+    left: Option<&protobuf::LogicalExprNode>,
+    op: i32,
+    right: Option<&protobuf::LogicalExprNode>,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<AsOfMatch> {
+    use protobuf::AsOfMatchOperator;
+    let op = match AsOfMatchOperator::try_from(op) {
+        Ok(AsOfMatchOperator::Lt) => Operator::Lt,
+        Ok(AsOfMatchOperator::LtEq) => Operator::LtEq,
+        Ok(AsOfMatchOperator::Gt) => Operator::Gt,
+        Ok(AsOfMatchOperator::GtEq) => Operator::GtEq,
+        _ => {
+            return Err(proto_error(format!(
+                "Invalid ASOF comparison operator {op}"
+            )));
+        }
+    };
+    let (Some(left), Some(right)) = (left, right) else {
+        return Err(proto_error("ASOF comparison requires both operands"));
+    };
+    Ok(AsOfMatch::new(
+        from_proto::parse_expr(left, ctx, extension_codec)?,
+        op,
+        from_proto::parse_expr(right, ctx, extension_codec)?,
+    ))
+}
+
+fn parse_asof_join(
+    join: &protobuf::AsOfJoinNode,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<AsOfJoin> {
+    let left_keys = from_proto::parse_exprs(&join.left_join_key, ctx, extension_codec)?;
+    let right_keys = from_proto::parse_exprs(&join.right_join_key, ctx, extension_codec)?;
+    if left_keys.len() != right_keys.len() {
+        return Err(proto_error(format!(
+            "Received an AsOfJoinNode with left_join_key and right_join_key of different lengths: {} and {}",
+            left_keys.len(),
+            right_keys.len()
+        )));
+    }
+    let condition = parse_asof_comparison(
+        join.left_match_expr.as_deref(),
+        join.match_operator,
+        join.right_match_expr.as_deref(),
+        ctx,
+        extension_codec,
+    )?;
+    let constraint =
+        protobuf::JoinConstraint::try_from(join.join_constraint).map_err(|_| {
+            proto_error(format!(
+                "Unknown ASOF JoinConstraint {}",
+                join.join_constraint
+            ))
+        })?;
+    let left = into_logical_plan!(join.left, ctx, extension_codec)?;
+    let right = into_logical_plan!(join.right, ctx, extension_codec)?;
+    AsOfJoin::try_new(
+        Arc::new(left),
+        Arc::new(right),
+        left_keys.into_iter().zip(right_keys).collect(),
+        condition,
+        JoinConstraint::from(constraint),
+    )
+}
+
 impl AsLogicalPlan for LogicalPlanNode {
     fn try_decode(buf: &[u8]) -> Result<Self>
     where
@@ -557,11 +662,53 @@ impl AsLogicalPlan for LogicalPlanNode {
         ctx: &TaskContext,
         extension_codec: &dyn LogicalExtensionCodec,
     ) -> Result<LogicalPlan> {
+        let scoped = scalar_occurrence_decode_context(ctx);
+        let ctx = scoped.as_deref().unwrap_or(ctx);
         let plan = self.logical_plan_type.as_ref().ok_or_else(|| {
             proto_error(format!(
                 "logical_plan::from_proto() Unsupported logical plan '{self:?}'"
             ))
         })?;
+        let (plan, call) = if let LogicalPlanType::TableFunctionScan(call) = plan {
+            let scan = call
+                .scan
+                .as_ref()
+                .and_then(|node| node.logical_plan_type.as_ref());
+            let Some(
+                scan @ (LogicalPlanType::ListingScan(_)
+                | LogicalPlanType::CustomScan(_)
+                | LogicalPlanType::ViewScan(_)
+                | LogicalPlanType::EmptyTableScan(_)),
+            ) = scan
+            else {
+                return plan_err!(
+                    "Expected a provider scan for table function '{}'",
+                    call.name
+                );
+            };
+            (scan, Some(call))
+        } else {
+            (plan, None)
+        };
+        let finish_scan = |mut scan: TableScan| {
+            let Some(call) = call else {
+                return LogicalPlanBuilder::table_scan(scan)?.build();
+            };
+            let arguments = call.arguments.as_ref().ok_or_else(|| {
+                proto_error("Missing arguments for table function scan")
+            })?;
+            let args = from_proto::parse_exprs(
+                &arguments.logical_expr_nodes,
+                ctx,
+                extension_codec,
+            )?;
+            scan.source = table_function_provider_as_source(
+                source_as_provider(&scan.source)?,
+                call.name.clone(),
+                args,
+            );
+            Ok(LogicalPlan::TableScan(scan))
+        };
         match plan {
             LogicalPlanType::Values(values) => {
                 let n_cols = usize_from_wire(values.n_cols, "Values", "n_cols")?;
@@ -684,9 +831,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                             Arc::new(csv)
                         },
                         FileFormatType::Json(protobuf::NdJsonFormat {
-                            options
+                            options, infinite
                         }) => {
-                            let mut json = OtherNdJsonFormat::default();
+                            let mut json = OtherNdJsonFormat::default().with_infinite(*infinite);
                             if let Some(options) = options {
                                 json = json.with_options(options.try_into()?)
                             }
@@ -767,8 +914,9 @@ impl AsLogicalPlan for LogicalPlanNode {
                 .with_fetch(scan.fetch.map(|f| f as usize))
                 .with_skip(scan.skip.map(|o| o as usize))
                 .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
+            LogicalPlanType::TableFunctionScan(_) => unreachable!("unwrapped above"),
             LogicalPlanType::CustomScan(scan) => {
                 let schema: Schema = convert_required!(scan.schema)?;
                 let schema = Arc::new(schema);
@@ -802,7 +950,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_fetch(scan.fetch.map(|f| f as usize))
                         .with_skip(scan.skip.map(|o| o as usize))
                         .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Sort(sort) => {
                 let input: LogicalPlan =
@@ -1055,14 +1203,26 @@ impl AsLogicalPlan for LogicalPlanNode {
                     .explain_option_format(explain_option)?
                     .build()
             }
-            LogicalPlanType::SubqueryAlias(aliased_relation) => {
-                let input: LogicalPlan =
-                    into_logical_plan!(aliased_relation.input, ctx, extension_codec)?;
-                let alias = from_table_reference(
-                    aliased_relation.alias.as_ref(),
-                    "SubqueryAlias",
-                )?;
-                LogicalPlanBuilder::from(input).alias(alias)?.build()
+            LogicalPlanType::SubqueryAlias(alias) => {
+                decode_subquery_alias(alias, ctx, extension_codec)
+                    .map(LogicalPlan::SubqueryAlias)
+            }
+            LogicalPlanType::ScalarOccurrence(occurrence) => {
+                let protobuf::ScalarOccurrenceNode { alias, id } = occurrence.as_ref();
+                let alias = alias.as_deref().ok_or_else(|| {
+                    proto_error("ScalarOccurrence was missing its alias")
+                })?;
+                let id = id.parse::<u64>().map_err(|e| {
+                    proto_error(format!("Invalid ScalarOccurrence id: {e}"))
+                })?;
+                let alias = decode_subquery_alias(alias, ctx, extension_codec)?;
+                let remapped = ctx
+                    .session_config()
+                    .get_extension::<DecodedScalarOccurrences>()
+                    .expect("decode context has a scalar occurrence scope");
+                let alias = alias
+                    .with_decoded_scalar_occurrence(id, &mut remapped.0.lock().unwrap());
+                Ok(LogicalPlan::SubqueryAlias(alias))
             }
             LogicalPlanType::Limit(limit) => {
                 let input: LogicalPlan =
@@ -1148,68 +1308,52 @@ impl AsLogicalPlan for LogicalPlanNode {
                     )?),
                 ))
             }
-            LogicalPlanType::AsOfJoin(join) => {
-                let left_keys =
-                    from_proto::parse_exprs(&join.left_join_key, ctx, extension_codec)?;
-                let right_keys =
-                    from_proto::parse_exprs(&join.right_join_key, ctx, extension_codec)?;
-                if left_keys.len() != right_keys.len() {
-                    return Err(proto_error(format!(
-                        "Received an AsOfJoinNode with left_join_key and right_join_key of different lengths: {} and {}",
-                        left_keys.len(),
-                        right_keys.len()
-                    )));
+            LogicalPlanType::AsOfJoin(join) => Ok(LogicalPlan::AsOfJoin(
+                parse_asof_join(join, ctx, extension_codec)?,
+            )),
+            LogicalPlanType::AsOfJoinWithBound(node) => {
+                let join = node
+                    .join
+                    .as_deref()
+                    .ok_or_else(|| proto_error("ASOF join is missing"))?;
+                let bound = parse_asof_comparison(
+                    node.left_bound_expr.as_deref(),
+                    node.bound_operator,
+                    node.right_bound_expr.as_deref(),
+                    ctx,
+                    extension_codec,
+                )?;
+                Ok(LogicalPlan::AsOfJoin(
+                    parse_asof_join(join, ctx, extension_codec)?
+                        .with_bound(Some(bound))?,
+                ))
+            }
+            LogicalPlanType::AsOfJoinWithBounds(node) => {
+                let join = node
+                    .join
+                    .as_deref()
+                    .ok_or_else(|| proto_error("ASOF join is missing"))?;
+                if node.bounds.len() < 2 {
+                    return Err(proto_error(
+                        "AsOfJoinWithBoundsNode requires at least two bounds",
+                    ));
                 }
-                let left_match = from_proto::parse_expr(
-                    join.left_match_expr.as_ref().ok_or_else(|| {
-                        proto_error("AsOfJoinNode left_match_expr is missing")
-                    })?,
-                    ctx,
-                    extension_codec,
-                )?;
-                let right_match = from_proto::parse_expr(
-                    join.right_match_expr.as_ref().ok_or_else(|| {
-                        proto_error("AsOfJoinNode right_match_expr is missing")
-                    })?,
-                    ctx,
-                    extension_codec,
-                )?;
-                let match_operator = protobuf::AsOfMatchOperator::try_from(
-                    join.match_operator,
-                )
-                .map_err(|_| {
-                    proto_error(format!(
-                        "Unknown ASOF match operator {}",
-                        join.match_operator
-                    ))
-                })?;
-                let op = match match_operator {
-                    protobuf::AsOfMatchOperator::Lt => Operator::Lt,
-                    protobuf::AsOfMatchOperator::LtEq => Operator::LtEq,
-                    protobuf::AsOfMatchOperator::Gt => Operator::Gt,
-                    protobuf::AsOfMatchOperator::GtEq => Operator::GtEq,
-                    protobuf::AsOfMatchOperator::Unspecified => {
-                        return Err(proto_error("ASOF match operator must be specified"));
-                    }
-                };
-                let join_constraint = protobuf::JoinConstraint::try_from(
-                    join.join_constraint,
-                )
-                .map_err(|_| {
-                    proto_error(format!(
-                        "Unknown ASOF JoinConstraint {}",
-                        join.join_constraint
-                    ))
-                })?;
-                let left = into_logical_plan!(join.left, ctx, extension_codec)?;
-                let right = into_logical_plan!(join.right, ctx, extension_codec)?;
-                Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                    Arc::new(left),
-                    Arc::new(right),
-                    left_keys.into_iter().zip(right_keys).collect(),
-                    AsOfMatch::new(left_match, op, right_match),
-                    JoinConstraint::from(join_constraint),
-                )?))
+                let bounds = node
+                    .bounds
+                    .iter()
+                    .map(|b| {
+                        parse_asof_comparison(
+                            b.left.as_ref(),
+                            b.op,
+                            b.right.as_ref(),
+                            ctx,
+                            extension_codec,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(LogicalPlan::AsOfJoin(
+                    parse_asof_join(join, ctx, extension_codec)?.with_bounds(bounds)?,
+                ))
             }
             LogicalPlanType::Union(union) => {
                 assert_or_internal_err!(
@@ -1232,6 +1376,72 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let right = into_logical_plan!(crossjoin.right, ctx, extension_codec)?;
 
                 LogicalPlanBuilder::from(left).cross_join(right)?.build()
+            }
+            LogicalPlanType::SetOperation(node) => {
+                use protobuf::set_operation_node::Kind;
+                let kind = match Kind::try_from(node.kind) {
+                    Ok(Kind::IntersectAll) => SetOperationKind::IntersectAll,
+                    Ok(Kind::IntersectAllWithRequiredFields) => {
+                        SetOperationKind::IntersectAllWithRequiredFields
+                    }
+                    Ok(Kind::ExceptAll) => SetOperationKind::ExceptAll,
+                    _ => {
+                        return plan_err!("Invalid protobuf set operation {}", node.kind);
+                    }
+                };
+                let left = node
+                    .left
+                    .as_ref()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "SetOperationNode is missing its left input"
+                        )
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                let right = node
+                    .right
+                    .as_ref()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "SetOperationNode is missing its right input"
+                        )
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                SetOperation::plan(left, right, kind)
+            }
+            LogicalPlanType::TableFunctionExpansion(expansion) => {
+                let protobuf::TableFunctionExpansionNode {
+                    input,
+                    schema,
+                    options,
+                    arguments,
+                    filter,
+                } = expansion.as_ref();
+                let (kind, ordinality, preserve_empty) =
+                    decode_options(options.as_ref())?;
+                let input = input
+                    .as_deref()
+                    .ok_or_else(|| {
+                        proto_error("TableFunctionExpansion was missing its input")
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                let schema: DFSchema = convert_required!(schema)?;
+                let args = arguments
+                    .iter()
+                    .map(|expr| from_proto::parse_expr(expr, ctx, extension_codec))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let filter = filter
+                    .as_ref()
+                    .map(|expr| from_proto::parse_expr(expr, ctx, extension_codec))
+                    .transpose()?;
+                TableFunctionExpansion::try_from_encoded(
+                    kind,
+                    Arc::new(input),
+                    args,
+                    (ordinality, preserve_empty),
+                    filter,
+                    Arc::new(schema),
+                )
             }
             LogicalPlanType::Extension(LogicalExtensionNode { node, inputs }) => {
                 let input_plans: Vec<LogicalPlan> = inputs
@@ -1305,7 +1515,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 .with_fetch(scan.fetch.map(|f| f as usize))
                 .with_skip(scan.skip.map(|o| o as usize))
                 .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Prepare(prepare) => {
                 let input: LogicalPlan =
@@ -1506,7 +1716,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         .with_projection(projection)
                         .with_filters(filters)
                         .build()?;
-                LogicalPlanBuilder::table_scan(table_scan)?.build()
+                finish_scan(table_scan)
             }
             LogicalPlanType::Dml(dml_node) => {
                 let table_name =
@@ -1579,7 +1789,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 let filters: Vec<protobuf::LogicalExprNode> =
                     serialize_exprs(filters, extension_codec)?;
 
-                if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
+                let scan = if let Some(listing_table) = provider.downcast_ref::<ListingTable>() {
                     let format = listing_table.options().format.as_ref();
                     let file_format_type = {
                         let mut maybe_some_type = None;
@@ -1606,6 +1816,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                             maybe_some_type =
                                 Some(FileFormatType::Json(protobuf::NdJsonFormat {
                                     options: Some(options.try_into()?),
+                                    infinite: json.is_infinite(),
                                 }))
                         }
 
@@ -1673,7 +1884,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                         })
                         .collect::<Result<Vec<_>>>()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::ListingScan(
                             protobuf::ListingTableScanNode {
                                 file_format_type: Some(file_format_type),
@@ -1695,10 +1906,10 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 skip: skip.map(|o| o as u64),
                             },
                         )),
-                    })
+                    }
                 } else if let Some(view_table) = provider.downcast_ref::<ViewTable>() {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::ViewScan(Box::new(
                             protobuf::ViewTableScanNode {
                                 table_name: Some(protobuf::TableReference::from(
@@ -1720,26 +1931,29 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 skip: skip.map(|o| o as u64),
                             },
                         ))),
-                    })
+                    }
                 } else if let Some(cte_work_table) =
                     provider.downcast_ref::<CteWorkTable>()
                 {
+                    if source.table_function_call().is_some() {
+                        return plan_err!("A recursive work table cannot encode a table function scan");
+                    }
                     let name = cte_work_table.name().to_string();
                     let schema = cte_work_table.schema();
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::CteWorkTableScan(
                             CteWorkTableScanNode {
                                 name,
                                 schema: Some(schema),
                             },
                         )),
-                    })
+                    }
                 } else if provider.downcast_ref::<EmptyTable>().is_some() {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
 
-                    Ok(LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::EmptyTableScan(
                             protobuf::EmptyTableScanNode {
                                 table_name: Some(protobuf::TableReference::from(
@@ -1750,7 +1964,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                                 filters,
                             },
                         )),
-                    })
+                    }
                 } else {
                     let schema: protobuf::Schema = schema.as_ref().try_into()?;
                     let mut bytes = vec![];
@@ -1768,11 +1982,24 @@ impl AsLogicalPlan for LogicalPlanNode {
                         fetch: fetch.map(|f| f as u64),
                         skip: skip.map(|o| o as u64),
                     });
-                    let node = LogicalPlanNode {
+                    LogicalPlanNode {
                         logical_plan_type: Some(scan),
-                    };
-                    Ok(node)
-                }
+                    }
+                };
+                let Some((name, args)) = source.table_function_call() else {
+                    return Ok(scan);
+                };
+                Ok(LogicalPlanNode {
+                    logical_plan_type: Some(LogicalPlanType::TableFunctionScan(Box::new(
+                        protobuf::TableFunctionScanNode {
+                            scan: Some(Box::new(scan)),
+                            name: name.to_owned(),
+                            arguments: Some(protobuf::LogicalExprNodeCollection {
+                                logical_expr_nodes: serialize_exprs(args, extension_codec)?,
+                            }),
+                        },
+                    ))),
+                })
             }
             LogicalPlan::Projection(Projection { expr, input, .. }) => {
                 Ok(LogicalPlanNode {
@@ -1952,6 +2179,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 right,
                 on,
                 match_condition,
+                bounds,
                 join_constraint,
                 ..
             }) => {
@@ -1974,40 +2202,49 @@ impl AsLogicalPlan for LogicalPlanNode {
                     .collect::<Result<Vec<_>, ToProtoError>>()?
                     .into_iter()
                     .unzip();
-                let match_operator = match match_condition.op {
-                    Operator::Lt => protobuf::AsOfMatchOperator::Lt,
-                    Operator::LtEq => protobuf::AsOfMatchOperator::LtEq,
-                    Operator::Gt => protobuf::AsOfMatchOperator::Gt,
-                    Operator::GtEq => protobuf::AsOfMatchOperator::GtEq,
-                    op => {
-                        return Err(proto_error(format!(
-                            "Unsupported ASOF match operator {op}"
-                        )));
-                    }
+                let operator = |op| -> Result<i32> {
+                    use protobuf::AsOfMatchOperator;
+                    Ok(match op {
+                        Operator::Lt => AsOfMatchOperator::Lt,
+                        Operator::LtEq => AsOfMatchOperator::LtEq,
+                        Operator::Gt => AsOfMatchOperator::Gt,
+                        Operator::GtEq => AsOfMatchOperator::GtEq,
+                        _ => return Err(proto_error(format!("Unsupported ASOF comparison operator {op}"))),
+                    }.into())
                 };
-                Ok(LogicalPlanNode {
-                    logical_plan_type: Some(LogicalPlanType::AsOfJoin(Box::new(
-                        protobuf::AsOfJoinNode {
-                            left: Some(Box::new(left)),
-                            right: Some(Box::new(right)),
-                            left_join_key,
-                            right_join_key,
-                            left_match_expr: Some(Box::new(serialize_expr(
-                                &match_condition.left,
-                                extension_codec,
-                            )?)),
-                            right_match_expr: Some(Box::new(serialize_expr(
-                                &match_condition.right,
-                                extension_codec,
-                            )?)),
-                            match_operator: match_operator.into(),
-                            join_constraint: protobuf::JoinConstraint::from(
-                                *join_constraint,
-                            )
-                            .into(),
-                        },
-                    ))),
-                })
+                let operand = |expr: &Expr| -> Result<_> {
+                    Ok(Some(Box::new(serialize_expr(expr, extension_codec)?)))
+                };
+                let join = Box::new(protobuf::AsOfJoinNode {
+                    left: Some(Box::new(left)),
+                    right: Some(Box::new(right)),
+                    left_join_key,
+                    right_join_key,
+                    left_match_expr: operand(&match_condition.left)?,
+                    right_match_expr: operand(&match_condition.right)?,
+                    match_operator: operator(match_condition.op)?,
+                    join_constraint: protobuf::JoinConstraint::from(*join_constraint).into(),
+                });
+                let node = match bounds.as_ref() {
+                    [] => LogicalPlanType::AsOfJoin(join),
+                    [bound] => LogicalPlanType::AsOfJoinWithBound(Box::new(protobuf::AsOfJoinWithBoundNode {
+                        join: Some(join),
+                        left_bound_expr: operand(&bound.left)?,
+                        right_bound_expr: operand(&bound.right)?,
+                        bound_operator: operator(bound.op)?,
+                    })),
+                    bounds => LogicalPlanType::AsOfJoinWithBounds(Box::new(protobuf::AsOfJoinWithBoundsNode {
+                        join: Some(join),
+                        bounds: bounds.iter().map(|bound| {
+                            Ok(protobuf::AsOfBoundNode {
+                                left: Some(serialize_expr(&bound.left, extension_codec)?),
+                                right: Some(serialize_expr(&bound.right, extension_codec)?),
+                                op: operator(bound.op)?,
+                            })
+                        }).collect::<Result<_>>()?,
+                    })),
+                };
+                Ok(LogicalPlanNode { logical_plan_type: Some(node) })
             }
             LogicalPlan::Subquery(subquery) => {
                 // Serialize the inner subquery plan directly — the
@@ -2018,18 +2255,26 @@ impl AsLogicalPlan for LogicalPlanNode {
                     extension_codec,
                 )
             }
-            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
+            LogicalPlan::SubqueryAlias(alias_plan @ SubqueryAlias { input, alias, .. }) => {
                 let input: LogicalPlanNode = LogicalPlanNode::try_from_logical_plan(
                     input.as_ref(),
                     extension_codec,
                 )?;
+                let alias = Box::new(protobuf::SubqueryAliasNode {
+                    input: Some(Box::new(input)),
+                    alias: Some(protobuf::TableReference::from(alias.clone())),
+                });
+                // An older decoder must fail rather than discard the occurrence.
+                let node = if let Some(id) = alias_plan.scalar_occurrence() {
+                    LogicalPlanType::ScalarOccurrence(Box::new(protobuf::ScalarOccurrenceNode {
+                        alias: Some(alias),
+                        id: id.to_string(),
+                    }))
+                } else {
+                    LogicalPlanType::SubqueryAlias(alias)
+                };
                 Ok(LogicalPlanNode {
-                    logical_plan_type: Some(LogicalPlanType::SubqueryAlias(Box::new(
-                        protobuf::SubqueryAliasNode {
-                            input: Some(Box::new(input)),
-                            alias: Some(protobuf::TableReference::from((*alias).clone())),
-                        },
-                    ))),
+                    logical_plan_type: Some(node),
                 })
             }
             LogicalPlan::Limit(limit) => {
@@ -2320,6 +2565,56 @@ impl AsLogicalPlan for LogicalPlanNode {
                 })
             }
             LogicalPlan::Extension(extension) => {
+                if let Some(expansion) =
+                    extension.node.as_any().downcast_ref::<TableFunctionExpansion>()
+                {
+                    if expansion.args().iter().chain(expansion.filter()).any(Expr::contains_outer) {
+                        return not_impl_err!(
+                            "Native protobuf cannot encode an unresolved lexical binding in a raw table-function expansion"
+                        );
+                    }
+                    let input = Self::try_from_logical_plan(extension.node.inputs()[0], extension_codec)?;
+                    let arguments = expansion.args().iter()
+                        .map(|expr| serialize_expr(expr, extension_codec))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let filter = expansion.filter()
+                        .map(|expr| serialize_expr(expr, extension_codec)).transpose()?;
+                    return Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::TableFunctionExpansion(
+                            Box::new(protobuf::TableFunctionExpansionNode {
+                                input: Some(Box::new(input)),
+                                schema: Some(extension.node.schema().as_ref().try_into()?),
+                                options: Some(encode_options(
+                                    expansion.kind(), expansion.ordinality(), expansion.preserve_empty(),
+                                )),
+                                arguments,
+                                filter: filter.map(Box::new),
+                            }),
+                        )),
+                    });
+                }
+                if let Some(set) = extension.node.as_any().downcast_ref::<SetOperation>() {
+                    use protobuf::set_operation_node::Kind;
+                    let kind = match set.kind() {
+                        SetOperationKind::IntersectAll => Kind::IntersectAll,
+                        SetOperationKind::IntersectAllWithRequiredFields => {
+                            Kind::IntersectAllWithRequiredFields
+                        }
+                        SetOperationKind::ExceptAll => Kind::ExceptAll,
+                    };
+                    let (left, right) = set.sides();
+                    let left = Self::try_from_logical_plan(left, extension_codec)?;
+                    let right = Self::try_from_logical_plan(right, extension_codec)?;
+                    return Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::SetOperation(Box::new(
+                            protobuf::SetOperationNode {
+                                left: Some(Box::new(left)),
+                                right: Some(Box::new(right)),
+                                kind: kind as i32,
+                            },
+                        ))),
+                    });
+                }
                 let mut buf: Vec<u8> = vec![];
                 extension_codec.try_encode(extension, &mut buf)?;
 

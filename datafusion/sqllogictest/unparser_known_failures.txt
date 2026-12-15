@@ -49,7 +49,6 @@ array_sum.slt
 arrow_field.slt
 arrow_try_cast.slt
 arrow_typeof.slt
-asof_join.slt
 case.slt
 cast.slt
 cast_extension_type_metadata.slt

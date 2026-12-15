@@ -72,6 +72,7 @@ pub use optimizer::{
 
 pub(crate) mod join_key_set;
 mod plan_signature;
+mod top_down_decorrelation;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]

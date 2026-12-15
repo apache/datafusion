@@ -9,6 +9,7 @@ use crate::{Expr, LogicalPlan};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, Result};
 
+use std::sync::Arc;
 use std::{any::Any, borrow::Cow};
 
 /// Indicates how a filter expression is handled by
@@ -87,6 +88,19 @@ pub trait TableSource: Any + Sync + Send {
         None
     }
 
+    /// Whether a scan has at most one row per tuple of source column values,
+    /// with NULLs treated as equal by set operations.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn scan_has_unique_rows(&self, _columns: &[usize]) -> bool {
+        false
+    }
+
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         TableType::Base
@@ -110,10 +124,84 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
+    /// Whether the source declares a live stream before physical planning.
+    /// A false result leaves boundedness to the physical plan.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_unbounded_stream(&self) -> bool {
+        false
+    }
+
+    /// Whether executing this scan reads a bounded in-memory snapshot with no provider calls.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_bounded_memory_scan(&self) -> bool {
+        false
+    }
+
+    /// Current row count of a bounded in-memory source, when cheaply available.
+    /// This estimate can change before execution and must only affect cost.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn bounded_memory_scan_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// The owning recursive query's name for a working-table scan.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn cte_work_table_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Rebuild a working-table source with a widened iteration schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn with_cte_work_table_schema(
+        &self,
+        _schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
+        None
+    }
+
     /// Get the Logical plan of this table provider, if available.
     ///
     /// For example, a view may have a logical plan, but a CSV file does not.
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, LogicalPlan>> {
+        None
+    }
+
+    /// The resolved function call that created this source, when it came from
+    /// a table function rather than a named table.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn table_function_call(&self) -> Option<(&str, &[Expr])> {
         None
     }
 

@@ -195,6 +195,10 @@ impl ScalarUDFImpl for CoalesceFunc {
         Some((eager, lazy))
     }
 
+    fn evaluates_until_non_null(&self) -> bool {
+        true
+    }
+
     fn short_circuits(&self) -> bool {
         true
     }

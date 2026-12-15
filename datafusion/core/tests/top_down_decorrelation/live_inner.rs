@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::*;
+
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::catalog::streaming::StreamingTable;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::execution_plan::reset_plan_states;
+use datafusion::physical_plan::streaming::PartitionStream;
+use datafusion::physical_plan::{RecordBatchStream, displayable, execute_stream};
+use futures::{Stream, StreamExt};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+#[derive(Debug, Default)]
+struct ReadCounts {
+    starts: AtomicUsize,
+    reads: AtomicUsize,
+    drops: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct LiveInput {
+    schema: SchemaRef,
+    feed: Mutex<Option<UnboundedReceiver<Option<i64>>>>,
+    counts: Arc<ReadCounts>,
+}
+
+struct LiveStream {
+    schema: SchemaRef,
+    feed: UnboundedReceiver<Option<i64>>,
+    counts: Arc<ReadCounts>,
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.counts.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Stream for LiveStream {
+    type Item = DFResult<RecordBatch>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.feed.poll_recv(cx).map(|value| {
+            value.map(|value| {
+                self.counts.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(RecordBatch::try_new(
+                    Arc::clone(&self.schema),
+                    vec![Arc::new(Int64Array::from(vec![value]))],
+                )?)
+            })
+        })
+    }
+}
+
+impl RecordBatchStream for LiveStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+impl PartitionStream for LiveInput {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        self.counts.starts.fetch_add(1, Ordering::SeqCst);
+        Box::pin(LiveStream {
+            schema: Arc::clone(&self.schema),
+            feed: self.feed.lock().unwrap().take().expect("one demand"),
+            counts: Arc::clone(&self.counts),
+        })
+    }
+}
+
+type LiveFixture = (
+    SessionContext,
+    UnboundedSender<Option<i64>>,
+    Arc<ReadCounts>,
+);
+
+fn live_fixture(scalar_exec: bool) -> DFResult<LiveFixture> {
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    config
+        .options_mut()
+        .optimizer
+        .enable_physical_uncorrelated_scalar_subquery = scalar_exec;
+    let ctx = SessionContext::new_with_config(config);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let counts = Arc::new(ReadCounts::default());
+    let (send, receive) = mpsc::unbounded_channel();
+    let source = LiveInput {
+        schema: Arc::clone(&schema),
+        feed: Mutex::new(Some(receive)),
+        counts: Arc::clone(&counts),
+    };
+    ctx.register_table(
+        "live",
+        Arc::new(
+            StreamingTable::try_new(schema, vec![Arc::new(source)])?
+                .with_infinite_table(true),
+        ),
+    )?;
+    Ok((ctx, send, counts))
+}
+
+const DEADLINE: Duration = Duration::from_secs(3);
+const MUST_WAIT: Duration = Duration::from_millis(30);
+
+async fn assert_cancelled(counts: &ReadCounts) {
+    tokio::time::timeout(DEADLINE, async {
+        while counts.drops.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("input stream was not released");
+    assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unbounded_external_table_uses_the_live_exists_path() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql(
+        "CREATE UNBOUNDED EXTERNAL TABLE events(k BIGINT)
+             STORED AS CSV LOCATION 'tests/data/empty.csv'",
+    )
+    .await?;
+    let plan = ctx
+        .sql("SELECT 1 WHERE EXISTS (SELECT 1 FROM events WHERE k = 1)")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(text.contains("PrefixSubqueryExec"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn decisive_live_inner_cancels_the_stream_before_eof() -> DFResult<()> {
+    for (sql, expected) in [
+        (
+            "SELECT 1 WHERE EXISTS (SELECT k FROM live WHERE k = 1)",
+            "1",
+        ),
+        (
+            "SELECT 1 WHERE EXISTS (SELECT k FROM live WHERE k = 1 LIMIT 1)",
+            "1",
+        ),
+        ("SELECT 1 = ANY (SELECT k FROM live) AS mark", "true"),
+        ("SELECT 1 <> ALL (SELECT k FROM live) AS mark", "false"),
+    ] {
+        let (ctx, feed, counts) = live_fixture(true)?;
+        feed.send(Some(1)).unwrap();
+        let frame = ctx.sql(sql).await?;
+        let task = Arc::new(frame.task_ctx());
+        let plan = frame.create_physical_plan().await?;
+        let explanation = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(explanation.contains("PrefixSubqueryExec"), "{explanation}");
+        let mut stream = execute_stream(Arc::clone(&plan), task)?;
+        let row = tokio::time::timeout(DEADLINE, stream.next())
+            .await
+            .expect(sql)
+            .unwrap()?;
+        assert_eq!(
+            ScalarValue::try_from_array(row.column(0), 0)?.to_string(),
+            expected,
+            "{sql}"
+        );
+        drop(stream);
+        assert_eq!(counts.reads.load(Ordering::SeqCst), 1);
+        assert_cancelled(&counts).await;
+        drop(plan);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_waits_for_decision_or_eof_and_cancels_when_abandoned() -> DFResult<()> {
+    for (decisive, expected) in
+        [(Some(1), Some("true")), (None, Some("NULL")), (None, None)]
+    {
+        let (ctx, feed, counts) = live_fixture(true)?;
+        feed.send(None).unwrap();
+        let frame = ctx
+            .sql("SELECT 1 = ANY (SELECT k FROM live) AS mark")
+            .await?;
+        let task = Arc::new(frame.task_ctx());
+        let plan = frame.create_physical_plan().await?;
+        let mut stream = execute_stream(Arc::clone(&plan), task)?;
+        assert!(
+            tokio::time::timeout(MUST_WAIT, stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(counts.reads.load(Ordering::SeqCst), 1);
+        if let Some(expected) = expected {
+            if let Some(decisive) = decisive {
+                feed.send(Some(decisive)).unwrap();
+            } else {
+                drop(feed);
+            }
+            let row = tokio::time::timeout(DEADLINE, stream.next())
+                .await
+                .unwrap()
+                .unwrap()?;
+            assert_eq!(
+                ScalarValue::try_from_array(row.column(0), 0)?.to_string(),
+                expected
+            );
+        }
+        drop(stream);
+        assert_cancelled(&counts).await;
+        drop(plan);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_live_scalar_does_not_open_when_skipped_and_errors_on_second_row()
+-> DFResult<()> {
+    for scalar_exec in [true, false] {
+        for (active, expected_reads) in [(false, 0), (true, 2)] {
+            let (ctx, feed, counts) = live_fixture(scalar_exec)?;
+            feed.send(Some(1)).unwrap();
+            feed.send(Some(2)).unwrap();
+            let sql = format!(
+                "SELECT CASE WHEN active THEN (SELECT k FROM live) ELSE 7 END AS v\n\
+                 FROM (VALUES ({active})) o(active)"
+            );
+            let frame = ctx.sql(&sql).await?;
+            let task = Arc::new(frame.task_ctx());
+            let plan = frame.create_physical_plan().await?;
+            let mut stream = execute_stream(Arc::clone(&plan), task)?;
+            let result = tokio::time::timeout(DEADLINE, stream.next())
+                .await
+                .expect(&sql)
+                .unwrap();
+            if active {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Scalar subquery returned more than one row")
+                );
+            } else {
+                assert_eq!(
+                    ScalarValue::try_from_array(result?.column(0), 0)?,
+                    ScalarValue::Int64(Some(7))
+                );
+            }
+            drop(stream);
+            assert_eq!(counts.reads.load(Ordering::SeqCst), expected_reads);
+            assert_eq!(counts.starts.load(Ordering::SeqCst), usize::from(active));
+            assert_eq!(counts.drops.load(Ordering::SeqCst), usize::from(active));
+            let _ = reset_plan_states(plan)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_live_exists_skips_the_input_or_returns_before_eof() -> DFResult<()> {
+    for predicate in ["k = 1", "k = o.k"] {
+        for active in [false, true] {
+            let (ctx, feed, counts) = live_fixture(true)?;
+            feed.send(Some(1)).unwrap();
+            let sql = format!(
+                "SELECT CASE WHEN o.active THEN EXISTS (SELECT 1 FROM live WHERE {predicate})
+                      ELSE false END AS found
+                 FROM (VALUES ({active}, 1)) o(active, k)"
+            );
+            let frame = ctx.sql(&sql).await?;
+            let task = Arc::new(frame.task_ctx());
+            let plan = frame.create_physical_plan().await?;
+            let mut stream = execute_stream(plan, task)?;
+            let row = tokio::time::timeout(DEADLINE, stream.next())
+                .await
+                .expect(&sql)
+                .unwrap()?;
+            assert_eq!(
+                ScalarValue::try_from_array(row.column(0), 0)?,
+                ScalarValue::Boolean(Some(active))
+            );
+            drop(stream);
+            if active {
+                assert_cancelled(&counts).await;
+            }
+            assert_eq!(counts.starts.load(Ordering::SeqCst), usize::from(active));
+            assert_eq!(counts.reads.load(Ordering::SeqCst), usize::from(active));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_empty_outer_never_opens_an_independent_live_scalar() -> DFResult<()> {
+    use datafusion::datasource::MemTable;
+
+    let (ctx, _feed, counts) = live_fixture(true)?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "ignored",
+        DataType::Int64,
+        false,
+    )]));
+    ctx.register_table(
+        "no_rows",
+        Arc::new(MemTable::try_new(schema, vec![vec![]])?),
+    )?;
+    let frame = ctx
+        .sql("SELECT (SELECT k FROM live) AS value FROM no_rows")
+        .await?;
+    let task = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(text.contains("ScalarDemandExec"), "{text}");
+    let mut stream = execute_stream(plan, task)?;
+    assert!(
+        tokio::time::timeout(DEADLINE, stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn skipped_correlated_scalar_keeps_an_unbounded_input_unopened() -> DFResult<()> {
+    let (ctx, _feed, counts) = live_fixture(true)?;
+    let frame = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN (SELECT k FROM live WHERE k = o.k)
+         ELSE 7 END AS v FROM (VALUES (false, 1), (false, 2)) o(active, k)",
+        )
+        .await?;
+    let task = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await?;
+    let explanation = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(explanation.contains("ScalarDemandExec"), "{explanation}");
+    assert!(!explanation.contains("ScalarLookupExec"), "{explanation}");
+    let mut stream = execute_stream(plan, task)?;
+    let row = tokio::time::timeout(DEADLINE, stream.next())
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert_eq!(row.num_rows(), 2);
+    assert_eq!(
+        ScalarValue::try_from_array(row.column(0), 0)?,
+        ScalarValue::Int64(Some(7))
+    );
+    assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_rejects_unbounded_inputs_before_execution() -> DFResult<()> {
+    let (ctx, _feed, counts) = live_fixture(true)?;
+    for (operand, reason) in [
+        ("live r", "AsOfJoinExec requires bounded inputs"),
+        (
+            "LATERAL (SELECT k FROM live WHERE k < l.k) r",
+            "requires a bounded, decorrelatable plan",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT r.k FROM (VALUES (10)) l(k)
+            ASOF JOIN {operand} MATCH_CONDITION (l.k >= r.k)"
+        );
+        let err = ctx
+            .sql(&sql)
+            .await?
+            .create_physical_plan()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}

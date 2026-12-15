@@ -3,9 +3,13 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use datafusion::common::{DFSchema, Spans, substrait_datafusion_err, substrait_err};
-use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Subquery};
+use datafusion::common::{
+    Column, DFSchema, Spans, substrait_datafusion_err, substrait_err,
+};
+use datafusion::logical_expr::expr::{
+    Exists, InSubquery, SetComparison, SetQuantifier, SqlBindingAnnotations,
+};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Projection, Subquery};
 use std::sync::Arc;
 use substrait::proto::Rel;
 use substrait::proto::expression as substrait_expression;
@@ -19,14 +23,64 @@ use substrait::proto::expression::subquery::set_predicate::PredicateOp;
 /// Substrait represents correlated references using `OuterReference`
 /// field references with a `steps_out` depth. To resolve these,
 /// the context carries the enclosing query schemas.
-async fn consume_subquery_rel(
+pub(crate) async fn consume_subquery_rel(
     consumer: &impl SubstraitConsumer,
     rel: &Rel,
     outer_schema: &DFSchema,
     context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<LogicalPlan> {
     let child_context = context.with_outer_schema(Arc::new(outer_schema.clone()));
-    consumer.consume_rel(rel, &child_context).await
+    let plan = consumer.consume_rel(rel, &child_context).await?;
+    let references = child_context.take_outer_references();
+    if references.is_empty() {
+        return Ok(plan);
+    }
+    let bindings = SqlBindingAnnotations {
+        references,
+        ..Default::default()
+    };
+    match plan {
+        LogicalPlan::SubqueryAlias(mut alias) if alias.has_scalar_occurrence() => {
+            alias.input = Arc::new(annotate_subquery(
+                Arc::unwrap_or_clone(alias.input),
+                bindings,
+            )?);
+            Ok(LogicalPlan::SubqueryAlias(alias))
+        }
+        _ => annotate_subquery(plan, bindings),
+    }
+}
+
+fn annotate_subquery(
+    plan: LogicalPlan,
+    mut bindings: SqlBindingAnnotations,
+) -> datafusion::common::Result<LogicalPlan> {
+    let mut projection = match plan {
+        LogicalPlan::Projection(projection) => {
+            if let Some(existing) = projection.sql_bindings() {
+                let mut existing = existing.as_ref().clone();
+                existing.references.append(&mut bindings.references);
+                bindings = existing;
+                Projection::try_new_with_schema(
+                    projection.expr,
+                    projection.input,
+                    projection.schema,
+                )?
+            } else {
+                projection
+            }
+        }
+        plan => {
+            let columns = plan
+                .schema()
+                .iter()
+                .map(|field| Expr::Column(Column::from(field)))
+                .collect();
+            Projection::try_new(columns, Arc::new(plan))?
+        }
+    };
+    projection.set_sql_bindings(bindings);
+    Ok(LogicalPlan::Projection(projection))
 }
 
 pub async fn from_subquery(

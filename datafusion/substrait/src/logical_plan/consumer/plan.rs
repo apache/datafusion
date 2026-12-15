@@ -33,23 +33,55 @@ pub async fn from_substrait_plan_with_consumer(
     consumer: &impl SubstraitConsumer,
     plan: &Plan,
 ) -> datafusion::common::Result<LogicalPlan> {
+    consume_plan(consumer, plan, &consumer.root_context()).await
+}
+
+async fn consume_plan(
+    consumer: &impl SubstraitConsumer,
+    plan: &Plan,
+    context: &SubstraitConsumerContext,
+) -> datafusion::common::Result<LogicalPlan> {
+    if let Some(enhancement) = plan
+        .advanced_extensions
+        .as_ref()
+        .and_then(|extension| extension.enhancement.as_ref())
+    {
+        return not_impl_err!(
+            "Unsupported required Substrait plan enhancement: {}",
+            enhancement.type_url
+        );
+    }
     match plan.relations.len() {
         1 => {
+            let hints = plan.advanced_extensions.as_ref();
             match plan.relations[0].rel_type.as_ref() {
                 Some(rt) => match rt {
-                    plan_rel::RelType::Rel(rel) => Ok(consumer
-                        .consume_rel(rel, &SubstraitConsumerContext::default())
-                        .await?),
+                    plan_rel::RelType::Rel(rel) => {
+                        Ok(consumer.consume_rel(rel, context).await?)
+                    }
                     plan_rel::RelType::Root(root) => {
                         let plan = consumer
                             .consume_rel(
-                                root.input.as_ref().unwrap(),
-                                &SubstraitConsumerContext::default(),
+                                root.input.as_ref().ok_or_else(|| {
+                                    datafusion::common::substrait_datafusion_err!(
+                                        "Substrait root relation is missing its input"
+                                    )
+                                })?,
+                                context,
                             )
                             .await?;
                         if root.names.is_empty() {
                             // Backwards compatibility for plans missing names
                             return Ok(plan);
+                        }
+                        if let Some(fields) =
+                            crate::logical_plan::input::InputSchema::from_root_hint(
+                                hints,
+                                &root.names,
+                            )
+                            && let Ok(qualified) = fields.bind(consumer, plan.clone())
+                        {
+                            return Ok(Arc::unwrap_or_clone(qualified));
                         }
                         let renamed_schema =
                             make_renamed_schema(plan.schema(), &root.names)?;

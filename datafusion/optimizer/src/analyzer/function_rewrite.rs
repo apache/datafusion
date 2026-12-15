@@ -5,14 +5,13 @@
 //! [`ApplyFunctionRewrites`] to replace `Expr`s with function calls (e.g `||` to array_concat`)
 
 use super::AnalyzerRule;
+use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{DFSchema, Result};
 
-use crate::utils::{NamePreserver, merge_into_schema};
+use crate::utils::{NamePreserver, expression_input_schema, map_expressions_with_scope};
 use datafusion_expr::LogicalPlan;
 use datafusion_expr::expr_rewriter::FunctionRewrite;
-use datafusion_expr::utils::merge_schema;
 use std::sync::Arc;
 
 /// Analyzer rule that invokes [`FunctionRewrite`]s on expressions
@@ -33,37 +32,18 @@ impl ApplyFunctionRewrites {
         plan: LogicalPlan,
         options: &ConfigOptions,
     ) -> Result<Transformed<LogicalPlan>> {
-        // get schema representing all available input fields. This is used for data type
-        // resolution only, so order does not matter here
-        let mut schema = merge_schema(&plan.inputs());
-
-        if let LogicalPlan::TableScan(ts) = &plan {
-            let source_schema = DFSchema::try_from_qualified_schema(
-                ts.table_name.clone(),
-                &ts.source.schema(),
-            )?;
-            schema.merge(&source_schema);
-        }
-
-        // MERGE expressions reference the target table, which is not one of
-        // `plan.inputs()`. Use the operation's visible qualifier when adding
-        // its target schema.
-        if let Some(merge_schema) = merge_into_schema(&plan)? {
-            schema = merge_schema;
-        }
-
+        let schema = expression_input_schema(&plan)?;
         let name_preserver = NamePreserver::new(&plan);
 
-        plan.map_expressions(|expr| {
+        map_expressions_with_scope(plan, &schema, Arc::clone, |expr, schema| {
             let original_name = name_preserver.save(&expr);
 
             // recursively transform the expression, applying the rewrites at each step
             let transformed_expr = expr.transform_up(|expr| {
                 let mut result = Transformed::no(expr);
                 for rewriter in self.function_rewrites.iter() {
-                    result = result.transform_data(|expr| {
-                        rewriter.rewrite(expr, &schema, options)
-                    })?;
+                    result = result
+                        .transform_data(|expr| rewriter.rewrite(expr, schema, options))?;
                 }
                 Ok(result)
             })?;
@@ -81,5 +61,95 @@ impl AnalyzerRule for ApplyFunctionRewrites {
     fn analyze(&self, plan: LogicalPlan, options: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| self.rewrite_plan(plan, options))
             .map(|res| res.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{DFSchema, TableReference};
+    use datafusion_expr::logical_plan::{InvariantLevel, table_scan};
+    use datafusion_expr::table_function_expansion::{
+        TableFunctionExpansion, TableFunctionKind,
+    };
+    use datafusion_expr::{Expr, col};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct ReadColumns(Mutex<Vec<(String, Vec<bool>)>>);
+
+    impl FunctionRewrite for ReadColumns {
+        fn name(&self) -> &str {
+            "read_columns"
+        }
+
+        fn rewrite(
+            &self,
+            expr: Expr,
+            schema: &DFSchema,
+            _: &ConfigOptions,
+        ) -> Result<Transformed<Expr>> {
+            if let Expr::Column(column) = &expr {
+                schema.index_of_column(column)?;
+                let nullable = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.is_nullable())
+                    .collect();
+                self.0.lock().unwrap().push((column.to_string(), nullable));
+            }
+            Ok(Transformed::no(expr))
+        }
+    }
+
+    #[test]
+    fn expansion_scopes_survive_rebuild() -> Result<()> {
+        let source = Schema::new(vec![Field::new("n", DataType::Int64, true)]);
+        let input = table_scan(Some("o"), &source, None)?.build()?;
+        let fields = [("o", "n"), ("g", "v"), ("g", "pos")]
+            .into_iter()
+            .map(|(q, name)| {
+                (
+                    Some(TableReference::bare(q)),
+                    Arc::new(Field::new(name, DataType::Int64, true)),
+                )
+            })
+            .collect();
+        let schema = Arc::new(DFSchema::new_with_metadata(
+            fields,
+            source.metadata().clone(),
+        )?);
+        let expansion = TableFunctionExpansion::try_from_encoded(
+            TableFunctionKind::Range,
+            Arc::new(input.clone()),
+            vec![col("o.n")],
+            (true, true),
+            Some(col("g.v").lt(col("g.pos"))),
+            schema,
+        )?;
+        let mut exprs = expansion.expressions();
+        let rebuilt = expansion.with_new_exprs(exprs.clone(), vec![input.clone()])?;
+        let columns = Arc::new(ReadColumns::default());
+        let rules = ApplyFunctionRewrites::new(vec![Arc::<ReadColumns>::clone(&columns)]);
+        assert_eq!(
+            rules.analyze(rebuilt, &ConfigOptions::default())?,
+            expansion
+        );
+        assert_eq!(
+            *columns.0.lock().unwrap(),
+            vec![
+                ("o.n".to_owned(), vec![true]),
+                ("g.v".to_owned(), vec![true, false, false]),
+                ("g.pos".to_owned(), vec![true, false, false]),
+            ]
+        );
+        exprs[0] = col("g.v").is_null();
+        let invalid = expansion.with_new_exprs(exprs, vec![input])?;
+        let err = invalid
+            .check_invariants(InvariantLevel::Executable)
+            .unwrap_err();
+        assert!(err.to_string().contains("g.v"), "{err}");
+        Ok(())
     }
 }

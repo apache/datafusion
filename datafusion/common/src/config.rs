@@ -1635,6 +1635,10 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct OptimizerOptions {
+        /// Enable experimental top-down decorrelation for supported subqueries.
+        /// Queries outside its scope may use the existing optimizer or receive an unsupported-query error.
+        pub enable_top_down_decorrelation: bool, default = false
+
         /// When set to true, the optimizer will push a limit operation into
         /// grouped aggregations which have no aggregate expressions, as a soft limit,
         /// emitting groups once the limit is reached, before all rows in the group are read.

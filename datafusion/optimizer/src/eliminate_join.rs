@@ -71,7 +71,7 @@ use datafusion_expr::{
     Expr, JoinType,
     logical_plan::{
         Aggregate, Distinct, DistinctOn, EmptyRelation, Filter, Join, Limit, LogicalPlan,
-        Partitioning, Projection, Repartition, Sort, SubqueryAlias,
+        Partitioning, Projection, Repartition, Sort,
     },
 };
 use std::sync::Arc;
@@ -339,14 +339,12 @@ fn rewrite_node(
                 Ok(LogicalPlan::Limit(Limit { skip, fetch, input }))
             })
         }
-        LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
-            // Re-aliases columns 1:1, so `live` and duplicate-sensitivity pass through unchanged.
-            rewrite_single_input(input, live, duplicate_insensitive, |input| {
-                Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                    input, alias,
-                )?))
-            })
-        }
+        LogicalPlan::SubqueryAlias(alias) => rewrite_single_input(
+            Arc::clone(&alias.input),
+            live,
+            duplicate_insensitive,
+            |input| Ok(LogicalPlan::SubqueryAlias(alias.with_input(input)?)),
+        ),
         LogicalPlan::Repartition(Repartition {
             input,
             partitioning_scheme,

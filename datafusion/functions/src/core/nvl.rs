@@ -142,6 +142,10 @@ impl ScalarUDFImpl for NVLFunc {
         self.coalesce.conditional_arguments(args)
     }
 
+    fn evaluates_until_non_null(&self) -> bool {
+        self.coalesce.evaluates_until_non_null()
+    }
+
     fn short_circuits(&self) -> bool {
         self.coalesce.short_circuits()
     }

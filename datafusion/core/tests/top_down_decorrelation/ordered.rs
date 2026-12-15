@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::*;
+
+fn enabled() -> SessionContext {
+    let mut config = SessionConfig::new()
+        .with_batch_size(2)
+        .with_target_partitions(4);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    SessionContext::new_with_config(config)
+}
+
+async fn rows(ctx: &SessionContext, sql: &str) -> DFResult<Vec<Vec<String>>> {
+    let mut result = Vec::new();
+    for batch in ctx.sql(sql).await?.collect().await? {
+        for row in 0..batch.num_rows() {
+            result.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        ScalarValue::try_from_array(column, row)
+                            .map(|value| value.to_string())
+                    })
+                    .collect::<DFResult<Vec<_>>>()?,
+            );
+        }
+    }
+    Ok(result)
+}
+
+#[tokio::test]
+async fn window_membership_stays_in_its_binding() -> DFResult<()> {
+    let ctx = enabled();
+    for sql in [
+        "CREATE TABLE o (k INT)",
+        "INSERT INTO o VALUES (1), (2), (5)",
+        "CREATE TABLE i (id INT, y INT)",
+        "INSERT INTO i VALUES (1, 1), (2, 2)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    for (sql, expected) in [
+        (
+            "SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k",
+            &[["1"], ["2"]][..],
+        ),
+        (
+            "SELECT o.k FROM o WHERE o.k NOT IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k",
+            &[["5"]][..],
+        ),
+        (
+            "SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY count(*) OVER () = 1) ORDER BY o.k",
+            &[["1"], ["2"]][..],
+        ),
+        (
+            "SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM (SELECT i.y, row_number() OVER (ORDER BY i.id) AS rn FROM i WHERE i.y = o.k) AS i WHERE i.rn = 1) ORDER BY o.k",
+            &[["1"], ["2"]][..],
+        ),
+    ] {
+        let mut actual = rows(&ctx, sql).await?;
+        actual.sort();
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offset_consumers_test_per_binding_emptiness() -> DFResult<()> {
+    let ctx = enabled();
+    for sql in [
+        "CREATE TABLE t1 (k INT)",
+        "INSERT INTO t1 VALUES (1), (2), (3)",
+        "CREATE TABLE t2 (v INT)",
+        "INSERT INTO t2 VALUES (1), (1), (3)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    for (sql, expected) in [
+        (
+            "SELECT k FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2.v = t1.k OFFSET 1)",
+            &[["1"]][..],
+        ),
+        (
+            "SELECT k FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2.v = t1.k OFFSET 1)",
+            &[["2"], ["3"]][..],
+        ),
+    ] {
+        let mut actual = rows(&ctx, sql).await?;
+        actual.sort();
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordered_slice_uses_both_lexical_scopes() -> DFResult<()> {
+    let ctx = enabled();
+    for sql in [
+        "CREATE TABLE o (k INT)",
+        "INSERT INTO o VALUES (1), (2)",
+        "CREATE TABLE l (id INT, ts INT)",
+        "INSERT INTO l VALUES (1, 10)",
+        "CREATE TABLE r (ts INT, val INT)",
+        "INSERT INTO r VALUES (5, 1), (8, 2)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    let sql = "SELECT o.k, s.rts FROM o, LATERAL (
+  SELECT m.ts AS rts FROM l LEFT JOIN LATERAL (
+    SELECT r2.ts FROM (SELECT * FROM r WHERE r.val = o.k) r2
+    WHERE l.ts >= r2.ts ORDER BY r2.ts DESC LIMIT 1) m ON true) s
+ORDER BY o.k";
+    assert_eq!(rows(&ctx, sql).await?, [["1", "5"], ["2", "8"]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn display_expressions_keep_the_ordered_membership_result() -> DFResult<()> {
+    let ctx = enabled();
+    for sql in [
+        "CREATE TABLE o AS SELECT * FROM (VALUES (1::INT), (2), (5)) t(k)",
+        "CREATE TABLE i AS SELECT * FROM (VALUES (1::INT, 1::INT), (2, 2)) t(id, y)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    let filter = "FROM o WHERE o.k IN (
+        SELECT i.y FROM i WHERE i.y = o.k
+        QUALIFY row_number() OVER (ORDER BY i.id) = 1
+    )";
+    assert_eq!(
+        rows(&ctx, &format!("SELECT o.k, ABS(o.k) {filter} ORDER BY o.k")).await?,
+        [["1", "1"], ["2", "2"]],
+    );
+    let mut actual =
+        rows(&ctx, &format!("SELECT o.k {filter} ORDER BY random()")).await?;
+    actual.sort();
+    assert_eq!(actual, [["1"], ["2"]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_sort_fetch_selects_each_bindings_first_row() -> DFResult<()> {
+    use datafusion::logical_expr::{LogicalPlanBuilder, in_subquery};
+
+    let ctx = enabled();
+    let outer = ctx
+        .sql("SELECT * FROM (VALUES (1, 10), (1, 11), (2, 20), (2, 21)) o(k, v)")
+        .await?;
+    let inner = ctx.sql("SELECT * FROM (VALUES (10, 1, NULL), (11, 1, 5), (20, 2, 8), (21, 2, 3)) i(v, k, sk)").await?;
+    let capture = LogicalExpr::OuterReferenceColumn(
+        Arc::clone(outer.schema().field(0)),
+        Column::from_qualified_name("o.k"),
+    );
+    let candidate = inner
+        .filter(col("i.k").eq(capture))?
+        .select(vec![col("i.v")])?;
+    let candidate = LogicalPlanBuilder::from(candidate.into_unoptimized_plan())
+        .sort_with_limit([col("i.sk").sort(false, true)], Some(1))?
+        .build()?;
+    let dataframe = outer
+        .filter(in_subquery(col("o.v"), Arc::new(candidate)))?
+        .sort(vec![col("o.k").sort(true, false)])?;
+
+    let state = ctx.state();
+    let analyzed = state.analyzer().execute_and_check(
+        dataframe.logical_plan().clone(),
+        state.config_options(),
+        |_, _| {},
+    )?;
+    assert!(
+        analyzed.exists(|node| Ok(matches!(node, LogicalPlan::Window(window)
+        if window.window_expr[0].to_string().contains("PARTITION BY"))))?,
+        "{}",
+        analyzed.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+---+----+",
+            "| k | v  |",
+            "+---+----+",
+            "| 1 | 10 |",
+            "| 2 | 20 |",
+            "+---+----+",
+        ],
+        &dataframe.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_raw_sort_fetch_does_not_demand_a_join_operand() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use datafusion::prelude::DataFrame;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = enabled();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "record_operand",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let values = ColumnarValue::values_to_arrays(args)?;
+            observed.fetch_add(values[0].len(), Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    let original = ctx
+        .sql(
+            "SELECT o.k, j.lt FROM (VALUES (0), (0), (1)) o(k)
+         CROSS JOIN LATERAL (
+             SELECT l.ts AS lt, r.ts AS rt
+             FROM (SELECT record_operand(x) AS ts FROM (VALUES (8), (10)) v(x)) l
+             LEFT JOIN (SELECT ts FROM (VALUES (7, 0), (9, 1)) r(ts,k) WHERE r.k = o.k) r
+             ON l.ts >= r.ts
+         ) j",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let plan = LogicalPlanBuilder::from(original)
+        .sort_with_limit([col("lt").sort(true, false)], Some(0))?
+        .build()?;
+    let rows = DataFrame::new(ctx.state(), plan)
+        .collect()
+        .await?
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum::<usize>();
+    assert_eq!((rows, calls.load(Ordering::Relaxed)), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn slice_bounds_follow_the_limit_scope() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT o.k, (
+        SELECT i.v FROM (VALUES (1, 8), (1, 9), (2, 5)) i(k, v)
+        WHERE i.k = o.k
+        ORDER BY i.v DESC LIMIT $1 OFFSET 2 - 1
+    ) AS v FROM (VALUES (1), (2)) o(k) ORDER BY o.k";
+    let frame = ctx
+        .sql(sql)
+        .await?
+        .with_param_values(vec![ScalarValue::Int64(Some(1))])?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "| 1 | 8 |",
+            "| 2 |   |",
+            "+---+---+",
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_fetch_removes_a_lateral_input_and_preserves_left_padding() -> DFResult<()> {
+    let ctx = enabled();
+    let subquery = "LATERAL (
+        SELECT i.v FROM (VALUES (1, 7), (1, 7), (2, 9)) AS i(k, v)
+        WHERE i.k = o.k
+        LIMIT 2 - 2
+    ) AS s";
+    let prefix = "SELECT o.k, s.v FROM (VALUES (1), (2)) o(k)";
+    assert!(
+        rows(&ctx, &format!("{prefix} CROSS JOIN {subquery}"))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        rows(
+            &ctx,
+            &format!("{prefix} LEFT JOIN {subquery} ON TRUE ORDER BY o.k"),
+        )
+        .await?,
+        [["1", "NULL"], ["2", "NULL"]],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_fetch_checks_offset() -> DFResult<()> {
+    let sql = "SELECT o.k FROM (VALUES (1)) o(k)
+        WHERE EXISTS (SELECT 1 WHERE o.k = 1)
+        LIMIT 0 OFFSET CAST('bad' AS BIGINT)";
+    let error = rows(&enabled(), sql).await.unwrap_err().to_string();
+    assert!(error.contains("Cannot cast string 'bad'"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_window_evaluator_is_not_moved_into_partial_demand() -> DFResult<()> {
+    use arrow::array::ArrayRef;
+    use datafusion::logical_expr::{PartitionEvaluator, create_udwf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CheckedWindow(Arc<AtomicUsize>);
+
+    impl PartitionEvaluator for CheckedWindow {
+        fn evaluate_all(&mut self, _: &[ArrayRef], _: usize) -> DFResult<ArrayRef> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(DataFusionError::Execution(
+                "checked window evaluated".to_string(),
+            ))
+        }
+    }
+
+    let ctx = enabled();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let window = create_udwf(
+        "checked_window",
+        DataType::Int64,
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(move || Ok(Box::new(CheckedWindow(Arc::clone(&observed))))),
+    );
+    ctx.register_udwf(window.clone());
+    let sql = "SELECT o.k, s.v FROM (VALUES (1), (2)) o(k)
+        CROSS JOIN LATERAL (
+            SELECT checked_window(i.v) OVER (ORDER BY i.v) AS v
+            FROM (VALUES (1, 7), (1, 8), (2, 9)) i(k, v)
+            WHERE i.k = o.k
+        ) s
+        LIMIT 1";
+    let state = ctx.state();
+    let analyzed = state.analyzer().execute_and_check(
+        state.create_logical_plan(sql).await?,
+        state.config_options(),
+        |_, _| {},
+    )?;
+    assert!(
+        analyzed.exists(|plan| Ok(matches!(plan, LogicalPlan::Subquery(_))))?,
+        "{}",
+        analyzed.display_indent()
+    );
+    assert!(
+        rows(&ctx, &sql.replace("LIMIT 1", "LIMIT 0"))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let mut config = SessionConfig::new()
+        .with_batch_size(2)
+        .with_target_partitions(4);
+    config.options_mut().optimizer.enable_top_down_decorrelation = false;
+    let released = SessionContext::new_with_config(config);
+    released.register_udwf(window);
+    let enabled_error = rows(&ctx, sql).await.unwrap_err().to_string();
+    let enabled_calls = calls.swap(0, Ordering::Relaxed);
+    let released_error = rows(&released, sql).await.unwrap_err().to_string();
+    assert!(
+        released_error.contains("checked window evaluated"),
+        "{released_error}"
+    );
+    assert_eq!(
+        (enabled_error, enabled_calls),
+        (released_error, calls.load(Ordering::Relaxed))
+    );
+    Ok(())
+}

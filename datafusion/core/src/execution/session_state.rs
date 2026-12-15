@@ -867,6 +867,15 @@ impl SessionState {
                 Err(e) => return Err(e),
             };
 
+            let analyzed_plan = if self
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+            {
+                crate::physical_planner::demand::lower_live_prefixes(analyzed_plan)?
+            } else {
+                analyzed_plan
+            };
             // to delineate the analyzer & optimizer phases in explain output
             stringified_plans
                 .push(analyzed_plan.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
@@ -907,6 +916,15 @@ impl SessionState {
                 &self.options(),
                 |_, _| {},
             )?;
+            let analyzed_plan = if self
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+            {
+                crate::physical_planner::demand::lower_live_prefixes(analyzed_plan)?
+            } else {
+                analyzed_plan
+            };
             self.inner
                 .optimizer
                 .optimize(analyzed_plan, self, |_, _| {})
@@ -2290,7 +2308,101 @@ impl ContextProvider for SessionContextProvider<'_> {
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(
+            datafusion_catalog::default_table_source::table_function_provider_as_source(
+                provider,
+                name.to_owned(),
+                args,
+            ),
+        )
+    }
+
+    fn has_table_function(&self, name: &str) -> bool {
+        self.state.inner.table_functions.contains_key(name)
+    }
+
+    fn plan_table_function_expansion(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        with_ordinality: bool,
+    ) -> datafusion_common::Result<Option<LogicalPlan>> {
+        use arrow_schema::{Field, IntervalUnit, TimeUnit};
+        use datafusion_expr::ExprSchemable;
+        use datafusion_expr::table_function_expansion::{
+            TableFunctionExpansion, TableFunctionKind,
+        };
+        use datafusion_functions_table::generate_series::{
+            GenerateSeriesFunc, RangeFunc,
+        };
+
+        let Some(function) = self.state.inner.table_functions.get(name) else {
+            return Ok(None);
+        };
+        let implementation = function.function().as_ref() as &dyn Any;
+        let kind = if implementation.is::<GenerateSeriesFunc>() {
+            TableFunctionKind::GenerateSeries
+        } else if implementation.is::<RangeFunc>() {
+            TableFunctionKind::Range
+        } else {
+            return Ok(None);
+        };
+        if !with_ordinality && !args.iter().any(Expr::contains_outer) {
+            return Ok(None);
+        }
+
+        if args.is_empty() || args.len() > 3 {
+            return datafusion_common::plan_err!(
+                "{name} function requires 1 to 3 arguments"
+            );
+        }
+        let schema = DFSchema::empty();
+        let simplify_context = SimplifyContext::builder()
+            .with_config_options(Arc::clone(self.state.config_options()))
+            .build();
+        let simplifier = ExprSimplifier::new(simplify_context);
+        let mut args = args
+            .into_iter()
+            .map(|arg| simplifier.coerce(arg, &schema))
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let types = args
+            .iter()
+            .map(|arg| arg.get_type(&schema))
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let temporal = match (&types[0], types.get(1), types.get(2)) {
+            (
+                DataType::Timestamp(_, zone),
+                Some(DataType::Timestamp(_, _) | DataType::Null),
+                Some(DataType::Interval(IntervalUnit::MonthDayNano) | DataType::Null),
+            ) => Some(DataType::Timestamp(TimeUnit::Nanosecond, zone.clone())),
+            (
+                DataType::Date32,
+                Some(DataType::Date32 | DataType::Null),
+                Some(DataType::Interval(IntervalUnit::MonthDayNano) | DataType::Null),
+            ) => Some(DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            _ => None,
+        };
+        let output_type = if let Some(temporal) = temporal {
+            temporal
+        } else if types.iter().all(|t| t.is_integer() || t == &DataType::Null) {
+            for arg in &mut args {
+                if arg.get_type(&schema)? != DataType::Null {
+                    *arg = arg.clone().cast_to(&DataType::Int64, &schema)?;
+                }
+            }
+            DataType::Int64
+        } else {
+            return datafusion_common::plan_err!(
+                "Unsupported argument types for {name}: {types:?}"
+            );
+        };
+        let fields = vec![(None, Arc::new(Field::new("value", output_type, false)))];
+        Ok(Some(TableFunctionExpansion::plan(
+            kind,
+            args,
+            fields,
+            with_ordinality,
+        )?))
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan

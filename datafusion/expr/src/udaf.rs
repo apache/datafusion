@@ -874,6 +874,19 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         ScalarValue::try_from(data_type)
     }
 
+    /// Whether ordinary, unordered aggregation can evaluate extra groups
+    /// without exposing errors or side effects, and `default_value` equals
+    /// the result on empty input. The optimizer separately proves that the
+    /// inputs and aggregate arguments are safe to evaluate.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn supports_eager_grouping(&self) -> bool {
+        false
+    }
+
     /// If this function supports `[IGNORE NULLS | RESPECT NULLS]` SQL clause,
     /// return `true`. Otherwise, return `false` which will cause an error to be
     /// raised during SQL parsing if these clauses are detected for this function.
@@ -1704,6 +1717,10 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
         self.inner.default_value(data_type)
+    }
+
+    fn supports_eager_grouping(&self) -> bool {
+        self.inner.supports_eager_grouping()
     }
 
     fn supports_null_handling_clause(&self) -> bool {

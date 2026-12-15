@@ -3,16 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
+use crate::logical_plan::lateral::{consume_join_inputs, is_lateral};
 use datafusion::common::{
     Column, DFSchema, JoinType, NullEquality, not_impl_err, plan_err,
 };
-use datafusion::logical_expr::requalify_sides_if_needed;
 use datafusion::logical_expr::utils::{
     find_valid_equijoin_key_pair, split_conjunction_owned,
 };
-use datafusion::logical_expr::{
-    BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator,
-};
+use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator};
 
 use substrait::proto::{JoinRel, join_rel};
 
@@ -25,17 +23,13 @@ pub async fn from_join_rel(
         return not_impl_err!("JoinRel with post_join_filter is not yet supported");
     }
 
-    let left: LogicalPlanBuilder = LogicalPlanBuilder::from(
-        consumer
-            .consume_rel(join.left.as_ref().unwrap(), context)
-            .await?,
-    );
-    let right = LogicalPlanBuilder::from(
-        consumer
-            .consume_rel(join.right.as_ref().unwrap(), context)
-            .await?,
-    );
-    let (left, right, _requalified) = requalify_sides_if_needed(left, right)?;
+    let (left, right) = consume_join_inputs(
+        consumer,
+        join.left.as_deref(),
+        join.right.as_deref(),
+        context,
+    )
+    .await?;
 
     let join_type = from_substrait_jointype(join.r#type)?;
     // The join condition expression needs full input schema and not the output schema from join since we lose columns from
@@ -49,14 +43,18 @@ pub async fn from_join_rel(
             let on = consumer
                 .consume_expression(expr, &in_join_schema, context)
                 .await?;
-            // Extract equality comparisons across inputs as join keys. Same-input
-            // comparisons must remain filters, including on the preserved side of an outer join.
             let (join_ons, null_equality, join_filter) =
-                split_eq_and_noneq_join_predicate_with_nulls_equality(
-                    on,
-                    left.schema(),
-                    right.schema(),
-                )?;
+                if join.right.as_deref().is_some_and(is_lateral) {
+                    // A lateral predicate can test an ordinal that only exists
+                    // after expansion. Decorrelation needs the whole predicate.
+                    (vec![], NullEquality::NullEqualsNothing, Some(on))
+                } else {
+                    split_eq_and_noneq_join_predicate_with_nulls_equality(
+                        on,
+                        left.schema(),
+                        right.schema(),
+                    )?
+                };
             let (left_cols, right_cols): (Vec<_>, Vec<_>) =
                 itertools::multiunzip(join_ons);
             left.join_detailed(

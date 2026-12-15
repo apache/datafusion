@@ -913,8 +913,11 @@ select count(*) from (select unnest(range(0, 100000)) id) t inner join (select u
 ----
 100000
 
-# Test implicit LATERAL support for UNNEST
+# Test implicit LATERAL planning and execution with the older optimizer.
 # Issue: https://github.com/apache/datafusion/issues/13659
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 # TODO: https://github.com/apache/datafusion/issues/10048
 query error
 select * from unnest_table u, unnest(u.column1);
@@ -959,6 +962,32 @@ logical_plan
 08)----------Projection: outer_ref(u.column1) AS __unnest_placeholder(outer_ref(u.column1))
 09)------------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "column1", data_type: List(Field { data_type: Int64, nullable: true }), nullable: true }, Column { relation: Some(Bare { table: "u" }), name: "column1" })
+
+# Implicit LATERAL expands each list and evaluates the INNER JOIN predicate
+# against the generated element.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query ??I??I
+SELECT u.*, t.item FROM unnest_table u, UNNEST(u.column1) t(item)
+ORDER BY u.column3 NULLS LAST, t.item;
+----
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 1
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 2
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 3
+[4, 5] [8, 9, 10] 2 [15, 16] {c0: 3, c1: 4} 4
+[4, 5] [8, 9, 10] 2 [15, 16] {c0: 3, c1: 4} 5
+[6] [11, 12] 3 NULL NULL 6
+[12] [NULL, 42, NULL] NULL NULL {c0: 7, c1: 8} 12
+
+query ??I??I
+SELECT u.*, t.column1 FROM unnest_table u
+INNER JOIN UNNEST(u.column1) AS t(column1) ON u.column3 = t.column1;
+----
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # uncorrelated EXISTS with unnest
 query I

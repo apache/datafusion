@@ -749,6 +749,7 @@ impl ReadOptions<'_> for JsonReadOptions<'_> {
     ) -> ListingOptions {
         let file_format = JsonFormat::default()
             .with_options(table_options.json)
+            .with_infinite(self.infinite)
             .with_schema_infer_max_rec(self.schema_infer_max_records)
             .with_file_compression_type(self.file_compression_type.to_owned())
             .with_newline_delimited(self.newline_delimited);

@@ -72,7 +72,7 @@ use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use log::debug;
 use parking_lot::Mutex;
 
@@ -752,7 +752,24 @@ impl ExecutionPlan for NestedLoopJoinExec {
             ))
         })?;
 
-        let probe_side_data = self.right.execute(partition, Arc::clone(&context))?;
+        // An unconditional right semi join is an existence check. Even
+        // execute() can fail or start I/O, so defer it until the build
+        // has a row and the stream actually asks for the probe.
+        let probe_side_data = if self.join_type == JoinType::RightSemi
+            && self.filter.is_none()
+        {
+            let right = Arc::clone(&self.right);
+            let context = Arc::clone(&context);
+            let stream =
+                futures::stream::once(async move { right.execute(partition, context) })
+                    .try_flatten();
+            Box::pin(crate::stream::RecordBatchStreamAdapter::new(
+                self.right.schema(),
+                stream,
+            )) as SendableRecordBatchStream
+        } else {
+            self.right.execute(partition, Arc::clone(&context))?
+        };
 
         let spill_state = if can_spill {
             SpillState::Pending {
@@ -2656,6 +2673,12 @@ impl NestedLoopJoinStream {
                         left_data,
                         probe_completion,
                     } => {
+                        if self.join_type == JoinType::RightSemi
+                            && left_data.batch().num_rows() == 0
+                        {
+                            self.state = NLJState::Done;
+                            return ControlFlow::Continue(());
+                        }
                         self.in_memory_probe_completion =
                             Some(Arc::clone(probe_completion));
                         self.buffered_left_data = Some(Arc::clone(left_data));

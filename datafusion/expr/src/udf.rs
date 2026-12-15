@@ -284,6 +284,19 @@ impl ScalarUDF {
         self.inner.conditional_arguments(args)
     }
 
+    /// A lowerer may evaluate the arguments once, left to right. Each argument
+    /// after the first is needed only for rows where every preceding value is NULL.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn evaluates_until_non_null(&self) -> bool {
+        self.inner.evaluates_until_non_null()
+    }
+
     /// Returns true if some of this `exprs` subexpressions may not be evaluated
     /// and thus any side effects (like divide by zero) may not be encountered.
     ///
@@ -890,6 +903,19 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         }
     }
 
+    /// A lowerer may evaluate the arguments once, left to right. Each argument
+    /// after the first is needed only for rows where every preceding value is NULL.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn evaluates_until_non_null(&self) -> bool {
+        false
+    }
+
     /// Computes the output [`Interval`] for a [`ScalarUDFImpl`], given the input
     /// intervals.
     ///
@@ -1204,6 +1230,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         args: &'a [Expr],
     ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
         self.inner.conditional_arguments(args)
+    }
+
+    fn evaluates_until_non_null(&self) -> bool {
+        self.inner.evaluates_until_non_null()
     }
 
     fn short_circuits(&self) -> bool {

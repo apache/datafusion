@@ -28,11 +28,11 @@ use std::sync::Arc;
 
 use crate::logical_plan::plan::RangePartitioning;
 use crate::{
-    Aggregate, Analyze, AsOfJoin, AsOfMatch, CreateMemoryTable, CreateView, DdlStatement,
-    Distinct, DistinctOn, DmlStatement, Execute, Explain, Expr, Extension, Filter, Join,
-    Limit, LogicalPlan, MaterializedCte, MaterializedCtePlan, Partitioning, Prepare,
-    Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery, SubqueryAlias,
-    TableScan, Union, Unnest, UserDefinedLogicalNode, Values, Window, WriteOp,
+    Aggregate, Analyze, AsOfJoin, CreateMemoryTable, CreateView, DdlStatement, Distinct,
+    DistinctOn, DmlStatement, Execute, Explain, Expr, Extension, Filter, Join, Limit,
+    LogicalPlan, MaterializedCte, MaterializedCtePlan, Partitioning, Prepare, Projection,
+    RecursiveQuery, Repartition, Sort, Statement, Subquery, SubqueryAlias, TableScan,
+    Union, Unnest, UserDefinedLogicalNode, Values, Window, WriteOp,
     builder::unnest_with_options, dml::CopyTo,
 };
 use datafusion_common::tree_node::TreeNodeRefContainer;
@@ -69,11 +69,13 @@ impl TreeNode for LogicalPlan {
                 expr,
                 input,
                 schema,
+                sql_bindings,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Projection(Projection {
                     expr,
                     input,
                     schema,
+                    sql_bindings,
                 })
             }),
             LogicalPlan::Filter(Filter { predicate, input }) => input
@@ -145,6 +147,7 @@ impl TreeNode for LogicalPlan {
                 right,
                 on,
                 match_condition,
+                bounds,
                 join_constraint,
                 schema,
             }) => (left, right).map_elements(f)?.update_data(|(left, right)| {
@@ -153,6 +156,7 @@ impl TreeNode for LogicalPlan {
                     right,
                     on,
                     match_condition,
+                    bounds,
                     join_constraint,
                     schema,
                 })
@@ -175,11 +179,13 @@ impl TreeNode for LogicalPlan {
                 input,
                 alias,
                 schema,
+                scalar_occurrence,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::SubqueryAlias(SubqueryAlias {
                     input,
                     alias,
                     schema,
+                    scalar_occurrence,
                 })
             }),
             LogicalPlan::Extension(extension) => rewrite_extension_inputs(extension, f)?
@@ -477,10 +483,19 @@ impl LogicalPlan {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bounds,
                 ..
-            }) => on.apply_elements(&mut f)?.visit_sibling(|| {
-                (&match_condition.left, &match_condition.right).apply_ref_elements(&mut f)
-            }),
+            }) => {
+                let mut result = on.apply_elements(&mut f)?;
+                for condition in
+                    std::iter::once(match_condition.as_ref()).chain(bounds.iter())
+                {
+                    result = result.visit_sibling(|| {
+                        (&condition.left, &condition.right).apply_ref_elements(&mut f)
+                    })?;
+                }
+                Ok(result)
+            }
             LogicalPlan::Sort(Sort { expr, .. }) => expr.apply_elements(f),
             LogicalPlan::Extension(extension) => {
                 // would be nice to avoid this copy -- maybe can
@@ -554,6 +569,7 @@ impl LogicalPlan {
                 expr,
                 input,
                 schema,
+                sql_bindings,
             }) => {
                 let expr = expr.map_elements(f)?;
                 if expr.transformed {
@@ -561,7 +577,10 @@ impl LogicalPlan {
                     // expressions, so rewritten expressions need a freshly
                     // derived schema.
                     expr.map_data(|expr| {
-                        Projection::try_new(expr, input).map(LogicalPlan::Projection)
+                        Projection::try_new(expr, input).map(|mut projection| {
+                            projection.sql_bindings = sql_bindings;
+                            LogicalPlan::Projection(projection)
+                        })
                     })?
                 } else {
                     expr.update_data(|expr| {
@@ -569,6 +588,7 @@ impl LogicalPlan {
                             expr,
                             input,
                             schema,
+                            sql_bindings,
                         })
                     })
                 }
@@ -666,29 +686,28 @@ impl LogicalPlan {
                     null_aware_value_keys,
                 })
             }),
-            LogicalPlan::AsOfJoin(AsOfJoin {
-                left,
-                right,
-                on,
-                match_condition,
-                join_constraint,
-                schema,
-            }) => (on, (match_condition.left, match_condition.right))
-                .map_elements(f)?
-                .update_data(|(on, (left_match, right_match))| {
-                    LogicalPlan::AsOfJoin(AsOfJoin {
-                        left,
-                        right,
-                        on,
-                        match_condition: Box::new(AsOfMatch {
-                            left: left_match,
-                            op: match_condition.op,
-                            right: right_match,
-                        }),
-                        join_constraint,
-                        schema,
-                    })
-                }),
+            LogicalPlan::AsOfJoin(mut join) => {
+                let mut mapped = std::mem::take(&mut join.on).map_elements(&mut f)?;
+                for condition in std::iter::once(join.match_condition.as_mut())
+                    .chain(Arc::make_mut(&mut join.bounds))
+                {
+                    mapped = mapped.transform_sibling(|on| {
+                        let operands = (
+                            std::mem::take(&mut condition.left),
+                            std::mem::take(&mut condition.right),
+                        );
+                        Ok(operands.map_elements(&mut f)?.update_data(|(left, right)| {
+                            condition.left = left;
+                            condition.right = right;
+                            on
+                        }))
+                    })?;
+                }
+                mapped.update_data(|on| {
+                    join.on = on;
+                    LogicalPlan::AsOfJoin(join)
+                })
+            }
             LogicalPlan::Sort(Sort { expr, input, fetch }) => expr
                 .map_elements(f)?
                 .update_data(|expr| LogicalPlan::Sort(Sort { expr, input, fetch })),

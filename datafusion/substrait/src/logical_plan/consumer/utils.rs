@@ -21,7 +21,26 @@ use substrait::proto::sort_field::SortKind::{ComparisonFunctionReference, Direct
 // results in correct points on the timeline, and we pick UTC as a reasonable default.
 // However, DF uses the timezone also for some arithmetic and display purposes (see e.g.
 // https://github.com/apache/arrow-rs/blob/ee5694078c86c8201549654246900a4232d531a9/arrow-cast/src/cast/mod.rs#L1749).
-pub(super) const DEFAULT_TIMEZONE: &str = "UTC";
+pub(crate) const DEFAULT_TIMEZONE: &str = "UTC";
+
+// Substrait addresses a position. DataFusion resolves the resulting column
+// by name, and a partial qualifier can also match an earlier, fuller name.
+pub(crate) fn column_at(
+    schema: &DFSchema,
+    index: usize,
+) -> datafusion::common::Result<Column> {
+    if index >= schema.fields().len() {
+        return substrait_err!("Field index {index} is outside the input schema");
+    }
+    let column = Column::from(schema.qualified_field(index));
+    let resolved = schema.index_of_column(&column)?;
+    if resolved != index {
+        return substrait_err!(
+            "Column {column} at position {index} resolves to position {resolved}"
+        );
+    }
+    Ok(column)
+}
 
 pub(super) fn next_struct_field_name(
     column_idx: usize,

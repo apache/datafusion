@@ -5,6 +5,9 @@
 use super::literal::{
     has_struct_literal_value, name_struct_literals_like_first_struct_expr,
 };
+use crate::extensions::{
+    FUNCTION_IMPLEMENTATION_OPTION, REGISTRY_UDF_IMPLEMENTATION, SET_KEY_IMPLEMENTATION,
+};
 use crate::logical_plan::consumer::SubstraitConsumerContext;
 use crate::logical_plan::consumer::{SubstraitConsumer, from_substrait_func_args};
 use datafusion::common::Result;
@@ -13,6 +16,7 @@ use datafusion::common::{
     DFSchema, DataFusionError, ScalarValue, not_impl_err, plan_err, substrait_err,
 };
 use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::set_operation::{NORMALIZE_SET_KEY, normalize_set_key_udf};
 use datafusion::logical_expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
 };
@@ -39,6 +43,43 @@ pub async fn from_scalar_function(
     let fn_name = substrait_fun_name(fn_signature);
     let mut args =
         from_substrait_func_args(consumer, &f.arguments, input_schema, context).await?;
+
+    if fn_name == NORMALIZE_SET_KEY {
+        let mut implementations = f
+            .options
+            .iter()
+            .filter(|option| option.name == FUNCTION_IMPLEMENTATION_OPTION);
+        let Some(implementation) = implementations.next() else {
+            return substrait_err!(
+                "Ambiguous set comparison key in an older Substrait plan. Recreate the plan from its source."
+            );
+        };
+        if implementations.next().is_some() {
+            return substrait_err!("Multiple implementations for the set comparison key");
+        }
+        match implementation.preference.as_slice() {
+            [name] if name == SET_KEY_IMPLEMENTATION && args.len() == 1 => {
+                return Ok(normalize_set_key_udf().call(args));
+            }
+            [name] if name == SET_KEY_IMPLEMENTATION => {
+                return substrait_err!(
+                    "Expected one argument for the set comparison key"
+                );
+            }
+            [name] if name == REGISTRY_UDF_IMPLEMENTATION => {
+                let udf = consumer.get_function_registry().udf(fn_name)?;
+                return Ok(name_struct_literal_args_if_needed(
+                    expr::ScalarFunction::new_udf(udf, args),
+                    input_schema,
+                ));
+            }
+            _ => {
+                return substrait_err!(
+                    "Unknown implementation for the set comparison key"
+                );
+            }
+        }
+    }
 
     let higher_order_func = consumer
         .get_function_registry()

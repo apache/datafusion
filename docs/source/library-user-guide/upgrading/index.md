@@ -14,6 +14,152 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Table function scans
+
+An ordinary call such as `FROM Range(2)` prefers an exact registration
+named `Range`. If that registration is absent, identifier normalization
+can select `range`. The `LATERAL` syntax follows SQL identifier rules.
+With normalization enabled, use `LATERAL "Range"(2)` to select the
+mixed-case registration.
+
+Upgrade logical protobuf readers before sending a plan with a resolved
+table function scan. Field 43 (`TableFunctionScan`) carries the function
+name and arguments alongside the provider scan. The provider still needs
+a supported encoding or a `LogicalExtensionCodec`. Decoding uses that
+provider without invoking the function again. Older messages contain
+only the provider scan. If you need to reconstruct the call in SQL,
+regenerate those messages from the original query.
+
+### Unqualified join keys in subqueries
+
+An unqualified name now resolves in the nearest query that contains it.
+Earlier versions could silently read an outer column when a join exposed
+two local columns with that name. Qualify the name to choose a side of an
+`ON` join or to refer to the outer query.
+
+For `USING` and `NATURAL` joins, the unqualified key and `SELECT *` use
+the merged value. An unmatched row keeps the key from its preserved side,
+including the left key of an ASOF join. See [Join keys inside a subquery](../../user-guide/sql/top-down-decorrelation.md#join-keys-inside-a-subquery).
+
+### Unbounded JSON inputs
+
+Top-down decorrelation can share a single scan of a finite JSON file.
+For an input that might never end, set `JsonReadOptions::mark_infinite(true)`.
+The resulting scan reports `Boundedness::Unbounded`, so operators that must
+buffer the whole input can reject it before execution.
+The logical protobuf message `NdJsonFormat` now carries that flag in
+`infinite` (field 2). Update Rust struct literals to include the field.
+Older messages omit it and decode as finite. Regenerate plans for unbounded
+JSON inputs from the original source registration before enabling the rewrite.
+
+### ASOF eligibility bounds
+
+`AsOfJoin` stores the eligibility tests for
+[ASOF JOIN LATERAL](../../user-guide/sql/select.md#asof-join-lateral)
+in `bounds: Arc<[AsOfMatch]>`. Use `bounds: Arc::from([])` in ordinary
+join literals or call the unchanged `AsOfJoin::try_new` constructor.
+If you used the earlier `bound: Some(Box::new(test))` field, use
+`bounds: Arc::from([test])`. Update exhaustive patterns and preserve
+the whole slice when rebuilding a plan. The join tests every comparison
+before choosing a row.
+
+The logical and physical `try_new` constructors still create ordinary
+joins. The internal `with_bound` methods replace the slice with zero or
+one comparison. Use `AsOfJoin::with_bounds` or `AsOfJoinExec::with_bounds`
+for several comparisons. Clones share the immutable slice.
+
+Both builders resolve each comparison against its inputs.
+`AsOfBoundShape::classify` checks the operators and exact column types
+and identifies the right column by position. The builders reject bounds
+on different right columns. `AsOfJoin::bound_shape` distinguishes upper
+limits, lower limits and two-sided intervals on one column. These helpers
+are internal to DataFusion.
+
+Both builders and the native binary and JSON readers accept intervals.
+With top-down decorrelation enabled, the optimizer can search both bounds
+on the same reading directly. Bounds on different readings still require
+a separate rewrite over distinct request values. The
+[supported direct comparison types](../../user-guide/sql/select.md#asof-join-lateral)
+are unchanged.
+
+A newer 2 can replace an older 3 under an upper limit of 5. Only 3
+qualifies for `3 <= value AND value < 5`. While the interval stays the
+same, each partition keeps just the latest qualifying row for its current
+key. When an endpoint or its strictness changes, a partition can revisit
+earlier rows that failed the previous interval. If another scan would
+bring the cumulative cost above the estimated cost of sorting that key
+group, the partition indexes its distinct readings.
+The greatest eligible scan position in the new interval wins, even when
+timestamps run in descending order.
+
+The memory pool charges the shared right batches and cached keys once.
+Each partition reserves its retained left buffers, including the request
+that supplies the current interval. A change of interval releases that
+request reference. Building an index requires temporary sorting space.
+The sort releases its space when the index is ready. Moving to another
+group releases the index.
+
+Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
+handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep
+logical tag 35 and physical tag 41. One bound keeps tags 41 and 48.
+Several bounds use tags 42 and 49. Upgrade readers before sending these
+plans. Older readers reject the new variants. Readers with support for
+several limits in only one direction still reject two-sided intervals.
+
+### ASOF joins in Substrait
+
+Upgrade readers before sending logical ASOF joins. Readers must understand
+`type.googleapis.com/datafusion.substrait.v1.AsOfJoin`. The default
+DataFusion reader rejects unknown extensions unless you register a decoder.
+It never substitutes an ordinary join.
+
+Version 1 uses an `ExtensionMultiRel` with requests on the left and
+readings on the right, in that order. The detail records each input's
+qualified fields, the `ON` or `USING` constraint, equality keys, time
+comparison and zero or more eligibility bounds. Each operand addresses
+a position in its own input.
+
+Check which inputs the sender produces before upgrading a reader that
+already supports `v1.AsOfJoin`.
+
+- A direct search with eligibility bounds still uses the same join. The
+  reader can run it with top-down decorrelation disabled.
+- An unoptimized lateral operand requires `v1.Lateral`. It carries a
+  subquery whose outer references address an enclosing input by depth
+  and field position. Enable top-down decorrelation in the receiving
+  session for correlated ASOF joins.
+- An optimized plan that shares a binding relation requires
+  `v1.MaterializedCte` and `v1.MaterializedCteScan`. Each definition
+  supplies one buffer to its readers. The reader assigns a new local ID
+  on each decode and selects fields in the order given by each scan.
+
+These extensions use the same `type.googleapis.com/datafusion.substrait.`
+prefix. A reader that understands only the direct join rejects the other
+two plans. Some inputs also require `v1.QualifiedInput` to retain column
+owners or `v1.TableFunctionExpansion` for row-dependent `generate_series`,
+`range` and `UNNEST`. Custom producers must implement
+`SubstraitProducer::handle_materialized_cte` to support shared inputs.
+The default implementation of that method returns an error.
+
+Every child and expression must support Substrait. Recursive queries,
+dependent scalar demand, `DISTINCT ON` and `GROUPS` window frames remain
+unsupported. Optimize before sending if ASOF comparisons still need
+type coercion. The writer rejects types it cannot preserve, including
+timestamps with a time zone other than `UTC`. The reader rejects invalid
+positions, operators and incompatible comparison types.
+
+This extension carries logical plans only. Use DataFusion's native
+protobuf format for physical ASOF plans.
+
+### ASOF right input errors
+
+If you call `AsOfJoinExec::execute` directly, handle errors when polling
+the output stream. For both ordinary and lateral ASOF joins, the first
+left row now starts the shared right input. Errors from starting that input
+can surface on a poll. If every left partition is empty, the join skips
+right execution entirely. Planning can still fail while listing files
+or reading their metadata.
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old

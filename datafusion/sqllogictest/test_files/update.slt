@@ -39,6 +39,10 @@ statement ok
 create table t2(a int, b varchar, c double, d int);
 
 ## set from subquery
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain update t1 set b = (select max(b) from t2 where t1.a = t2.a)
 ----
@@ -52,6 +56,9 @@ logical_plan
 07)------------TableScan: t2
 08)----TableScan: t1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression ScalarSubquery(<subquery>)
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # set from other table
 # UPDATE ... FROM is currently unsupported

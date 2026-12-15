@@ -1,0 +1,8 @@
+# Each request occurs twice. At most eight values per key pass both bounds.
+template sql_benchmarks/asof_join/lateral.benchmark.template
+QUERY_NUMBER=15
+REQUEST_ID=value / 2
+UPPER_V=k
+LOWER_V=k - 8
+PREDICATE=i.v >= l.lower_v AND i.v < l.upper_v
+KEY_EQUALITY=ON l.k = r.k

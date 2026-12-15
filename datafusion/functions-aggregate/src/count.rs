@@ -403,6 +403,10 @@ impl AggregateUDFImpl for Count {
         Ok(ScalarValue::Int64(Some(0)))
     }
 
+    fn supports_eager_grouping(&self) -> bool {
+        true
+    }
+
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {
         let [expr] = statistics_args.exprs else {
             return None;

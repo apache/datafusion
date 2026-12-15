@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DFSchema, Diagnostic, Result, Span, Spans, plan_err};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
 use datafusion_expr::{Expr, LogicalPlan, Subquery};
@@ -18,9 +19,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(input_schema.clone().into());
+        planner_context.enter_subquery(input_schema);
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
         Ok(Expr::Exists(Exists {
             subquery: Subquery {
@@ -40,7 +41,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
+        planner_context.enter_subquery(input_schema);
 
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = &subquery.body.as_ref() {
@@ -54,7 +55,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         // A tuple `(a, b) IN (SELECT x, y ...)` compares one subquery column per
@@ -89,7 +90,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
+        planner_context.enter_subquery(input_schema);
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = subquery.body.as_ref() {
             for item in &select.projection {
@@ -101,7 +102,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         self.validate_single_column(
@@ -111,11 +112,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             "Select only one column in the subquery",
         )?;
 
-        Ok(Expr::ScalarSubquery(Subquery {
+        let scalar = Subquery {
             subquery: Arc::new(sub_plan),
             outer_ref_columns,
             spans,
-        }))
+        };
+        let scalar = if self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation
+            && !repeatable_scalar(&scalar.subquery)?
+        {
+            scalar.with_scalar_occurrence()?
+        } else {
+            scalar
+        };
+        Ok(Expr::ScalarSubquery(scalar))
     }
 
     fn validate_single_column(
@@ -162,7 +175,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
+        planner_context.enter_subquery(input_schema);
 
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = subquery.body.as_ref() {
@@ -176,7 +189,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         let sub_plan = self.query_to_plan(subquery, planner_context)?;
-        let outer_ref_columns = sub_plan.all_out_ref_exprs();
+        let outer_ref_columns = crate::query::outer_ref_columns(&sub_plan)?;
         planner_context.pop_outer_query_schema();
 
         self.validate_single_column(
@@ -198,4 +211,27 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             quantifier,
         )))
     }
+}
+
+// A provider or an extension can perform observable work while producing rows.
+fn repeatable_scalar(plan: &LogicalPlan) -> Result<bool> {
+    let mut repeatable = true;
+    plan.apply_with_subqueries(|plan| {
+        if matches!(
+            plan,
+            LogicalPlan::TableScan(_)
+                | LogicalPlan::Extension(_)
+                | LogicalPlan::RecursiveQuery(_)
+                | LogicalPlan::Statement(_)
+                | LogicalPlan::Dml(_)
+                | LogicalPlan::Copy(_)
+        ) || plan.expressions().iter().any(Expr::is_volatile)
+        {
+            repeatable = false;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(repeatable)
 }

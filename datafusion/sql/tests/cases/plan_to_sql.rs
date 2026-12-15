@@ -60,9 +60,66 @@ use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
 
 #[test]
+fn projection_with_missing_input() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]);
+    let input = Arc::new(table_scan(Some("a"), &schema, None)?.build()?);
+    let projection = datafusion_expr::Projection::try_new_with_schema(
+        vec![col("a.id"), col("b.k")],
+        Arc::clone(&input),
+        Arc::clone(input.schema()),
+    )?;
+    let err = plan_to_sql(&LogicalPlan::Projection(projection)).unwrap_err();
+    assert_contains!(err.to_string(), "position 2 requires 'b.k'");
+    Ok(())
+}
+
+#[test]
 fn test_roundtrip_expr_1() {
     let expr = roundtrip_expr(TableReference::bare("person"), "age > 35").unwrap();
     assert_snapshot!(expr, @"(age > 35)");
+}
+
+#[test]
+fn user_function_named_like_set_key_can_unparse() -> Result<()> {
+    use datafusion_expr::create_udf;
+
+    let udf = create_udf(
+        "__datafusion_normalize_set_key",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_| {
+            Ok(ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(Some(2)),
+            ))
+        }),
+    );
+    let sql = expr_to_sql(&udf.call(vec![lit(1i64)]))?.to_string();
+    assert!(sql.contains("__datafusion_normalize_set_key"), "{sql}");
+    let internal = datafusion_expr::set_operation::normalize_set_key_udf();
+    let err = expr_to_sql(&internal.call(vec![lit(0.0)])).unwrap_err();
+    assert_contains!(err.to_string(), "internal set comparison key");
+    Ok(())
+}
+
+#[test]
+fn unsupported_set_keys() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("p", DataType::Float64, false),
+        Field::new("items", DataType::new_list(DataType::Float64, true), true),
+    ]);
+    let normalize = datafusion_expr::set_operation::normalize_set_key_udf();
+    for input in [col("items"), col("p") + lit(1.0)] {
+        let plan = table_scan(Some("t"), &schema, None)?
+            .project([normalize.call(vec![input]).alias("k")])?
+            .build()?;
+        let err = plan_to_sql(&plan).unwrap_err();
+        assert_contains!(err.to_string(), "internal set comparison key");
+    }
+    Ok(())
 }
 
 #[test]
@@ -104,6 +161,12 @@ fn roundtrip_expr(table: TableReference, sql: &str) -> Result<String> {
 /// and aliases nested under a top-level alias, which replaces their names.
 fn normalize_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
+        // A fresh parse assigns fresh identities to the same scalar syntax sites.
+        if let LogicalPlan::SubqueryAlias(alias) = &plan
+            && alias.has_scalar_occurrence()
+        {
+            return Ok(Transformed::yes(alias.input.as_ref().clone()));
+        }
         plan.map_expressions(|expr| {
             let Expr::Alias(alias) = expr else {
                 return Ok(Transformed::no(expr));
@@ -282,6 +345,7 @@ fn roundtrip_statement() -> Result<()> {
             .with_scalar_function(make_array_udf())
             .with_scalar_function(array_element_udf())
             .with_scalar_function(map_udf())
+            .with_scalar_function(datafusion_functions::core::named_struct())
             .with_aggregate_function(sum_udaf())
             .with_aggregate_function(count_udaf())
             .with_aggregate_function(max_udaf())
@@ -1209,6 +1273,26 @@ fn roundtrip_statement_with_dialect_42() -> Result<(), DataFusionError> {
 }
 
 #[test]
+fn roundtrip_implicit_unnest_with_top_down_decorrelation() -> Result<()> {
+    let mut state = MockSessionState::default();
+    state.config_options.optimizer.enable_top_down_decorrelation = true;
+    let context = MockContextProvider { state };
+    let statement = Parser::new(&GenericDialect {})
+        .try_with_sql("SELECT * FROM unnest_table u, UNNEST(u.array_col) AS t1(c1)")?
+        .parse_statement()?;
+    let plan = SqlToRel::new(&context).sql_statement_to_plan(statement)?;
+    let dialect = CustomDialectBuilder::default()
+        .with_unnest_as_table_factor(true)
+        .build();
+    let sql = Unparser::new(&dialect).plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT u.array_col, u.struct_col, t1.c1 FROM unnest_table AS u CROSS JOIN UNNEST(u.array_col) AS t1 (c1)"
+    );
+    Ok(())
+}
+
+#[test]
 fn roundtrip_statement_with_dialect_43() -> Result<(), DataFusionError> {
     let unparser = CustomDialectBuilder::default()
         .with_unnest_as_table_factor(true)
@@ -1839,6 +1923,72 @@ where
 }
 
 #[test]
+fn derived_fields_filter_reads_projection_output() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("v", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+    ]);
+    let input = table_scan(Some("readings"), &schema, Some(vec![0, 1]))?
+        .project([col("ts"), (col("v") * lit(2_i64)).alias("v")])?
+        .alias("r")?
+        .filter(col("r.v").lt(lit(6_i64)))?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&input)?,
+        @"SELECT * FROM (SELECT readings.ts, (readings.v * 2) AS v FROM readings) AS r WHERE (r.v < 6)"
+    );
+    Ok(())
+}
+
+#[test]
+fn derived_fields_typed_empty() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("price", DataType::Decimal128(10, 2), true),
+    ]);
+    let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::try_from(schema)?),
+    });
+    assert_snapshot!(
+        plan_to_sql(&empty)?,
+        @"SELECT CAST(NULL AS BIGINT) AS ts, CAST(NULL AS DECIMAL(10,2)) AS price LIMIT 0"
+    );
+    let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(
+            "payload",
+            DataType::BinaryView,
+            true,
+        )]))?),
+    });
+    let postgres = Unparser::new(&UnparserPostgreSqlDialect {});
+    let err = postgres.plan_to_sql(&empty).unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Unsupported DataType: conversion: BinaryView"
+    );
+    Ok(())
+}
+
+#[test]
+fn derived_fields_struct_target() -> Result<()> {
+    use datafusion_common::ScalarValue;
+
+    let ty = DataType::Struct(vec![Field::new("part", DataType::Int64, true)].into());
+    let literal = lit(ScalarValue::new_default(&ty)?);
+    assert_snapshot!(expr_to_sql(&literal)?, @"named_struct('part', CAST(0 AS BIGINT))");
+    let postgres = Unparser::new(&UnparserPostgreSqlDialect {});
+    let err = postgres.expr_to_sql(&literal).unwrap_err();
+    assert_contains!(err.to_string(), "Unsupported scalar: Struct");
+
+    let ty = DataType::Struct(vec![Field::new("part", DataType::Int64, false)].into());
+    let err = expr_to_sql(&lit(ScalarValue::new_default(&ty)?)).unwrap_err();
+    assert_contains!(err.to_string(), "named_struct requires nullable fields");
+    Ok(())
+}
+
+#[test]
 fn test_table_scan_alias() -> Result<()> {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -2328,7 +2478,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_subquery_filter)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE (right_table.id = (SELECT max(subquery_table.id) FROM subquery_table))"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE (right_table.id = (SELECT max(subquery_table.id) FROM subquery_table))"#
     );
 
     // Inner join with an IN subquery in table_scan_filters.
@@ -2361,7 +2511,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_in_subquery)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE right_table.id IN (SELECT subquery_table.id FROM subquery_table)"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE right_table.id IN (SELECT subquery_table.id FROM subquery_table)"#
     );
 
     // Inner join with an EXISTS subquery in table_scan_filters.
@@ -2392,7 +2542,7 @@ fn test_join_with_table_scan_filters() -> Result<()> {
     let sql = plan_to_sql(&join_plan_exists)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT left_table.id, left_table."name" FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE EXISTS (SELECT * FROM subquery_table WHERE (subquery_table.id = right_table.id))"#
+        @r#"SELECT left_table.id, left_table."name", right_table.id, right_table.age FROM left_table INNER JOIN right_table ON left_table.id = right_table.id WHERE EXISTS (SELECT * FROM subquery_table WHERE (subquery_table.id = right_table.id))"#
     );
 
     Ok(())
@@ -2796,6 +2946,9 @@ fn test_unparse_extension_to_sql() -> Result<()> {
         node: Arc::new(extension),
     });
 
+    let limited = LogicalPlanBuilder::from(extension.clone())
+        .limit(0, Some(3))?
+        .build()?;
     let plan = LogicalPlanBuilder::from(extension)
         .project(vec![col("j1_id").alias("user_id")])?
         .build()?;
@@ -2803,6 +2956,10 @@ fn test_unparse_extension_to_sql() -> Result<()> {
         Arc::new(MockSqlUnparser {}),
         Arc::new(UnusedUnparser {}),
     ]);
+    assert_snapshot!(
+        unparser.plan_to_sql(&limited)?,
+        @"SELECT * FROM (SELECT j1.j1_id, j1.j1_string FROM j1) LIMIT 3"
+    );
     let sql = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
@@ -3471,7 +3628,7 @@ fn test_unparse_window() -> Result<()> {
     let sql = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT "k", "v", "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "k" AS "k", "v" AS "v", rank() OVER (PARTITION BY "k" ORDER BY "v" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "test"."k" AS "k", "test"."v" AS "v" FROM "test") AS "derived_projection") AS "__qualify_subquery" WHERE ("rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" = 1)"#
+        @r#"SELECT "k", "v", "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "k" AS "k", "v" AS "v", rank() OVER (PARTITION BY "k" ORDER BY "v" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS "rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" FROM (SELECT "test"."k" AS "k", "test"."v" AS "v" FROM "test") AS "derived_projection") AS "__qualify_subquery_1" WHERE ("rank() PARTITION BY [k] ORDER BY [v ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" = 1)"#
     );
 
     Ok(())
@@ -3890,13 +4047,18 @@ fn test_not_ilike_filter_with_escape() {
 
 #[test]
 fn test_struct_expr() {
+    let duckdb = datafusion_sql::unparser::dialect::DuckDBDialect::new();
+    let expr = datafusion_functions::expr_fn::named_struct(vec![lit("part"), lit(5)]);
+    let dictionary = Unparser::new(&duckdb).expr_to_sql(&expr).unwrap();
+    assert_snapshot!(dictionary, @r#"{"part": 5}"#);
+
     let statement = generate_round_trip_statement(
         GenericDialect {},
         r#"WITH test AS (SELECT STRUCT(STRUCT('Product Name' as name) as product) AS metadata) SELECT metadata.product FROM test WHERE metadata.product.name  = 'Product Name'"#,
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test."metadata".product FROM (SELECT {product: {"name": 'Product Name'}} AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
+        @r#"SELECT test."metadata".product FROM (SELECT named_struct('product', named_struct('name', 'Product Name')) AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
     );
 
     let statement = generate_round_trip_statement(
@@ -3905,7 +4067,7 @@ fn test_struct_expr() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test."metadata".product FROM (SELECT {product: {"name": 'Product Name'}} AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
+        @r#"SELECT test."metadata".product FROM (SELECT named_struct('product', named_struct('name', 'Product Name')) AS "metadata") AS test WHERE (test."metadata".product."name" = 'Product Name')"#
     );
 }
 
@@ -3917,7 +4079,7 @@ fn test_struct_expr2() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT ({product: {"name": 'Product Name'}}.product."name" = 'Product Name')"#
+        @r#"SELECT (named_struct('product', named_struct('name', 'Product Name')).product."name" = 'Product Name')"#
     );
 }
 
@@ -3941,7 +4103,7 @@ fn test_struct_expr3() {
     );
     assert_snapshot!(
         statement,
-        @r#"SELECT test.c1."metadata".product."name" FROM (SELECT {"metadata": {product: {"name": 'Product Name'}}} AS c1) AS test"#
+        @r#"SELECT test.c1."metadata".product."name" FROM (SELECT named_struct('metadata', named_struct('product', named_struct('name', 'Product Name'))) AS c1) AS test"#
     );
 }
 
@@ -4974,5 +5136,216 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(Some(5), Some(10))?, @"SELECT * FROM t1 LIMIT 10 OFFSET 5");
     assert_snapshot!(scan(Some(5), None)?, @"SELECT * FROM t1 OFFSET 5");
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
+    Ok(())
+}
+
+#[test]
+fn materialized_cte_reads_by_position_and_identity() -> Result<()> {
+    use datafusion_expr::MaterializedCteBuilder;
+
+    let source =
+        LogicalPlanBuilder::values(vec![vec![lit(10i64), lit(20i64), lit(30i64)]])?
+            .alias("src")?
+            .build()?;
+    let first = MaterializedCteBuilder::new("shared", source);
+    let second = MaterializedCteBuilder::new(
+        "shared",
+        first.scan().with_projection(&[2, 0])?.into(),
+    );
+    let reader = second.scan().with_projection(&[1])?;
+    let plan = LogicalPlan::from(first.build(second.build(reader.into())?.into())?);
+    let rendered = plan_to_sql(&plan)?.to_string();
+    assert_snapshot!(rendered, @"WITH __cte_1 (c0, c1, c2) AS MATERIALIZED (VALUES (10, 20, 30)), __cte_2 (c3, c4) AS MATERIALIZED (SELECT src.column3, src.column1 FROM (SELECT c2 AS column3, c0 AS column1 FROM __cte_1) AS src) SELECT src.column1 FROM (SELECT c4 AS column1 FROM __cte_2) AS src");
+    let error = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_contains!(error.to_string(), "AS MATERIALIZED");
+    Ok(())
+}
+
+#[test]
+fn lateral_function_by_position() -> Result<()> {
+    use datafusion_expr::table_function_expansion::{
+        TableFunctionExpansion, TableFunctionKind,
+    };
+
+    let schema = Schema::new(vec![
+        Field::new("start_at", DataType::Int64, false),
+        Field::new("stop_at", DataType::Int64, false),
+    ]);
+    let input = Arc::new(table_scan(Some("o"), &schema, None)?.build()?);
+    let mut fields = input
+        .schema()
+        .iter()
+        .map(|(q, field)| (q.cloned(), Arc::clone(field)))
+        .collect::<Vec<_>>();
+    for name in ["mark", "pos"] {
+        fields.push((
+            Some(TableReference::bare("g")),
+            Arc::new(Field::new(name, DataType::Int64, true)),
+        ));
+    }
+    let plan = |fields| {
+        TableFunctionExpansion::try_from_encoded(
+            TableFunctionKind::Range,
+            Arc::clone(&input),
+            vec![col("o.stop_at"), col("o.start_at"), lit(-1_i64)],
+            (true, true),
+            Some(col("g.pos").gt(col("o.start_at"))),
+            Arc::new(DFSchema::new_with_metadata(
+                fields,
+                schema.metadata().clone(),
+            )?),
+        )
+    };
+    let expansion = plan(fields.clone())?;
+    assert_snapshot!(plan_to_sql(&expansion)?, @"SELECT o.start_at, o.stop_at, g.mark, g.pos FROM o LEFT OUTER JOIN LATERAL range(o.stop_at, o.start_at, -1) WITH ORDINALITY AS g (mark, pos) ON (g.pos > o.start_at)");
+    let err = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&expansion)
+        .unwrap_err();
+    assert_contains!(err.to_string(), "lateral table functions");
+    let reordered = table_scan(Some("o"), &schema, Some(vec![1, 0]))?.build()?;
+    let err = expansion
+        .with_new_exprs(expansion.expressions(), vec![reordered])
+        .unwrap_err();
+    assert_contains!(err.to_string(), "input fields in order");
+    fields.swap(0, 1);
+    let err = plan(fields.clone()).unwrap_err();
+    assert_contains!(err.to_string(), "input fields in order");
+    fields.remove(2);
+    let err = plan(fields).unwrap_err();
+    assert_contains!(err.to_string(), "output width");
+    Ok(())
+}
+
+#[test]
+fn recursive_work_table_by_position() -> Result<()> {
+    use datafusion_expr::TableSource;
+
+    struct WorkingTable;
+    impl TableSource for WorkingTable {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Int64, true),
+                Field::new("mark", DataType::Int64, true),
+            ]))
+        }
+
+        fn cte_work_table_name(&self) -> Option<&str> {
+            Some("walk")
+        }
+    }
+
+    let scan = TableScanBuilder::new("walk", Arc::new(WorkingTable))
+        .with_projection(Some(vec![1, 0]))
+        .with_filters(vec![col("walk.n").lt(lit(2i64))])
+        .with_fetch(Some(1))
+        .build()?;
+    let anchor = LogicalPlanBuilder::values(vec![vec![lit(0i64), lit(10i64)]])?;
+    let plan = anchor
+        .clone()
+        .to_recursive_query("walk".into(), LogicalPlan::TableScan(scan), false)?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"WITH RECURSIVE __cte_1 (n, mark) AS ((VALUES (0, 10)) UNION ALL (SELECT walk.mark, walk.n FROM __cte_1 AS walk WHERE (walk.n < 2) LIMIT 1)) SELECT * FROM __cte_1 AS __cte_1 (column1, column2)");
+    let err = Unparser::new(&UnparserMySqlDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_contains!(err.to_string(), "WITH RECURSIVE");
+
+    let ordinary = table_scan(Some("walk"), &WorkingTable.schema(), None)?.build()?;
+    let plan = anchor
+        .to_recursive_query("walk".into(), ordinary, false)?
+        .build()?;
+    assert_contains!(
+        plan_to_sql(&plan).unwrap_err().to_string(),
+        "no working table"
+    );
+    Ok(())
+}
+
+#[test]
+fn join_key_null_equality() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+    let render = |kind, equality| -> Result<_> {
+        let left = table_scan(Some("l"), &schema, None)?;
+        let right = table_scan(Some("r"), &schema, None)?.build()?;
+        let plan = left
+            .join_detailed(right, kind, (vec!["l.k"], vec!["r.k"]), None, equality)?
+            .project([col("l.k")])?
+            .build()?;
+        plan_to_sql(&plan)
+    };
+    assert_snapshot!(
+        render(JoinType::Inner, NullEquality::NullEqualsNothing)?,
+        @"SELECT l.k FROM l INNER JOIN r ON l.k = r.k"
+    );
+    assert_snapshot!(
+        render(JoinType::Inner, NullEquality::NullEqualsNull)?,
+        @"SELECT l.k FROM l INNER JOIN r ON (l.k IS NOT DISTINCT FROM r.k)"
+    );
+    assert_snapshot!(
+        render(JoinType::LeftSemi, NullEquality::NullEqualsNull)?,
+        @"SELECT l.k FROM l WHERE EXISTS (SELECT 1 FROM r WHERE (l.k IS NOT DISTINCT FROM r.k))"
+    );
+    Ok(())
+}
+
+#[test]
+fn null_aware_membership_scope() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+    ]);
+    let left = table_scan(Some("l"), &schema, None)?;
+    let right = table_scan(Some("r"), &schema, None)?.build()?;
+    let plan = left
+        .join_detailed_with_options(
+            right,
+            JoinType::LeftAnti,
+            (vec!["l.v", "l.k"], vec!["r.v", "r.k"]),
+            None,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
+        .build()?;
+    assert_contains!(
+        plan_to_sql(&plan).unwrap_err().to_string(),
+        "membership keys"
+    );
+    let LogicalPlan::Join(join) = plan else {
+        unreachable!()
+    };
+    let plan = LogicalPlan::Join(join.with_null_aware_value_keys(1));
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT l.k, l.v FROM l WHERE l.v NOT IN (SELECT r.v FROM r WHERE (l.k = r.k))");
+    Ok(())
+}
+
+#[test]
+fn right_mark_in_group_by() -> Result<()> {
+    use datafusion_common::{JoinType, NullEquality};
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+    ]);
+    let plan = table_scan(Some("i"), &schema, None)?
+        .join_detailed_with_options(
+            table_scan(Some("o"), &schema, None)?.build()?,
+            JoinType::RightMark,
+            (vec!["i.v", "i.k"], vec!["o.v", "o.k"]),
+            Some(col("i.v").gt(lit(0))),
+            NullEquality::NullEqualsNothing,
+            true,
+        )?
+        .build()?;
+    let LogicalPlan::Join(join) = plan else {
+        unreachable!()
+    };
+    let plan =
+        LogicalPlanBuilder::from(LogicalPlan::Join(join.with_null_aware_value_keys(1)))
+            .aggregate([col("i.mark")], Vec::<Expr>::new())?
+            .build()?;
+    assert_snapshot!(plan_to_sql(&plan)?, @"SELECT __input_1.mark FROM (SELECT o.k, o.v, o.v IN (SELECT i.v FROM i WHERE (i.v > 0) AND (i.k = o.k)) AS mark FROM o) AS __input_1 (k, v, mark) GROUP BY __input_1.mark");
     Ok(())
 }

@@ -212,6 +212,10 @@ impl AggregateUDFImpl for Max {
         "max"
     }
 
+    fn supports_eager_grouping(&self) -> bool {
+        true
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -442,6 +446,10 @@ impl FromColumnStatistics for Min {
 impl AggregateUDFImpl for Min {
     fn name(&self) -> &str {
         "min"
+    }
+
+    fn supports_eager_grouping(&self) -> bool {
+        true
     }
 
     fn signature(&self) -> &Signature {

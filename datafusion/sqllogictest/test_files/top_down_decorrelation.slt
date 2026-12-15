@@ -1,0 +1,888 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Ordinary correlation equality never matches NULL keys. Each matching outer
+# occurrence survives, regardless of the matching inner multiplicity.
+query II rowsort
+SELECT o.k, o.payload
+FROM (VALUES (1, 10), (1, 10), (1, 20), (2, 30), (NULL, 40)) AS o(k, payload)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1), (1), (NULL)) AS i(k) WHERE i.k = o.k);
+----
+1 10
+1 10
+1 20
+
+# An empty correlated static aggregate returns COUNT zero and SUM NULL.
+query III rowsort
+SELECT o.k,
+       (SELECT COUNT(*) FROM (VALUES (1, 5), (1, 5), (NULL, 9)) AS i(k, v) WHERE i.k = o.k),
+       (SELECT SUM(i.v) FROM (VALUES (1, 5), (1, 5), (NULL, 9)) AS i(k, v) WHERE i.k = o.k)
+FROM (VALUES (1), (1), (2), (NULL)) AS o(k);
+----
+1 2 10
+1 2 10
+2 0 NULL
+NULL 0 NULL
+
+# Generated seed 5 shrinks to this witness when INTERSECT ALL caps a
+# matching row's multiplicity at one.
+query I rowsort
+SELECT c0 FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS l(c0)
+INTERSECT ALL
+SELECT c0 FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS r(c0);
+----
+1
+1
+
+# The projection reorders the input and keeps the two qualified k fields.
+query III rowsort
+SELECT o.payload, o.k, j.k
+FROM (VALUES (1, 10), (2, 20)) o(k, payload) CROSS JOIN (VALUES (3)) j(k)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1), (4)) i(k) WHERE i.k = o.k);
+----
+10 1 3
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+# SQL assigns an aggregate with only an outer argument or FILTER to that query.
+query I
+SELECT (SELECT COUNT(o.k)) FROM (VALUES (1), (NULL), (2)) o(k);
+----
+2
+
+query I
+SELECT (SELECT COUNT(*) FILTER (WHERE o.k > 1)) FROM (VALUES (1), (NULL), (2)) o(k);
+----
+1
+
+query I
+SELECT (SELECT COUNT(o.k + (SELECT i.k FROM (VALUES (5)) i(k))))
+FROM (VALUES (1), (NULL), (2)) o(k);
+----
+2
+
+query ?
+SELECT (SELECT ARRAY_AGG(1 ORDER BY o.k)) FROM (VALUES (1), (NULL), (2)) o(k);
+----
+[1, 1, 1]
+
+statement error An outer-owned aggregate with a correlated subquery operand
+SELECT (SELECT COUNT((SELECT 1 WHERE o.k IS NOT NULL))) FROM (VALUES (1), (NULL), (2)) o(k);
+
+query II rowsort
+SELECT o.k, (SELECT COUNT(i.x) FROM (VALUES (1)) i(x) WHERE o.k IS NOT NULL)
+FROM (VALUES (1), (NULL), (2)) o(k);
+----
+1 1
+2 1
+NULL 0
+
+# A grand total contributes a row even when its input has no rows.
+query II rowsort
+SELECT o.k, (
+    SELECT COUNT(*) FROM (
+        SELECT COUNT(*) AS n FROM (VALUES (1, NULL)) i(k,v)
+        WHERE i.k = o.k GROUP BY GROUPING SETS ((i.v), (), ())
+    ) s
+) FROM (VALUES (1), (2), (NULL)) o(k);
+----
+1 3
+2 2
+NULL 2
+
+# The exact DATE binding groups rows after the timestamp-to-DATE conversion.
+statement ok
+CREATE TABLE aggregate_days AS VALUES (DATE '2024-01-01'), (DATE '2024-01-02');
+
+statement ok
+CREATE TABLE aggregate_events AS VALUES
+    (TIMESTAMP '2024-01-01 10:00:00'), (TIMESTAMP '2024-01-01 11:00:00'),
+    (TIMESTAMP '2024-01-02 09:00:00');
+
+query DI rowsort
+SELECT days.column1, s.n
+FROM aggregate_days days CROSS JOIN LATERAL (
+    SELECT COUNT(*) AS n FROM aggregate_events e WHERE CAST(e.column1 AS DATE) = days.column1
+) s;
+----
+2024-01-01 2
+2024-01-02 1
+
+query D
+SELECT days.column1 FROM aggregate_days days
+WHERE 2 IN (
+    SELECT COUNT(*) FROM aggregate_events e WHERE CAST(e.column1 AS DATE) = days.column1
+);
+----
+2024-01-01
+
+query D
+SELECT days.column1 FROM aggregate_days days
+WHERE NOT EXISTS (
+    SELECT COUNT(*) FROM aggregate_events e WHERE CAST(e.column1 AS DATE) = days.column1
+    HAVING COUNT(*) > 1
+);
+----
+2024-01-02
+
+# HAVING sees the original grouping mask, including on the empty input.
+query II rowsort
+SELECT o.k, s.n FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+    SELECT COUNT(*) AS n FROM (VALUES (1, NULL)) i(k,v)
+    WHERE i.k = o.k GROUP BY ROLLUP(i.v) HAVING GROUPING(i.v) = 1
+) s;
+----
+1 1
+2 0
+
+# The aggregate output slot retains its SQL name when a runtime capture
+# replaces the outer column inside the argument.
+query II rowsort
+SELECT o.k, (SELECT SUM(i.n + o.k)
+    FROM (VALUES (CAST(1 AS INT)), (CAST(2 AS INT))) i(n)) AS s
+FROM (VALUES (CAST(1 AS INT)), (CAST(2 AS INT)), (CAST(NULL AS INT))) o(k);
+----
+1 5
+2 7
+NULL NULL
+
+# FILTER sees selected real input rows. It can fail for a requested binding.
+query II rowsort
+WITH i(k,v) AS (VALUES (1, '5'), (1, '-1'), (2, 'bad'))
+SELECT o.k, (SELECT COUNT(*) FILTER (WHERE CAST(coalesce(i.v, 'bad') AS BIGINT) > 0)
+             FROM i WHERE i.k = o.k) AS n
+FROM (VALUES (1), (3), (NULL)) o(k);
+----
+1 1
+3 0
+NULL 0
+
+query II rowsort
+WITH i(k,v) AS (VALUES (1, '5'), (1, '-1'), (2, 'bad'))
+SELECT o.k, s.n FROM (VALUES (1), (3), (NULL)) o(k)
+CROSS JOIN LATERAL (
+    SELECT COUNT(*) FILTER (WHERE CAST(coalesce(i.v, 'bad') AS BIGINT) > 0) AS n
+    FROM i WHERE i.k = o.k GROUP BY GROUPING SETS ((), ())
+) s;
+----
+1 1
+1 1
+3 0
+3 0
+NULL 0
+NULL 0
+
+statement error (cast|Cast).*bad
+WITH i(k,v) AS (VALUES (1, '5'), (2, 'bad'))
+SELECT o.k, (SELECT COUNT(*) FILTER (WHERE CAST(coalesce(i.v, 'bad') AS BIGINT) > 0)
+             FROM i WHERE i.k = o.k) AS n
+FROM (VALUES (2)) o(k);
+
+# The inner subquery captures both its parent and grandparent.
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (1), (2), (NULL)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (1), (2), (NULL)) i(k)
+    WHERE EXISTS (
+        SELECT 1 FROM (VALUES (1), (2)) j(k)
+        WHERE j.k = o.k AND j.k = i.k
+    )
+);
+----
+1
+1
+2
+
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (1), (2), (NULL)) o(k)
+WHERE EXISTS (SELECT 1 FROM (VALUES (o.k), (o.k)) i(k) WHERE i.k = 1);
+----
+1
+1
+
+# Matching a NULL binding back to the outer occurrence preserves the NULLs
+# selected by the user's ordinary null-safe comparison.
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (NULL), (NULL)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2), (NULL)) i(k) WHERE i.k IS NOT DISTINCT FROM o.k
+);
+----
+NULL
+NULL
+
+# A transitive equality can use a string column from the subquery as the key.
+query T rowsort
+SELECT o.k
+FROM (VALUES ('red'), ('blue'), ('red'), (NULL)) AS o(k)
+WHERE EXISTS (
+    SELECT 1
+    FROM (VALUES ('red', 'red'), ('blue', 'green'), ('blue', NULL)) AS i(a, b)
+    WHERE i.a = i.b AND i.b = o.k
+);
+----
+red
+red
+
+# Equality below OR supplies no representative for every matching row.
+query I rowsort
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3), (3, 4)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (2, 1), (NULL, NULL)) i(k, p)
+    WHERE i.k = o.k OR i.p = o.k);
+----
+1
+2
+
+# The equality in LEFT JOIN ON does not hold for the padded rows.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3)) o(k, id)
+WHERE EXISTS (SELECT 1
+    FROM (VALUES (1), (2)) i(k) LEFT JOIN (VALUES (2)) r(k) ON i.k = r.k
+    WHERE i.k = o.k AND r.k IS NULL);
+----
+1
+
+# Repeated equalities cannot remove the contradictory residual.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1, 2), (2, 1)) i(a, b)
+    WHERE i.a = o.k AND i.b = o.k AND i.a = o.k AND i.a <> i.b);
+----
+
+# The raw column cannot replace the value produced by a lossy cast.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1.2), (1.8)) i(k)
+    WHERE CAST(i.k AS BIGINT) = o.k);
+----
+1
+
+statement error Cannot cast string 'bad' to value of Int64 type
+SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES ('bad')) i(k) WHERE CAST(i.k AS BIGINT) = o.k);
+
+# Opaque key representations follow the existing SQL comparison rules.
+query I rowsort
+SELECT o.id FROM (VALUES (CAST('-0.0' AS DOUBLE), 1), (CAST('0.0' AS DOUBLE), 2),
+    (CAST('1.0' AS DOUBLE), 3)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (CAST('0.0' AS DOUBLE))) i(k) WHERE i.k = o.k);
+----
+1
+2
+
+query I
+SELECT o.id FROM (VALUES
+    (named_struct('part', CAST(NULL AS BIGINT)), 1), (named_struct('part', 5), 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))) i(k)
+    WHERE i.k = o.k);
+----
+1
+
+# EXISTS observes rows while INTERSECT observes its operands.
+query B
+SELECT EXISTS (SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v)));
+----
+true
+
+statement error Scalar subquery returned more than one row
+SELECT EXISTS (
+    SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v))
+    INTERSECT SELECT 1
+);
+
+query IB
+SELECT o.k, o.k = ANY (
+    SELECT i.v
+    FROM (VALUES (1, CAST(NULL AS BIGINT))) AS i(k, v)
+    WHERE i.k = o.k
+) AS matched
+FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 false
+
+# The right constructor runs for each binding, including NULL.
+query II rowsort
+SELECT o.k, r.v
+FROM (VALUES (1), (1), (NULL)) AS o(k)
+CROSS JOIN LATERAL (VALUES (o.k), (o.k + 1)) AS r(v);
+----
+1 1
+1 1
+1 2
+1 2
+NULL NULL
+NULL NULL
+
+query IB
+SELECT o.k, 1 NOT IN (
+    SELECT i.v FROM (VALUES (1, NULL), (2, 1)) AS i(k, v) WHERE i.k = o.k
+) AS absent
+FROM (VALUES (1), (2), (3)) AS o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 false
+3 true
+
+# A skipped scalar must not evaluate its build or check its cardinality.
+query I
+SELECT CASE WHEN o.active THEN (SELECT v FROM (VALUES (1), (2)) AS i(v)) ELSE 7 END
+FROM (VALUES (FALSE), (NULL)) AS o(active);
+----
+7
+7
+
+query II rowsort
+SELECT o.k, CASE WHEN o.active THEN (
+    SELECT CAST(i.v AS BIGINT) FROM (VALUES (1, '5'), (2, 'bad')) AS i(k, v) WHERE i.k = o.k
+) ELSE 7 END
+FROM (VALUES (1, TRUE), (2, FALSE), (2, NULL), (3, TRUE)) AS o(k, active);
+----
+1 5
+2 7
+2 7
+3 NULL
+
+statement error Scalar subquery returned more than one row
+SELECT CASE WHEN o.active THEN (
+    SELECT i.v FROM (VALUES (1, 5), (2, 9), (2, 9)) AS i(k, v) WHERE i.k = o.k
+) ELSE 7 END
+FROM (VALUES (1, TRUE), (2, TRUE)) AS o(k, active);
+
+
+# Equal rows pair one for one, including nulls and coercion before pairing.
+query II rowsort
+SELECT v, w FROM (VALUES (CAST(NULL AS INT), 1), (NULL, 1), (2, 2), (2, 2)) l(v, w)
+INTERSECT ALL
+SELECT x, y FROM (VALUES (CAST(NULL AS BIGINT), 1), (2, 2), (2, 3)) r(x, y);
+----
+2 2
+NULL 1
+
+query I
+VALUES (1), (1) EXCEPT ALL VALUES (1);
+----
+1
+
+# Compare rows within one binding and keep every outer occurrence.
+query II rowsort
+SELECT o.id, s.v FROM (VALUES (1, 1), (2, 1), (3, 2), (4, NULL)) o(id, k)
+CROSS JOIN LATERAL (
+    SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, NULL), (2, NULL), (NULL, 8)) l(k, v)
+    WHERE l.k IS NOT DISTINCT FROM o.k
+    INTERSECT ALL
+    SELECT r.v FROM (VALUES (1, 7), (2, NULL), (NULL, 8)) r(k, v)
+    WHERE r.k IS NOT DISTINCT FROM o.k
+) s;
+----
+1 7
+2 7
+3 NULL
+4 8
+
+query II rowsort
+SELECT o.id, s.v FROM (VALUES (1, 1), (2, 1), (3, 2), (4, NULL)) o(id, k)
+CROSS JOIN LATERAL (
+    SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, NULL), (2, NULL), (NULL, 8)) l(k, v)
+    WHERE l.k IS NOT DISTINCT FROM o.k
+    EXCEPT ALL
+    SELECT r.v FROM (VALUES (1, 7), (2, NULL), (NULL, 8)) r(k, v)
+    WHERE r.k IS NOT DISTINCT FROM o.k
+) s;
+----
+1 7
+2 7
+3 NULL
+
+query II rowsort
+SELECT o.id, s.v FROM (VALUES (1, 1), (2, 1), (3, 2), (4, NULL)) o(id, k)
+CROSS JOIN LATERAL (
+    SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, NULL), (2, NULL), (NULL, 8)) l(k, v)
+    WHERE l.k IS NOT DISTINCT FROM o.k
+    UNION
+    SELECT 7 AS v
+) s;
+----
+1 7
+2 7
+3 7
+3 NULL
+4 7
+4 8
+
+# Pair predicates see actual candidates, including duplicate occurrences.
+# An unmatched row is extended once even if multiple candidates fail the test.
+query III rowsort
+SELECT o.k, j.lv, j.rv
+FROM (VALUES (0), (1)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.v AS lv, r.v AS rv
+  FROM (SELECT v FROM (VALUES (0, 1), (0, 1), (0, 2)) l(k,v) WHERE l.k = o.k) l
+  FULL JOIN (VALUES (1), (3)) r(v)
+    ON EXISTS (SELECT 1 FROM (VALUES (1, 1)) p(lv,rv)
+               WHERE p.lv = l.v AND p.rv = r.v)
+) j;
+----
+0 1 1
+0 1 1
+0 2 NULL
+0 NULL 3
+1 NULL 1
+1 NULL 3
+
+# An unknown comparison does not match a candidate or consume a preserved row.
+query II rowsort
+SELECT l.k, r.v
+FROM (VALUES (1), (2)) l(k)
+FULL JOIN (VALUES (1, 3), (2, NULL)) r(k,v)
+  ON l.k = r.k AND r.v IN (SELECT p.v FROM (VALUES (1, 3), (2, 4)) p(k,v)
+                          WHERE p.k = l.k);
+----
+1 3
+2 NULL
+NULL NULL
+
+# Apply eligibility before the nearest-match search.
+query III rowsort
+SELECT o.id, s.left_id, s.chosen_ts
+FROM (VALUES (1, 2), (2, 4), (3, 0), (4, 2)) o(id, upper_v)
+CROSS JOIN LATERAL (
+  SELECT l.id AS left_id, r.ts AS chosen_ts
+  FROM (VALUES (1, 10), (2, 9)) l(id, ts)
+  ASOF JOIN (
+    SELECT src.ts FROM (VALUES (7, 1), (9, 3), (11, 2)) src(ts, v)
+    WHERE src.v < o.upper_v
+  ) r MATCH_CONDITION (l.ts >= r.ts)
+) s;
+----
+1 1 7
+1 2 7
+2 1 9
+2 2 9
+3 1 NULL
+3 2 NULL
+4 1 7
+4 2 7
+
+# The left rows share a timestamp, but the nearest eligible time depends
+# on the limit. Repeated bindings must still produce one row per request.
+query III rowsort
+SELECT l.id, r.ts, r.v
+FROM (VALUES (1, 10, 2), (1, 10, 2), (2, 10, 4), (3, 10, 0),
+             (4, 8, 4), (5, NULL, 4)) l(id, ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v < l.upper_v
+) r MATCH_CONDITION (l.ts >= r.ts);
+----
+1 7 1
+1 7 1
+2 9 3
+3 NULL NULL
+4 7 1
+5 NULL NULL
+
+# The nearer time has two rows. Only one passes the inclusive lower
+# bound. Neither a NULL limit nor a NULL key can match.
+query III rowsort
+SELECT l.id, r.t, r.reading
+FROM (VALUES (1, 6, 1, 4), (1, 6, 1, 4), (2, 6, 1, 5),
+             (3, 6, 1, NULL), (4, 6, NULL, 4)) l(id, ts, k, lo)
+ASOF JOIN LATERAL (
+  SELECT i.g AS k, i.ts AS t, i.v AS reading
+  FROM (VALUES (1, 6, 6), (1, 7, 3), (1, 7, 4), (1, 8, NULL),
+               (1, 9, 5), (NULL, 7, 4)) i(g, ts, v)
+  WHERE l.lo <= i.v
+) r MATCH_CONDITION (l.ts < r.t) USING (k);
+----
+1 7 4
+1 7 4
+2 9 5
+3 NULL NULL
+4 NULL NULL
+
+# The right query hides both the captured key and the bound column.
+query II rowsort
+SELECT l.id, r.t
+FROM (VALUES (1, 10, 1, 2), (2, 10, 2, 4), (3, 10, NULL, 4)) l(id, ts, k, hi)
+ASOF JOIN LATERAL (
+  SELECT s.event_time AS t FROM (
+    SELECT i.ts AS event_time, i.v AS reading, i.g
+    FROM (VALUES (1, 7, 1), (1, 9, 2), (2, 8, 3), (NULL, 9, 2)) i(g, ts, v)
+  ) s
+  WHERE s.g = l.k AND s.reading < l.hi
+) r MATCH_CONDITION (l.ts >= r.t);
+----
+1 7
+2 8
+3 NULL
+
+# A NULL binding identifies its own candidates. A NULL user key never
+# matches, even when the candidate has the same NULL key.
+query II rowsort
+SELECT l.id, r.ts
+FROM (VALUES (1, 6, NULL, 1), (2, 6, 0, 1), (3, 6, 0, NULL),
+             (4, 6, NULL, 2)) l(id, ts, bucket, k)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.k
+  FROM (VALUES (6, NULL, 1), (8, NULL, 1), (7, 0, 1),
+               (9, 0, NULL), (10, NULL, 2)) i(ts, bucket, k)
+  WHERE i.bucket IS NOT DISTINCT FROM l.bucket
+) r MATCH_CONDITION (l.ts < r.ts) ON l.k = r.k;
+----
+1 8
+2 7
+3 NULL
+4 10
+
+# The nearest-row search must stay inside both the enclosing scope and
+# the ASOF left row's own binding.
+query III rowsort
+SELECT o.k, j.id, j.chosen
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.id, r.ts AS chosen
+  FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, upper_v)
+  ASOF JOIN LATERAL (
+    SELECT i.ts FROM (VALUES (1, 7, 1), (1, 9, 3), (2, 8, 3)) i(k, ts, v)
+    WHERE i.k = o.k AND i.v < l.upper_v
+  ) r MATCH_CONDITION (l.ts >= r.ts)
+) j;
+----
+1 1 7
+1 2 9
+2 1 NULL
+2 2 8
+
+# LIMIT selects the latest observation across all keys. A key mismatch
+# leaves the request unmatched even when an older observation has its key.
+query II rowsort
+SELECT l.k, r.ts
+FROM (VALUES (1, 10, 4), (2, 10, 4), (1, 10, 2)) l(k, ts, hi)
+ASOF JOIN LATERAL (
+  SELECT i.k, i.ts FROM (VALUES (1, 7, 1), (2, 9, 3)) i(k, ts, v)
+  WHERE i.v < l.hi ORDER BY i.ts DESC LIMIT 1
+) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k;
+----
+1 7
+1 NULL
+2 9
+
+# USING compares the two local keys. The enclosing key limits each search
+# independently, even though all three inputs have a column named k.
+query III rowsort
+SELECT o.k, j.k, j.chosen
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.k, r.ts AS chosen FROM (VALUES (1, 10, 3), (2, 10, 3)) l(k, ts, hi)
+  ASOF JOIN LATERAL (
+    SELECT i.ts, i.k
+    FROM (VALUES (1, 1, 7, 2), (2, 1, 8, 1), (1, 2, 9, 1)) i(k, grp, ts, v)
+    WHERE i.grp = o.k AND i.v < l.hi
+  ) r MATCH_CONDITION (l.ts >= r.ts) USING (k)
+) j;
+----
+1 1 7
+1 2 8
+2 1 9
+2 2 NULL
+
+# The ASOF key compares Int32 to Int64 after coercion.
+query II rowsort
+SELECT l.k, r.ts
+FROM (VALUES (1::INT, 10, 3), (2::INT, 10, 3)) l(k, ts, hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.k FROM (VALUES (1, 7, 1), (2, 9, 3)) i(k, ts, v)
+  WHERE i.v < l.hi
+) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k;
+----
+1 7
+2 NULL
+
+# A shared domain would evaluate this predicate only once for equal limits.
+statement error ASOF JOIN with a correlated LATERAL right operand requires a bounded, decorrelatable plan
+SELECT r.ts FROM (VALUES (10, 2), (10, 2)) l(ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v < l.upper_v AND random() > 0.5
+) r MATCH_CONDITION (l.ts >= r.ts);
+
+# Membership consumes the rows of the joined input for each binding.
+query I
+SELECT o.k FROM (VALUES (1), (2), (3)) o(k)
+WHERE o.k IN (
+  SELECT i.v
+  FROM (VALUES (1, 1), (2, NULL)) i(k,v)
+  JOIN (VALUES (1), (2)) j(k) ON i.k = j.k
+  WHERE i.k = o.k
+)
+ORDER BY o.k;
+----
+1
+
+query I
+SELECT o.k FROM (VALUES (1), (2), (3)) o(k)
+WHERE o.k NOT IN (
+  SELECT i.v
+  FROM (VALUES (1, 1), (2, NULL)) i(k,v)
+  JOIN (VALUES (1), (2)) j(k) ON i.k = j.k
+  WHERE i.k = o.k
+)
+ORDER BY o.k;
+----
+3
+
+# Window peers and GROUPS frames restart for each outer binding.
+query IIIII
+SELECT o.id, s.rid, s.rank, s.dense_rank, s.peer_sum
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, NULL)) o(id, k)
+CROSS JOIN LATERAL (
+  SELECT i.rid,
+         rank() OVER (ORDER BY i.sk DESC NULLS LAST) AS rank,
+         dense_rank() OVER (ORDER BY i.sk DESC NULLS LAST) AS dense_rank,
+         sum(i.v) OVER (
+           ORDER BY i.sk DESC NULLS LAST
+           GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW
+         ) AS peer_sum
+  FROM (VALUES (10, 1, 3, 5), (11, 1, 3, 7),
+               (12, 1, NULL, 1), (13, 2, 3, 20), (14, NULL, 3, 30)) i(rid, k, sk, v)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+) s
+ORDER BY o.id, s.rid;
+----
+1 10 1 1 12
+1 11 1 1 12
+1 12 3 2 13
+2 10 1 1 12
+2 11 1 1 12
+2 12 3 2 13
+3 13 1 1 20
+4 14 1 1 30
+
+# DISTINCT ON chooses the first row for each binding and retains empty LEFT rows.
+query III
+SELECT o.id, s.p, s.rid
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.p, i.rid
+  FROM (VALUES (10, 1, 0, 3), (11, 1, 0, 3), (12, 1, 0, NULL),
+               (13, 2, 0, 3), (14, 1, 1, 4), (15, NULL, 0, 3)) i(rid, k, p, sk)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY i.p, i.sk DESC NULLS LAST, i.rid
+) s ON TRUE
+ORDER BY o.id, s.p;
+----
+1 0 10
+1 1 14
+2 0 10
+2 1 14
+3 0 13
+4 NULL NULL
+5 0 15
+
+# The upper rank bound can exceed the positive signed integer range.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1), (2)) o(k)
+LEFT JOIN LATERAL (
+  SELECT i.v
+  FROM (VALUES (1, 10), (1, 11)) i(k, v)
+  WHERE i.k = o.k
+  ORDER BY i.v
+  LIMIT 9223372036854775807 OFFSET 1
+) s ON TRUE
+ORDER BY o.k, s.v;
+----
+1 11
+2 NULL
+
+# A large offset cannot turn into a negative rank bound.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1), (2)) o(k)
+LEFT JOIN LATERAL (
+  SELECT i.v
+  FROM (VALUES (1, 10), (1, 11)) i(k, v)
+  WHERE i.k = o.k
+  ORDER BY i.v
+  LIMIT 1 OFFSET 9223372036854775807
+) s ON TRUE
+ORDER BY o.k, s.v;
+----
+1 NULL
+2 NULL
+
+# OFFSET can remove the row produced by a static aggregate.
+query II
+SELECT o.id, s.s
+FROM (VALUES (1, 1), (2, 2), (3, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT sum(i.v) AS s
+  FROM (VALUES (1, 10), (1, 20), (NULL, 30)) i(k, v)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY 1 LIMIT 1 OFFSET 1
+) s ON TRUE
+ORDER BY o.id;
+----
+1 NULL
+2 NULL
+3 NULL
+
+# Slice the ordered DISTINCT ON output using the keys hidden by its projection.
+query III
+SELECT o.id, s.p, s.rid
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.p, i.rid
+  FROM (VALUES (10, 1, 0, 3), (11, 1, 0, 3), (12, 1, 0, NULL),
+               (13, 2, 0, 3), (14, 1, 1, 4), (15, NULL, 0, 3)) i(rid, k, p, sk)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY i.p, i.sk DESC NULLS LAST, i.rid
+  LIMIT 1 OFFSET 1
+) s ON TRUE
+ORDER BY o.id;
+----
+1 1 14
+2 1 14
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+
+# DISTINCT ON groups signed zeros together while ORDER BY retains their order.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1)) o(k)
+CROSS JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.v
+  FROM (VALUES (1, CAST(0.0 AS DOUBLE), 1), (1, CAST(-0.0 AS DOUBLE), 2)) i(k, p, v)
+  WHERE o.k = i.k
+  ORDER BY i.p, i.v
+) s;
+----
+1 2
+
+# Each materialized reader keeps its own projected columns and binding.
+statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+query III
+SELECT o.id, s.lx, s.ry
+FROM (VALUES (1, 10), (2, 20), (3, 20), (4, NULL)) AS o(id, k)
+LEFT JOIN LATERAL (
+  WITH shared(x, y) AS MATERIALIZED (
+    SELECT o.k, o.k + 1 WHERE o.k IS NOT NULL
+  )
+  SELECT l.x AS lx, r.y AS ry
+  FROM shared AS l CROSS JOIN shared AS r
+) AS s ON TRUE
+ORDER BY o.id;
+----
+1 10 11
+2 20 21
+3 20 21
+4 NULL NULL
+
+statement ok
+RESET datafusion.sql_parser.dialect;
+
+# A recursive aggregate may produce an empty group only for an active binding.
+query II
+SELECT o.id, s.n
+FROM (VALUES (1, 1), (2, 3), (3, -1)) AS o(id, depth)
+CROSS JOIN LATERAL (
+  WITH RECURSIVE walk(n) AS (
+    SELECT 0 WHERE o.depth >= 0
+    UNION ALL
+    SELECT COALESCE(MAX(n) + 1, 0)
+    FROM walk
+    HAVING MAX(n) IS NULL OR MAX(n) < o.depth
+  )
+  SELECT n FROM walk
+) AS s
+ORDER BY o.id, s.n;
+----
+1 0
+1 1
+2 0
+2 1
+2 2
+2 3
+
+# Row-dependent series and list expansions use one ordinal sequence per row.
+query III
+SELECT o.id, s.value, s.ordinal
+FROM (VALUES (1, 0, 4, 2), (2, 4, 0, -2), (3, NULL, 4, 2))
+  AS o(id, start_value, stop_value, stride)
+LEFT JOIN LATERAL
+  generate_series(o.start_value, o.stop_value, o.stride)
+  WITH ORDINALITY AS s(value, ordinal) ON TRUE
+ORDER BY o.id, s.ordinal;
+----
+1 0 1
+1 2 2
+1 4 3
+2 4 1
+2 2 2
+2 0 3
+3 NULL NULL
+
+query III
+SELECT o.id, u.value, u.ordinal
+FROM (VALUES (1, ARRAY[5, NULL, 5]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
+  AS o(id, items)
+LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY AS u(value, ordinal) ON TRUE
+ORDER BY o.id, u.ordinal;
+----
+1 5 1
+1 NULL 2
+1 5 3
+2 NULL NULL
+3 NULL NULL
+
+# Examples from the top-down decorrelation SQL guide.
+query IB
+SELECT o.id, o.probe IN (
+  SELECT CAST(i.k AS VARCHAR)
+  FROM (VALUES (1), (2), (NULL)) AS i(k)
+  WHERE i.k > o.lo OR (o.id = 4 AND i.k IS NULL)
+) AS matches
+FROM (VALUES (1, 0, '1'), (2, 0, '01'), (3, 2, NULL), (4, 0, '01')) AS o(id, lo, probe)
+ORDER BY o.id;
+----
+1 true
+2 false
+3 false
+4 NULL
+
+query III
+SELECT o.id,
+       (SELECT COUNT(*) FROM (
+          SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, 9)) AS l(k, v) WHERE l.k = o.k
+          EXCEPT ALL
+          SELECT r.v FROM (VALUES (1, 7), (2, 9)) AS r(k, v) WHERE r.k = o.k
+        ) AS bag) AS n,
+       CASE WHEN o.id = 10 THEN -7
+            WHEN EXISTS (
+              SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, 9)) AS l(k, v) WHERE l.k = o.k
+              EXCEPT ALL
+              SELECT r.v FROM (VALUES (1, 7), (2, 9)) AS r(k, v) WHERE r.k = o.k
+            ) THEN 1
+            ELSE 0
+       END AS present
+FROM (VALUES (10, 1), (20, 1), (30, 2)) AS o(id, k)
+ORDER BY o.id;
+----
+10 1 -7
+20 1 1
+30 0 0
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;

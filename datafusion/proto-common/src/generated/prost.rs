@@ -46,6 +46,9 @@ pub struct AvroFormat {}
 pub struct NdJsonFormat {
     #[prost(message, optional, tag = "1")]
     pub options: ::core::option::Option<JsonOptions>,
+    /// An explicitly unbounded source cannot supply a finite binding domain.
+    #[prost(bool, tag = "2")]
+    pub infinite: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ArrowFormat {}

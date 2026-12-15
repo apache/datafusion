@@ -263,3 +263,93 @@ async fn roundtrip_scalar_subquery_exec_with_default_converter_executes() -> Res
 
     Ok(())
 }
+
+#[tokio::test]
+async fn roundtrip_scalar_demand_keeps_untaken_builds_inactive() -> Result<()> {
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::prelude::SessionConfig;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let sql = "SELECT CASE WHEN active
+        THEN (SELECT v FROM (VALUES (1), (2)) i(v))
+        ELSE 7 END AS v FROM (VALUES (FALSE), (NULL)) o(active)";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(plan)?;
+
+    // The executor must honor demand even when the receiving session's optimizer is off.
+    let receiver = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    let decoded = physical_plan_from_bytes(&bytes, &receiver.task_ctx())?;
+    let plan = displayable(decoded.as_ref()).indent(false).to_string();
+    assert!(plan.contains("ScalarDemandExec"), "{plan}");
+    let batches = collect(decoded, receiver.task_ctx()).await?;
+    datafusion::assert_batches_eq!(
+        ["+---+", "| v |", "+---+", "| 7 |", "| 7 |", "+---+"],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_logical_scalar_occurrences_remaps_each_decode() -> Result<()> {
+    use datafusion::dataframe::DataFrame;
+    use datafusion::logical_expr::{
+        ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Volatility, create_udf,
+    };
+    use datafusion::prelude::SessionConfig;
+    use datafusion_common::ScalarValue;
+    use datafusion_proto::bytes::{logical_plan_from_bytes, logical_plan_to_bytes};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let calls = Arc::new(AtomicI64::new(0));
+    let counter = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |_| {
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(
+                counter.fetch_add(1, Ordering::Relaxed) + 1,
+            ))))
+        }),
+    ));
+    let plan = ctx
+        .state()
+        .create_logical_plan("SELECT (SELECT ticket()) = (SELECT ticket()) AS same")
+        .await?;
+    let LogicalPlan::Projection(projection) = &plan else {
+        panic!("expected projection: {plan:?}");
+    };
+    let Expr::BinaryExpr(comparison) = projection.expr[0].clone().unalias() else {
+        panic!("expected scalar comparison: {plan:?}");
+    };
+    let scalar = *comparison.left;
+    let shared = LogicalPlanBuilder::from(Arc::clone(&projection.input))
+        .project([scalar.clone().eq(scalar).alias("same")])?
+        .build()?;
+
+    for (plan, expected, count) in [(plan, "false", 2), (shared, "true", 1)] {
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decode = || logical_plan_from_bytes(&bytes, &ctx.task_ctx());
+        let decoded = decode()?;
+        assert_ne!(decoded, decode()?);
+
+        calls.store(0, Ordering::Relaxed);
+        let batches = DataFrame::new(ctx.state(), decoded).collect().await?;
+        let actual = ScalarValue::try_from_array(batches[0].column(0), 0)?;
+        assert_eq!(actual.to_string(), expected);
+        assert_eq!(calls.load(Ordering::Relaxed), count);
+    }
+    Ok(())
+}

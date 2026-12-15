@@ -66,6 +66,10 @@ impl StreamingTable {
         self
     }
 
+    pub(crate) fn is_infinite(&self) -> bool {
+        self.infinite
+    }
+
     /// Sets the existing ordering of streaming table.
     pub fn with_sort_order(mut self, sort_order: Vec<SortExpr>) -> Self {
         self.sort_order = sort_order;

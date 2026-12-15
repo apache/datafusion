@@ -258,14 +258,12 @@ fn peel_wrappers(mut plan: LogicalPlan) -> (Vec<Wrapper>, LogicalPlan) {
                 wrappers.push(Wrapper::Projection { expr, schema });
                 plan = Arc::unwrap_or_clone(input);
             }
-            LogicalPlan::SubqueryAlias(SubqueryAlias {
-                input,
-                alias,
-                schema,
-                ..
-            }) => {
-                wrappers.push(Wrapper::SubqueryAlias { alias, schema });
-                plan = Arc::unwrap_or_clone(input);
+            LogicalPlan::SubqueryAlias(alias) if !alias.has_scalar_occurrence() => {
+                wrappers.push(Wrapper::SubqueryAlias {
+                    alias: alias.alias,
+                    schema: alias.schema,
+                });
+                plan = Arc::unwrap_or_clone(alias.input);
             }
             other => return (wrappers, other),
         }

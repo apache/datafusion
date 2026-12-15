@@ -13,14 +13,27 @@ use sqlparser::ast::{
 };
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
-    /// Convert sql [OrderByExpr] to `Vec<Expr>`.
-    ///
-    /// `input_schema` and `additional_schema` are used to resolve column references in the order-by expressions.
-    /// `input_schema` is the schema of the input logical plan, typically derived from the SELECT list.
-    ///
-    /// Usually order-by expressions can only reference the input plan's columns.
-    /// But the `SELECT ... FROM ... ORDER BY ...` syntax is a special case. Besides the input schema,
-    /// it can reference an `additional_schema` derived from the `FROM` clause.
+    // An output name can disambiguate a bare sort key even if the input
+    // supplies multiple candidates. A subexpression has its own visibility.
+    pub(crate) fn ordering_expr(
+        &self,
+        expr: SQLExpr,
+        output: &DFSchema,
+        inputs: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        if let SQLExpr::Identifier(id) = &expr {
+            let name = self.ident_normalizer.normalize(id.clone());
+            if output.has_column_with_unqualified_name(&name) {
+                return self.sql_expr_to_logical_expr(expr, output, planner_context);
+            }
+        }
+        self.sql_expr_to_logical_expr(expr, inputs, planner_context)
+    }
+
+    /// Convert SQL ORDER BY expressions to sort expressions.
+    /// `input_schema` supplies result names and positions. A SELECT can also
+    /// supply a distinct schema for names inside an expression.
     ///
     /// If `literal_to_column` is true, treat any numeric literals (e.g. `2`) as a 1 based index into the
     /// SELECT list (e.g. `SELECT a, b FROM table ORDER BY 2`). Literals only reference the `input_schema`.
@@ -32,22 +45,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
         literal_to_column: bool,
-        additional_schema: Option<&DFSchema>,
+        expression_schema: Option<&DFSchema>,
     ) -> Result<Vec<SortExpr>> {
         if order_by_exprs.is_empty() {
             return Ok(vec![]);
         }
 
-        let mut combined_schema;
-        let order_by_schema = match additional_schema {
-            Some(schema) => {
-                combined_schema = input_schema.clone();
-                combined_schema.merge(schema);
-                &combined_schema
-            }
-            None => input_schema,
-        };
-
+        let order_by_schema = expression_schema.unwrap_or(input_schema);
         let mut sort_expr_vec = Vec::with_capacity(order_by_exprs.len());
 
         let make_sort_expr = |expr: Expr,
@@ -105,8 +109,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     ))
                 }
                 e => {
-                    let expr = self.sql_expr_to_logical_expr(
+                    let expr = self.ordering_expr(
                         e,
+                        input_schema,
                         order_by_schema,
                         planner_context,
                     )?;

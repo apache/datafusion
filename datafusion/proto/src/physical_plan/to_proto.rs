@@ -9,6 +9,7 @@ use arrow::datatypes::Schema;
 use arrow::ipc::writer::StreamWriter;
 use datafusion_common::{Result, internal_err};
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_expr::set_operation::{NORMALIZE_SET_KEY, is_normalize_set_key_udf};
 use datafusion_physical_expr::{HigherOrderFunctionExpr, ScalarFunctionExpr};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_physical_plan::proto::ExecutionPlanEncodeCtx;
@@ -192,22 +193,50 @@ pub fn serialize_physical_expr_with_converter(
     }
 
     if let Some(expr) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        if is_normalize_set_key_udf(expr.fun()) {
+            let [arg] = expr.args() else {
+                return internal_err!(
+                    "Internal set comparison key requires one argument"
+                );
+            };
+            let return_field = expr.return_field(&Schema::empty())?;
+            return Ok(protobuf::PhysicalExprNode {
+                expr_id,
+                expr_type: Some(ExprType::NormalizeSetKey(Box::new(
+                    protobuf::PhysicalNormalizeSetKeyNode {
+                        expr: Some(Box::new(
+                            proto_converter.physical_expr_to_proto(arg, codec)?,
+                        )),
+                        return_type: Some(return_field.data_type().try_into()?),
+                        nullable: return_field.is_nullable(),
+                        return_field_name: return_field.name().to_string(),
+                        return_field_metadata: return_field.metadata().into(),
+                    },
+                ))),
+            });
+        }
         let mut buf = Vec::new();
         codec.try_encode_udf(expr.fun(), &mut buf)?;
         let return_field = expr.return_field(&Schema::empty())?;
+        let node = protobuf::PhysicalScalarUdfNode {
+            name: expr.name().to_string(),
+            args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
+            fun_definition: (!buf.is_empty()).then_some(buf),
+            return_type: Some(return_field.data_type().try_into()?),
+            nullable: return_field.is_nullable(),
+            return_field_name: return_field.name().to_string(),
+            return_field_metadata: return_field.metadata().into(),
+        };
+        use protobuf::physical_expr_node::ExprType;
         Ok(protobuf::PhysicalExprNode {
             expr_id,
-            expr_type: Some(protobuf::physical_expr_node::ExprType::ScalarUdf(
-                protobuf::PhysicalScalarUdfNode {
-                    name: expr.name().to_string(),
-                    args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
-                    fun_definition: (!buf.is_empty()).then_some(buf),
-                    return_type: Some(return_field.data_type().try_into()?),
-                    nullable: return_field.is_nullable(),
-                    return_field_name: return_field.name().to_string(),
-                    return_field_metadata: return_field.metadata().into(),
+            expr_type: Some(
+                if node.name == NORMALIZE_SET_KEY && node.fun_definition.is_none() {
+                    ExprType::RegisteredScalarUdf(node)
+                } else {
+                    ExprType::ScalarUdf(node)
                 },
-            )),
+            ),
         })
     } else if let Some(expr) = expr.downcast_ref::<HigherOrderFunctionExpr>() {
         let mut buf = Vec::new();

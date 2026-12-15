@@ -4,6 +4,7 @@
 
 //! Serde code to convert from protocol buffers to Rust data structures.
 
+use datafusion_expr::set_operation::{NORMALIZE_SET_KEY, normalize_set_key_udf};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -234,7 +235,36 @@ pub fn parse_physical_expr_with_converter(
         ExprType::Case(_) => CaseExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::Cast(_) => CastExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::TryCast(_) => TryCastExpr::try_from_proto(proto, &decode_ctx)?,
-        ExprType::ScalarUdf(e) => {
+        ExprType::NormalizeSetKey(node) => {
+            let argument = node.expr.as_ref().ok_or_else(|| {
+                proto_error("Internal set comparison key is missing its argument")
+            })?;
+            let argument =
+                proto_converter.proto_to_physical_expr(argument, input_schema, ctx)?;
+            let argument_field = argument.return_field(input_schema)?;
+            let return_field = Field::new(
+                &node.return_field_name,
+                convert_required!(node.return_type)?,
+                node.nullable,
+            )
+            .with_metadata(node.return_field_metadata.clone());
+            if return_field.data_type() != argument_field.data_type()
+                || return_field.is_nullable() != argument_field.is_nullable()
+            {
+                return Err(proto_error(
+                    "Internal set comparison key return type differs from its argument",
+                ));
+            }
+            let udf = normalize_set_key_udf();
+            Arc::new(ScalarFunctionExpr::new(
+                udf.name(),
+                Arc::clone(&udf),
+                vec![argument],
+                Arc::new(return_field),
+                Arc::clone(ctx.task_ctx().session_config().options()),
+            ))
+        }
+        ExprType::ScalarUdf(e) | ExprType::RegisteredScalarUdf(e) => {
             let protobuf::PhysicalScalarUdfNode {
                 name,
                 args,
@@ -244,6 +274,14 @@ pub fn parse_physical_expr_with_converter(
                 return_field_name,
                 return_field_metadata,
             } = e;
+            if matches!(expr_type, ExprType::ScalarUdf(_))
+                && name == NORMALIZE_SET_KEY
+                && fun_definition.is_none()
+            {
+                return Err(proto_error(
+                    "Ambiguous set comparison key in an older protobuf plan. Recreate the plan from its source.",
+                ));
+            }
             let udf = match fun_definition {
                 Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
                 None => ctx

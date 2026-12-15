@@ -50,10 +50,49 @@ SELECT * FROM y;
 The `EXISTS` operator returns all rows where a
 _[correlated subquery](#correlated-subqueries)_ produces one or more matches for
 that row. `NOT EXISTS` returns all rows where a _correlated subquery_ produces
-zero matches for that row. Only _correlated subqueries_ are supported.
+zero matches for that row.
 
 ```sql
 [NOT] EXISTS (subquery)
+```
+
+For supported bounded `EXISTS` queries, the experimental
+`datafusion.optimizer.enable_top_down_decorrelation` option can use a semi join
+directly when the subquery's equality predicates establish a matching local
+column for each outer reference. In the following example, `i.a = i.b` and
+`i.b = o.k` establish that `i.a` can supply the match for `o.k`. The query
+returns two `red` rows, preserving both outer occurrences.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k
+FROM (VALUES ('red'), ('blue'), ('red'), (NULL)) AS o(k)
+WHERE EXISTS (
+    SELECT 1
+    FROM (VALUES ('red', 'red'), ('blue', 'green'), ('blue', NULL)) AS i(a, b)
+    WHERE i.a = i.b AND i.b = o.k
+);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+With the experimental option enabled, a simple `EXISTS` can skip an unused
+scalar expression in its select list. The first query below returns `true`.
+The second raises a scalar cardinality error because `INTERSECT` compares the
+projected values.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT EXISTS (SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v)));
+
+SELECT EXISTS (
+    SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v))
+    INTERSECT SELECT 1
+);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
 ### [ NOT ] IN
@@ -70,6 +109,26 @@ expression [NOT] IN (subquery|list-literal)
 
 The tuple form compares each tuple element with the subquery column at the
 same position, so the subquery must return one column per element.
+
+The experimental top-down optimizer also handles supported bounded scalar,
+lateral and quantified subqueries. A scalar with no matching row returns NULL.
+A projected `IN`, `ANY` or `ALL` can return NULL when a comparison is UNKNOWN
+and no comparison decides the result. In this example `matched` is NULL for
+`k = 1` and false for `k = 2`, whose subquery is empty.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, o.k = ANY (
+    SELECT i.v
+    FROM (VALUES (1, CAST(NULL AS BIGINT))) AS i(k, v)
+    WHERE i.k = o.k
+) AS matched
+FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
 
 #### Examples
 
@@ -411,16 +470,281 @@ current row being processed.
 improve performance. In general correlated subqueries are **less performant**
 than non-correlated subqueries.
 
+The [top-down decorrelation guide](top-down-decorrelation.md) explains the
+experimental option and its limits. A subquery can read columns from
+several enclosing queries. See
+[outer references inside LATERAL](top-down-decorrelation.md#outer-references-inside-lateral)
+for an aggregate that counts rows two levels out.
+
+With top-down decorrelation enabled, the grouping sets in a correlated
+subquery operate on the rows for the current outer binding. In this example
+`ROLLUP` produces a grouped row and a total for key `1`. Key `2` has no
+matching rows, so its empty grouping set produces a total with count `0`.
+`GROUPING(i.k)` identifies the total rows, and their visible grouping key is
+`NULL`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, g.k AS grouped_key, g.is_total, g.n
+FROM (VALUES (1), (2)) AS o(k)
+CROSS JOIN LATERAL (
+  SELECT i.k, GROUPING(i.k) AS is_total, count(*) AS n
+  FROM (VALUES (1), (1)) AS i(k)
+  WHERE i.k = o.k
+  GROUP BY ROLLUP(i.k)
+) AS g
+ORDER BY o.k, g.is_total;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+A correlated set operation compares rows within each outer binding. Here,
+`EXCEPT ALL` removes one left row for each right row with the same value.
+The two outer rows with key `1` each receive a remaining copy of `7`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.v
+FROM (VALUES (10, 1), (20, 1), (30, 2)) AS o(id, k)
+CROSS JOIN LATERAL (
+  SELECT l.v
+  FROM (VALUES (1, 7), (1, 7), (2, 9), (2, 9)) AS l(k, v)
+  WHERE l.k = o.k
+  EXCEPT ALL
+  SELECT r.v
+  FROM (VALUES (1, 7), (2, 9)) AS r(k, v)
+  WHERE r.k = o.k
+) AS s
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Use [ASOF JOIN LATERAL](select.md#asof-join-lateral) when the right-side
+filter refers to the ASOF left input. In the example below, the entire
+ASOF join sits inside a `CROSS JOIN LATERAL`. Its filter reads `o.upper_v`
+from the enclosing query. Each outer binding has its own eligible rows.
+
+At time `10`, the first binding matches time `7`.
+The second binding also admits time `9` and chooses it. The third binding
+has no eligible predecessor and keeps the left row with `NULL` right fields.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, m.ts, m.v
+FROM (VALUES (1, 2), (2, 4), (3, 0)) AS o(id, upper_v)
+CROSS JOIN LATERAL (
+  SELECT r.ts, r.v
+  FROM (VALUES (10)) AS l(ts)
+  ASOF JOIN (
+    SELECT i.ts, i.v
+    FROM (VALUES (7, 1), (9, 3)) AS i(ts, v)
+    WHERE i.v < o.upper_v
+  ) AS r
+  MATCH_CONDITION (l.ts >= r.ts)
+) AS m
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+In supported bounded correlated subqueries, window partitions, `DISTINCT ON`,
+and ordered slices operate on the rows for each outer binding. Window peer
+groups and frames follow the window's own `ORDER BY`. Here `LIMIT 1 OFFSET 1`
+selects the second row for each key. The inner sort puts missing scores last
+and breaks ties by row ID. A key with fewer than two matches keeps its outer
+row with a `NULL` result.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, s.id
+FROM (VALUES (1), (2), (3)) AS o(k)
+LEFT JOIN LATERAL (
+  SELECT i.id
+  FROM (VALUES (1, 10, 5), (1, 11, 5), (1, 12, NULL), (2, 20, 8)) AS i(k, id, score)
+  WHERE i.k = o.k
+  ORDER BY i.score DESC NULLS LAST, i.id
+  LIMIT 1 OFFSET 1
+) AS s ON TRUE
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+A correlated `MATERIALIZED` CTE is evaluated in the scope that declares it.
+A reader inside a nested lateral query still reads the declaring scope's result.
+In this example each pair of readers sees the same row, even when two outer rows
+carry the same key. The PostgreSQL parser dialect enables the `MATERIALIZED` syntax.
+
+```sql
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.lx, s.ry
+FROM (VALUES (1, 10), (2, 20), (3, 20), (4, NULL)) AS o(id, k)
+LEFT JOIN LATERAL (
+  WITH shared(x, y) AS MATERIALIZED (
+    SELECT o.k, o.k + 1 WHERE o.k IS NOT NULL
+  )
+  SELECT l.x AS lx, r.y AS ry
+  FROM shared AS l CROSS JOIN shared AS r
+) AS s ON TRUE
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+RESET datafusion.sql_parser.dialect;
+```
+
+When you convert the logical plan back to SQL, `plan_to_sql` emits one
+`AS MATERIALIZED` definition for both readers inside `LATERAL`. Each reader
+can select different columns. The optimizer can also introduce a materialized
+CTE to share outer keys, for example when a lateral ASOF join compares two
+different right columns with outer limits.
+
+To run that SQL in DataFusion, select the PostgreSQL parser dialect even if
+the original query used the generic dialect. Both the default unparser and
+the PostgreSQL unparser emit `AS MATERIALIZED`. Other dialects must opt in to
+that syntax. A parser error at `MATERIALIZED` during a round trip can occur
+even when the original plan runs successfully. Removing the keyword can
+cause the shared query to run more than once.
+
+The default unparser uses `named_struct` for struct constructors so that
+DataFusion can read them with either parser. For a window or projection
+that uses an internal set comparison key, the unparser can reconstruct
+the key from a `Float32` or `Float64` column. It rejects nested keys and
+computed arguments that it would have to evaluate twice. See
+[the signed-zero example](top-down-decorrelation.md#reconstructing-an-ordered-group).
+
+A correlated set operation makes two different comparisons. In the query
+below, `s.k = o.k` selects rows for one request. If either key is NULL,
+the row fails that test. Then `INTERSECT` compares the selected values
+with the right set. It treats two NULLs as equal.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, t.v
+FROM (VALUES (1, 1), (2, 2), (3, 1), (4, 3)) AS o(id, k)
+CROSS JOIN LATERAL (
+  SELECT s.v FROM (VALUES (1, NULL), (1, NULL), (2, 2), (3, 3)) AS s(k, v)
+  WHERE s.k = o.k
+  INTERSECT
+  SELECT j.v FROM (VALUES (2), (NULL)) AS j(v)
+) AS t
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Requests 1 and 3 each return one NULL. They share a key, but each request
+has its own result. Request 2 returns 2. Replacing `INTERSECT` with `EXCEPT`
+returns only request 4, with value 3. With `EXCEPT ALL`, requests 1 and 3
+also return one NULL each because the right side removes only one of the
+two copies.
+
+A bounded correlated recursive CTE runs a separate sequence of working
+tables for each binding. A binding with an empty seed never enters the recursive
+term. A binding whose working table becomes empty also stops, even if another
+binding keeps iterating and the recursive term contains an aggregate that can
+produce a row on empty input. The example returns `0, 1` for row `1`, `0, 1, 2, 3`
+for row `2`, and no rows for row `3`. With `UNION`, duplicate elimination also
+applies within each binding. A literal ordered slice in the recursive term applies
+to that binding's rows in the current iteration.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.n
+FROM (VALUES (1, 1), (2, 3), (3, -1)) AS o(id, depth)
+CROSS JOIN LATERAL (
+  WITH RECURSIVE walk(n) AS (
+    SELECT 0 WHERE o.depth >= 0
+    UNION ALL
+    SELECT COALESCE(MAX(n) + 1, 0)
+    FROM walk
+    HAVING MAX(n) IS NULL OR MAX(n) < o.depth
+  )
+  SELECT n FROM walk
+) AS s
+ORDER BY o.id, s.n;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+In the SQL that `plan_to_sql` reconstructs from the original plan,
+`o.depth >= 0` stays in the first `SELECT`, called the anchor. The second
+`SELECT` reads the previous iteration's rows from the working table `walk`.
+Request 3 has no anchor row, so its aggregate never runs.
+
+The default and PostgreSQL unparsers support `WITH RECURSIVE` with one
+working table reference in the recursive term. Other dialects must opt in.
+In DataFusion, keep `datafusion.execution.enable_recursive_ctes` enabled and
+use a stopping condition. Use the PostgreSQL parser for `AS MATERIALIZED`.
+In the optimized plan, a `CASE` expression supplies the aggregate result for
+a missing group. The unparser keeps that expression inside the recursive
+term, so a request with no anchor row still produces no rows.
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer
-query and executes independently.
-The inner query executes first, and then passes the results to the outer query.
+query. An independent scalar subquery can share its result across outer rows.
 
 ### Scalar subqueries
 
 A **scalar** subquery returns a single value (one column of one row).
 If no rows are returned, the subquery returns NULL.
+
+With top-down decorrelation enabled, a scalar subquery in a `CASE` arm in a
+projection runs when an input row selects that arm. In this example both
+rows return `7`. If a row selects the `THEN` arm, the subquery raises a
+cardinality error because it returns two rows.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT CASE WHEN o.active THEN (SELECT i.n FROM (VALUES (1), (2)) AS i(n))
+            ELSE 7
+       END AS result
+FROM (VALUES (false), (NULL)) AS o(active);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+When `plan_to_sql` reconstructs a scalar subquery from an optimized projection
+or filter, it keeps the subquery in the branch that needs its value. In this
+example, the first request returns `7` without casting `'bad'`. The second
+executes the subquery and gets NULL because no row matches. The third gets
+`42`. Changing the first flag to `true` raises a cast error.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, CASE WHEN o.active THEN (
+  SELECT CAST(i.v AS BIGINT)
+  FROM (VALUES (1, 'bad'), (3, '42')) AS i(id, v)
+  WHERE i.id = o.id
+) ELSE 7 END AS result
+FROM (VALUES (1, false), (2, true), (3, true)) AS o(id, active)
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Writing `SELECT (SELECT random()) AS a, (SELECT random()) AS b` creates two
+independent subqueries. A logical plan can instead use the same scalar
+occurrence twice. The unparser rejects that plan because copying the SQL
+would draw a second sample. It also rejects a per-row scalar with no outer
+reference when SQL could share one result across rows.
+
+Filter pushdown can move a calculation such as `CAST(token AS BIGINT)` into
+a conditional scalar's arguments. Evaluating that cast before `CASE` could
+fail on a row that should skip the subquery. Moving it into the subquery
+could hide the error when the inner table is empty. The unparser rejects
+such plans when it cannot preserve the calculation's evaluation.
 
 ### Non-scalar subqueries
 

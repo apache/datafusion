@@ -26,7 +26,7 @@ use crate::logical_plan::{
 use crate::select_expr::SelectExpr;
 use crate::utils::{
     Columnizer, can_hash, check_all_columns_from_schema, compare_sort_expr,
-    expand_qualified_wildcard, expand_wildcard, expr_to_columns,
+    expand_qualified_wildcard, expand_wildcard_with_using, expr_to_columns,
     find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
     passthrough_field_index, split_conjunction_owned,
 };
@@ -43,6 +43,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::file_options::file_type::FileType;
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, NullEquality,
     Result, ScalarValue, TableReference, ToDFSchema, UnnestOptions, exec_err,
@@ -852,6 +853,7 @@ impl LogicalPlanBuilder {
                 input,
                 mut expr,
                 schema: _,
+                sql_bindings,
             }) if missing_cols.iter().all(|c| input.schema().has_column(c)) => {
                 let mut missing_exprs = missing_cols
                     .iter()
@@ -866,7 +868,11 @@ impl LogicalPlanBuilder {
                     Self::ambiguous_distinct_check(&missing_exprs, missing_cols, &expr)?;
                 }
                 expr.extend(missing_exprs);
-                project(Arc::unwrap_or_clone(input), expr)
+                let mut plan = project(Arc::unwrap_or_clone(input), expr)?;
+                if let LogicalPlan::Projection(projection) = &mut plan {
+                    projection.sql_bindings = sql_bindings;
+                }
+                Ok(plan)
             }
             _ => {
                 let is_distinct =
@@ -967,6 +973,22 @@ impl LogicalPlanBuilder {
                     .cloned(),
             );
 
+            sort.expr.apply(|expr| {
+                if let Expr::ScalarSubquery(subquery) = expr {
+                    // A sort can demand a capture its SELECT list did not project.
+                    missing_cols.extend(subquery.outer_ref_columns.iter().filter_map(
+                        |capture| match capture {
+                            Expr::OuterReferenceColumn(_, column)
+                                if !schema.has_column(column) =>
+                            {
+                                Some(column.clone())
+                            }
+                            _ => None,
+                        },
+                    ));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
             Ok(())
         })?;
 
@@ -1631,6 +1653,16 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         is_all: bool,
     ) -> Result<LogicalPlan> {
+        if is_all {
+            use crate::set_operation::{SetOperation, SetOperationKind};
+
+            let kind = if join_type == JoinType::LeftSemi {
+                SetOperationKind::IntersectAll
+            } else {
+                SetOperationKind::ExceptAll
+            };
+            return SetOperation::plan(left_plan, right_plan, kind);
+        }
         let left_len = left_plan.schema().fields().len();
         let right_len = right_plan.schema().fields().len();
 
@@ -1649,23 +1681,9 @@ impl LogicalPlanBuilder {
         let left_plan = left_builder.build()?;
         let right_plan = right_builder.build()?;
 
-        let join_keys = left_plan
-            .schema()
-            .fields()
-            .iter()
-            .zip(right_plan.schema().fields().iter())
-            .map(|(left_field, right_field)| {
-                (
-                    (Column::from_name(left_field.name())),
-                    (Column::from_name(right_field.name())),
-                )
-            })
-            .unzip();
-        let mut left_builder = LogicalPlanBuilder::from(left_plan);
-        if !is_all {
-            left_builder = left_builder.distinct()?;
-        }
-        left_builder
+        let join_keys = (left_plan.schema().columns(), right_plan.schema().columns());
+        LogicalPlanBuilder::from(left_plan)
+            .distinct()?
             .join_detailed(
                 right_plan,
                 join_type,
@@ -2226,8 +2244,7 @@ fn project_with_validation(
         match e.into() {
             SelectExpr::Wildcard(opt) => {
                 has_wildcard = true;
-                let expanded = expand_wildcard(plan.schema(), &plan, Some(&opt))?;
-                apply_replace(expanded, opt.replace.as_ref())?
+                expand_wildcard_with_replace(plan.schema(), plan.using_columns()?, &opt)?
                     .into_iter()
                     .try_for_each(push_validated)?;
             }
@@ -2269,6 +2286,25 @@ fn project_with_validation(
     // `columnizer` borrows `plan`, which moves into the projection below.
     drop(columnizer);
     Projection::try_new(projected_expr, Arc::new(plan)).map(LogicalPlan::Projection)
+}
+
+/// Expand a wildcard using the caller's visible USING groups before applying
+/// exclusions and replacements. SQL knows the query boundaries that a plan
+/// traversal would cross.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn expand_wildcard_with_replace(
+    schema: &DFSchema,
+    using_columns: Vec<HashSet<Column>>,
+    options: &crate::expr::WildcardOptions,
+) -> Result<Vec<Expr>> {
+    let expanded = expand_wildcard_with_using(schema, using_columns, Some(options))?;
+    apply_replace(expanded, options.replace.as_ref())
 }
 
 /// Applies a wildcard's REPLACE statement, if it has one, to the columns the

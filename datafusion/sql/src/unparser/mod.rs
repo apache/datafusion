@@ -5,15 +5,20 @@
 //! [`Unparser`] for converting `Expr` to SQL text
 
 pub mod ast;
+mod cte;
 mod expr;
 mod plan;
 mod rewrite;
+mod scope;
 mod utils;
 
 use self::dialect::{DefaultDialect, Dialect};
 use crate::unparser::extension_unparser::UserDefinedLogicalNodeUnparser;
+use datafusion_expr::MaterializedCteId;
+use datafusion_expr::expr::SqlAggregateBinding;
 pub use expr::expr_to_sql;
 pub use plan::plan_to_sql;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 pub mod dialect;
 pub mod extension_unparser;
@@ -45,6 +50,14 @@ pub struct Unparser<'a> {
     dialect: &'a dyn Dialect,
     pretty: bool,
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
+    names: Option<Arc<scope::PlanNames>>,
+    ctes: HashSet<MaterializedCteId>,
+    work_table: Option<Arc<cte::WorkTableBinding>>,
+    inputs: scope::SelectInputs,
+    outer_inputs: Vec<scope::SelectInputs>,
+    next_alias: usize,
+    positional_output: bool,
+    outer_aggregates: Option<Arc<HashMap<usize, SqlAggregateBinding>>>,
 }
 
 impl<'a> Unparser<'a> {
@@ -53,6 +66,36 @@ impl<'a> Unparser<'a> {
             dialect,
             pretty: false,
             extension_unparsers: vec![],
+            outer_aggregates: None,
+            names: None,
+            ctes: HashSet::new(),
+            work_table: None,
+            inputs: scope::SelectInputs::default(),
+            outer_inputs: vec![],
+            next_alias: 0,
+            positional_output: false,
+        }
+    }
+
+    fn correlated_query(&self) -> Self {
+        let mut nested = self.same_query();
+        nested.outer_inputs.push(std::mem::take(&mut nested.inputs));
+        nested
+    }
+
+    fn same_query(&self) -> Self {
+        Self {
+            dialect: self.dialect,
+            pretty: self.pretty,
+            extension_unparsers: self.extension_unparsers.clone(),
+            outer_aggregates: self.outer_aggregates.clone(),
+            names: self.names.clone(),
+            ctes: self.ctes.clone(),
+            work_table: self.work_table.clone(),
+            inputs: self.inputs.clone(),
+            outer_inputs: self.outer_inputs.clone(),
+            next_alias: self.next_alias,
+            positional_output: self.positional_output,
         }
     }
 
@@ -119,10 +162,6 @@ impl<'a> Unparser<'a> {
 
 impl Default for Unparser<'_> {
     fn default() -> Self {
-        Self {
-            dialect: &DefaultDialect {},
-            pretty: false,
-            extension_unparsers: vec![],
-        }
+        Self::new(&DefaultDialect {})
     }
 }

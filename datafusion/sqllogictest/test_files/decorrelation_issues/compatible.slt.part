@@ -1,0 +1,1039 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# https://github.com/apache/datafusion/issues/8241
+
+# literal NOT IN is UNKNOWN
+query B rowsort
+SELECT 1 NOT IN (3, NULL) IS NULL;
+----
+true
+
+# literal NOT IN filter
+query T rowsort
+SELECT 'qualified filter' WHERE 1 NOT IN (3, NULL);
+----
+
+# VALUES subquery NOT IN filter
+query T rowsort
+SELECT 'qualified filter' WHERE 1 NOT IN (SELECT * FROM (VALUES (3), (NULL)) my_tab);
+----
+
+statement ok
+CREATE TABLE t1 (a INT);
+
+statement ok
+CREATE TABLE t2 (a INT);
+
+statement ok
+INSERT INTO t1 VALUES (1);
+
+statement ok
+INSERT INTO t2 VALUES (3), (NULL);
+
+# base tables NOT IN filter
+query I rowsort
+SELECT * FROM t1 WHERE a NOT IN (SELECT a FROM t2);
+----
+
+# base tables EXPLAIN
+statement ok
+EXPLAIN SELECT * FROM t1 WHERE a NOT IN (SELECT a FROM t2);
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/23534
+
+statement ok
+CREATE TABLE t0 (grp VARCHAR NOT NULL, sort_key BIGINT NOT NULL);
+
+statement ok
+INSERT INTO t0 VALUES ('physical_second', 2), ('sorted_first', 1);
+
+# offset
+query TI rowsort
+SELECT grp, sort_key FROM t0 ORDER BY sort_key ASC NULLS LAST OFFSET 1;
+----
+physical_second 2
+
+# outer grouping
+query TI
+SELECT grp, COUNT(*) AS n FROM (SELECT grp, sort_key FROM t0 ORDER BY sort_key ASC NULLS LAST OFFSET 1) q GROUP BY grp ORDER BY grp;
+----
+physical_second 1
+
+# EXPLAIN VERBOSE outer grouping
+statement ok
+EXPLAIN VERBOSE SELECT grp, COUNT(*) AS n FROM (SELECT grp, sort_key FROM t0 ORDER BY sort_key ASC NULLS LAST OFFSET 1) q GROUP BY grp ORDER BY grp;
+
+statement ok
+DROP TABLE t0;
+
+# https://github.com/apache/datafusion/issues/24960
+
+statement ok
+CREATE TABLE t1 (t1_int INT);
+
+statement ok
+INSERT INTO t1 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE t2 (t2_int INT);
+
+statement ok
+INSERT INTO t2 VALUES (2);
+
+# EXISTS
+query I
+SELECT t1.t1_int FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t1.t1_int = t2.t2_int) ORDER BY 1;
+----
+1
+2
+3
+
+# NOT EXISTS
+query I
+SELECT t1.t1_int FROM t1 WHERE NOT EXISTS (SELECT count(*) FROM t2 WHERE t1.t1_int = t2.t2_int) ORDER BY 1;
+----
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/25347
+
+statement ok
+CREATE TABLE t_out (id INT, g INT);
+
+statement ok
+INSERT INTO t_out VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE TABLE t_in (id INT, g INT);
+
+statement ok
+INSERT INTO t_in VALUES (1, 1), (NULL, 2);
+
+# matrix A1
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in) ORDER BY id;
+----
+
+# matrix A2
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in) ORDER BY id;
+----
+
+# matrix A3
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g) ORDER BY id;
+----
+1
+
+# matrix A4
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g) ORDER BY id;
+----
+
+# matrix A5
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g) ORDER BY id;
+----
+2
+
+# matrix A6
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g) ORDER BY id;
+----
+2
+
+# matrix B1
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in) OR g = 99 ORDER BY id;
+----
+
+# matrix B2
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in) OR g = 99 ORDER BY id;
+----
+
+# matrix B3
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g) OR g = 99 ORDER BY id;
+----
+1
+
+# matrix B4
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g) OR g = 99 ORDER BY id;
+----
+
+# matrix B5
+query I
+SELECT id FROM t_out WHERE 3 NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g) OR g = 99 ORDER BY id;
+----
+2
+
+# matrix B6
+query I
+SELECT id FROM t_out WHERE id NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g) OR g = 99 ORDER BY id;
+----
+2
+
+# matrix C1
+query I
+SELECT id FROM t_out WHERE (3 NOT IN (SELECT id FROM t_in)) IS NULL ORDER BY id;
+----
+1
+2
+
+# matrix C2
+query I
+SELECT id FROM t_out WHERE (id NOT IN (SELECT id FROM t_in)) IS NULL ORDER BY id;
+----
+2
+
+# matrix C3
+query I
+SELECT id FROM t_out WHERE (3 NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g)) IS NULL ORDER BY id;
+----
+2
+
+# matrix C4
+query I
+SELECT id FROM t_out WHERE (id NOT IN (SELECT id FROM t_in WHERE t_in.g = t_out.g)) IS NULL ORDER BY id;
+----
+2
+
+# matrix C5
+query I
+SELECT id FROM t_out WHERE (3 NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g)) IS NULL ORDER BY id;
+----
+1
+
+# matrix C6
+query I
+SELECT id FROM t_out WHERE (id NOT IN (SELECT id FROM t_in WHERE t_in.g > t_out.g)) IS NULL ORDER BY id;
+----
+1
+
+statement ok
+DROP TABLE t_in;
+
+statement ok
+DROP TABLE t_out;
+
+# https://github.com/apache/datafusion/issues/25480
+
+statement ok
+CREATE TABLE t1 (id INT, z INT);
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20), (NULL, 30), (4, 40);
+
+statement ok
+CREATE TABLE t2 (id INT, z INT);
+
+statement ok
+INSERT INTO t2 VALUES (1, 5), (NULL, 50), (5, 10);
+
+# matrix Q1
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.id = t1.id) ORDER BY id;
+----
+2
+4
+NULL
+
+# matrix Q2
+query I rowsort
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.id = t1.id) OR z = 40;
+----
+2
+4
+NULL
+
+# matrix Q3
+query I rowsort
+SELECT id FROM t1 WHERE (id NOT IN (SELECT t2.id FROM t2 WHERE t2.id = t1.id)) IS NULL;
+----
+
+# matrix Q4
+query IB rowsort
+SELECT id, id NOT IN (SELECT t2.id FROM t2 WHERE t2.id = t1.id) AS m FROM t1;
+----
+1 false
+2 true
+4 true
+NULL true
+
+# matrix Q5
+query I rowsort
+SELECT id FROM t1 WHERE id IN (SELECT t2.id FROM t2 WHERE t2.id = t1.id);
+----
+1
+
+# matrix C1
+query I rowsort
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.z = t1.z);
+----
+1
+2
+4
+NULL
+
+# matrix C2
+query I rowsort
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2);
+----
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/25808
+
+statement ok
+CREATE TABLE po (k INT);
+
+statement ok
+INSERT INTO po VALUES (0), (5);
+
+statement ok
+CREATE TABLE pb (x INT, y INT);
+
+statement ok
+INSERT INTO pb VALUES (1, 1), (1, 2), (2, 3);
+
+# LATERAL DISTINCT =
+query II
+SELECT po.k, s.x FROM po, LATERAL (SELECT DISTINCT pb.x FROM pb WHERE pb.y = po.k) AS s ORDER BY po.k, s.x;
+----
+
+statement ok
+DROP TABLE pb;
+
+statement ok
+DROP TABLE po;
+
+# https://github.com/apache/datafusion/issues/26014
+
+statement ok
+CREATE TABLE o (d DATE);
+
+statement ok
+INSERT INTO o VALUES (DATE '2024-01-01'), (DATE '2024-01-02');
+
+statement ok
+CREATE TABLE es (s VARCHAR);
+
+statement ok
+INSERT INTO es VALUES ('2024-01-01'), ('2024-01-01T10:00:00'), ('2024-01-02');
+
+# reference LEFT JOIN
+query DI rowsort
+SELECT o.d, count(es.s) FROM o LEFT JOIN es ON es.s = o.d GROUP BY o.d;
+----
+2024-01-01 2
+2024-01-02 1
+
+statement ok
+DROP TABLE es;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/26032
+
+statement ok
+CREATE TABLE o (k INT);
+
+statement ok
+INSERT INTO o VALUES (1), (2), (5);
+
+statement ok
+CREATE TABLE i (id INT, y INT);
+
+statement ok
+INSERT INTO i VALUES (1, 1), (2, 2);
+
+# different IN probe
+query I
+SELECT o.k FROM o WHERE abs(o.k) IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k;
+----
+1
+2
+
+# EXISTS
+query I
+SELECT o.k FROM o WHERE EXISTS (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k;
+----
+1
+2
+
+# ROLLUP control
+query I
+SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM i WHERE i.y = o.k GROUP BY ROLLUP(i.y)) ORDER BY o.k;
+----
+1
+2
+
+statement ok
+DROP TABLE i;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/26234
+
+statement ok
+CREATE TABLE test (k INT);
+
+statement ok
+INSERT INTO test VALUES (1), (2);
+
+# equivalent cross join
+query I rowsort
+SELECT DISTINCT "outer".k FROM test "outer", test one, test two WHERE one.k = "outer".k AND two.k = "outer".k + 1;
+----
+1
+
+statement ok
+DROP TABLE test;
+
+# https://github.com/apache/datafusion/issues/26508
+
+# uncorrelated nested aggregates
+query III
+SELECT x.a,
+    (SELECT count(*) FROM (SELECT max(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = 2)) AS v1,
+    (SELECT max(n) FROM (SELECT count(*) AS n FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = 2)) AS v2
+FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+----
+1 1 0
+2 1 0
+
+# projection over inner aggregate
+query II
+SELECT x.a, (SELECT n + 1 FROM (SELECT count(*) AS n FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a)) FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+----
+1 2
+2 1
+
+# https://github.com/apache/datafusion/issues/25283
+
+statement ok
+CREATE TABLE t1 (k INT);
+
+statement ok
+INSERT INTO t1 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE t2 (v INT);
+
+statement ok
+INSERT INTO t2 VALUES (1), (1), (3);
+
+# equivalent count
+query I rowsort
+SELECT k FROM t1 WHERE (SELECT count(*) FROM t2 WHERE t2.v = t1.k) > 1;
+----
+1
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/25336
+
+statement ok
+CREATE TABLE t1 (id INT, z INT);
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20), (NULL, 30), (4, 40);
+
+statement ok
+CREATE TABLE t2 (id INT, z INT);
+
+statement ok
+INSERT INTO t2 VALUES (1, 5), (NULL, 50);
+
+# Q1
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.z < t1.z) ORDER BY id;
+----
+2
+4
+
+# Q2
+query I
+SELECT id FROM t1 WHERE NOT (id IN (SELECT t2.id FROM t2 WHERE t2.z < t1.z)) ORDER BY id;
+----
+2
+4
+
+# Q3
+query I
+SELECT id FROM t1 WHERE NOT (id IN (SELECT t2.id FROM t2 WHERE t2.z < t1.z)) OR id = 4 ORDER BY id;
+----
+2
+4
+
+# CTL
+query I
+SELECT id FROM t1 WHERE id IN (SELECT t2.id FROM t2 WHERE t2.z < t1.z) ORDER BY id;
+----
+1
+
+# Q4
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.z < 40) ORDER BY id;
+----
+2
+4
+
+# Q5
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.z < 100) ORDER BY id;
+----
+
+# Q6
+query I
+SELECT id FROM t1 WHERE id NOT IN (SELECT t2.id FROM t2 WHERE t2.z > t1.z) ORDER BY id;
+----
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/25519
+
+statement ok
+CREATE TABLE o (k INT);
+
+statement ok
+INSERT INTO o VALUES (1), (2), (NULL), (4), (5);
+
+statement ok
+CREATE TABLE i (k INT);
+
+statement ok
+INSERT INTO i VALUES (1), (NULL), (5), (2);
+
+# ROLLUP IN
+query IB
+SELECT o.k, o.k IN (SELECT i.k FROM i WHERE i.k = o.k GROUP BY ROLLUP(i.k)) AS m FROM o ORDER BY o.k;
+----
+1 true
+2 true
+4 NULL
+5 true
+NULL NULL
+
+statement ok
+DROP TABLE i;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/25792
+
+statement ok
+CREATE TABLE o (k INT);
+
+statement ok
+INSERT INTO o VALUES (1), (2), (5);
+
+statement ok
+CREATE TABLE b (id INT, y INT);
+
+statement ok
+INSERT INTO b VALUES (1, 1), (2, 2);
+
+# window EXISTS
+query I
+SELECT o.k FROM o WHERE EXISTS (SELECT 1 FROM (SELECT b.id, row_number() OVER (ORDER BY b.id) AS rn FROM (SELECT * FROM b WHERE b.y = o.k) AS b) AS w WHERE w.rn = 1) ORDER BY o.k;
+----
+1
+2
+
+# window LATERAL
+query III
+SELECT o.k, w.id, w.rn FROM o, LATERAL (SELECT b.id, row_number() OVER (ORDER BY b.id) AS rn FROM (SELECT * FROM b WHERE b.y = o.k) AS b) AS w ORDER BY o.k;
+----
+1 1 1
+2 2 1
+
+statement ok
+DROP TABLE b;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/25834
+
+statement ok
+CREATE TABLE o (k INT);
+
+statement ok
+INSERT INTO o VALUES (1), (2);
+
+statement ok
+CREATE TABLE l (id INT, ts INT);
+
+statement ok
+INSERT INTO l VALUES (1, 10);
+
+statement ok
+CREATE TABLE r (ts INT, val INT);
+
+statement ok
+INSERT INTO r VALUES (5, 1), (8, 2);
+
+# uncorrelated ASOF control
+query I rowsort
+SELECT r.ts AS rts FROM l ASOF JOIN (SELECT * FROM r WHERE r.val = 1) AS r MATCH_CONDITION (l.ts >= r.ts);
+----
+5
+
+statement ok
+DROP TABLE r;
+
+statement ok
+DROP TABLE l;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/26619
+
+statement ok
+CREATE TABLE t (a INT);
+
+statement ok
+INSERT INTO t VALUES (1), (2);
+
+# HAVING cast control
+query I rowsort
+SELECT a FROM t GROUP BY a, CAST(a AS VARCHAR) HAVING a > (SELECT min(a) FROM t);
+----
+2
+
+statement ok
+DROP TABLE t;
+
+# https://github.com/apache/datafusion/issues/24513
+
+# empty scalar
+query I rowsort
+SELECT (SELECT 1 WHERE FALSE) AS scalar_value;
+----
+NULL
+
+# empty scalar is NULL
+query B rowsort
+SELECT (SELECT 1 WHERE FALSE) IS NULL AS is_null;
+----
+true
+
+statement ok
+CREATE VIEW empty_scalars AS SELECT (SELECT 1 WHERE FALSE) AS scalar_value;
+
+# empty scalar output nullability
+query TTT rowsort
+DESCRIBE empty_scalars;
+----
+scalar_value Int64 YES
+
+statement ok
+DROP VIEW empty_scalars;
+
+# https://github.com/apache/datafusion/issues/25258
+
+statement ok
+CREATE TABLE emp (id INT, name TEXT, salary INT);
+
+statement ok
+INSERT INTO emp VALUES
+           (1,'Alice',5000),(2,'Bob',6000),(3,'Carol',7000),
+           (4,'Dave',8000),(5,'Eve',9000),(6,'Frank',10000);
+
+# greater ANY
+query I rowsort
+SELECT id FROM emp WHERE salary > ANY (SELECT salary FROM emp WHERE id <= 3);
+----
+2
+3
+4
+5
+6
+
+# greater ALL
+query I rowsort
+SELECT id FROM emp WHERE salary > ALL (SELECT salary FROM emp WHERE id <= 2);
+----
+3
+4
+5
+6
+
+# equal ANY
+query I rowsort
+SELECT id FROM emp WHERE salary = ANY (SELECT salary FROM emp WHERE id <= 2);
+----
+1
+2
+
+# alias control
+query I rowsort
+SELECT e.id FROM emp e WHERE e.salary > ANY (SELECT s.salary FROM emp s WHERE s.id <= 3);
+----
+2
+3
+4
+5
+6
+
+statement ok
+DROP TABLE emp;
+
+# https://github.com/apache/datafusion/issues/25340
+
+statement ok
+CREATE TABLE t1(id INT);
+
+statement ok
+INSERT INTO t1 VALUES (1), (2);
+
+statement ok
+CREATE TABLE t2(id INT);
+
+statement ok
+INSERT INTO t2 VALUES (1), (NULL);
+
+# literal
+query I
+SELECT id FROM t1 WHERE 3 NOT IN (SELECT id FROM t2) ORDER BY id;
+----
+
+# explicit NOT
+query I
+SELECT id FROM t1 WHERE NOT (3 IN (SELECT id FROM t2)) ORDER BY id;
+----
+
+# OR
+query I
+SELECT id FROM t1 WHERE 3 NOT IN (SELECT id FROM t2) OR id = 1 ORDER BY id;
+----
+1
+
+# IS NULL
+query I
+SELECT id FROM t1 WHERE (3 NOT IN (SELECT id FROM t2)) IS NULL ORDER BY id;
+----
+1
+2
+
+# matching literal
+query I
+SELECT id FROM t1 WHERE 1 NOT IN (SELECT id FROM t2) ORDER BY id;
+----
+
+# filter removes NULL
+query I
+SELECT id FROM t1 WHERE 3 NOT IN (SELECT id FROM t2 WHERE id IS NOT NULL) ORDER BY id;
+----
+1
+2
+
+# computed probe
+query I
+SELECT id FROM t1 WHERE id + 2 NOT IN (SELECT id FROM t2) ORDER BY id;
+----
+
+# scalar projection
+query B rowsort
+SELECT 3 NOT IN (SELECT id FROM t2) AS r;
+----
+NULL
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+# https://github.com/apache/datafusion/issues/25473
+
+statement ok
+CREATE TABLE o(x INT NOT NULL);
+
+statement ok
+INSERT INTO o VALUES (1), (2);
+
+statement ok
+CREATE TABLE on2(x INT);
+
+statement ok
+INSERT INTO on2 VALUES (1), (2);
+
+statement ok
+CREATE TABLE i(id INT NOT NULL);
+
+statement ok
+INSERT INTO i VALUES (1), (3);
+
+statement ok
+CREATE TABLE ie(id INT NOT NULL);
+
+# cast NULL
+query I rowsort
+SELECT x FROM o WHERE CAST(NULL AS INT) NOT IN (SELECT id FROM i);
+----
+
+# untyped NULL
+query I rowsort
+SELECT x FROM o WHERE NULL NOT IN (SELECT id FROM i);
+----
+
+# NULLIF
+query I rowsort
+SELECT x FROM o WHERE NULLIF(1, 1) NOT IN (SELECT id FROM i);
+----
+
+# OR
+query I rowsort
+SELECT x FROM o WHERE CAST(NULL AS INT) NOT IN (SELECT id FROM i) OR x = 99;
+----
+
+# NOT
+query I rowsort
+SELECT x FROM o WHERE NOT (CAST(NULL AS INT) NOT IN (SELECT id FROM i));
+----
+
+# empty set
+query I rowsort
+SELECT x FROM o WHERE CAST(NULL AS INT) NOT IN (SELECT id FROM ie);
+----
+1
+2
+
+# absent literal
+query I rowsort
+SELECT x FROM o WHERE 5 NOT IN (SELECT id FROM i);
+----
+1
+2
+
+# projected NULL
+query B rowsort
+SELECT CAST(NULL AS INT) NOT IN (SELECT id FROM i) AS m;
+----
+NULL
+
+statement ok
+DROP TABLE ie;
+
+statement ok
+DROP TABLE i;
+
+statement ok
+DROP TABLE on2;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/25474
+
+statement ok
+CREATE TABLE o(x INT NOT NULL);
+
+statement ok
+INSERT INTO o VALUES (1), (2);
+
+statement ok
+CREATE TABLE on2(x INT);
+
+statement ok
+INSERT INTO on2 VALUES (1), (2);
+
+statement ok
+CREATE TABLE i(id INT NOT NULL);
+
+statement ok
+INSERT INTO i VALUES (1), (3);
+
+statement ok
+CREATE TABLE ie(id INT NOT NULL);
+
+# CASE
+query I rowsort
+SELECT x FROM o WHERE (CASE WHEN x > 100 THEN 1 END) NOT IN (SELECT id FROM i);
+----
+
+# NULLIF
+query I rowsort
+SELECT x FROM o WHERE NULLIF(x, x) NOT IN (SELECT id FROM i);
+----
+
+# arithmetic
+query I rowsort
+SELECT x FROM o WHERE x + CAST(NULL AS INT) NOT IN (SELECT id FROM i);
+----
+
+# OR
+query I rowsort
+SELECT x FROM o WHERE (CASE WHEN x > 100 THEN 1 END) NOT IN (SELECT id FROM i) OR x = 99;
+----
+
+# nullable base
+query I rowsort
+SELECT x FROM on2 WHERE (CASE WHEN x > 100 THEN 1 END) NOT IN (SELECT id FROM i);
+----
+
+# empty set
+query I rowsort
+SELECT x FROM o WHERE (CASE WHEN x > 100 THEN 1 END) NOT IN (SELECT id FROM ie);
+----
+1
+2
+
+# inner NULL control
+query I rowsort
+SELECT x FROM o WHERE x NOT IN (SELECT CASE WHEN id > 100 THEN id END FROM i);
+----
+
+statement ok
+DROP TABLE ie;
+
+statement ok
+DROP TABLE i;
+
+statement ok
+DROP TABLE on2;
+
+statement ok
+DROP TABLE o;
+
+# https://github.com/apache/datafusion/issues/27535
+
+# aliased COUNT
+query II rowsort
+SELECT (SELECT count(*) FROM generate_series(1, 2) AS a) AS deux,
+                       (SELECT count(*) FROM generate_series(1, 4) AS b) AS quatre;
+----
+2 4
+
+statement ok
+SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+# physical scalar disabled
+query II rowsort
+SELECT (SELECT count(*) FROM generate_series(1, 2)) AS deux,
+                       (SELECT count(*) FROM generate_series(1, 4)) AS quatre;
+----
+2 4
+
+statement ok
+RESET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
+
+# https://github.com/apache/datafusion/issues/27535
+
+# distinct function inputs
+query II rowsort
+SELECT (SELECT * FROM generate_series(1, 1)) AS first, (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+# reversed inputs
+query II rowsort
+SELECT (SELECT * FROM generate_series(2, 2)) AS first, (SELECT * FROM generate_series(1, 1)) AS second;
+----
+2 1
+
+# range
+query II rowsort
+SELECT (SELECT * FROM range(1, 2)) AS first, (SELECT * FROM range(2, 3)) AS second;
+----
+1 2
+
+# tracker comment COUNT control
+query II rowsort
+SELECT (SELECT count(*) FROM generate_series(1, 2)) AS deux,
+                       (SELECT count(*) FROM generate_series(1, 4)) AS quatre;
+----
+2 4
+
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+# skip logical optimizer
+query II rowsort
+SELECT (SELECT * FROM generate_series(1, 1)) AS first, (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+statement ok
+RESET datafusion.optimizer.max_passes;
+
+# https://github.com/apache/datafusion/issues/5492
+
+statement ok
+CREATE TABLE t1(id INT);
+
+statement ok
+CREATE TABLE t2(id INT);
+
+statement ok
+INSERT INTO t1 VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO t2 VALUES (1), (2), (3);
+
+# LATERAL HAVING with pure outer predicate
+query II rowsort
+SELECT t1.id, sub.cnt FROM t1, LATERAL (SELECT count(*) AS cnt FROM t2 HAVING count(*) > t1.id) AS sub;
+----
+1 3
+2 3
+
+statement ok
+DROP TABLE t2;
+
+statement ok
+DROP TABLE t1;
+
+statement ok
+CREATE TABLE table1(id INT, value INT);
+
+statement ok
+CREATE TABLE table2(ref_id INT, quantity INT);
+
+statement ok
+INSERT INTO table1 VALUES (1, 2), (2, 1);
+
+statement ok
+INSERT INTO table2 VALUES (1, 1), (2, 2);
+
+# nested COUNT EXPLAIN with supplied input
+statement ok
+EXPLAIN SELECT * FROM table1 WHERE value > (SELECT count(*) FROM table2 t2 WHERE t2.ref_id=table1.id AND quantity=(SELECT count(*) FROM table1 t1 WHERE t1.id=table1.id));
+
+statement ok
+DROP TABLE table2;
+
+statement ok
+DROP TABLE table1;

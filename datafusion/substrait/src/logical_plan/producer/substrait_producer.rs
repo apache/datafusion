@@ -5,30 +5,36 @@
 use crate::extensions::Extensions;
 use crate::logical_plan::producer::{
     from_aggregate, from_aggregate_function, from_alias, from_between, from_binary_expr,
-    from_case, from_cast, from_column, from_distinct, from_empty_relation, from_exists,
-    from_filter, from_higher_order_function, from_in_list, from_in_subquery, from_join,
-    from_lambda, from_lambda_variable, from_like, from_limit, from_literal,
-    from_outer_reference_column, from_placeholder, from_projection, from_repartition,
-    from_scalar_function, from_scalar_subquery, from_set_comparison, from_sort,
-    from_subquery_alias, from_table_scan, from_try_cast, from_unary_expr, from_union,
-    from_values, from_window, from_window_function, to_substrait_rel, to_substrait_rex,
-    to_substrait_type_from_field,
+    from_bound_outer_reference, from_case, from_cast, from_column, from_distinct,
+    from_empty_relation, from_exists, from_filter, from_higher_order_function,
+    from_in_list, from_in_subquery, from_join, from_lambda, from_lambda_variable,
+    from_like, from_limit, from_literal, from_outer_reference_column, from_placeholder,
+    from_projection, from_repartition, from_scalar_function, from_scalar_subquery,
+    from_set_comparison, from_sort, from_subquery_alias, from_table_scan, from_try_cast,
+    from_unary_expr, from_union, from_values, from_window, from_window_function,
+    to_substrait_rel, to_substrait_rex, to_substrait_type_from_field,
 };
+use std::sync::Arc;
+
+use crate::logical_plan::materialized_cte::{self, CteScopes};
 use datafusion::arrow::datatypes::FieldRef;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     Column, DFSchemaRef, HashMap, ScalarValue, not_impl_err, substrait_err,
 };
 use datafusion::execution::SessionState;
 use datafusion::execution::registry::SerializerRegistry;
-use datafusion::logical_expr::Subquery;
 use datafusion::logical_expr::expr::{
     Alias, Exists, InList, InSubquery, Lambda, LambdaVariable, Placeholder,
-    SetComparison, WindowFunction,
+    SetComparison, SqlOuterReference, WindowFunction,
 };
+use datafusion::logical_expr::set_operation::SetOperation;
+use datafusion::logical_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion::logical_expr::{
-    Aggregate, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr, Extension,
-    Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias,
-    TableScan, TryCast, Union, Values, Window, expr,
+    Aggregate, AsOfJoin, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr,
+    Extension, Filter, Join, Like, Limit, LogicalPlan, MaterializedCtePlan, Projection,
+    Repartition, Sort, Subquery, SubqueryAlias, TableScan, TryCast, Union, Values,
+    Window, expr,
 };
 use pbjson_types::Any as ProtoAny;
 use substrait::proto::aggregate_rel::Measure;
@@ -170,6 +176,14 @@ pub trait SubstraitProducer: Send + Sync + Sized {
         to_substrait_rel(self, plan)
     }
 
+    /// Encode a materialized definition or a read of its buffered output.
+    fn handle_materialized_cte(
+        &mut self,
+        _plan: &MaterializedCtePlan,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        not_impl_err!("This producer does not support materialized CTEs")
+    }
+
     fn handle_projection(
         &mut self,
         plan: &Projection,
@@ -198,6 +212,14 @@ pub trait SubstraitProducer: Send + Sync + Sized {
 
     fn handle_join(&mut self, plan: &Join) -> datafusion::common::Result<Box<Rel>> {
         from_join(self, plan)
+    }
+
+    /// Encodes an ASOF join as a two-input DataFusion logical extension.
+    fn handle_asof_join(
+        &mut self,
+        plan: &AsOfJoin,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        crate::logical_plan::asof::produce(self, plan)
     }
 
     fn handle_repartition(
@@ -518,8 +540,11 @@ pub trait SubstraitProducer: Send + Sync + Sized {
 pub struct DefaultSubstraitProducer<'a> {
     extensions: Extensions,
     serializer_registry: &'a dyn SerializerRegistry,
+    time_zone: Option<&'a str>,
     lambda_producer: DefaultSubstraitLambdaProducer,
     outer_schemas: Vec<DFSchemaRef>,
+    sql_references: HashMap<usize, SqlOuterReference>,
+    pub(crate) cte_scopes: CteScopes,
 }
 
 impl<'a> DefaultSubstraitProducer<'a> {
@@ -527,13 +552,60 @@ impl<'a> DefaultSubstraitProducer<'a> {
         DefaultSubstraitProducer {
             extensions: Extensions::default(),
             serializer_registry: state.serializer_registry().as_ref(),
+            time_zone: state
+                .config_options()
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|tz| tz.as_str()),
             lambda_producer: DefaultSubstraitLambdaProducer::new(),
             outer_schemas: Vec::new(),
+            sql_references: HashMap::new(),
+            cte_scopes: CteScopes::default(),
         }
+    }
+
+    pub(crate) fn index_sql_references(
+        &mut self,
+        plan: &LogicalPlan,
+    ) -> datafusion::common::Result<()> {
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && let Some(bindings) = projection.sql_bindings()
+            {
+                for binding in &bindings.references {
+                    self.sql_references
+                        .insert(Arc::as_ptr(&binding.reference).addr(), binding.clone());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
     }
 }
 
 impl SubstraitProducer for DefaultSubstraitProducer<'_> {
+    fn handle_subquery_alias(
+        &mut self,
+        plan: &SubqueryAlias,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        let rel = from_subquery_alias(self, plan)?;
+        // Two aliases can read the same buffer. A mark join takes its
+        // result qualifier from the tested input, even after projection.
+        if self.cte_scopes.in_definition() && !plan.has_scalar_occurrence() {
+            crate::logical_plan::input::InputSchema::wrap(self, rel, &plan.schema)
+        } else {
+            Ok(rel)
+        }
+    }
+
+    fn handle_materialized_cte(
+        &mut self,
+        plan: &MaterializedCtePlan,
+    ) -> datafusion::common::Result<Box<Rel>> {
+        materialized_cte::produce(self, plan)
+    }
+
     fn register_function(&mut self, fn_name: String) -> u32 {
         self.extensions.register_function(&fn_name)
     }
@@ -550,6 +622,14 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
         &mut self,
         plan: &Extension,
     ) -> datafusion::common::Result<Box<Rel>> {
+        if let Some(set) = plan.node.as_any().downcast_ref::<SetOperation>() {
+            return super::rel::from_set_operation(self, set, self.time_zone);
+        }
+        if let Some(expansion) =
+            plan.node.as_any().downcast_ref::<TableFunctionExpansion>()
+        {
+            return crate::logical_plan::expansion::produce(self, expansion);
+        }
         let extension_bytes = self
             .serializer_registry
             .serialize_logical_plan(plan.node.as_ref())?;
@@ -582,6 +662,20 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
         Ok(Box::new(Rel {
             rel_type: Some(rel_type),
         }))
+    }
+
+    fn handle_outer_reference_column(
+        &mut self,
+        field: &FieldRef,
+        column: &Column,
+        _schema: &DFSchemaRef,
+    ) -> datafusion::common::Result<Expression> {
+        from_bound_outer_reference(
+            self,
+            column,
+            Some(field),
+            self.sql_references.get(&Arc::as_ptr(field).addr()),
+        )
     }
 
     fn push_outer_schema(&mut self, schema: DFSchemaRef) {

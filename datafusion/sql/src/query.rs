@@ -2,16 +2,23 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use arrow::datatypes::{Field, FieldRef};
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor,
+};
 
-use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
-use datafusion_expr::expr::{Sort, WildcardOptions};
+use datafusion_common::{
+    Column, Constraints, DFSchema, HashMap, HashSet, Result, not_impl_err,
+};
+use datafusion_expr::expr::{Sort, SqlBindingAnnotations, WildcardOptions};
 
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
+    Projection,
 };
 use sqlparser::ast::{
     Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset,
@@ -29,6 +36,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Each query has its own planner context, including CTEs that are visible within that query.
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
+        query_plan_context.sql_bindings = Arc::default();
+        query_plan_context.start_query_scope();
+        query_plan_context.set_outer_from_schema(None);
         let planner_context = &mut query_plan_context;
 
         let Query {
@@ -85,6 +95,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }?;
 
         let plan = self.pipe_operators(plan, pipe_operators, planner_context)?;
+        let plan = attach_sql_bindings(plan, &mut planner_context.sql_bindings)?;
         if !materialized_ctes.is_empty() && matches!(plan, LogicalPlan::Ddl(_)) {
             return not_impl_err!("MATERIALIZED CTEs are not supported with SELECT INTO");
         }
@@ -151,10 +162,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
                 let extend_exprs =
                     self.prepare_select_exprs(&plan, exprs, empty_from, planner_context)?;
-                let all_exprs =
-                    std::iter::once(SelectExpr::Wildcard(WildcardOptions::default()))
-                        .chain(extend_exprs)
-                        .collect();
+                let all_exprs = planner_context
+                    .expand_wildcard(plan.schema(), &WildcardOptions::default())?
+                    .into_iter()
+                    .map(SelectExpr::Expression)
+                    .chain(extend_exprs)
+                    .collect();
                 self.project(plan, all_exprs, None)
             }
             PipeOperator::As { alias } => self.apply_table_alias(
@@ -385,6 +398,115 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             _ => Ok(plan),
         }
     }
+}
+
+pub(crate) fn outer_ref_columns(plan: &LogicalPlan) -> Result<Vec<Expr>> {
+    Ok(free_references(plan)?.map(|(_, expr)| expr).collect())
+}
+
+// A nested use can be the only reason a LATERAL needs its own scope.
+// Count only references that cross the query boundary. The binding and
+// its use can appear in either order, e.g. in ORDER BY above a projection.
+pub(crate) fn free_references(
+    plan: &LogicalPlan,
+) -> Result<impl Iterator<Item = (usize, Expr)>> {
+    #[derive(Default)]
+    struct References {
+        depth: usize,
+        levels: HashMap<*const Field, usize>,
+        uses: Vec<(usize, FieldRef, Column)>,
+    }
+
+    impl<'n> TreeNodeVisitor<'n> for References {
+        type Node = LogicalPlan;
+
+        fn f_down(&mut self, plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+            if matches!(plan, LogicalPlan::Subquery(_)) {
+                self.depth += 1;
+            }
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(bindings) = projection.sql_bindings()
+            {
+                for reference in &bindings.references {
+                    self.levels
+                        .insert(Arc::as_ptr(&reference.reference), reference.levels_out);
+                }
+                for aggregate in &bindings.aggregates {
+                    if let Some(field) = &aggregate.capture {
+                        self.levels.insert(Arc::as_ptr(field), aggregate.levels_out);
+                    }
+                }
+            }
+            plan.apply_expressions(|expr| {
+                expr.apply(|expr| {
+                    if let Expr::OuterReferenceColumn(field, column) = expr {
+                        self.uses
+                            .push((self.depth, Arc::clone(field), column.clone()));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        }
+
+        fn f_up(&mut self, plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+            if matches!(plan, LogicalPlan::Subquery(_)) {
+                self.depth -= 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+
+    let mut refs = References::default();
+    plan.visit_with_subqueries(&mut refs)?;
+    let mut seen = HashSet::new();
+    Ok(refs
+        .uses
+        .into_iter()
+        .filter_map(move |(depth, field, column)| {
+            let level = refs.levels.get(&Arc::as_ptr(&field)).copied().unwrap_or(1);
+            if level <= depth || !seen.insert((level - depth, column.clone())) {
+                return None;
+            }
+            Some((level - depth, Expr::OuterReferenceColumn(field, column)))
+        }))
+}
+
+// Binding annotations live on a projection so Arrow schemas and plan codecs
+// keep their upstream representation.
+pub(crate) fn attach_sql_bindings(
+    plan: LogicalPlan,
+    pending: &mut Arc<SqlBindingAnnotations>,
+) -> Result<LogicalPlan> {
+    if pending.is_empty() {
+        return Ok(plan);
+    }
+    let mut pending = Some(Arc::unwrap_or_clone(std::mem::take(pending)));
+    let plan = plan
+        .transform_down(|node| {
+            if let LogicalPlan::Projection(mut projection) = node {
+                if projection.sql_bindings().is_none() {
+                    projection.set_sql_bindings(
+                        pending.take().expect("attachment is visited once"),
+                    );
+                    return Ok(Transformed::new(
+                        LogicalPlan::Projection(projection),
+                        true,
+                        TreeNodeRecursion::Stop,
+                    ));
+                }
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            }
+            Ok(Transformed::no(node))
+        })
+        .data()?;
+    if let Some(pending) = pending {
+        // VALUES can bind outer variables without introducing a projection.
+        let schema = Arc::clone(plan.schema());
+        let mut projection = Projection::new_from_schema(Arc::new(plan), schema);
+        projection.set_sql_bindings(pending);
+        return Ok(LogicalPlan::Projection(projection));
+    }
+    Ok(plan)
 }
 
 /// Returns the order by expressions from the query.

@@ -6,16 +6,21 @@
 //!
 //! An ASOF join emits exactly one output row for every left row. Within an
 //! optional equality-key group, it selects the closest right row that satisfies
-//! one ordered comparison. This follows Snowflake's [ASOF JOIN] semantics:
+//! the ordered match condition. This follows Snowflake's [ASOF JOIN] semantics:
 //!
 //! ```text
 //! left.ts >= right.ts  => greatest eligible right.ts
 //! left.ts <= right.ts  => smallest eligible right.ts
 //! ```
 //!
-//! The right input is collected and shared by all output partitions. The left
-//! input remains partitioned, and each partition performs an independent
-//! monotonic scan over the ordered right input.
+//! A lateral filter can also require `left.limit > right.value`, for example.
+//! For each left row, reduce the tests to the tightest lower and upper
+//! limits. A strict comparison wins a tie. A NULL on either
+//! side prevents a match. Ties in time among eligible rows have no specified order.
+//!
+//! The first partition with a left row starts the shared right input. Each
+//! left partition performs an independent monotonic scan over the collected
+//! right batches. Empty left partitions can finish without waiting for the build.
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`] requires a single right
 //! partition but leaves the left distribution unrestricted.
@@ -55,28 +60,35 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Formatter;
-use std::pin::Pin;
+use std::num::NonZeroUsize;
+use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::{
-    Array, ArrayRef, DynComparator, RecordBatch, RecordBatchOptions, make_comparator,
-    new_null_array,
+    Array, ArrayRef, AsArray, DynComparator, RecordBatch, RecordBatchOptions,
+    downcast_integer, downcast_temporal, make_comparator, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::{SortOptions, interleave};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Schema,
+    SchemaRef, TimeUnit,
+};
 use datafusion_common::float_semantics;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, RecordBatchMemoryTracker,
+};
 use datafusion_common::{
     ColumnStatistics, JoinSide, JoinType, NullEquality, Result, Statistics,
-    assert_eq_or_internal_err, internal_err, plan_err, project_schema,
+    assert_eq_or_internal_err, internal_err, plan_err, project_schema, resources_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_expr::Operator;
+use datafusion_expr::{AsOfBoundShape, Operator};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
 use datafusion_physical_expr::projection::{ProjectionMapping, ProjectionRef};
@@ -85,26 +97,26 @@ use datafusion_physical_expr_common::physical_expr::{
     PhysicalExprRef, fmt_sql, is_volatile,
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
-use futures::{Stream, StreamExt, TryStreamExt, future::poll_fn, ready, stream};
+use futures::{StreamExt, TryStreamExt, future::poll_fn, ready, stream};
+
+use parking_lot::Mutex;
 
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{
     ColumnIndex, JoinKeyComparator, JoinOn, OnceAsync, build_join_schema,
     matchable_join_keys,
 };
-use crate::memory::MemoryStream;
 use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet,
-    RecordOutput, Time,
+    RecordOutput, ScopedTimerGuard,
 };
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::RecordBatchStreamAdapter;
+use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, InputDistributionRequirements, PlanProperties,
-    RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
-    validate_child_count,
+    ReplaceChildrenOptions, SendableRecordBatchStream, validate_child_count,
 };
 
 /// Physical ordered comparison for an ASOF join.
@@ -132,6 +144,8 @@ pub struct AsOfJoinExec {
     right: Arc<dyn ExecutionPlan>,
     on: JoinOn,
     match_condition: AsOfMatchExpr,
+    bounds: Arc<[AsOfMatchExpr]>,
+    bound_plan: Option<Arc<BoundPlan>>,
     /// Unprojected left-join schema used to interpret `projection`.
     join_schema: SchemaRef,
     /// Information of index and left/right placement of columns.
@@ -144,7 +158,7 @@ pub struct AsOfJoinExec {
     /// Required global ordering for the single right partition.
     right_ordering: LexOrdering,
     /// Shared collection future that materializes the right input only once.
-    right_fut: OnceAsync<BroadcastRightInput>,
+    right_fut: Arc<OnceAsync<BroadcastRightInput>>,
     cache: Arc<PlanProperties>,
 }
 
@@ -227,6 +241,8 @@ impl AsOfJoinExec {
             right,
             on,
             match_condition,
+            bounds: Arc::from([]),
+            bound_plan: None,
             join_schema,
             column_indices,
             projection,
@@ -238,6 +254,69 @@ impl AsOfJoinExec {
         })
     }
 
+    /// Restricts eligible rows with `left.limit op right.value` without changing
+    /// the required sort order. Both columns must satisfy
+    /// [`datafusion_expr::AsOfJoin::supports_bound`]. A NULL operand never matches.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_bound(self, bound: Option<AsOfMatchExpr>) -> Result<Self> {
+        self.with_bounds(bound.into_iter().collect())
+    }
+
+    /// Replaces the eligibility tests with any combination of upper and lower
+    /// limits on one right column.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_bounds(mut self, bounds: Arc<[AsOfMatchExpr]>) -> Result<Self> {
+        let left = self.left.schema();
+        let right = self.right.schema();
+        let mut lower = vec![];
+        let mut upper = vec![];
+        let resolved = bounds.iter().map(|expr| {
+            let (Some(limit), Some(value)) = (
+                expr.left.downcast_ref::<PhysicalColumn>(),
+                expr.right.downcast_ref::<PhysicalColumn>(),
+            ) else {
+                return plan_err!("AsOfJoinExec bound operands must be columns");
+            };
+            validate_expr_side(&expr.left, &left, "left bound")?;
+            validate_expr_side(&expr.right, &right, "right bound")?;
+            let limits = if matches!(expr.op, Operator::Gt | Operator::GtEq) {
+                &mut upper
+            } else {
+                &mut lower
+            };
+            limits.push((limit.index(), expr.op));
+            Ok((limit.index(), expr.op, value.index()))
+        });
+        let shape = AsOfBoundShape::classify(&left, &right, resolved)?;
+        self.bound_plan = match shape {
+            AsOfBoundShape::Ordinary => None,
+            AsOfBoundShape::Upper(right)
+            | AsOfBoundShape::Lower(right)
+            | AsOfBoundShape::Interval(right) => Some(Arc::new(BoundPlan {
+                right,
+                lower,
+                upper,
+            })),
+            AsOfBoundShape::MultipleColumns => {
+                return plan_err!("AsOfJoinExec bounds require one right column");
+            }
+        };
+        self.bounds = bounds;
+        Ok(self)
+    }
+
     /// Returns this join emitting only the columns in `projection`, in that order.
     /// The indices address the join's own schema, before any projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
@@ -247,7 +326,8 @@ impl AsOfJoinExec {
             self.on.clone(),
             self.match_condition.clone(),
             projection,
-        )
+        )?
+        .with_bounds(Arc::clone(&self.bounds))
     }
 
     fn compute_properties(
@@ -277,9 +357,9 @@ impl AsOfJoinExec {
             .output_partitioning()
             .project(&mapping, input_eq_properties);
         if let Some(projection) = projection {
+            let output_schema = project_schema(join_schema, Some(&projection))?;
             let projection_mapping =
                 ProjectionMapping::from_indices(projection, join_schema)?;
-            let output_schema = project_schema(join_schema, Some(&projection))?;
             output_partitioning =
                 output_partitioning.project(&projection_mapping, &eq_properties);
             eq_properties = eq_properties.project(&projection_mapping, output_schema);
@@ -309,12 +389,21 @@ impl DisplayAs for AsOfJoinExec {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let match_condition = format!(
-            "{} {} {}",
-            fmt_sql(self.match_condition.left.as_ref()),
-            self.match_condition.op,
-            fmt_sql(self.match_condition.right.as_ref())
-        );
+        let comparison = |expr: &AsOfMatchExpr| {
+            format!(
+                "{} {} {}",
+                fmt_sql(expr.left.as_ref()),
+                expr.op,
+                fmt_sql(expr.right.as_ref())
+            )
+        };
+        let match_condition = comparison(&self.match_condition);
+        let bounds = self
+            .bounds
+            .iter()
+            .map(comparison)
+            .collect::<Vec<_>>()
+            .join(", ");
         let projection = self
             .projection
             .as_ref()
@@ -336,15 +425,24 @@ impl DisplayAs for AsOfJoinExec {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 f,
-                "{}: on=[{}], match=[{}]{}",
+                "{}: on=[{}], match=[{}]{}{}",
                 Self::static_name(),
                 on,
                 match_condition,
+                if bounds.is_empty() {
+                    String::new()
+                } else {
+                    format!(", bound=[{bounds}]")
+                },
                 projection
             ),
             DisplayFormatType::TreeRender => {
                 writeln!(f, "on={on}")?;
-                writeln!(f, "match={match_condition}")
+                writeln!(f, "match={match_condition}")?;
+                if !bounds.is_empty() {
+                    writeln!(f, "bound={bounds}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -407,10 +505,10 @@ impl ExecutionPlan for AsOfJoinExec {
         f: &mut dyn FnMut(&Arc<dyn crate::PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         let join_keys = self.on.iter().flat_map(|(left, right)| [left, right]);
-        crate::apply_expression_roots(
-            join_keys.chain([&self.match_condition.left, &self.match_condition.right]),
-            f,
-        )
+        let comparisons = std::iter::once(&self.match_condition)
+            .chain(self.bounds.iter())
+            .flat_map(|expr| [&expr.left, &expr.right]);
+        crate::apply_expression_roots(join_keys.chain(comparisons), f)
     }
 
     fn replace_children(
@@ -427,6 +525,8 @@ impl ExecutionPlan for AsOfJoinExec {
                 right,
                 on: self.on.clone(),
                 match_condition: self.match_condition.clone(),
+                bounds: Arc::clone(&self.bounds),
+                bound_plan: self.bound_plan.clone(),
                 join_schema: Arc::clone(&self.join_schema),
                 column_indices: self.column_indices.clone(),
                 projection: self.projection.clone(),
@@ -436,13 +536,16 @@ impl ExecutionPlan for AsOfJoinExec {
                 right_fut: Default::default(),
                 cache: Arc::clone(&self.cache),
             })),
-            ChildrenPropertiesMode::Recompute => Ok(Arc::new(Self::try_new(
-                left,
-                right,
-                self.on.clone(),
-                self.match_condition.clone(),
-                self.projection.as_deref().map(<[usize]>::to_vec),
-            )?)),
+            ChildrenPropertiesMode::Recompute => Ok(Arc::new(
+                Self::try_new(
+                    left,
+                    right,
+                    self.on.clone(),
+                    self.match_condition.clone(),
+                    self.projection.as_deref().map(<[usize]>::to_vec),
+                )?
+                .with_bounds(Arc::clone(&self.bounds))?,
+            )),
         }
     }
 
@@ -479,17 +582,9 @@ impl ExecutionPlan for AsOfJoinExec {
         );
         let left_stream = self.left.execute(partition, Arc::clone(&context))?;
         let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
-        let build_metrics = metrics.clone();
-        let right_fut = self.right_fut.try_once(|| {
-            let right_stream = self.right.execute(0, Arc::clone(&context))?;
-            let reservation =
-                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
-            Ok(collect_right_input(
-                right_stream,
-                reservation,
-                build_metrics,
-            ))
-        })?;
+        let parallel = self.left.output_partitioning().partition_count() > 1;
+        let build = Arc::clone(&self.right_fut);
+        let right = Arc::clone(&self.right);
         let (left_keys, right_keys) = self.on.iter().cloned().unzip();
         let output_schema = self.schema();
         let stream_schema = Arc::clone(&output_schema);
@@ -503,23 +598,97 @@ impl ExecutionPlan for AsOfJoinExec {
                 .collect(),
             None => self.column_indices.clone(),
         };
+        let bound = self
+            .bound_plan
+            .as_ref()
+            .filter(|_| {
+                column_indices
+                    .iter()
+                    .any(|column| column.side == JoinSide::Right)
+            })
+            .map(|plan| {
+                BoundSearch::new(
+                    Arc::clone(plan),
+                    &right.schema(),
+                    &context,
+                    partition,
+                    &self.metrics,
+                )
+            });
         let batch_size = context.session_config().batch_size();
+        let interval = bound.as_ref().is_some_and(|b| b.plan.is_interval());
+        let cursor_memory = interval.then(|| {
+            Box::new(CursorMemory {
+                reservation: MemoryConsumer::new("AsOfJoinCursor")
+                    .register(context.memory_pool()),
+                buffers: RecordBatchMemoryTracker::new(),
+                peak: MetricBuilder::new(&self.metrics)
+                    .peak_memory_usage("cursor_mem_used", partition),
+            })
+        });
         let stream = stream::once(async move {
-            let mut right_fut = right_fut;
-            let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
-            let right_stream = right_input.stream()?;
+            let mut left = InputCursor::new(
+                InputBatches::Left(left_stream, cursor_memory),
+                left_keys,
+                left_match,
+            );
+            if !poll_fn(|cx| {
+                left.poll_ensure_row(cx, &mut metrics.baseline.elapsed_compute().timer())
+            })
+            .await?
+            {
+                metrics.baseline.done();
+                return Ok(Box::pin(EmptyRecordBatchStream::new(stream_schema))
+                    as SendableRecordBatchStream);
+            }
+            let mut yield_after_build = false;
+            let mut right_fut = build.try_once(|| {
+                yield_after_build = parallel;
+                let right_stream = right.execute(0, Arc::clone(&context))?;
+                let reservation =
+                    MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
+                Ok(collect_right_input(
+                    right_stream,
+                    reservation,
+                    metrics.clone(),
+                ))
+            })?;
+            let right_input = poll_fn(|cx| -> Poll<Result<_>> {
+                let input = ready!(right_fut.get_shared(cx))?;
+                // When the build completes synchronously, the partition that
+                // started it can starve a newly woken peer while consuming its
+                // buffered rows. Give that peer a chance to run.
+                if yield_after_build {
+                    yield_after_build = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(input))
+            })
+            .await?;
             let stream = AsOfJoinStream::new(
                 Arc::clone(&stream_schema),
-                InputCursor::new(left_stream, left_keys, left_match),
-                InputCursor::new(right_stream, right_keys, right_match),
+                left,
+                InputCursor::new(
+                    InputBatches::Right(Arc::clone(&right_input), interval),
+                    right_keys,
+                    right_match,
+                ),
                 match_op,
+                bound,
                 column_indices,
                 batch_size,
                 metrics,
                 right_input,
             );
+            // Drop the partition's reservations on error even if a caller
+            // retains the failed stream.
+            let batches = stream::try_unfold(stream, |mut state| async move {
+                let batch = poll_fn(|cx| state.poll_next_impl(cx)).await.transpose()?;
+                Ok(batch.map(|batch| (batch, state)))
+            });
             Ok::<SendableRecordBatchStream, datafusion_common::DataFusionError>(Box::pin(
-                stream,
+                RecordBatchStreamAdapter::new(stream_schema, batches),
             ))
         })
         .try_flatten();
@@ -575,6 +744,7 @@ impl ExecutionPlan for AsOfJoinExec {
         ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
         use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
 
         // Destructure exhaustively (no `..`) so that a newly added field is a
         // compile error here instead of being silently left out of the proto.
@@ -583,6 +753,8 @@ impl ExecutionPlan for AsOfJoinExec {
             right,
             on,
             match_condition,
+            bounds,
+            bound_plan: _,
             projection,
             // derived from the children's schemas by `try_new` on decode
             join_schema: _,
@@ -611,41 +783,64 @@ impl ExecutionPlan for AsOfJoinExec {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let match_operator = match match_condition.op {
-            Operator::Lt => protobuf::AsOfMatchOperator::Lt,
-            Operator::LtEq => protobuf::AsOfMatchOperator::LtEq,
-            Operator::Gt => protobuf::AsOfMatchOperator::Gt,
-            Operator::GtEq => protobuf::AsOfMatchOperator::GtEq,
-            op => {
-                return internal_err!(
-                    "AsOfJoinExec cannot serialize unsupported match operator {op}"
-                );
+        let encode_operator = |op| -> Result<i32> {
+            Ok(match op {
+                Operator::Lt => protobuf::AsOfMatchOperator::Lt,
+                Operator::LtEq => protobuf::AsOfMatchOperator::LtEq,
+                Operator::Gt => protobuf::AsOfMatchOperator::Gt,
+                Operator::GtEq => protobuf::AsOfMatchOperator::GtEq,
+                op => {
+                    return internal_err!(
+                        "AsOfJoinExec cannot serialize unsupported match operator {op}"
+                    );
+                }
             }
+            .into())
         };
-
+        let join = Box::new(protobuf::AsOfJoinExecNode {
+            left: Some(Box::new(left)),
+            right: Some(Box::new(right)),
+            on,
+            left_match_expr: Some(ctx.encode_expr(&match_condition.left)?),
+            right_match_expr: Some(ctx.encode_expr(&match_condition.right)?),
+            match_operator: encode_operator(match_condition.op)?,
+            // Proto3 repeated fields collapse an empty projection into no projection.
+            projection: match projection.as_ref() {
+                None => Vec::new(),
+                Some(projection) if projection.is_empty() => vec![u32::MAX],
+                Some(projection) => {
+                    projection.iter().map(|index| *index as u32).collect()
+                }
+            },
+        });
+        let plan = match bounds.as_ref() {
+            [] => PhysicalPlanType::AsOfJoin(join),
+            [bound] => PhysicalPlanType::AsOfJoinWithBound(Box::new(
+                protobuf::AsOfJoinWithBoundExecNode {
+                    join: Some(join),
+                    left_bound_expr: Some(ctx.encode_expr(&bound.left)?),
+                    right_bound_expr: Some(ctx.encode_expr(&bound.right)?),
+                    bound_operator: encode_operator(bound.op)?,
+                },
+            )),
+            bounds => PhysicalPlanType::AsOfJoinWithBounds(Box::new(
+                protobuf::AsOfJoinWithBoundsExecNode {
+                    join: Some(join),
+                    bounds: bounds
+                        .iter()
+                        .map(|bound| {
+                            Ok(protobuf::AsOfBoundExecNode {
+                                left: Some(ctx.encode_expr(&bound.left)?),
+                                right: Some(ctx.encode_expr(&bound.right)?),
+                                op: encode_operator(bound.op)?,
+                            })
+                        })
+                        .collect::<Result<_>>()?,
+                },
+            )),
+        };
         Ok(Some(protobuf::PhysicalPlanNode {
-            physical_plan_type: Some(
-                protobuf::physical_plan_node::PhysicalPlanType::AsOfJoin(Box::new(
-                    protobuf::AsOfJoinExecNode {
-                        left: Some(Box::new(left)),
-                        right: Some(Box::new(right)),
-                        on,
-                        left_match_expr: Some(ctx.encode_expr(&match_condition.left)?),
-                        right_match_expr: Some(ctx.encode_expr(&match_condition.right)?),
-                        match_operator: match_operator.into(),
-                        // Proto3 `repeated` cannot distinguish `None` from
-                        // `Some(vec![])`; preserve the empty projection with
-                        // the invalid column-index sentinel used by hash join.
-                        projection: match projection.as_ref() {
-                            None => Vec::new(),
-                            Some(projection) if projection.is_empty() => vec![u32::MAX],
-                            Some(projection) => {
-                                projection.iter().map(|index| *index as u32).collect()
-                            }
-                        },
-                    },
-                )),
-            ),
+            physical_plan_type: Some(plan),
         }))
     }
 }
@@ -658,12 +853,42 @@ impl AsOfJoinExec {
         ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion_proto_models::protobuf;
+        use protobuf::physical_plan_node::PhysicalPlanType;
 
-        let asof_join = crate::expect_plan_variant!(
-            node,
-            protobuf::physical_plan_node::PhysicalPlanType::AsOfJoin,
-            "AsOfJoinExec",
-        );
+        let (asof_join, bounds) = match &node.physical_plan_type {
+            Some(PhysicalPlanType::AsOfJoin(join)) => (join, vec![]),
+            Some(PhysicalPlanType::AsOfJoinWithBound(node)) => {
+                let protobuf::AsOfJoinWithBoundExecNode {
+                    join,
+                    left_bound_expr,
+                    right_bound_expr,
+                    bound_operator,
+                } = &**node;
+                let Some(join) = join else {
+                    return internal_err!("AsOfJoinWithBoundExecNode requires a join");
+                };
+                (
+                    join,
+                    vec![(left_bound_expr, right_bound_expr, *bound_operator)],
+                )
+            }
+            Some(PhysicalPlanType::AsOfJoinWithBounds(node)) => {
+                let protobuf::AsOfJoinWithBoundsExecNode { join, bounds } = &**node;
+                let Some(join) = join else {
+                    return internal_err!("AsOfJoinWithBoundsExecNode requires a join");
+                };
+                if bounds.len() < 2 {
+                    return internal_err!(
+                        "AsOfJoinWithBoundsExecNode requires at least two bounds"
+                    );
+                }
+                (
+                    join,
+                    bounds.iter().map(|b| (&b.left, &b.right, b.op)).collect(),
+                )
+            }
+            _ => return internal_err!("PhysicalPlanNode is not an AsOfJoinExec"),
+        };
         // Destructure exhaustively (no `..`) so that a newly added proto field
         // is a compile error here instead of being silently ignored.
         let protobuf::AsOfJoinExecNode {
@@ -711,22 +936,45 @@ impl AsOfJoinExec {
             "AsOfJoinExec",
             "right_match_expr",
         )?;
-        let match_operator = protobuf::AsOfMatchOperator::try_from(*match_operator)
-            .map_err(|_| {
-                datafusion_common::internal_datafusion_err!(
-                    "AsOfJoinExec: unknown AsOfMatchOperator {}",
-                    match_operator
-                )
-            })?;
-        let op = match match_operator {
-            protobuf::AsOfMatchOperator::Lt => Operator::Lt,
-            protobuf::AsOfMatchOperator::LtEq => Operator::LtEq,
-            protobuf::AsOfMatchOperator::Gt => Operator::Gt,
-            protobuf::AsOfMatchOperator::GtEq => Operator::GtEq,
-            protobuf::AsOfMatchOperator::Unspecified => {
-                return internal_err!("AsOfJoinExec match operator must be specified");
-            }
+        let decode_operator = |value: i32| -> Result<Operator> {
+            let operator =
+                protobuf::AsOfMatchOperator::try_from(value).map_err(|_| {
+                    datafusion_common::internal_datafusion_err!(
+                        "AsOfJoinExec: unknown AsOfMatchOperator {value}"
+                    )
+                })?;
+            Ok(match operator {
+                protobuf::AsOfMatchOperator::Lt => Operator::Lt,
+                protobuf::AsOfMatchOperator::LtEq => Operator::LtEq,
+                protobuf::AsOfMatchOperator::Gt => Operator::Gt,
+                protobuf::AsOfMatchOperator::GtEq => Operator::GtEq,
+                protobuf::AsOfMatchOperator::Unspecified => {
+                    return internal_err!(
+                        "AsOfJoinExec match operator must be specified"
+                    );
+                }
+            })
         };
+        let bounds = bounds
+            .into_iter()
+            .map(|(left, right, op)| -> Result<_> {
+                Ok(AsOfMatchExpr::new(
+                    ctx.decode_required_expr(
+                        left.as_ref(),
+                        &left_schema,
+                        "AsOfJoinExec",
+                        "left_bound_expr",
+                    )?,
+                    decode_operator(op)?,
+                    ctx.decode_required_expr(
+                        right.as_ref(),
+                        &right_schema,
+                        "AsOfJoinExec",
+                        "right_bound_expr",
+                    )?,
+                ))
+            })
+            .collect::<Result<_>>()?;
 
         // Preserve the empty-projection sentinel written by `try_to_proto`.
         let projection = match projection.as_slice() {
@@ -735,57 +983,96 @@ impl AsOfJoinExec {
             indices => Some(indices.iter().map(|index| *index as usize).collect()),
         };
 
-        Ok(Arc::new(Self::try_new(
-            left,
-            right,
-            on,
-            AsOfMatchExpr::new(left_match, op, right_match),
-            projection,
-        )?))
+        Ok(Arc::new(
+            Self::try_new(
+                left,
+                right,
+                on,
+                AsOfMatchExpr::new(
+                    left_match,
+                    decode_operator(*match_operator)?,
+                    right_match,
+                ),
+                projection,
+            )?
+            .with_bounds(bounds)?,
+        ))
     }
 }
 
+type CachedKeys = Result<Arc<[ArrayRef]>, Arc<datafusion_common::DataFusionError>>;
+
 /// Materialized right input shared by every left output partition.
 struct BroadcastRightInput {
-    /// Schema retained even when the input has no batches.
-    schema: SchemaRef,
-    /// Ordered right batches; their buffers are shared without copying.
-    batches: Vec<RecordBatch>,
-    /// Holds the memory-pool reservation for as long as the batches are shared.
-    _reservation: MemoryReservation,
+    batches: Vec<Arc<RecordBatch>>,
+    interval_keys: Mutex<Vec<CachedKeys>>,
+    reservation: MemoryReservation,
+    peak: Gauge,
 }
 
 impl BroadcastRightInput {
-    fn stream(&self) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(
-            self.batches.clone(),
-            Arc::clone(&self.schema),
-            None,
-        )?))
+    /// Interval cursors share both the result and its reservation. Only
+    /// a cursor that reaches this batch needs to evaluate the keys.
+    fn keys(&self, index: usize, expressions: &[PhysicalExprRef]) -> Result<CachedKeys> {
+        let mut keys = self.interval_keys.lock();
+        if let Some(cached) = keys.get(index) {
+            return Ok(cached.clone());
+        }
+        assert_eq_or_internal_err!(
+            keys.len(),
+            index,
+            "ASOF skipped an equality-key batch"
+        );
+        if keys.len() == keys.capacity() {
+            let additional = keys.capacity().max(4);
+            self.reservation
+                .try_grow(additional * size_of::<CachedKeys>())?;
+            keys.reserve_exact(additional);
+        }
+        let batch = &self.batches[index];
+        let key_bytes = expressions.len() * size_of::<ArrayRef>();
+        self.reservation.try_grow(key_bytes)?;
+        let arrays = evaluate_keys(expressions, batch).map_err(Arc::new);
+        if let Ok(arrays) = &arrays {
+            let mut counter = RecordBatchMemoryCounter::new();
+            counter.count_batch(batch);
+            let extra = arrays
+                .iter()
+                .map(|array| counter.count_array(array.as_ref()))
+                .sum::<usize>();
+            if let Err(error) = self.reservation.try_grow(extra) {
+                self.reservation.shrink(key_bytes);
+                return Err(error);
+            }
+        } else {
+            self.reservation.shrink(key_bytes);
+        }
+        self.peak.set_max(self.reservation.size());
+        keys.push(arrays.clone());
+        Ok(arrays)
     }
 }
 
 async fn collect_right_input(
-    input: SendableRecordBatchStream,
+    mut input: SendableRecordBatchStream,
     reservation: MemoryReservation,
     metrics: AsOfJoinMetrics,
 ) -> Result<BroadcastRightInput> {
-    let schema = input.schema();
     let mut memory_counter = RecordBatchMemoryCounter::new();
-    let batches = input
-        .try_fold(Vec::new(), |mut batches, batch| {
-            let batch_size = memory_counter.count_batch(&batch);
-            futures::future::ready(reservation.try_grow(batch_size).map(|_| {
-                metrics.build_mem_used.add(batch_size);
-                batches.push(batch);
-                batches
-            }))
-        })
-        .await?;
+    let mut batches = Vec::new();
+    while let Some(batch) = input.try_next().await? {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        reservation.try_grow(memory_counter.count_batch(&batch))?;
+        metrics.build_mem_used.set_max(reservation.size());
+        batches.push(Arc::new(batch));
+    }
     Ok(BroadcastRightInput {
-        schema,
         batches,
-        _reservation: reservation,
+        interval_keys: Mutex::default(),
+        reservation,
+        peak: metrics.build_mem_used,
     })
 }
 
@@ -794,25 +1081,797 @@ async fn collect_right_input(
 /// The row and its evaluated keys survive right batch changes and output
 /// flushes. It belongs to the join state rather than `InputCursor` because its
 /// validity also depends on the current left equality group.
-#[derive(Clone)]
 struct Candidate {
-    /// Right batch containing the nearest eligible row.
-    batch: Arc<RecordBatch>,
-    /// Row index within `batch`.
-    row: usize,
+    position: RightPosition,
     /// Evaluated equality keys retained when the right cursor changes batches.
     key_arrays: Arc<[ArrayRef]>,
-    /// Identity used to invalidate the cached candidate/left comparator.
-    key_batch_id: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RightPosition {
+    batch_index: usize,
+    row: usize,
+}
+
+impl RightPosition {
+    fn rows_through(self, end: Self, batches: &[Arc<RecordBatch>]) -> usize {
+        batches[self.batch_index..end.batch_index]
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>()
+            + end.row
+            + 1
+            - self.row
+    }
+
+    fn through(
+        self,
+        end: Self,
+        batches: &[Arc<RecordBatch>],
+    ) -> impl Iterator<Item = Self> + '_ {
+        (self.batch_index..=end.batch_index).flat_map(move |batch_index| {
+            let start = if batch_index == self.batch_index {
+                self.row
+            } else {
+                0
+            };
+            let stop = if batch_index == end.batch_index {
+                end.row + 1
+            } else {
+                batches[batch_index].num_rows()
+            };
+            (start..stop).map(move |row| Self { batch_index, row })
+        })
+    }
+
+    fn compare_bytes(
+        self,
+        batches: &[Arc<RecordBatch>],
+        column: usize,
+        other: &dyn Array,
+        row: usize,
+    ) -> Ordering {
+        compare_bytes(
+            batches[self.batch_index].column(column),
+            self.row,
+            other,
+            row,
+        )
+    }
+}
+
+fn exact_bound(array: &dyn Array, row: usize) -> i128 {
+    macro_rules! value {
+        ($ty:ty) => {
+            i128::from(array.as_primitive::<$ty>().value(row))
+        };
+    }
+    downcast_integer! {
+        array.data_type() => (value),
+        DataType::Boolean => i128::from(array.as_boolean().value(row)),
+        DataType::Duration(TimeUnit::Second) => value!(DurationSecondType),
+        DataType::Duration(TimeUnit::Millisecond) => value!(DurationMillisecondType),
+        DataType::Duration(TimeUnit::Microsecond) => value!(DurationMicrosecondType),
+        DataType::Duration(TimeUnit::Nanosecond) => value!(DurationNanosecondType),
+        DataType::Decimal32(_, _) => value!(Decimal32Type),
+        DataType::Decimal64(_, _) => value!(Decimal64Type),
+        DataType::Decimal128(_, _) => value!(Decimal128Type),
+        ty => downcast_temporal! {
+            ty => (value),
+            _ => unreachable!("with_bound validated {ty}"),
+        },
+    }
+}
+
+fn compare_bytes(
+    array: &dyn Array,
+    index: usize,
+    other: &dyn Array,
+    row: usize,
+) -> Ordering {
+    use arrow::compute::kernels::cmp::compare_byte_view;
+
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_string::<i32>()
+            .value(index)
+            .cmp(other.as_string::<i32>().value(row)),
+        DataType::LargeUtf8 => array
+            .as_string::<i64>()
+            .value(index)
+            .cmp(other.as_string::<i64>().value(row)),
+        DataType::Binary => array
+            .as_binary::<i32>()
+            .value(index)
+            .cmp(other.as_binary::<i32>().value(row)),
+        DataType::LargeBinary => array
+            .as_binary::<i64>()
+            .value(index)
+            .cmp(other.as_binary::<i64>().value(row)),
+        DataType::FixedSizeBinary(_) => array
+            .as_fixed_size_binary()
+            .value(index)
+            .cmp(other.as_fixed_size_binary().value(row)),
+        DataType::Utf8View => {
+            compare_byte_view(array.as_string_view(), index, other.as_string_view(), row)
+        }
+        DataType::BinaryView => {
+            compare_byte_view(array.as_binary_view(), index, other.as_binary_view(), row)
+        }
+        ty => unreachable!("expected a byte column, found {ty}"),
+    }
+}
+
+// The broadcast input owns the byte buffers even after the cursor advances.
+// A partition only needs to reserve space for the row positions.
+enum BoundCandidates {
+    Exact(CandidateList<(i128, RightPosition)>),
+    Bytes(CandidateList<RightPosition>),
+    Interval(Box<IntervalSearch>),
+}
+
+struct CandidateList<T> {
+    rows: Vec<T>,
+    reservation: MemoryReservation,
+    peak_memory: Gauge,
+}
+
+impl<T> CandidateList<T> {
+    fn new(reservation: MemoryReservation, peak_memory: Gauge) -> Self {
+        Self {
+            rows: Vec::new(),
+            reservation,
+            peak_memory,
+        }
+    }
+
+    fn insert(&mut self, row: T, superseded: impl Fn(&T) -> bool) -> Result<()> {
+        while self.rows.last().is_some_and(&superseded) {
+            self.rows.pop();
+        }
+        self.push(row)
+    }
+
+    fn grow(&mut self, additional: usize) -> Result<()> {
+        debug_assert_eq!(self.rows.len(), self.rows.capacity());
+        if self.rows.len().saturating_add(additional)
+            > isize::MAX as usize / size_of::<T>()
+        {
+            return resources_err!("ASOF candidate list exceeds the allocation limit");
+        }
+        self.reservation.try_grow(additional * size_of::<T>())?;
+        self.rows.reserve_exact(additional);
+        self.peak_memory.set_max(self.reservation.size());
+        Ok(())
+    }
+
+    fn push(&mut self, row: T) -> Result<()> {
+        if self.rows.len() == self.rows.capacity() {
+            self.grow(self.rows.capacity().max(4))?;
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn nearest(&self, eligible: impl Fn(&T) -> bool) -> Option<&T> {
+        let end = self.rows.partition_point(eligible);
+        self.rows[..end].last()
+    }
+}
+
+/// All partitions use the same resolved endpoints. Only candidate rows vary.
+#[derive(Debug)]
+struct BoundPlan {
+    right: usize,
+    lower: Vec<(usize, Operator)>,
+    upper: Vec<(usize, Operator)>,
+}
+
+impl BoundPlan {
+    fn is_interval(&self) -> bool {
+        !self.lower.is_empty() && !self.upper.is_empty()
+    }
+
+    fn one_sided(&self) -> &[(usize, Operator)] {
+        if self.upper.is_empty() {
+            &self.lower
+        } else {
+            &self.upper
+        }
+    }
+}
+
+/// For `left.limit > right.value`, a newer value of 3 supersedes every older
+/// value >= 3. Any request that accepts the older row also accepts the newer
+/// one. The surviving values increase strictly in scan order, so the last
+/// eligible row is at the end of a prefix. Lower bounds reverse the value order.
+///
+/// Each row enters and leaves the list at most once. With two endpoints
+/// neither value can supersede the other. See [`IntervalIndex`].
+struct BoundSearch {
+    plan: Arc<BoundPlan>,
+    candidates: BoundCandidates,
+}
+
+impl BoundSearch {
+    fn new(
+        plan: Arc<BoundPlan>,
+        schema: &Schema,
+        context: &TaskContext,
+        partition: usize,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Self {
+        let ty = schema.field(plan.right).data_type();
+        let reservation =
+            MemoryConsumer::new("AsOfJoinCandidates").register(context.memory_pool());
+        let peak = MetricBuilder::new(metrics)
+            .peak_memory_usage("candidate_mem_used", partition);
+        let candidates = if plan.is_interval() {
+            BoundCandidates::Interval(Box::new(IntervalSearch {
+                first_unindexed: None,
+                repeated: None,
+                rescan_savings: 0,
+                index: IntervalIndex {
+                    nodes: CandidateList::new(reservation, peak),
+                    root: None,
+                    scratch_peak: MetricBuilder::new(metrics)
+                        .peak_memory_usage("interval_sort_mem_used", partition),
+                },
+            }))
+        } else if ty.is_string() || ty.is_binary() {
+            BoundCandidates::Bytes(CandidateList::new(reservation, peak))
+        } else {
+            BoundCandidates::Exact(CandidateList::new(reservation, peak))
+        };
+        Self { plan, candidates }
+    }
+
+    fn clear(&mut self, left: &mut InputCursor) {
+        match &mut self.candidates {
+            BoundCandidates::Exact(list) => list.rows.clear(),
+            BoundCandidates::Bytes(list) => list.rows.clear(),
+            BoundCandidates::Interval(index) => index.clear(left),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        right: &InputCursor,
+        candidate: RightPosition,
+        input: &BroadcastRightInput,
+    ) -> Result<()> {
+        let Some(array) = right.bound_column(self.plan.right) else {
+            return Ok(());
+        };
+        let superseded = |order: Ordering| {
+            if !self.plan.upper.is_empty() {
+                order.is_ge()
+            } else {
+                order.is_le()
+            }
+        };
+        match &mut self.candidates {
+            BoundCandidates::Exact(list) => {
+                let value = exact_bound(array, right.row);
+                list.insert((value, candidate), |(older, _)| {
+                    superseded(older.cmp(&value))
+                })
+            }
+            BoundCandidates::Bytes(list) => list.insert(candidate, |older| {
+                superseded(older.compare_bytes(
+                    &input.batches,
+                    self.plan.right,
+                    array,
+                    right.row,
+                ))
+            }),
+            BoundCandidates::Interval(index) => {
+                index.observe(candidate, array);
+                Ok(())
+            }
+        }
+    }
+
+    fn tightest<T>(
+        limits: &[(usize, Operator)],
+        value: impl Fn(usize) -> Option<T>,
+        compare: impl Fn(&T, &T) -> Ordering,
+    ) -> Option<(T, Operator)> {
+        let (&(column, mut op), rest) = limits.split_first()?;
+        let mut limit = value(column)?;
+        for &(column, next_op) in rest {
+            let next = value(column)?;
+            // The current endpoint fails the new test exactly when the new
+            // limit is tighter or the values tie and the new test is strict.
+            if !is_eligible(next_op, compare(&limit, &next)) {
+                limit = next;
+                op = next_op;
+            }
+        }
+        Some((limit, op))
+    }
+
+    fn nearest(
+        &mut self,
+        left: &mut InputCursor,
+        last: RightPosition,
+        input: &BroadcastRightInput,
+    ) -> Result<Option<RightPosition>> {
+        match &mut self.candidates {
+            BoundCandidates::Exact(list) => {
+                let Some((limit, op)) = Self::tightest(
+                    self.plan.one_sided(),
+                    |column| Some(exact_bound(left.bound_column(column)?, left.row)),
+                    i128::cmp,
+                ) else {
+                    return Ok(None);
+                };
+                Ok(list
+                    .nearest(|(v, _)| is_eligible(op, v.cmp(&limit)))
+                    .map(|(_, row)| *row))
+            }
+            BoundCandidates::Bytes(list) => {
+                let Some((array, op)) = Self::tightest(
+                    self.plan.one_sided(),
+                    |column| left.bound_column(column),
+                    |a, b| compare_bytes(*a, left.row, *b, left.row),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(list
+                    .nearest(|row| {
+                        is_eligible(
+                            op,
+                            row.compare_bytes(
+                                &input.batches,
+                                self.plan.right,
+                                array,
+                                left.row,
+                            ),
+                        )
+                    })
+                    .copied())
+            }
+            BoundCandidates::Interval(index) => {
+                index.search(left, last, &self.plan, &input.batches)
+            }
+        }
+    }
+}
+
+fn compare_bounds(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> Ordering {
+    if a.data_type().is_string() || a.data_type().is_binary() {
+        compare_bytes(a, i, b, j)
+    } else {
+        exact_bound(a, i).cmp(&exact_bound(b, j))
+    }
+}
+
+/// A fixed interval needs only its latest eligible row. Keep the request
+/// batch alive so byte limits can refer to its buffers across output batches.
+struct RepeatedInterval {
+    batch: Arc<RecordBatch>,
+    row: usize,
+    endpoints: [(usize, Operator); 2],
+    winner: Option<RightPosition>,
+}
+
+impl RepeatedInterval {
+    fn contains(&self, reading: &dyn Array, row: usize) -> bool {
+        self.endpoints.iter().all(|&(column, op)| {
+            is_eligible(
+                op,
+                compare_bounds(reading, row, self.batch.column(column), self.row),
+            )
+        })
+    }
+
+    fn matches(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+        endpoints: [(usize, Operator); 2],
+    ) -> bool {
+        self.endpoints
+            .iter()
+            .zip(endpoints)
+            .all(|(&(previous, op), (next, next_op))| {
+                op == next_op
+                    && compare_bounds(
+                        self.batch.column(previous),
+                        self.row,
+                        batch.column(next),
+                        row,
+                    )
+                    .is_eq()
+            })
+    }
+}
+
+/// A changed interval may admit a row the previous one rejected.
+/// The index covers a prefix of the time-eligible rows. Newer rows
+/// update the winner but stay outside the index until rescanning them
+/// would cost more than indexing them.
+struct IntervalSearch {
+    first_unindexed: Option<RightPosition>,
+    repeated: Option<RepeatedInterval>,
+    rescan_savings: usize,
+    index: IntervalIndex,
+}
+
+/// An AVL tree ordered by reading, with one entry per distinct value. The
+/// latest scan position in a subtree wins over all its earlier rows, even
+/// for descending time or tied timestamps.
+struct IntervalIndex {
+    nodes: CandidateList<IntervalNode>,
+    scratch_peak: Gauge,
+    root: Option<NonZeroUsize>,
+}
+
+struct IntervalNode {
+    row: RightPosition,
+    latest: RightPosition,
+    children: [Option<NonZeroUsize>; 2],
+    height: usize,
+}
+
+// One-based links keep each optional child in one machine word.
+impl Index<NonZeroUsize> for IntervalIndex {
+    type Output = IntervalNode;
+
+    fn index(&self, link: NonZeroUsize) -> &Self::Output {
+        &self.nodes.rows[link.get() - 1]
+    }
+}
+
+impl IndexMut<NonZeroUsize> for IntervalIndex {
+    fn index_mut(&mut self, link: NonZeroUsize) -> &mut Self::Output {
+        &mut self.nodes.rows[link.get() - 1]
+    }
+}
+
+impl IntervalIndex {
+    fn clear(&mut self) {
+        self.root = None;
+        self.nodes.rows = Vec::new();
+        self.nodes.reservation.free();
+    }
+
+    fn extend(
+        &mut self,
+        first: RightPosition,
+        last: RightPosition,
+        column: usize,
+        batches: &[Arc<RecordBatch>],
+    ) -> Result<()> {
+        let positions = first.through(last, batches).filter(|position| {
+            batches[position.batch_index]
+                .column(column)
+                .is_valid(position.row)
+        });
+        let compare = |a: &RightPosition, b: &RightPosition| {
+            compare_bounds(
+                batches[a.batch_index].column(column),
+                a.row,
+                batches[b.batch_index].column(column),
+                b.row,
+            )
+        };
+        if self.root.is_some() {
+            for position in positions {
+                self.insert(position, |other| compare(&position, &other))?;
+            }
+            return Ok(());
+        }
+
+        // The first build can construct a balanced tree directly.
+        let mut sorted = CandidateList::new(
+            self.nodes.reservation.new_empty(),
+            self.scratch_peak.clone(),
+        );
+        for position in positions {
+            sorted.push(position)?;
+        }
+        // Dedup keeps the first position for a value. The latest row wins.
+        sorted
+            .rows
+            .sort_unstable_by(|a, b| compare(a, b).then_with(|| b.cmp(a)));
+        sorted.rows.dedup_by(|a, b| compare(a, b).is_eq());
+        self.nodes.grow(sorted.rows.len())?;
+        self.root = self.build_balanced(&sorted.rows)?;
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        row: RightPosition,
+        children: [Option<NonZeroUsize>; 2],
+    ) -> Result<NonZeroUsize> {
+        if self.nodes.rows.len() == self.nodes.rows.capacity() {
+            // Limit spare capacity to the cost of one sort position per
+            // distinct value. Large groups can grow after a small build.
+            let spare = self.nodes.rows.len() * size_of::<RightPosition>();
+            self.nodes
+                .grow((spare / size_of::<IntervalNode>()).max(1))?;
+        }
+        self.nodes.rows.push(IntervalNode {
+            row,
+            latest: row,
+            children,
+            height: 1,
+        });
+        Ok(NonZeroUsize::new(self.nodes.rows.len()).expect("just appended a node"))
+    }
+
+    fn height(&self, root: Option<NonZeroUsize>) -> usize {
+        root.map_or(0, |i| self[i].height)
+    }
+
+    fn refresh(&mut self, root: NonZeroUsize) {
+        let [left, right] = self[root].children;
+        let height = 1 + self.height(left).max(self.height(right));
+        let latest = [left, right]
+            .into_iter()
+            .flatten()
+            .map(|i| self[i].latest)
+            .fold(self[root].row, RightPosition::max);
+        self[root].height = height;
+        self[root].latest = latest;
+    }
+
+    fn rotate(&mut self, root: NonZeroUsize, side: usize) -> NonZeroUsize {
+        let child = self[root].children[side].expect("taller child");
+        self[root].children[side] = self[child].children[1 - side];
+        self[child].children[1 - side] = Some(root);
+        self.refresh(root);
+        self.refresh(child);
+        child
+    }
+
+    fn insert(
+        &mut self,
+        row: RightPosition,
+        compare: impl Fn(RightPosition) -> Ordering,
+    ) -> Result<()> {
+        self.root = Some(self.insert_at(self.root, row, &compare)?);
+        Ok(())
+    }
+
+    fn insert_at(
+        &mut self,
+        root: Option<NonZeroUsize>,
+        row: RightPosition,
+        compare: &impl Fn(RightPosition) -> Ordering,
+    ) -> Result<NonZeroUsize> {
+        let Some(root) = root else {
+            return self.append(row, [None; 2]);
+        };
+        // Every update arrives later than both subtrees.
+        self[root].latest = row;
+        let side = match compare(self[root].row) {
+            Ordering::Less => 0,
+            Ordering::Greater => 1,
+            Ordering::Equal => {
+                self[root].row = row;
+                return Ok(root);
+            }
+        };
+        let children = self[root].children;
+        let child = self.insert_at(children[side], row, compare)?;
+        self[root].children[side] = Some(child);
+        let height = self[child].height;
+        if height > self.height(children[1 - side]) + 1 {
+            let grandchildren = self[child].children;
+            if self.height(grandchildren[1 - side]) > self.height(grandchildren[side]) {
+                self[root].children[side] = Some(self.rotate(child, 1 - side));
+            }
+            return Ok(self.rotate(root, side));
+        }
+        self[root].height = self[root].height.max(height + 1);
+        Ok(root)
+    }
+
+    fn build_balanced(
+        &mut self,
+        sorted: &[RightPosition],
+    ) -> Result<Option<NonZeroUsize>> {
+        if sorted.is_empty() {
+            return Ok(None);
+        }
+        let mid = sorted.len() / 2;
+        let row = sorted[mid];
+        let left = self.build_balanced(&sorted[..mid])?;
+        let right = self.build_balanced(&sorted[mid + 1..])?;
+        let root = self.append(row, [left, right])?;
+        self.refresh(root);
+        Ok(Some(root))
+    }
+
+    fn nearest(
+        &self,
+        endpoints: [(usize, Operator); 2],
+        eligible: impl Fn(RightPosition, (usize, Operator)) -> bool,
+    ) -> Option<RightPosition> {
+        let mut current = self.root;
+        while let Some(i) = current {
+            let node = &self[i];
+            if !eligible(node.row, endpoints[0]) {
+                current = node.children[1];
+            } else if !eligible(node.row, endpoints[1]) {
+                current = node.children[0];
+            } else {
+                // Below this split, only one endpoint can exclude a row.
+                // A passing node includes its whole subtree toward the split.
+                let mut best = node.row;
+                for (side, limit) in endpoints.into_iter().enumerate() {
+                    let mut child = node.children[side];
+                    while let Some(i) = child {
+                        let next = &self[i];
+                        if eligible(next.row, limit) {
+                            best = best.max(next.row);
+                            if let Some(inner) = next.children[1 - side] {
+                                best = best.max(self[inner].latest);
+                            }
+                            child = next.children[side];
+                        } else {
+                            child = next.children[1 - side];
+                        }
+                    }
+                }
+                return Some(best);
+            }
+        }
+        None
+    }
+}
+
+impl IntervalSearch {
+    fn release_request(&mut self, left: &mut InputCursor) {
+        if let Some(interval) = self.repeated.take()
+            && let InputBatches::Left(_, Some(memory)) = &mut left.input
+        {
+            memory
+                .reservation
+                .shrink(memory.buffers.uncount_batch(&interval.batch));
+        }
+    }
+
+    fn clear(&mut self, left: &mut InputCursor) {
+        self.release_request(left);
+        self.first_unindexed = None;
+        self.rescan_savings = 0;
+        self.index.clear();
+    }
+
+    fn observe(&mut self, position: RightPosition, value: &dyn Array) {
+        self.first_unindexed.get_or_insert(position);
+        if let Some(interval) = &mut self.repeated
+            && interval.contains(value, position.row)
+        {
+            interval.winner = Some(position);
+        }
+    }
+
+    fn search(
+        &mut self,
+        left: &mut InputCursor,
+        last: RightPosition,
+        plan: &BoundPlan,
+        batches: &[Arc<RecordBatch>],
+    ) -> Result<Option<RightPosition>> {
+        if self.first_unindexed.is_none() && self.index.root.is_none() {
+            return Ok(None);
+        }
+        let batch = left.batch.as_ref().expect("request is present");
+        let endpoint = |limits: &[(usize, Operator)]| {
+            BoundSearch::tightest(
+                limits,
+                |column| left.bound_column(column).map(|_| column),
+                |a, b| {
+                    compare_bounds(batch.column(*a), left.row, batch.column(*b), left.row)
+                },
+            )
+        };
+        let (Some(lo), Some(hi)) = (endpoint(&plan.lower), endpoint(&plan.upper)) else {
+            return Ok(None);
+        };
+        if let Some(previous) = &self.repeated {
+            if previous.matches(batch, left.row, [lo, hi]) {
+                return Ok(previous.winner);
+            }
+            if let Some(first) = self.first_unindexed {
+                // Each endpoint would still need a search path. Count
+                // only the visits saved by indexing the suffix, allowing
+                // for the extra depth of a larger tree.
+                let suffix = first.rows_through(last, batches);
+                let indexed = self.index.nodes.rows.len();
+                let rows = indexed + suffix;
+                let path = |n: usize| (usize::BITS - n.leading_zeros()) as usize;
+                let extra_depth = path(rows) - path(indexed);
+                self.rescan_savings =
+                    self.rescan_savings.saturating_add(suffix - extra_depth);
+                // Budget about log2(rows) comparisons per new reading
+                // for the initial sort or subsequent insertions.
+                if self.rescan_savings > suffix.saturating_mul(path(rows) - 1) {
+                    self.index.extend(first, last, plan.right, batches)?;
+                    self.first_unindexed = None;
+                    self.rescan_savings = 0;
+                }
+            }
+        }
+        let winner = self.index.nearest([lo, hi], |row, (column, op)| {
+            is_eligible(
+                op,
+                compare_bounds(
+                    batches[row.batch_index].column(plan.right),
+                    row.row,
+                    batch.column(column),
+                    left.row,
+                ),
+            )
+        });
+        if let Some(interval) = &mut self.repeated
+            && Arc::ptr_eq(&interval.batch, batch)
+        {
+            interval.row = left.row;
+            interval.endpoints = [lo, hi];
+            interval.winner = winner;
+        } else {
+            self.release_request(left);
+            let batch = left.batch.as_ref().expect("request is present");
+            if let InputBatches::Left(_, Some(memory)) = &mut left.input {
+                memory.buffers.count_batch(batch);
+            }
+            self.repeated = Some(RepeatedInterval {
+                batch: Arc::clone(batch),
+                row: left.row,
+                endpoints: [lo, hi],
+                winner,
+            });
+        }
+        let Some(first) = self.first_unindexed else {
+            return Ok(winner);
+        };
+        // A match in the suffix is later in scan order than every
+        // indexed position, including ties and descending time.
+        let interval = self.repeated.as_mut().expect("saved request");
+        for position in first.through(last, batches) {
+            let value = batches[position.batch_index].column(plan.right);
+            if value.is_valid(position.row) && interval.contains(value, position.row) {
+                interval.winner = Some(position);
+            }
+        }
+        Ok(interval.winner)
+    }
+}
+
+fn evaluate_keys(
+    keys: &[PhysicalExprRef],
+    batch: &RecordBatch,
+) -> Result<Arc<[ArrayRef]>> {
+    keys.iter()
+        .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
+        .collect()
+}
+
+struct CursorMemory {
+    reservation: MemoryReservation,
+    buffers: RecordBatchMemoryTracker,
+    peak: Gauge,
+}
+
+enum InputBatches {
+    Left(SendableRecordBatchStream, Option<Box<CursorMemory>>),
+    Right(Arc<BroadcastRightInput>, bool),
 }
 
 /// Cursor over one ordered input stream.
 ///
-/// Expressions are evaluated once per non-empty batch. `key_batch_id` changes
+/// Expressions are evaluated once per non-empty batch. `batch_index` changes
 /// whenever a new batch is loaded so comparators cannot retain stale arrays.
 struct InputCursor {
     /// Remaining input batches.
-    stream: SendableRecordBatchStream,
+    input: InputBatches,
     /// Equality expressions evaluated for each batch.
     key_exprs: Vec<PhysicalExprRef>,
     /// Ordered match expression evaluated for each batch.
@@ -828,8 +1887,9 @@ struct InputCursor {
     /// Logical NULLs cached separately so row checks avoid constructing
     /// `ScalarValue`s and still handle nested representations such as dictionaries.
     match_validity: Option<NullBuffer>,
-    /// Monotonic identity of the current arrays.
-    key_batch_id: usize,
+    /// On the right this indexes the shared batches directly.
+    batch_index: usize,
+    next_batch: usize,
     /// Current row within `batch`.
     row: usize,
     /// Whether the input stream has returned EOF.
@@ -838,12 +1898,12 @@ struct InputCursor {
 
 impl InputCursor {
     fn new(
-        stream: SendableRecordBatchStream,
+        input: InputBatches,
         key_exprs: Vec<PhysicalExprRef>,
         match_expr: PhysicalExprRef,
     ) -> Self {
         Self {
-            stream,
+            input,
             key_exprs,
             match_expr,
             batch: None,
@@ -851,7 +1911,8 @@ impl InputCursor {
             key_validity: None,
             match_array: None,
             match_validity: None,
-            key_batch_id: 0,
+            batch_index: 0,
+            next_batch: 0,
             row: 0,
             eof: false,
         }
@@ -860,13 +1921,20 @@ impl InputCursor {
     fn poll_ensure_row(
         &mut self,
         cx: &mut Context<'_>,
-        elapsed_compute: &Time,
+        timer: &mut ScopedTimerGuard<'_>,
     ) -> Poll<Result<bool>> {
         loop {
             if let Some(batch) = &self.batch
                 && self.row < batch.num_rows()
             {
                 return Poll::Ready(Ok(true));
+            }
+            if let InputBatches::Left(_, Some(memory)) = &mut self.input
+                && let Some(batch) = &self.batch
+            {
+                memory
+                    .reservation
+                    .shrink(memory.buffers.uncount_batch(batch));
             }
             self.batch = None;
             self.key_arrays = Arc::from([]);
@@ -877,23 +1945,45 @@ impl InputCursor {
             if self.eof {
                 return Poll::Ready(Ok(false));
             }
-            let Some(batch) = ready!(self.stream.poll_next_unpin(cx)).transpose()? else {
-                self.eof = true;
-                return Poll::Ready(Ok(false));
+            let batch = match &mut self.input {
+                InputBatches::Left(stream, memory) => {
+                    timer.stop();
+                    let next = ready!(stream.poll_next_unpin(cx));
+                    timer.restart();
+                    let Some(batch) = next.transpose()? else {
+                        self.eof = true;
+                        return Poll::Ready(Ok(false));
+                    };
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    if let Some(memory) = memory {
+                        memory
+                            .reservation
+                            .try_grow(memory.buffers.count_batch(&batch))?;
+                        memory.peak.set_max(memory.reservation.size());
+                    }
+                    Arc::new(batch)
+                }
+                InputBatches::Right(input, _) => {
+                    let Some(batch) = input.batches.get(self.next_batch) else {
+                        self.eof = true;
+                        return Poll::Ready(Ok(false));
+                    };
+                    Arc::clone(batch)
+                }
             };
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let batch = Arc::new(batch);
-            let _timer = elapsed_compute.timer();
-            let key_arrays = self
-                .key_exprs
-                .iter()
-                .map(|expr| expr.evaluate(&batch)?.into_array(batch.num_rows()))
-                .collect::<Result<Vec<_>>>()?;
+            self.batch_index = self.next_batch;
+            self.next_batch += 1;
+            let key_arrays = match &self.input {
+                InputBatches::Right(input, true) if !self.key_exprs.is_empty() => input
+                    .keys(self.batch_index, &self.key_exprs)?
+                    .map_err(datafusion_common::DataFusionError::Shared)?,
+                _ => evaluate_keys(&self.key_exprs, &batch)?,
+            };
             self.key_validity =
                 matchable_join_keys(&key_arrays, NullEquality::NullEqualsNothing);
-            self.key_arrays = key_arrays.into();
+            self.key_arrays = key_arrays;
             let match_array = self
                 .match_expr
                 .evaluate(&batch)?
@@ -903,7 +1993,6 @@ impl InputCursor {
             // not. Normalizing once here is cheaper than fixing every row-level
             // comparison and lets the cached comparator use the arrays directly.
             self.match_array = Some(float_semantics::normalize(match_array));
-            self.key_batch_id += 1;
             self.batch = Some(batch);
         }
     }
@@ -920,11 +2009,9 @@ impl InputCursor {
             .is_some_and(|validity| validity.is_null(self.row))
     }
 
-    fn batch_row(&self) -> Result<(Arc<RecordBatch>, usize)> {
-        let batch = self.batch.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!("ASOF input batch is missing")
-        })?;
-        Ok((Arc::clone(batch), self.row))
+    fn bound_column(&self, column: usize) -> Option<&dyn Array> {
+        let array = self.batch.as_ref()?.column(column);
+        array.is_valid(self.row).then_some(array.as_ref())
     }
 
     fn advance(&mut self) {
@@ -963,8 +2050,8 @@ struct PendingRows {
     /// Distinct source batches referenced by `indices`. `Arc` keeps per-row
     /// clones O(1) and provides stable identity for deduplication.
     sources: Vec<Arc<RecordBatch>>,
-    /// Maps an `Arc<RecordBatch>` pointer to its index in `sources`.
-    source_by_ptr: HashMap<usize, usize>,
+    /// Each side numbers non-empty batches in scan order.
+    source_by_id: HashMap<usize, usize>,
     /// Per-output-row `(source, row)` references or NULL padding.
     indices: Vec<Option<(usize, usize)>>,
 }
@@ -978,11 +2065,15 @@ impl PendingRows {
         self.indices.is_empty()
     }
 
-    fn push(&mut self, batch: Arc<RecordBatch>, row: usize) {
-        let ptr = Arc::as_ptr(&batch) as usize;
-        let source = *self.source_by_ptr.entry(ptr).or_insert_with(|| {
+    fn push_source(
+        &mut self,
+        id: usize,
+        row: usize,
+        batch: impl FnOnce() -> Arc<RecordBatch>,
+    ) {
+        let source = *self.source_by_id.entry(id).or_insert_with(|| {
             let source = self.sources.len();
-            self.sources.push(batch);
+            self.sources.push(batch());
             source
         });
         self.indices.push(Some((source, row)));
@@ -995,7 +2086,7 @@ impl PendingRows {
     fn materialize_column(
         &self,
         source_column: usize,
-        data_type: &arrow::datatypes::DataType,
+        data_type: &DataType,
         interleave_indices: &mut Vec<(usize, usize)>,
     ) -> Result<ArrayRef> {
         if self.indices.is_empty() {
@@ -1039,7 +2130,7 @@ impl PendingRows {
 
     fn clear(&mut self) {
         self.sources.clear();
-        self.source_by_ptr.clear();
+        self.source_by_id.clear();
         self.indices.clear();
     }
 }
@@ -1063,15 +2154,16 @@ struct AsOfJoinStream {
     /// Independent cursor over the shared, ordered right input.
     right: InputCursor,
     /// Retains the shared right batches and their memory reservation.
-    _right_input: Arc<BroadcastRightInput>,
+    right_input: Arc<BroadcastRightInput>,
     /// Validated ordered match operator.
     op: Operator,
     /// Projected output columns and their input sides.
     column_indices: Vec<ColumnIndex>,
     /// Whether any projected column needs a right row reference.
     projects_right: bool,
-    /// Nearest eligible right row for the current equality group.
+    /// Last time-eligible row, also used to detect equality-group changes.
     candidate: Option<Candidate>,
+    bound: Option<BoundSearch>,
     /// Equality-key ordering shared by the comparator caches.
     group_sort_options: Vec<SortOptions>,
     /// Cached comparator for the current right and left input batches.
@@ -1098,6 +2190,7 @@ impl AsOfJoinStream {
         left: InputCursor,
         right: InputCursor,
         op: Operator,
+        bound: Option<BoundSearch>,
         column_indices: Vec<ColumnIndex>,
         batch_size: usize,
         metrics: AsOfJoinMetrics,
@@ -1116,13 +2209,14 @@ impl AsOfJoinStream {
             schema,
             left,
             right,
-            _right_input: right_input,
+            right_input,
             op,
             projects_right: column_indices
                 .iter()
                 .any(|column| column.side == JoinSide::Right),
             column_indices,
             candidate: None,
+            bound,
             group_sort_options,
             input_group_comparator: None,
             candidate_group_comparator: None,
@@ -1136,9 +2230,8 @@ impl AsOfJoinStream {
         if self.group_sort_options.is_empty() {
             return Ok(Ordering::Equal);
         }
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
-        let right_batch_id = self.right.key_batch_id;
-        let left_batch_id = self.left.key_batch_id;
+        let right_batch_id = self.right.batch_index;
+        let left_batch_id = self.left.batch_index;
         if self
             .input_group_comparator
             .as_ref()
@@ -1169,9 +2262,8 @@ impl AsOfJoinStream {
         if self.group_sort_options.is_empty() {
             return Ok(false);
         }
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
-        let candidate_batch_id = candidate.key_batch_id;
-        let left_batch_id = self.left.key_batch_id;
+        let candidate_batch_id = candidate.position.batch_index;
+        let left_batch_id = self.left.batch_index;
         if self
             .candidate_group_comparator
             .as_ref()
@@ -1192,7 +2284,7 @@ impl AsOfJoinStream {
             .candidate_group_comparator
             .as_ref()
             .expect("ASOF candidate group comparator must be initialized");
-        Ok(comparator.compare(candidate.row, self.left.row) != Ordering::Equal)
+        Ok(comparator.compare(candidate.position.row, self.left.row) != Ordering::Equal)
     }
 
     /// Compares the current right match value with the current left match value.
@@ -1201,9 +2293,8 @@ impl AsOfJoinStream {
     /// of scan direction. [`is_eligible`] interprets that order for the four ASOF
     /// operators, keeping direction-specific logic out of the comparator cache.
     fn compare_input_matches(&mut self) -> Result<Ordering> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
-        let right_batch_id = self.right.key_batch_id;
-        let left_batch_id = self.left.key_batch_id;
+        let right_batch_id = self.right.batch_index;
+        let left_batch_id = self.left.batch_index;
         if self
             .input_match_comparator
             .as_ref()
@@ -1243,7 +2334,7 @@ impl AsOfJoinStream {
     ///
     /// Each left row first validates its equality group, then advances the right
     /// cursor while right groups sort before it or right match values remain
-    /// eligible. The last eligible right row becomes the candidate. Empty input
+    /// eligible. A bound can select an earlier row from the same group. Empty input
     /// batches are skipped. Right EOF preserves that candidate for later left
     /// rows in the same group; left EOF flushes the final pending rows. NULL keys
     /// and group changes clear the candidate, while output flushes only clear
@@ -1255,22 +2346,33 @@ impl AsOfJoinStream {
     ///   if its match or equality key is NULL, emit it unmatched and advance left
     ///   clear the candidate if the left equality group changed
     ///   while the current right row is before the left group or is eligible:
-    ///     remember the nearest eligible row and advance right
-    ///   emit the left row with the candidate (or NULLs), then advance left
+    ///     update candidates and advance right
+    ///   emit the nearest row satisfying the bound (or NULLs), then advance left
     /// flush pending rows without resetting either cursor or the candidate
     /// ```
     fn poll_next_impl(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
+        // Pause only for the upstream poll. Timing individual comparisons
+        // adds several clock reads to every request and misses index construction.
+        let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
+        let mut timer = elapsed_compute.timer();
         loop {
             if self.pending_left.len() >= self.batch_size {
                 return Poll::Ready(Some(self.flush()));
             }
-            if !ready!(
-                self.left
-                    .poll_ensure_row(cx, self.metrics.baseline.elapsed_compute())
-            )? {
+            if self
+                .left
+                .batch
+                .as_ref()
+                .is_some_and(|batch| self.left.row == batch.num_rows())
+            {
+                self.input_group_comparator = None;
+                self.input_match_comparator = None;
+                self.candidate_group_comparator = None;
+            }
+            if !ready!(self.left.poll_ensure_row(cx, &mut timer))? {
                 if !self.pending_left.is_empty() {
                     return Poll::Ready(Some(self.flush()));
                 }
@@ -1278,23 +2380,22 @@ impl AsOfJoinStream {
                 return Poll::Ready(None);
             }
 
-            if self.left.match_is_null() || self.left.group_has_null() {
+            let null_key = self.left.match_is_null() || self.left.group_has_null();
+            if null_key || self.candidate_is_other_group()? {
                 self.candidate = None;
                 self.candidate_group_comparator = None;
-                self.push_current_left(None)?;
+                if let Some(bound) = &mut self.bound {
+                    bound.clear(&mut self.left);
+                }
+            }
+            if null_key {
+                self.push_current_left()?;
                 self.left.advance();
                 continue;
             }
-            if self.candidate_is_other_group()? {
-                self.candidate = None;
-                self.candidate_group_comparator = None;
-            }
 
             loop {
-                if !ready!(
-                    self.right
-                        .poll_ensure_row(cx, self.metrics.baseline.elapsed_compute())
-                )? {
+                if !ready!(self.right.poll_ensure_row(cx, &mut timer))? {
                     break;
                 }
                 if self.right.group_has_null() {
@@ -1316,39 +2417,62 @@ impl AsOfJoinStream {
                 if !is_eligible(self.op, self.compare_input_matches()?) {
                     break;
                 }
-                let (batch, row) = self.right.batch_row()?;
-                // Replacing the candidate selects the nearest eligible row.
-                // Equal match values have no secondary ordering, so which tied
-                // row wins is intentionally nondeterministic.
-                self.candidate = Some(Candidate {
-                    batch,
-                    row,
-                    key_arrays: Arc::clone(&self.right.key_arrays),
-                    key_batch_id: self.right.key_batch_id,
-                });
+                let position = RightPosition {
+                    batch_index: self.right.batch_index,
+                    row: self.right.row,
+                };
+                if let Some(bound) = &mut self.bound {
+                    bound.insert(&self.right, position, &self.right_input)?;
+                }
+                // A NULL bound value cannot win, but the row still identifies
+                // the group after the right cursor moves into the next batch.
+                if let Some(candidate) = &mut self.candidate
+                    && candidate.position.batch_index == position.batch_index
+                {
+                    candidate.position = position;
+                } else {
+                    self.candidate = Some(Candidate {
+                        position,
+                        key_arrays: Arc::clone(&self.right.key_arrays),
+                    });
+                }
                 self.right.advance();
             }
 
-            self.push_current_left(self.candidate.clone())?;
+            self.push_current_left()?;
             self.left.advance();
         }
     }
 
-    fn push_current_left(&mut self, candidate: Option<Candidate>) -> Result<()> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
-        let (left_batch, left_row) = self.left.batch_row()?;
-        self.pending_left.push(left_batch, left_row);
-        match candidate {
-            Some(candidate) => {
-                if self.projects_right {
-                    self.pending_right.push(candidate.batch, candidate.row);
-                }
+    fn push_current_left(&mut self) -> Result<()> {
+        let left_row = self.left.row;
+        let left_batch = self.left.batch.as_ref().ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("ASOF input batch is missing")
+        })?;
+        if let InputBatches::Left(_, Some(memory)) = &mut self.left.input
+            && (left_row == 0 || self.pending_left.is_empty())
+        {
+            // Pending rows keep the source alive across cursor advances.
+            memory.buffers.count_batch(left_batch);
+        }
+        self.pending_left
+            .push_source(self.left.batch_index, left_row, || Arc::clone(left_batch));
+        if !self.projects_right {
+            return Ok(());
+        }
+        let position = match (&mut self.bound, &self.candidate) {
+            (_, None) => None,
+            (None, Some(candidate)) => Some(candidate.position),
+            (Some(bound), Some(candidate)) => {
+                bound.nearest(&mut self.left, candidate.position, &self.right_input)?
             }
-            None => {
-                if self.projects_right {
-                    self.pending_right.push_null();
-                }
-            }
+        };
+        if let Some(RightPosition { batch_index, row }) = position {
+            self.pending_right.push_source(batch_index, row, || {
+                Arc::clone(&self.right_input.batches[batch_index])
+            });
+        } else {
+            self.pending_right.push_null();
         }
         Ok(())
     }
@@ -1356,7 +2480,6 @@ impl AsOfJoinStream {
     /// Materializes pending row references while preserving both cursors and the
     /// current equality-group candidate for the next output batch.
     fn flush(&mut self) -> Result<RecordBatch> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
         let row_count = self.pending_left.len();
         let mut arrays = Vec::with_capacity(self.schema.fields().len());
         let mut interleave_indices = Vec::new();
@@ -1374,6 +2497,13 @@ impl AsOfJoinStream {
                 &mut interleave_indices,
             )?);
         }
+        if let InputBatches::Left(_, Some(memory)) = &mut self.left.input {
+            for batch in &self.pending_left.sources {
+                memory
+                    .reservation
+                    .shrink(memory.buffers.uncount_batch(batch));
+            }
+        }
         self.pending_left.clear();
         self.pending_right.clear();
         let options = RecordBatchOptions::new().with_row_count(Some(row_count));
@@ -1387,21 +2517,14 @@ impl AsOfJoinStream {
     }
 }
 
-impl RecordBatchStream for AsOfJoinStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+fn validate_operator(op: Operator) -> Result<()> {
+    if !matches!(
+        op,
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+    ) {
+        return plan_err!("AsOfJoinExec requires <, <=, >, or >=, found {op}");
     }
-}
-
-impl Stream for AsOfJoinStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        self.poll_next_impl(cx)
-    }
+    Ok(())
 }
 
 /// Validates all invariants required by the forward-only ASOF state machine.
@@ -1411,15 +2534,7 @@ fn validate_asof_join(
     on: &JoinOn,
     match_condition: &AsOfMatchExpr,
 ) -> Result<()> {
-    if !matches!(
-        match_condition.op,
-        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-    ) {
-        return plan_err!(
-            "AsOfJoinExec requires <, <=, >, or >=, found {}",
-            match_condition.op
-        );
-    }
+    validate_operator(match_condition.op)?;
     if left.boundedness().is_unbounded() || right.boundedness().is_unbounded() {
         return plan_err!("AsOfJoinExec requires bounded inputs");
     }
@@ -1504,10 +2619,14 @@ mod tests {
     use super::*;
     use crate::collect;
     use crate::test::TestMemoryExec;
-    use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field};
-    use datafusion_common::ScalarValue;
+    use crate::test::exec::{BlockingExec, ErrorExec, MockExec};
+    use arrow::array::{
+        BinaryViewArray, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+        StringArray, StringViewArray, UInt64Array,
+    };
+    use arrow::datatypes::{Field, Int64Type};
     use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_common::{DataFusionError, ScalarValue};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::ColumnarValue;
@@ -1515,6 +2634,8 @@ mod tests {
     use datafusion_physical_expr::projection::ProjectionExpr;
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use insta::assert_snapshot;
+
+    mod interval;
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct VolatileExpr;
@@ -1653,6 +2774,484 @@ mod tests {
             ),
             Some(vec![0, 1, 2, 5]),
         )?))
+    }
+
+    type OrderedRow = (Option<i64>, Option<i64>, Option<i64>);
+
+    fn ordered_input(rows: &[OrderedRow]) -> Result<Arc<TestMemoryExec>> {
+        let column = |value: fn(&OrderedRow) -> Option<i64>| {
+            Arc::new(Int64Array::from_iter(rows.iter().map(value))) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("key", column(|r| r.0)),
+            ("ts", column(|r| r.1)),
+            ("v", column(|r| r.2)),
+        ])?;
+        let batches = (0..rows.len())
+            .step_by(2)
+            .flat_map(|i| {
+                [
+                    batch.slice(i, 2.min(rows.len() - i)),
+                    RecordBatch::new_empty(batch.schema()),
+                ]
+            })
+            .collect();
+        TestMemoryExec::try_new_exec(&[batches], batch.schema(), None)
+    }
+
+    #[tokio::test]
+    async fn asof_bound_matches_filtered_search() -> Result<()> {
+        let operators = [Operator::GtEq, Operator::Gt, Operator::LtEq, Operator::Lt];
+        let passes = |left: i64, op: Operator, right: i64| match op {
+            Operator::Gt => left > right,
+            Operator::GtEq => left >= right,
+            Operator::Lt => left < right,
+            Operator::LtEq => left <= right,
+            _ => unreachable!(),
+        };
+        let col =
+            |name, index| Arc::new(PhysicalColumn::new(name, index)) as PhysicalExprRef;
+        for time_op in operators {
+            let t = |ts: i64| {
+                Some(if matches!(time_op, Operator::Lt | Operator::LtEq) {
+                    -ts
+                } else {
+                    ts
+                })
+            };
+            let requests = [
+                (None, t(3), Some(5)),
+                (Some(1), None, Some(9)),
+                (Some(1), t(1), Some(4)),
+                (Some(1), t(3), Some(9)),
+                (Some(1), t(3), None),
+                (Some(1), t(3), Some(4)),
+                (Some(1), t(4), Some(3)),
+                (Some(1), t(5), Some(4)),
+                (Some(1), t(5), Some(4)),
+                (Some(1), t(7), Some(0)),
+                (Some(2), t(7), Some(9)),
+                (Some(3), t(6), Some(3)),
+                (Some(3), t(7), Some(-1)),
+                (Some(4), t(8), Some(9)),
+            ];
+            let observations = [
+                (None, t(1), Some(1)),
+                (Some(1), None, Some(1)),
+                (Some(1), t(1), Some(3)),
+                (Some(1), t(2), Some(8)),
+                (Some(1), t(3), Some(8)),
+                (Some(1), t(4), None),
+                (Some(1), t(5), Some(-1)),
+                (Some(1), t(5), Some(3)),
+                (Some(3), t(6), Some(2)),
+                (Some(3), t(6), None),
+            ];
+            for bound_op in operators {
+                let exec = AsOfJoinExec::try_new(
+                    ordered_input(&requests)?,
+                    ordered_input(&observations)?,
+                    vec![(col("key", 0), col("key", 0))],
+                    AsOfMatchExpr::new(col("ts", 1), time_op, col("ts", 1)),
+                    None,
+                )?
+                .with_bound(Some(AsOfMatchExpr::new(
+                    col("v", 2),
+                    bound_op,
+                    col("v", 2),
+                )))?;
+                let exec = Arc::new(exec.with_projection(Some(vec![4, 5]))?);
+                let context = TaskContext::default()
+                    .with_session_config(SessionConfig::new().with_batch_size(3));
+                let batches = collect(exec, Arc::new(context)).await?;
+                let actual = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        let values =
+                            |i| batch.column(i).as_primitive::<Int64Type>().iter();
+                        values(0).zip(values(1))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual.len(), requests.len());
+                for ((key, time, limit), result) in requests.into_iter().zip(actual) {
+                    let eligible = observations
+                        .iter()
+                        .filter_map(|&(k, ts, v)| {
+                            (key? == k?
+                                && passes(time?, time_op, ts?)
+                                && passes(limit?, bound_op, v?))
+                            .then_some((ts, v))
+                        })
+                        .collect::<Vec<_>>();
+                    let nearest = eligible.last().and_then(|row| row.0);
+                    assert_eq!(result.0, nearest, "{time_op}, {bound_op}");
+                    if nearest.is_some() {
+                        assert!(eligible.contains(&result));
+                    } else {
+                        assert_eq!(result.1, None);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_bound_survives_rebuilding() -> Result<()> {
+        let input = |name: &str, values: ArrayRef| {
+            let times = vec![2; values.len()];
+            let batch = RecordBatch::try_from_iter([
+                ("ts", Arc::new(Int64Array::from(times)) as ArrayRef),
+                (name, values),
+            ])?;
+            let schema = batch.schema();
+            TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)
+        };
+        for (limits, values) in [
+            (
+                Arc::new(UInt64Array::from(vec![10])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![1, u64::MAX])) as ArrayRef,
+            ),
+            (
+                Arc::new(Date32Array::from(vec![0])),
+                Arc::new(Date32Array::from(vec![-1, 1])),
+            ),
+            (
+                Arc::new(BooleanArray::from(vec![true])),
+                Arc::new(BooleanArray::from(vec![false, true])),
+            ),
+            (
+                Arc::new(BinaryViewArray::from(vec![b"\x80".as_slice()])),
+                Arc::new(BinaryViewArray::from(vec![b"\0".as_slice(), b"\xff"])),
+            ),
+        ] {
+            let left = input("limit", limits)?;
+            let right = input("v", Arc::clone(&values))?;
+            let join = AsOfJoinExec::try_new(
+                left,
+                right,
+                vec![],
+                AsOfMatchExpr::new(
+                    Arc::new(PhysicalColumn::new("ts", 0)),
+                    Operator::GtEq,
+                    Arc::new(PhysicalColumn::new("ts", 0)),
+                ),
+                Some(vec![3]),
+            )?
+            .with_bounds(
+                [Operator::GtEq, Operator::Gt]
+                    .into_iter()
+                    .map(|op| {
+                        AsOfMatchExpr::new(
+                            Arc::new(PhysicalColumn::new("limit", 1)),
+                            op,
+                            Arc::new(PhysicalColumn::new("v", 1)),
+                        )
+                    })
+                    .collect(),
+            )?;
+            let mut exec: Arc<dyn ExecutionPlan> = Arc::new(join);
+            for mode in [
+                ChildrenPropertiesMode::Keep,
+                ChildrenPropertiesMode::Recompute,
+            ] {
+                let children = exec.children().into_iter().cloned().collect();
+                exec =
+                    exec.replace_children(children, ReplaceChildrenOptions::new(mode))?;
+            }
+            let mut columns = Vec::new();
+            exec.apply_expressions(&mut |expr| {
+                columns.push(
+                    expr.downcast_ref::<PhysicalColumn>()
+                        .unwrap()
+                        .name()
+                        .to_owned(),
+                );
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(columns, ["ts", "ts", "limit", "v", "limit", "v"]);
+            assert!(
+                crate::displayable(exec.as_ref())
+                    .one_line()
+                    .to_string()
+                    .contains("bound=[limit >= v, limit > v]")
+            );
+            let batches = collect(exec, Arc::new(TaskContext::default())).await?;
+            assert_eq!(batches[0].column(0), &values.slice(0, 1));
+        }
+        Ok(())
+    }
+
+    fn price_below_id(left: Vec<i64>, right: Vec<i64>) -> Result<Arc<AsOfJoinExec>> {
+        let base = exec_without_equality_keys(left, right, Operator::GtEq)?;
+        Ok(Arc::new(base.with_projection(Some(vec![3]))?.with_bound(
+            Some(AsOfMatchExpr::new(
+                Arc::new(PhysicalColumn::new("id", 1)),
+                Operator::Gt,
+                Arc::new(PhysicalColumn::new("price", 1)),
+            )),
+        )?))
+    }
+
+    #[tokio::test]
+    async fn asof_bound_reserves_and_releases_candidate_memory() -> Result<()> {
+        let exec = price_below_id(vec![511], (0..128).collect())?;
+        let context = Arc::new(TaskContext::default());
+        let batches = collect(Arc::clone(&exec) as _, Arc::clone(&context)).await?;
+        assert_eq!(
+            batches[0].column(0).as_ref(),
+            &Int32Array::from(vec![510]) as &dyn Array
+        );
+        let metrics = exec.metrics().unwrap();
+        let build = metrics.sum_by_name("build_mem_used").unwrap().as_usize();
+        let candidates = metrics
+            .sum_by_name("candidate_mem_used")
+            .unwrap()
+            .as_usize();
+        assert!(candidates > 0);
+        assert_eq!(context.memory_pool().reserved(), build);
+        drop(exec);
+        assert_eq!(context.memory_pool().reserved(), 0);
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(build + candidates / 2, 1.0)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let error = collect(
+            price_below_id(vec![511], (0..128).collect())?,
+            Arc::clone(&context),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("AsOfJoinCandidates"), "{error}");
+        assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_view_candidates_across_batches_and_cancellation() -> Result<()> {
+        let tag = |i: usize| format!("{}-{i:03}", "é\0".repeat(1024));
+        let readings = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from_iter_values(0..128)) as ArrayRef,
+            ),
+            (
+                "tag",
+                Arc::new(StringViewArray::from_iter_values((0..128).map(tag))),
+            ),
+        ])?;
+        let requests = RecordBatch::try_from_iter([
+            ("ts", Arc::new(Int64Array::from(vec![128, 129])) as ArrayRef),
+            (
+                "tag",
+                Arc::new(StringViewArray::from_iter_values([tag(2), tag(100)])),
+            ),
+            (
+                "cap",
+                Arc::new(StringViewArray::from_iter_values([tag(1), tag(98)])),
+            ),
+        ])?;
+        let right = vec![
+            readings.slice(0, 64),
+            RecordBatch::new_empty(readings.schema()),
+            readings.slice(64, 64),
+        ];
+        let mut counter = RecordBatchMemoryCounter::new();
+        let build = right
+            .iter()
+            .map(|batch| counter.count_batch(batch))
+            .sum::<usize>();
+        let join = || -> Result<Arc<AsOfJoinExec>> {
+            let column = |name, index| Arc::new(PhysicalColumn::new(name, index));
+            let join = AsOfJoinExec::try_new(
+                TestMemoryExec::try_new_exec(
+                    &[vec![requests.clone()]],
+                    requests.schema(),
+                    None,
+                )?,
+                TestMemoryExec::try_new_exec(
+                    std::slice::from_ref(&right),
+                    readings.schema(),
+                    None,
+                )?,
+                vec![],
+                AsOfMatchExpr::new(column("ts", 0), Operator::GtEq, column("ts", 0)),
+                Some(vec![3]),
+            )?
+            .with_bounds(Arc::from([
+                AsOfMatchExpr::new(column("tag", 1), Operator::Gt, column("tag", 1)),
+                AsOfMatchExpr::new(column("cap", 2), Operator::GtEq, column("tag", 1)),
+            ]))?;
+            Ok(Arc::new(join))
+        };
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1)),
+        );
+        let exec = join()?;
+        let mut stream = exec.execute(0, Arc::clone(&context))?;
+        let first = stream.next().await.unwrap()?;
+        assert_eq!(first.column(0).as_primitive::<Int64Type>().value(0), 1);
+        let candidates = exec
+            .metrics()
+            .unwrap()
+            .sum_by_name("candidate_mem_used")
+            .unwrap()
+            .as_usize();
+        assert_eq!(candidates, readings.num_rows() * size_of::<RightPosition>());
+        assert_eq!(context.memory_pool().reserved(), build + candidates);
+        drop(stream);
+        assert_eq!(context.memory_pool().reserved(), build);
+        drop(exec);
+        assert_eq!(context.memory_pool().reserved(), 0);
+        let result = collect(join()?, Arc::clone(&context)).await?;
+        assert_eq!(result[1].column(0).as_primitive::<Int64Type>().value(0), 98);
+        assert_eq!(context.memory_pool().reserved(), 0);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(build + candidates / 2, 1.0)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let err = collect(join()?, Arc::clone(&context)).await.unwrap_err();
+        assert!(err.to_string().contains("AsOfJoinCandidates"), "{err}");
+        assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_bound_without_observations() -> Result<()> {
+        let exec = price_below_id(vec![1, 4], vec![])?;
+        let batches = collect(exec, Arc::new(TaskContext::default())).await?;
+        assert_eq!(batches[0].column(0).null_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn asof_validates_the_entire_interval_before_selecting_a_search() -> Result<()> {
+        let base = test_exec()?;
+        let bound = |op| {
+            AsOfMatchExpr::new(
+                Arc::new(PhysicalColumn::new("id", 2)),
+                op,
+                Arc::new(PhysicalColumn::new("price", 2)),
+            )
+        };
+        for (a, b) in [
+            (Operator::LtEq, Operator::Gt),
+            (Operator::Gt, Operator::LtEq),
+        ] {
+            let check = |last| {
+                base.with_projection(None)?.with_bounds(Arc::from([
+                    bound(a),
+                    bound(b),
+                    bound(last),
+                ]))
+            };
+            assert!(matches!(check(Operator::Eq), Err(DataFusionError::Plan(_))));
+            check(a)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_asof_bounds() -> Result<()> {
+        let base = test_exec()?;
+        let key = || Arc::new(PhysicalColumn::new("key", 0)) as PhysicalExprRef;
+        let left = || Arc::new(PhysicalColumn::new("id", 2)) as PhysicalExprRef;
+        let right = || Arc::new(PhysicalColumn::new("price", 2)) as PhysicalExprRef;
+        for bound in [
+            AsOfMatchExpr::new(left(), Operator::Gt, key()),
+            AsOfMatchExpr::new(left(), Operator::Gt, left()),
+            AsOfMatchExpr::new(left(), Operator::Eq, right()),
+            AsOfMatchExpr::new(Arc::new(VolatileExpr), Operator::Gt, right()),
+        ] {
+            assert!(base.with_projection(None)?.with_bound(Some(bound)).is_err());
+        }
+        Ok(())
+    }
+
+    fn demand_join(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Result<AsOfJoinExec> {
+        let time: PhysicalExprRef = Arc::new(PhysicalColumn::new("dummy", 0));
+        AsOfJoinExec::try_new(
+            left,
+            right,
+            vec![],
+            AsOfMatchExpr::new(Arc::clone(&time), Operator::GtEq, time),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn asof_does_not_execute_right_before_a_left_row() -> Result<()> {
+        let context = Arc::new(TaskContext::default());
+        let right = Arc::new(ErrorExec::new());
+        let schema = right.schema();
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        let row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10]))],
+        )?;
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![empty.clone()], vec![empty, row]],
+            schema,
+            None,
+        )?;
+        let exec = demand_join(left, right)?;
+        let mut idle = exec.execute(0, Arc::clone(&context))?;
+        assert!(idle.try_next().await?.is_none());
+        let mut active = exec.execute(1, context)?;
+        let error = active.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("ErrorExec"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_left_error_precedes_first_right_poll() -> Result<()> {
+        let failing = |side| {
+            Arc::new(
+                MockExec::new(
+                    vec![datafusion_common::exec_err!("{side} failed")],
+                    ErrorExec::new().schema(),
+                )
+                .with_unknown_statistics(),
+            )
+        };
+        let exec = demand_join(failing("left"), failing("right"))?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        let error = stream.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("left failed"), "{error}");
+
+        let schema = ErrorExec::new().schema();
+        let row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10]))],
+        )?;
+        let left = TestMemoryExec::try_new_exec(&[vec![row]], schema, None)?;
+        let exec = demand_join(left, failing("right"))?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        let error = stream.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("right failed"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_cancel_while_left_is_pending() -> Result<()> {
+        let schema = ErrorExec::new().schema();
+        let left = Arc::new(BlockingExec::new(Arc::clone(&schema), 1));
+        let right = Arc::new(BlockingExec::new(schema, 1));
+        let (left_refs, right_refs) = (left.refs(), right.refs());
+        let exec = demand_join(left, right)?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert_eq!(left_refs.strong_count(), 2);
+        assert_eq!(right_refs.strong_count(), 1);
+        drop((stream, exec));
+        assert_eq!(left_refs.strong_count(), 0);
+        assert_eq!(right_refs.strong_count(), 0);
+        Ok(())
     }
 
     #[tokio::test]

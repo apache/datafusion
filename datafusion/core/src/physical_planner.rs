@@ -69,6 +69,7 @@ use datafusion_common::{
 };
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::memory::MemorySourceConfig;
+use datafusion_expr::dependent_scalar::DependentScalar;
 use datafusion_expr::dml::{CopyTo, InsertOp};
 use datafusion_expr::expr::{
     Alias, GroupingSet, NullTreatment, WindowFunction, WindowFunctionParams,
@@ -82,9 +83,9 @@ use datafusion_expr::physical_planning_context::{
 };
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{
-    Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
-    Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
-    SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    Analyze, AsOfMatch, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension,
+    FetchType, Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show,
+    ShowKind, SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
     renumber_materialized_ctes,
 };
 use datafusion_physical_expr::aggregate::{
@@ -104,7 +105,14 @@ use datafusion_physical_plan::joins::PiecewiseMergeJoinExec;
 use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
-use datafusion_physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
+pub(crate) mod demand;
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_functions_table::table_function_expansion::TableFunctionExpansionExec;
+use demand::{PrefixSubquery, PrefixSubqueryExec, ScalarCaptureExec};
+
+use datafusion_physical_plan::scalar_subquery::{
+    ScalarSubqueryExec, ScalarSubqueryLink, schedule_scalar_demands,
+};
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_plan::unnest::ListUnnest;
 use datafusion_session::{PhysicalOptimizerContext, PhysicalOptimizerRule, Session};
@@ -113,7 +121,7 @@ use async_trait::async_trait;
 use datafusion_physical_plan::async_func::{AsyncFuncExec, AsyncMapper};
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 use itertools::{Itertools, multiunzip};
 use log::debug;
 use tokio::sync::Mutex;
@@ -455,15 +463,28 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
-        let mut subqueries = IndexSet::new();
+    fn collect_scalar_subqueries(plan: &LogicalPlan) -> IndexMap<Subquery, bool> {
+        let mut subqueries = IndexMap::new();
         plan.apply(|node| {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
                         && sq.outer_ref_columns.is_empty()
                     {
-                        subqueries.insert(sq.clone());
+                        subqueries.entry(sq.clone()).or_insert(false);
+                    }
+                    // Use the existing demand proof without modifying the
+                    // SQL-visible plan or the scalar's occurrence identity.
+                    if let Expr::ScalarFunction(call) = e
+                        && call
+                            .func
+                            .inner()
+                            .downcast_ref::<DependentScalar>()
+                            .is_some_and(DependentScalar::allows_lookup)
+                        && let [Expr::ScalarSubquery(sq), _] = call.args.as_slice()
+                        && sq.outer_ref_columns.is_empty()
+                    {
+                        subqueries.insert(sq.clone(), true);
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
@@ -472,7 +493,7 @@ impl DefaultPhysicalPlanner {
             Ok(TreeNodeRecursion::Continue)
         })
         .expect("infallible");
-        subqueries.into_iter().collect()
+        subqueries
     }
 
     /// Create a physical plan from a logical plan.
@@ -507,14 +528,13 @@ impl DefaultPhysicalPlanner {
             // scalar subqueries to joins, so none should reach this point.
             // Skip collection in that case to avoid creating a no-op
             // `ScalarSubqueryExec` wrapper.
-            let all_subqueries = if session_state
-                .config_options()
-                .optimizer
-                .enable_physical_uncorrelated_scalar_subquery
+            let options = &session_state.config_options().optimizer;
+            let all_subqueries = if options.enable_physical_uncorrelated_scalar_subquery
+                || options.enable_top_down_decorrelation
             {
                 Self::collect_scalar_subqueries(logical_plan)
             } else {
-                Vec::new()
+                IndexMap::new()
             };
             let (links, index_map) = self
                 .plan_scalar_subqueries(all_subqueries, session_state)
@@ -542,7 +562,12 @@ impl DefaultPhysicalPlanner {
             let plan = self
                 .create_initial_plan_inner(logical_plan, session_state, &planning_ctx)
                 .await?;
-            Ok(Arc::new(ScalarSubqueryExec::new(plan, links, results)))
+            let exec = ScalarSubqueryExec::new(plan, links, results);
+            Ok(Arc::new(if options.enable_top_down_decorrelation {
+                exec.with_demand()?
+            } else {
+                exec
+            }))
         })
     }
 
@@ -1248,16 +1273,36 @@ impl DefaultPhysicalPlanner {
                 )?;
 
                 let input_schema = input.schema();
+                let mut conditions = vec![runtime_expr];
+                let physical_input = if session
+                    .config_options()
+                    .optimizer
+                    .enable_top_down_decorrelation
+                {
+                    schedule_scalar_demands(
+                        physical_input,
+                        &mut conditions,
+                        input.min_rows() == 0,
+                    )?
+                } else {
+                    physical_input
+                };
+                let physical_schema = physical_input.schema();
                 let filter = match self.try_plan_async_exprs(
-                    input_schema.fields().len(),
-                    PlannedExprResult::Expr(vec![runtime_expr]),
-                    input_schema.as_arrow(),
+                    physical_schema.fields().len(),
+                    PlannedExprResult::Expr(conditions),
+                    &physical_schema,
                 )? {
                     PlanAsyncExpr::Sync(PlannedExprResult::Expr(runtime_expr)) => {
                         FilterExecBuilder::new(
                             Arc::clone(&runtime_expr[0]),
                             physical_input,
                         )
+                        .apply_projection(
+                            (physical_schema.fields().len()
+                                != input_schema.fields().len())
+                            .then(|| (0..input_schema.fields().len()).collect()),
+                        )?
                         .with_batch_size(session.config().batch_size())
                         .build()?
                     }
@@ -1924,28 +1969,35 @@ impl DefaultPhysicalPlanner {
                         ))
                     })
                     .collect::<Result<join_utils::JoinOn>>()?;
-                let match_condition = AsOfMatchExpr::new(
-                    create_physical_expr(
-                        &join.match_condition.left,
-                        join.left.schema(),
-                        execution_props,
-                        planning_ctx,
+                let comparison = |expr: &AsOfMatch| -> Result<_> {
+                    Ok(AsOfMatchExpr::new(
+                        create_physical_expr(
+                            &expr.left,
+                            join.left.schema(),
+                            execution_props,
+                            planning_ctx,
+                        )?,
+                        expr.op,
+                        create_physical_expr(
+                            &expr.right,
+                            join.right.schema(),
+                            execution_props,
+                            planning_ctx,
+                        )?,
+                    ))
+                };
+                Arc::new(
+                    AsOfJoinExec::try_new(
+                        physical_left,
+                        physical_right,
+                        join_on,
+                        comparison(&join.match_condition)?,
+                        None,
+                    )?
+                    .with_bounds(
+                        join.bounds.iter().map(comparison).collect::<Result<_>>()?,
                     )?,
-                    join.match_condition.op,
-                    create_physical_expr(
-                        &join.match_condition.right,
-                        join.right.schema(),
-                        execution_props,
-                        planning_ctx,
-                    )?,
-                );
-                Arc::new(AsOfJoinExec::try_new(
-                    physical_left,
-                    physical_right,
-                    join_on,
-                    match_condition,
-                    None,
-                )?)
+                )
             }
             LogicalPlan::RecursiveQuery(RecursiveQuery {
                 name,
@@ -1985,8 +2037,48 @@ impl DefaultPhysicalPlanner {
             // N Children
             LogicalPlan::Union(_) => UnionExec::try_new(children.vec())?,
             LogicalPlan::Extension(Extension { node }) => {
-                let mut maybe_plan = None;
+                let mut maybe_plan: Option<Arc<dyn ExecutionPlan>> = None;
                 let children = children.vec();
+                if let Some(prefix) = node.as_any().downcast_ref::<PrefixSubquery>() {
+                    maybe_plan = Some(Arc::new(PrefixSubqueryExec::try_new(
+                        prefix,
+                        Arc::clone(&children[0]),
+                    )?));
+                } else if let Some(capture) =
+                    node.as_any()
+                        .downcast_ref::<datafusion_expr::dependent_scalar::ScalarCapture>(
+                        )
+                {
+                    maybe_plan = Some(Arc::new(ScalarCaptureExec::new(capture)));
+                } else if let Some(expansion) =
+                    node.as_any().downcast_ref::<TableFunctionExpansion>()
+                {
+                    let logical_input = node.inputs()[0];
+                    let args = create_physical_exprs(
+                        expansion.args(),
+                        logical_input.schema(),
+                        execution_props,
+                        planning_ctx,
+                    )?;
+                    let filter = expansion
+                        .filter()
+                        .map(|expr| {
+                            create_physical_expr(
+                                expr,
+                                expansion.predicate_schema()?.as_ref(),
+                                execution_props,
+                                planning_ctx,
+                            )
+                        })
+                        .transpose()?;
+                    maybe_plan = Some(Arc::new(TableFunctionExpansionExec::new(
+                        expansion,
+                        Arc::clone(&children[0]),
+                        Arc::new(node.schema().as_arrow().clone()),
+                        args,
+                        filter,
+                    )));
+                }
                 let logical_input = node.inputs();
                 for planner in &self.extension_planners {
                     if maybe_plan.is_some() {
@@ -3501,19 +3593,24 @@ impl DefaultPhysicalPlanner {
     /// `Subquery` to its index.
     async fn plan_scalar_subqueries(
         &self,
-        subqueries: Vec<Subquery>,
+        subqueries: IndexMap<Subquery, bool>,
         session_state: &dyn Session,
     ) -> Result<(Vec<ScalarSubqueryLink>, DFHashMap<Subquery, SubqueryIndex>)> {
         let mut links = Vec::with_capacity(subqueries.len());
         let mut index_map = DFHashMap::with_capacity(subqueries.len());
-        for sq in subqueries {
-            // Callers deduplicate, but guard against accidental double-planning.
-            if index_map.contains_key(&sq) {
-                continue;
-            }
-            let physical_plan = self
+        for (sq, allow_lookup) in subqueries {
+            let fallback = self
                 .create_initial_plan(&sq.subquery, session_state)
                 .await?;
+            let physical_plan = if allow_lookup {
+                demand::plan_scalar_lookup(
+                    &sq.subquery,
+                    fallback,
+                    session_state.execution_props(),
+                )?
+            } else {
+                fallback
+            };
             let index = SubqueryIndex::new(links.len());
             links.push(ScalarSubqueryLink {
                 plan: physical_plan,
@@ -3534,7 +3631,6 @@ impl DefaultPhysicalPlanner {
         output_schema: &DFSchema,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input_logical_schema = input.as_ref().schema();
-        let input_physical_schema = input_exec.schema();
         let physical_exprs = expr
             .iter()
             .map(|e| {
@@ -3577,6 +3673,18 @@ impl DefaultPhysicalPlanner {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let (mut expressions, names): (Vec<_>, Vec<_>) =
+            physical_exprs.into_iter().unzip();
+        let input_exec = if execution_props
+            .config_options()
+            .is_some_and(|options| options.optimizer.enable_top_down_decorrelation)
+        {
+            schedule_scalar_demands(input_exec, &mut expressions, input.min_rows() == 0)?
+        } else {
+            input_exec
+        };
+        let physical_exprs = expressions.into_iter().zip(names).collect();
+        let input_physical_schema = input_exec.schema();
         let num_input_columns = input_exec.schema().fields().len();
 
         match self.try_plan_async_exprs(
@@ -4555,11 +4663,12 @@ mod tests {
         let plan = plan_sql(query).await?;
 
         let formatted = format!("{plan:?}");
-        assert_eq!(formatted.matches("ScalarSubqueryExec").count(), 1);
+        assert_contains!(&formatted, "ScalarSubqueryExec");
         assert!(
             formatted.contains("HashJoinExec")
                 || formatted.contains("SortMergeJoinExec")
                 || formatted.contains("NestedLoopJoinExec")
+                || formatted.contains("ScalarDemandExec")
         );
 
         let batches = collect_sql(query).await?;

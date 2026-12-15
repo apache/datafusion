@@ -98,6 +98,109 @@ fn roundtrip_scalar_udf() -> Result<()> {
     roundtrip_test_with_context(Arc::new(project), &ctx)
 }
 
+#[tokio::test]
+async fn named_like_internal_set_key_stays_a_user_udf() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{
+        logical_plan_from_bytes, logical_plan_to_bytes, physical_plan_from_bytes,
+        physical_plan_to_bytes,
+    };
+    use datafusion_proto::logical_plan::{
+        DefaultLogicalExtensionCodec, from_proto::parse_expr, to_proto::serialize_expr,
+    };
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, from_proto::parse_physical_expr,
+        to_proto::serialize_physical_expr,
+    };
+    use datafusion_proto::protobuf::{logical_expr_node, physical_expr_node};
+
+    let ctx = SessionContext::new();
+    let udf = create_udf(
+        "__datafusion_normalize_set_key",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(2))))),
+    );
+    ctx.register_udf(udf.clone());
+    let frame = ctx
+        .sql("SELECT __datafusion_normalize_set_key(1) AS v")
+        .await?;
+
+    let bytes = logical_plan_to_bytes(frame.logical_plan())?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
+    datafusion::assert_batches_eq!(["+---+", "| v |", "+---+", "| 2 |", "+---+"], &rows);
+
+    let physical = frame.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(physical)?;
+    let decoded = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let rows = collect(decoded, ctx.task_ctx()).await?;
+    datafusion::assert_batches_eq!(["+---+", "| v |", "+---+", "| 2 |", "+---+"], &rows);
+
+    let codec = DefaultLogicalExtensionCodec {};
+    let mut wire = serialize_expr(&udf.call(vec![datafusion_expr::lit(1i64)]), &codec)?;
+    let Some(logical_expr_node::ExprType::RegisteredScalarUdfExpr(node)) = wire.expr_type
+    else {
+        panic!("expected explicit registered UDF");
+    };
+    wire.expr_type = Some(logical_expr_node::ExprType::ScalarUdfExpr(node));
+    let err = parse_expr(&wire, &ctx.task_ctx(), &codec).unwrap_err();
+    assert!(err.to_string().contains("Ambiguous set comparison key"));
+
+    let udf = Arc::new(udf);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        udf.name(),
+        Arc::clone(&udf),
+        vec![lit(1i64)],
+        Arc::new(Field::new("v", DataType::Int64, false)),
+        Arc::new(ConfigOptions::default()),
+    ));
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut wire = serialize_physical_expr(&expr, &codec)?;
+    let Some(physical_expr_node::ExprType::RegisteredScalarUdf(node)) = wire.expr_type
+    else {
+        panic!("expected explicit registered UDF");
+    };
+    wire.expr_type = Some(physical_expr_node::ExprType::ScalarUdf(node));
+    let err = parse_physical_expr(&wire, &ctx.task_ctx(), &Schema::empty(), &codec)
+        .unwrap_err();
+    assert!(err.to_string().contains("Ambiguous set comparison key"));
+    Ok(())
+}
+
+#[test]
+fn normalize_set_key_has_its_own_physical_wire_type() -> Result<()> {
+    use datafusion_expr::set_operation::{
+        is_normalize_set_key_udf, normalize_set_key_udf,
+    };
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, from_proto::parse_physical_expr,
+        to_proto::serialize_physical_expr,
+    };
+    use datafusion_proto::protobuf::physical_expr_node::ExprType;
+
+    let ctx = SessionContext::new();
+    let udf = normalize_set_key_udf();
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        udf.name(),
+        Arc::clone(&udf),
+        vec![lit(0.0)],
+        Arc::new(Field::new("key", DataType::Float64, false)),
+        Arc::new(ConfigOptions::default()),
+    ));
+    let codec = DefaultPhysicalExtensionCodec {};
+    let wire = serialize_physical_expr(&expr, &codec)?;
+    assert!(matches!(
+        wire.expr_type.as_ref(),
+        Some(ExprType::NormalizeSetKey(_))
+    ));
+    let decoded = parse_physical_expr(&wire, &ctx.task_ctx(), &Schema::empty(), &codec)?;
+    let call = decoded.downcast_ref::<ScalarFunctionExpr>().unwrap();
+    assert!(is_normalize_set_key_udf(call.fun()));
+    Ok(())
+}
+
 #[test]
 fn roundtrip_scalar_udf_return_field_metadata() -> Result<()> {
     use datafusion_proto::physical_plan::{

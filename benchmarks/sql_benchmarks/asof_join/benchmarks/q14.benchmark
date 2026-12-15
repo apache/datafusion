@@ -1,0 +1,8 @@
+# All 256 upper bounds, with no equality key.
+template sql_benchmarks/asof_join/lateral.benchmark.template
+QUERY_NUMBER=14
+REQUEST_ID=value
+UPPER_V=k
+LOWER_V=k - 8
+PREDICATE=i.v < l.upper_v
+KEY_EQUALITY=

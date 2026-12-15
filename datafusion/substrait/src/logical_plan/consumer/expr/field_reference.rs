@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
-use datafusion::common::{Column, DFSchema, not_impl_err, substrait_err};
+use crate::logical_plan::consumer::{
+    SubstraitConsumer, SubstraitConsumerContext, column_at,
+};
+use datafusion::common::{DFSchema, not_impl_err, substrait_err};
 use datafusion::logical_expr::Expr;
-use std::sync::Arc;
 use substrait::proto::expression::FieldReference;
 use substrait::proto::expression::field_reference::ReferenceType::DirectReference;
 use substrait::proto::expression::field_reference::{LambdaParameterReference, RootType};
@@ -34,11 +35,16 @@ pub(crate) fn from_substrait_field_reference(
                         "Direct reference StructField with child is not supported"
                     );
                 }
-                let field_idx = struct_field.field as usize;
+                let field_idx = usize::try_from(struct_field.field).map_err(|_| {
+                    datafusion::common::substrait_datafusion_err!(
+                        "Field index {} must be nonnegative",
+                        struct_field.field
+                    )
+                })?;
                 match &field_ref.root_type {
-                    Some(RootType::RootReference(_)) | None => Ok(Expr::Column(
-                        Column::from(input_schema.qualified_field(field_idx)),
-                    )),
+                    Some(RootType::RootReference(_)) | None => {
+                        Ok(Expr::Column(column_at(input_schema, field_idx)?))
+                    }
                     Some(RootType::OuterReference(outer_ref)) => {
                         resolve_outer_reference(consumer, outer_ref, field_idx, context)
                     }
@@ -71,9 +77,15 @@ fn resolve_outer_reference(
              but no outer schema is available"
         );
     };
-    let (qualifier, field) = outer_schema.qualified_field(field_idx);
-    let col = Column::from((qualifier, field));
-    Ok(Expr::OuterReferenceColumn(Arc::clone(field), col))
+    if field_idx >= outer_schema.fields().len() {
+        return substrait_err!(
+            "OuterReference field index {field_idx} is outside the enclosing schema at steps_out={steps_out}"
+        );
+    }
+    let field = &outer_schema.fields()[field_idx];
+    let col = column_at(&outer_schema, field_idx)?;
+    let reference = context.scoped_outer_reference(&col, field, field_idx, steps_out)?;
+    Ok(Expr::OuterReferenceColumn(reference, col))
 }
 
 #[cfg(test)]
@@ -148,6 +160,25 @@ mod tests {
             err.to_string(),
             "At lambda 0 steps out, no field at index 1, got only 1"
         );
+    }
+
+    #[tokio::test]
+    async fn outer_reference_field_index_is_checked() {
+        let extensions = Extensions::default();
+        let state = SessionContext::new().state();
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &state);
+        let context = SubstraitConsumerContext::default()
+            .with_outer_schema(DFSchema::empty_ref().clone());
+        let mut field_ref = lambda_field_ref(1, 0);
+        field_ref.root_type =
+            Some(RootType::OuterReference(field_reference::OuterReference {
+                steps_out: 1,
+            }));
+        let err =
+            from_field_reference(&consumer, &field_ref, DFSchema::empty_ref(), &context)
+                .await
+                .unwrap_err();
+        assert_contains!(err.to_string(), "OuterReference field index 1");
     }
 
     fn lambda_field_ref(field: i32, steps_out: u32) -> FieldReference {

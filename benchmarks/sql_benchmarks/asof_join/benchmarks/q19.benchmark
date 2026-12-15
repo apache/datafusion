@@ -1,0 +1,8 @@
+# The upper bound falls from 256 to 128 near the end of each time scan.
+template sql_benchmarks/asof_join/lateral.benchmark.template
+QUERY_NUMBER=19
+REQUEST_ID=value
+UPPER_V=CASE WHEN ts > 16184 THEN 128 ELSE 256 END
+LOWER_V=upper_v - 256
+PREDICATE=i.v >= l.lower_v AND i.v < l.upper_v
+KEY_EQUALITY=ON l.k = r.k

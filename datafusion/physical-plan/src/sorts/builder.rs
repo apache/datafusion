@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::spill::get_record_batch_memory_size;
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use arrow::array::{Array, ArrayRef};
 use arrow::compute::interleave;
 use arrow::datatypes::SchemaRef;
@@ -86,13 +86,34 @@ impl BatchBuilder {
     }
 
     /// Append a new batch in `stream_idx`, returning its memory size
-    pub fn push_batch(&mut self, stream_idx: usize, batch: RecordBatch) -> Result<usize> {
-        let size = get_record_batch_memory_size(&batch);
-        self.batches_mem_used += size;
+    pub fn push_batch(
+        &mut self,
+        stream_idx: usize,
+        mut batch: RecordBatch,
+    ) -> Result<usize> {
+        let mut size = get_record_batch_memory_size(&batch);
         // Only request additional memory from the pool when actual batch
         // usage exceeds the current reservation (which may include
         // pre-reserved bytes from sort_spill_reservation_bytes).
-        try_grow_reservation_to_at_least(&mut self.reservation, self.batches_mem_used)?;
+        if let Err(error) = try_grow_reservation_to_at_least(
+            &mut self.reservation,
+            self.batches_mem_used + size,
+        ) {
+            // A slice of a merged view array can retain an entire spill buffer.
+            // Compact it before retrying the reservation for the rows we retain.
+            let compacted = gc_view_arrays(&batch)?;
+            let compacted_size = get_record_batch_memory_size(&compacted);
+            if compacted_size >= size {
+                return Err(error);
+            }
+            try_grow_reservation_to_at_least(
+                &mut self.reservation,
+                self.batches_mem_used + compacted_size,
+            )?;
+            batch = compacted;
+            size = compacted_size;
+        }
+        self.batches_mem_used += size;
         let batch_idx = self.batches.len();
         self.batches.push((stream_idx, batch));
         self.cursors[stream_idx] = BatchCursor {
@@ -329,12 +350,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Array, ArrayDataBuilder, Int32Array, ListArray};
+    use arrow::array::{Array, ArrayDataBuilder, Int32Array, ListArray, StringViewArray};
     use arrow::buffer::Buffer;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion_execution::memory_pool::{
-        MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
 
     fn overflow_list_batch() -> RecordBatch {
@@ -387,6 +408,33 @@ mod tests {
             .unwrap()
             .values();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn merge_compacts_view_slices_when_their_backing_buffer_cannot_fit() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8View,
+            false,
+        )]));
+        let payload = "payload".repeat(40);
+        let values = StringViewArray::from_iter_values(
+            (0..256).map(|index| format!("{index}: {payload}")),
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+        let slice = batch.slice(8, 3);
+        let limit = 4096;
+        assert!(get_record_batch_memory_size(&slice) > limit);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let reservation = MemoryConsumer::new("merge").register(&pool);
+        let mut builder = BatchBuilder::new(schema, 1, 3, reservation);
+
+        let size = builder.push_batch(0, slice.clone())?;
+        assert_eq!(pool.reserved(), size);
+        push_n_rows(&mut builder, 0, slice.num_rows());
+        assert_eq!(builder.build_record_batch()?, Some(slice));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 
     #[test]

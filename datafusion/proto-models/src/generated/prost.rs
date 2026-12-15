@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -85,7 +85,158 @@ pub mod logical_plan_node {
         MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteNode>),
         #[prost(message, tag = "37")]
         MaterializedCteScan(super::MaterializedCteScanNode),
+        #[prost(message, tag = "38")]
+        ScalarOccurrence(::prost::alloc::boxed::Box<super::ScalarOccurrenceNode>),
+        #[prost(message, tag = "39")]
+        SetOperation(::prost::alloc::boxed::Box<super::SetOperationNode>),
+        #[prost(message, tag = "40")]
+        TableFunctionExpansion(
+            ::prost::alloc::boxed::Box<super::TableFunctionExpansionNode>,
+        ),
+        /// Older readers must reject this plan instead of matching ineligible rows.
+        #[prost(message, tag = "41")]
+        AsOfJoinWithBound(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundNode>),
+        #[prost(message, tag = "42")]
+        AsOfJoinWithBounds(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundsNode>),
+        /// A reader that drops the call can mistake its qualifier for a table.
+        #[prost(message, tag = "43")]
+        TableFunctionScan(::prost::alloc::boxed::Box<super::TableFunctionScanNode>),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetOperationNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub left: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub right: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(enumeration = "set_operation_node::Kind", tag = "3")]
+    pub kind: i32,
+}
+/// Nested message and enum types in `SetOperationNode`.
+pub mod set_operation_node {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum Kind {
+        Unspecified = 0,
+        IntersectAll = 1,
+        IntersectAllWithRequiredFields = 2,
+        ExceptAll = 3,
+    }
+    impl Kind {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "KIND_UNSPECIFIED",
+                Self::IntersectAll => "INTERSECT_ALL",
+                Self::IntersectAllWithRequiredFields => {
+                    "INTERSECT_ALL_WITH_REQUIRED_FIELDS"
+                }
+                Self::ExceptAll => "EXCEPT_ALL",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "KIND_UNSPECIFIED" => Some(Self::Unspecified),
+                "INTERSECT_ALL" => Some(Self::IntersectAll),
+                "INTERSECT_ALL_WITH_REQUIRED_FIELDS" => {
+                    Some(Self::IntersectAllWithRequiredFields)
+                }
+                "EXCEPT_ALL" => Some(Self::ExceptAll),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TableFunctionExpansionOptions {
+    #[prost(enumeration = "table_function_expansion_options::Kind", tag = "1")]
+    pub kind: i32,
+    #[prost(bool, optional, tag = "2")]
+    pub ordinality: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "3")]
+    pub preserve_empty: ::core::option::Option<bool>,
+}
+/// Nested message and enum types in `TableFunctionExpansionOptions`.
+pub mod table_function_expansion_options {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum Kind {
+        Unspecified = 0,
+        GenerateSeries = 1,
+        Range = 2,
+        Unnest = 3,
+    }
+    impl Kind {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "KIND_UNSPECIFIED",
+                Self::GenerateSeries => "GENERATE_SERIES",
+                Self::Range => "RANGE",
+                Self::Unnest => "UNNEST",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "KIND_UNSPECIFIED" => Some(Self::Unspecified),
+                "GENERATE_SERIES" => Some(Self::GenerateSeries),
+                "RANGE" => Some(Self::Range),
+                "UNNEST" => Some(Self::Unnest),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableFunctionScanNode {
+    /// The provider is already resolved. Decoding must not call the function.
+    #[prost(message, optional, boxed, tag = "1")]
+    pub scan: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub arguments: ::core::option::Option<LogicalExprNodeCollection>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableFunctionExpansionNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub input: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub schema: ::core::option::Option<super::datafusion_common::DfSchema>,
+    #[prost(message, optional, tag = "3")]
+    pub options: ::core::option::Option<TableFunctionExpansionOptions>,
+    #[prost(message, repeated, tag = "4")]
+    pub arguments: ::prost::alloc::vec::Vec<LogicalExprNode>,
+    #[prost(message, optional, boxed, tag = "5")]
+    pub filter: ::core::option::Option<::prost::alloc::boxed::Box<LogicalExprNode>>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LogicalExtensionNode {
@@ -476,6 +627,37 @@ pub struct AsOfJoinNode {
     pub join_constraint: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinNode>>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub left_bound_expr: ::core::option::Option<
+        ::prost::alloc::boxed::Box<LogicalExprNode>,
+    >,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub right_bound_expr: ::core::option::Option<
+        ::prost::alloc::boxed::Box<LogicalExprNode>,
+    >,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "4")]
+    pub bound_operator: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundsNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub bounds: ::prost::alloc::vec::Vec<AsOfBoundNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfBoundNode {
+    #[prost(message, optional, tag = "1")]
+    pub left: ::core::option::Option<LogicalExprNode>,
+    #[prost(message, optional, tag = "2")]
+    pub right: ::core::option::Option<LogicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "3")]
+    pub op: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DistinctNode {
     #[prost(message, optional, boxed, tag = "1")]
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
@@ -824,12 +1006,20 @@ pub struct SubqueryAliasNode {
     #[prost(message, optional, tag = "3")]
     pub alias: ::core::option::Option<TableReference>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScalarOccurrenceNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub alias: ::core::option::Option<::prost::alloc::boxed::Box<SubqueryAliasNode>>,
+    /// Decimal identity local to one encoded plan or expression.
+    #[prost(string, tag = "2")]
+    pub id: ::prost::alloc::string::String,
+}
 /// logical expressions
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LogicalExprNode {
     #[prost(
         oneof = "logical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
+        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
     )]
     pub expr_type: ::core::option::Option<logical_expr_node::ExprType>,
 }
@@ -915,7 +1105,17 @@ pub mod logical_expr_node {
         Lambda(::prost::alloc::boxed::Box<super::Lambda>),
         #[prost(message, tag = "39")]
         LambdaVariable(super::LambdaVariable),
+        #[prost(message, tag = "40")]
+        NormalizeSetKey(::prost::alloc::boxed::Box<super::NormalizeSetKeyExprNode>),
+        /// An explicit registry lookup for a name that older plans used for an internal expression.
+        #[prost(message, tag = "41")]
+        RegisteredScalarUdfExpr(super::ScalarUdfExprNode),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NormalizeSetKeyExprNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub expr: ::core::option::Option<::prost::alloc::boxed::Box<LogicalExprNode>>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubqueryNode {
@@ -1397,7 +1597,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1479,6 +1679,48 @@ pub mod physical_plan_node {
         MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteExecNode>),
         #[prost(message, tag = "45")]
         MaterializedCteScan(super::MaterializedCteScanExecNode),
+        #[prost(message, tag = "46")]
+        ScalarDemand(::prost::alloc::boxed::Box<super::ScalarDemandExecNode>),
+        #[prost(message, tag = "47")]
+        TableFunctionExpansion(
+            ::prost::alloc::boxed::Box<super::TableFunctionExpansionExecNode>,
+        ),
+        /// A reader without the bound must reject the plan to avoid returning ineligible rows.
+        #[prost(message, tag = "48")]
+        AsOfJoinWithBound(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundExecNode>),
+        #[prost(message, tag = "49")]
+        AsOfJoinWithBounds(
+            ::prost::alloc::boxed::Box<super::AsOfJoinWithBoundsExecNode>,
+        ),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TableFunctionExpansionExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(message, optional, tag = "3")]
+    pub options: ::core::option::Option<TableFunctionExpansionOptions>,
+    #[prost(message, repeated, tag = "4")]
+    pub arguments: ::prost::alloc::vec::Vec<PhysicalExprNode>,
+    #[prost(message, optional, tag = "5")]
+    pub filter: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "6")]
+    pub projection: ::core::option::Option<
+        table_function_expansion_exec_node::Projection,
+    >,
+    #[prost(uint64, optional, tag = "7")]
+    pub fetch: ::core::option::Option<u64>,
+}
+/// Nested message and enum types in `TableFunctionExpansionExecNode`.
+pub mod table_function_expansion_exec_node {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct Projection {
+        #[prost(uint64, repeated, tag = "1")]
+        pub indices: ::prost::alloc::vec::Vec<u64>,
+        #[prost(message, optional, tag = "2")]
+        pub schema: ::core::option::Option<super::super::datafusion_common::Schema>,
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1603,7 +1845,7 @@ pub struct PhysicalExprNode {
     pub expr_id: ::core::option::Option<u64>,
     #[prost(
         oneof = "physical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32"
     )]
     pub expr_type: ::core::option::Option<physical_expr_node::ExprType>,
 }
@@ -1674,7 +1916,28 @@ pub mod physical_expr_node {
         ),
         #[prost(message, tag = "29")]
         LiteralWithMetadata(super::PhysicalLiteralNode),
+        #[prost(message, tag = "31")]
+        NormalizeSetKey(::prost::alloc::boxed::Box<super::PhysicalNormalizeSetKeyNode>),
+        /// An explicit registry lookup for a name that older plans used for an internal expression.
+        #[prost(message, tag = "32")]
+        RegisteredScalarUdf(super::PhysicalScalarUdfNode),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PhysicalNormalizeSetKeyNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub expr: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub return_type: ::core::option::Option<super::datafusion_common::ArrowType>,
+    #[prost(bool, tag = "3")]
+    pub nullable: bool,
+    #[prost(string, tag = "4")]
+    pub return_field_name: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "5")]
+    pub return_field_metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalLiteralNode {
@@ -2749,6 +3012,33 @@ pub struct AsOfJoinExecNode {
     pub projection: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinExecNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub left_bound_expr: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "3")]
+    pub right_bound_expr: ::core::option::Option<PhysicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "4")]
+    pub bound_operator: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundsExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinExecNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub bounds: ::prost::alloc::vec::Vec<AsOfBoundExecNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfBoundExecNode {
+    #[prost(message, optional, tag = "1")]
+    pub left: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "2")]
+    pub right: ::core::option::Option<PhysicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "3")]
+    pub op: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AsyncFuncExecNode {
     #[prost(message, optional, boxed, tag = "1")]
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
@@ -2770,6 +3060,13 @@ pub struct ScalarSubqueryExecNode {
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
     #[prost(message, repeated, tag = "2")]
     pub subqueries: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScalarDemandExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub exprs: ::prost::alloc::vec::Vec<PhysicalExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MaterializedCteExecNode {

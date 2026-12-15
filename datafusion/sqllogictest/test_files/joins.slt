@@ -4169,6 +4169,9 @@ physical_plan
 
 
 # Test CROSS JOIN LATERAL syntax (planning)
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain select t1_id, t1_name, i from join_t1 t1 cross join lateral (select * from unnest(generate_series(1, t1_int))) as series(i);
 ----
@@ -4185,6 +4188,8 @@ logical_plan
 10)--------------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "t1_int", data_type: UInt32, nullable: true }, Column { relation: Some(Bare { table: "t1" }), name: "t1_int" })
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Test CROSS JOIN LATERAL syntax (execution)
 # TODO: https://github.com/apache/datafusion/issues/10048
@@ -4196,6 +4201,9 @@ DataFusion error: This feature is not implemented: Physical plan does not suppor
 
 
 # Test INNER JOIN LATERAL syntax (planning)
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain select t1_id, t1_name, i from join_t1 t2 inner join lateral (select * from unnest(generate_series(1, t1_int))) as series(i) on(t1_id > i);
 ----
@@ -4212,6 +4220,8 @@ logical_plan
 10)--------------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "t1_int", data_type: UInt32, nullable: true }, Column { relation: Some(Bare { table: "t2" }), name: "t1_int" })
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Test INNER JOIN LATERAL syntax (execution)
 # TODO: https://github.com/apache/datafusion/issues/10048

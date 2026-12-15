@@ -5,9 +5,12 @@
 use crate::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_named_struct,
 };
+use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{LogicalPlan, SubqueryAlias};
-use substrait::proto::{Plan, PlanRel, Rel, RelRoot, plan_rel};
+use pbjson_types::Any;
+use prost::Message;
+use substrait::proto::{ExtensionSingleRel, Plan, PlanRel, Rel, RelRoot, plan_rel, rel};
 use substrait::version;
 
 /// Convert DataFusion LogicalPlan to Substrait Plan
@@ -19,11 +22,15 @@ pub fn to_substrait_plan(
     // Generate PlanRel(s)
     // Note: Only 1 relation tree is currently supported
 
-    let mut producer: DefaultSubstraitProducer = DefaultSubstraitProducer::new(state);
+    let mut producer = DefaultSubstraitProducer::new(state);
+    producer.index_sql_references(plan)?;
+    let input = producer.handle_plan(plan)?;
+    let schema = to_substrait_named_struct(&mut producer, plan.schema())?;
+    let advanced_extensions = crate::logical_plan::input::root_hint(plan, &schema);
     let plan_rels = vec![PlanRel {
         rel_type: Some(plan_rel::RelType::Root(RelRoot {
-            input: Some(*producer.handle_plan(plan)?),
-            names: to_substrait_named_struct(&mut producer, plan.schema())?.names,
+            input: Some(*input),
+            names: schema.names,
         })),
     }];
 
@@ -34,7 +41,7 @@ pub fn to_substrait_plan(
         extension_urns: vec![],
         extensions: extensions.into(),
         relations: plan_rels,
-        advanced_extensions: None,
+        advanced_extensions,
         expected_type_urls: vec![],
         parameter_bindings: vec![],
         type_aliases: vec![],
@@ -45,7 +52,25 @@ pub fn from_subquery_alias(
     producer: &mut impl SubstraitProducer,
     alias: &SubqueryAlias,
 ) -> datafusion::common::Result<Box<Rel>> {
-    // Do nothing if encounters SubqueryAlias
-    // since there is no corresponding relation type in Substrait
-    producer.handle_plan(alias.input.as_ref())
+    let input = producer.handle_plan(alias.input.as_ref())?;
+    let Some(id) = alias.scalar_occurrence() else {
+        return Ok(input);
+    };
+    // Losing the occurrence can make a decoder merge separate observable calls.
+    let occurrence = ScalarOccurrence {
+        id: Some(id),
+        alias: alias.alias.to_string(),
+    };
+    Ok(Box::new(Rel {
+        rel_type: Some(rel::RelType::ExtensionSingle(Box::new(
+            ExtensionSingleRel {
+                common: None,
+                input: Some(input),
+                detail: Some(Any {
+                    type_url: SCALAR_OCCURRENCE_TYPE.to_owned(),
+                    value: occurrence.encode_to_vec().into(),
+                }),
+            },
+        ))),
+    }))
 }

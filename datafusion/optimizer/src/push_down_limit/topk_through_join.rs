@@ -275,9 +275,9 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
                 new_proj.input = new_sort_input;
                 LogicalPlan::Projection(new_proj)
             }
-            LogicalPlan::SubqueryAlias(sq) => LogicalPlan::SubqueryAlias(
-                SubqueryAlias::try_new(new_sort_input, sq.alias.clone())?,
-            ),
+            LogicalPlan::SubqueryAlias(sq) => {
+                LogicalPlan::SubqueryAlias(sq.with_input(new_sort_input)?)
+            }
             _ => {
                 return internal_err!(
                     "push_topk_through_join: unexpected intermediate node: {}",
@@ -399,7 +399,7 @@ fn rebuild_with_tightened_sort(
             let new_input =
                 rebuild_with_tightened_sort(sq.input.as_ref(), target_exprs, new_fetch)?;
             Ok(Arc::new(LogicalPlan::SubqueryAlias(
-                SubqueryAlias::try_new(new_input, sq.alias.clone())?,
+                sq.with_input(new_input)?,
             )))
         }
         _ => internal_err!(

@@ -1480,104 +1480,14 @@ impl TreeNodeRewriter for Simplifier<'_> {
             // CASE WHEN false THEN A END --> NULL
             // CASE WHEN false THEN A ELSE B END --> B
             // CASE WHEN X THEN A WHEN false THEN B END --> CASE WHEN X THEN A ELSE B END
-            Expr::Case(Case {
-                expr: None,
-                when_then_expr,
-                mut else_expr,
-            }) if when_then_expr
-                .iter()
-                .any(|(when, _)| is_true(when.as_ref()) || is_false(when.as_ref())) =>
+            Expr::Case(case)
+                if case.expr.is_none()
+                    && case
+                        .when_then_expr
+                        .iter()
+                        .any(|(when, _)| is_true(when) || is_false(when)) =>
             {
-                // Dropping a branch must not change the field metadata of the CASE,
-                // which merges the metadata of all its value branches. Each branch's
-                // field is read once, before any branch is dropped.
-                let schema = info.schema().as_ref();
-                let fields = when_then_expr
-                    .iter()
-                    .map(|(_, then)| then.as_ref())
-                    .chain(else_expr.as_deref())
-                    .map(|expr| expr.to_field(schema).map(|(_, field)| field))
-                    .collect::<Result<Vec<_>>>()?;
-                let metadata =
-                    coerced_fields_metadata(fields.iter().map(|f| f.as_ref()))?;
-
-                // The value branches that are left, as indices into `fields`: the THEN
-                // of each WHEN that is not false, up to the first WHEN true, whose THEN
-                // becomes the ELSE
-                let first_true = when_then_expr
-                    .iter()
-                    .position(|(when, _)| is_true(when.as_ref()));
-                let mut kept = (0..first_true.unwrap_or(when_then_expr.len()))
-                    .filter(|&i| !is_false(when_then_expr[i].0.as_ref()))
-                    .collect::<Vec<_>>();
-                let new_else = first_true
-                    .or_else(|| else_expr.is_some().then_some(when_then_expr.len()));
-                let keeps_metadata = match (kept.is_empty(), new_else) {
-                    // A literal takes the CASE's field metadata, such as an extension type
-                    (true, None) => true,
-                    (true, Some(i)) => {
-                        let branch = when_then_expr
-                            .get(i)
-                            .map(|(_, then)| then)
-                            .or(else_expr.as_ref());
-                        matches!(branch.map(|e| e.as_ref()), Some(Expr::Literal(..)))
-                            || FieldMetadata::new_from_field(&fields[i]) == metadata
-                    }
-                    (false, _) => {
-                        kept.extend(new_else);
-                        coerced_fields_metadata(kept.iter().map(|&i| fields[i].as_ref()))?
-                            == metadata
-                    }
-                };
-                if !keeps_metadata {
-                    return Ok(Transformed::no(Expr::Case(Case {
-                        expr: None,
-                        when_then_expr,
-                        else_expr,
-                    })));
-                }
-                let data_type = fields
-                    .iter()
-                    .map(|f| f.data_type())
-                    .find(|t| !t.is_null())
-                    .unwrap_or(&DataType::Null);
-
-                let mut new_when_then_expr = Vec::with_capacity(when_then_expr.len());
-
-                for (when, then) in when_then_expr.into_iter() {
-                    if is_true(when.as_ref()) {
-                        // Skip adding the rest of the when-then expressions after WHEN true
-                        // CASE WHEN X THEN A WHEN TRUE THEN B ... END --> CASE WHEN X THEN A ELSE B END
-                        else_expr = Some(then);
-                        break;
-                    } else if !is_false(when.as_ref()) {
-                        new_when_then_expr.push((when, then));
-                    }
-                    // else: skip WHEN false cases
-                }
-
-                // Exclude CASE statement altogether if there are no when-then expressions left
-                let simplified = match (new_when_then_expr.is_empty(), else_expr) {
-                    // CASE WHEN false THEN A END --> NULL
-                    (true, None) => {
-                        Expr::Literal(ScalarValue::try_new_null(data_type)?, None)
-                    }
-                    // CASE WHEN false THEN A ELSE B END --> B
-                    (true, Some(else_expr)) => *else_expr,
-                    (false, else_expr) => Expr::Case(Case {
-                        expr: None,
-                        when_then_expr: new_when_then_expr,
-                        else_expr,
-                    }),
-                };
-
-                match simplified {
-                    Expr::Literal(value, _) => Transformed::yes(Expr::Literal(
-                        value,
-                        (!metadata.is_empty()).then_some(metadata),
-                    )),
-                    simplified => Transformed::yes(simplified),
-                }
+                prune_constant_case_branches(case, info.schema())?
             }
 
             // CASE
@@ -2442,6 +2352,116 @@ fn simplify_inlist_set_operation(
     } else {
         Expr::IsNull(left.expr.clone()).and(lit_bool_null())
     }))
+}
+
+/// Removes unreachable branches from a searched CASE with literal guards.
+pub(crate) fn prune_constant_case_branches(
+    case: Case,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    let Case {
+        expr: None,
+        when_then_expr,
+        mut else_expr,
+    } = case
+    else {
+        return Ok(Transformed::no(Expr::Case(case)));
+    };
+    if !when_then_expr
+        .iter()
+        .any(|(when, _)| is_true(when) || is_false(when))
+    {
+        return Ok(Transformed::no(Expr::Case(Case {
+            expr: None,
+            when_then_expr,
+            else_expr,
+        })));
+    }
+    // Dropping a branch must not change the field metadata of the CASE,
+    // which merges the metadata of all its value branches. Each branch's
+    // field is read once, before any branch is dropped.
+    let fields = when_then_expr
+        .iter()
+        .map(|(_, then)| then.as_ref())
+        .chain(else_expr.as_deref())
+        .map(|expr| expr.to_field(schema).map(|(_, field)| field))
+        .collect::<Result<Vec<_>>>()?;
+    let metadata = coerced_fields_metadata(fields.iter().map(|f| f.as_ref()))?;
+
+    // The value branches that are left, as indices into `fields`: the THEN
+    // of each WHEN that is not false, up to the first WHEN true, whose THEN
+    // becomes the ELSE
+    let first_true = when_then_expr
+        .iter()
+        .position(|(when, _)| is_true(when.as_ref()));
+    let mut kept = (0..first_true.unwrap_or(when_then_expr.len()))
+        .filter(|&i| !is_false(when_then_expr[i].0.as_ref()))
+        .collect::<Vec<_>>();
+    let new_else =
+        first_true.or_else(|| else_expr.is_some().then_some(when_then_expr.len()));
+    let keeps_metadata = match (kept.is_empty(), new_else) {
+        // A literal takes the CASE's field metadata, such as an extension type
+        (true, None) => true,
+        (true, Some(i)) => {
+            let branch = when_then_expr
+                .get(i)
+                .map(|(_, then)| then)
+                .or(else_expr.as_ref());
+            matches!(branch.map(|e| e.as_ref()), Some(Expr::Literal(..)))
+                || FieldMetadata::new_from_field(&fields[i]) == metadata
+        }
+        (false, _) => {
+            kept.extend(new_else);
+            coerced_fields_metadata(kept.iter().map(|&i| fields[i].as_ref()))? == metadata
+        }
+    };
+    if !keeps_metadata {
+        return Ok(Transformed::no(Expr::Case(Case {
+            expr: None,
+            when_then_expr,
+            else_expr,
+        })));
+    }
+    let data_type = fields
+        .iter()
+        .map(|f| f.data_type())
+        .find(|t| !t.is_null())
+        .unwrap_or(&DataType::Null);
+
+    let mut new_when_then_expr = Vec::with_capacity(when_then_expr.len());
+
+    for (when, then) in when_then_expr.into_iter() {
+        if is_true(when.as_ref()) {
+            // Skip adding the rest of the when-then expressions after WHEN true
+            // CASE WHEN X THEN A WHEN TRUE THEN B ... END --> CASE WHEN X THEN A ELSE B END
+            else_expr = Some(then);
+            break;
+        } else if !is_false(when.as_ref()) {
+            new_when_then_expr.push((when, then));
+        }
+        // else: skip WHEN false cases
+    }
+
+    // Exclude CASE statement altogether if there are no when-then expressions left
+    let simplified = match (new_when_then_expr.is_empty(), else_expr) {
+        // CASE WHEN false THEN A END --> NULL
+        (true, None) => Expr::Literal(ScalarValue::try_new_null(data_type)?, None),
+        // CASE WHEN false THEN A ELSE B END --> B
+        (true, Some(else_expr)) => *else_expr,
+        (false, else_expr) => Expr::Case(Case {
+            expr: None,
+            when_then_expr: new_when_then_expr,
+            else_expr,
+        }),
+    };
+
+    Ok(match simplified {
+        Expr::Literal(value, _) => Transformed::yes(Expr::Literal(
+            value,
+            (!metadata.is_empty()).then_some(metadata),
+        )),
+        simplified => Transformed::yes(simplified),
+    })
 }
 
 /// Conservatively checks the inputs whose evaluation can change when lowering

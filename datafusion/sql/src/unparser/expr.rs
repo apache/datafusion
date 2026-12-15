@@ -36,7 +36,8 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Between, BinaryExpr, Case, Cast, Expr, GroupingSet, Like, Operator, TryCast,
+    Between, BinaryExpr, Case, Cast, Expr, GroupingSet, Like, LogicalPlan, Operator,
+    TryCast,
     expr::{Alias, Exists, InList, ScalarFunction, SetQuantifier, Sort, WindowFunction},
 };
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -114,7 +115,7 @@ impl Unparser<'_> {
         })
     }
 
-    fn distinct_from_to_sql(
+    pub(super) fn distinct_from_to_sql(
         &self,
         left: ast::Expr,
         right: ast::Expr,
@@ -165,7 +166,20 @@ impl Unparser<'_> {
                 })
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
+                if func
+                    .inner()
+                    .is::<datafusion_expr::dependent_scalar::DependentScalar>()
+                {
+                    return not_impl_err!(
+                        "Dependent scalar demand requires an occurrence in a projection or filter"
+                    );
+                }
                 let func_name = func.name();
+                if datafusion_expr::set_operation::is_normalize_set_key_udf(func) {
+                    return not_impl_err!(
+                        "SQL requires a Float32 or Float64 input column for an internal set comparison key"
+                    );
+                }
 
                 if let Some(expr) = self
                     .dialect
@@ -251,6 +265,21 @@ impl Unparser<'_> {
                 })
             }
             Expr::Cast(Cast { expr, field }) => Ok(self.cast_to_sql(expr, field)?),
+            // In a plan a folded list must still supply the element type
+            // of a later UNNEST, even when the list is empty or NULL.
+            Expr::Literal(value, _)
+                if self.names.is_some()
+                    && value.data_type().is_list()
+                    && !matches!(
+                        self.dialect.array_type_style(),
+                        ArrayTypeStyle::Unsupported
+                    ) =>
+            {
+                self.typed_literal_to_sql(
+                    value,
+                    &value.data_type().into_nullable_field_ref(),
+                )
+            }
             Expr::Literal(value, _) => Ok(self.scalar_to_sql(value)?),
             Expr::Alias(Alias { expr, .. }) => self.expr_to_sql_inner(expr),
             Expr::WindowFunction(window_fun) => {
@@ -453,7 +482,15 @@ impl Unparser<'_> {
                 }))
             }
             Expr::ScalarSubquery(subq) => {
-                let sub_statement = self.plan_to_sql(subq.subquery.as_ref())?;
+                let plan = match subq.subquery.as_ref() {
+                    LogicalPlan::SubqueryAlias(alias)
+                        if alias.has_scalar_occurrence() =>
+                    {
+                        alias.input.as_ref()
+                    }
+                    plan => plan,
+                };
+                let sub_statement = self.correlated_query().plan_to_sql(plan)?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
@@ -463,8 +500,9 @@ impl Unparser<'_> {
             }
             Expr::InSubquery(insubq) => {
                 let inexpr = Box::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
-                let sub_statement =
-                    self.plan_to_sql(insubq.subquery.subquery.as_ref())?;
+                let sub_statement = self
+                    .correlated_query()
+                    .plan_to_sql(insubq.subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
@@ -478,8 +516,9 @@ impl Unparser<'_> {
             }
             Expr::SetComparison(set_cmp) => {
                 let left = Box::new(self.expr_to_sql_inner(set_cmp.expr.as_ref())?);
-                let sub_statement =
-                    self.plan_to_sql(set_cmp.subquery.subquery.as_ref())?;
+                let sub_statement = self
+                    .correlated_query()
+                    .plan_to_sql(set_cmp.subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
@@ -501,7 +540,9 @@ impl Unparser<'_> {
                 }
             }
             Expr::Exists(Exists { subquery, negated }) => {
-                let sub_statement = self.plan_to_sql(subquery.subquery.as_ref())?;
+                let sub_statement = self
+                    .correlated_query()
+                    .plan_to_sql(subquery.subquery.as_ref())?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
@@ -611,7 +652,22 @@ impl Unparser<'_> {
             Expr::Placeholder(p) => {
                 Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
             }
-            Expr::OuterReferenceColumn(_, col) => self.col_to_sql(col),
+            Expr::OuterReferenceColumn(field, col) => {
+                if let Some(aggregate) = self
+                    .outer_aggregates
+                    .as_ref()
+                    .and_then(|captures| captures.get(&Arc::as_ptr(field).addr()))
+                {
+                    self.expr_to_sql_inner(&aggregate.expression)
+                } else {
+                    for inputs in self.outer_inputs.iter().rev() {
+                        if let Some(slot) = inputs.resolve(col)? {
+                            return slot.to_sql(self);
+                        }
+                    }
+                    self.sql_column(col)
+                }
+            }
             Expr::Unnest(unnest) => self.unnest_to_sql(unnest),
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 let func_name = func.name();
@@ -667,8 +723,14 @@ impl Unparser<'_> {
         func_name: &str,
         args: &[Expr],
     ) -> Result<ast::Expr> {
-        let args = self.function_args_to_sql(args)?;
-        Ok(ast::Expr::Function(Function {
+        Ok(Self::function_call(
+            func_name,
+            self.function_args_to_sql(args)?,
+        ))
+    }
+
+    fn function_call(func_name: &str, args: Vec<ast::FunctionArg>) -> ast::Expr {
+        ast::Expr::Function(Function {
             name: ObjectName::from(vec![Ident {
                 value: func_name.to_string(),
                 quote_style: None,
@@ -685,7 +747,7 @@ impl Unparser<'_> {
             within_group: vec![],
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
-        }))
+        })
     }
 
     fn make_array_to_sql(&self, args: &[Expr]) -> Result<ast::Expr> {
@@ -731,6 +793,11 @@ impl Unparser<'_> {
             args.len().is_multiple_of(2),
             "named_struct must have an even number of arguments"
         );
+        // The generic and PostgreSQL parsers accept the constructor. The latter
+        // supports AS MATERIALIZED but cannot read dictionary syntax.
+        if self.dialect.supports_datafusion_literals() {
+            return self.function_to_sql_internal("named_struct", args);
+        }
 
         let args = args
             .as_chunks::<2>()
@@ -881,30 +948,29 @@ impl Unparser<'_> {
     }
 
     pub fn col_to_sql(&self, col: &Column) -> Result<ast::Expr> {
-        // Replace the column name if the dialect has an override
-        let col_name =
-            if let Some(rewritten_name) = self.dialect.col_alias_overrides(&col.name)? {
-                rewritten_name
-            } else {
-                col.name.to_string()
-            };
+        match self.inputs.resolve(col)? {
+            Some(field) => field.to_sql(self),
+            None => self.sql_column(col),
+        }
+    }
 
+    pub(super) fn sql_column(&self, col: &Column) -> Result<ast::Expr> {
+        let name = self.column_alias_to_sql(&col.name)?;
         if let Some(table_ref) = &col.relation {
-            let mut id = if self.dialect.full_qualified_col() {
+            let qualifiers = if self.dialect.full_qualified_col() {
                 table_ref.to_vec()
             } else {
                 vec![table_ref.table().to_string()]
             };
-            id.push(col_name);
             return Ok(ast::Expr::CompoundIdentifier(
-                id.iter()
-                    .map(|i| self.new_ident_quoted_if_needs(i.to_string()))
+                qualifiers
+                    .into_iter()
+                    .map(|part| self.new_ident_quoted_if_needs(part))
+                    .chain(std::iter::once(name))
                     .collect(),
             ));
         }
-        Ok(ast::Expr::Identifier(
-            self.new_ident_quoted_if_needs(col_name),
-        ))
+        Ok(ast::Expr::Identifier(name))
     }
 
     fn convert_bound(
@@ -1263,9 +1329,72 @@ impl Unparser<'_> {
         })
     }
 
+    pub(super) fn empty_relation_value(&self, field: &FieldRef) -> Result<ast::Expr> {
+        // A NULL placeholder would make a required field nullable even
+        // though no row survives LIMIT 0.
+        let value = if field.is_nullable() {
+            ScalarValue::Null
+        } else {
+            ScalarValue::new_default(field.data_type())?
+        };
+        self.typed_literal_to_sql(&value, field)
+    }
+
+    fn typed_literal_to_sql(
+        &self,
+        value: &ScalarValue,
+        field: &FieldRef,
+    ) -> Result<ast::Expr> {
+        let ty = field.data_type();
+        if ty == &DataType::Null || matches!(value, ScalarValue::Struct(_)) {
+            return self.scalar_to_sql(value);
+        }
+        // A numeric token can round to Float64 before the decimal cast.
+        let literal = if ty.is_decimal() && !value.is_null() {
+            ast::Expr::value(SingleQuotedString(value.to_string()))
+        } else {
+            self.scalar_to_sql(value)?
+        };
+        // SQL type names can erase timestamp units, view types and the
+        // nullability of nested fields. Keep those in the Arrow type.
+        if self.dialect.supports_datafusion_literals()
+            && !ty.is_integer()
+            && !matches!(
+                ty,
+                DataType::Boolean
+                    | DataType::Float64
+                    | DataType::Date32
+                    | DataType::Decimal128(_, 0..)
+            )
+        {
+            let args = [
+                literal,
+                ast::Expr::value(SingleQuotedString(ty.to_string())),
+            ];
+            return Ok(Self::function_call(
+                "arrow_cast",
+                args.into_iter()
+                    .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
+                    .collect(),
+            ));
+        }
+        Ok(ast::Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(literal),
+            data_type: self.arrow_dtype_to_ast_dtype(field)?,
+            format: None,
+        })
+    }
+
     // Explicit type cast on ast::Expr::Value is not needed by underlying engine for certain types
     // For example: CAST(Utf8("binary_value") AS Binary) and  CAST(Utf8("dictionary_value") AS Dictionary)
-    fn cast_to_sql(&self, expr: &Expr, field: &FieldRef) -> Result<ast::Expr> {
+    pub(super) fn cast_to_sql(&self, expr: &Expr, field: &FieldRef) -> Result<ast::Expr> {
+        if let Expr::Literal(value, _) = expr
+            && field.data_type().is_decimal()
+            && value.data_type().is_decimal()
+        {
+            return self.typed_literal_to_sql(value, field);
+        }
         let inner_expr = self.expr_to_sql_inner(expr)?;
         let data_type = field.data_type();
         match inner_expr {
@@ -1447,11 +1576,14 @@ impl Unparser<'_> {
             | ScalarValue::BinaryView(None)
             | ScalarValue::FixedSizeBinary(_, None)
             | ScalarValue::LargeBinary(None) => Ok(ast::Expr::value(ast::Value::Null)),
-            ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::List(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::ListView(a) => self.scalar_value_list_to_sql(a.values()),
-            ScalarValue::LargeListView(a) => self.scalar_value_list_to_sql(a.values()),
+            _ if v.is_null() && v.data_type().is_list() => {
+                Ok(ast::Expr::value(ast::Value::Null))
+            }
+            ScalarValue::FixedSizeList(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::List(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::LargeList(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::ListView(a) => self.scalar_value_list_to_sql(&a.value(0)),
+            ScalarValue::LargeListView(a) => self.scalar_value_list_to_sql(&a.value(0)),
             ScalarValue::Date32(Some(_)) => {
                 let date = v
                     .to_array()?
@@ -1575,6 +1707,32 @@ impl Unparser<'_> {
             }
             ScalarValue::DurationNanosecond(None) => {
                 Ok(ast::Expr::value(ast::Value::Null))
+            }
+            ScalarValue::Struct(array) if self.dialect.supports_datafusion_literals() => {
+                // named_struct always produces a valid row, even when all
+                // its members are NULL. Only a typed NULL can represent
+                // a missing row.
+                if v.is_null() {
+                    return self.typed_literal_to_sql(
+                        &ScalarValue::Null,
+                        &v.data_type().into_nullable_field_ref(),
+                    );
+                }
+                let mut args = Vec::with_capacity(array.num_columns() * 2);
+                for (field, column) in array.fields().iter().zip(array.columns()) {
+                    if !field.is_nullable() {
+                        return not_impl_err!("named_struct requires nullable fields");
+                    }
+                    let name = ast::Expr::value(SingleQuotedString(field.name().clone()));
+                    let value = ScalarValue::try_from_array(column, 0)?;
+                    let value = self.typed_literal_to_sql(&value, field)?;
+                    for expr in [name, value] {
+                        args.push(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(
+                            expr,
+                        )));
+                    }
+                }
+                Ok(Self::function_call("named_struct", args))
             }
             ScalarValue::Struct(_) => not_impl_err!("Unsupported scalar: {v:?}"),
             ScalarValue::Map(_) => not_impl_err!("Unsupported scalar: {v:?}"),
@@ -2490,7 +2648,7 @@ mod tests {
             ),
             (
                 named_struct(vec![lit("a"), lit("1"), lit("b"), lit(2)]),
-                "{a: '1', b: 2}",
+                "named_struct('a', '1', 'b', 2)",
             ),
             (get_field(col("a.b"), "c"), "a.b.c"),
             (

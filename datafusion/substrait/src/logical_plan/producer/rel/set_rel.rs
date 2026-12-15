@@ -4,6 +4,7 @@
 
 use crate::logical_plan::producer::SubstraitProducer;
 use datafusion::logical_expr::Union;
+use datafusion::logical_expr::set_operation::{SetOperation, SetOperationKind};
 use substrait::proto::rel::RelType;
 use substrait::proto::{Rel, SetRel, set_rel};
 
@@ -24,6 +25,45 @@ pub fn from_union(
             common: None,
             inputs: input_rels,
             op: set_rel::SetOp::UnionAll as i32, // UNION DISTINCT gets translated to AGGREGATION + UNION ALL
+            advanced_extension: None,
+        })),
+    }))
+}
+
+pub(crate) fn from_set_operation(
+    producer: &mut impl SubstraitProducer,
+    set: &SetOperation,
+    time_zone: Option<&str>,
+) -> datafusion::common::Result<Box<Rel>> {
+    let (left, right) = set.sides();
+    let native = left
+        .schema()
+        .fields()
+        .iter()
+        .zip(right.schema().fields())
+        .all(|(l, r)| {
+            l.data_type() == r.data_type()
+                && (set.kind() != SetOperationKind::IntersectAll
+                    || !l.is_nullable()
+                    || r.is_nullable())
+        });
+    // A native SetRel requires the same input types and tightens the
+    // intersection's output nullability. DataFusion's SQL schema can differ.
+    if !native {
+        return producer.handle_plan(&set.lower(time_zone)?);
+    }
+    let op = match set.kind() {
+        SetOperationKind::IntersectAll
+        | SetOperationKind::IntersectAllWithRequiredFields => {
+            set_rel::SetOp::IntersectionMultisetAll
+        }
+        SetOperationKind::ExceptAll => set_rel::SetOp::MinusPrimaryAll,
+    };
+    Ok(Box::new(Rel {
+        rel_type: Some(RelType::Set(SetRel {
+            common: None,
+            inputs: vec![*producer.handle_plan(left)?, *producer.handle_plan(right)?],
+            op: op as i32,
             advanced_extension: None,
         })),
     }))

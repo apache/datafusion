@@ -11,12 +11,18 @@ use log::debug;
 
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::instant::Instant;
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_expr::expr_rewriter::FunctionRewrite;
-use datafusion_expr::{InvariantLevel, LogicalPlan};
+use datafusion_expr::set_operation::SetOperation;
+use datafusion_expr::{Distinct, Expr, FetchType, InvariantLevel, LogicalPlan, SkipType};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
+use crate::top_down_decorrelation::{TopDownDecorrelation, inline_correlated_ctes};
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
@@ -32,7 +38,7 @@ pub mod type_coercion;
 /// which must preserve the semantics of the `LogicalPlan`, while computing
 /// results in a more optimal way.
 ///
-/// For example, an `AnalyzerRule` may resolve [`Expr`](datafusion_expr::Expr)s into more specific
+/// For example, an `AnalyzerRule` may resolve [`Expr`]s into more specific
 /// forms such as a subquery reference, or do type coercion to ensure the types
 /// of operands are correct.
 ///
@@ -156,6 +162,23 @@ impl Analyzer {
             observer(&new_plan, rule.as_ref());
         }
 
+        if config.optimizer.enable_top_down_decorrelation
+            && TopDownDecorrelation::applies(&new_plan)?
+        {
+            new_plan = TopDownDecorrelation.analyze(new_plan, config)?;
+            observer(&new_plan, &TopDownDecorrelation);
+        } else if !config.optimizer.enable_top_down_decorrelation {
+            TopDownDecorrelation::check_legacy_bindings(&new_plan)?;
+            new_plan = inline_correlated_ctes(new_plan)?;
+        }
+
+        let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
+        new_plan = lower_set_operations(
+            new_plan,
+            time_zone,
+            config.optimizer.enable_top_down_decorrelation,
+        )?;
+
         // verify at the end, after the last LP analyzer pass, that the plan is executable.
         new_plan
             .check_invariants(InvariantLevel::Executable)
@@ -164,6 +187,143 @@ impl Analyzer {
         log_plan("Final analyzed plan", &new_plan);
         debug!("Analyzer took {} ms", start_time.elapsed().as_millis());
         Ok(new_plan)
+    }
+}
+
+fn lower_set_operations(
+    plan: LogicalPlan,
+    time_zone: Option<&str>,
+    use_unique_left: bool,
+) -> Result<LogicalPlan> {
+    let mut has_sets = false;
+    plan.apply_with_subqueries(|plan| {
+        has_sets = set_operation(plan).is_some();
+        Ok(if has_sets {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !has_sets {
+        return Ok(plan);
+    }
+    plan.transform_down_with_subqueries(|plan| {
+        plan.map_expressions(|expr| {
+            expr.transform_up(|mut expr| {
+                let (subquery, existence_only) = match &mut expr {
+                    Expr::Exists(exists) => (&mut exists.subquery, true),
+                    Expr::InSubquery(in_subquery) => (&mut in_subquery.subquery, false),
+                    _ => return Ok(Transformed::no(expr)),
+                };
+                let mut input = subquery.subquery.as_ref();
+                if existence_only {
+                    // Only EXISTS can discard these wrappers. A membership
+                    // value can still need their output expressions and names.
+                    while let Some(inner) = membership_input(input, true) {
+                        input = inner;
+                    }
+                }
+                let membership = input.clone().transform_down(|plan| {
+                    if let Some(set) = set_operation(&plan)
+                        && plan.exists(|node| Ok(node.contains_outer_reference()))?
+                        && let Some(membership) = set.lower_for_membership(time_zone)?
+                    {
+                        return Ok(Transformed::complete(membership));
+                    }
+                    let descend =
+                        !existence_only && membership_input(&plan, false).is_some();
+                    Ok(Transformed::new(
+                        plan,
+                        false,
+                        if descend {
+                            TreeNodeRecursion::Continue
+                        } else {
+                            TreeNodeRecursion::Stop
+                        },
+                    ))
+                })?;
+                if membership.transformed {
+                    subquery.subquery = Arc::new(membership.data);
+                    return Ok(Transformed::yes(expr));
+                }
+                Ok(Transformed::no(expr))
+            })
+        })
+    })?
+    .data
+    .transform_up_with_subqueries(|plan| {
+        let Some(set) = set_operation(&plan) else {
+            return Ok(Transformed::no(plan));
+        };
+        let correlated = plan.exists(|node| Ok(node.contains_outer_reference()))?;
+        if (correlated
+            || use_unique_left
+                && plan
+                    .schema()
+                    .fields()
+                    .iter()
+                    .all(|f| !has_float_leaf(f.data_type())))
+            && let Some(membership) = set.lower_unique_left(time_zone)?
+        {
+            return Ok(Transformed::yes(membership));
+        }
+        if correlated {
+            return datafusion_common::not_impl_err!(
+                "correlated INTERSECT ALL / EXCEPT ALL requires per-binding set planning"
+            );
+        }
+        Ok(Transformed::yes(set.lower(time_zone)?))
+    })
+    .data()
+}
+
+// Membership lowering preserves the set of values and can change their
+// multiplicities. Only descend through operators that cannot observe that
+// difference for this consumer or evaluate new fallible expressions on it.
+fn membership_input(plan: &LogicalPlan, existence_only: bool) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::Limit(limit)
+            if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0)))
+                && match limit.get_fetch_type() {
+                    Ok(FetchType::Literal(None)) => true,
+                    Ok(FetchType::Literal(Some(fetch))) => existence_only && fetch != 0,
+                    _ => false,
+                } =>
+        {
+            Some(&limit.input)
+        }
+        LogicalPlan::Sort(sort)
+            if sort.fetch.is_none_or(|fetch| existence_only && fetch != 0)
+                && sort
+                    .expr
+                    .iter()
+                    .all(|sort| is_column_or_literal(&sort.expr)) =>
+        {
+            Some(&sort.input)
+        }
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(is_column_or_literal) =>
+        {
+            Some(&projection.input)
+        }
+        LogicalPlan::SubqueryAlias(alias) => Some(&alias.input),
+        LogicalPlan::Distinct(Distinct::All(input)) => Some(input),
+        _ => None,
+    }
+}
+
+fn is_column_or_literal(mut expr: &Expr) -> bool {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    matches!(expr, Expr::Column(_) | Expr::Literal(..))
+}
+
+fn set_operation(plan: &LogicalPlan) -> Option<&SetOperation> {
+    if let LogicalPlan::Extension(extension) = plan {
+        extension.node.as_any().downcast_ref()
+    } else {
+        None
     }
 }
 

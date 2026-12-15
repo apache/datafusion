@@ -8,6 +8,7 @@ use crate::logical_plan::consumer::expr::{
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{JoinType, NullEquality, not_impl_err, substrait_err};
+use datafusion::logical_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion::logical_expr::{
     Aggregate, Cast, Distinct, Expr, Limit, LogicalPlan, LogicalPlanBuilder, Projection,
     Sort, SubqueryAlias, Union, requalify_sides_if_needed,
@@ -222,8 +223,8 @@ fn intersect_plans(
 /// Intersects two relations, giving the result the nullability the Substrait
 /// [Set Operation rules] prescribe.
 ///
-/// [`LogicalPlanBuilder::intersect`] compiles an intersection into a left semi
-/// join, so on its own the result keeps the left input's nullability. The join
+/// The distinct form of [`LogicalPlanBuilder::intersect`] builds a left semi
+/// join, which keeps the left input's nullability. The join
 /// matches nulls with nulls, so a left row holding a null in some field only
 /// survives when the right input holds a null there too. A field is therefore
 /// nullable in the result only when it is nullable in *both* inputs.
@@ -267,6 +268,13 @@ fn intersect_rel(
     right: LogicalPlan,
     is_all: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
+    if is_all {
+        return SetOperation::plan(
+            left,
+            right,
+            SetOperationKind::IntersectAllWithRequiredFields,
+        );
+    }
     let left_fields = left.schema().fields();
     let right_fields = right.schema().fields();
     // A field is read from the right side when the left leaves it nullable and
@@ -284,14 +292,14 @@ fn intersect_rel(
 
     // `intersect` also reports inputs of different widths.
     if left_fields.len() != right_fields.len() || !from_right.contains(&true) {
-        return LogicalPlanBuilder::intersect(left, right, is_all);
+        return LogicalPlanBuilder::intersect(left, right, false);
     }
 
     let (left, right, _) = requalify_sides_if_needed(
         LogicalPlanBuilder::from(left),
         LogicalPlanBuilder::from(right),
     )?;
-    let left = if is_all { left } else { left.distinct()? };
+    let left = left.distinct()?;
     let right = right.distinct()?.build()?;
 
     let left_columns = left.schema().columns();

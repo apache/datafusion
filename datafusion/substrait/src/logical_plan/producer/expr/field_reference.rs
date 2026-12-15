@@ -3,8 +3,12 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::SubstraitProducer;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::{Column, DFSchemaRef, substrait_err};
 use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::expr::SqlOuterReference;
 use substrait::proto::Expression;
 use substrait::proto::expression::field_reference::{
     OuterReference, ReferenceType, RootReference, RootType,
@@ -74,31 +78,92 @@ pub(crate) fn try_to_substrait_field_reference(
 /// Convert an outer reference column to a Substrait field reference with an
 /// `OuterReference` root type.
 ///
-/// Outer reference columns reference columns from an enclosing query scope in
-/// correlated subqueries. The column is resolved against the producer's stack
-/// of outer schemas (pushed at each subquery boundary), innermost first, and
-/// the resulting `steps_out` records how many query boundaries the reference
-/// crosses (`steps_out = 1` is the immediately enclosing query).
+/// A name alone is sufficient only when it identifies a single enclosing field.
 pub fn from_outer_reference_column(
     producer: &mut impl SubstraitProducer,
     col: &Column,
 ) -> datafusion::common::Result<Expression> {
-    let mut steps_out = 1;
-    while let Some(outer_schema) = producer.get_outer_schema(steps_out) {
-        if let Some(index) = outer_schema.maybe_index_of_column(col) {
-            return substrait_field_ref_with_root(
-                index,
-                RootType::OuterReference(OuterReference {
-                    steps_out: steps_out as u32,
-                }),
-            );
+    from_bound_outer_reference(producer, col, None, None)
+}
+
+pub(crate) fn from_bound_outer_reference(
+    producer: &impl SubstraitProducer,
+    column: &Column,
+    field: Option<&FieldRef>,
+    annotation: Option<&SqlOuterReference>,
+) -> datafusion::common::Result<Expression> {
+    let mut candidates = Vec::new();
+    for steps_out in 1.. {
+        let Some(schema) = producer.get_outer_schema(steps_out) else {
+            break;
+        };
+        for (index, (qualifier, candidate)) in schema.iter().enumerate() {
+            if candidate.name() == &column.name
+                && column.relation.as_ref().is_none_or(|relation| {
+                    qualifier.is_some_and(|qualifier| relation.resolved_eq(qualifier))
+                })
+            {
+                candidates.push((steps_out, index, Arc::clone(candidate)));
+            }
         }
-        steps_out += 1;
     }
-    substrait_err!(
-        "Outer reference column '{col}' could not be resolved against any outer \
-         query schema. If using a custom SubstraitProducer, ensure it maintains \
-         the outer schema stack (push_outer_schema/pop_outer_schema/get_outer_schema)"
+
+    let ambiguous = || {
+        datafusion::common::substrait_datafusion_err!(
+            "Outer reference column '{column}' is ambiguous in the enclosing schemas"
+        )
+    };
+    let selected = if let Some(binding) = annotation {
+        let by_source = |(_, _, candidate): &&(_, _, FieldRef)| {
+            Arc::ptr_eq(&binding.source, candidate)
+        };
+        let by_depth = |(depth, _, _): &&(_, _, FieldRef)| *depth == binding.levels_out;
+        let mut bound = candidates.iter().filter(by_source).filter(by_depth);
+        match (bound.next(), bound.next()) {
+            (Some(at_bound_depth), None) => Some(at_bound_depth),
+            (Some(_), Some(_)) => return Err(ambiguous()),
+            (None, _) => {
+                let mut matching = candidates.iter().filter(by_source);
+                match (matching.next(), matching.next()) {
+                    (Some(source), None) => Some(source),
+                    (Some(_), Some(_)) => return Err(ambiguous()),
+                    (None, _) => {
+                        let mut matching = candidates.iter().filter(by_depth);
+                        match (matching.next(), matching.next()) {
+                            (one, None) => one,
+                            _ => return Err(ambiguous()),
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let mut matching = candidates.iter().filter(|(_, _, candidate)| {
+            field.is_some_and(|field| Arc::ptr_eq(field, candidate))
+        });
+        match (matching.next(), matching.next(), candidates.as_slice()) {
+            (Some(source), None, _) => Some(source),
+            (None, _, [only]) => Some(only),
+            (None, _, []) => None,
+            _ => return Err(ambiguous()),
+        }
+    };
+
+    let Some((steps_out, index, candidate)) = selected else {
+        return substrait_err!(
+            "Outer reference column '{column}' could not be resolved against the enclosing schemas"
+        );
+    };
+    if field.is_some_and(|field| candidate.data_type() != field.data_type()) {
+        return substrait_err!(
+            "Outer reference column '{column}' has a different type from its binding"
+        );
+    }
+    substrait_field_ref_with_root(
+        *index,
+        RootType::OuterReference(OuterReference {
+            steps_out: *steps_out as u32,
+        }),
     )
 }
 

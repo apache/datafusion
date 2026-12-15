@@ -2975,12 +2975,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     }
 }
 
+pub(crate) fn reserved_column_name(name: &str) -> bool {
+    name.starts_with("__common_expr")
+}
+
 fn check_plan(plan: &LogicalPlan) -> Result<()> {
     use datafusion_common::plan_err;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     plan.apply(|node| {
         for field in node.schema().fields() {
-            if field.name().starts_with("__common_expr") {
+            if reserved_column_name(field.name()) {
                 return plan_err!(
                     "{} is a reserved DataFusion column name, please use another name",
                     field.name()

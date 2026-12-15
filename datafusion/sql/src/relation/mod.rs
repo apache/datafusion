@@ -6,15 +6,22 @@ use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
+use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
-    DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
+    DFSchema, Diagnostic, ExprSchema, Result, Span, Spans, TableReference, not_impl_err,
+    plan_err,
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
 };
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
+use datafusion_expr::table_function_expansion::{
+    TableFunctionExpansion, TableFunctionKind,
+};
+use datafusion_expr::{
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, expr::Unnest,
+};
 use datafusion_expr::{Subquery, SubqueryAlias};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
 
@@ -146,13 +153,39 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<PlannedRelation> {
         let relation_span = relation.span();
+        let expand = self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation;
         let (plan, alias) = match relation {
             TableFactor::Table {
-                name, alias, args, ..
+                name,
+                alias,
+                args,
+                with_ordinality,
+                ..
             } => {
                 if let Some(func_args) = args {
-                    let tbl_func_name =
-                        name.0.first().unwrap().as_ident().unwrap().to_string();
+                    // Ordinary calls prefer the exact spelling. A custom planner
+                    // may resolve calls without advertising a function registry.
+                    let tbl_func_name = if let [part] = name.0.as_slice()
+                        && let Some(ident) = part.as_ident()
+                    {
+                        let normalized = self.ident_normalizer.normalize(ident.clone());
+                        if normalized != ident.value
+                            && (self.context_provider.has_table_function(&ident.value)
+                                || !self.context_provider.has_table_function(&normalized))
+                        {
+                            ident.value.clone()
+                        } else {
+                            normalized
+                        }
+                    } else {
+                        self.object_name_to_table_reference(name)?
+                            .table()
+                            .to_owned()
+                    };
                     let args = func_args
                         .args
                         .into_iter()
@@ -169,6 +202,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             }
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    if expand
+                        && let Some(plan) =
+                            self.context_provider.plan_table_function_expansion(
+                                &tbl_func_name,
+                                args.clone(),
+                                with_ordinality,
+                            )?
+                    {
+                        return Ok(PlannedRelation::new(plan, alias));
+                    }
                     let provider = self
                         .context_provider
                         .get_table_function_source(&tbl_func_name, args)?;
@@ -218,10 +261,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
-            } => (
-                self.plan_table_with_joins(*table_with_joins, planner_context)?,
-                alias,
-            ),
+            } => {
+                let plan = if alias.is_some() {
+                    planner_context.aliased_join(|ctx| {
+                        self.plan_table_with_joins(*table_with_joins, ctx)
+                    })?
+                } else {
+                    self.plan_table_with_joins(*table_with_joins, planner_context)?
+                };
+                (plan, alias)
+            }
             TableFactor::UNNEST {
                 alias,
                 array_exprs,
@@ -229,32 +278,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 with_offset_alias: None,
                 with_ordinality,
             } => {
-                if with_ordinality {
-                    return not_impl_err!("UNNEST with ordinality is not supported yet");
-                }
-
-                // Unnest table factor has empty input
-                let schema = DFSchema::empty();
-                let input = LogicalPlanBuilder::empty(true).build()?;
-                // Unnest table factor can have multiple arguments.
-                // We treat each argument as a separate unnest expression.
-                let unnest_exprs = array_exprs
+                let args = array_exprs
                     .into_iter()
                     .map(|sql_expr| {
-                        let expr = self.sql_expr_to_logical_expr(
+                        self.sql_expr_to_logical_expr(
                             sql_expr,
-                            &schema,
+                            &DFSchema::empty(),
                             planner_context,
-                        )?;
-                        Self::check_unnest_arg(&expr, &schema)?;
-                        Ok(Expr::Unnest(Unnest::new(expr)))
+                        )
                     })
                     .collect::<Result<Vec<_>>>()?;
-                if unnest_exprs.is_empty() {
-                    return plan_err!("UNNEST must have at least one argument");
-                }
-                let logical_plan = self.try_process_unnest(input, unnest_exprs)?;
-                (logical_plan, alias)
+                let plan =
+                    self.plan_unnest_table(args, with_ordinality, expand, false)?;
+                (plan, alias)
             }
             TableFactor::UNNEST { .. } => {
                 return not_impl_err!(
@@ -262,8 +298,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 );
             }
             TableFactor::Function {
-                name, args, alias, ..
+                name,
+                args,
+                alias,
+                with_ordinality,
+                ..
             } => {
+                let native_unnest = expand
+                    && matches!(name.0.as_slice(), [part]
+                    if part.as_ident().is_some_and(|ident| ident.quote_style.is_none()
+                        && ident.value.eq_ignore_ascii_case("unnest")));
                 let tbl_func_ref = self.object_name_to_table_reference(name)?;
                 let schema = planner_context
                     .outer_queries_schemas()
@@ -283,12 +327,60 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         _ => plan_err!("Unsupported function argument: {arg:?}"),
                     })
                     .collect::<Result<Vec<Expr>>>()?;
+                if expand {
+                    let bound_args = func_args
+                        .iter()
+                        .map(|arg| {
+                            arg.clone()
+                                .transform_up(|arg| {
+                                    if let Expr::Column(column) = &arg
+                                        && let Ok(field) =
+                                            schema.field_from_column(column)
+                                    {
+                                        return Ok(Transformed::yes(
+                                            Expr::OuterReferenceColumn(
+                                                Arc::clone(field),
+                                                column.clone(),
+                                            ),
+                                        ));
+                                    }
+                                    Ok(Transformed::no(arg))
+                                })
+                                .map(|result| result.data)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if native_unnest
+                        && !self
+                            .context_provider
+                            .has_table_function(tbl_func_ref.table())
+                    {
+                        let plan = self.plan_unnest_table(
+                            bound_args,
+                            with_ordinality,
+                            true,
+                            true,
+                        )?;
+                        return Ok(PlannedRelation::new(plan, alias));
+                    }
+                    if let Some(plan) =
+                        self.context_provider.plan_table_function_expansion(
+                            tbl_func_ref.table(),
+                            bound_args,
+                            with_ordinality,
+                        )?
+                    {
+                        return Ok(PlannedRelation::new(plan, alias));
+                    }
+                }
                 let provider = self
                     .context_provider
                     .get_table_function_source(tbl_func_ref.table(), func_args)?;
-                let plan =
-                    LogicalPlanBuilder::scan(tbl_func_ref.table(), provider, None)?
-                        .build()?;
+                let plan = LogicalPlanBuilder::scan(
+                    TableReference::bare(tbl_func_ref.table()),
+                    provider,
+                    None,
+                )?
+                .build()?;
                 (plan, alias)
             }
             // @todo Support TableFactory::TableFunction?
@@ -299,6 +391,66 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         };
         Ok(PlannedRelation::new(plan, alias))
+    }
+
+    fn plan_unnest_table(
+        &self,
+        args: Vec<Expr>,
+        with_ordinality: bool,
+        expand: bool,
+        explicit_lateral: bool,
+    ) -> Result<LogicalPlan> {
+        if args.is_empty() {
+            return plan_err!("UNNEST must have at least one argument");
+        }
+        let schema = DFSchema::empty();
+        if expand && (with_ordinality || explicit_lateral) {
+            let fields = args
+                .iter()
+                .map(|arg| {
+                    let (DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::FixedSizeList(field, _)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field)) = arg.get_type(&schema)?
+                    else {
+                        return Ok(None);
+                    };
+                    let expr = Expr::Unnest(Unnest::new(arg.clone()));
+                    let name = expr.schema_name().to_string();
+                    Ok(Some((
+                        None,
+                        Arc::new(
+                            field.as_ref().clone().with_name(name).with_nullable(true),
+                        ),
+                    )))
+                })
+                .collect::<Result<Option<Vec<_>>>>()?;
+            if let Some(fields) = fields {
+                return TableFunctionExpansion::plan(
+                    TableFunctionKind::Unnest,
+                    args,
+                    fields,
+                    with_ordinality,
+                );
+            }
+        }
+        if with_ordinality {
+            return if expand {
+                not_impl_err!("UNNEST with ordinality requires list arguments")
+            } else {
+                not_impl_err!("UNNEST with ordinality is not supported yet")
+            };
+        }
+        for arg in &args {
+            Self::check_unnest_arg(arg, &schema)?;
+        }
+        let input = LogicalPlanBuilder::empty(true).build()?;
+        let exprs = args
+            .into_iter()
+            .map(|arg| Expr::Unnest(Unnest::new(arg)))
+            .collect();
+        self.try_process_unnest(input, exprs)
     }
 
     pub(crate) fn create_relation_subquery(
@@ -315,25 +467,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let old_from_schema = planner_context
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-        let outer_query_schema = planner_context.pop_outer_query_schema();
-        let new_query_schema = match outer_query_schema {
-            Some(ref old_query_schema) => {
-                let mut new_query_schema = old_from_schema.as_ref().clone();
-                new_query_schema.merge(old_query_schema.as_ref());
-                Arc::new(new_query_schema)
-            }
-            None => Arc::clone(&old_from_schema),
-        };
-        planner_context.append_outer_query_schema(new_query_schema);
-
-        let plan = self.create_relation(subquery, planner_context)?;
-        let outer_ref_columns = plan.all_out_ref_exprs();
-
+        // The left input is nearer than any enclosing query, even when
+        // both have a column with the same name.
+        planner_context.append_outer_query_schema(Arc::clone(&old_from_schema));
+        let plan = self.create_relation(subquery, planner_context);
         planner_context.pop_outer_query_schema();
-        if let Some(schema) = outer_query_schema {
-            planner_context.append_outer_query_schema(schema);
-        }
         planner_context.set_outer_from_schema(Some(old_from_schema));
+
+        let plan = plan?;
+        let outer_ref_columns = crate::query::outer_ref_columns(&plan)?;
 
         // We can omit the subquery wrapper if there are no columns
         // referencing the outer scope.

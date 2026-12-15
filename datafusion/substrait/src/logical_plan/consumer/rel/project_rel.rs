@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::consumer::utils::NameTracker;
+use crate::logical_plan::consumer::utils::{NameTracker, column_at};
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use async_recursion::async_recursion;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -93,7 +93,7 @@ pub async fn from_project_rel(
         let mut final_exprs: Vec<Expr> =
             Vec::with_capacity(original_schema.fields().len() + explicit_exprs.len());
         for index in 0..original_schema.fields().len() {
-            let e = Expr::Column(Column::from(original_schema.qualified_field(index)));
+            let e = Expr::Column(column_at(&original_schema, index)?);
             final_exprs.push(name_tracker.get_uniquely_named_expr(e)?);
         }
         final_exprs.append(&mut explicit_exprs);

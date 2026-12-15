@@ -6,6 +6,7 @@
 # - narrow integer or wide UTF-8 payloads
 # - selective left-side predicates that can run before matching
 # - equality-key predicates that can also prune the right input
+# - how many distinct value bounds requests use within each equality group
 
 description = "ASOF join SQL benchmarks"
 
@@ -37,3 +38,7 @@ description = "Run the compound equality-key filter ASOF join query."
 [[examples]]
 command = "cargo run --release --bin benchmark_runner -- asof_join --query 11"
 description = "Run the large unfiltered right-input ASOF join query."
+
+[[examples]]
+command = "cargo run --release --bin benchmark_runner -- asof_join --subgroup lateral --result-mode validate"
+description = "Run the lateral ASOF joins and check their match counts and sums."

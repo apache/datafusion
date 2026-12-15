@@ -13,6 +13,8 @@
 #![cfg_attr(not(test), deny(clippy::clone_on_ref_ptr))]
 
 pub mod generate_series;
+#[doc(hidden)]
+pub mod table_function_expansion;
 
 use datafusion_catalog::TableFunction;
 use std::sync::Arc;

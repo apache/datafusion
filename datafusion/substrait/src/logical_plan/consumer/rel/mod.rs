@@ -24,10 +24,10 @@ pub use read_rel::*;
 pub use set_rel::*;
 pub use sort_rel::*;
 
-use crate::logical_plan::consumer::utils::NameTracker;
+use crate::logical_plan::consumer::utils::{NameTracker, column_at};
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use async_recursion::async_recursion;
-use datafusion::common::{Column, not_impl_err, substrait_datafusion_err, substrait_err};
+use datafusion::common::{not_impl_err, substrait_datafusion_err, substrait_err};
 use datafusion::logical_expr::builder::project;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection};
 use std::sync::Arc;
@@ -104,6 +104,21 @@ fn apply_emit_kind(
                     }
 
                     let input = Arc::unwrap_or_clone(proj.input);
+                    // Grouping sets move the internal grouping ID after the
+                    // measures on the wire. Once Emit restores the original
+                    // order, projecting the ID would outlive GROUPING analysis.
+                    if let LogicalPlan::Aggregate(aggregate) = &input
+                        && matches!(
+                            aggregate.group_expr.as_slice(),
+                            [Expr::GroupingSet(_)]
+                        )
+                        && exprs.len() == input.schema().fields().len()
+                        && exprs.iter().zip(input.schema().iter()).all(|(expr, field)| {
+                            matches!(expr, Expr::Column(col) if col == &field.into())
+                        })
+                    {
+                        return Ok(input);
+                    }
                     project(input, exprs)
                 }
                 // Otherwise we just handle the output_mapping as a projection
@@ -112,9 +127,12 @@ fn apply_emit_kind(
 
                     let mut exprs: Vec<Expr> = Vec::with_capacity(output_mapping.len());
                     for index in output_mapping.into_iter() {
-                        let column = Expr::Column(Column::from(
-                            input_schema.qualified_field(index as usize),
-                        ));
+                        let position = usize::try_from(index).map_err(|_| {
+                            substrait_datafusion_err!(
+                                "Emit index {index} must be nonnegative"
+                            )
+                        })?;
+                        let column = Expr::Column(column_at(input_schema, position)?);
                         let expr = name_tracker.get_uniquely_named_expr(column)?;
                         exprs.push(expr);
                     }

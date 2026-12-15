@@ -192,6 +192,10 @@ SET datafusion.execution.planning_concurrency=13
 statement ok
 SET datafusion.execution.parquet.created_by=datafusion
 
+# Pin the optimizer option for the snapshots in both test modes.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation=true
+
 # show all variables
 query TT rowsort
 SHOW ALL
@@ -316,6 +320,7 @@ datafusion.optimizer.enable_piecewise_merge_join false
 datafusion.optimizer.enable_round_robin_repartition true
 datafusion.optimizer.enable_row_number_to_aggregate false
 datafusion.optimizer.enable_sort_pushdown true
+datafusion.optimizer.enable_top_down_decorrelation true
 datafusion.optimizer.enable_topk_aggregation true
 datafusion.optimizer.enable_topk_dynamic_filter_pushdown true
 datafusion.optimizer.enable_topk_repartition true
@@ -489,6 +494,7 @@ datafusion.optimizer.enable_piecewise_merge_join false When set to true, piecewi
 datafusion.optimizer.enable_round_robin_repartition true When set to true, the physical plan optimizer will try to add round robin repartitioning to increase parallelism to leverage more CPU cores
 datafusion.optimizer.enable_row_number_to_aggregate false When set to true, the optimizer will rewrite a "top-1 per group" pattern of the form `Filter(row_number() = 1)` over a `PARTITION BY` window into an `Aggregate(first_value(... ORDER BY ...) GROUP BY partition)`. This avoids buffering / fully sorting the input, which is especially beneficial on wide payloads. Disabled by default because on nested/wide value types the aggregate only becomes memory efficient once the columnar nested-type `GroupsAccumulator` fast path is available; enabling it without that support can route wide payloads onto the slow per-group accumulator path.
 datafusion.optimizer.enable_sort_pushdown true Enable sort pushdown optimization. When enabled, attempts to push sort requirements down to data sources that can natively handle them (e.g., by reversing file/row group read order). Returns **inexact ordering**: Sort operator is kept for correctness, but optimized input enables early termination for TopK queries (ORDER BY ... LIMIT N), providing significant speedup. Memory: No additional overhead (only changes read order). Future: Will add option to detect perfectly sorted data and eliminate Sort completely. Default: true
+datafusion.optimizer.enable_top_down_decorrelation true Enable experimental top-down decorrelation for supported subqueries. Queries outside its scope may use the existing optimizer or receive an unsupported-query error.
 datafusion.optimizer.enable_topk_aggregation true When set to true, the optimizer will attempt to perform limit operations during aggregations, if possible
 datafusion.optimizer.enable_topk_dynamic_filter_pushdown true When set to true, the optimizer will attempt to push down TopK dynamic filters into the file scan phase.
 datafusion.optimizer.enable_topk_repartition true When set to true, the optimizer will push TopK (Sort with fetch) below hash repartition when the partition key is a prefix of the sort key, reducing data volume before the shuffle.
@@ -537,6 +543,9 @@ datafusion.sql_parser.map_string_types_to_utf8view true If true, string types (V
 datafusion.sql_parser.parse_float_as_decimal false When set to true, SQL parser will parse float as decimal type
 datafusion.sql_parser.recursion_limit 51 Specifies the recursion depth limit when parsing complex SQL Queries
 datafusion.sql_parser.support_varchar_with_length true If true, permit lengths for `VARCHAR` such as `VARCHAR(20)`, but ignore the length. If false, error if a `VARCHAR` with a length is specified. The Arrow type system does not have a notion of maximum string length and thus DataFusion can not enforce such limits.
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation
 
 # show_variable_in_config_options
 query TT

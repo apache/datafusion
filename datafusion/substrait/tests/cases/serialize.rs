@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asof_join_fails_closed_until_substrait_has_an_extension() -> Result<()> {
+    async fn asof_join_needs_a_matching_reader() -> Result<()> {
         let ctx = create_context().await?;
         let table = provider_as_source(ctx.table_provider("data").await?);
         let left = LogicalPlanBuilder::scan("l", Arc::clone(&table), None)?.build()?;
@@ -117,13 +117,29 @@ mod tests {
                 col("l.a").gt_eq(col("r.a")),
             )?
             .build()?;
-        let error = to_substrait_plan(&plan, &ctx.state())
-            .expect_err("ASOF must not be lowered to a generic Substrait join");
-        assert!(
-            error
-                .to_string()
-                .contains("Substrait ASOF join is not supported")
+        let mut wire = to_substrait_plan(&plan, &ctx.state())?;
+        let Some(RelType::Root(root)) = &mut wire.relations[0].rel_type else {
+            panic!()
+        };
+        let Some(rel::RelType::ExtensionMulti(join)) =
+            &mut root.input.as_mut().unwrap().rel_type
+        else {
+            panic!()
+        };
+        let detail = join.detail.as_mut().unwrap();
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/datafusion.substrait.v1.AsOfJoin"
         );
+        let error = ctx
+            .state()
+            .serializer_registry()
+            .deserialize_logical_plan(&detail.type_url, &detail.value)
+            .unwrap_err();
+        assert!(error.to_string().contains("v1.AsOfJoin"));
+        detail.type_url = "type.googleapis.com/datafusion.substrait.v2.AsOfJoin".into();
+        let error = from_substrait_plan(&ctx.state(), &wire).await.unwrap_err();
+        assert!(error.to_string().contains("v2.AsOfJoin"));
         Ok(())
     }
 
@@ -690,11 +706,38 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // A subquery base with nothing volatile in it is still emitted.
-        let pure_sql = "SELECT CASE (SELECT max(a) FROM data) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
+        let pure_sql = "SELECT CASE (SELECT max(a) FROM (VALUES (1), (2)) t(a)) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
         let plan = ctx.sql(pure_sql).await?.into_optimized_plan()?;
         to_substrait_plan(&plan, &ctx.state())?;
 
+        let provider_sql = "SELECT CASE (SELECT max(a) FROM data) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
+        let plan = ctx.sql(provider_sql).await?.into_optimized_plan()?;
+        to_substrait_plan(&plan, &ctx.state())?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinct_scalar_occurrences_survive_roundtrip() -> Result<()> {
+        let ctx = create_context().await?;
+        ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+            .await?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        ctx.register_udf(ScalarUDF::from(CallCounter::new(Arc::clone(&calls))));
+        let plan = ctx
+            .sql("SELECT CASE WHEN (SELECT call_counter()) = (SELECT call_counter()) THEN 0 ELSE 1 END AS v")
+            .await?
+            .into_unoptimized_plan();
+
+        let encoded = to_substrait_plan(&plan, &ctx.state())?;
+        let decoded = from_substrait_plan(&ctx.state(), &encoded).await?;
+        let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
+
+        datafusion::assert_batches_eq!(
+            ["+---+", "| v |", "+---+", "| 1 |", "+---+"],
+            &rows
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
 

@@ -1,0 +1,1359 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::*;
+use datafusion::arrow::array::RecordBatch;
+
+fn enabled() -> DFResult<SessionContext> {
+    let mut config = SessionConfig::new()
+        .with_batch_size(2)
+        .with_target_partitions(4);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    Ok(SessionContext::new_with_config(config))
+}
+
+async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
+    ctx.sql(sql).await?.collect().await
+}
+
+async fn inherited_rows(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::Extension(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        assert!(
+            !node.contains_outer_reference(),
+            "{}",
+            plan.display_indent()
+        );
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    frame.collect().await
+}
+
+#[tokio::test]
+async fn inherited_aggregate_crosses_a_lateral_input() -> DFResult<()> {
+    let ctx = enabled()?;
+    for (value, input, expected) in [
+        ("COUNT(o.k)", "(VALUES (5), (NULL), (5))", 2),
+        ("MAX(o.k)", "(VALUES (5), (NULL), (5))", 5),
+        ("COUNT(o.k) + i.k", "(VALUES (5), (NULL), (5))", 3),
+        ("COUNT(o.k)", "(SELECT 1 WHERE false)", 0),
+    ] {
+        let sql = format!(
+            "SELECT (SELECT l.n FROM (VALUES (1)) i(k)
+                     CROSS JOIN LATERAL (SELECT {value} AS n) l LIMIT 1) AS n
+             FROM {input} o(k)"
+        );
+        let rows = inherited_rows(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+",
+                "| n |",
+                "+---+",
+                &format!("| {expected} |"),
+                "+---+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_values_cross_scopes_without_local_captures() -> DFResult<()> {
+    let ctx = enabled()?;
+    for inner in [
+        "SELECT (SELECT o.k) FROM (VALUES (1)) i(k)",
+        "SELECT l.n FROM (VALUES (1)) i(k) LEFT JOIN LATERAL (SELECT o.k AS n) l ON TRUE",
+        "SELECT l.n FROM (VALUES (1)) i(k) CROSS JOIN LATERAL (SELECT (SELECT o.k) AS n) l",
+    ] {
+        let sql = format!(
+            "SELECT o.k, ({inner} LIMIT 1) AS n
+             FROM (VALUES ('x'), (NULL), ('y'), ('x')) o(k) ORDER BY o.k"
+        );
+        let rows = inherited_rows(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+",
+                "| k | n |",
+                "+---+---+",
+                "| x | x |",
+                "| x | x |",
+                "| y | y |",
+                "|   |   |",
+                "+---+---+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_scope_excludes_references_bound_inside_the_lateral() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, l.n FROM (VALUES (1)) o(k)
+        CROSS JOIN LATERAL (
+            SELECT (SELECT o.k) AS n FROM (VALUES (2)) o(k)
+        ) l";
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.logical_plan();
+    assert!(
+        !plan.exists(|node| Ok(matches!(node, LogicalPlan::Subquery(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 1 | 2 |",
+            "+---+---+"
+        ],
+        &inherited_rows(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_and_local_references_can_have_the_same_name_and_type() -> DFResult<()>
+{
+    let ctx = enabled()?;
+    let local = "(SELECT (SELECT o.k) FROM (VALUES (2)) o(k) LIMIT 1)";
+    let inherited = "(SELECT o.k)";
+    for (left, right) in [(local, inherited), (inherited, local)] {
+        let sql = format!(
+            "SELECT o.k, l.n FROM (VALUES (5), (6)) o(k)
+             CROSS JOIN LATERAL (SELECT {left} + {right} AS n) l ORDER BY o.k"
+        );
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+",
+                "| k | n |",
+                "+---+---+",
+                "| 5 | 7 |",
+                "| 6 | 8 |",
+                "+---+---+"
+            ],
+            &inherited_rows(&ctx, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_membership_compares_the_outer_value() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql =
+        "SELECT o.k, (SELECT 5 IN (SELECT o.k) FROM (VALUES (1)) i(k) LIMIT 1) AS hit
+               FROM (VALUES (5), (NULL), (6)) o(k) ORDER BY o.k";
+    let rows = inherited_rows(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | hit   |",
+            "+---+-------+",
+            "| 5 | true  |",
+            "| 6 | false |",
+            "|   |       |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_predicate_in_a_negated_subquery() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, (SELECT NOT EXISTS (SELECT 1 WHERE o.k = 5)
+                           FROM (VALUES (1)) i(k) LIMIT 1) AS hit
+               FROM (VALUES (5), (NULL), (6)) o(k) ORDER BY o.k";
+    let rows = inherited_rows(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | hit   |",
+            "+---+-------+",
+            "| 5 | false |",
+            "| 6 | true  |",
+            "|   | true  |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exists_requests_rows_and_set_comparison_requests_values() -> DFResult<()> {
+    let ctx = enabled()?;
+    let scalar = "(SELECT v FROM (VALUES (1), (2)) AS s(v))";
+    let plain = format!("SELECT EXISTS (SELECT {scalar}) AS has_row");
+    let rows = run(&ctx, &plain).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+",
+            "| has_row |",
+            "+---------+",
+            "| true    |",
+            "+---------+"
+        ],
+        &rows
+    );
+
+    for rhs in [
+        format!("SELECT {scalar} INTERSECT SELECT 1"),
+        format!("SELECT 1 FROM (SELECT {scalar} AS v) s WHERE s.v = 1"),
+        format!("SELECT DISTINCT {scalar} FROM (VALUES (1), (2)) v(k) OFFSET 1"),
+    ] {
+        let sql = format!("SELECT EXISTS ({rhs}) AS matched");
+        let error = run(&ctx, &sql).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Scalar subquery returned more than one row"),
+            "{sql}: {error}"
+        );
+    }
+    Ok(())
+}
+
+async fn analyzed(ctx: &SessionContext, sql: &str) -> DFResult<LogicalPlan> {
+    let state = ctx.state();
+    let plan = state.create_logical_plan(sql).await?;
+    state
+        .analyzer()
+        .execute_and_check(plan, state.config_options(), |_, _| {})
+}
+
+#[tokio::test]
+async fn correlated_membership_compares_formatted_integers_as_text() -> DFResult<()> {
+    let ctx = enabled()?;
+    let cases = [
+        (
+            "SELECT o.id FROM (VALUES (1, 0, '1'), (2, 0, '01'), (3, 0, '2'),
+                                      (4, 1, '1'), (5, 2, '1'), (6, 0, NULL)) o(id, lo, probe)
+             WHERE o.probe IN (SELECT CAST(i.k AS VARCHAR)
+               FROM (VALUES (1), (2), (NULL)) i(k) WHERE i.k > o.lo)",
+            vec![1, 3],
+            true,
+        ),
+        (
+            "SELECT o.id FROM (VALUES (1, 0, '1'), (2, 0, '01'), (3, 0, '2'),
+                                      (4, 1, '1'), (5, 2, '1'), (6, 0, NULL),
+                                      (7, 2, NULL)) o(id, lo, probe)
+             WHERE o.probe NOT IN (SELECT CAST(i.k AS VARCHAR)
+               FROM (VALUES (1), (2), (NULL)) i(k)
+               WHERE i.k > o.lo OR (o.id = 2 AND i.k IS NULL))",
+            vec![4, 5, 7],
+            true,
+        ),
+        (
+            "SELECT o.id FROM (VALUES (1, '-9223372036854775808'),
+                                      (2, '9223372036854775807'),
+                                      (3, '0009223372036854775807')) o(id, probe)
+             WHERE o.probe IN (SELECT CAST(i.k AS VARCHAR)
+               FROM (VALUES (1, '-9223372036854775808'::BIGINT),
+                            (2, 9223372036854775807::BIGINT),
+                            (3, 9223372036854775807::BIGINT)) i(id, k)
+               WHERE i.id = o.id)",
+            vec![1, 2],
+            false,
+        ),
+    ];
+    for (sql, expected, uses_domain) in cases {
+        let plan = analyzed(&ctx, sql).await?;
+        assert_eq!(
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+            uses_domain,
+            "{}",
+            plan.display_indent()
+        );
+        let batches = run(&ctx, &format!("{sql} ORDER BY o.id")).await?;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            actual.extend(ids.values().iter().copied());
+        }
+        assert_eq!(actual, expected, "{sql}");
+    }
+    run(&ctx, "CREATE TABLE t0 (c0 BIGINT) AS VALUES (1)").await?;
+    run(&ctx, "CREATE TABLE t1 (c0 BIGINT) AS VALUES (0)").await?;
+    datafusion::assert_batches_eq!(
+        ["+----+", "| c0 |", "+----+", "| 0  |", "+----+"],
+        &run(
+            &ctx,
+            "SELECT c0 FROM t1 WHERE '1' IN (
+                SELECT CAST(t0.c0 AS VARCHAR) FROM t0 WHERE t0.c0 > t1.c0
+            )",
+        )
+        .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_membership_keeps_null_aware_keys_with_an_independent_cast()
+-> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k
+        FROM (VALUES (1, 1, 2), (2, 3, CAST(NULL AS INT))) o(k, a, b)
+        WHERE (o.a, o.b) NOT IN (
+            SELECT i.x, i.y FROM (VALUES (1, CAST(NULL AS INT), 2)) i(k, x, y)
+            WHERE i.k = o.k
+        )";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(join)
+            if join.join_type == JoinType::LeftAnti && join.null_aware
+                && join.on.len() == 3 && join.null_aware_value_keys == 2)))?,
+        "{}",
+        plan.display_indent(),
+    );
+    datafusion::assert_batches_eq!(
+        ["+---+", "| k |", "+---+", "| 2 |", "+---+"],
+        &run(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn case_over_correlated_set_replaces_each_exists_in_place() -> DFResult<()> {
+    let ctx = enabled()?;
+    let set =
+        "SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, 9), (NULL, 4), (NULL, 4)) l(k, v)
+               WHERE l.k IS NOT DISTINCT FROM o.k
+               EXCEPT ALL
+               SELECT r.v FROM (VALUES (1, 7), (2, 9), (NULL, 4), (NULL, 4)) r(k, v)
+               WHERE r.k IS NOT DISTINCT FROM o.k";
+    let sql = format!(
+        "SELECT o.id, (SELECT count(*) FROM ({set}) bag) AS n,
+             CASE WHEN o.active THEN -7
+                  WHEN EXISTS ({set}) THEN CASE WHEN NOT EXISTS ({set}) THEN -8 ELSE 1 END
+                  ELSE 0 END AS present
+         FROM (VALUES (10, 1, true), (20, 1, false), (30, 2, NULL),
+                      (40, 1, NULL), (50, NULL, NULL)) o(id, k, active)
+         ORDER BY o.id"
+    );
+    let plan = analyzed(&ctx, &sql).await?;
+    let mut marks = 0;
+    let mut cases = 0;
+    plan.apply(|node| {
+        if matches!(node, LogicalPlan::Join(join) if join.join_type == JoinType::LeftMark)
+        {
+            marks += 1;
+        }
+        if let LogicalPlan::Projection(projection) = node {
+            for (slot, expr) in projection.expr.iter().enumerate() {
+                expr.apply(|child| {
+                    if matches!(child, LogicalExpr::Case(_))
+                        && projection.schema.field(slot).name() == "present"
+                    {
+                        cases += 1;
+                    }
+                    assert!(!matches!(child, LogicalExpr::Exists(_)));
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(marks, 2, "{}", plan.display_indent());
+    assert_eq!(cases, 2, "{}", plan.display_indent());
+    datafusion::assert_batches_eq!(
+        [
+            "+----+---+---------+",
+            "| id | n | present |",
+            "+----+---+---------+",
+            "| 10 | 1 | -7      |",
+            "| 20 | 1 | 1       |",
+            "| 30 | 0 | 0       |",
+            "| 40 | 1 | 1       |",
+            "| 50 | 0 | 0       |",
+            "+----+---+---------+",
+        ],
+        &run(&ctx, &sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn case_keeps_native_demand_after_extracting_a_pure_exists() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = |key| {
+        format!(
+            "SELECT CASE WHEN EXISTS (
+               SELECT l.v FROM (VALUES (1, 7), (1, 7)) l(k, v) WHERE l.k = o.k
+               EXCEPT ALL
+               SELECT r.v FROM (VALUES (1, 7)) r(k, v) WHERE r.k = o.k
+             ) THEN 9 ELSE CAST(o.txt AS BIGINT) END AS result
+             FROM (VALUES ({key}, 'invalid integer')) o(k, txt)"
+        )
+    };
+    datafusion::assert_batches_eq!(
+        [
+            "+--------+",
+            "| result |",
+            "+--------+",
+            "| 9      |",
+            "+--------+"
+        ],
+        &run(&ctx, &sql(1)).await?
+    );
+    let error = run(&ctx, &sql(2)).await.unwrap_err();
+    assert!(error.to_string().contains("invalid integer"), "{error}");
+
+    for skip in [true, false] {
+        let sql = format!(
+            "SELECT CASE WHEN o.skip THEN true ELSE EXISTS (
+                SELECT 1 FROM (VALUES ('invalid integer')) i(txt)
+                WHERE CAST(i.txt AS BIGINT) = o.k
+             ) END AS kept FROM (VALUES ({skip}, 1)) o(skip, k)"
+        );
+        if skip {
+            datafusion::assert_batches_eq!(
+                ["+------+", "| kept |", "+------+", "| true |", "+------+"],
+                &run(&ctx, &sql).await?
+            );
+        } else {
+            let error = run(&ctx, &sql).await.unwrap_err();
+            assert!(error.to_string().contains("invalid integer"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_aggregate_exists_observes_the_rows_it_requests() -> DFResult<()> {
+    let ctx = enabled()?;
+    let dependent = "SELECT count(*) FROM (VALUES (1)) i(k) WHERE i.k = o.id";
+    let independent = "SELECT count(*) FROM (VALUES (1)) i(k)";
+    let with_having = format!("{dependent} HAVING count(*) > 0");
+    let grouped = "SELECT min(k) FROM (VALUES (1)) i(k)
+        WHERE i.k = o.id GROUP BY i.k";
+    for (query, expected_missing) in [
+        (dependent, 1),
+        (with_having.as_str(), 2),
+        (grouped, 2),
+        (independent, 1),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN o.id > 1 THEN 0 WHEN EXISTS ({query})
+               THEN 1 ELSE 2 END
+             FROM (VALUES (0), (1), (2)) o(id) ORDER BY o.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let schema = frame.schema().clone();
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema().as_ref(), &schema);
+        let batches = frame.collect().await?;
+        let actual = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows())
+                    .map(|row| ScalarValue::try_from_array(batch.column(0), row))
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        assert_eq!(
+            actual,
+            [expected_missing, 1, 0].map(|value| ScalarValue::Int64(Some(value)))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreachable_case_arms_keep_existing_results() -> DFResult<()> {
+    let ctx = enabled()?;
+    for expression in [
+        "CASE WHEN true THEN 1
+              WHEN EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k / 0 = 1)
+              THEN 2 ELSE 3 END",
+        "CASE WHEN true THEN 1
+              WHEN EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k / 0 = o.k)
+              THEN 2 ELSE 3 END",
+        "CASE WHEN 1 = 1 THEN 1
+              WHEN EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k / 0 = o.k)
+              THEN 2 ELSE 3 END",
+        "CASE WHEN NOT false THEN 1
+              WHEN EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k / 0 = o.k)
+              THEN 2 ELSE 3 END",
+        "CASE WHEN false THEN EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k / 0 = o.k)
+              ELSE true END::BIGINT",
+    ] {
+        let sql = format!(
+            "SELECT o.k, {expression} AS result FROM (VALUES (1), (2)) o(k) ORDER BY o.k"
+        );
+        let batches = run(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+--------+",
+                "| k | result |",
+                "+---+--------+",
+                "| 1 | 1      |",
+                "| 2 | 1      |",
+                "+---+--------+"
+            ],
+            &batches
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_exists_accepts_duplicate_matches_in_a_bounded_snapshot()
+-> DFResult<()> {
+    let ctx = enabled()?;
+    run(&ctx, "CREATE TABLE inner_snapshot AS VALUES (2), (2)").await?;
+    let sql = "SELECT o.k, CASE WHEN o.k = 1 THEN 1 WHEN EXISTS (
+        SELECT 1 FROM inner_snapshot i WHERE i.column1 = o.k
+    ) THEN 2 ELSE 3 END AS result FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k";
+    datafusion::assert_batches_eq!(
+        [
+            "+---+--------+",
+            "| k | result |",
+            "+---+--------+",
+            "| 1 | 1      |",
+            "| 2 | 2      |",
+            "| 3 | 3      |",
+            "+---+--------+"
+        ],
+        &run(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_marks_keep_unknown_and_empty_bindings() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, o.a,
+        (o.a, CAST(NULL AS BIGINT)) IN (SELECT i.a, i.b
+          FROM (VALUES (1, 1, 5), (2, 7, 5), (4, 4, NULL)) i(k,a,b) WHERE i.k = o.k) AS m,
+        o.a = ANY (SELECT i.b FROM (VALUES (1, NULL), (1, 1), (2, NULL), (4, 4), (NULL, NULL)) i(k,b)
+          WHERE i.k IS NOT DISTINCT FROM o.k) AS any_match,
+        o.a <> ALL (SELECT i.b FROM (VALUES (1, NULL), (1, 1), (2, NULL), (4, 4), (NULL, NULL)) i(k,b)
+          WHERE i.k IS NOT DISTINCT FROM o.k) AS all_differ
+        FROM (VALUES (1, 1), (1, 1), (2, 2), (3, 3), (NULL, 3), (4, 4)) o(k,a)";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(
+            node,
+            LogicalPlan::Join(join) if join.join_type == JoinType::LeftMark
+        )))?,
+        "{}",
+        plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+-------+-----------+------------+",
+            "| k | a | m     | any_match | all_differ |",
+            "+---+---+-------+-----------+------------+",
+            "|   | 3 | false |           |            |",
+            "| 1 | 1 |       | true      | false      |",
+            "| 1 | 1 |       | true      | false      |",
+            "| 2 | 2 | false |           |            |",
+            "| 3 | 3 | false | false     | true       |",
+            "| 4 | 4 |       | true      | false      |",
+            "+---+---+-------+-----------+------------+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_lateral_values_keep_constructor_and_outer_multiplicity() -> DFResult<()>
+{
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, r.v
+        FROM (VALUES (1), (1), (2), (NULL)) o(k)
+        CROSS JOIN LATERAL (VALUES (o.k), (o.k + 1)) r(v)";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "|   |   |",
+            "|   |   |",
+            "| 1 | 1 |",
+            "| 1 | 1 |",
+            "| 1 | 2 |",
+            "| 1 | 2 |",
+            "| 2 | 2 |",
+            "| 2 | 3 |",
+            "+---+---+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_single_preserves_missing_and_null_payloads() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, (SELECT o.v WHERE o.k IS NOT NULL) AS single_value
+        FROM (VALUES (1, CAST(NULL AS BIGINT)), (1, NULL), (2, 7), (NULL, 9)) o(k,v)";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(
+            node, LogicalPlan::Join(join) if join.join_type == JoinType::Left
+        )))?,
+        "{}",
+        plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+--------------+",
+            "| k | single_value |",
+            "+---+--------------+",
+            "|   |              |",
+            "| 1 |              |",
+            "| 1 |              |",
+            "| 2 | 7            |",
+            "+---+--------------+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_stays_in_its_expression() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT CASE
+        WHEN o.k = 1 THEN 42
+        ELSE CASE WHEN o.k = 2 THEN (SELECT o.k) ELSE 0 END
+        END AS v FROM (VALUES (1), (1), (2), (NULL)) o(k)";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(!plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?);
+    assert!(
+        plan.expressions()
+            .iter()
+            .any(LogicalExpr::contains_scalar_subquery)
+    );
+    let independent = sql.replace("(SELECT o.k)", "(SELECT 2)");
+    let rows = run(&ctx, &independent).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+", "| v  |", "+----+", "| 0  |", "| 2  |", "| 42 |", "| 42 |",
+            "+----+"
+        ],
+        &rows
+    );
+
+    let sql = "SELECT COALESCE(42, (SELECT v FROM (VALUES (1), (2)) s(v))) AS v";
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        ["+----+", "| v  |", "+----+", "| 42 |", "+----+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_exists_payload_keeps_surviving_lexical_captures() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k FROM (VALUES (1), (1), (2), (NULL)) o(k)
+        WHERE EXISTS (
+            SELECT (SELECT v FROM (VALUES (1), (2)) s(v))
+            FROM (VALUES (1), (2)) p(k)
+            WHERE p.k = o.k AND EXISTS (
+                SELECT 1 FROM (VALUES (1), (NULL)) q(k)
+                WHERE q.k = p.k AND q.k = o.k
+            )
+        )";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn left_lateral_pads_each_unmatched_outer_occurrence() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, r.v FROM (VALUES (1), (1), (2), (NULL)) o(k)
+        LEFT JOIN LATERAL (
+            SELECT i.v FROM (VALUES (1, 10), (1, 20)) i(k,v)
+            WHERE i.k = o.k
+        ) r ON TRUE";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+----+",
+            "| k | v  |",
+            "+---+----+",
+            "|   |    |",
+            "| 1 | 10 |",
+            "| 1 | 10 |",
+            "| 1 | 20 |",
+            "| 1 | 20 |",
+            "| 2 |    |",
+            "+---+----+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_case_base_and_coalesce_prefix_remain_single_evaluations() -> DFResult<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = enabled()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let udf_calls = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |_| {
+            let ticket = udf_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(
+                ticket as i64,
+            ))))
+        }),
+    ));
+    for (index, expr) in [
+        "CASE ticket() WHEN 0 THEN 0 WHEN 1 THEN 42 ELSE (SELECT 99) END",
+        "COALESCE(ticket() + 40, (SELECT 99))",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sql = format!("SELECT {expr} AS v");
+        let plan = analyzed(&ctx, &sql).await?;
+        assert!(
+            plan.expressions()
+                .iter()
+                .any(LogicalExpr::contains_scalar_subquery)
+        );
+        let rows = run(&ctx, &sql).await?;
+        datafusion::assert_batches_eq!(
+            ["+----+", "| v  |", "+----+", "| 42 |", "+----+"],
+            &rows
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), index + 1, "{expr}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inactive_independent_scalar_skips_the_build() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT CASE WHEN active THEN
+        (SELECT v FROM (VALUES (1), (2)) s(v)) ELSE 7 END AS v
+        FROM (VALUES (FALSE), (NULL)) f(active)";
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        ["+---+", "| v |", "+---+", "| 7 |", "| 7 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+fn ticket(ctx: &SessionContext) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counter = Arc::new(AtomicUsize::new(0));
+    let udf_calls = Arc::clone(&counter);
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |_| {
+            let n = udf_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(n as i64))))
+        }),
+    ));
+    counter
+}
+
+#[tokio::test]
+async fn independent_volatile_occurrences_survive_optimizer_and_cache_by_slot()
+-> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let queries = [
+        (
+            "SELECT (SELECT ticket()) = (SELECT ticket()) AS same",
+            vec!["false"],
+            2,
+        ),
+        (
+            "SELECT (SELECT ticket()) AS a, (SELECT ticket()) AS b FROM (VALUES (1), (2), (3), (4)) v(n)",
+            vec!["1 2", "1 2", "1 2", "1 2"],
+            2,
+        ),
+        (
+            "SELECT (SELECT ticket()) AS a, CASE WHEN n < 0 THEN (SELECT ticket()) ELSE 7 END AS b FROM (VALUES (1), (2), (3), (4)) v(n)",
+            vec!["1 7", "1 7", "1 7", "1 7"],
+            1,
+        ),
+    ];
+    for (sql, expected, count) in queries {
+        calls.store(0, Ordering::Relaxed);
+        let state = ctx.state();
+        let raw = state.create_logical_plan(sql).await?;
+        if sql.contains("AS same") {
+            let inspect = |stage: &str, plan: &LogicalPlan| {
+                let mut scalars = Vec::new();
+                for expr in plan.expressions() {
+                    expr.apply(|expr| {
+                        if matches!(expr, LogicalExpr::ScalarSubquery(_)) {
+                            scalars.push(expr.clone());
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .unwrap();
+                }
+                assert_eq!(scalars.len(), 2, "{stage}");
+                assert_ne!(scalars[0], scalars[1], "{stage}");
+            };
+            inspect("raw", &raw);
+            let analyzed = state.analyzer().execute_and_check(
+                raw.clone(),
+                state.config_options(),
+                |plan, rule| inspect(rule.name(), plan),
+            )?;
+            let _ = state
+                .optimizer()
+                .optimize(analyzed, &state, |plan, rule| inspect(rule.name(), plan))?;
+        }
+        let actual = run(&ctx, sql).await?;
+        let formatted = actual
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|col| {
+                            ScalarValue::try_from_array(col, row).unwrap().to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut formatted = formatted;
+        // Parallel independent demands have no specified left-to-right order.
+        if expected[0] == "1 2" && formatted.first().is_some_and(|row| row == "2 1") {
+            for row in &mut formatted {
+                assert_eq!(row, "2 1");
+                *row = "1 2".into();
+            }
+        }
+        assert_eq!(formatted, expected, "{sql}\n{}", raw.display_indent());
+        assert_eq!(calls.load(Ordering::Relaxed), count, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_aggregate_and_window_slots_have_separate_values() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let input = "FROM (VALUES (1)) AS input(k)";
+    for (sql, aggregate, expected) in [
+        (
+            format!(
+                "SELECT MAX((SELECT ticket())) AS a, MAX((SELECT ticket())) AS b {input}"
+            ),
+            true,
+            2,
+        ),
+        (
+            format!(
+                "SELECT MAX((SELECT ticket())) OVER () AS a, MAX((SELECT ticket())) OVER () AS b {input}"
+            ),
+            false,
+            2,
+        ),
+        (
+            format!("SELECT MAX((SELECT ticket())) AS a {input} ORDER BY a"),
+            true,
+            1,
+        ),
+        (
+            format!("SELECT MAX((SELECT ticket())) OVER () AS a {input} ORDER BY a"),
+            false,
+            1,
+        ),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let raw = ctx.state().create_logical_plan(&sql).await?;
+        assert!(
+            raw.exists(|plan| Ok(match plan {
+                LogicalPlan::Aggregate(agg) if aggregate =>
+                    agg.aggr_expr.len() == expected,
+                LogicalPlan::Window(window) if !aggregate =>
+                    window.window_expr.len() == expected,
+                _ => false,
+            }))?,
+            "{}",
+            raw.display_indent()
+        );
+        let rows = run(&ctx, &sql).await?;
+        let mut values: Vec<_> = rows[0]
+            .columns()
+            .iter()
+            .map(|col| col.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, (1..=expected as i64).collect::<Vec<_>>(), "{sql}");
+        assert_eq!(calls.load(Ordering::Relaxed), expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_correlated_scalars_check_only_active_bindings() -> DFResult<()> {
+    let ctx = enabled()?;
+    let right = "(SELECT CAST(i.v AS BIGINT) FROM (VALUES (1, '5'), (2, 'bad')) i(k,v) WHERE i.k = o.k)";
+    let sql = format!("SELECT o.k, CASE WHEN o.active THEN {right} ELSE 7 END AS v
+        FROM (VALUES (1, TRUE), (2, FALSE), (2, NULL), (3, TRUE), (1, TRUE)) o(k, active)");
+    let frame = ctx.sql(&sql).await?;
+    let plan = frame.clone().create_physical_plan().await?;
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(
+        plan.contains("ScalarDemandExec") && plan.contains("ScalarCaptureExec"),
+        "{plan}"
+    );
+    let rows = frame.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "| 1 | 5 |",
+            "| 1 | 5 |",
+            "| 2 | 7 |",
+            "| 2 | 7 |",
+            "| 3 |   |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    let fail = sql.replace("(2, FALSE)", "(2, TRUE)");
+    assert!(
+        run(&ctx, &fail)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bad")
+    );
+
+    let right =
+        "(SELECT i.v FROM (VALUES (1, 5), (2, 9), (2, 9)) i(k,v) WHERE i.k = o.k)";
+    let sql = format!(
+        "SELECT CASE WHEN o.active THEN {right} ELSE 7 END
+        FROM (VALUES (2, TRUE)) o(k,active)"
+    );
+    assert!(
+        run(&ctx, &sql)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("more than one row")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sort_keeps_a_capture_omitted_from_select() -> DFResult<()> {
+    let ctx = enabled()?;
+    let batches = run(
+        &ctx,
+        "SELECT o.id FROM (VALUES (1, 7, TRUE), (2, 8, FALSE), (3, 9, TRUE)) o(id, k, active)
+         ORDER BY CASE WHEN o.active THEN
+             (SELECT i.v FROM (VALUES (7, 5), (8, 1), (8, 2), (9, 3)) i(k, v)
+              WHERE i.k = o.k) ELSE 10 END",
+    )
+    .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+", "| id |", "+----+", "| 3  |", "| 1  |", "| 2  |", "+----+"
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_correlated_scalar_runs_per_selected_outer_occurrence() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT CASE WHEN active THEN (SELECT ticket() + o.k) ELSE 7 END AS v
+        FROM (VALUES (0, TRUE), (0, TRUE), (0, FALSE), (0, NULL)) o(k,active)";
+    let rows = run(&ctx, sql).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+", "| v |", "+---+", "| 1 |", "| 2 |", "| 7 |", "| 7 |", "+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn demand_stays_with_aggregate_window_and_order_inputs() -> DFResult<()> {
+    let ctx = enabled()?;
+    let right = "(SELECT v FROM (VALUES (1), (2)) AS i(v))";
+    let source = "FROM (VALUES (1,FALSE),(2,NULL)) o(id,active)";
+    for (sql, expected) in [
+        (
+            format!("SELECT SUM(CASE WHEN active THEN {right} ELSE 7 END) AS v {source}"),
+            vec![Some(14)],
+        ),
+        (
+            format!("SELECT SUM({right}) FILTER (WHERE active) AS v {source}"),
+            vec![None],
+        ),
+        (
+            format!(
+                "SELECT SUM(CASE WHEN active THEN {right} ELSE 7 END) OVER () AS v {source}"
+            ),
+            vec![Some(14), Some(14)],
+        ),
+        (
+            format!(
+                "SELECT id {source} ORDER BY CASE WHEN active THEN {right} ELSE id END"
+            ),
+            vec![Some(1), Some(2)],
+        ),
+    ] {
+        let rows = run(&ctx, &sql).await?;
+        let mut output = Vec::new();
+        for batch in &rows {
+            output.extend(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter(),
+            );
+        }
+        assert_eq!(output, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_lateral_values_keep_active_constructor_occurrences() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT o.k, r.v
+        FROM (SELECT k FROM (VALUES (0, TRUE), (0, TRUE), (5, FALSE), (6, NULL)) outer_rows(k, active)
+              WHERE active) o
+        CROSS JOIN LATERAL (VALUES (o.k + ticket()), (o.k + ticket())) r(v)";
+    let analyzed_plan = analyzed(&ctx, sql).await?;
+    assert!(
+        analyzed_plan
+            .exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        analyzed_plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "| 0 | 1 |",
+            "| 0 | 2 |",
+            "| 0 | 3 |",
+            "| 0 | 4 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_demand_reuses_one_result_across_partitions_and_resets()
+-> DFResult<()> {
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::{
+        ExecutionPlanProperties, collect, execution_plan::reset_plan_states,
+    };
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let counter = ticket(&ctx);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "active",
+        DataType::Boolean,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(BooleanArray::from(vec![true, true]))],
+    )?;
+    ctx.register_table(
+        "active_rows",
+        Arc::new(MemTable::try_new(
+            schema,
+            vec![vec![batch.clone()], vec![batch]],
+        )?),
+    )?;
+    let frame = ctx.sql("SELECT CASE WHEN active THEN (SELECT ticket()) ELSE -1 END AS value FROM active_rows").await?;
+    let task = Arc::new(frame.task_ctx());
+    let first = frame.create_physical_plan().await?;
+    assert!(first.output_partitioning().partition_count() > 1);
+    let mut plan = first;
+    for run in 1..=2 {
+        let batches = collect(Arc::clone(&plan), Arc::clone(&task)).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert!(batches.iter().all(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .all(|v| v == Some(run))
+        }));
+        assert_eq!(counter.load(Ordering::Relaxed), run as usize);
+        plan = reset_plan_states(plan)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn equivalent_total_scalar_still_has_one_physical_result_slot() -> DFResult<()> {
+    let ctx = enabled()?;
+    let frame = ctx
+        .sql(
+            "SELECT (SELECT MAX(k) FROM (VALUES (1),(2)) i(k)) AS a,
+        (SELECT MAX(k) FROM (VALUES (1),(2)) i(k)) AS b",
+        )
+        .await?;
+    let plan = frame.clone().create_physical_plan().await?;
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(plan.contains("ScalarSubqueryExec: subqueries=1"), "{plan}");
+    let rows = frame.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| a | b |",
+            "+---+---+",
+            "| 2 | 2 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coalesce_aliases_share_the_same_demand_contract() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    for (index, name) in ["coalesce", "nvl", "ifnull"].into_iter().enumerate() {
+        let rows = run(
+            &ctx,
+            &format!(
+                "SELECT {name}(ticket(), (SELECT v FROM (VALUES (1), (2)) i(v))) AS v"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            ScalarValue::try_from_array(rows[0].column(0), 0)?,
+            ScalarValue::Int64(Some(index as i64 + 1))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), index + 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_scalar_demand_counts_each_active_row() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let query = "SELECT o.k FROM (VALUES (1, TRUE), (1, TRUE), (2, FALSE), (3, NULL)) o(k, active)
+                 WHERE CASE WHEN o.active THEN (SELECT ticket() WHERE o.k > 0)
+                            ELSE 0 END > 0";
+    let plan = ctx.state().create_logical_plan(query).await?;
+    let optimized = ctx.state().optimize(&plan)?;
+    for sql in [
+        query.to_owned(),
+        plan_to_sql(&plan)?.to_string(),
+        plan_to_sql(&optimized)?.to_string(),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+        datafusion::assert_batches_eq!(
+            ["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
+            &batches
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_scalar_cannot_share_a_volatile_constructor() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT r.v, r.k FROM (VALUES (1), (1)) o(k)
+               CROSS JOIN LATERAL (VALUES (ticket(), o.k)) r(v, k)";
+    let frame = ctx.sql(sql).await?;
+    let plan = ctx.state().optimize(frame.logical_plan())?;
+    frame.collect().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let error = plan_to_sql(&plan).unwrap_err();
+    datafusion_common::assert_contains!(
+        error.to_string(),
+        "per-row scalar without a captured column"
+    );
+
+    calls.store(0, Ordering::Relaxed);
+    ctx.sql("SELECT (SELECT ticket()), o.k FROM (VALUES (1), (1)) o(k)")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_expansion_reads_each_argument_once() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    for active in [true, false] {
+        let query = format!(
+            "SELECT s.v FROM (SELECT n FROM (VALUES (2), (2)) t(n) WHERE {active}) o
+             CROSS JOIN LATERAL generate_series(ticket(), o.n) s(v) ORDER BY s.v"
+        );
+        let plan = ctx.state().create_logical_plan(&query).await?;
+        let optimized = ctx.state().optimize(&plan)?;
+        for sql in [
+            query,
+            plan_to_sql(&plan)?.to_string(),
+            plan_to_sql(&optimized)?.to_string(),
+        ] {
+            calls.store(0, Ordering::Relaxed);
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            if active {
+                assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+                datafusion::assert_batches_eq!(
+                    [
+                        "+---+", "| v |", "+---+", "| 1 |", "| 2 |", "| 2 |", "+---+"
+                    ],
+                    &batches
+                );
+            } else {
+                assert_eq!(calls.load(Ordering::Relaxed), 0, "{sql}");
+                assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
+    use datafusion::logical_expr::{LogicalPlanBuilder, lit, when};
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let state = ctx.state();
+    let requests = state
+        .create_logical_plan("SELECT o.k FROM (VALUES (1), (2)) o(k)")
+        .await?;
+    let lookup = state.create_logical_plan("SELECT ticket() AS k").await?;
+    let lookup = LogicalPlanBuilder::from(lookup).alias("i")?.build()?;
+    for (left, right, kind) in [
+        (requests.clone(), lookup.clone(), JoinType::LeftMark),
+        (lookup, requests, JoinType::RightMark),
+    ] {
+        let marked = LogicalPlanBuilder::from(left)
+            .join_on(right, kind, [col("o.k").eq(col("i.k"))])?
+            .build()?;
+        for predicate in [
+            when(col("o.k").eq(lit(0_i64)), col("i.mark")).otherwise(lit(true))?,
+            col("i.mark").or(col("i.mark").is_false()),
+            col("o.k").gt(lit(0_i64)).or(col("i.mark")),
+        ] {
+            let plan = LogicalPlanBuilder::from(marked.clone())
+                .filter(predicate)?
+                .project([col("o.k")])?
+                .build()?;
+            let sql = plan_to_sql(&plan)?.to_string();
+            let reconstructed = state.create_logical_plan(&sql).await?;
+            assert_eq!(
+                reconstructed.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{sql}"
+            );
+            for source in [plan, reconstructed] {
+                calls.store(0, Ordering::Relaxed);
+                let batches = ctx.execute_logical_plan(source).await?.collect().await?;
+                assert_eq!(calls.load(Ordering::Relaxed), 1, "{sql}");
+                datafusion::assert_batches_sorted_eq!(
+                    ["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+                    &batches
+                );
+            }
+        }
+    }
+    Ok(())
+}

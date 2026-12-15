@@ -10,7 +10,7 @@ use itertools::Itertools as _;
 use std::sync::{Arc, LazyLock};
 
 use crate::analyzer::AnalyzerRule;
-use crate::utils::{NamePreserver, merge_into_schema};
+use crate::utils::{NamePreserver, expression_input_schema, map_expressions_with_scope};
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
@@ -47,7 +47,6 @@ use datafusion_expr::type_coercion::other::{
 use datafusion_expr::type_coercion::{
     is_datetime, is_interval, is_signed_numeric, is_timestamp,
 };
-use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
     LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
@@ -155,29 +154,14 @@ fn analyze_internal(
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
 ) -> Result<Transformed<LogicalPlan>> {
-    // get schema representing all available input fields. This is used for data type
-    // resolution only, so order does not matter here
-    let mut schema = merge_schema(&plan.inputs());
-
-    if let LogicalPlan::TableScan(ts) = &plan {
-        let source_schema = DFSchema::try_from_qualified_schema(
-            ts.table_name.clone(),
-            &ts.source.schema(),
-        )?;
-        schema.merge(&source_schema);
-    }
-
-    // MERGE expressions (ON / WHEN clauses) reference the target table, which
-    // is not one of `plan.inputs()`. Use the operation's visible qualifier
-    // when adding its target schema.
-    if let Some(merge_schema) = merge_into_schema(&plan)? {
-        schema = merge_schema;
-    }
-
-    // merge the outer schema for correlated subqueries
-    // like case:
-    // select t2.c2 from t1 where t1.c1 in (select t2.c1 from t2 where t2.c2=t1.c3)
-    schema.merge(external_schema);
+    let with_outer = |schema: &DFSchemaRef| {
+        let mut schema = Arc::clone(schema);
+        if !external_schema.fields().is_empty() {
+            Arc::make_mut(&mut schema).merge(external_schema);
+        }
+        schema
+    };
+    let schema = with_outer(&expression_input_schema(&plan)?);
 
     // Coerce filter predicates to boolean (handles `WHERE NULL`)
     let plan = if let LogicalPlan::Filter(mut filter) = plan {
@@ -187,18 +171,17 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
-
     let name_preserver = NamePreserver::new(&plan);
-    let mut coerce_expr = |expr: Expr| {
+    let coerce_expr = |expr: Expr, scope: &DFSchema| {
+        let expr_rewrite =
+            TypeCoercionRewriter::new(scope).with_session_time_zone(session_time_zone);
         let original_name = name_preserver.save(&expr);
 
         // A lambda variable carries the field recorded when the plan was built, which
         // need not be the one its function derives from the arguments. Resolve them
         // before coercing, so lambda bodies are coerced against the types they receive.
         let expr = if expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))? {
-            expr.resolve_lambda_variables(&schema)?.data
+            expr.resolve_lambda_variables(scope)?.data
         } else {
             expr
         };
@@ -208,18 +191,21 @@ fn analyze_internal(
             .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
     };
 
-    // apply coercion rewrite all expressions in the plan individually
-    plan.map_expressions(|expr| {
+    map_expressions_with_scope(plan, &schema, with_outer, |expr, scope| {
         // Preserve the names of grouping set members, not of the grouping set itself.
         // An aliased grouping set is no longer recognized as a grouping set.
         if let Expr::GroupingSet(_) = &expr {
-            expr.map_children(&mut coerce_expr)
+            expr.map_children(|child| coerce_expr(child, scope))
         } else {
-            coerce_expr(expr)
+            coerce_expr(expr, scope)
         }
     })?
     // some plans need extra coercion after their expressions are coerced
-    .map_data(|plan| expr_rewrite.coerce_plan(plan))?
+    .map_data(|plan| {
+        TypeCoercionRewriter::new(&schema)
+            .with_session_time_zone(session_time_zone)
+            .coerce_plan(plan)
+    })?
     // recompute the schema after the expressions have been rewritten as the types may have changed
     .map_data(|plan| plan.recompute_schema())
 }
@@ -398,7 +384,9 @@ impl<'a> TypeCoercionRewriter<'a> {
             op: join.match_condition.op,
             right,
         });
-        Ok(LogicalPlan::AsOfJoin(join))
+        // A cast would invalidate the direct-column proof for the bounds.
+        let bounds = std::mem::take(&mut join.bounds);
+        Ok(LogicalPlan::AsOfJoin(join.with_bounds(bounds)?))
     }
 
     /// Coerce the union’s inputs to a common schema compatible with all inputs.

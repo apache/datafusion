@@ -75,6 +75,10 @@ explain delete from t1 where e = 1;
 statement ok
 create table t2(a int, b varchar, c double, d int);
 
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain delete from t1 where a = (select max(a) from t2 where t1.b = t2.b);
 ----
@@ -88,6 +92,9 @@ logical_plan
 07)------------TableScan: t2
 08)----TableScan: t1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression ScalarSubquery(<subquery>)
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query TT
 explain delete from t1 where a in (select a from t2);

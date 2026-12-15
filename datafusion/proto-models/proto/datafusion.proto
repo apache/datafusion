@@ -52,7 +52,56 @@ message LogicalPlanNode {
     AsOfJoinNode as_of_join = 35;
     MaterializedCteNode materialized_cte = 36;
     MaterializedCteScanNode materialized_cte_scan = 37;
+    ScalarOccurrenceNode scalar_occurrence = 38;
+    SetOperationNode set_operation = 39;
+    TableFunctionExpansionNode table_function_expansion = 40;
+    // Older readers must reject this plan instead of matching ineligible rows.
+    AsOfJoinWithBoundNode as_of_join_with_bound = 41;
+    AsOfJoinWithBoundsNode as_of_join_with_bounds = 42;
+    // A reader that drops the call can mistake its qualifier for a table.
+    TableFunctionScanNode table_function_scan = 43;
   }
+}
+
+message SetOperationNode {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    INTERSECT_ALL = 1;
+    INTERSECT_ALL_WITH_REQUIRED_FIELDS = 2;
+    EXCEPT_ALL = 3;
+  }
+
+  LogicalPlanNode left = 1;
+  LogicalPlanNode right = 2;
+  Kind kind = 3;
+}
+
+message TableFunctionExpansionOptions {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    GENERATE_SERIES = 1;
+    RANGE = 2;
+    UNNEST = 3;
+  }
+
+  Kind kind = 1;
+  optional bool ordinality = 2;
+  optional bool preserve_empty = 3;
+}
+
+message TableFunctionScanNode {
+  // The provider is already resolved. Decoding must not call the function.
+  LogicalPlanNode scan = 1;
+  string name = 2;
+  LogicalExprNodeCollection arguments = 3;
+}
+
+message TableFunctionExpansionNode {
+  LogicalPlanNode input = 1;
+  datafusion_common.DfSchema schema = 2;
+  TableFunctionExpansionOptions options = 3;
+  repeated LogicalExprNode arguments = 4;
+  LogicalExprNode filter = 5;
 }
 
 message LogicalExtensionNode {
@@ -302,6 +351,24 @@ message AsOfJoinNode {
   datafusion_common.JoinConstraint join_constraint = 8;
 }
 
+message AsOfJoinWithBoundNode {
+  AsOfJoinNode join = 1;
+  LogicalExprNode left_bound_expr = 2;
+  LogicalExprNode right_bound_expr = 3;
+  AsOfMatchOperator bound_operator = 4;
+}
+
+message AsOfJoinWithBoundsNode {
+  AsOfJoinNode join = 1;
+  repeated AsOfBoundNode bounds = 2;
+}
+
+message AsOfBoundNode {
+  LogicalExprNode left = 1;
+  LogicalExprNode right = 2;
+  AsOfMatchOperator op = 3;
+}
+
 message DistinctNode {
   LogicalPlanNode input = 1;
 }
@@ -484,6 +551,12 @@ message SubqueryAliasNode {
   TableReference alias = 3;
 }
 
+message ScalarOccurrenceNode {
+  SubqueryAliasNode alias = 1;
+  // Decimal identity local to one encoded plan or expression.
+  string id = 2;
+}
+
 // logical expressions
 message LogicalExprNode {
   oneof ExprType {
@@ -550,7 +623,14 @@ message LogicalExprNode {
     HigherOrderUDFExprNode higher_order_udf_expr = 37;
     Lambda lambda = 38;
     LambdaVariable lambda_variable = 39;
+    NormalizeSetKeyExprNode normalize_set_key = 40;
+    // An explicit registry lookup for a name that older plans used for an internal expression.
+    ScalarUDFExprNode registered_scalar_udf_expr = 41;
   }
+}
+
+message NormalizeSetKeyExprNode {
+  LogicalExprNode expr = 1;
 }
 
 message SubqueryNode {
@@ -925,7 +1005,27 @@ message PhysicalPlanNode {
     DataSinkExecNode data_sink = 43;
     MaterializedCteExecNode materialized_cte = 44;
     MaterializedCteScanExecNode materialized_cte_scan = 45;
+    ScalarDemandExecNode scalar_demand = 46;
+    TableFunctionExpansionExecNode table_function_expansion = 47;
+    // A reader without the bound must reject the plan to avoid returning ineligible rows.
+    AsOfJoinWithBoundExecNode as_of_join_with_bound = 48;
+    AsOfJoinWithBoundsExecNode as_of_join_with_bounds = 49;
   }
+}
+
+message TableFunctionExpansionExecNode {
+  message Projection {
+    repeated uint64 indices = 1;
+    datafusion_common.Schema schema = 2;
+  }
+
+  PhysicalPlanNode input = 1;
+  datafusion_common.Schema schema = 2;
+  TableFunctionExpansionOptions options = 3;
+  repeated PhysicalExprNode arguments = 4;
+  PhysicalExprNode filter = 5;
+  Projection projection = 6;
+  optional uint64 fetch = 7;
 }
 
 message PartitionColumn {
@@ -1080,7 +1180,18 @@ message PhysicalExprNode {
     PhysicalRangeExprNode range_expr = 27;
     PhysicalSqlSimilarToPatternNode sql_similar_to_pattern = 28;
     PhysicalLiteralNode literal_with_metadata = 29;
+    PhysicalNormalizeSetKeyNode normalize_set_key = 31;
+    // An explicit registry lookup for a name that older plans used for an internal expression.
+    PhysicalScalarUdfNode registered_scalar_udf = 32;
   }
+}
+
+message PhysicalNormalizeSetKeyNode {
+  PhysicalExprNode expr = 1;
+  datafusion_common.ArrowType return_type = 2;
+  bool nullable = 3;
+  string return_field_name = 4;
+  map<string, string> return_field_metadata = 5;
 }
 
 message PhysicalLiteralNode {
@@ -1819,6 +1930,24 @@ message AsOfJoinExecNode {
   repeated uint32 projection = 7;
 }
 
+message AsOfJoinWithBoundExecNode {
+  AsOfJoinExecNode join = 1;
+  PhysicalExprNode left_bound_expr = 2;
+  PhysicalExprNode right_bound_expr = 3;
+  AsOfMatchOperator bound_operator = 4;
+}
+
+message AsOfJoinWithBoundsExecNode {
+  AsOfJoinExecNode join = 1;
+  repeated AsOfBoundExecNode bounds = 2;
+}
+
+message AsOfBoundExecNode {
+  PhysicalExprNode left = 1;
+  PhysicalExprNode right = 2;
+  AsOfMatchOperator op = 3;
+}
+
 message AsyncFuncExecNode {
   PhysicalPlanNode input = 1;
   repeated PhysicalExprNode async_exprs = 2;
@@ -1833,6 +1962,11 @@ message BufferExecNode {
 message ScalarSubqueryExecNode {
   PhysicalPlanNode input = 1;
   repeated PhysicalPlanNode subqueries = 2;
+}
+
+message ScalarDemandExecNode {
+  PhysicalPlanNode input = 1;
+  repeated PhysicalExprNode exprs = 2;
 }
 
 message MaterializedCteExecNode {

@@ -1,0 +1,1612 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use datafusion_common::arrow::datatypes::{DataType, TimeUnit};
+use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::tree_node::{Transformed, TransformedResult};
+use datafusion_common::{
+    ExprSchema, JoinSide, JoinType, NullEquality, ScalarValue, internal_datafusion_err,
+};
+use datafusion_expr::expr::BinaryExpr;
+use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::{
+    AsOfJoin, Distinct, ExprSchemable, Filter, Join, JoinConstraint,
+    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, lit,
+};
+
+use super::*;
+
+pub(super) mod aggregate;
+mod asof;
+mod consumers;
+mod equality;
+mod joins;
+pub(super) mod ordered;
+pub(super) mod sets;
+pub(super) mod sharing;
+
+pub(super) fn rewrite(
+    plan: LogicalPlan,
+    index: &BindingIndex,
+    time_zone: Option<&str>,
+) -> Result<LogicalPlan> {
+    let lateral_asof = index
+        .dependencies
+        .iter()
+        .any(|dep| matches!(dep.consumer, Consumer::AsOf));
+    if index.dependencies.is_empty() || !index.unresolved.is_empty() {
+        if lateral_asof {
+            return unsupported_lateral_asof();
+        }
+        if !index.volatile_ctes.is_empty() {
+            return sharing::unsupported_cte();
+        }
+        if index.shadowed_capture {
+            return unsupported_shadowed_capture();
+        }
+        return sharing::inline_correlated_ctes(plan);
+    }
+    let plan = Arc::new(plan);
+    let mut domain_scans = false;
+    let mut admissible = true;
+    let mut ordered_dependency = false;
+    let mut shared_dependency = false;
+    let mut join_applies = BTreeSet::new();
+    let mut cte_applies = BTreeSet::new();
+    for &owner in index.volatile_ctes.values() {
+        let mut scope = Some(owner);
+        while let Some(id) = scope {
+            let dependency = &index.dependencies[id];
+            if !dependency.is_correlated() || !cte_applies.insert(id) {
+                break;
+            }
+            // A value domain in an enclosing dependent scope could collapse
+            // two invocations of the producer into one.
+            scope = dependency.parent;
+        }
+    }
+    let occurrence_bindings = cte_applies
+        .iter()
+        .map(|&id| index.dependencies[id].owner)
+        .collect::<BTreeSet<_>>();
+    // Dependencies are indexed parent first. Each nested consumer sees
+    // the parent's binding slots, even when only a sibling reads them.
+    let mut binding_domains = Vec::with_capacity(index.dependencies.len());
+    for (id, dep) in index.dependencies.iter().enumerate() {
+        let has_domain =
+            dep.is_correlated() || dep.parent.is_some_and(|p| binding_domains[p]);
+        binding_domains.push(has_domain);
+        let aggregate = has_domain && has_aggregate(&dep.right.plan)?;
+        // A final DISTINCT cannot change whether a row exists. A set
+        // operation below it may still need a separate input per binding.
+        let set_input = match (&dep.consumer, dep.right.plan.as_ref()) {
+            (Consumer::Exists { .. }, LogicalPlan::Distinct(Distinct::All(input))) => {
+                input.as_ref()
+            }
+            (_, plan) => plan,
+        };
+        let set = has_domain && sets::has_set(set_input)?;
+        let join = matches!(dep.consumer, Consumer::AsOf)
+            || dep.owner.edge == EvaluationEdge::Pair
+            || has_domain && joins::has_join(&dep.right.plan)?;
+        let ordered = has_domain && ordered::has_ordered(&dep.right.plan)?;
+        let shared = sharing::has_shared_input(&dep.right.plan)?;
+        let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
+            && dep.usage.guarded_by_case();
+        // A finite scan makes a binding domain possible. Simple lateral
+        // filters can still use a direct join without building one.
+        domain_scans |= dep.nested_capture
+            || aggregate
+            || set
+            || join
+            || ordered
+            || shared
+            || guarded_exists
+            || has_domain
+                && matches!(dep.consumer, Consumer::Mark(_))
+                && computed_mark_values_overlap_correlation(
+                    &dep.right.plan,
+                    dep.demand.payload.clone(),
+                );
+        shared_dependency |= shared;
+        ordered_dependency |= ordered;
+        if join
+            && matches!(dep.consumer, Consumer::Apply(_))
+            && sharing::volatile_join_operand(&dep.right.plan)?
+        {
+            join_applies.insert(id);
+        }
+        admissible &= match &dep.consumer {
+            Consumer::Exists { negated } => {
+                !negated
+                    || dep.nested_capture
+                    || aggregate
+                    || set
+                    || join
+                    || ordered
+                    || shared
+            }
+            Consumer::Single { at_most_one } => {
+                *at_most_one
+                    && (dep.owner.edge == EvaluationEdge::Pair
+                        || has_domain && dep.usage.guards.is_empty())
+            }
+            Consumer::Mark(_) => {
+                dep.owner.edge == EvaluationEdge::Pair
+                    || has_domain && dep.usage.guards.is_empty()
+            }
+            Consumer::Apply(kind) => {
+                matches!(kind, JoinType::Inner | JoinType::Left)
+                    && (has_domain || shared || cte_applies.contains(&id))
+            }
+            Consumer::AsOf => true,
+        };
+    }
+    let aggregate_admission = BoundedAdmission {
+        scans: if domain_scans {
+            ScanMode::Single
+        } else {
+            ScanMode::None
+        },
+        defer_asof_inputs: lateral_asof,
+        retained_output: true,
+        fallible_operands: fully_demanded_lateral(&plan),
+        join_operand: false,
+        ordered_dependency,
+        shared_dependency,
+        recursive_step: false,
+        cte_demand: fully_demanded_lateral(&plan)
+            && cte_applies
+                .iter()
+                .all(|&id| matches!(index.dependencies[id].consumer, Consumer::Apply(_))),
+        volatile_cte_body: false,
+        speculative: false,
+        occurrence_payloads: index.float_captures.iter().all(
+            |(binding, lexical_owner)| {
+                binding.owner == *lexical_owner
+                    && occurrence_bindings.contains(lexical_owner)
+            },
+        ),
+    };
+    join_applies.extend(&cte_applies);
+    let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
+        Admission::Bounded
+    } else if let Some(join) = streaming_equality(&plan, index)? {
+        Admission::StreamingEquality(join)
+    } else {
+        Admission::Original
+    };
+
+    let result = match admission {
+        Admission::Bounded => {
+            let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
+            let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
+            if frontier.processed.len() != index.dependencies.len() {
+                return internal_err!(
+                    "top-down decorrelation left an unprocessed dependency"
+                );
+            }
+            result.plan
+        }
+        Admission::StreamingEquality(join) => Arc::new(
+            plan.as_ref()
+                .clone()
+                .transform_down(|node| match node {
+                    LogicalPlan::Filter(filter)
+                        if matches!(filter.predicate, Expr::Exists(_)) =>
+                    {
+                        Ok(Transformed::yes(LogicalPlan::Join(join.clone())))
+                    }
+                    _ => Ok(Transformed::no(node)),
+                })
+                .data()?,
+        ),
+        Admission::Original if lateral_asof => return unsupported_lateral_asof(),
+        Admission::Original if index.shadowed_capture => {
+            return unsupported_shadowed_capture();
+        }
+        Admission::Original if !cte_applies.is_empty() => {
+            return sharing::unsupported_cte();
+        }
+        Admission::Original if !join_applies.is_empty() => {
+            return datafusion_common::not_impl_err!(
+                "No occurrence-preserving plan for this observable join evaluation"
+            );
+        }
+        Admission::Original => {
+            return sharing::inline_correlated_ctes(Arc::unwrap_or_clone(plan));
+        }
+    };
+    if plan.schema().fields().len() != result.schema().fields().len() {
+        return internal_err!("top-down decorrelation changed the public schema width");
+    }
+    OutputMap::checked(
+        plan.schema(),
+        result.schema(),
+        (0..plan.schema().fields().len()).collect(),
+        BTreeMap::new(),
+    )?;
+    Ok(Arc::unwrap_or_clone(result))
+}
+
+fn unsupported_lateral_asof<T>() -> Result<T> {
+    datafusion_common::not_impl_err!(
+        "ASOF JOIN with a correlated LATERAL right operand requires a bounded, decorrelatable plan"
+    )
+}
+
+pub(super) fn unsupported_shadowed_capture<T>() -> Result<T> {
+    datafusion_common::not_impl_err!(
+        "No scope-preserving plan for a shadowed outer reference"
+    )
+}
+
+enum Admission {
+    Bounded,
+    StreamingEquality(Join),
+    Original,
+}
+
+fn exact_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+    )
+}
+
+// The eager bounded route can change which rows evaluate an expression.
+// Restrict it to repeatable operations that cannot fail on those rows.
+pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
+    total_with_consumers(expr, schema, Totality::Domain { outer }, &|_| Ok(false))
+}
+
+#[derive(Clone, Copy)]
+enum Totality {
+    Domain { outer: bool },
+    DirectAsOf,
+}
+
+fn total_with_consumers(
+    expr: &Expr,
+    schema: &DFSchema,
+    scope: Totality,
+    admit_consumer: &impl Fn(&Expr) -> Result<bool>,
+) -> Result<bool> {
+    let total = |expr| total_with_consumers(expr, schema, scope, admit_consumer);
+    Ok(match expr {
+        Expr::Column(_) | Expr::Literal(_, _) => true,
+        Expr::OuterReferenceColumn(field, _) => match scope {
+            Totality::Domain { outer } => outer && exact_type(field.data_type()),
+            Totality::DirectAsOf => {
+                AsOfJoin::supports_bound(field.data_type(), field.data_type())
+            }
+        },
+        Expr::Alias(alias) => total(&alias.expr)?,
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if *op == Operator::Plus
+                || matches!(scope, Totality::DirectAsOf)
+                    && matches!(op, Operator::Minus | Operator::Multiply) =>
+        {
+            // Ordinary SQL uses the wrapping Int64 kernels for these operators.
+            left.get_type(schema)? == DataType::Int64
+                && right.get_type(schema)? == DataType::Int64
+                && total(left)?
+                && total(right)?
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) && total(left)?
+                && total(right)?
+                && (exact_type(&left.get_type(schema)?)
+                    || left.get_type(schema)? == DataType::Decimal128(20, 0))
+                && left.get_type(schema)? == right.get_type(schema)?
+        }
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => total(expr)?,
+        Expr::Case(case) => {
+            let comparison_type = if let Some(base) = &case.expr {
+                let data_type = base.get_type(schema)?;
+                if !exact_type(&data_type) || !total(base)? {
+                    return Ok(false);
+                }
+                data_type
+            } else {
+                DataType::Boolean
+            };
+            for (when, then) in &case.when_then_expr {
+                if when.get_type(schema)? != comparison_type
+                    || !total(when)?
+                    || !total(then)?
+                {
+                    return Ok(false);
+                }
+            }
+            match &case.else_expr {
+                Some(otherwise) => total(otherwise)?,
+                None => true,
+            }
+        }
+        Expr::Cast(cast) => {
+            let source = cast.expr.get_type(schema)?;
+            let target = cast.field.data_type();
+            (total(&cast.expr)?
+                && (&source == target
+                    || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
+                    || source == DataType::Null
+                    || (matches!(scope, Totality::DirectAsOf)
+                        && source.is_integer() && target.is_integer()
+                        && (source.is_unsigned_integer() || target.is_signed_integer())
+                        && source.primitive_width() < target.primitive_width())
+                    // Arrow's integer formatter can represent every signed or
+                    // unsigned integer as UTF-8, and propagates NULL unchanged.
+                    || (source.is_integer() && target.is_string())
+                    || matches!((&source, target), (DataType::Utf8, DataType::Utf8View)
+                        | (DataType::Int32, DataType::Int64)
+                        | (DataType::UInt64 | DataType::Int64, DataType::Decimal128(20, 0)))
+                    // Every timezone-free i64 microsecond or nanosecond timestamp
+                    // fits in an i32 count of days.
+                    || matches!((&source, target), (
+                        DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None),
+                        DataType::Date32,
+                    ))))
+                || (target == &DataType::Int32
+                    && aggregate::safe_grouping_mask(&cast.expr))
+        }
+        Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery(_)
+        | Expr::SetComparison(_) => admit_consumer(expr)?,
+        _ => false,
+    })
+}
+
+pub(super) fn unalias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+// The native membership join can carry a computed comparison value and a
+// separate correlation key. When they need different values from the same
+// input slot, keep the computation and correlation in their original order.
+fn computed_mark_values_overlap_correlation(
+    mut plan: &LogicalPlan,
+    payload: std::ops::Range<usize>,
+) -> bool {
+    let mut slots = payload.map(|slot| (slot, false)).collect::<BTreeSet<_>>();
+    while !slots.is_empty() {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let schema = projection.input.schema();
+                slots = slots
+                    .into_iter()
+                    .filter_map(|(slot, computed)| {
+                        projection.expr.get(slot).map(|expr| {
+                            (expr, computed || !matches!(unalias(expr), Expr::Column(_)))
+                        })
+                    })
+                    .flat_map(|(expr, computed)| {
+                        expr.column_refs().into_iter().filter_map(move |column| {
+                            schema
+                                .maybe_index_of_column(column)
+                                .map(|slot| (slot, computed))
+                        })
+                    })
+                    .collect();
+                plan = &projection.input;
+            }
+            LogicalPlan::Filter(filter) => {
+                let schema = filter.input.schema();
+                if split_conjunction(&filter.predicate)
+                    .into_iter()
+                    .filter(|expr| expr.contains_outer())
+                    .flat_map(Expr::column_refs)
+                    .filter_map(|column| schema.maybe_index_of_column(column))
+                    .any(|slot| slots.contains(&(slot, true)))
+                {
+                    return true;
+                }
+                plan = &filter.input;
+            }
+            LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// A single scan can fail on its first read. Only an in-memory snapshot
+/// can also be read speculatively or again on each recursive iteration.
+#[derive(Clone, Copy, Default)]
+enum ScanMode {
+    #[default]
+    None,
+    Snapshot,
+    Single,
+}
+
+impl ScanMode {
+    fn snapshot_only(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Snapshot | Self::Single => Self::Snapshot,
+        }
+    }
+
+    fn admits(self, scan: &datafusion_expr::TableScan) -> bool {
+        scan.filters.is_empty()
+            && match self {
+                Self::None => false,
+                Self::Snapshot => scan.source.is_bounded_memory_scan(),
+                // Keep the streaming route for known live inputs. Providers
+                // report the actual boundedness when they plan the scan.
+                Self::Single => {
+                    !scan.source.is_unbounded_stream()
+                        && scan.source.cte_work_table_name().is_none()
+                }
+            }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoundedAdmission {
+    scans: ScanMode,
+    defer_asof_inputs: bool,
+    retained_output: bool,
+    fallible_operands: bool,
+    join_operand: bool,
+    ordered_dependency: bool,
+    shared_dependency: bool,
+    recursive_step: bool,
+    cte_demand: bool,
+    volatile_cte_body: bool,
+    occurrence_payloads: bool,
+    speculative: bool,
+}
+
+impl BoundedAdmission {
+    fn total(self) -> Self {
+        Self {
+            retained_output: false,
+            fallible_operands: false,
+            join_operand: false,
+            recursive_step: false,
+            cte_demand: false,
+            volatile_cte_body: false,
+            ..self
+        }
+    }
+
+    fn speculative(self) -> Self {
+        Self {
+            speculative: true,
+            scans: self.scans.snapshot_only(),
+            defer_asof_inputs: false,
+            ..self.total()
+        }
+    }
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn finite(
+    plan: &LogicalPlan,
+    dependencies: bool,
+    outside: bool,
+    aggregate_admission: BoundedAdmission,
+) -> Result<bool> {
+    match plan {
+        LogicalPlan::Values(values) => {
+            for expr in values.values.iter().flatten() {
+                if !total(expr, &values.schema, dependencies)? {
+                    return Ok(false);
+                }
+            }
+        }
+        LogicalPlan::EmptyRelation(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Union(_) => {}
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
+            if !aggregate_admission.speculative => {}
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
+            if !aggregate_admission.speculative =>
+        {
+            let volatile = sharing::observable_cte(cte)?;
+            if volatile
+                && !(aggregate_admission.cte_demand
+                    && sharing::volatile_body(cte.body())
+                    && sharing::demands_cte(cte.continuation(), cte.id()))
+            {
+                return Ok(false);
+            }
+            return Ok(finite(
+                cte.body(),
+                dependencies,
+                false,
+                BoundedAdmission {
+                    volatile_cte_body: volatile,
+                    ..aggregate_admission.total()
+                },
+            )? && finite(
+                cte.continuation(),
+                dependencies,
+                false,
+                aggregate_admission,
+            )?);
+        }
+        LogicalPlan::RecursiveQuery(query)
+            if !aggregate_admission.speculative
+                && sharing::working_table(query)?.is_some() =>
+        {
+            return Ok(finite(
+                &query.static_term,
+                dependencies,
+                false,
+                aggregate_admission.total(),
+            )? && finite(
+                &query.recursive_term,
+                dependencies,
+                false,
+                BoundedAdmission {
+                    defer_asof_inputs: false,
+                    scans: aggregate_admission.scans.snapshot_only(),
+                    recursive_step: aggregate_admission.fallible_operands,
+                    ..aggregate_admission.total()
+                },
+            )?);
+        }
+        LogicalPlan::TableScan(scan)
+            if !aggregate_admission.speculative
+                && scan.source.cte_work_table_name().is_some() => {}
+        LogicalPlan::Extension(extension)
+            if sets::operation(extension).is_some_and(sets::total_set_comparisons) => {}
+        LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
+        LogicalPlan::TableScan(scan) if aggregate_admission.scans.admits(scan) => {}
+        LogicalPlan::Projection(projection) => {
+            let schema = projection.input.schema();
+            let retained_output = outside && aggregate_admission.retained_output;
+            let mut input_retained_output = retained_output;
+            for expr in &projection.expr {
+                let independent = outside
+                    && (retained_output
+                        || aggregate_admission.ordered_dependency
+                        || aggregate_admission.shared_dependency)
+                    && independent_expression(expr)?;
+                input_retained_output &= independent;
+                let admit_consumer = |child: &Expr| {
+                    let Some((subquery, consumer)) = Consumer::from_expr(child)? else {
+                        return Ok(false);
+                    };
+                    let admitted = match consumer {
+                        Consumer::Exists { .. } => true,
+                        Consumer::Single { at_most_one } => {
+                            at_most_one && subquery.subquery.schema().fields().len() == 1
+                        }
+                        Consumer::Mark(mark) => finite_mark(&mark, subquery, schema)?,
+                        Consumer::Apply(_) | Consumer::AsOf => false,
+                    };
+                    let admission = if std::ptr::eq(unalias(expr), child) {
+                        aggregate_admission.total()
+                    } else {
+                        aggregate_admission.speculative()
+                    };
+                    Ok(dependencies
+                        && admitted
+                        && finite(&subquery.subquery, true, false, admission)?)
+                };
+                if !(independent
+                    || outside && retained_projection(expr, &admit_consumer)?
+                    || total_with_consumers(
+                        expr,
+                        schema,
+                        Totality::Domain {
+                            outer: dependencies,
+                        },
+                        &admit_consumer,
+                    )?
+                    || aggregate_admission.recursive_step
+                        && sharing::iteration_projection(
+                            expr,
+                            &projection.input,
+                            dependencies,
+                        )?
+                    || aggregate_admission.volatile_cte_body
+                        && (aggregate_admission.occurrence_payloads
+                            && matches!(unalias(expr), Expr::OuterReferenceColumn(field, _)
+                                if dependencies && field.data_type() == &DataType::Float64)
+                            || joins::volatile_scalar(
+                                unalias(expr),
+                                projection.input.schema(),
+                                dependencies,
+                            )?)
+                    || aggregate_admission.fallible_operands
+                        && aggregate_admission.join_operand
+                        && joins::volatile_scalar(
+                            unalias(expr),
+                            projection.input.schema(),
+                            dependencies,
+                        )?)
+                {
+                    return Ok(false);
+                }
+            }
+            // An output expression stays above its rewritten input. A projection
+            // that owns a subquery can materialize that input to build bindings,
+            // so expressions below it still need the ordinary admission proof.
+            return finite(
+                &projection.input,
+                dependencies,
+                outside,
+                BoundedAdmission {
+                    retained_output: input_retained_output,
+                    ..aggregate_admission
+                },
+            );
+        }
+        // An immutable custom accumulator can still fail, even on total inputs.
+        LogicalPlan::Aggregate(aggregate)
+            if !aggregate_admission.speculative
+                && aggregate::finite(
+                    aggregate,
+                    dependencies,
+                    aggregate_admission.fallible_operands,
+                )? => {}
+        LogicalPlan::Filter(filter) => {
+            for expr in split_conjunction(&filter.predicate) {
+                if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
+                    if !dependencies
+                        || !match consumer {
+                            Consumer::Exists { .. } => true,
+                            Consumer::Mark(mark) => {
+                                (computed_mark_values_overlap_correlation(
+                                    &subquery.subquery,
+                                    0..mark.left.len(),
+                                ) || has_aggregate(&subquery.subquery)?
+                                    || joins::has_join(&subquery.subquery)?
+                                    || ordered::has_ordered(&subquery.subquery)?)
+                                    && finite_mark(
+                                        &mark,
+                                        subquery,
+                                        filter.input.schema(),
+                                    )?
+                            }
+                            _ => false,
+                        }
+                        || !finite(
+                            &subquery.subquery,
+                            dependencies,
+                            false,
+                            aggregate_admission.total(),
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                } else if !total(expr, filter.input.schema(), dependencies)? {
+                    return Ok(false);
+                }
+            }
+            // A shared left bag has no order guarantee. An explicit sort can
+            // surround this rewrite but cannot be absorbed into that bag.
+            return finite(
+                &filter.input,
+                dependencies,
+                false,
+                BoundedAdmission {
+                    cte_demand: false,
+                    ..aggregate_admission
+                },
+            );
+        }
+        LogicalPlan::Join(join)
+            if dependencies && lateral_subquery(&join.right).is_some() =>
+        {
+            let subquery = lateral_subquery(&join.right).expect("matched lateral join");
+            return Ok(matches!(join.join_type, JoinType::Inner | JoinType::Left)
+                && join.on.is_empty()
+                && join.filter.as_ref().is_none_or(|filter| {
+                    matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+                })
+                && finite(&join.left, true, false, aggregate_admission.total())?
+                && finite(&subquery.subquery, true, false, aggregate_admission)?);
+        }
+        LogicalPlan::Join(join)
+            if joins::finite_join(join, dependencies, aggregate_admission)? =>
+        {
+            return joins::finite_operands(
+                &join.left,
+                &join.right,
+                matches!(
+                    join.join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+                ),
+                dependencies,
+                aggregate_admission,
+            );
+        }
+        LogicalPlan::AsOfJoin(join) if joins::finite_asof(join, dependencies)? => {
+            if let Some(subquery) = lateral_subquery(&join.right) {
+                // Only the actual lowering sees inherited bindings and the final
+                // USING keys. It must approve each deferred input at that occurrence.
+                let operand = |plan: &Arc<LogicalPlan>, side| -> Result<bool> {
+                    Ok(finite(
+                        plan,
+                        true,
+                        false,
+                        BoundedAdmission {
+                            defer_asof_inputs: false,
+                            ..aggregate_admission.total()
+                        },
+                    )? || aggregate_admission.defer_asof_inputs
+                        && asof::can_defer_input(plan, side)?)
+                };
+                return Ok(dependencies
+                    && operand(&join.left, JoinSide::Left)?
+                    && operand(&subquery.subquery, JoinSide::Right)?);
+            }
+            return joins::finite_operands(
+                &join.left,
+                &join.right,
+                true,
+                dependencies,
+                aggregate_admission,
+            );
+        }
+        LogicalPlan::Window(window)
+            if !aggregate_admission.speculative
+                && ordered::finite_window(
+                    window,
+                    dependencies,
+                    aggregate_admission.fallible_operands,
+                )? => {}
+        LogicalPlan::Distinct(Distinct::On(distinct))
+            if ordered::finite_distinct_on(distinct, dependencies)? => {}
+        LogicalPlan::Limit(limit)
+            if outside || ordered::slice_bounds(limit)?.is_some() =>
+        {
+            return finite(
+                &limit.input,
+                dependencies,
+                outside,
+                aggregate_admission.total(),
+            );
+        }
+        LogicalPlan::Sort(sort)
+            if (outside
+                && (aggregate_admission.ordered_dependency
+                    || aggregate_admission.shared_dependency)
+                && ordered::independent_sort(&sort.expr)?)
+                || ordered::finite_sort(
+                    &sort.expr,
+                    sort.input.schema(),
+                    dependencies,
+                )? =>
+        {
+            let admission = if sort.fetch.is_some() {
+                aggregate_admission.total()
+            } else {
+                aggregate_admission
+            };
+            return finite(&sort.input, dependencies, outside, admission);
+        }
+        _ => return Ok(false),
+    }
+    let outside = outside && matches!(plan, LogicalPlan::SubqueryAlias(_));
+    for input in plan.inputs() {
+        if !finite(input, dependencies, outside, aggregate_admission)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// These expressions remain above the rewritten input and are not evaluated
+// while building a binding domain.
+fn independent_expression(expr: &Expr) -> Result<bool> {
+    Ok(!expr.exists(|expr| {
+        Ok(subquery(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
+    })?)
+}
+
+// The projection above the dependent operators keeps evaluating its expression
+// using the native CASE mask. Only the extracted consumers need an eager proof.
+fn retained_projection(
+    expr: &Expr,
+    admit_consumer: &impl Fn(&Expr) -> Result<bool>,
+) -> Result<bool> {
+    let mut has_consumer = false;
+    let unsupported = expr.exists(|child| {
+        if subquery(child).is_some() {
+            has_consumer = true;
+            return Ok(!admit_consumer(child)?);
+        }
+        Ok(matches!(
+            child,
+            Expr::OuterReferenceColumn(..)
+                | Expr::Lambda(_)
+                | Expr::HigherOrderFunction(_)
+                | Expr::AggregateFunction(_)
+                | Expr::WindowFunction(_)
+        ))
+    })?;
+    Ok(has_consumer && !unsupported)
+}
+
+fn finite_mark(
+    mark: &consumer::Mark,
+    subquery: &Subquery,
+    schema: &DFSchema,
+) -> Result<bool> {
+    let fields = subquery.subquery.schema().fields();
+    if !matches!(
+        mark.comparison,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+    ) || mark.left.len() != fields.len()
+    {
+        return Ok(false);
+    }
+    for (expr, field) in mark.left.iter().zip(fields) {
+        if !total(expr, schema, true)?
+            || !exact_type(field.data_type())
+            || &expr.get_type(schema)? != field.data_type()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn fully_demanded_lateral(mut plan: &LogicalPlan) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {
+                plan = plan.inputs()[0];
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => plan = &sort.input,
+            LogicalPlan::Join(join) => return lateral_subquery(&join.right).is_some(),
+            _ => return false,
+        }
+    }
+}
+
+fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option<Join>> {
+    let [dependency] = index.dependencies.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(dependency.consumer, Consumer::Exists { negated: false }) {
+        return Ok(None);
+    }
+    let mut outer = plan;
+    let filter = loop {
+        match outer {
+            LogicalPlan::Filter(filter)
+                if matches!(filter.predicate, Expr::Exists(_)) =>
+            {
+                break filter;
+            }
+            LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_) => outer = outer.inputs()[0],
+            _ => return Ok(None),
+        }
+    };
+    let mut source = filter.input.as_ref();
+    while matches!(
+        source,
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)
+    ) {
+        source = source.inputs()[0];
+    }
+    if !matches!(source, LogicalPlan::TableScan(_)) {
+        return Ok(None);
+    }
+
+    let mut inner = dependency.right.plan.as_ref();
+    while let LogicalPlan::Projection(projection) = inner {
+        for expr in &projection.expr {
+            if !total(expr, projection.input.schema(), false)? {
+                return Ok(None);
+            }
+        }
+        inner = &projection.input;
+    }
+    let LogicalPlan::Filter(inner) = inner else {
+        return Ok(None);
+    };
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = &inner.predicate
+    else {
+        return Ok(None);
+    };
+    let ((Expr::Column(local), Expr::OuterReferenceColumn(field, capture))
+    | (Expr::OuterReferenceColumn(field, capture), Expr::Column(local))) =
+        (left.as_ref(), right.as_ref())
+    else {
+        return Ok(None);
+    };
+    if !exact_type(field.data_type())
+        || field.data_type() != inner.input.schema().field_from_column(local)?.data_type()
+        || !finite(&inner.input, false, false, BoundedAdmission::default())?
+    {
+        return Ok(None);
+    }
+    let capture = filter.input.schema().index_of_column(capture)?;
+    if filter.input.schema().field(capture).data_type() != field.data_type() {
+        return Ok(None);
+    }
+    // RightSemi probes the outer while the finite inner is the build side.
+    Join::try_new(
+        Arc::clone(&inner.input),
+        Arc::clone(&filter.input),
+        vec![(
+            Expr::Column(local.clone()),
+            column_at(filter.input.schema(), capture),
+        )],
+        None,
+        JoinType::RightSemi,
+        JoinConstraint::On,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .map(Some)
+}
+
+struct Domain {
+    scan: RewrittenSubtree,
+}
+
+impl Domain {
+    fn join_input(&self, input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+        // A cross join can start either child first. The unfiltered semi
+        // join asks for one binding before opening a fallible scan. Both
+        // uses of the domain read the same materialized rows.
+        let needs_request = input.exists(|node| {
+            Ok(matches!(node, LogicalPlan::TableScan(scan)
+                if !scan.source.is_bounded_memory_scan()
+                    && scan.source.cte_work_table_name().is_none()))
+        })?;
+        let input = if needs_request {
+            let request = LogicalPlan::Limit(datafusion_expr::Limit {
+                skip: None,
+                fetch: Some(Box::new(lit(1i64))),
+                input: Arc::clone(&self.scan.plan),
+            });
+            Arc::new(LogicalPlan::Join(Join::try_new(
+                Arc::new(request),
+                input,
+                vec![],
+                None,
+                JoinType::RightSemi,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?))
+        } else {
+            input
+        };
+        cross_join(input, Arc::clone(&self.scan.plan))
+    }
+}
+
+struct Frontier<'a> {
+    index: &'a BindingIndex,
+    time_zone: Option<&'a str>,
+    operators: BTreeMap<InputEdge, OperatorId>,
+    owners: BTreeMap<OperatorId, Vec<usize>>,
+    accesses: BTreeMap<Binding, Vec<OperatorId>>,
+    cte_reads: BTreeMap<OperatorId, MaterializedCteId>,
+    ctes: BTreeMap<MaterializedCteId, sharing::SharedInput>,
+    work_tables: BTreeMap<OperatorId, sharing::SharedInput>,
+    volatile_join_evaluations: BTreeSet<OperatorId>,
+    join_applies: BTreeSet<usize>,
+    names: HashSet<String>,
+    next_name: usize,
+    processed: BTreeSet<usize>,
+}
+
+impl<'a> Frontier<'a> {
+    fn new(
+        index: &'a BindingIndex,
+        plan: &LogicalPlan,
+        time_zone: Option<&'a str>,
+        join_applies: BTreeSet<usize>,
+    ) -> Result<Self> {
+        let operators = index
+            .operators
+            .iter()
+            .enumerate()
+            .map(|(id, occurrence)| (occurrence.input, OperatorId(id)))
+            .collect();
+        let mut owners = BTreeMap::<_, Vec<_>>::new();
+        let mut accesses = BTreeMap::<_, Vec<_>>::new();
+        for (id, dependency) in index.dependencies.iter().enumerate() {
+            owners
+                .entry(dependency.owner.operator)
+                .or_default()
+                .push(id);
+            for access in dependency.accesses.values().flatten() {
+                accesses
+                    .entry(access.binding)
+                    .or_default()
+                    .push(access.at.operator);
+            }
+        }
+        for operators in accesses.values_mut() {
+            operators.sort_unstable();
+        }
+        let volatile_join_evaluations = index
+            .operators
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                node.volatile_join_evaluation.then_some(OperatorId(i))
+            })
+            .collect();
+        let cte_reads = index
+            .operators
+            .iter()
+            .enumerate()
+            .filter_map(|(position, occurrence)| {
+                occurrence.cte_read.map(|id| (OperatorId(position), id))
+            })
+            .collect();
+        let mut names = HashSet::new();
+        plan.apply_with_subqueries(|node| {
+            names.extend(
+                node.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone()),
+            );
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(Self {
+            index,
+            time_zone,
+            operators,
+            owners,
+            accesses,
+            cte_reads,
+            ctes: BTreeMap::new(),
+            work_tables: BTreeMap::new(),
+            volatile_join_evaluations,
+            join_applies,
+            names,
+            next_name: 0,
+            processed: BTreeSet::new(),
+        })
+    }
+
+    fn name(&mut self) -> String {
+        loop {
+            self.next_name += 1;
+            let candidate = format!("__datafusion_binding_{}", self.next_name);
+            if self.names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn rewrite(
+        &mut self,
+        plan: &Arc<LogicalPlan>,
+        edge: InputEdge,
+        domain: Option<&Domain>,
+    ) -> Result<RewrittenSubtree> {
+        let operator = *self.operators.get(&edge).ok_or_else(|| {
+            internal_datafusion_err!("missing original occurrence at {edge:?}")
+        })?;
+        let end = self.index.operators[operator.0].end;
+        if let Some(shared) = self.work_tables.get(&operator) {
+            let read = shared.read(plan, None)?;
+            return self.match_shared_read(plan, read, shared.narrowed_domain(domain));
+        }
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) =
+            plan.as_ref()
+            && let Some(shared) = self.ctes.get(&scan.id())
+        {
+            let read = shared.read(plan, scan.projection())?;
+            return self.match_shared_read(plan, read, shared.narrowed_domain(domain));
+        }
+        let reads_shared = self
+            .cte_reads
+            .range(operator..end)
+            .any(|(_, id)| self.ctes.contains_key(id))
+            || self.work_tables.range(operator..end).next().is_some();
+        let active =
+            domain.filter(|domain| {
+                reads_shared
+                    || domain.scan.output.representatives.keys().any(|binding| {
+                        match binding.slot {
+                            BindingSlot::Occurrence(_) => self
+                                .volatile_join_evaluations
+                                .range(operator..end)
+                                .next()
+                                .is_some(),
+                            BindingSlot::Value(_) => {
+                                self.accesses.get(binding).is_some_and(|accesses| {
+                                    accesses
+                                        .get(
+                                            accesses.partition_point(|access| {
+                                                *access < operator
+                                            }),
+                                        )
+                                        .is_some_and(|&access| access < end)
+                                })
+                            }
+                        }
+                    })
+            });
+        let pending = self.owners.range(operator..end).next().is_some();
+        let result = if !pending && !reads_shared && active.is_none() {
+            RewrittenSubtree::unchanged(plan)?
+        } else {
+            self.rewrite_node(plan, operator, active)?
+        };
+        match (active, domain) {
+            (None, Some(domain)) => {
+                let representatives = append_bindings(&result, &domain.scan);
+                let joined = domain.join_input(result.plan)?;
+                checked(plan, joined, representatives)
+            }
+            _ => Ok(result),
+        }
+    }
+
+    fn rewrite_node(
+        &mut self,
+        plan: &Arc<LogicalPlan>,
+        operator: OperatorId,
+        domain: Option<&Domain>,
+    ) -> Result<RewrittenSubtree> {
+        let child = |this: &mut Self, plan, ordinal| {
+            this.rewrite(plan, InputEdge::Child(operator, ordinal), domain)
+        };
+        match plan.as_ref() {
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                self.materialized_cte(plan, cte, operator, domain)
+            }
+            LogicalPlan::RecursiveQuery(query) => {
+                self.recursive(plan, query, operator, domain)
+            }
+            LogicalPlan::Filter(filter) => {
+                let mut result = child(self, &filter.input, 0)?;
+                let mut clauses = Vec::new();
+                for predicate in split_conjunction(&filter.predicate) {
+                    if Consumer::from_expr(predicate)?.is_none() {
+                        clauses.push(self.bind(predicate, operator, &result)?);
+                    }
+                }
+                if let Some(predicate) = conjunction(clauses) {
+                    result.plan = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        predicate,
+                        result.plan,
+                    )?));
+                }
+                if let Some(owners) = self.owners.get(&operator).cloned() {
+                    for dependency in owners {
+                        if matches!(
+                            self.index.dependencies[dependency].consumer,
+                            Consumer::Exists { .. }
+                        ) {
+                            result = self.exists(result, dependency)?;
+                        } else {
+                            let (mut marked, predicate) =
+                                self.projected_consumer(result, dependency, None)?;
+                            let visible = marked
+                                .output
+                                .visible
+                                .iter()
+                                .map(|&slot| column_at(marked.plan.schema(), slot))
+                                .collect();
+                            marked.plan = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                                predicate,
+                                marked.plan,
+                            )?));
+                            result = project(plan, visible, &marked)?;
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                let input = child(self, &aggregate.input, 0)?;
+                self.aggregate(plan, aggregate, operator, input, domain)
+            }
+            LogicalPlan::Projection(projection) => {
+                let mut result = child(self, &projection.input, 0)?;
+                let mut expressions = Vec::with_capacity(projection.expr.len());
+                let owners = self.owners.get(&operator).cloned().unwrap_or_default();
+                let outer_rows = if owners.iter().any(|&id| {
+                    matches!(
+                        self.index.dependencies[id].consumer,
+                        Consumer::Single { .. }
+                    )
+                }) {
+                    equality::bounded_rows(&projection.input)
+                } else {
+                    None
+                };
+                let mut owners = owners.into_iter().peekable();
+                for (slot, expression) in projection.expr.iter().enumerate() {
+                    let mut replacements = BTreeMap::new();
+                    while let Some(id) = owners
+                        .next_if(|&id| self.index.dependencies[id].usage.root == slot)
+                    {
+                        let (rewritten, value) =
+                            self.projected_consumer(result, id, outer_rows)?;
+                        result = rewritten;
+                        replacements.insert(
+                            self.index.dependencies[id].usage.path.clone(),
+                            value,
+                        );
+                    }
+                    let expression = if replacements.is_empty() {
+                        expression.clone()
+                    } else {
+                        let rewritten = replace_consumers(
+                            expression.clone(),
+                            &mut Vec::new(),
+                            &mut replacements,
+                        )?
+                        .data;
+                        if !replacements.is_empty() {
+                            return internal_err!("missing indexed projection subquery");
+                        }
+                        rewritten
+                    };
+                    expressions.push(self.bind(&expression, operator, &result)?);
+                }
+                project(plan, expressions, &result)
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                let result = child(self, input, 0)?;
+                self.distinct(plan, &result)
+            }
+            LogicalPlan::Union(union) => {
+                let inputs = union
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, input)| child(self, input, ordinal))
+                    .collect::<Result<Vec<_>>>()?;
+                self.union(plan, union, &inputs)
+            }
+            LogicalPlan::Extension(extension) if sets::operation(extension).is_some() => {
+                let set = sets::operation(extension).expect("admitted set operation");
+                let (left, right) = set.sides();
+                let left_result = child(self, left, 0)?;
+                let right_result = child(self, right, 1)?;
+                self.set_all(plan, set, &left_result, &right_result)
+            }
+            LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.set_distinct(plan, join, &left, &right)
+            }
+            LogicalPlan::Join(Join { left, right, .. })
+            | LogicalPlan::AsOfJoin(AsOfJoin { left, right, .. })
+                if lateral_subquery(right).is_some() =>
+            {
+                let left = child(self, left, 0)?;
+                let id = self
+                    .owners
+                    .get(&operator)
+                    .and_then(|ids| ids.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!("missing lateral consumer")
+                    })?;
+                self.lateral(plan, right, left, id)
+            }
+            LogicalPlan::Join(join) => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.ordinary_join(plan, join, operator, left, right)
+            }
+            LogicalPlan::AsOfJoin(join) => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.asof_join(plan, join, operator, left, right, None)
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let result = child(self, &alias.input, 0)?;
+                let aliased = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                    result.plan,
+                    alias.alias.clone(),
+                )?);
+                checked(plan, aliased, result.output.representatives)
+            }
+            LogicalPlan::Values(values) => {
+                let Some(domain) = domain else {
+                    return internal_err!("correlated VALUES has no binding domain");
+                };
+                let mut rows = values
+                    .values
+                    .iter()
+                    .map(|row| {
+                        let expressions = row
+                            .iter()
+                            .map(|expr| self.bind(expr, operator, &domain.scan))
+                            .collect::<Result<Vec<_>>>()?;
+                        project(plan, expressions, &domain.scan)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if rows.len() == 1 {
+                    return Ok(rows.swap_remove(0));
+                }
+                let representatives = rows
+                    .first()
+                    .ok_or_else(|| internal_datafusion_err!("empty correlated VALUES"))?
+                    .output
+                    .representatives
+                    .clone();
+                let inputs = rows.into_iter().map(|row| row.plan).collect();
+                checked(
+                    plan,
+                    LogicalPlan::Union(Union::try_new(inputs)?),
+                    representatives,
+                )
+            }
+            LogicalPlan::Window(window) => {
+                let input = child(self, &window.input, 0)?;
+                self.window(plan, window, operator, input)
+            }
+            LogicalPlan::Distinct(Distinct::On(distinct)) => {
+                let input = child(self, &distinct.input, 0)?;
+                self.distinct_on(plan, distinct, operator, input)
+            }
+            LogicalPlan::Sort(sort) => {
+                let input = child(self, &sort.input, 0)?;
+                self.sort(plan, sort, operator, input)
+            }
+            LogicalPlan::Limit(limit) => {
+                let input = child(self, &limit.input, 0)?;
+                self.slice(plan, limit, input)
+            }
+            _ => internal_err!("missing admitted top-down decorrelation operator"),
+        }
+    }
+
+    fn bind(
+        &self,
+        expression: &Expr,
+        operator: OperatorId,
+        input: &RewrittenSubtree,
+    ) -> Result<Expr> {
+        expression
+            .clone()
+            .transform_up(|expr| {
+                let Expr::OuterReferenceColumn(field, column) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let binding = self.binding(operator, field, column)?;
+                Ok(Transformed::yes(representative(input, binding)?))
+            })
+            .data()
+    }
+
+    fn binding(
+        &self,
+        operator: OperatorId,
+        field: &FieldRef,
+        column: &Column,
+    ) -> Result<&Binding> {
+        self.index
+            .references
+            .get(&operator)
+            .and_then(|references| references.get(&(Arc::as_ptr(field), column.clone())))
+            .ok_or_else(|| {
+                internal_datafusion_err!("missing resolved outer reference {column}")
+            })
+    }
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn replace_consumers(
+    expr: Expr,
+    path: &mut Vec<usize>,
+    replacements: &mut BTreeMap<Vec<usize>, Expr>,
+) -> Result<Transformed<Expr>> {
+    if let Some(value) = replacements.remove(path.as_slice()) {
+        if subquery(&expr).is_none() {
+            return internal_err!("the indexed projection expression is not a subquery");
+        }
+        return Ok(Transformed::yes(value));
+    }
+    if !replacements.keys().any(|key| key.starts_with(path)) {
+        return Ok(Transformed::no(expr));
+    }
+    // The admitted projection expressions use the same child ordinals as
+    // binding analysis. Leave the native evaluation of their parent intact.
+    let mut ordinal = 0;
+    expr.map_children(|child| {
+        path.push(ordinal);
+        ordinal += 1;
+        let result = replace_consumers(child, path, replacements);
+        path.pop();
+        result
+    })
+}
+
+pub(super) fn column_at(schema: &DFSchema, slot: usize) -> Expr {
+    let (relation, field) = schema.qualified_field(slot);
+    Expr::Column(Column::new(relation.cloned(), field.name()))
+}
+
+fn representative(input: &RewrittenSubtree, binding: &Binding) -> Result<Expr> {
+    let slot = input.output.representatives.get(binding).ok_or_else(|| {
+        internal_datafusion_err!("missing representative for binding {binding:?}")
+    })?;
+    Ok(column_at(input.plan.schema(), *slot))
+}
+
+// An occurrence determines the values captured from its own input row.
+fn identity_slots(
+    slots: &BTreeMap<Binding, usize>,
+) -> impl Iterator<Item = (&Binding, &usize)> {
+    let occurrence_owners = slots
+        .keys()
+        .filter_map(|binding| {
+            matches!(binding.slot, BindingSlot::Occurrence(_)).then_some(binding.owner)
+        })
+        .collect::<BTreeSet<_>>();
+    slots.iter().filter(move |(binding, _)| {
+        matches!(binding.slot, BindingSlot::Occurrence(_))
+            || !occurrence_owners.contains(&binding.owner)
+    })
+}
+
+fn binding_keys(
+    left: &LogicalPlan,
+    right: &RewrittenSubtree,
+    slots: &BTreeMap<Binding, usize>,
+) -> Result<Vec<(Expr, Expr)>> {
+    identity_slots(slots)
+        .map(|(binding, &slot)| {
+            Ok((
+                column_at(left.schema(), slot),
+                representative(right, binding)?,
+            ))
+        })
+        .collect()
+}
+
+fn checked(
+    original: &LogicalPlan,
+    rewritten: LogicalPlan,
+    representatives: BTreeMap<Binding, usize>,
+) -> Result<RewrittenSubtree> {
+    let output = OutputMap::checked(
+        original.schema(),
+        rewritten.schema(),
+        (0..original.schema().fields().len()).collect(),
+        representatives,
+    )?;
+    Ok(RewrittenSubtree {
+        plan: Arc::new(rewritten),
+        output,
+    })
+}
+
+fn append_bindings(
+    left: &RewrittenSubtree,
+    right: &RewrittenSubtree,
+) -> BTreeMap<Binding, usize> {
+    let mut representatives = left.output.representatives.clone();
+    let width = left.plan.schema().fields().len();
+    representatives.extend(
+        right
+            .output
+            .representatives
+            .iter()
+            .map(|(&key, &slot)| (key, width + slot)),
+    );
+    representatives
+}
+
+fn project(
+    original: &LogicalPlan,
+    expressions: Vec<Expr>,
+    input: &RewrittenSubtree,
+) -> Result<RewrittenSubtree> {
+    let schema = original.schema();
+    if expressions.len() != schema.fields().len() {
+        return internal_err!(
+            "top-down decorrelation changed the visible projection width"
+        );
+    }
+    let mut expressions = expressions
+        .into_iter()
+        .zip(schema.iter())
+        .map(|(expr, (relation, field))| {
+            let (expr_relation, name) = expr.qualified_name();
+            if expr_relation.as_ref() == relation && &name == field.name() {
+                expr
+            } else {
+                let metadata = (!field.metadata().is_empty())
+                    .then(|| FieldMetadata::from(field.metadata().clone()));
+                expr.unalias().alias_qualified_with_metadata(
+                    relation.cloned(),
+                    field.name(),
+                    metadata,
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut fields = schema
+        .iter()
+        .map(|(relation, field)| (relation.cloned(), Arc::clone(field)))
+        .collect::<Vec<_>>();
+    let mut representatives = BTreeMap::new();
+    for (&binding, &slot) in &input.output.representatives {
+        let (relation, field) = input.plan.schema().qualified_field(slot);
+        representatives.insert(binding, fields.len());
+        fields.push((relation.cloned(), Arc::clone(field)));
+        expressions.push(column_at(input.plan.schema(), slot));
+    }
+    let schema = if representatives.is_empty() {
+        Arc::clone(schema)
+    } else {
+        Arc::new(DFSchema::new_with_metadata(
+            fields,
+            schema.as_ref().metadata().clone(),
+        )?)
+    };
+    let projection = LogicalPlan::Projection(Projection::try_new_with_schema(
+        expressions,
+        Arc::clone(&input.plan),
+        schema,
+    )?);
+    checked(original, projection, representatives)
+}
+
+fn cross_join(left: Arc<LogicalPlan>, right: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+    Join::try_new(
+        left,
+        right,
+        Vec::new(),
+        None,
+        JoinType::Inner,
+        JoinConstraint::On,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .map(LogicalPlan::Join)
+}

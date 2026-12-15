@@ -301,6 +301,18 @@ fn parse_ident_normalization_6() {
 }
 
 #[test]
+fn resolved_function_without_registry() {
+    let plan = logical_plan(r#"SELECT "Id" FROM UPPERCASE_test(1)"#).unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: UPPERCASE_test().Id
+      TableScan: UPPERCASE_test()
+    "
+    );
+}
+
+#[test]
 fn parse_ident_normalization_7() {
     let sql = r#"SELECT "Id", lower FROM "UPPERCASE_test""#;
     let parser_option = ident_normalization_parser_options_ident_normalization();
@@ -1221,7 +1233,7 @@ fn natural_right_join() {
     assert_snapshot!(
         plan,
         @r"
-    Projection: a.l_item_id
+    Projection: b.l_item_id
       Right Join: Using a.l_orderkey = b.l_orderkey, a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.l_extendedprice = b.l_extendedprice, a.price = b.price
         SubqueryAlias: a
           TableScan: lineitem
@@ -5869,7 +5881,7 @@ fn test_using_join_wildcard_schema() {
         [
             "t1.a".to_string(),
             "t1.b".to_string(),
-            "t2.c".to_string(),
+            "t3.c".to_string(),
             "t3.d".to_string()
         ]
     );

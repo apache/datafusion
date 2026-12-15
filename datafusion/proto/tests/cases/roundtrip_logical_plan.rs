@@ -105,7 +105,7 @@ use datafusion_proto::logical_plan::file_formats::{
 };
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
 use datafusion_proto::logical_plan::{
-    DefaultLogicalExtensionCodec, LogicalExtensionCodec, from_proto,
+    AsLogicalPlan, DefaultLogicalExtensionCodec, LogicalExtensionCodec, from_proto,
 };
 use datafusion_proto::protobuf;
 
@@ -230,6 +230,143 @@ impl LogicalExtensionCodec for TestTableProviderCodec {
         msg.encode(buf)
             .map_err(|_| internal_datafusion_err!("Error encoding test table"))
     }
+}
+
+#[tokio::test]
+async fn resolved_function_scan() -> Result<()> {
+    use datafusion::catalog::{MemTable, TableFunctionArgs, TableFunctionImpl};
+    use datafusion::sql::unparser::plan_to_sql;
+
+    #[derive(Debug)]
+    struct Keys([Arc<dyn TableProvider>; 2]);
+
+    impl TableFunctionImpl for Keys {
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs<'_, '_>,
+        ) -> Result<Arc<dyn TableProvider>> {
+            match args.exprs() {
+                [Expr::Literal(ScalarValue::Int64(Some(1)), _)] => {
+                    Ok(Arc::clone(&self.0[0]))
+                }
+                [Expr::Literal(ScalarValue::Int64(Some(2)), _)] => {
+                    Ok(Arc::clone(&self.0[1]))
+                }
+                _ => plan_err!("expected key 1 or 2"),
+            }
+        }
+    }
+
+    impl LogicalExtensionCodec for Keys {
+        fn try_decode(
+            &self,
+            _: &[u8],
+            _: &[LogicalPlan],
+            _: &TaskContext,
+        ) -> Result<Extension> {
+            not_impl_err!("unexpected extension")
+        }
+
+        fn try_encode(&self, _: &Extension, _: &mut Vec<u8>) -> Result<()> {
+            not_impl_err!("unexpected extension")
+        }
+
+        fn try_decode_table_provider(
+            &self,
+            buf: &[u8],
+            _: &TableReference,
+            _: SchemaRef,
+            _: &TaskContext,
+        ) -> Result<Arc<dyn TableProvider>> {
+            Ok(Arc::clone(&self.0[usize::from(buf[0])]))
+        }
+
+        fn try_encode_table_provider(
+            &self,
+            _: &TableReference,
+            node: Arc<dyn TableProvider>,
+            buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            buf.push(
+                self.0
+                    .iter()
+                    .position(|table| Arc::ptr_eq(table, &node))
+                    .unwrap() as u8,
+            );
+            Ok(())
+        }
+    }
+
+    let provider = |key| -> Result<Arc<dyn TableProvider>> {
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([(
+            "k",
+            ScalarValue::Int64(Some(key)).to_array()?,
+        )])?;
+        Ok(Arc::new(MemTable::try_new(
+            batch.schema(),
+            vec![vec![batch]],
+        )?))
+    };
+    let codec = Arc::new(Keys([provider(1)?, provider(2)?]));
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?;
+    ctx.register_udtf("foo", codec.clone());
+    for (prefix, name) in [("", "foo()"), ("LATERAL ", "foo")] {
+        ctx.register_table(TableReference::bare(name), provider(2)?)?;
+        for (a, b, key) in [("a", "b", 1), ("b", "a", 2)] {
+            let sql = format!(
+                "SELECT o.k FROM (VALUES (1), (2)) o(k)
+                WHERE EXISTS (SELECT 1 FROM {prefix}foo({key}) {a} WHERE {a}.k = o.k)
+                  AND NOT EXISTS (SELECT 1 FROM {prefix}foo({}) {b} WHERE {b}.k = o.k)",
+                3 - key
+            );
+            let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+            let bytes =
+                logical_plan_to_bytes_with_extension_codec(&plan, codec.as_ref())?;
+            let reader = SessionContext::new();
+            let decoded = logical_plan_from_bytes_with_extension_codec(
+                &bytes,
+                &reader.task_ctx(),
+                codec.as_ref(),
+            )?;
+            let rendered = plan_to_sql(&decoded)?.to_string();
+            assert_eq!(decoded.schema(), plan.schema());
+            for frame in [
+                reader.execute_logical_plan(decoded).await?,
+                ctx.sql(&rendered).await?,
+            ] {
+                let result = frame.collect().await?;
+                datafusion::assert_batches_eq!(
+                    ["+---+", "| k |", "+---+", &format!("| {key} |"), "+---+"],
+                    &result
+                );
+            }
+        }
+    }
+    let plan = ctx
+        .sql("SELECT * FROM foo(1)")
+        .await?
+        .into_optimized_plan()?;
+    let mut node =
+        protobuf::LogicalPlanNode::try_from_logical_plan(&plan, codec.as_ref())?;
+    let Some(protobuf::logical_plan_node::LogicalPlanType::TableFunctionScan(call)) =
+        &mut node.logical_plan_type
+    else {
+        panic!("missing table function call")
+    };
+    call.scan = Some(Box::new(protobuf::LogicalPlanNode::try_from_logical_plan(
+        &plan,
+        codec.as_ref(),
+    )?));
+    let err = node
+        .try_into_logical_plan(&ctx.task_ctx(), codec.as_ref())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Expected a provider scan"),
+        "{err}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1471,6 +1608,42 @@ async fn create_csv_scan(ctx: &SessionContext) -> Result<LogicalPlan, DataFusion
 
     let input = ctx.table("t1").await?.into_optimized_plan()?;
     Ok(input)
+}
+
+#[tokio::test]
+async fn json_listing_preserves_stream_boundedness() -> Result<()> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
+    for infinite in [false, true] {
+        let ctx = SessionContext::new();
+        ctx.register_json(
+            "events",
+            "../core/tests/data/1.json",
+            JsonReadOptions::default().mark_infinite(infinite),
+        )
+        .await?;
+        let plan = ctx.table("events").await?.into_optimized_plan()?;
+        let check = async |plan: &LogicalPlan| -> Result<()> {
+            let scan = ctx.state().create_physical_plan(plan).await?;
+            assert_eq!(scan.boundedness().is_unbounded(), infinite);
+            let batches =
+                datafusion::physical_plan::collect(scan, ctx.task_ctx()).await?;
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                4
+            );
+            Ok(())
+        };
+        check(&plan).await?;
+        let bytes = logical_plan_to_bytes(&plan)?;
+        check(&logical_plan_from_bytes(&bytes, &ctx.task_ctx())?).await?;
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            check(&logical_plan_from_json(&json, &ctx.task_ctx())?).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn create_json_scan(ctx: &SessionContext) -> Result<LogicalPlan, DataFusionError> {
@@ -3184,6 +3357,27 @@ fn roundtrip_scalar_udf() {
 }
 
 #[test]
+fn normalize_set_key_has_its_own_logical_wire_type() {
+    use datafusion_expr::set_operation::{
+        is_normalize_set_key_udf, normalize_set_key_udf,
+    };
+
+    let expr = normalize_set_key_udf().call(vec![lit(0.0)]);
+    let codec = DefaultLogicalExtensionCodec {};
+    let wire = serialize_expr(&expr, &codec).unwrap();
+    assert!(matches!(
+        wire.expr_type.as_ref(),
+        Some(protobuf::logical_expr_node::ExprType::NormalizeSetKey(_))
+    ));
+    let context = SessionContext::new();
+    let decoded = from_proto::parse_expr(&wire, &context.task_ctx(), &codec).unwrap();
+    let Expr::ScalarFunction(call) = decoded else {
+        panic!("expected normalized set key");
+    };
+    assert!(is_normalize_set_key_udf(&call.func));
+}
+
+#[test]
 fn roundtrip_scalar_udf_extension_codec() {
     let udf = ScalarUDF::from(MyRegexUdf::new(".*".to_owned()));
     let test_expr = udf.call(vec!["foo".lit()]);
@@ -4223,9 +4417,218 @@ async fn roundtrip_asof_join() -> Result<()> {
                 binary_expr(col("trades.ts"), op, col("prices.ts")),
             )?
             .build()?;
+        use protobuf::logical_plan_node::LogicalPlanType;
         let bytes = logical_plan_to_bytes(&plan)?;
         let round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
         assert_eq!(format!("{plan:?}"), format!("{round_trip:?}"));
+        assert!(matches!(
+            protobuf::LogicalPlanNode::decode(bytes)
+                .unwrap()
+                .logical_plan_type,
+            Some(LogicalPlanType::AsOfJoin(_))
+        ));
+
+        let LogicalPlan::AsOfJoin(join) = plan else {
+            unreachable!()
+        };
+        let bound =
+            datafusion_expr::AsOfMatch::new(col("trades.id"), op, col("prices.price"));
+        let plan = LogicalPlan::AsOfJoin(join.clone().with_bound(Some(bound.clone()))?);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(format!("{plan:?}"), format!("{decoded:?}"));
+        let mut proto = protobuf::LogicalPlanNode::decode(bytes).unwrap();
+        let Some(LogicalPlanType::AsOfJoinWithBound(node)) = &mut proto.logical_plan_type
+        else {
+            panic!("bounded ASOF requires a separate wire variant")
+        };
+        node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
+        assert!(
+            logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+        );
+
+        let plan =
+            LogicalPlan::AsOfJoin(join.with_bounds(Arc::from([bound.clone(), bound]))?);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        assert_eq!(logical_plan_from_bytes(&bytes, &ctx.task_ctx())?, plan);
+        let proto = protobuf::LogicalPlanNode::decode(bytes).unwrap();
+        let reject = |edit: fn(&mut protobuf::AsOfJoinWithBoundsNode)| {
+            let mut proto = proto.clone();
+            let Some(LogicalPlanType::AsOfJoinWithBounds(node)) =
+                &mut proto.logical_plan_type
+            else {
+                panic!("multiple bounds need a distinct wire variant")
+            };
+            edit(node);
+            assert!(
+                logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+            );
+        };
+        reject(|node| node.bounds.truncate(1));
+        reject(|node| node.bounds[1].op = 99);
+        reject(|node| node.bounds[1].right = None);
+        reject(|node| {
+            node.bounds[1].left = node
+                .join
+                .as_ref()
+                .unwrap()
+                .left_match_expr
+                .as_deref()
+                .cloned()
+        });
+        reject(|node| node.bounds[1].right = node.bounds[1].left.clone());
+        reject(|node| {
+            let join = node.join.as_mut().unwrap();
+            std::mem::swap(&mut join.left, &mut join.right);
+        });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_lateral_asof_interval() -> Result<()> {
+    use Operator::{Gt, GtEq, Lt, LtEq};
+    use datafusion::physical_plan::collect;
+    use datafusion_common::tree_node::TreeNode;
+    use datafusion_expr::AsOfBoundShape;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for (predicate, ops) in [
+        ("i.v <= l.a AND l.b < i.v", [GtEq, Lt]),
+        ("l.b > i.v AND i.v >= l.a", [Gt, LtEq]),
+        ("i.v >= l.a AND l.b > i.v", [LtEq, Gt]),
+        ("l.b < i.v AND i.v <= l.a", [Lt, GtEq]),
+        ("i.v >= l.a AND l.b >= i.v", [LtEq, GtEq]),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts FROM (VALUES
+               (1,10,3,5), (2,10,5,3), (3,10,3,3), (4,10,3,NULL), (5,10,NULL,5)
+             ) l(id,ts,a,b)
+             ASOF JOIN LATERAL (
+               SELECT i.ts FROM (VALUES (7,1),(8,3),(9,2)) i(ts,v)
+               WHERE {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let expected = frame.clone().collect().await?;
+        let plan = frame.into_optimized_plan()?;
+        assert!(plan.exists(|node| {
+            let LogicalPlan::AsOfJoin(join) = node else {
+                return Ok(false);
+            };
+            let [a, b] = join.bounds.as_ref() else {
+                panic!("expected both limits for {predicate}");
+            };
+            assert_eq!([a.op, b.op], ops);
+            assert_ne!(a.left, b.left);
+            assert_eq!(a.right, b.right);
+            Ok(matches!(join.bound_shape()?, AsOfBoundShape::Interval(_)))
+        })?);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(decoded, plan);
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            assert_eq!(logical_plan_from_json(&json, &ctx.task_ctx())?, plan);
+        }
+        let physical = ctx.state().create_physical_plan(&decoded).await?;
+        let bytes = physical_plan_to_bytes(Arc::clone(&physical))?;
+        let binary = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        #[cfg(feature = "json")]
+        let json = {
+            use datafusion_proto::bytes::{
+                physical_plan_from_json, physical_plan_to_json,
+            };
+            physical_plan_from_json(
+                &physical_plan_to_json(Arc::clone(&physical))?,
+                &ctx.task_ctx(),
+            )?
+        };
+        for restored in [
+            binary,
+            #[cfg(feature = "json")]
+            json,
+        ] {
+            assert_eq!(restored.schema(), physical.schema());
+            let actual = collect(restored, ctx.task_ctx()).await?;
+            assert_eq!(
+                pretty_format_batches(&actual)?.to_string(),
+                pretty_format_batches(&expected)?.to_string(),
+                "{predicate}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_optimized_lateral_asof() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for (ty, extra) in [
+        ("BIGINT", ""),
+        ("TIMESTAMP(0)", ""),
+        ("DECIMAL(30, 3)", ""),
+        ("VARCHAR", ""),
+        ("BIGINT", "AND l.id >= i.v"),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts
+             FROM (VALUES (1, 10, CAST(2 AS {ty})), (2, 10, CAST(4 AS {ty}))) l(id, ts, upper_v)
+             ASOF JOIN LATERAL (
+                 SELECT i.ts FROM (VALUES (7, CAST(1 AS {ty})), (9, CAST(3 AS {ty}))) i(ts, v)
+                 WHERE i.v < l.upper_v {extra}
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        assert!(
+            plan.display_indent().to_string().contains("bound=["),
+            "{}",
+            plan.display_indent()
+        );
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(plan, decoded);
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            assert_eq!(decoded, logical_plan_from_json(&json, &ctx.task_ctx())?);
+        }
+        let physical = ctx.state().create_physical_plan(&decoded).await?;
+        #[cfg(feature = "json")]
+        let physical = {
+            use datafusion_proto::bytes::{
+                physical_plan_from_json, physical_plan_to_json,
+            };
+            physical_plan_from_json(&physical_plan_to_json(physical)?, &ctx.task_ctx())?
+        };
+        let bytes = physical_plan_to_bytes(physical)?;
+        let restored = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                if extra.is_empty() {
+                    "| 2  | 9  |"
+                } else {
+                    "| 2  | 7  |"
+                },
+                "+----+----+",
+            ],
+            &collect(restored, ctx.task_ctx()).await?
+        );
     }
     Ok(())
 }
@@ -4315,5 +4718,68 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     let bytes = logical_plan_to_bytes(&plan)?;
     let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_all_preserves_raw_intent_and_optimized_comparison_keys() -> Result<()> {
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::dataframe::DataFrame;
+
+    let a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let values = |rows: Vec<Option<f64>>| {
+        LogicalPlanBuilder::values(
+            rows.into_iter()
+                .map(|value| vec![Expr::Literal(ScalarValue::Float64(value), None)])
+                .collect(),
+        )?
+        .build()
+    };
+    let ctx = SessionContext::new();
+    let left = values(vec![
+        Some(-0.0),
+        Some(-0.0),
+        Some(a),
+        Some(a),
+        Some(b),
+        None,
+        None,
+    ])?;
+    let right = values(vec![Some(0.0), Some(a), None])?;
+    for (raw, mut expected) in [
+        (
+            LogicalPlanBuilder::intersect(left.clone(), right.clone(), true)?,
+            vec![Some((-0.0_f64).to_bits()), Some(a.to_bits()), None],
+        ),
+        (
+            LogicalPlanBuilder::except(left, right, true)?,
+            vec![
+                Some((-0.0_f64).to_bits()),
+                Some(a.to_bits()),
+                Some(b.to_bits()),
+                None,
+            ],
+        ),
+    ] {
+        let optimized = ctx.state().optimize(&raw)?;
+        expected.sort();
+        for plan in [raw, optimized] {
+            let bytes = logical_plan_to_bytes(&plan)?;
+            let restored = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+            assert_eq!(restored.schema(), plan.schema());
+            let mut actual = Vec::new();
+            for batch in DataFrame::new(ctx.state(), restored).collect().await? {
+                let array = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                actual.extend(array.iter().map(|value| value.map(f64::to_bits)));
+            }
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+    }
     Ok(())
 }

@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    self, LimitClause, OrderByKind, SelectFlavor, visit_expressions_mut,
+    self, LimitClause, OrderByKind, SelectFlavor, VisitMut, VisitorMut,
 };
 
 #[derive(Clone)]
@@ -26,6 +26,14 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    pub(super) fn with_clause(&mut self) -> &mut ast::With {
+        self.with.get_or_insert_with(|| ast::With {
+            with_token: AttachedToken::empty(),
+            recursive: false,
+            cte_tables: vec![],
+        })
+    }
+
     pub fn with(&mut self, value: Option<ast::With>) -> &mut Self {
         self.with = value;
         self
@@ -73,29 +81,32 @@ impl QueryBuilder {
         self.distinct_union
     }
     pub fn build(&self) -> Result<ast::Query, BuilderError> {
-        let order_by = self
-            .order_by_kind
-            .as_ref()
-            .map(|order_by_kind| ast::OrderBy {
-                kind: order_by_kind.clone(),
-                interpolate: None,
-            });
+        // The public builder stays reusable. During SQL reconstruction, moving
+        // the finished AST avoids a recursive clone of every nested WITH body.
+        self.clone().into_query()
+    }
+
+    pub(super) fn into_query(self) -> Result<ast::Query, BuilderError> {
+        let order_by = self.order_by_kind.map(|order_by_kind| ast::OrderBy {
+            kind: order_by_kind,
+            interpolate: None,
+        });
 
         Ok(ast::Query {
-            with: self.with.clone(),
+            with: self.with,
             body: match self.body {
-                Some(ref value) => value.clone(),
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("body"))),
             },
             order_by,
             limit_clause: Some(LimitClause::LimitOffset {
-                limit: self.limit.clone(),
-                offset: self.offset.clone(),
-                limit_by: self.limit_by.clone(),
+                limit: self.limit,
+                offset: self.offset,
+                limit_by: self.limit_by,
             }),
-            fetch: self.fetch.clone(),
-            locks: self.locks.clone(),
-            for_clause: self.for_clause.clone(),
+            fetch: self.fetch,
+            locks: self.locks,
+            for_clause: self.for_clause,
             settings: None,
             format_clause: None,
             pipe_operators: vec![],
@@ -128,7 +139,7 @@ pub struct SelectBuilder {
     top: Option<ast::Top>,
     /// Projection items for the SELECT clause.
     ///
-    /// This field uses `Option` to distinguish between three distinct states:
+    /// This field uses `Option` to distinguish between four states:
     /// - `None`: No projection has been set (not yet initialized)
     /// - `Some(vec![])`: Empty projection explicitly set (generates `SELECT FROM ...` or `SELECT 1 FROM ...`)
     /// - `Some(vec![SelectItem::Wildcard(...)])`: Wildcard projection (generates `SELECT * FROM ...`)
@@ -136,6 +147,7 @@ pub struct SelectBuilder {
     ///
     /// Use `projection()` to set this field and `already_projected()` to check if it has been set.
     projection: Option<Vec<ast::SelectItem>>,
+    declared_width: Option<usize>,
     into: Option<ast::SelectInto>,
     from: Vec<TableWithJoinsBuilder>,
     lateral_views: Vec<ast::LateralView>,
@@ -154,8 +166,6 @@ pub struct SelectBuilder {
     /// Table aliases that correspond to LATERAL FLATTEN relations.
     /// Column references into these aliases must use `VALUE` as the column name.
     flatten_table_aliases: Vec<String>,
-    /// Depth of explicitly named subqueries currently being rendered.
-    subquery_alias_depth: usize,
 }
 
 /// Prefix used for auto-generated LATERAL FLATTEN table aliases.
@@ -184,19 +194,6 @@ impl SelectBuilder {
         self.flatten_table_aliases.iter().any(|a| a == alias)
     }
 
-    pub(super) fn enter_subquery_alias(&mut self) {
-        self.subquery_alias_depth += 1;
-    }
-
-    pub(super) fn exit_subquery_alias(&mut self) {
-        debug_assert!(self.subquery_alias_depth > 0);
-        self.subquery_alias_depth -= 1;
-    }
-
-    pub(super) fn inside_subquery_alias(&self) -> bool {
-        self.subquery_alias_depth > 0
-    }
-
     /// Returns the most recently generated flatten alias, or `None` if
     /// `next_flatten_alias` has not been called yet.
     pub fn current_flatten_alias(&self) -> Option<String> {
@@ -218,11 +215,53 @@ impl SelectBuilder {
         self.top = value;
         self
     }
+    // The relation supplies the width of its wildcard, including when a
+    // custom unparser supplies the wildcard explicitly.
+    pub(super) fn project_source(&mut self, width: usize) {
+        if !self.already_projected() {
+            self.projection(vec![ast::SelectItem::Wildcard(Default::default())]);
+        }
+        if self.projected_width().is_none() {
+            self.declared_width = Some(width);
+        }
+    }
+
+    pub(super) fn append_projection(&mut self, item: ast::SelectItem) {
+        if let Some(width) = &mut self.declared_width {
+            *width += 1;
+        }
+        self.projection.get_or_insert_default().push(item);
+    }
+
+    pub(super) fn carries_empty_projection(&self) -> bool {
+        matches!(
+            self.projection.as_deref(),
+            Some([ast::SelectItem::UnnamedExpr(ast::Expr::Value(value))])
+                if matches!(&value.value, ast::Value::Number(n, false) if n == "1")
+        )
+    }
+
+    pub(super) fn projected_width(&self) -> Option<usize> {
+        let items = self.projection.as_ref()?;
+        if items.iter().any(|item| {
+            matches!(
+                item,
+                ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(_, _)
+            )
+        }) {
+            self.declared_width
+        } else {
+            Some(items.len())
+        }
+    }
+
     pub fn projection(&mut self, value: Vec<ast::SelectItem>) -> &mut Self {
+        self.declared_width = None;
         self.projection = Some(value);
         self
     }
     pub fn pop_projections(&mut self) -> Vec<ast::SelectItem> {
+        self.declared_width = None;
         self.projection.take().unwrap_or_default()
     }
     /// Returns true if a projection has been explicitly set via `projection()`.
@@ -274,33 +313,46 @@ impl SelectBuilder {
         self
     }
 
-    /// Replaces the selection with a new value.
-    ///
-    /// This function is used to replace a specific expression within the selection.
-    /// Unlike the `selection` method which combines existing and new selections with AND,
-    /// this method searches for and replaces occurrences of a specific expression.
-    ///
-    /// This method is primarily used to modify LEFT MARK JOIN expressions.
-    /// When processing a LEFT MARK JOIN, we need to replace the placeholder expression
-    /// with the actual join condition in the selection clause.
-    ///
-    /// # Arguments
-    ///
-    /// * `existing_expr` - The expression to replace
-    /// * `value` - The new expression to set as the selection
+    /// Replace a mark column with its membership test in this SELECT.
     pub fn replace_mark(
         &mut self,
         existing_expr: &ast::Expr,
         value: &ast::Expr,
     ) -> &mut Self {
-        if let Some(selection) = &mut self.selection {
-            let _ = visit_expressions_mut(selection, |expr| {
-                if expr == existing_expr {
-                    *expr = value.clone();
-                }
-                ControlFlow::<()>::Continue(())
-            });
+        struct ReplaceMark<'a> {
+            mark: &'a ast::Expr,
+            value: &'a ast::Expr,
+            depth: usize,
         }
+
+        impl VisitorMut for ReplaceMark<'_> {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+                self.depth += 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+                self.depth -= 1;
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+                if self.depth == 0 && expr == self.mark {
+                    *expr = self.value.clone();
+                }
+                ControlFlow::Continue(())
+            }
+        }
+
+        let mut visitor = ReplaceMark {
+            mark: existing_expr,
+            value,
+            depth: 0,
+        };
+        let _ = self.projection.visit(&mut visitor);
+        let _ = self.selection.visit(&mut visitor);
         self
     }
 
@@ -362,40 +414,46 @@ impl SelectBuilder {
         self
     }
     pub fn build(&self) -> Result<ast::Select, BuilderError> {
+        self.clone().into_select()
+    }
+
+    pub(super) fn into_select(self) -> Result<ast::Select, BuilderError> {
+        let mut from = Vec::with_capacity(self.from.len());
+        for table in self.from {
+            if let Some(table) = table.into_table_with_joins()? {
+                from.push(table);
+            }
+        }
         Ok(ast::Select {
             optimizer_hints: vec![],
-            distinct: self.distinct.clone(),
+            distinct: self.distinct,
             select_modifiers: None,
             top_before_distinct: false,
-            top: self.top.clone(),
-            projection: self.projection.clone().unwrap_or_default(),
-            into: self.into.clone(),
-            from: self
-                .from
-                .iter()
-                .filter_map(|b| b.build().transpose())
-                .collect::<Result<Vec<_>, BuilderError>>()?,
-            lateral_views: self.lateral_views.clone(),
-            selection: self.selection.clone(),
+            top: self.top,
+            projection: self.projection.unwrap_or_default(),
+            into: self.into,
+            from,
+            lateral_views: self.lateral_views,
+            selection: self.selection,
             group_by: match self.group_by {
-                Some(ref value) => value.clone(),
+                Some(value) => value,
                 None => {
                     return Err(Into::into(UninitializedFieldError::from("group_by")));
                 }
             },
-            cluster_by: self.cluster_by.clone(),
-            distribute_by: self.distribute_by.clone(),
-            sort_by: self.sort_by.clone(),
-            having: self.having.clone(),
-            named_window: self.named_window.clone(),
-            qualify: self.qualify.clone(),
+            cluster_by: self.cluster_by,
+            distribute_by: self.distribute_by,
+            sort_by: self.sort_by,
+            having: self.having,
+            named_window: self.named_window,
+            qualify: self.qualify,
             value_table_mode: self.value_table_mode,
             connect_by: Vec::new(),
             window_before_qualify: false,
             prewhere: None,
             select_token: AttachedToken::empty(),
             flavor: match self.flavor {
-                Some(ref value) => *value,
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("flavor"))),
             },
             exclude: None,
@@ -406,6 +464,7 @@ impl SelectBuilder {
             distinct: Default::default(),
             top: Default::default(),
             projection: None,
+            declared_width: None,
             into: Default::default(),
             from: Default::default(),
             lateral_views: Default::default(),
@@ -421,7 +480,6 @@ impl SelectBuilder {
             flavor: Some(SelectFlavor::Standard),
             flatten_alias_counter: 0,
             flatten_table_aliases: Vec::new(),
-            subquery_alias_depth: 0,
         }
     }
 }
@@ -438,6 +496,10 @@ pub struct TableWithJoinsBuilder {
 }
 
 impl TableWithJoinsBuilder {
+    pub(super) fn has_joins(&self) -> bool {
+        !self.joins.is_empty()
+    }
+
     pub fn relation(&mut self, value: RelationBuilder) -> &mut Self {
         self.relation = Some(value);
         self
@@ -453,11 +515,17 @@ impl TableWithJoinsBuilder {
     }
 
     pub fn build(&self) -> Result<Option<ast::TableWithJoins>, BuilderError> {
+        self.clone().into_table_with_joins()
+    }
+
+    pub(super) fn into_table_with_joins(
+        self,
+    ) -> Result<Option<ast::TableWithJoins>, BuilderError> {
         match self.relation {
-            Some(ref value) => match value.build()? {
+            Some(value) => match value.into_table_factor()? {
                 Some(relation) => Ok(Some(ast::TableWithJoins {
                     relation,
-                    joins: self.joins.clone(),
+                    joins: self.joins,
                 })),
                 None => Ok(None),
             },
@@ -488,6 +556,12 @@ pub struct RelationBuilder {
 #[expect(clippy::large_enum_variant)]
 enum TableFactorBuilder {
     Table(TableRelationBuilder),
+    LateralFunction {
+        name: ast::ObjectName,
+        args: Vec<ast::FunctionArg>,
+        with_ordinality: bool,
+        alias: Option<ast::TableAlias>,
+    },
     Derived(DerivedRelationBuilder),
     NestedJoin(ast::TableWithJoins, Option<ast::TableAlias>),
     Unnest(UnnestRelationBuilder),
@@ -502,6 +576,20 @@ impl RelationBuilder {
     pub fn table(&mut self, value: TableRelationBuilder) -> &mut Self {
         self.relation = Some(TableFactorBuilder::Table(value));
         self
+    }
+    pub(super) fn lateral_function(
+        &mut self,
+        name: ast::ObjectName,
+        args: Vec<ast::FunctionArg>,
+        with_ordinality: bool,
+        alias: Option<ast::TableAlias>,
+    ) {
+        self.relation = Some(TableFactorBuilder::LateralFunction {
+            name,
+            args,
+            with_ordinality,
+            alias,
+        });
     }
     pub fn derived(&mut self, value: DerivedRelationBuilder) -> &mut Self {
         self.relation = Some(TableFactorBuilder::Derived(value));
@@ -540,7 +628,8 @@ impl RelationBuilder {
             Some(TableFactorBuilder::Derived(ref mut rel_builder)) => {
                 rel_builder.alias = value;
             }
-            Some(TableFactorBuilder::NestedJoin(_, ref mut alias)) => {
+            Some(TableFactorBuilder::LateralFunction { ref mut alias, .. })
+            | Some(TableFactorBuilder::NestedJoin(_, ref mut alias)) => {
                 *alias = value;
             }
             Some(TableFactorBuilder::Unnest(ref mut rel_builder)) => {
@@ -555,17 +644,35 @@ impl RelationBuilder {
         new
     }
     pub fn build(&self) -> Result<Option<ast::TableFactor>, BuilderError> {
+        self.clone().into_table_factor()
+    }
+
+    pub(super) fn into_table_factor(
+        self,
+    ) -> Result<Option<ast::TableFactor>, BuilderError> {
         Ok(match self.relation {
-            Some(TableFactorBuilder::Table(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::Derived(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::NestedJoin(ref table_with_joins, ref alias)) => {
+            Some(TableFactorBuilder::Table(value)) => Some(value.build()?),
+            Some(TableFactorBuilder::LateralFunction {
+                name,
+                args,
+                with_ordinality,
+                alias,
+            }) => Some(ast::TableFactor::Function {
+                lateral: true,
+                name,
+                args,
+                with_ordinality,
+                alias,
+            }),
+            Some(TableFactorBuilder::Derived(value)) => Some(value.into_table_factor()?),
+            Some(TableFactorBuilder::NestedJoin(table_with_joins, alias)) => {
                 Some(ast::TableFactor::NestedJoin {
-                    table_with_joins: Box::new(table_with_joins.clone()),
-                    alias: alias.clone(),
+                    table_with_joins: Box::new(table_with_joins),
+                    alias,
                 })
             }
-            Some(TableFactorBuilder::Unnest(ref value)) => Some(value.build()?),
-            Some(TableFactorBuilder::Flatten(ref value)) => Some(value.build()?),
+            Some(TableFactorBuilder::Unnest(value)) => Some(value.build()?),
+            Some(TableFactorBuilder::Flatten(value)) => Some(value.build()?),
             Some(TableFactorBuilder::Empty) => None,
             None => return Err(Into::into(UninitializedFieldError::from("relation"))),
         })
@@ -587,6 +694,7 @@ pub struct TableRelationBuilder {
     name: Option<ast::ObjectName>,
     alias: Option<ast::TableAlias>,
     args: Option<Vec<ast::FunctionArg>>,
+    pub(super) with_ordinality: bool,
     with_hints: Vec<ast::Expr>,
     version: Option<ast::TableVersion>,
     partitions: Vec<ast::Ident>,
@@ -636,7 +744,7 @@ impl TableRelationBuilder {
             with_hints: self.with_hints.clone(),
             version: self.version.clone(),
             partitions: self.partitions.clone(),
-            with_ordinality: false,
+            with_ordinality: self.with_ordinality,
             json_path: None,
             sample: None,
             index_hints: self.index_hints.clone(),
@@ -647,6 +755,7 @@ impl TableRelationBuilder {
             name: Default::default(),
             alias: Default::default(),
             args: Default::default(),
+            with_ordinality: false,
             with_hints: Default::default(),
             version: Default::default(),
             partitions: Default::default(),
@@ -684,12 +793,9 @@ impl DerivedRelationBuilder {
         self.projection_names = value;
         self
     }
-    fn build(&self) -> Result<ast::TableFactor, BuilderError> {
-        let mut subquery = match self.subquery {
-            Some(ref value) => value.clone(),
-            None => {
-                return Err(Into::into(UninitializedFieldError::from("subquery")));
-            }
+    fn into_table_factor(self) -> Result<ast::TableFactor, BuilderError> {
+        let Some(mut subquery) = self.subquery else {
+            return Err(Into::into(UninitializedFieldError::from("subquery")));
         };
         if self
             .alias
@@ -719,11 +825,11 @@ impl DerivedRelationBuilder {
         }
         Ok(ast::TableFactor::Derived {
             lateral: match self.lateral {
-                Some(ref value) => *value,
+                Some(value) => value,
                 None => return Err(Into::into(UninitializedFieldError::from("lateral"))),
             },
             subquery,
-            alias: self.alias.clone(),
+            alias: self.alias,
             sample: None,
         })
     }

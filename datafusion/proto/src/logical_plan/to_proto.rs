@@ -14,6 +14,7 @@ use datafusion_expr::expr::{
     ScalarFunction, Unnest,
 };
 use datafusion_expr::logical_plan::Subquery;
+use datafusion_expr::set_operation::{NORMALIZE_SET_KEY, is_normalize_set_key_udf};
 use datafusion_expr::{Expr, SortExpr, TryCast, WindowFunctionDefinition};
 
 use crate::protobuf::{
@@ -247,15 +248,49 @@ pub fn serialize_expr(
                 "Proto serialization error: Scalar Variable not supported".to_string(),
             ));
         }
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .is::<datafusion_expr::dependent_scalar::DependentScalar>() =>
+        {
+            return Err(Error::General(
+                "Native logical protobuf cannot encode dependent scalar demand".into(),
+            ));
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args })
+            if is_normalize_set_key_udf(func) =>
+        {
+            let [arg] = args.as_slice() else {
+                return Err(Error::General(
+                    "Internal set comparison key requires one argument".into(),
+                ));
+            };
+            protobuf::LogicalExprNode {
+                expr_type: Some(ExprType::NormalizeSetKey(Box::new(
+                    protobuf::NormalizeSetKeyExprNode {
+                        expr: Some(Box::new(serialize_expr(arg, codec)?)),
+                    },
+                ))),
+            }
+        }
         Expr::ScalarFunction(ScalarFunction { func, args }) => {
             let mut buf = Vec::new();
             let _ = codec.try_encode_udf(func, &mut buf);
+            let node = protobuf::ScalarUdfExprNode {
+                fun_name: func.name().to_string(),
+                fun_definition: (!buf.is_empty()).then_some(buf),
+                args: serialize_exprs(args, codec)?,
+            };
             protobuf::LogicalExprNode {
-                expr_type: Some(ExprType::ScalarUdfExpr(protobuf::ScalarUdfExprNode {
-                    fun_name: func.name().to_string(),
-                    fun_definition: (!buf.is_empty()).then_some(buf),
-                    args: serialize_exprs(args, codec)?,
-                })),
+                expr_type: Some(
+                    if node.fun_name == NORMALIZE_SET_KEY && node.fun_definition.is_none()
+                    {
+                        ExprType::RegisteredScalarUdfExpr(node)
+                    } else {
+                        ExprType::ScalarUdfExpr(node)
+                    },
+                ),
             }
         }
         Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {

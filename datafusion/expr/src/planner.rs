@@ -8,7 +8,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::expr::NullTreatment;
-#[cfg(feature = "sql")]
 use crate::logical_plan::LogicalPlan;
 use crate::{
     AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, SortExpr, TableSource,
@@ -46,6 +45,35 @@ pub trait ContextProvider {
         _args: Vec<Expr>,
     ) -> Result<Arc<dyn TableSource>> {
         not_impl_err!("Table Functions are not supported")
+    }
+
+    /// Plan a table function with a DataFusion-native runtime expansion, when available.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn plan_table_function_expansion(
+        &self,
+        _name: &str,
+        _args: Vec<Expr>,
+        _with_ordinality: bool,
+    ) -> Result<Option<LogicalPlan>> {
+        Ok(None)
+    }
+
+    /// Whether the name resolves to a registered table function.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn has_table_function(&self, _name: &str) -> bool {
+        false
     }
 
     /// Provides an intermediate table that is used to expose a recursive CTE

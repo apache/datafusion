@@ -3,12 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::{SubstraitProducer, to_substrait_named_struct};
+use datafusion::arrow::datatypes::Metadata;
 use datafusion::common::{
     DFSchema, ToDFSchema, not_impl_datafusion_err, substrait_datafusion_err,
 };
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{EmptyRelation, Expr, TableScan, Values, lit};
 use datafusion::scalar::ScalarValue;
+use std::collections::HashSet;
 use std::sync::Arc;
 use substrait::proto::expression::MaskExpression;
 use substrait::proto::expression::mask_expression::{StructItem, StructSelect};
@@ -50,6 +52,11 @@ pub fn from_table_scan(
     producer: &mut impl SubstraitProducer,
     scan: &TableScan,
 ) -> datafusion::common::Result<Box<Rel>> {
+    if let Some((name, _)) = scan.source.table_function_call() {
+        return Err(not_impl_datafusion_err!(
+            "Substrait NamedTable cannot represent the resolved provider and arguments of table function '{name}'"
+        ));
+    }
     let skip = scan.skip.map(i64::try_from).transpose().map_err(|_| {
         not_impl_datafusion_err!("TableScan offset exceeds the supported Int64 range")
     })?;
@@ -143,7 +150,22 @@ pub fn from_empty_relation(
     producer: &mut impl SubstraitProducer,
     e: &EmptyRelation,
 ) -> datafusion::common::Result<Box<Rel>> {
-    let base_schema = to_substrait_named_struct(producer, &e.schema)?;
+    // Folding a join to an empty relation can leave repeated names. A virtual
+    // table has no qualifiers, so give its internal columns distinct names.
+    // The root or enclosing extension carries the original output names.
+    let mut names = HashSet::new();
+    let fields = e.schema.fields();
+    let base_schema = if fields.iter().all(|f| names.insert(f.name())) {
+        to_substrait_named_struct(producer, &e.schema)?
+    } else {
+        let fields = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f.as_ref().clone().with_name(format!("c{i}")))
+            .collect();
+        let schema = DFSchema::from_unqualified_fields(fields, Metadata::default())?;
+        to_substrait_named_struct(producer, &Arc::new(schema))?
+    };
 
     let read_type = if e.produce_one_row {
         let empty_schema = Arc::new(DFSchema::empty());

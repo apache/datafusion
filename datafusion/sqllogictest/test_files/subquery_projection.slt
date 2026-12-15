@@ -543,6 +543,10 @@ NULL 3 NULL
 9 9 NULL
 5 NULL NULL
 
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT co.id, co.k, co.k IN (SELECT ci.k FROM ci WHERE ci.k = co.k GROUP BY ROLLUP(ci.k)) AS m FROM co;
 ----
@@ -563,6 +567,9 @@ physical_plan
 06)--------RepartitionExec: partitioning=Hash([k@0, __grouping_id@1], 4), input_partitions=1
 07)----------AggregateExec: mode=Partial, gby=[(NULL as k), (k@0 as k)], aggr=[]
 08)------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # The `NOT IN` filter form of the same subquery. Every row is either FALSE or
 # UNKNOWN, so no row is kept.

@@ -96,7 +96,7 @@ fn roundtrip_asof_join() -> Result<()> {
 
     for projection in [None, Some(vec![]), Some(vec![0, 5])] {
         for op in [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
-            roundtrip_test(Arc::new(AsOfJoinExec::try_new(
+            let join = AsOfJoinExec::try_new(
                 Arc::new(EmptyExec::new(Arc::clone(&left_schema))),
                 Arc::new(EmptyExec::new(Arc::clone(&right_schema))),
                 on.clone(),
@@ -106,9 +106,177 @@ fn roundtrip_asof_join() -> Result<()> {
                     Arc::new(Column::new("ts", 1)),
                 ),
                 projection.clone(),
-            )?))?;
+            )?;
+            roundtrip_test(Arc::new(join.with_projection(projection.clone())?))?;
+            let bounded = join.with_bound(Some(AsOfMatchExpr::new(
+                Arc::new(Column::new("id", 2)),
+                op,
+                Arc::new(Column::new("price", 2)),
+            )))?;
+            let bounded: Arc<dyn ExecutionPlan> = Arc::new(bounded);
+            #[cfg(feature = "json")]
+            super::roundtrip_test_json_and_return(
+                Arc::clone(&bounded),
+                &SessionContext::new(),
+            )?;
+            roundtrip_test(bounded)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let comparison = |name, index, op| {
+        let column = || Arc::new(Column::new(name, index));
+        AsOfMatchExpr::new(column(), op, column())
+    };
+    let join = AsOfJoinExec::try_new(
+        Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        Arc::new(EmptyExec::new(schema)),
+        vec![],
+        comparison("ts", 0, Operator::GtEq),
+        None,
+    )?;
+    let ordinary = physical_plan_to_bytes(Arc::new(join.with_projection(None)?))?;
+    assert!(matches!(
+        protobuf::PhysicalPlanNode::decode(ordinary)
+            .expect("encoded plan must decode")
+            .physical_plan_type,
+        Some(PhysicalPlanType::AsOfJoin(_))
+    ));
+    let bounded =
+        join.with_projection(None)?
+            .with_bound(Some(comparison("v", 1, Operator::Lt)))?;
+    let bytes = physical_plan_to_bytes(Arc::new(bounded))?;
+    let mut plan =
+        protobuf::PhysicalPlanNode::decode(bytes).expect("encoded plan must decode");
+    let Some(PhysicalPlanType::AsOfJoinWithBound(node)) = &mut plan.physical_plan_type
+    else {
+        panic!("an older reader could run this join without its bound");
+    };
+    node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
+    let ctx = SessionContext::new();
+    assert!(physical_plan_from_bytes(&plan.encode_to_vec(), &ctx.task_ctx()).is_err());
+
+    let join = join.with_bounds(Arc::from([
+        comparison("v", 1, Operator::Lt),
+        comparison("v", 1, Operator::LtEq),
+    ]))?;
+    let bytes = physical_plan_to_bytes(Arc::new(join))?;
+    physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let proto = protobuf::PhysicalPlanNode::decode(bytes).unwrap();
+    let reject = |edit: fn(&mut protobuf::AsOfJoinWithBoundsExecNode)| {
+        let mut proto = proto.clone();
+        let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
+            &mut proto.physical_plan_type
+        else {
+            panic!("multiple bounds need a distinct wire variant")
+        };
+        edit(node);
+        assert!(
+            physical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+        );
+    };
+    reject(|node| node.bounds.clear());
+    reject(|node| node.bounds.truncate(1));
+    reject(|node| node.bounds[1].op = 99);
+    reject(|node| node.bounds[1].right = None);
+    reject(|node| {
+        node.bounds[1].right = node.join.as_ref().unwrap().right_match_expr.clone()
+    });
+    reject(|node| {
+        let left = node.bounds[1].left.as_mut().unwrap();
+        let Some(protobuf::physical_expr_node::ExprType::Column(column)) =
+            &mut left.expr_type
+        else {
+            unreachable!()
+        };
+        column.index = 5;
+    });
+    let mut interval = proto;
+    let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
+        &mut interval.physical_plan_type
+    else {
+        unreachable!();
+    };
+    node.bounds[1].op = protobuf::AsOfMatchOperator::Gt.into();
+    let restored = physical_plan_from_bytes(&interval.encode_to_vec(), &ctx.task_ctx())?;
+    let bytes = physical_plan_to_bytes(restored)?;
+    assert_eq!(protobuf::PhysicalPlanNode::decode(bytes).unwrap(), interval);
+    Ok(())
+}
+
+#[test]
+fn asof_reader_checks_bound_metadata_against_both_children() -> Result<()> {
+    use arrow::datatypes::TimeUnit::Microsecond;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let child = |ty| {
+        Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", ty, true),
+        ]))))
+    };
+    let comparison = |name, index| {
+        let column = || Arc::new(Column::new(name, index));
+        AsOfMatchExpr::new(column(), Operator::Gt, column())
+    };
+    let join = AsOfJoinExec::try_new(
+        child(DataType::Int64),
+        child(DataType::Int64),
+        vec![],
+        comparison("ts", 0),
+        None,
+    )?
+    .with_bound(Some(comparison("v", 1)))?;
+    let bytes = physical_plan_to_bytes(Arc::new(join))?;
+    let plan = protobuf::PhysicalPlanNode::decode(bytes).unwrap();
+    let ctx = SessionContext::new();
+    let read = |left, right| {
+        let mut plan = plan.clone();
+        let Some(PhysicalPlanType::AsOfJoinWithBound(node)) =
+            &mut plan.physical_plan_type
+        else {
+            unreachable!()
+        };
+        let join = node.join.as_mut().unwrap();
+        let encode = |ty| {
+            protobuf::PhysicalPlanNode::decode(physical_plan_to_bytes(child(ty)).unwrap())
+                .unwrap()
+        };
+        join.left = Some(Box::new(encode(left)));
+        join.right = Some(Box::new(encode(right)));
+        physical_plan_from_bytes(&plan.encode_to_vec(), &ctx.task_ctx())
+    };
+    let utc = DataType::Timestamp(Microsecond, Some("UTC".into()));
+    read(utc.clone(), utc.clone())?;
+    assert!(
+        read(
+            utc,
+            DataType::Timestamp(Microsecond, Some("Europe/Paris".into()))
+        )
+        .is_err()
+    );
+    let price = DataType::Decimal128(22, 4);
+    read(price.clone(), price.clone())?;
+    assert!(read(price, DataType::Decimal128(22, 3)).is_err());
+    for ty in [
+        DataType::Utf8View,
+        DataType::LargeBinary,
+        DataType::FixedSizeBinary(8),
+        DataType::Boolean,
+    ] {
+        read(ty.clone(), ty)?;
+    }
+    assert!(read(DataType::Utf8View, DataType::BinaryView).is_err());
+    assert!(read(DataType::FixedSizeBinary(1), DataType::FixedSizeBinary(2)).is_err());
     Ok(())
 }
 

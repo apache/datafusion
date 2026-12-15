@@ -11,12 +11,13 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, ScalarValue};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
     logical_plan::LogicalPlan,
@@ -83,15 +84,43 @@ pub(crate) fn is_duplicate_insensitive_aggregate(mut expr: &Expr) -> bool {
     ignores_duplicates && is_repeatable(expr)
 }
 
-/// Return the expression schema for a MERGE DML node.
-pub(crate) fn merge_into_schema(plan: &LogicalPlan) -> Result<Option<DFSchema>> {
-    let LogicalPlan::Dml(dml) = plan else {
-        return Ok(None);
-    };
-    let WriteOp::MergeInto(_) = &dml.op else {
-        return Ok(None);
-    };
-    dml.merge_schema().map(Some)
+/// Most plan expressions see the inputs. MERGE also sees its target, and
+/// pushed predicates can use columns omitted from a scan's projection.
+pub(crate) fn expression_input_schema(plan: &LogicalPlan) -> Result<DFSchemaRef> {
+    use datafusion_expr::utils::merge_schema;
+
+    Ok(match plan {
+        LogicalPlan::Dml(dml) if matches!(dml.op, WriteOp::MergeInto(_)) => {
+            Arc::new(dml.merge_schema()?)
+        }
+        LogicalPlan::TableScan(scan) => Arc::new(DFSchema::try_from_qualified_schema(
+            scan.table_name.clone(),
+            &scan.source.schema(),
+        )?),
+        _ => match plan.inputs().as_slice() {
+            [input] => Arc::clone(input.schema()),
+            inputs => Arc::new(merge_schema(inputs)),
+        },
+    })
+}
+
+/// Reuse the input scope unless the node supplies a different scope for
+/// some expressions. Construct the extra context only if needed.
+pub(crate) fn map_expressions_with_scope<T>(
+    plan: LogicalPlan,
+    input: &T,
+    scope: impl FnOnce(&DFSchemaRef) -> T,
+    mut rewrite: impl FnMut(Expr, &T) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Extension(extension) = &plan
+        && let Some(expansion) = extension
+            .node
+            .as_any()
+            .downcast_ref::<TableFunctionExpansion>()
+    {
+        return expansion.map_expressions_with_scope(input, scope, rewrite);
+    }
+    plan.map_expressions(|expr| rewrite(expr, input))
 }
 
 /// Invokes `f` with the index, within `schema`, of every column referenced by

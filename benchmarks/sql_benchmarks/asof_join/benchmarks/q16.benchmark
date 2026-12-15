@@ -1,0 +1,8 @@
+# The first seven eighths of the request IDs are multiples of 256, all in key 11.
+template sql_benchmarks/asof_join/lateral.benchmark.template
+QUERY_NUMBER=16
+REQUEST_ID=CASE WHEN value < 57344 THEN value * 256 ELSE value END
+UPPER_V=k
+LOWER_V=k - 8
+PREDICATE=i.v < l.upper_v
+KEY_EQUALITY=ON l.k = r.k

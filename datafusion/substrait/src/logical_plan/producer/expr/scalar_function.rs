@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::extensions::{
+    FUNCTION_IMPLEMENTATION_OPTION, REGISTRY_UDF_IMPLEMENTATION, SET_KEY_IMPLEMENTATION,
+};
 use crate::logical_plan::producer::{
     SubstraitProducer, to_substrait_type, to_substrait_type_from_field,
 };
@@ -9,6 +12,9 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::datatype::FieldExt;
 use datafusion::common::{
     DFSchemaRef, internal_datafusion_err, not_impl_err, substrait_err,
+};
+use datafusion::logical_expr::set_operation::{
+    NORMALIZE_SET_KEY, is_normalize_set_key_udf,
 };
 use datafusion::logical_expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
@@ -23,15 +29,31 @@ pub fn from_scalar_function(
     fun: &expr::ScalarFunction,
     schema: &DFSchemaRef,
 ) -> datafusion::common::Result<Expression> {
+    let implementation = if is_normalize_set_key_udf(&fun.func) {
+        Some(SET_KEY_IMPLEMENTATION)
+    } else if fun.name().eq_ignore_ascii_case(NORMALIZE_SET_KEY) {
+        Some(REGISTRY_UDF_IMPLEMENTATION)
+    } else {
+        None
+    };
     let (_, output_field) = Expr::ScalarFunction(fun.clone()).to_field(schema)?;
-    from_function(
+    let mut expression = from_function(
         producer,
         fun.name(),
         &fun.args,
         output_field.data_type(),
         output_field.is_nullable(),
         schema,
-    )
+    )?;
+    if let Some(implementation) = implementation
+        && let Some(RexType::ScalarFunction(call)) = &mut expression.rex_type
+    {
+        call.options.push(FunctionOption {
+            name: FUNCTION_IMPLEMENTATION_OPTION.to_owned(),
+            preference: vec![implementation.to_owned()],
+        });
+    }
+    Ok(expression)
 }
 
 pub fn from_higher_order_function(

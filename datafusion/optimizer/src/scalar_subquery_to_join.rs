@@ -79,10 +79,11 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Filter(filter) => {
-                let physical_uncorrelated = config
-                    .options()
-                    .optimizer
-                    .enable_physical_uncorrelated_scalar_subquery;
+                let options = &config.options().optimizer;
+                let physical_uncorrelated = options
+                    .enable_physical_uncorrelated_scalar_subquery
+                    || (options.enable_top_down_decorrelation
+                        && guarded_scalar(&filter.predicate));
                 // Optimization: skip the rest of the rule and its copies if
                 // there are no scalar subqueries this rule should rewrite
                 if !contains_scalar_subquery_to_rewrite(
@@ -140,10 +141,11 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                 Ok(Transformed::yes(new_plan))
             }
             LogicalPlan::Projection(projection) => {
-                let physical_uncorrelated = config
-                    .options()
-                    .optimizer
-                    .enable_physical_uncorrelated_scalar_subquery;
+                let options = &config.options().optimizer;
+                let physical_uncorrelated = options
+                    .enable_physical_uncorrelated_scalar_subquery
+                    || (options.enable_top_down_decorrelation
+                        && projection.expr.iter().any(guarded_scalar));
                 // Optimization: skip the rest of the rule and its copies if there
                 // are no scalar subqueries this rule should rewrite
                 if !projection.expr.iter().any(|expr| {
@@ -232,6 +234,16 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     }
 }
 
+fn requires_physical(subquery: &Subquery) -> bool {
+    matches!(subquery.subquery.as_ref(), LogicalPlan::Extension(extension)
+        if extension.node.as_any().is::<datafusion_expr::dependent_scalar::ScalarCapture>())
+}
+
+fn guarded_scalar(expr: &Expr) -> bool {
+    expr.exists(|node| Ok(node.short_circuits() && node.contains_scalar_subquery()))
+        .expect("infallible")
+}
+
 /// Returns true if the expression contains a scalar subquery that this rule
 /// should rewrite to a join.
 ///
@@ -244,7 +256,7 @@ fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool)
         Ok(matches!(
             expr,
             Expr::ScalarSubquery(sq)
-                if !physical_uncorrelated || !sq.outer_ref_columns.is_empty()
+                if (!physical_uncorrelated && !requires_physical(sq)) || !sq.outer_ref_columns.is_empty()
         ))
     })
     .expect("Inner is always Ok")
@@ -266,7 +278,7 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
             // rewritten — uncorrelated ones are handled later by the physical
             // planner. When false, both are rewritten.
             Expr::ScalarSubquery(ref subquery)
-                if !self.physical_uncorrelated
+                if (!self.physical_uncorrelated && !requires_physical(subquery))
                     || !subquery.outer_ref_columns.is_empty() =>
             {
                 let subquery = subquery.clone();
@@ -334,7 +346,13 @@ fn build_join(
     // `build_join` also handles uncorrelated scalar subqueries (as a left
     // join with `Boolean(true)`) when the
     // `enable_physical_uncorrelated_scalar_subquery` option is disabled.
-    let subquery_plan = subquery.subquery.as_ref();
+    // The generated join alias now identifies this scalar use.
+    let subquery_plan = match subquery.subquery.as_ref() {
+        LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence() => {
+            alias.input.as_ref()
+        }
+        plan => plan,
+    };
     let mut pull_up = PullUpCorrelatedExpr::new().with_need_handle_count_bug(true);
     let decorrelated_subquery = subquery_plan.clone().rewrite(&mut pull_up).data()?;
     if !pull_up.can_pull_up {

@@ -4,16 +4,256 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use datafusion_common::tree_node::TreeNodeContainer;
+use arrow::datatypes::DataType;
+use datafusion_common::tree_node::{TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, HashMap, Result, TableReference,
+    Column, DFSchema, HashMap, JoinType, NullEquality, Result, TableReference,
+    not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
+use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr::{Alias, UNNEST_COLUMN_PREFIX};
-use datafusion_expr::{Expr, LogicalPlan, Projection, Sort, SortExpr};
+use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::logical_plan::{InvariantLevel, Subquery};
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_expr::{
+    Expr, ExprSchemable, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Operator,
+    Projection, Sort, SortExpr, UserDefinedLogicalNodeCore, cast, lit, when,
+};
 use sqlparser::ast::Ident;
 
-/// Normalize the schema of a union plan to remove qualifiers from the schema fields and sort expressions.
+// Keep the scalar in its original branch. In particular, an empty aggregate
+// is only evaluated when a left join found no group for this binding.
+pub(super) fn restore_dependent_scalars(
+    plan: LogicalPlan,
+    scoped: &mut super::Unparser,
+) -> Result<LogicalPlan> {
+    plan.transform_up(|mut node| {
+        let output = Arc::clone(node.schema());
+        let (input, expressions) = match &mut node {
+            LogicalPlan::Projection(p) => (&mut p.input, p.expr.as_slice()),
+            LogicalPlan::Filter(f) => (&mut f.input, std::slice::from_ref(&f.predicate)),
+            _ => return Ok(Transformed::no(node)),
+        };
+        let original = Arc::clone(input.schema());
+        let mut computed = Vec::new();
+        let mut qualify = false;
+        for expr in expressions {
+            expr.apply(|expr| {
+                if let Expr::ScalarFunction(call) = expr
+                    && call.func.inner().is::<DependentScalar>()
+                {
+                    for binding in call.args.iter().skip(1) {
+                        if let Expr::Column(column) = binding {
+                            qualify |= column.relation.is_none();
+                        } else if !computed.contains(binding) {
+                            check_scalar_binding(binding, &original)?;
+                            computed.push(binding.clone());
+                            qualify = true;
+                        }
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        // Filter pushdown can strip both aliases from a comparison of two
+        // VALUES inputs. A fresh name keeps the inner columns from shadowing
+        // the caller's fields, even if some already have qualifiers.
+        if qualify {
+            let mut source = LogicalPlanBuilder::from(Arc::clone(input));
+            if !computed.is_empty()
+                || matches!(
+                    input.as_ref(),
+                    LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)
+                )
+            {
+                let mut columns: Vec<_> =
+                    original.columns().into_iter().map(Expr::Column).collect();
+                for binding in &computed {
+                    columns.push(
+                        binding.clone().alias(scoped.next_input_name("__capture")?),
+                    );
+                }
+                source = source.project(columns)?;
+            }
+            *input =
+                Arc::new(source.alias(scoped.next_input_name("__scalar")?)?.build()?);
+        }
+        let schema = Arc::clone(input.schema());
+        let bind = |expr: &Expr| -> Result<Expr> {
+            let slot = match expr {
+                Expr::Column(column) => original.index_of_column(column)?,
+                _ => {
+                    let Some(i) = computed.iter().position(|arg| arg == expr) else {
+                        return not_impl_err!(
+                            "No caller field for scalar binding {expr}"
+                        );
+                    };
+                    original.fields().len() + i
+                }
+            };
+            Ok(Expr::Column(Column::from(schema.qualified_field(slot))))
+        };
+        let names = NamePreserver::new(&node);
+        let restored = node.map_expressions(|expr| {
+            if !qualify && !expr.contains_scalar_subquery() {
+                return Ok(Transformed::no(expr));
+            }
+            let name = names.save(&expr);
+            Ok(expr
+                .transform_down(|mut expr| {
+                    if qualify && matches!(expr, Expr::Column(_)) {
+                        return bind(&expr).map(Transformed::yes);
+                    }
+                    if let Expr::ScalarFunction(call) = &mut expr
+                        && let Some(demand) =
+                            call.func.inner().downcast_ref::<DependentScalar>()
+                    {
+                        if qualify {
+                            for binding in call.args.iter_mut().skip(1) {
+                                *binding = bind(binding)?;
+                            }
+                        }
+                        return restore_scalar_subquery(demand, &call.args, &schema)
+                            .map(Transformed::yes);
+                    }
+                    Ok(Transformed::no(expr))
+                })?
+                .update_data(|expr| name.restore(expr)))
+        })?;
+        if !qualify {
+            return Ok(restored);
+        }
+        // An enclosing SELECT or ORDER BY still sees the original owners.
+        // Extra arguments belong only to this filter or projection.
+        let columns = restored
+            .data
+            .schema()
+            .columns()
+            .into_iter()
+            .take(output.fields().len())
+            .map(Expr::Column)
+            .collect();
+        Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new_with_schema(columns, Arc::new(restored.data), output)?,
+        )))
+    })
+    .data()
+}
+
+// A caller projection evaluates its expressions even on inactive rows.
+// Int64 addition, subtraction and multiplication use wrapping kernels.
+// Inlining a cast inside the subquery could lose an error on empty input.
+fn check_scalar_binding(binding: &Expr, schema: &DFSchema) -> Result<()> {
+    let unsafe_to_move = binding.exists(|arg| {
+        Ok(match arg {
+            Expr::Column(_) | Expr::Literal(_, _) => false,
+            Expr::BinaryExpr(binary)
+                if matches!(
+                    binary.op,
+                    Operator::Plus | Operator::Minus | Operator::Multiply
+                ) =>
+            {
+                binary.left.get_type(schema)? != DataType::Int64
+                    || binary.right.get_type(schema)? != DataType::Int64
+            }
+            _ => true,
+        })
+    })?;
+    if unsafe_to_move {
+        return not_impl_err!(
+            "SQL cannot move a potentially fallible or volatile scalar binding out of its guard"
+        );
+    }
+    Ok(())
+}
+
+fn restore_scalar_subquery(
+    demand: &DependentScalar,
+    args: &[Expr],
+    schema: &DFSchema,
+) -> Result<Expr> {
+    let [Expr::ScalarSubquery(body), bindings @ ..] = args else {
+        return not_impl_err!(
+            "Dependent scalar requires a scalar subquery as its first argument"
+        );
+    };
+    let alias = match body.subquery.as_ref() {
+        LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence() => alias,
+        _ => return not_impl_err!("Dependent scalar has no occurrence"),
+    };
+    let fields = bindings
+        .iter()
+        .map(|binding| {
+            let Expr::Column(column) = binding else {
+                return not_impl_err!(
+                    "A dependent scalar can only capture input columns"
+                );
+            };
+            schema.qualified_field_from_column(column)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Only this body's immediate expressions read these slots. A nested
+    // subquery can own a different binding at the same ordinal.
+    let restore_capture = |expr| {
+        if let Expr::ScalarSubquery(query) = &expr
+            && let LogicalPlan::Extension(ext) = query.subquery.as_ref()
+            && let Some(capture) = ext.node.as_any().downcast_ref::<ScalarCapture>()
+        {
+            let slot = capture.slot();
+            let Some(&(qualifier, field)) = fields.get(slot) else {
+                return not_impl_err!(
+                    "No input column for dependent scalar capture {slot}"
+                );
+            };
+            let column = Column::new(qualifier.cloned(), field.name());
+            if field.data_type() != query.subquery.schema().field(0).data_type() {
+                return not_impl_err!(
+                    "Dependent scalar capture {slot} has a different type from '{column}'"
+                );
+            }
+            return Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                Arc::clone(field),
+                column,
+            )));
+        }
+        Ok(Transformed::no(expr))
+    };
+    let input = alias
+        .input
+        .as_ref()
+        .clone()
+        .transform_up(|node| {
+            node.map_expressions(|expr| expr.transform_up(restore_capture))
+        })
+        .data()?;
+    let captures = input.all_out_ref_exprs();
+    if captures.is_empty() && !demand.memoize() {
+        return not_impl_err!(
+            "SQL would share a per-row scalar without a captured column"
+        );
+    }
+    // A SELECT of one captured field without FROM returns exactly that
+    // value. Keeping it in the caller also preserves aggregate ownership.
+    if let LogicalPlan::Projection(p) = &input
+        && matches!(p.input.as_ref(), LogicalPlan::EmptyRelation(e) if e.produce_one_row)
+        && let [expr] = p.expr.as_slice()
+        && let Expr::OuterReferenceColumn(_, column) = expr.clone().unalias()
+    {
+        return Ok(Expr::Column(column));
+    }
+    Ok(Expr::ScalarSubquery(Subquery {
+        subquery: Arc::new(LogicalPlan::SubqueryAlias(
+            alias.with_input(Arc::new(input))?,
+        )),
+        outer_ref_columns: captures,
+        spans: body.spans.clone(),
+    }))
+}
+
+/// Restore lateral joins and normalize sorts before binding each SELECT's inputs.
+/// A sort key omitted from the output can remove a projection boundary.
+/// UNION erases qualifiers in both the output and its sort expressions.
 ///
 /// DataFusion will return an error if two columns in the schema have the same name with no table qualifiers.
 /// There are certain types of UNION queries that can result in having two columns with the same name, and the
@@ -40,10 +280,47 @@ use sqlparser::ast::Ident;
 /// ```
 ///
 /// Which would result in a SQL error, as `table1.foo` is not a valid reference in the context of the UNION.
-pub(super) fn normalize_union_schema(plan: &LogicalPlan) -> Result<LogicalPlan> {
+pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
-
     let transformed_plan = plan.transform_up(|plan| match plan {
+        LogicalPlan::Join(_) => plan.map_children(|input| {
+            if matches!(input, LogicalPlan::Window(_)) {
+                return Ok(Transformed::yes(project_window_columns(Arc::new(input))?));
+            }
+            // A join reads the groups and aggregate values in schema order.
+            // Without its own SELECT, the aggregate would group the joined rows.
+            if matches!(input, LogicalPlan::Aggregate(_)) {
+                let columns = input.schema().columns();
+                let projection =
+                    LogicalPlanBuilder::from(input).project(columns)?.build()?;
+                return Ok(Transformed::yes(projection));
+            }
+            Ok(Transformed::no(input))
+        }),
+        LogicalPlan::Extension(ref extension) => {
+            let Some(expansion) = extension
+                .node
+                .as_any()
+                .downcast_ref::<TableFunctionExpansion>()
+            else {
+                return Ok(Transformed::no(plan));
+            };
+            expansion.check_invariants(InvariantLevel::Always)?;
+            if TableFunctionExpansion::from_lateral(&plan).is_some() {
+                return Ok(Transformed::no(plan));
+            }
+            Ok(Transformed::yes(restore_lateral_join(expansion)?))
+        }
+        LogicalPlan::Projection(_) | LogicalPlan::Window(_) => restore_set_keys(plan)?
+            .transform_data(|plan| {
+                if let LogicalPlan::Projection(p) = &plan
+                    && let Some(rewritten) =
+                        rewrite_plan_for_sort_on_non_projected_fields(p)
+                {
+                    return Ok(Transformed::yes(rewritten));
+                }
+                Ok(Transformed::no(plan))
+            }),
         LogicalPlan::Union(mut union) => {
             let schema = Arc::unwrap_or_clone(union.schema);
             let schema = schema.strip_qualifiers();
@@ -68,6 +345,120 @@ pub(super) fn normalize_union_schema(plan: &LogicalPlan) -> Result<LogicalPlan> 
     transformed_plan.data()
 }
 
+// DISTINCT ON partitions a window directly. INTERSECT ALL and EXCEPT ALL
+// project the same keys before numbering occurrences. Both need the input
+// type before the SELECT folds projections or changes column names.
+fn restore_set_keys(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn key_column(expr: &Expr) -> Option<&Expr> {
+        if let Expr::ScalarFunction(call) = expr
+            && datafusion_expr::set_operation::is_normalize_set_key_udf(&call.func)
+            && let [key @ Expr::Column(_)] = call.args.as_slice()
+        {
+            return Some(key);
+        }
+        None
+    }
+
+    let schema = Arc::clone(plan.inputs()[0].schema());
+    let names = NamePreserver::new(&plan);
+    plan.map_expressions(|expr| {
+        if !expr.exists(|expr| Ok(key_column(expr).is_some()))? {
+            return Ok(Transformed::no(expr));
+        }
+        let name = names.save(&expr);
+        Ok(expr
+            .transform_down(|expr| {
+                if let Some(key) = key_column(&expr)
+                    && let ty @ (DataType::Float32 | DataType::Float64) =
+                        key.get_type(&schema)?
+                {
+                    // Equality merges signed zeros. Keep every other bit, including
+                    // NaN payloads, and never evaluate a computed argument twice.
+                    let zero = cast(lit(0), ty);
+                    let normalized = when(key.clone().eq(zero.clone()), zero)
+                        .otherwise(key.clone())?;
+                    return Ok(Transformed::yes(normalized));
+                }
+                Ok(Transformed::no(expr))
+            })?
+            .update_data(|expr| name.restore(expr)))
+    })
+}
+
+// Lowering moved the left input into the expansion. Recover the join before
+// binding so nested joins, derived inputs and ON all see the same SQL scopes.
+fn restore_lateral_join(expansion: &TableFunctionExpansion) -> Result<LogicalPlan> {
+    let input = expansion.inputs()[0];
+    let schema = expansion.schema();
+    let generated = expansion
+        .predicate_schema()?
+        .iter()
+        .skip(input.schema().fields().len())
+        .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+        .collect();
+    let generated = DFSchema::new_with_metadata(generated, schema.metadata().clone())?;
+    let owner = generated.qualified_field(0).0;
+    if generated.iter().any(|(qualifier, _)| qualifier != owner) {
+        return not_impl_err!(
+            "A lateral table function must have a single output relation"
+        );
+    }
+    let owner = owner.cloned();
+    let args = expansion
+        .args()
+        .iter()
+        .cloned()
+        .map(|arg| {
+            arg.transform_up(|expr| {
+                let Expr::Column(column) = expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let (q, field) = input.schema().qualified_field_from_column(&column)?;
+                Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    Column::new(q.cloned(), field.name()),
+                )))
+            })
+            .data()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let right = expansion.with_input(
+        Arc::new(LogicalPlanBuilder::empty(true).build()?),
+        args,
+        None,
+        false,
+        Arc::new(generated),
+    );
+    let right = LogicalPlan::Subquery(Subquery {
+        outer_ref_columns: right.all_out_ref_exprs(),
+        subquery: Arc::new(right),
+        spans: Default::default(),
+    });
+    let right = if let Some(owner) = owner {
+        LogicalPlanBuilder::from(right).alias(owner)?.build()?
+    } else {
+        right
+    };
+    let mut filter = expansion.filter().cloned();
+    let kind = if expansion.preserve_empty() {
+        filter.get_or_insert_with(|| lit(true));
+        JoinType::Left
+    } else {
+        JoinType::Inner
+    };
+    let join = Join::try_new(
+        Arc::new(input.clone()),
+        Arc::new(right),
+        vec![],
+        filter,
+        kind,
+        JoinConstraint::On,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    Ok(LogicalPlan::Join(join))
+}
+
 /// Rewrite sort expressions that have a UNION plan as their input to remove the table reference.
 fn rewrite_sort_expr_for_union(exprs: Vec<SortExpr>) -> Result<Vec<SortExpr>> {
     let sort_exprs = exprs
@@ -86,69 +477,33 @@ fn rewrite_sort_expr_for_union(exprs: Vec<SortExpr>) -> Result<Vec<SortExpr>> {
     Ok(sort_exprs)
 }
 
-/// Rewrite Filter plans that have a Window as their input by inserting a SubqueryAlias.
-///
-/// When a Filter directly operates on a Window plan, it can cause issues during SQL unparsing
-/// because window functions in a WHERE clause are not valid SQL. The solution is to wrap
-/// the Window plan in a SubqueryAlias, effectively creating a derived table.
-///
-/// Example transformation:
-///
-/// Filter: condition
-///   Window: window_function
-///     TableScan: table
-///
-/// becomes:
-///
-/// Filter: condition
-///   SubqueryAlias: __qualify_subquery
-///     Projection: table.column1, table.column2
-///       Window: window_function
-///         TableScan: table
+// Both a join and a filter outside the window need to read named
+// results. Preserve the input owners until the SELECT binds its table.
+fn project_window_columns(input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+    let schema = Arc::clone(input.schema());
+    let columns = schema
+        .iter()
+        .map(|(qualifier, field)| {
+            Expr::Column(Column::from((qualifier, field)))
+                .alias_qualified(qualifier.cloned(), field.name())
+        })
+        .collect();
+    Ok(LogicalPlan::Projection(Projection::try_new_with_schema(
+        columns, input, schema,
+    )?))
+}
+
 pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let transformed_plan = plan.transform_up(|plan| match plan {
-        // Check if the filter's input is a Window plan
-        LogicalPlan::Filter(mut filter) => {
-            if matches!(&*filter.input, LogicalPlan::Window(_)) {
-                // Create a SubqueryAlias around the Window plan
-                let qualifier = filter
-                    .input
-                    .schema()
-                    .iter()
-                    .find_map(|(q, _)| q)
-                    .map(|q| q.to_string())
-                    .unwrap_or_else(|| "__qualify_subquery".to_string());
-
-                // for Postgres, name of column for 'rank() over (...)' is 'rank'
-                // but in Datafusion, it is 'rank() over (...)'
-                // without projection, it's still an invalid sql in Postgres
-
-                let project_exprs = filter
-                    .input
-                    .schema()
-                    .iter()
-                    .map(|(_, f)| datafusion_expr::col(f.name()).alias(f.name()))
-                    .collect::<Vec<_>>();
-
-                let input =
-                    datafusion_expr::LogicalPlanBuilder::from(Arc::clone(&filter.input))
-                        .project(project_exprs)?
-                        .build()?;
-
-                let subquery_alias =
-                    datafusion_expr::SubqueryAlias::try_new(Arc::new(input), qualifier)?;
-
-                filter.input = Arc::new(LogicalPlan::SubqueryAlias(subquery_alias));
-                Ok(Transformed::yes(LogicalPlan::Filter(filter)))
-            } else {
-                Ok(Transformed::no(LogicalPlan::Filter(filter)))
-            }
+    plan.transform_up(|mut plan| {
+        if let LogicalPlan::Filter(filter) = &mut plan
+            && matches!(filter.input.as_ref(), LogicalPlan::Window(_))
+        {
+            filter.input = Arc::new(project_window_columns(Arc::clone(&filter.input))?);
+            return Ok(Transformed::yes(plan));
         }
-
-        _ => Ok(Transformed::no(plan)),
-    });
-
-    transformed_plan.data()
+        Ok(Transformed::no(plan))
+    })
+    .data()
 }
 
 /// Rewrite logic plan for query that order by columns are not in projections
@@ -170,9 +525,7 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
 ///       TableScan: j2
 ///
 /// This prevents the original plan generate query with derived table but missing alias.
-pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
-    p: &Projection,
-) -> Option<LogicalPlan> {
+fn rewrite_plan_for_sort_on_non_projected_fields(p: &Projection) -> Option<LogicalPlan> {
     let LogicalPlan::Sort(sort) = p.input.as_ref() else {
         return None;
     };
@@ -282,7 +635,8 @@ pub(super) fn rewrite_plan_for_sort_on_non_projected_fields(
             }
         }
 
-        inner_p.expr.clone_from(&new_exprs);
+        inner_p.expr = new_exprs;
+        inner_p.schema = Arc::clone(&p.schema);
         sort.input = Arc::new(LogicalPlan::Projection(inner_p));
 
         Some(LogicalPlan::Sort(sort))
