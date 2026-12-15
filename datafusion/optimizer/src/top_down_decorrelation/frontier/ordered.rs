@@ -2,16 +2,14 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::sync::LazyLock;
-
 use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
-use datafusion_expr::row_number::RowNumber;
+use datafusion_expr::row_number::{RowNumber, row_number_udwf};
 use datafusion_expr::set_operation::normalize_set_key_udf;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     DistinctOn, EmptyRelation, FetchType, Limit, SkipType, Sort, Volatility, Window,
-    WindowFrame, WindowFunctionDefinition, WindowUDF,
+    WindowFrame, WindowFunctionDefinition,
 };
 
 use crate::simplify_expressions::ExprSimplifier;
@@ -511,10 +509,8 @@ impl Frontier<'_> {
         partition_by: Vec<Expr>,
         order_by: Vec<SortExpr>,
     ) -> Result<(LogicalPlan, Column)> {
-        static ROW_NUMBER: LazyLock<Arc<WindowUDF>> =
-            LazyLock::new(|| Arc::new(WindowUDF::from(RowNumber::new())));
         let name = self.name();
-        let mut function = WindowFunction::new(Arc::clone(&ROW_NUMBER), vec![]);
+        let mut function = WindowFunction::new(row_number_udwf(), vec![]);
         function.params.partition_by = partition_by;
         function.params.window_frame =
             WindowFrame::new((!order_by.is_empty()).then_some(false));

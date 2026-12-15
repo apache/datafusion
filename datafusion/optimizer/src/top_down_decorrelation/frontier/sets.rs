@@ -2,24 +2,16 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion_expr::logical_plan::Extension;
 use datafusion_expr::set_operation::SetOperation;
 
 use super::*;
 
-pub(in crate::top_down_decorrelation) fn operation(
-    extension: &Extension,
-) -> Option<&SetOperation> {
-    extension.node.as_any().downcast_ref()
-}
-
 pub(super) fn has_set(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|plan| {
-        Ok(match plan {
-            LogicalPlan::Distinct(Distinct::All(_)) | LogicalPlan::Union(_) => true,
-            LogicalPlan::Extension(extension) => operation(extension).is_some(),
-            _ => false,
-        })
+        Ok(matches!(
+            plan,
+            LogicalPlan::Distinct(Distinct::All(_)) | LogicalPlan::Union(_)
+        ) || set_operation(plan).is_some())
     })
 }
 

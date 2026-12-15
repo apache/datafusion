@@ -5,9 +5,9 @@
 //! `row_number` window function implementation
 
 #[doc(inline)]
-pub use datafusion_expr::row_number::RowNumber;
+pub use datafusion_expr::row_number::{RowNumber, row_number_udwf};
 
-define_udwf_and_expr!(
+create_udwf_expr!(
     RowNumber,
     row_number,
     row_number_udwf,

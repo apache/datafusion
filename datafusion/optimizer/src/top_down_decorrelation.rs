@@ -25,6 +25,7 @@ use datafusion_expr::{
 };
 
 use crate::analyzer::AnalyzerRule;
+use crate::utils::{set_operation, unalias};
 
 use consumer::{Consumer, ExpressionUse, Guard};
 
@@ -313,39 +314,25 @@ impl BindingIndex {
 
     fn build_with_sql(plan: &LogicalPlan, original: &LogicalPlan) -> Result<Self> {
         let mut index = Self::default();
-        index.collect_sql(original)?;
+        // A projection can carry annotations for a capture lower in the plan.
+        // Index them before resolving references in evaluation order.
+        original.apply_with_subqueries(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && let Some(sql) = projection.sql_bindings()
+            {
+                index
+                    .sql_references
+                    .extend(sql.references.iter().map(|reference| {
+                        (Arc::as_ptr(&reference.reference), reference.clone())
+                    }));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         index.visit(plan, InputEdge::Root, &mut vec![])?;
         index
             .volatile_ctes
             .retain(|_, owner| index.dependencies[*owner].is_correlated());
         Ok(index)
-    }
-
-    // An annotation can live on a projection above the operator that captured
-    // a reference. Index it before traversing evaluation edges.
-    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-    fn collect_sql(&mut self, plan: &LogicalPlan) -> Result<()> {
-        if let LogicalPlan::Projection(projection) = plan
-            && let Some(sql) = projection.sql_bindings()
-        {
-            self.sql_references.extend(
-                sql.references.iter().map(|reference| {
-                    (Arc::as_ptr(&reference.reference), reference.clone())
-                }),
-            );
-        }
-        for input in plan.inputs() {
-            self.collect_sql(input)?;
-        }
-        plan.apply_expressions(|expr| {
-            expr.apply(|expr| {
-                if let Some(subquery) = subquery(expr) {
-                    self.collect_sql(&subquery.subquery)?;
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })?;
-        Ok(())
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
-use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name};
+use crate::utils::{aggregate_emits_on_empty_input, replace_qualified_name, unalias};
 
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
@@ -1170,11 +1170,7 @@ fn add_partition_by(expr: &Expr, cols: &BTreeSet<Column>) -> Expr {
 /// Whether the window function `expr` lists each of `cols` as a plain
 /// `PARTITION BY` column.
 fn partitions_by_all(expr: &Expr, cols: &BTreeSet<Column>) -> bool {
-    let mut expr = expr;
-    while let Expr::Alias(Alias { expr: inner, .. }) = expr {
-        expr = inner;
-    }
-    let Expr::WindowFunction(window_fun) = expr else {
+    let Expr::WindowFunction(window_fun) = unalias(expr) else {
         return false;
     };
     let partition_by = &window_fun.params.partition_by;

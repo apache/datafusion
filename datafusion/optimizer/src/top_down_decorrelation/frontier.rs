@@ -383,13 +383,6 @@ fn total_with_consumers(
     })
 }
 
-pub(super) fn unalias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    expr
-}
-
 // The native membership join can carry a computed comparison value and a
 // separate correlation key. When they need different values from the same
 // input slot, keep the computation and correlation in their original order.
@@ -584,8 +577,7 @@ fn finite(
         LogicalPlan::TableScan(scan)
             if !aggregate_admission.speculative
                 && scan.source.cte_work_table_name().is_some() => {}
-        LogicalPlan::Extension(extension)
-            if sets::operation(extension).is_some_and(sets::total_set_comparisons) => {}
+        plan if set_operation(plan).is_some_and(sets::total_set_comparisons) => {}
         LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
         LogicalPlan::TableScan(scan) if aggregate_admission.scans.admits(scan) => {}
         LogicalPlan::Projection(projection) => {
@@ -1307,8 +1299,7 @@ impl<'a> Frontier<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 self.union(plan, union, &inputs)
             }
-            LogicalPlan::Extension(extension) if sets::operation(extension).is_some() => {
-                let set = sets::operation(extension).expect("admitted set operation");
+            plan if let Some(set) = set_operation(plan) => {
                 let (left, right) = set.sides();
                 let left_result = child(self, left, 0)?;
                 let right_result = child(self, right, 1)?;
@@ -1465,8 +1456,7 @@ fn replace_consumers(
 }
 
 pub(super) fn column_at(schema: &DFSchema, slot: usize) -> Expr {
-    let (relation, field) = schema.qualified_field(slot);
-    Expr::Column(Column::new(relation.cloned(), field.name()))
+    Expr::Column(schema.qualified_field(slot).into())
 }
 
 fn representative(input: &RewrittenSubtree, binding: &Binding) -> Result<Expr> {

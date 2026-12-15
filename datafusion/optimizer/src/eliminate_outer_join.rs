@@ -6,6 +6,7 @@
 //! filters make the outer rows unnecessary (e.g. `LEFT`/`RIGHT` to `INNER`,
 //! and `FULL` to `LEFT`/`RIGHT`/`INNER`).
 use crate::push_down_filter::replace_cols_by_name;
+use crate::utils::unalias;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::{Column, DFSchema, Result, qualified_name};
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, Projection};
@@ -202,14 +203,6 @@ fn rewrap_projections(
         current = LogicalPlan::Projection(p);
     }
     current
-}
-
-fn unalias(expr: &Expr) -> &Expr {
-    if let Expr::Alias(a) = expr {
-        unalias(&a.expr)
-    } else {
-        expr
-    }
 }
 
 pub fn eliminate_outer(

@@ -6,6 +6,7 @@
 //! into a `first_value` aggregate.
 
 use crate::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
+use crate::utils::unalias;
 use crate::{OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -141,7 +142,7 @@ impl OptimizerRule for ReplaceFilterTop1 {
                     if qualifier.is_none() && field.name() == &rn_col.name {
                         lit(1u64).alias(field.name())
                     } else {
-                        Expr::Column(Column::new(qualifier.cloned(), field.name()))
+                        Expr::Column((qualifier, field).into())
                     }
                 })
                 .collect::<Vec<_>>(),
@@ -275,21 +276,13 @@ fn rn_passthrough_column(projection: &Projection, rn_col: &Column) -> Option<Col
                 // rn exposed under more than one output column.
                 return None;
             }
-            rn_output = Some(Column::new(qualifier.cloned(), field.name().clone()));
+            rn_output = Some((qualifier, field).into());
         } else if expr.column_refs().iter().any(|c| *c == rn_col) {
             // rn used inside a non-passthrough (like a computed) expression.
             return None;
         }
     }
     rn_output
-}
-
-/// Unalias expression reference
-fn unalias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = alias.expr.as_ref();
-    }
-    expr
 }
 
 #[cfg(test)]
@@ -304,12 +297,11 @@ mod tests {
     use datafusion_common::DataFusionError;
     use datafusion_common::alias::AliasGenerator;
     use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::WindowFunctionDefinition;
     use datafusion_expr::col;
-    use datafusion_expr::expr::WindowFunction;
     use datafusion_expr::planner::ExprPlanner;
     use datafusion_expr::registry::FunctionRegistry;
     use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
+    use datafusion_functions_window::expr_fn::{rank, row_number};
 
     /// A minimal [`FunctionRegistry`] that only knows `first_value` (all the
     /// rewrite needs). `OptimizerContext` provides no registry on its own.
@@ -394,16 +386,11 @@ mod tests {
 
     /// Build a `row_number()` window expr with the given PARTITION BY / ORDER BY.
     fn row_number_window(partition_by: Vec<Expr>, order_by: Vec<SortExpr>) -> Expr {
-        Expr::from(WindowFunction::new(
-            WindowFunctionDefinition::WindowUDF(
-                datafusion_functions_window::row_number::row_number_udwf(),
-            ),
-            vec![],
-        ))
-        .partition_by(partition_by)
-        .order_by(order_by)
-        .build()
-        .unwrap()
+        row_number()
+            .partition_by(partition_by)
+            .order_by(order_by)
+            .build()
+            .unwrap()
     }
 
     /// `Filter(<pred over rn>) -> WindowAggr(row_number PARTITION BY .. ORDER BY c DESC) -> TableScan`.
@@ -516,7 +503,7 @@ Projection: test.a, test.b, test.c, UInt64(1) AS row_number() PARTITION BY [test
         // same projection on top of the aggregate, folding rn -> literal 1.
         let plan = top1_plan_with_projection(
             vec![col("a")],
-            |rn| vec![col("c"), col("a"), col("b"), rn.alias("rn")],
+            |rn| vec![col("c"), col("a"), col("b"), rn.alias("rank").alias("rn")],
             |rn_out| rn_out.eq(lit(1u64)),
         )?;
         let optimized = rewrite(plan)?;
@@ -598,16 +585,10 @@ Projection: test.c, test.a, test.b, UInt64(1) AS rn
     #[test]
     fn no_rewrite_not_row_number() -> Result<()> {
         let table_scan = test_table_scan()?;
-        let window = Expr::from(WindowFunction::new(
-            WindowFunctionDefinition::WindowUDF(
-                datafusion_functions_window::rank::rank_udwf(),
-            ),
-            vec![],
-        ))
-        .partition_by(vec![col("a")])
-        .order_by(vec![col("c").sort(false, true)])
-        .build()
-        .unwrap();
+        let window = rank()
+            .partition_by(vec![col("a")])
+            .order_by(vec![col("c").sort(false, true)])
+            .build()?;
         let window_plan = LogicalPlanBuilder::from(table_scan)
             .window(vec![window])?
             .build()?;

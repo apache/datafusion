@@ -11,6 +11,7 @@ use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, and_kleene, filter_record_batch, is_not_null, not, or_kleene};
 use arrow::datatypes::Schema;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::utils::get_row_at_idx;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{
     DataFusionError, HashMap, Result, ScalarValue, internal_datafusion_err, not_impl_err,
@@ -278,10 +279,7 @@ impl DemandCache {
 
         let mut values = Vec::with_capacity(rows);
         for row in 0..rows {
-            let binding = args
-                .iter()
-                .map(|array| ScalarValue::try_from_array(array, row))
-                .collect::<Result<Vec<_>>>()?;
+            let binding = get_row_at_idx(args, row)?;
             values.push(
                 self.get_bound_value(template, index, binding, memoize, context)
                     .await?,

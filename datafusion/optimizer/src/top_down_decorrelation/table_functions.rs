@@ -64,11 +64,7 @@ fn lower_correlated_unnest(unnest: &Unnest) -> Result<Option<LogicalPlan>> {
         }
     }
 
-    let args = arguments
-        .expr
-        .iter()
-        .map(|arg| frontier::unalias(arg).clone())
-        .collect();
+    let args = arguments.expr.iter().map(unalias).cloned().collect();
     let fields = unnest
         .schema
         .iter()

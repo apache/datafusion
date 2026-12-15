@@ -16,13 +16,12 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_expr::expr_rewriter::FunctionRewrite;
-use datafusion_expr::set_operation::SetOperation;
 use datafusion_expr::{Distinct, Expr, FetchType, InvariantLevel, LogicalPlan, SkipType};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
 use crate::top_down_decorrelation::{TopDownDecorrelation, inline_correlated_ctes};
-use crate::utils::log_plan;
+use crate::utils::{log_plan, set_operation, unalias};
 
 use self::function_rewrite::ApplyFunctionRewrites;
 
@@ -300,19 +299,8 @@ fn membership_input(plan: &LogicalPlan, existence_only: bool) -> Option<&Logical
     }
 }
 
-fn is_column_or_literal(mut expr: &Expr) -> bool {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    matches!(expr, Expr::Column(_) | Expr::Literal(..))
-}
-
-fn set_operation(plan: &LogicalPlan) -> Option<&SetOperation> {
-    if let LogicalPlan::Extension(extension) = plan {
-        extension.node.as_any().downcast_ref()
-    } else {
-        None
-    }
+fn is_column_or_literal(expr: &Expr) -> bool {
+    matches!(unalias(expr), Expr::Column(_) | Expr::Literal(..))
 }
 
 #[cfg(test)]

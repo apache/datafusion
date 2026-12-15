@@ -67,7 +67,7 @@ use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
-    is_restrict_null_predicate, schema_columns,
+    is_restrict_null_predicate, schema_columns, unalias,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
@@ -1746,15 +1746,6 @@ fn replace_cols_by_column(
         }
     })
     .data()
-}
-
-/// Unalias expression reference.
-fn unalias(expr: &Expr) -> &Expr {
-    if let Expr::Alias(alias) = expr {
-        unalias(&alias.expr)
-    } else {
-        expr
-    }
 }
 
 /// check whether the expression uses the columns in `check_map`.

@@ -5,7 +5,8 @@
 //! `row_number` window function implementation
 
 use crate::{
-    Documentation, LimitEffect, PartitionEvaluator, Signature, Volatility, WindowUDFImpl,
+    Documentation, LimitEffect, PartitionEvaluator, Signature, Volatility, WindowUDF,
+    WindowUDFImpl,
 };
 use arrow::datatypes::FieldRef;
 use datafusion_common::arrow::array::ArrayRef;
@@ -21,7 +22,14 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use field::WindowUDFFieldArgs;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// Returns the built-in [`WindowUDF`] for [`RowNumber`].
+pub fn row_number_udwf() -> Arc<WindowUDF> {
+    static ROW_NUMBER: LazyLock<Arc<WindowUDF>> =
+        LazyLock::new(|| Arc::new(WindowUDF::from(RowNumber::new())));
+    Arc::clone(&ROW_NUMBER)
+}
 
 /// The built-in row number window function.
 #[user_doc(

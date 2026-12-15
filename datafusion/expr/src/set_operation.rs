@@ -17,12 +17,12 @@ use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 
 use crate::expr::{Cast, WindowFunction};
 use crate::logical_plan::{Extension, UserDefinedLogicalNodeCore};
-use crate::row_number::RowNumber;
+use crate::row_number::row_number_udwf;
 use crate::utils::at_most_one;
 use crate::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, Projection,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-    Window, WindowUDF, build_join_schema, requalify_sides_if_needed,
+    Window, build_join_schema, requalify_sides_if_needed,
 };
 
 /// The bag law and intersection schema policy carried by a set operation.
@@ -481,9 +481,7 @@ fn number_rows(
     } else {
         LogicalPlan::Projection(Projection::try_new(fields, Arc::new(input))?)
     };
-    static ROW_NUMBER: LazyLock<Arc<WindowUDF>> =
-        LazyLock::new(|| Arc::new(WindowUDF::from(RowNumber::new())));
-    let mut row_number = WindowFunction::new(Arc::clone(&ROW_NUMBER), vec![]);
+    let mut row_number = WindowFunction::new(row_number_udwf(), vec![]);
     row_number.params.partition_by = keys.iter().cloned().map(Expr::Column).collect();
     let name = fresh_name();
     let window = Window::try_new(

@@ -163,7 +163,7 @@ fn dependent(
             LogicalPlan::Extension(extension) => {
                 if extension.node.as_any().is::<TableFunctionExpansion>() {
                     repeatable = false;
-                } else if let Some(set) = frontier::sets::operation(extension) {
+                } else if let Some(set) = set_operation(node) {
                     // Both arms run with the same captured values in the dependent body.
                     repeatable &= frontier::sets::total_set_comparisons(set);
                 } else {

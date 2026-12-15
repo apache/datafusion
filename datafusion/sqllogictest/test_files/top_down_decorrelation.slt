@@ -688,6 +688,24 @@ ORDER BY o.id, s.p;
 4 NULL NULL
 5 0 15
 
+# The projection and its lateral input both capture o.k.
+query III
+SELECT o.k, (SELECT o.k) AS outer_k, s.id
+FROM (VALUES (1), (1), (2), (3)) AS o(k)
+LEFT JOIN LATERAL (
+  SELECT i.id
+  FROM (VALUES (1, 10, 5), (1, 11, 5), (1, 12, NULL), (2, 20, 8)) AS i(k, id, score)
+  WHERE i.k = o.k
+  ORDER BY i.score DESC NULLS LAST, i.id
+  LIMIT 1 OFFSET 1
+) AS s ON TRUE
+ORDER BY o.k;
+----
+1 1 11
+1 1 11
+2 2 NULL
+3 3 NULL
+
 # The upper rank bound can exceed the positive signed integer range.
 query II
 SELECT o.k, s.v

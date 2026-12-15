@@ -16,6 +16,7 @@ use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::set_operation::SetOperation;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
@@ -28,6 +29,21 @@ use std::sync::Arc;
 /// Re-export of `NamesPreserver` for backwards compatibility,
 /// as it was initially placed here and then moved elsewhere.
 pub use datafusion_expr::expr_rewriter::NamePreserver;
+
+/// Borrows the expression beneath all outer aliases, preserving aliases in its operands.
+pub(crate) fn unalias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+pub(crate) fn set_operation(plan: &LogicalPlan) -> Option<&SetOperation> {
+    let LogicalPlan::Extension(extension) = plan else {
+        return None;
+    };
+    extension.node.as_any().downcast_ref()
+}
 
 /// Whether an expression is free of volatile functions and subqueries.
 /// Subqueries are conservative barriers because their plans may contain
@@ -65,10 +81,8 @@ pub(crate) fn aggregate_emits_on_empty_input(group_expr: &[Expr]) -> bool {
 /// called with `DISTINCT` and declares [`DistinctHandling::Sensitive`], so that
 /// its accumulator removes the repeated rows itself. Arguments, FILTER, and
 /// ORDER BY must also be repeatable: MIN(random()) still observes repetitions.
-pub(crate) fn is_duplicate_insensitive_aggregate(mut expr: &Expr) -> bool {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
+pub(crate) fn is_duplicate_insensitive_aggregate(expr: &Expr) -> bool {
+    let expr = unalias(expr);
     let Expr::AggregateFunction(aggregate) = expr else {
         return false;
     };

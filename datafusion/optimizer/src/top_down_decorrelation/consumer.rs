@@ -134,7 +134,7 @@ pub(super) fn prune_unreachable_case_branches(
                 for (when, _) in &mut case.when_then_expr {
                     // The constant simplifier may call functions. Only give it
                     // closed guards with a built-in totality proof.
-                    if !when.exists(|child| Ok(matches!(child, Expr::Column(_))))?
+                    if !when.any_column_refs()
                         && frontier::total(when, schema, false)?
                         && let Expr::Literal(value, _) =
                             simplifier.simplify((**when).clone())?

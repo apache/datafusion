@@ -554,9 +554,10 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 In supported bounded correlated subqueries, window partitions, `DISTINCT ON`,
 and ordered slices operate on the rows for each outer binding. Window peer
 groups and frames follow the window's own `ORDER BY`. Here `LIMIT 1 OFFSET 1`
-selects the second row for each key. The inner sort puts missing scores last
-and breaks ties by row ID. A key with fewer than two matches keeps its outer
-row with a `NULL` result.
+selects the second row for each key. The inner sort puts missing scores last.
+For key `1`, rows `10` and `11` tie on score. Sorting by ID breaks the tie,
+so `OFFSET 1` skips row `10` and the query returns `(1, 11)`. Keys `2` and `3`
+have fewer than two matches. The left join keeps both with a `NULL` result.
 
 ```sql
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
