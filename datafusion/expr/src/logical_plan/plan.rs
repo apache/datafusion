@@ -560,50 +560,94 @@ impl LogicalPlan {
         }
     }
 
-    /// returns all `Using` join columns in a logical plan
+    /// Returns the `USING` join columns visible in this plan's query block.
+    ///
+    /// The traversal does not descend into nodes that introduce a new query
+    /// scope, such as a projection (a subquery's `SELECT` list), an aggregate,
+    /// a set operation, a recursive CTE, or an expression subquery. For a
+    /// materialized CTE, only the continuation belongs to the current query
+    /// block; its body is a separate scope.
     pub fn using_columns(&self) -> Result<Vec<HashSet<Column>>, DataFusionError> {
-        let mut using_columns: Vec<HashSet<Column>> = vec![];
-
-        self.apply_with_subqueries(|plan| {
-            let on = match plan {
-                LogicalPlan::Join(Join {
-                    join_constraint: JoinConstraint::Using,
-                    on,
-                    ..
-                })
-                | LogicalPlan::AsOfJoin(AsOfJoin {
-                    join_constraint: JoinConstraint::Using,
-                    on,
-                    ..
-                }) => Some(on),
-                _ => None,
-            };
-            if let Some(on) = on {
-                // The join keys in using-join must be columns.
-                let columns = on.iter().try_fold(
-                    HashSet::with_capacity(on.len() * 2),
-                    |mut accumu, (l, r)| {
-                        let Some(l) = l.get_as_join_column() else {
-                            return internal_err!(
-                                "Invalid join key. Expected column, found {l:?}"
-                            );
-                        };
-                        let Some(r) = r.get_as_join_column() else {
-                            return internal_err!(
-                                "Invalid join key. Expected column, found {r:?}"
-                            );
-                        };
-                        accumu.insert(l.to_owned());
-                        accumu.insert(r.to_owned());
-                        Result::<_, DataFusionError>::Ok(accumu)
-                    },
-                )?;
-                using_columns.push(columns);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-
+        let mut using_columns = Vec::new();
+        self.collect_using_columns(&mut using_columns, true)?;
         Ok(using_columns)
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn collect_using_columns(
+        &self,
+        using_columns: &mut Vec<HashSet<Column>>,
+        is_root: bool,
+    ) -> Result<(), DataFusionError> {
+        if !is_root && Self::is_query_block_boundary(self) {
+            return Ok(());
+        }
+
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = self {
+            return cte
+                .continuation()
+                .collect_using_columns(using_columns, is_root);
+        }
+
+        let on = match self {
+            LogicalPlan::Join(Join {
+                join_constraint: JoinConstraint::Using,
+                on,
+                ..
+            })
+            | LogicalPlan::AsOfJoin(AsOfJoin {
+                join_constraint: JoinConstraint::Using,
+                on,
+                ..
+            }) => Some(on),
+            _ => None,
+        };
+        if let Some(on) = on {
+            // The join keys in using-join must be columns.
+            let columns = on.iter().try_fold(
+                HashSet::with_capacity(on.len() * 2),
+                |mut accumu, (l, r)| {
+                    let Some(l) = l.get_as_join_column() else {
+                        return internal_err!(
+                            "Invalid join key. Expected column, found {l:?}"
+                        );
+                    };
+                    let Some(r) = r.get_as_join_column() else {
+                        return internal_err!(
+                            "Invalid join key. Expected column, found {r:?}"
+                        );
+                    };
+                    accumu.insert(l.to_owned());
+                    accumu.insert(r.to_owned());
+                    Result::<_, DataFusionError>::Ok(accumu)
+                },
+            )?;
+            using_columns.push(columns);
+        }
+
+        for input in self.inputs() {
+            input.collect_using_columns(using_columns, false)?;
+        }
+        Ok(())
+    }
+
+    /// Returns true for nodes that compute a new output schema and therefore
+    /// start a new query block. `USING` joins below such a node are not
+    /// visible when resolving columns or expanding a wildcard at this level.
+    ///
+    /// A [`LogicalPlan::SubqueryAlias`] is deliberately not a boundary: it can
+    /// merely requalify the columns of a parenthesized join. A derived table is
+    /// bounded by the projection that computes its `SELECT` list instead.
+    fn is_query_block_boundary(plan: &LogicalPlan) -> bool {
+        matches!(
+            plan,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Aggregate(_)
+                | LogicalPlan::Union(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::RecursiveQuery(_)
+                | LogicalPlan::Subquery(_)
+        )
     }
 
     /// returns the first output expression of this `LogicalPlan` node.

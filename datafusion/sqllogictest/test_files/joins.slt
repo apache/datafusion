@@ -6598,3 +6598,45 @@ DROP TABLE subquery_projection;
 
 statement ok
 reset datafusion.optimizer.prefer_hash_join;
+
+# Regression test for https://github.com/apache/datafusion/issues/14118.
+# USING columns from a nested subquery must not be applied to the outer query
+# block when table aliases collide.
+statement ok
+CREATE TABLE using_scope (a INT) AS VALUES (1), (2);
+
+query I
+SELECT * FROM (
+  SELECT t.a + 2 AS a FROM using_scope t JOIN using_scope t2 USING (a)
+) AS t2
+ORDER BY a;
+----
+3
+4
+
+query III
+SELECT * FROM
+  (SELECT t.a AS a FROM using_scope t) AS t,
+  (SELECT t.a AS a FROM using_scope t) AS t2,
+  (SELECT t.a AS a FROM using_scope t JOIN using_scope t2 USING (a)) AS s
+ORDER BY 1, 2, 3
+LIMIT 1;
+----
+1 1 1
+
+query II
+SELECT * FROM
+  (SELECT t.a AS a FROM using_scope t JOIN using_scope t2 USING (a)) AS t,
+  (SELECT t.a AS a FROM using_scope t JOIN using_scope t2 USING (a)) AS t2
+ORDER BY 1, 2
+LIMIT 1;
+----
+1 1
+
+statement error Ambiguous reference
+SELECT a FROM
+  (SELECT t.a AS a FROM using_scope t JOIN using_scope t2 USING (a)) AS t,
+  (SELECT t.a AS a FROM using_scope t) AS t2;
+
+statement ok
+DROP TABLE using_scope;
