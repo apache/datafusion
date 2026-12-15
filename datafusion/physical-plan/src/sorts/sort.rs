@@ -448,7 +448,7 @@ impl ExternalSorter {
             // `in_mem_batches` and the memory limit is almost reached, merging
             // them with the spilled files at the same time might cause OOM.
             if !self.in_mem_batches.is_empty() {
-                self.sort_and_spill_in_mem_batches().await?;
+                self.sort_and_spill_in_mem_batches(0).await?;
             }
 
             // Transfer the pre-reserved merge memory to the streaming merge
@@ -564,16 +564,17 @@ impl ExternalSorter {
     }
 
     /// Sorts the in-memory batches and merges them into a single sorted run, then writes
-    /// the result to spill files.
-    async fn sort_and_spill_in_mem_batches(&mut self) -> Result<()> {
-        let result = self.try_sort_and_spill_in_mem_batches().await;
+    /// the result to spill files. Up to `keep` bytes of what a merge of the runs
+    /// releases stay in [`Self::reservation`], for the batch that made it spill.
+    async fn sort_and_spill_in_mem_batches(&mut self, keep: usize) -> Result<()> {
+        let result = self.try_sort_and_spill_in_mem_batches(keep).await;
         if result.is_err() {
             self.abort_in_progress_spill().await;
         }
         result
     }
 
-    async fn try_sort_and_spill_in_mem_batches(&mut self) -> Result<()> {
+    async fn try_sort_and_spill_in_mem_batches(&mut self, keep: usize) -> Result<()> {
         assert_or_internal_err!(
             !self.in_mem_batches.is_empty(),
             "in_mem_batches must not be empty when attempting to sort and spill"
@@ -626,8 +627,13 @@ impl ExternalSorter {
                     Some(workspace)
                 }
             };
-            // What the batch did not need goes back to the execution pool
+            // Keep the credit the batch did not use, up to `keep`, so no other
+            // consumer takes it first, and return the rest
             if let Some(hold) = &hold {
+                hold.reclaim(
+                    &self.reservation,
+                    keep.saturating_sub(self.reservation.size()),
+                )?;
                 hold.release_credit();
             }
             self.spill_append(&batch).await?;
@@ -637,9 +643,6 @@ impl ExternalSorter {
         // upcoming `self.reserve_memory_for_merge()` may fail due to insufficient memory.
         drop(sorted_stream);
         drop(hold);
-        // Nothing is buffered now. Return what the runs did not take, such as
-        // buffers that the buffered batches shared.
-        self.reservation.free();
         self.spill_finish().await?;
 
         // Reserve headroom for next sort/merge
@@ -1252,15 +1255,16 @@ impl ExternalSorter {
                     return Err(Self::err_with_oom_context(e));
                 }
 
-                // Spill and try again. Nothing is buffered after the spill, so
-                // `input` shares no buffers with a buffered batch.
-                self.sort_and_spill_in_mem_batches().await?;
-                let size = get_reserved_bytes_for_next_record_batch(
-                    input,
-                    self.in_mem_batches_counter.as_mut(),
-                )?;
+                // Spill, keeping memory for `input`, and try again. Nothing is
+                // buffered after the spill, so `input` shares no buffers with a
+                // buffered batch.
+                let mut counter = self.new_buffered_batches_counter();
+                let size =
+                    get_reserved_bytes_for_next_record_batch(input, counter.as_mut())?;
+                self.sort_and_spill_in_mem_batches(size).await?;
+                self.in_mem_batches_counter = counter;
                 self.reservation
-                    .try_grow(size)
+                    .try_resize(size)
                     .map_err(Self::err_with_oom_context)
             }
         }
@@ -4727,7 +4731,7 @@ mod tests {
 
         #[expect(clippy::disallowed_methods)] // spawn allowed only in tests
         let task =
-            tokio::spawn(async move { sorter.sort_and_spill_in_mem_batches().await });
+            tokio::spawn(async move { sorter.sort_and_spill_in_mem_batches(0).await });
 
         if tokio::time::timeout(
             std::time::Duration::from_secs(5),

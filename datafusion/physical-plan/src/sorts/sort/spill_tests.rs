@@ -45,6 +45,8 @@ struct AllocationState {
     peak: usize,
     denied: usize,
     unchecked_over_limit: usize,
+    /// Size of the last release that returned any bytes
+    last_release: usize,
     /// See [`AdjustablePool::take_freed`]
     take_freed: bool,
 }
@@ -108,6 +110,9 @@ impl MemoryPool for AdjustablePool {
     fn shrink(&self, _: &MemoryReservation, shrink: usize) {
         let mut state = self.state.lock().unwrap();
         state.used = state.used.checked_sub(shrink).unwrap();
+        if shrink > 0 {
+            state.last_release = shrink;
+        }
         if state.take_freed {
             state.limit = state.limit.saturating_sub(shrink);
         }
@@ -338,8 +343,13 @@ async fn test_spill_workspace_cleanup_after_drop_or_error() -> Result<()> {
         assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
         if inject_error {
             pool.set_limit(0);
-            let error = sorter
+            // A spill that merges runs keeps memory for the batch that made it
+            // spill, so the next spill, of that one batch, fails
+            sorter
                 .insert_batch(fixture.batches[BUFFERED_BATCHES + 2].clone())
+                .await?;
+            let error = sorter
+                .insert_batch(fixture.batches[BUFFERED_BATCHES + 3].clone())
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -1616,7 +1626,7 @@ async fn test_final_spilled_merge_leaves_headroom(#[case] siblings: bool) -> Res
         sorter.insert_batch(batch.clone()).await?;
     }
     if !sorter.in_mem_batches.is_empty() {
-        sorter.sort_and_spill_in_mem_batches().await?;
+        sorter.sort_and_spill_in_mem_batches(0).await?;
     }
     // What the merge reserves to read each run with two buffers.
     let needs: Vec<usize> = sorter
@@ -1797,11 +1807,12 @@ fn headroom_sort_exec(
     Ok((sort, context, total_rows))
 }
 
-/// A sorter spills its buffered runs while another consumer takes all free
-/// memory and every byte the sorter releases. The merge of the runs reserves
-/// each batch with the memory its run hands over, and each written batch with
-/// what the merge releases, so the spill needs no memory from the pool and the
-/// sorter ends up holding just its merge workspace.
+/// A batch makes a sorter spill its buffered runs while another consumer
+/// takes all free memory and every byte the sorter releases. The merge of the
+/// runs reserves each batch with the memory its run hands over, and each
+/// written batch with what the merge releases, so the spill needs no memory
+/// from the pool. The sorter returns the rest as it writes, except what the
+/// incoming batch needs, and ends up holding that and its merge workspace.
 async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     let fixture = fixture()?;
     let pool = AdjustablePool::new(fixture.capacity);
@@ -1811,14 +1822,24 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     }
     assert!(!sorter.spilled_before());
 
+    let buffered = sorter.reservation.size();
     pool.take_freed(true);
-    sorter.sort_and_spill_in_mem_batches().await?;
+    let incoming = &fixture.batches[BUFFERED_BATCHES];
+    sorter.insert_batch(incoming.clone()).await?;
     assert!(sorter.spilled_before());
-    assert_eq!(sorter.reservation.size(), 0);
-    assert_eq!(pool.reserved(), MERGE_BYTES);
-    // The spill asked the pool for nothing
-    let denied = pool.state.lock().unwrap().denied;
-    assert_eq!(denied, 0);
+    let incoming_bytes = get_reserved_bytes_for_record_batch(incoming)?;
+    assert_eq!(sorter.reservation.size(), incoming_bytes);
+    assert_eq!(pool.reserved(), MERGE_BYTES + incoming_bytes);
+    let (denied, last_release) = {
+        let state = pool.state.lock().unwrap();
+        (state.denied, state.last_release)
+    };
+    // Only the growth that made the sorter spill asked the pool
+    assert_eq!(denied, 1);
+    assert!(
+        last_release < buffered / 10,
+        "{last_release} of {buffered} bytes released when the spill ended"
+    );
 
     pool.take_freed(false);
     let stream = sorter.sort().await?;
@@ -1827,7 +1848,7 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     let actual = concat_batches(&fixture.parent.schema(), &batches)?;
     let input = concat_batches(
         &fixture.parent.schema(),
-        &fixture.batches[..BUFFERED_BATCHES],
+        &fixture.batches[..=BUFFERED_BATCHES],
     )?;
     assert_eq!(actual, sort_batch(&input, &fixture.ordering, None)?);
     assert_released(&pool, &runtime).await;
