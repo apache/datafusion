@@ -47,8 +47,10 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, Statistics,
 };
 
-use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
+use arrow::array::{RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::compute::{
+    concat_batches, lexsort_to_indices, take_arrays, take_record_batch,
+};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::SpillCompression;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -419,6 +421,21 @@ impl ExternalSorter {
         if input.num_rows() == 0 {
             return Ok(());
         }
+
+        // A small slice can retain an upstream allocation larger than the
+        // entire pool. Spilling cannot make room for that allocation, but
+        // copying the slice lets the sorter retain only the rows it needs.
+        let input = if let MemoryLimit::Finite(limit) =
+            self.runtime.memory_pool.memory_limit()
+            && self.in_mem_batches_counter.is_some()
+            && get_record_batch_memory_size(&input) > limit
+            && input.get_sliced_size()? <= limit / 2
+        {
+            let indices = UInt64Array::from_iter_values(0..input.num_rows() as u64);
+            take_record_batch(&input, &indices)?
+        } else {
+            input
+        };
 
         self.reserve_memory_for_merge()?;
         self.reserve_memory_for_batch_and_maybe_spill(&input)
