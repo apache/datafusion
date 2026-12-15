@@ -22,8 +22,9 @@ the reservations of two consumers without making them free in between
 `MergeMemoryPool`. The default grows the target reservation and then shrinks
 the source, so the bytes are counted twice in between, and a pool backed by
 another allocator acquires them there and releases them again. Override
-`transfer` to move the bytes in one step, and forward it in a pool that wraps
-another:
+`transfer` to move the bytes in one step. A pool that tracks only a total can
+leave it empty, as `GreedyMemoryPool` does. A pool that wraps another should
+forward it:
 
 ```rust,ignore
 fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
