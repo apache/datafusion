@@ -1065,13 +1065,20 @@ pub(crate) fn find_columns_referenced_by_expr(e: &Expr) -> Vec<Column> {
 /// A column is resolved like any other column reference, so an ambiguous
 /// unqualified name (e.g. `id` over `a.id` and `b.id`) passes nothing through.
 pub fn passthrough_field_index(expr: &Expr, schema: &DFSchema) -> Option<usize> {
+    resolve_passthrough_field(expr, schema).ok().flatten()
+}
+
+pub(crate) fn resolve_passthrough_field(
+    expr: &Expr,
+    schema: &DFSchema,
+) -> Result<Option<usize>> {
     match expr {
         Expr::Column(col) => {
-            let (_, field) = schema.qualified_field_from_column(col).ok()?;
-            schema.fields().iter().position(|f| std::ptr::eq(f, field))
+            let (_, field) = schema.qualified_field_from_column(col)?;
+            Ok(schema.fields().iter().position(|f| std::ptr::eq(f, field)))
         }
-        Expr::Alias(alias) => passthrough_field_index(&alias.expr, schema),
-        _ => None,
+        Expr::Alias(alias) => resolve_passthrough_field(&alias.expr, schema),
+        _ => Ok(None),
     }
 }
 

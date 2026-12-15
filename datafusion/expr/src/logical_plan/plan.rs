@@ -34,7 +34,8 @@ use crate::utils::{
     check_aggregate_and_window_nesting, check_no_window_functions,
     enumerate_grouping_sets, expr_to_columns, exprlist_to_fields,
     find_out_reference_exprs, get_unnested_list_field, grouping_set_expr_count,
-    grouping_set_to_exprlist, merge_schema, passthrough_field_index, split_conjunction,
+    grouping_set_to_exprlist, merge_schema, passthrough_field_index,
+    resolve_passthrough_field, split_conjunction,
 };
 use crate::{
     BinaryExpr, CreateMemoryTable, CreateView, Execute, Expr, ExprSchemable, GroupingSet,
@@ -391,6 +392,29 @@ impl<'a> TreeNodeContainer<'a, Self> for LogicalPlan {
     }
 }
 
+/// What a logical plan establishes about the source of an output field.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum FieldOrigin {
+    /// A scan column, identified relative to the root of this plan.
+    Stored {
+        /// Input positions distinguish the two sides of a self-join.
+        join_path: Vec<usize>,
+        /// Position in the source schema before scan projection.
+        index: usize,
+    },
+    /// An expression or operator produces this value.
+    Computed,
+    /// The plan gives insufficient evidence to classify this field.
+    Unknown,
+}
+
 impl LogicalPlan {
     /// Get a reference to the logical plan's schema
     pub fn schema(&self) -> &DFSchemaRef {
@@ -428,6 +452,95 @@ impl LogicalPlan {
             LogicalPlan::Ddl(ddl) => ddl.schema(),
             LogicalPlan::Unnest(Unnest { schema, .. }) => schema,
             LogicalPlan::RecursiveQuery(RecursiveQuery { schema, .. }) => schema,
+        }
+    }
+
+    /// Trace an output field by position. An incomplete trace cannot justify
+    /// hiding the field or skipping its evaluation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn field_origin(&self, mut index: usize) -> FieldOrigin {
+        let mut plan = self;
+        let mut join_path = Vec::new();
+        loop {
+            let (input, expr) = match plan {
+                Self::TableScan(scan) => {
+                    let index =
+                        scan.projection.as_ref().map_or(index, |slots| slots[index]);
+                    return FieldOrigin::Stored { join_path, index };
+                }
+                Self::Projection(projection) => {
+                    (&projection.input, Some(&projection.expr[index]))
+                }
+                Self::Distinct(Distinct::All(input)) => (input, None),
+                Self::Distinct(Distinct::On(on)) => {
+                    (&on.input, Some(&on.select_expr[index]))
+                }
+                Self::Aggregate(agg) if !agg.is_grouping_set() => {
+                    let Some(expr) = agg.group_expr.get(index) else {
+                        return FieldOrigin::Computed;
+                    };
+                    (&agg.input, Some(expr))
+                }
+                Self::Unnest(unnest) => {
+                    index = unnest.dependency_indices[index];
+                    if unnest.struct_type_columns.contains(&index)
+                        || unnest.list_type_columns.iter().any(|(i, _)| *i == index)
+                    {
+                        return FieldOrigin::Computed;
+                    }
+                    (&unnest.input, None)
+                }
+                Self::Filter(filter) => (&filter.input, None),
+                Self::Limit(limit) => (&limit.input, None),
+                Self::SubqueryAlias(alias) => (&alias.input, None),
+                Self::Sort(sort) => (&sort.input, None),
+                Self::Repartition(repartition) => (&repartition.input, None),
+                Self::Window(Window { input, .. })
+                | Self::Join(Join {
+                    join_type:
+                        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark,
+                    left: input,
+                    ..
+                })
+                | Self::Join(Join {
+                    join_type:
+                        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark,
+                    right: input,
+                    ..
+                }) => {
+                    if index >= input.schema().fields().len() {
+                        return FieldOrigin::Computed;
+                    }
+                    (input, None)
+                }
+                Self::Join(Join { left, right, .. })
+                | Self::AsOfJoin(AsOfJoin { left, right, .. }) => {
+                    let left_len = left.schema().fields().len();
+                    if index < left_len {
+                        join_path.push(0);
+                        (left, None)
+                    } else {
+                        join_path.push(1);
+                        index -= left_len;
+                        (right, None)
+                    }
+                }
+                _ => return FieldOrigin::Unknown,
+            };
+            if let Some(expr) = expr {
+                match resolve_passthrough_field(expr, input.schema()) {
+                    Ok(Some(source)) => index = source,
+                    Ok(None) => return FieldOrigin::Computed,
+                    Err(_) => return FieldOrigin::Unknown,
+                }
+            }
+            plan = input;
         }
     }
 

@@ -16,10 +16,15 @@ to the main branch and are awaiting release in this version.
 
 ### Grouping by a key
 
-`DataFrame::aggregate` still exposes stored columns determined by a grouping
-key. If you need a calculated column or a second alias of a grouped field
-in the result, include it in `group_expr`. An unused calculation in the
-input can otherwise be skipped.
+`DataFrame::aggregate` keeps stored columns determined by a grouping key
+available to later `select` and `filter` calls. For example, if `k` is the
+primary key of `p(k, v)`, you can still select `v` after `distinct()` and
+grouping by `k`, or after grouping by `k, v` and then by `k`.
+
+If you need a calculated column or a second alias of a grouped field in
+the result, include it in `group_expr`. DataFusion can skip an unused
+calculation. When DataFusion cannot trace the source of an inferred
+grouping column, it keeps that column visible.
 
 The logical protobuf messages `AggregateNode` and `ListingTableScanNode`
 now carry `implicit_group_expr_count` (field 4) and `constraints` (field 19).

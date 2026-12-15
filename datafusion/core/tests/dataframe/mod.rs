@@ -882,6 +882,100 @@ async fn test_aggregate_with_pk() -> Result<()> {
 }
 
 #[tokio::test]
+async fn aggregate_after_distinct_or_grouping() -> Result<()> {
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql("CREATE TABLE p (k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20)")
+        .await?;
+    let input = ctx.table("p").await?;
+    for frame in [
+        input.clone().distinct()?,
+        input.clone().aggregate(vec![col("k"), col("v")], vec![])?,
+        ctx.sql("WITH t AS MATERIALIZED (SELECT k, v FROM p) SELECT * FROM t")
+            .await?,
+        input
+            .distinct()?
+            .filter(col("k").gt(lit(0_i64)))?
+            .select(vec![col("v"), col("k")])?,
+    ] {
+        let rows = frame
+            .aggregate(vec![col("k")], vec![])?
+            .select(vec![col("v")])?
+            .collect()
+            .await?;
+        datafusion::assert_batches_sorted_eq!(
+            ["+----+", "| v  |", "+----+", "| 10 |", "| 20 |", "+----+"],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_after_calculations_and_aliases() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE p (k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20)")
+        .await?;
+    let input = ctx
+        .table("p")
+        .await?
+        .select(vec![col("v").alias("a"), col("k"), col("v").alias("b")])?
+        .distinct()?
+        .aggregate(
+            vec![col("k"), col("a"), col("b")],
+            vec![sum(col("a") / (col("k") - lit(2_i64))).alias("total")],
+        )?
+        .window(vec![row_number().alias("n")])?;
+    let grouped = input.clone().aggregate(vec![col("k")], vec![])?;
+    assert_eq!(grouped.schema().field_names(), ["p.k", "a"]);
+    let rows = grouped.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+----+",
+            "| k | a  |",
+            "+---+----+",
+            "| 1 | 10 |",
+            "| 2 | 20 |",
+            "+---+----+"
+        ],
+        &rows
+    );
+
+    let error = input
+        .aggregate(vec![col("k"), col("total")], vec![])?
+        .select(vec![col("k")])?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "Divide by zero");
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_after_unnest() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE p (k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20)")
+        .await?;
+    let grouped = ctx
+        .sql("SELECT k, v, 10 / (k - 2) AS x, k AS k2, unnest([1]) AS j FROM p")
+        .await?
+        .aggregate(vec![col("k")], vec![])?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+----+",
+            "| k | v  |",
+            "+---+----+",
+            "| 1 | 10 |",
+            "| 2 | 20 |",
+            "+---+----+"
+        ],
+        &grouped.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_aggregate_with_pk2() -> Result<()> {
     // create the dataframe
     let config = SessionConfig::new().with_target_partitions(1);

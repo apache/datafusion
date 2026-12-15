@@ -30,7 +30,7 @@ use datafusion_common::{
 use datafusion_expr::expr::Alias;
 use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{
-    Aggregate, Distinct, EmptyRelation, Expr, MaterializedCte, Projection,
+    Aggregate, Distinct, EmptyRelation, Expr, FieldOrigin, MaterializedCte, Projection,
     TableScanBuilder, Unnest, Window, logical_plan::LogicalPlan,
 };
 
@@ -101,68 +101,6 @@ impl OptimizerRule for OptimizeProjections {
     }
 }
 
-/// Return the path through joins and the source column for a field read
-/// without computing an expression. Two sides of a self-join can share
-/// the same scan, so the column index alone cannot identify a field.
-///
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-///
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-pub fn stored_field(
-    mut plan: &LogicalPlan,
-    mut index: usize,
-) -> Option<(Vec<usize>, usize)> {
-    let mut path = Vec::new();
-    loop {
-        plan = match plan {
-            LogicalPlan::TableScan(scan) => {
-                let source = scan.projection.as_ref().map_or(index, |slots| slots[index]);
-                return Some((path, source));
-            }
-            LogicalPlan::Projection(projection) => {
-                index = passthrough_field_index(
-                    &projection.expr[index],
-                    projection.input.schema(),
-                )?;
-                &projection.input
-            }
-            LogicalPlan::Filter(filter) => &filter.input,
-            LogicalPlan::Limit(limit) => &limit.input,
-            LogicalPlan::SubqueryAlias(alias) => &alias.input,
-            LogicalPlan::Sort(sort) => &sort.input,
-            LogicalPlan::Repartition(repartition) => &repartition.input,
-            LogicalPlan::Window(window)
-                if index < window.input.schema().fields().len() =>
-            {
-                &window.input
-            }
-            LogicalPlan::Join(join) => {
-                let (left, right) = split_join_requirements(
-                    join.left.schema().fields().len(),
-                    join.right.schema().fields().len(),
-                    RequiredIndices::new_from_indices(vec![index]),
-                    &join.join_type,
-                );
-                if let [i] = left.indices() {
-                    path.push(0);
-                    index = *i;
-                    &join.left
-                } else if let [i] = right.indices() {
-                    path.push(1);
-                    index = *i;
-                    &join.right
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-}
-
 /// Removes unnecessary columns (e.g. columns that do not appear in the output
 /// schema and/or are not used during any computation step such as expression
 /// evaluation) from the logical plan and its inputs.
@@ -224,7 +162,10 @@ fn optimize_projections(
                     .filter_map(|(position, field)| {
                         (minimum.as_ref().is_none_or(|keys| keys.contains(&position))
                             || field.is_none_or(|index| {
-                                stored_field(&aggregate.input, index).is_none()
+                                !matches!(
+                                    aggregate.input.field_origin(index),
+                                    FieldOrigin::Stored { .. }
+                                )
                             }))
                         .then_some(position)
                     })
@@ -373,7 +314,10 @@ fn optimize_projections(
                     (required.contains(&position)
                         || fields[position].is_none_or(|field| {
                             !indices.indices().contains(&field)
-                                && stored_field(&sort.input, field).is_none()
+                                && !matches!(
+                                    sort.input.field_origin(field),
+                                    FieldOrigin::Stored { .. }
+                                )
                         }))
                     .then_some(key)
                 })

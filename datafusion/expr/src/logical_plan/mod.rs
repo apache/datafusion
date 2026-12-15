@@ -32,8 +32,8 @@ pub use dml::{
 };
 pub use plan::{
     Aggregate, Analyze, AsOfBoundShape, AsOfJoin, AsOfMatch, ColumnUnnestList, Distinct,
-    DistinctOn, EmptyRelation, Explain, ExplainOption, Extension, FetchType, Filter,
-    Join, JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning, PlanType,
+    DistinctOn, EmptyRelation, Explain, ExplainOption, Extension, FetchType, FieldOrigin,
+    Filter, Join, JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning, PlanType,
     Projection, RangePartitioning, RecursiveQuery, Repartition, Show, ShowKind, SkipType,
     Sort, StringifiedPlan, Subquery, SubqueryAlias, TableScan, TableScanBuilder,
     ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,

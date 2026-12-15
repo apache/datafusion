@@ -18,12 +18,11 @@ use crate::datasource::{
 use crate::error::Result;
 use crate::execution::FunctionRegistry;
 use crate::execution::context::{SessionState, TaskContext};
-use crate::logical_expr::utils::{find_window_exprs, passthrough_field_index};
+use crate::logical_expr::utils::find_window_exprs;
 use crate::logical_expr::{
-    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, LogicalPlanBuilderOptions,
-    Partitioning, TableType, col, ident,
+    Expr, FieldOrigin, JoinType, LogicalPlan, LogicalPlanBuilder,
+    LogicalPlanBuilderOptions, Partitioning, TableType, col, ident,
 };
-use crate::optimizer::optimize_projections::stored_field;
 use crate::physical_plan::{
     ExecutionPlan, SendableRecordBatchStream, collect, collect_partitioned,
     execute_stream, execute_stream_partitioned,
@@ -765,8 +764,9 @@ impl DataFrame {
     /// Return a new `DataFrame` that aggregates the rows of the current
     /// `DataFrame`, first optionally grouping by the given expressions.
     ///
-    /// A key can also expose other stored columns it determines. Include
-    /// calculated columns in `group_expr` to request them in the result.
+    /// A grouping key can also expose stored columns it determines, even
+    /// after [`Self::distinct`] or a previous aggregation. Include calculated
+    /// columns and duplicate aliases in `group_expr` to request them explicitly.
     ///
     /// # Example
     /// ```
@@ -825,15 +825,17 @@ impl DataFrame {
         } else if let LogicalPlan::Aggregate(agg) = &plan
             && agg.implicit_group_expr_count != 0
         {
-            // A DataFrame exposes stored dependents for later select and filter
-            // calls. A second alias of the same source adds no new field.
             let explicit = agg.explicit_group_exprs()?.len();
             let mut seen = HashSet::new();
-            for (position, expr) in agg.group_expr.iter().enumerate() {
-                let distinct = passthrough_field_index(expr, agg.input.schema())
-                    .and_then(|index| stored_field(&agg.input, index))
-                    .is_some_and(|source| seen.insert(source));
-                if position >= explicit && !distinct {
+            for position in 0..agg.group_expr.len() {
+                let hide_if_implicit = match plan.field_origin(position) {
+                    FieldOrigin::Stored { join_path, index } => {
+                        !seen.insert((join_path, index))
+                    }
+                    FieldOrigin::Computed => true,
+                    FieldOrigin::Unknown => false,
+                };
+                if position >= explicit && hide_if_implicit {
                     hidden.insert(position);
                 }
             }
