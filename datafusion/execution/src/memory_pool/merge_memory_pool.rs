@@ -193,6 +193,23 @@ impl ReleaseHold {
     pub fn release_credit(&self) {
         self.pool.state.lock().release_credit();
     }
+
+    /// Moves up to `size` bytes of the credit that no child used to `to`, a
+    /// reservation in the parent pool, and returns how many bytes moved. The
+    /// bytes never look free to the parent's other consumers on their way.
+    /// What children use and the retained workspace stay, so fewer bytes may
+    /// move.
+    ///
+    /// Returns an error, and then moves nothing, if `to` is not in the parent
+    /// pool.
+    pub fn reclaim(&self, to: &MemoryReservation, size: usize) -> Result<usize> {
+        let mut state = self.pool.state.lock();
+        let unused = state.reservation.size() - state.used.max(state.retained);
+        let size = size.min(state.credit).min(unused);
+        state.reservation.transfer_to(to, size)?;
+        state.credit -= size;
+        Ok(size)
+    }
 }
 
 impl Drop for ReleaseHold {
@@ -744,17 +761,24 @@ mod tests {
         Ok(())
     }
 
-    /// The infallible `grow` also uses credit before the parent
+    /// The infallible `grow` also uses credit before the parent, and
+    /// `reclaim` moves what is left above the workspace back without freeing it
     #[test]
-    fn grow_uses_credit() -> Result<()> {
+    fn grow_uses_credit_and_reclaim_takes_the_rest() -> Result<()> {
         let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
         let (pool, merge) = reservation(&parent);
         let run = MemoryConsumer::new("run").register(&parent);
         run.try_grow(20)?;
-        let _hold = pool.hold_releases();
+        let hold = pool.hold_releases();
         pool.borrow(0).hand_off(&run, 20)?;
         merge.grow(15);
         assert_eq!(parent.reserved(), 20);
+        pool.retain(18);
+        assert_eq!(hold.reclaim(&run, 10)?, 2);
+        assert_eq!(
+            (run.size(), pool.reserved(), parent.reserved()),
+            (2, 18, 20)
+        );
         Ok(())
     }
 }
