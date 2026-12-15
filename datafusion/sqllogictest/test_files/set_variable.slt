@@ -363,6 +363,11 @@ SET datafusion.runtime.list_files_cache_ttl = '1m'
 statement ok
 RESET datafusion.runtime.list_files_cache_ttl
 
+query TT
+SHOW datafusion.runtime.list_files_cache_ttl
+----
+datafusion.runtime.list_files_cache_ttl NULL
+
 # reset invalid variable - typo in namespace
 statement error DataFusion error: Invalid or Unsupported Configuration: Could not find config namespace "dataexplosion"
 RESET dataexplosion.execution.batch_size
