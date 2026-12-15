@@ -1151,6 +1151,145 @@ fn register_observations(
 }
 
 #[tokio::test]
+async fn ordinary_equality_keeps_the_grouped_join() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let ctx = enabled()?;
+    for sql in [
+        "SELECT (SELECT count(*) FROM (
+             SELECT abs(k) AS k FROM generate_series(-63, 63) t(k)
+         ) i WHERE i.k = o.x) AS n FROM generate_series(0, 63) o(x)",
+        "SELECT x FROM generate_series(0, 63) o(x) WHERE x > 1 AND x > (
+             SELECT 0.2 * sum(k) FROM generate_series(0, 63) i(k) WHERE k = o.x
+         )",
+    ] {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        assert!(
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?,
+            "{}",
+            plan.display_indent()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependent_max_skips_unmatched_computed_values() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT (SELECT max(i.j) FROM (
+                   SELECT k, 10 / (k - 2) AS j FROM generate_series(1, 3) t(k)
+               ) i WHERE i.k = o.x) AS n FROM (VALUES (1)) o(x)";
+    assert_eq!(first_column(&ctx.sql(sql).await?.collect().await?)?, [-10]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_scalar_projects_only_selected_groups() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT (SELECT 10 / (count(*) - 2) FROM (
+                   SELECT k FROM generate_series(1, 2) t(k) UNION ALL SELECT 2
+               ) i WHERE k = o.x) AS n FROM (VALUES (1), (3)) o(x) ORDER BY x";
+    assert_eq!(
+        first_column(&ctx.sql(sql).await?.collect().await?)?,
+        [-10, -5]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependent_count_reads_a_demanded_scan_once_per_execution() -> DFResult<()> {
+    use datafusion::physical_plan::{collect, execution_plan::reset_plan_states};
+
+    let mut config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(1);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let calls = register_observations(&ctx)?;
+    for (keys, expected, reads) in [
+        (vec![], vec![], vec![]),
+        (vec![0, -1], vec![-1, -1], vec![]),
+        (
+            vec![0, 1, 1, 3, 4],
+            vec![-1, 1, 1, 1, 0],
+            vec!["execute", "read"],
+        ),
+    ] {
+        ctx.register_batch(
+            "requests",
+            RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(keys)) as _)])?,
+        )?;
+        let frame = ctx
+            .sql(
+                "SELECT CASE WHEN o.k > 0 THEN (
+                SELECT count(*) FROM obs i WHERE abs(i.v) IS NOT DISTINCT FROM o.k
+             ) ELSE -1 END AS n FROM requests o ORDER BY o.k",
+            )
+            .await?;
+        let mut plan = frame.create_physical_plan().await?;
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), ["scan"]);
+        for _ in 0..2 {
+            let rows = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            assert_eq!(first_column(&rows)?, expected);
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), reads);
+            plan = reset_plan_states(plan)?;
+        }
+        ctx.deregister_table("requests")?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_exists_keeps_a_live_sibling_of_an_aggregate() -> DFResult<()> {
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    let rows = ctx
+        .sql(
+            "SELECT CASE WHEN o.k > 0 THEN EXISTS (
+            SELECT v FROM live_obs
+            JOIN (SELECT max(a) AS key FROM (VALUES (1)) t(a)) b ON v = b.key
+            WHERE v = o.k
+         ) END AS found FROM (VALUES (1)) o(k)",
+        )
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+",
+            "| found |",
+            "+-------+",
+            "| true  |",
+            "+-------+"
+        ],
+        &rows
+    );
+    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependent_count_filters_before_grouping() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = |bound| {
+        format!(
+            "SELECT (SELECT count(*) FROM (
+                SELECT k FROM (
+                    SELECT k, 10 / (k - 2) AS p FROM generate_series(1, 3) t(k)
+                ) z WHERE k < o.x GROUP BY k, p
+            ) s) AS n FROM (VALUES ({bound})) o(x)"
+        )
+    };
+    assert_eq!(
+        first_column(&ctx.sql(&sql(2)).await?.collect().await?)?,
+        [1]
+    );
+    let err = ctx.sql(&sql(3)).await?.collect().await.unwrap_err();
+    assert!(err.to_string().contains("Divide by zero"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn binding_domain_reads_the_provider_only_when_needed() -> DFResult<()> {
     use datafusion::logical_expr::LogicalPlan;
 

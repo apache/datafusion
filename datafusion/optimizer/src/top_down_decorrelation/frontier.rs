@@ -22,7 +22,7 @@ use super::*;
 pub(super) mod aggregate;
 mod asof;
 mod consumers;
-mod equality;
+pub(super) mod equality;
 mod joins;
 pub(super) mod ordered;
 pub(super) mod sets;

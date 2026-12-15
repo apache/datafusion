@@ -6,6 +6,41 @@ use super::*;
 use arrow::array::{ArrayRef, Float64Array, RecordBatch, StringArray};
 
 #[tokio::test]
+async fn dependent_count_matches_null_keys_and_duplicate_rows() -> DFResult<()> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
+    let mut config = SessionConfig::new().with_target_partitions(3);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for source in [
+        "generate_series(-1, 1) t(v)",
+        "(SELECT coalesce(a,b) FROM (VALUES (-1), (0)) l(a)
+          FULL JOIN (VALUES (1)) r(b) ON a = b) t(v)",
+    ] {
+        for (operation, expected) in [
+            ("", [1, 2, 2, 0]),
+            ("INTERSECT ALL VALUES (NULL), (1)", [1, 1, 1, 0]),
+            ("EXCEPT ALL VALUES (NULL), (1)", [0, 1, 1, 0]),
+        ] {
+            let sql = format!(
+                "SELECT (SELECT count(*) FROM (
+                    SELECT nullif(abs(v), 0) AS k FROM {source} {operation}
+                ) i WHERE i.k IS NOT DISTINCT FROM o.x) AS n
+                FROM (VALUES (NULL), (1), (1), (2)) o(x) ORDER BY x NULLS FIRST"
+            );
+            let rows = ctx.sql(&sql).await?.collect().await?;
+            let counts = rows
+                .iter()
+                .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().iter())
+                .collect::<Vec<_>>();
+            assert_eq!(counts, expected.map(Some), "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn dataframe_set_all_uses_float_equality_and_keeps_left_payload() -> DFResult<()> {
     let a = f64::from_bits(0x7ff8_0000_0000_0001);
     let b = f64::from_bits(0x7ff8_0000_0000_0002);

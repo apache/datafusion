@@ -3,12 +3,119 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
-use datafusion_expr::Aggregate;
+use crate::utils::is_repeatable;
+use datafusion_expr::{Aggregate, FieldOrigin};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EqualitySlot {
     Local(usize),
     Captured(Binding),
+}
+
+// ScalarSubqueryToJoin can group a scan once when each binding selects
+// at most one group. A buffered scan would still cost a pass per binding.
+pub(in crate::top_down_decorrelation) fn grouped_scalar(
+    query: &Subquery,
+) -> Result<Option<Transformed<Expr>>> {
+    let mut plan = &query.subquery;
+    let mut projections = vec![];
+    let mut occurrence = None;
+    loop {
+        match plan.as_ref() {
+            LogicalPlan::SubqueryAlias(alias) => {
+                if alias.has_scalar_occurrence() {
+                    occurrence = Some(alias);
+                }
+                plan = &alias.input;
+            }
+            LogicalPlan::Projection(projection) => {
+                let [expr] = projection.expr.as_slice() else {
+                    return Ok(None);
+                };
+                if expr.contains_outer() || !is_repeatable(expr) {
+                    return Ok(None);
+                }
+                projections.push(unalias(expr));
+                plan = &projection.input;
+            }
+            _ => break,
+        }
+    }
+    let LogicalPlan::Aggregate(aggregate) = plan.as_ref() else {
+        return Ok(None);
+    };
+    if !aggregate.group_expr.is_empty() || !can_group_scan(aggregate)? {
+        return Ok(None);
+    }
+    if projections.iter().all(|e| matches!(e, Expr::Column(_))) {
+        return Ok(Some(Transformed::no(Expr::ScalarSubquery(query.clone()))));
+    }
+    // Only the requested groups should evaluate a fallible projection.
+    // A global aggregate gives us exactly one row, even for a missing key.
+    if aggregate.aggr_expr.len() != 1 {
+        return Ok(None);
+    }
+    let mut scalar = query.clone();
+    scalar.subquery = match occurrence {
+        Some(alias) => Arc::new(LogicalPlan::SubqueryAlias(
+            alias.with_input(Arc::clone(plan))?,
+        )),
+        None => Arc::clone(plan),
+    };
+    let mut result = Expr::ScalarSubquery(scalar);
+    for projection in projections.into_iter().rev() {
+        let mut uses = 0;
+        result = projection
+            .clone()
+            .transform_up(|expr| {
+                if matches!(expr, Expr::Column(_)) {
+                    uses += 1;
+                    Ok(Transformed::yes(result.clone()))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })?
+            .data;
+        if uses != 1 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Transformed::yes(result)))
+}
+
+fn can_group_scan(aggregate: &Aggregate) -> Result<bool> {
+    let LogicalPlan::Filter(filter) = aggregate.input.as_ref() else {
+        return Ok(false);
+    };
+    let schema = filter.input.schema();
+    for expr in split_conjunction(&filter.predicate) {
+        if expr.contains_outer() {
+            if !crate::decorrelate::is_partitionable_equality(expr, schema)
+                || !total(expr, schema, true)?
+            {
+                return Ok(false);
+            }
+        } else if !is_repeatable(expr) {
+            return Ok(false);
+        }
+    }
+    if !aggregate::supports_aggregate(aggregate, false, false)? {
+        return Ok(false);
+    }
+    // A column in an aggregate argument or FILTER can hide a computation
+    // that fails on rows the correlated predicate excludes.
+    for column in aggregate.aggr_expr.iter().flat_map(Expr::column_refs) {
+        let slot = schema.index_of_column(column)?;
+        if !matches!(filter.input.field_origin(slot), FieldOrigin::Stored { .. }) {
+            return Ok(false);
+        }
+    }
+    let mut reads_provider = false;
+    let independent = !filter.input.exists(|node| {
+        reads_provider |= matches!(node, LogicalPlan::TableScan(scan) if !scan.source.is_bounded_memory_scan());
+        Ok(node.expressions().iter().any(|e| e.contains_outer() || !is_repeatable(e)))
+    })?;
+    Ok(independent && reads_provider)
 }
 
 impl Frontier<'_> {

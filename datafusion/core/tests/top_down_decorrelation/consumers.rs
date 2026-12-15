@@ -511,6 +511,28 @@ async fn unreachable_case_arms_keep_existing_results() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn conditional_exists_accepts_an_independent_join() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k, CASE WHEN o.k > 0 THEN EXISTS (
+                   SELECT 1 FROM (VALUES (1)) l(a) FULL JOIN (VALUES (2)) r(b) ON a = b
+                   WHERE abs(coalesce(a,b)) IS NOT DISTINCT FROM o.k
+               ) END AS found FROM (VALUES (0), (2), (3)) o(k) ORDER BY o.k";
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | found |",
+            "+---+-------+",
+            "| 0 |       |",
+            "| 2 | true  |",
+            "| 3 | false |",
+            "+---+-------+"
+        ],
+        &run(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn conditional_exists_accepts_duplicate_matches_in_a_bounded_snapshot()
 -> DFResult<()> {
     let ctx = enabled()?;
@@ -1045,6 +1067,24 @@ async fn sort_keeps_a_capture_omitted_from_select() -> DFResult<()> {
             "+----+", "| id |", "+----+", "| 3  |", "| 1  |", "| 2  |", "+----+"
         ],
         &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependent_count_recomputes_volatile_keys_for_duplicate_bindings() -> DFResult<()>
+{
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT (SELECT count(*) FROM (
+                  SELECT ticket() AS k FROM generate_series(1, 1)
+               ) i WHERE i.k = o.k) AS n FROM (VALUES (1), (1)) o(k)";
+    let rows = run(&ctx, sql).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| n |", "+---+", "| 0 |", "| 1 |", "+---+"],
+        &rows
     );
     Ok(())
 }
