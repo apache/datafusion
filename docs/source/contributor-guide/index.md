@@ -103,6 +103,14 @@ comments calling out important changes or specific important choices. These
 annotations can help reviewers quickly find areas they should focus on, thus
 speeding up review.
 
+For complex PRs, especially in code most reviewers have not worked on, you can also
+share an interactive walkthrough. The [`pr-walkthrough`] agent skill builds one
+from the PR: it explains the algorithm, then how the code works on `main`, then
+what the PR changes. It uses clickable diagrams, the real code, and verbatim
+quotes from the PR discussion. It is an aid to understanding, not a review.
+
+[`pr-walkthrough`]: ../../../.ai/skills/pr-walkthrough/SKILL.md
+
 ## Release Management and Backports
 
 Contributor-facing guidance for release branches, patch releases, and backports
