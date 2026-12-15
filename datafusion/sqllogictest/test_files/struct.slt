@@ -45,6 +45,29 @@ Struct("c0": Int32) Struct("a": Int32, "b": Utf8View)
 Struct("c0": Int32) Struct("a": Int32, "b": Utf8View)
 
 
+# Materialize both forms of struct() to check the runtime values and child fields.
+statement ok
+CREATE TABLE struct_metadata AS
+SELECT struct(id, doc) AS positional, struct(doc AS payload, id) AS named
+FROM (SELECT CAST(x AS UUID) AS id, CAST(y AS JSON) AS doc
+      FROM (VALUES (X'00010203040506070809000102030506', '1'),
+                   (X'00010203040506070809000102030507', NULL)) AS t(x, y));
+
+query TT
+SELECT DISTINCT arrow_typeof(positional), arrow_typeof(named)
+FROM struct_metadata;
+----
+Struct("c0": FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "c1": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}) Struct("payload": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}, "c1": FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"})
+
+query ?? rowsort
+SELECT positional, named FROM struct_metadata;
+----
+{c0: 00010203040506070809000102030506, c1: 1} {payload: 1, c1: 00010203040506070809000102030506}
+{c0: 00010203040506070809000102030507, c1: NULL} {payload: NULL, c1: 00010203040506070809000102030507}
+
+statement ok
+DROP TABLE struct_metadata;
+
 # struct[i]
 query IRT
 select struct(1, 3.14, 'h')['c0'], struct(3, 2.55, 'b')['c1'], struct(2, 6.43, 'a')['c2'];
@@ -962,6 +985,26 @@ query ?
 SELECT CAST(NULL::STRUCT(b INT, a INT) AS STRUCT(a INT, b INT));
 ----
 NULL
+
+# TRY_CAST accepts the same struct casts as CAST (fields matched by name)
+query ?
+SELECT TRY_CAST({a: 1} AS STRUCT(a INT, b INT));
+----
+{a: 1, b: NULL}
+
+# A field value that cannot be cast becomes NULL
+query ?
+SELECT TRY_CAST({a: 'x', b: 1} AS STRUCT(a INT, b INT, c INT));
+----
+{a: NULL, b: 1, c: NULL}
+
+query ?
+SELECT TRY_CAST(make_array({a: 1}, {a: 2}) AS STRUCT(a INT, b INT)[]);
+----
+[{a: 1, b: NULL}, {a: 2, b: NULL}]
+
+statement error DataFusion error: This feature is not implemented: Unsupported TRY_CAST from Struct\("c0": Int64, "c1": Utf8, "c2": Utf8\) to Struct\("a": Int32, "b": Utf8View\)
+SELECT TRY_CAST(struct(1, 'x', 'y') AS STRUCT(a INT, b VARCHAR));
 
 ############################
 # Implicit Coercion Tests with CREATE TABLE AS VALUES

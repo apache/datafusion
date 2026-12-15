@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+datafusion-cli:
+  - changed-files:
+      - any-glob-to-any-file: ['datafusion-cli/**/*']
+
 development-process:
 - changed-files:
   - any-glob-to-any-file: ['dev/**/*', '.github/**/*', 'ci/**/*', '.asf.yaml']
