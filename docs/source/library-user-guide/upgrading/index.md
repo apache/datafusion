@@ -138,7 +138,7 @@ an extension with the extension's prefix, so that each entry can be passed back
 to `ConfigOptions::set` ([#28300]). Code that looks up an extension's entries by
 their unprefixed keys should use the prefixed keys:
 
-```rust
+```rust,ignore
 // Before
 let entry = config.entries().into_iter().find(|e| e.key == "batch_limit");
 // After
