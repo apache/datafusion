@@ -816,45 +816,51 @@ DROP VIEW test.xyz
 
 
 # show_external_create_table()
-statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
+statement ok
 CREATE EXTERNAL TABLE abc
 STORED AS CSV
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.abc' not found
+query TTTT
 SHOW CREATE TABLE abc;
+----
+datafusion public abc CREATE EXTERNAL TABLE abc STORED AS CSV LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
 # show_external_create_table_with_order
-statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
+statement ok
 CREATE EXTERNAL TABLE abc_ordered
 STORED AS CSV
 WITH ORDER (c1)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_ordered' not found
+query TTTT
 SHOW CREATE TABLE abc_ordered;
+----
+datafusion public abc_ordered CREATE EXTERNAL TABLE abc_ordered STORED AS CSV WITH ORDER (c1) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement error DataFusion error: Execution error: Table 'abc_ordered' doesn't exist\.
+statement ok
 DROP TABLE abc_ordered;
 
 # show_external_create_table_with_multiple_order_columns
-statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
+statement ok
 CREATE EXTERNAL TABLE abc_multi_order
 STORED AS CSV
 WITH ORDER (c1, c2 DESC)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_multi_order' not found
+query TTTT
 SHOW CREATE TABLE abc_multi_order;
+----
+datafusion public abc_multi_order CREATE EXTERNAL TABLE abc_multi_order STORED AS CSV WITH ORDER (c1, c2 DESC) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement error DataFusion error: Execution error: Table 'abc_multi_order' doesn't exist\.
+statement ok
 DROP TABLE abc_multi_order;
 
 # show_external_create_table_with_multiple_orders
-statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
+statement ok
 CREATE EXTERNAL TABLE abc_multiple_orders
 STORED AS CSV
 WITH ORDER (c1, c2 DESC)
@@ -862,24 +868,28 @@ WITH ORDER (c3)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_multiple_orders' not found
+query TTTT
 SHOW CREATE TABLE abc_multiple_orders;
+----
+datafusion public abc_multiple_orders CREATE EXTERNAL TABLE abc_multiple_orders STORED AS CSV WITH ORDER (c1, c2 DESC) WITH ORDER (c3) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement error DataFusion error: Execution error: Table 'abc_multiple_orders' doesn't exist\.
+statement ok
 DROP TABLE abc_multiple_orders;
 
 # show_external_create_table_with_order_nulls
-statement error DataFusion error: Error during planning: No files found at file:///Volumes/Astra/my\-build\-space/OSS/datafusion/testing/data/csv/aggregate_test_100\.csv\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
+statement ok
 CREATE EXTERNAL TABLE abc_order_nulls
 STORED AS CSV
 WITH ORDER (c1 NULLS LAST, c2 DESC NULLS FIRST)
 LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 OPTIONS ('format.has_header' 'true');
 
-query error DataFusion error: Error during planning: table 'datafusion\.public\.abc_order_nulls' not found
+query TTTT
 SHOW CREATE TABLE abc_order_nulls;
+----
+datafusion public abc_order_nulls CREATE EXTERNAL TABLE abc_order_nulls STORED AS CSV WITH ORDER (c1 NULLS LAST, c2 DESC NULLS FIRST) LOCATION '../../testing/data/csv/aggregate_test_100.csv'
 
-statement error DataFusion error: Execution error: Table 'abc_order_nulls' doesn't exist\.
+statement ok
 DROP TABLE abc_order_nulls;
 
 # string_agg has different arg_types but same return type. Test avoiding duplicate entries for the same function.
