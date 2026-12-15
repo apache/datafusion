@@ -2131,16 +2131,6 @@ impl RecordBatchStream for FilterExecStream {
 }
 
 /// Return the equals Column-Pairs and Non-equals Column-Pairs
-#[deprecated(
-    since = "51.0.0",
-    note = "This function will be internal in the future"
-)]
-pub fn collect_columns_from_predicate(
-    predicate: &'_ Arc<dyn PhysicalExpr>,
-) -> EqualAndNonEqual<'_> {
-    collect_columns_from_predicate_inner(predicate)
-}
-
 fn collect_columns_from_predicate_inner(
     predicate: &'_ Arc<dyn PhysicalExpr>,
 ) -> EqualAndNonEqual<'_> {

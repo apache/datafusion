@@ -10,7 +10,7 @@ use arrow::datatypes::ArrowNativeTypeOp;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use criterion::Bencher;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use datafusion_common::{ScalarValue, config::Dialect};
@@ -1283,6 +1283,96 @@ fn criterion_benchmark(c: &mut Criterion) {
                     optimize_plan(&tpcds_ctx, plan)
                 }
             })
+        });
+    }
+
+    let mut queries: Vec<(&str, String)> = vec![
+        (
+            "optimizer_unique_calls",
+            "SELECT sqrt(a0), sqrt(a1) FROM t1".into(),
+        ),
+        (
+            "optimizer_projection_field",
+            "SELECT arrow_field(y)['name'] FROM (SELECT abs(a0) AS y FROM t1) AS t"
+                .into(),
+        ),
+    ];
+    for (name, field) in [
+        ("optimizer_cse_scalar_nested", false),
+        ("optimizer_cse_field_nested", true),
+    ] {
+        let mut expr = "sqrt(a0)".to_string();
+        for level in 1..8 {
+            expr = format!("sqrt({expr} + {level})");
+        }
+        let outer = if field {
+            format!("arrow_field({expr})['name']")
+        } else {
+            format!("{expr} + 1")
+        };
+        queries.push((name, format!("SELECT {outer}, sqrt(a0) FROM t1")));
+    }
+    for (name, sql) in queries {
+        let plan = analyzed_plan(&ctx, &rt, &sql);
+        c.bench_function(name, |b| b.iter(|| optimize_plan(&ctx, &plan)));
+    }
+
+    for (name, signature, value, execute_sql) in [
+        ("parameter", "(BIGINT)", "$1", "EXECUTE bench_stmt(5)"),
+        ("literal", "", "5", "EXECUTE bench_stmt"),
+    ] {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let sql = format!(
+            "PREPARE bench_stmt{signature} AS \
+             SELECT value FROM (SELECT id + {value} AS value, unused \
+             FROM (VALUES (7, 100), (31, 200), (83, 300)) AS t(id, unused)) AS t \
+             WHERE value > 12"
+        );
+        let prepare = rt.block_on(state.create_logical_plan(&sql)).unwrap();
+        rt.block_on(ctx.execute_logical_plan(prepare.clone()))
+            .unwrap();
+        let execute = rt
+            .block_on(ctx.state().create_logical_plan(execute_sql))
+            .unwrap();
+        rt.block_on(async {
+            ctx.execute_logical_plan(execute.clone())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        });
+
+        c.bench_function(&format!("prepare_{name}"), |b| {
+            // PREPARE mutates the session. Exclude fresh-session setup and teardown.
+            b.iter_batched(
+                || {
+                    (
+                        SessionContext::new_with_state(state.clone()),
+                        prepare.clone(),
+                    )
+                },
+                |(ctx, plan)| {
+                    let df = rt.block_on(ctx.execute_logical_plan(plan)).unwrap();
+                    black_box((ctx, df))
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        c.bench_function(&format!("execute_{name}"), |b| {
+            b.iter_batched(
+                || execute.clone(),
+                |plan| {
+                    black_box(
+                        rt.block_on(ctx.execute_logical_plan(plan))
+                            .unwrap()
+                            .into_optimized_plan()
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
+            );
         });
     }
 }
