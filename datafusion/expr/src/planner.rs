@@ -40,6 +40,10 @@ pub trait ContextProvider {
     }
 
     /// Getter for a table function
+    #[deprecated(
+        since = "57.0.0",
+        note = "Implement `ContextProvider::get_table_function_source_with_names` instead"
+    )]
     fn get_table_function_source(
         &self,
         _name: &str,
@@ -59,6 +63,7 @@ pub trait ContextProvider {
         args: Vec<Expr>,
         _arg_names: Vec<Option<String>>,
     ) -> Result<Arc<dyn TableSource>> {
+        #[expect(deprecated)]
         self.get_table_function_source(name, args)
     }
 
