@@ -1705,6 +1705,16 @@ mod tests {
         );
         assert_eq!(coerced[1], fields[1]);
 
+        let null = Arc::new(
+            Field::new("n", DataType::Null, true).with_metadata(metadata.clone()),
+        );
+        let udf = MockUdf(Signature::exact(
+            vec![DataType::Int64],
+            Volatility::Immutable,
+        ));
+        let coerced = fields_with_udf(&[null], &udf)?;
+        assert_eq!(coerced[0].as_ref(), &Field::new("n", DataType::Int64, true));
+
         struct TargetUdf {
             signature: Signature,
             target: DataType,
@@ -1721,61 +1731,27 @@ mod tests {
             }
         }
 
-        let ordinary = arrow::datatypes::Metadata::from([(
-            "origin".to_string(),
-            "input".to_string(),
-        )]);
-        let source_struct = DataType::Struct(
-            vec![Field::new("v", DataType::Int32, false).with_metadata(
-                arrow::datatypes::Metadata::from([("a".to_string(), "1".to_string())]),
-            )]
-            .into(),
+        // A user-defined target may rename a child or widen its nullability.
+        // Neither change is just a metadata merge.
+        let child = Field::new("v", DataType::Int32, false);
+        let source = Arc::new(
+            Field::new("s", DataType::Struct(vec![child.clone()].into()), false)
+                .with_metadata(metadata),
         );
-        let source_field = Arc::new(
-            Field::new("s", source_struct, false).with_metadata(metadata.clone()),
-        );
-
-        let metadata_only_target = DataType::Struct(
-            vec![Field::new("v", DataType::Int32, false).with_metadata(
-                arrow::datatypes::Metadata::from([
-                    ("a".to_string(), "1".to_string()),
-                    ("b".to_string(), "1".to_string()),
-                ]),
-            )]
-            .into(),
-        );
-        let renamed_target =
-            DataType::Struct(vec![Field::new("other", DataType::Int32, false)].into());
-        let widened_nullable_target =
-            DataType::Struct(vec![Field::new("v", DataType::Int32, true)].into());
-        let promoted_child_target =
-            DataType::Struct(vec![Field::new("v", DataType::Int64, false)].into());
-
-        for (target, expected_metadata) in [
-            (metadata_only_target, metadata),
-            (renamed_target, ordinary.clone()),
-            (widened_nullable_target, ordinary.clone()),
-            (promoted_child_target, ordinary.clone()),
-        ] {
+        for target_child in [child.clone().with_name("other"), child.with_nullable(true)]
+        {
             let udf = TargetUdf {
                 signature: Signature::user_defined(Volatility::Immutable),
-                target: target.clone(),
+                target: DataType::Struct(vec![target_child].into()),
             };
-            let coerced = fields_with_udf(std::slice::from_ref(&source_field), &udf)?;
+            let coerced = fields_with_udf(std::slice::from_ref(&source), &udf)?;
             assert_eq!(
                 coerced[0].as_ref(),
-                &Field::new("s", target, false).with_metadata(expected_metadata),
+                &Field::new("s", udf.target, false).with_metadata(
+                    arrow::datatypes::Metadata::new().with("origin", "input")
+                )
             );
         }
-
-        let untyped_null =
-            Arc::new(Field::new("n", DataType::Null, true).with_metadata(ordinary));
-        let udf = TargetUdf {
-            signature: Signature::user_defined(Volatility::Immutable),
-            target: DataType::Int64,
-        };
-        let coerced = fields_with_udf(std::slice::from_ref(&untyped_null), &udf)?;
-        assert_eq!(coerced[0].as_ref(), &Field::new("n", DataType::Int64, true));
         Ok(())
     }
 
@@ -2784,105 +2760,53 @@ mod tests {
 
     #[test]
     fn test_coerced_from_struct_and_same_length_fixed_size_list() {
-        let meta = arrow::datatypes::Metadata::from([("a".to_string(), "1".to_string())]);
-        let target_struct = DataType::Struct(Fields::from(vec![
-            Field::new("v", DataType::Int64, true).with_metadata(meta.clone()),
-        ]));
-
-        // Plain / non-nullable / promoted child coerces to reconciled Struct target.
-        for valid_source in [
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, false)])),
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int32, false)])),
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Null, true)])),
+        let structure = |name: &str, ty, nullable| {
+            DataType::Struct(vec![Field::new(name, ty, nullable)].into())
+        };
+        let list = |ty, size| DataType::new_fixed_size_list(ty, size, true);
+        let meta = arrow::datatypes::Metadata::new().with("a", "1");
+        let target = DataType::Struct(
+            vec![Field::new("v", DataType::Int64, true).with_metadata(meta.clone())]
+                .into(),
+        );
+        for source in [
+            structure("v", DataType::Int64, false),
+            structure("v", DataType::Int32, false),
+            structure("v", DataType::Null, true),
         ] {
-            assert_eq!(
-                coerced_from(&target_struct, &valid_source),
-                Some(target_struct.clone()),
-            );
+            assert_eq!(coerced_from(&target, &source).as_ref(), Some(&target));
         }
-
-        // Field rename, nullability narrowing, and non-implicit child casts stay rejected.
-        let non_null_target =
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, false)]));
-        for invalid_source in [
-            DataType::Struct(Fields::from(vec![Field::new(
-                "other",
-                DataType::Int64,
-                false,
-            )])),
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Utf8, false)])),
+        for source in [
+            structure("other", DataType::Int64, false),
+            structure("v", DataType::Utf8, false),
         ] {
-            assert_eq!(coerced_from(&target_struct, &invalid_source), None);
+            assert_eq!(coerced_from(&target, &source), None);
         }
         assert_eq!(
-            coerced_from(
-                &non_null_target,
-                &DataType::Struct(Fields::from(vec![Field::new(
-                    "v",
-                    DataType::Int64,
-                    true,
-                )])),
-            ),
-            None,
+            coerced_from(&structure("v", DataType::Int64, false), &target),
+            None
         );
 
-        // Same-length FixedSizeList accepts metadata/promotion and rejects length or nullability mismatch.
-        let target_fsl = DataType::FixedSizeList(
+        let fixed = DataType::FixedSizeList(
             Arc::new(Field::new_list_field(DataType::Int64, true).with_metadata(meta)),
             2,
         );
-        let source_fsl = DataType::FixedSizeList(
-            Arc::new(Field::new_list_field(DataType::Int32, false)),
-            2,
-        );
-        assert_eq!(
-            coerced_from(&target_fsl, &source_fsl),
-            Some(target_fsl.clone())
-        );
-        let wrong_len_fsl = DataType::FixedSizeList(
-            Arc::new(Field::new_list_field(DataType::Int64, false)),
-            3,
-        );
-        assert_eq!(coerced_from(&target_fsl, &wrong_len_fsl), None);
+        let source = DataType::new_fixed_size_list(DataType::Int32, 2, false);
+        assert_eq!(coerced_from(&fixed, &source).as_ref(), Some(&fixed));
+        assert_eq!(coerced_from(&fixed, &list(DataType::Int64, 3)), None);
 
-        // Recursive string target still requires actual Arrow castability on children.
-        let utf8_struct =
-            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Utf8, true)]));
+        // String coercion requires an Arrow cast for the child type.
+        let string = structure("v", DataType::Utf8, true);
+        let integer = structure("v", DataType::Int32, false);
+        assert_eq!(coerced_from(&string, &integer).as_ref(), Some(&string));
+        let inner = structure("inner", DataType::Int64, true);
         assert_eq!(
-            coerced_from(
-                &utf8_struct,
-                &DataType::Struct(Fields::from(vec![Field::new(
-                    "v",
-                    DataType::Int32,
-                    false,
-                )])),
-            ),
-            Some(utf8_struct.clone()),
+            coerced_from(&string, &structure("v", inner.clone(), true)),
+            None
         );
-        let uncastable_inner = DataType::Struct(Fields::from(vec![Field::new(
-            "inner",
-            DataType::Int64,
-            true,
-        )]));
         assert_eq!(
-            coerced_from(
-                &utf8_struct,
-                &DataType::Struct(Fields::from(vec![Field::new(
-                    "v",
-                    uncastable_inner.clone(),
-                    true,
-                )])),
-            ),
-            None,
+            coerced_from(&list(DataType::Utf8, 2), &list(inner, 2)),
+            None
         );
-        let utf8_fsl = DataType::FixedSizeList(
-            Arc::new(Field::new_list_field(DataType::Utf8, true)),
-            2,
-        );
-        let uncastable_fsl = DataType::FixedSizeList(
-            Arc::new(Field::new_list_field(uncastable_inner, true)),
-            2,
-        );
-        assert_eq!(coerced_from(&utf8_fsl, &uncastable_fsl), None);
     }
 }

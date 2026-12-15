@@ -226,6 +226,91 @@ a List(Int64) YES
 statement ok
 DROP TABLE make_array_nullability_tbl;
 
+# Ordinary keys merge left to right. Promotion strips only the extension keys.
+statement ok
+CREATE VIEW tagged AS SELECT
+  with_metadata(arrow_cast(i, 'Int32'), 'ARROW:extension:name', 'example.id', 'ARROW:extension:metadata', '{}', 'origin', 'a', 'only_a', 'a') AS a,
+  with_metadata(arrow_cast(j, 'Int32'), 'ARROW:extension:name', 'example.id', 'ARROW:extension:metadata', '{}', 'origin', 'b', 'only_b', 'b') AS b
+FROM (VALUES (1, 2), (NULL, 3)) AS t(i, j);
+
+query T?
+SELECT arrow_typeof(s), s FROM (SELECT named_struct('left', a, 'right', b) AS s FROM tagged);
+----
+Struct("left": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"}, "right": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_b": "b", "origin": "b"}) {left: 1, right: 2}
+Struct("left": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"}, "right": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_b": "b", "origin": "b"}) {left: NULL, right: 3}
+
+query T?
+SELECT arrow_typeof(v), v FROM (SELECT make_array(a, b) AS v FROM tagged);
+----
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "a"}) [1, 2]
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "a"}) [NULL, 3]
+
+query T?
+SELECT arrow_typeof(v), v FROM (SELECT make_array(b, a) AS v FROM tagged);
+----
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "b"}) [2, 1]
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "b"}) [3, NULL]
+
+query T?
+SELECT arrow_typeof(v), v FROM (SELECT make_array(NULL, a) AS v FROM tagged);
+----
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"}) [NULL, 1]
+List(Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"}) [NULL, NULL]
+
+query T?T?
+SELECT arrow_typeof(x), x, arrow_typeof(y), y FROM (
+  SELECT make_array(a, 2) AS x, make_array(2, a) AS y FROM tagged
+);
+----
+List(Int64, metadata: {"only_a": "a", "origin": "a"}) [1, 2] List(Int64, metadata: {"only_a": "a", "origin": "a"}) [2, 1]
+List(Int64, metadata: {"only_a": "a", "origin": "a"}) [NULL, 2] List(Int64, metadata: {"only_a": "a", "origin": "a"}) [2, NULL]
+
+query T?
+SELECT arrow_typeof(v), v FROM (
+  SELECT make_array(named_struct('v', b), named_struct('v', a)) AS v FROM tagged
+);
+----
+List(Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "b"})) [{v: 2}, {v: 1}]
+List(Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "b"})) [{v: 3}, {v: NULL}]
+
+query T?
+SELECT arrow_typeof(v), v FROM (
+  SELECT make_array({'v': {'v': a}}, {'v': {'v': b}}) AS v FROM tagged
+);
+----
+List(Struct("v": Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "a"}))) [{v: {v: 1}}, {v: {v: 2}}]
+List(Struct("v": Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "only_b": "b", "origin": "a"}))) [{v: {v: NULL}}, {v: {v: 3}}]
+
+query T?
+SELECT arrow_typeof(v), v FROM (
+  SELECT make_array({'v': {'v': 2}}, {'v': {'v': a}}) AS v FROM tagged
+);
+----
+List(Struct("v": Struct("v": Int64, metadata: {"only_a": "a", "origin": "a"}))) [{v: {v: 2}}, {v: {v: 1}}]
+List(Struct("v": Struct("v": Int64, metadata: {"only_a": "a", "origin": "a"}))) [{v: {v: 2}}, {v: {v: NULL}}]
+
+# A NULL child belongs to a valid Struct, including after promotion.
+query T?T?
+SELECT arrow_typeof(x), x, arrow_typeof(y), y FROM (
+  SELECT make_array({'v': NULL}, {'v': a}) AS x,
+         make_array({'v': {'v': NULL}}, {'v': {'v': a}}) AS y
+  FROM tagged WHERE a IS NULL
+);
+----
+List(Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"})) [{v: NULL}, {v: NULL}] List(Struct("v": Struct("v": Int32, metadata: {"ARROW:extension:metadata": "{}", "ARROW:extension:name": "example.id", "only_a": "a", "origin": "a"}))) [{v: {v: NULL}}, {v: {v: NULL}}]
+
+query T?T?
+SELECT arrow_typeof(x), x, arrow_typeof(y), y FROM (
+  SELECT make_array({'v': 2}, {'v': a}) AS x,
+         make_array({'v': {'v': a}}, {'v': {'v': 2}}) AS y
+  FROM tagged WHERE a IS NOT NULL
+);
+----
+List(Struct("v": Int64, metadata: {"only_a": "a", "origin": "a"})) [{v: 2}, {v: 1}] List(Struct("v": Struct("v": Int64, metadata: {"only_a": "a", "origin": "a"}))) [{v: {v: 1}}, {v: {v: 2}}]
+
+statement ok
+DROP VIEW tagged;
+
 # Untyped NULL inputs contribute no field metadata when coerced, whereas typed
 # NULLs remain typed inputs and retain their metadata.
 query TT
@@ -282,6 +367,11 @@ query T
 SELECT arrow_typeof(make_array(x, y)) FROM t;
 ----
 List(Struct("v": Int64, metadata: {"a": "1", "b": "1"}), metadata: {"ARROW:extension:name": "example.pair"})
+
+query T
+SELECT arrow_typeof(make_array(CAST(x AS STRUCT<v BIGINT>))) FROM t;
+----
+List(Struct("v": Int64))
 
 query ?
 SELECT make_array(x, y) FROM t;
@@ -369,6 +459,12 @@ statement error DataFusion error: Error during planning: Cannot merge field meta
 SELECT make_array(
   x,
   with_metadata(named_struct('v', with_metadata(2, 'b', '1')), 'ARROW:extension:name', 'example.other')
+) FROM t;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.pair' and 'example.other'
+SELECT make_array(
+  named_struct('outer', x),
+  named_struct('outer', with_metadata(named_struct('v', with_metadata(2, 'b', '1')), 'ARROW:extension:name', 'example.other'))
 ) FROM t;
 
 statement ok
@@ -506,6 +602,30 @@ SELECT array_replace(make_array(x), 'a', y) FROM ext_list;
 
 statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 SELECT array_replace(make_array(make_array(x)), make_array('a'), make_array(y)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(x, y) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(named_struct('v', x), named_struct('v', y)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(named_struct('v', x), NULL, named_struct('v', y)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array({'v': {'w': x}}, {'v': {'w': y}}) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array({'v': x, 'other': 0}, {'other': 0, 'v': y}) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT make_array(make_array(named_struct('v', x)), make_array(named_struct('v', y))) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT coalesce(make_array(x), make_array(y)) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT coalesce(named_struct('v', x), named_struct('v', y)) FROM ext_list;
 
 statement ok
 DROP VIEW ext_list;
