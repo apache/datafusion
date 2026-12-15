@@ -104,10 +104,7 @@ fn evaluate_list(
 /// or other constant expressions.
 fn try_evaluate_constant_list(
     list: &[Arc<dyn PhysicalExpr>],
-    schema: &Schema,
 ) -> Result<Option<ArrayRef>> {
-    // An item can read a column yet return a scalar on an empty batch (a CASE whose
-    // WHEN matches all zero rows returns its THEN), so require literal leaves.
     for expr in list {
         if expr.exists(|e| {
             Ok(e.is_volatile_node() || (e.children().is_empty() && !e.is::<Literal>()))
@@ -115,15 +112,14 @@ fn try_evaluate_constant_list(
             return Ok(None);
         }
     }
-    let batch = RecordBatch::new_empty(Arc::new(schema.clone()));
-    match evaluate_list(list, &batch) {
-        Ok(array) => Ok(Some(array)),
-        Err(_) => {
-            // Non-constant expressions can't be evaluated on an empty batch
-            // This is not an error, just means we can't use a static filter
-            Ok(None)
-        }
-    }
+
+    // On zero rows, a CASE condition can vacuously match every row and return THEN.
+    let batch = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    Ok(evaluate_list(list, &batch).ok())
 }
 
 /// Asserts that the InList expression's data type matches a list element's
@@ -242,7 +238,7 @@ impl InListExpr {
         }
 
         // Try to create a static filter if all list expressions are constants
-        let static_filter = match try_evaluate_constant_list(&list, schema)? {
+        let static_filter = match try_evaluate_constant_list(&list)? {
             Some(in_array) => Some(instantiate_static_filter(in_array, &expr_data_type)?),
             None => None, // Non-constant expressions, fall back to dynamic evaluation
         };
