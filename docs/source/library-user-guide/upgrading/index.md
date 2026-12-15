@@ -14,6 +14,36 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### A session can hold more than one `TypePlanner`
+
+`SessionState` now keeps a list of `TypePlanner`s, like `RelationPlanner`s, so
+extensions that plan different SQL types no longer replace each other ([#28255]).
+The SQL planner asks the most recently registered planner first and uses the
+first `Some`.
+
+- Register a planner with `SessionContext::register_type_planner` or
+  `SessionState::register_type_planner`, or set the whole list with
+  `SessionStateBuilder::with_type_planners`.
+- `SessionStateBuilder::with_type_planner` is deprecated. It still replaces any
+  registered planners.
+- `ContextProvider::get_type_planner` is deprecated in favor of
+  `get_type_planners`. The SQL planner still asks it after the planners from
+  `get_type_planners`.
+- `SessionStateBuilder::type_planner()` is replaced by
+  `SessionStateBuilder::type_planners()`, which returns the list.
+
+```rust,ignore
+// Before
+let state = SessionStateBuilder::new_from_existing(state)
+    .with_type_planner(Arc::new(MyTypePlanner))
+    .build();
+
+// After
+ctx.register_type_planner(Arc::new(MyTypePlanner))?;
+```
+
+[#28255]: https://github.com/apache/datafusion/issues/28255
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
@@ -103,7 +133,7 @@ frame with `NULLS FIRST`. `PlainAggregateWindowExpr::add_equal_orderings` is
 deprecated; inspect the window execution plan's equivalence properties instead.
 
 [#27439]: https://github.com/apache/datafusion/pull/27439
-[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
+[`setmonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
 
 ### `datafusion-spark` moved to its own repository
 

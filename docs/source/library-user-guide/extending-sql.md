@@ -47,16 +47,18 @@ logical plan.
 
 DataFusion provides three planner traits for extending SQL:
 
-| Trait               | Purpose                                 | Registration Method                        |
-| ------------------- | --------------------------------------- | ------------------------------------------ |
-| [`ExprPlanner`]     | Custom expressions and operators        | `ctx.register_expr_planner()`              |
-| [`TypePlanner`]     | Custom SQL data types                   | `SessionStateBuilder::with_type_planner()` |
-| [`RelationPlanner`] | Custom FROM clause elements (relations) | `ctx.register_relation_planner()`          |
+| Trait               | Purpose                                 | Registration Method               |
+| ------------------- | --------------------------------------- | --------------------------------- |
+| [`ExprPlanner`]     | Custom expressions and operators        | `ctx.register_expr_planner()`     |
+| [`TypePlanner`]     | Custom SQL data types                   | `ctx.register_type_planner()`     |
+| [`RelationPlanner`] | Custom FROM clause elements (relations) | `ctx.register_relation_planner()` |
 
-**Planner Precedence**: Multiple [`ExprPlanner`]s and [`RelationPlanner`]s can be
-registered; they are invoked in reverse registration order (last registered wins).
-Return `Original(...)` to delegate to the next planner. Only one `TypePlanner`
-can be active at a time.
+**Planner Precedence**: Multiple planners of each kind can be registered.
+[`RelationPlanner`]s and [`TypePlanner`]s are invoked in reverse registration
+order (last registered wins), and [`ExprPlanner`]s in registration order (first
+registered wins). Return `Original(...)` from an [`ExprPlanner`] or
+[`RelationPlanner`], or `Ok(None)` from a [`TypePlanner`], to delegate to the
+next planner.
 
 ### ExprPlanner: Custom Expressions and Operators
 
@@ -148,7 +150,6 @@ when you need to support SQL types that aren't natively recognized.
 # use arrow::datatypes::{DataType, FieldRef, TimeUnit};
 # use datafusion::error::Result;
 # use datafusion::prelude::*;
-# use datafusion::execution::SessionStateBuilder;
 use datafusion_expr::planner::TypePlanner;
 # use sqlparser::ast;
 
@@ -178,12 +179,8 @@ impl TypePlanner for MyTypePlanner {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_type_planner(Arc::new(MyTypePlanner))
-        .build();
-
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new();
+    ctx.register_type_planner(Arc::new(MyTypePlanner))?;
 
     // Now DATETIME type is recognized
     ctx.sql("CREATE TABLE events (ts DATETIME(3))").await?;
@@ -198,7 +195,6 @@ async fn main() -> Result<()> {
 # use arrow::datatypes::{DataType, FieldRef, TimeUnit};
 # use datafusion::error::Result;
 # use datafusion::prelude::*;
-# use datafusion::execution::SessionStateBuilder;
 use datafusion_expr::planner::TypePlanner;
 # use sqlparser::ast;
 
@@ -221,12 +217,8 @@ impl TypePlanner for MyTypePlanner {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_type_planner(Arc::new(MyTypePlanner))
-        .build();
-
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new();
+    ctx.register_type_planner(Arc::new(MyTypePlanner))?;
 
     // Now UUID type is recognized
     ctx.sql("CREATE TABLE idx (uuid UUID)").await?;

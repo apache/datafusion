@@ -46,7 +46,7 @@ pub(crate) struct MockSessionState {
     higher_order_functions: HashMap<String, Arc<HigherOrderUDF>>,
     aggregate_functions: HashMap<String, Arc<AggregateUDF>>,
     expr_planners: Vec<Arc<dyn ExprPlanner>>,
-    type_planner: Option<Arc<dyn TypePlanner>>,
+    type_planners: Vec<Arc<dyn TypePlanner>>,
     window_functions: HashMap<String, Arc<WindowUDF>>,
     pub config_options: ConfigOptions,
 }
@@ -58,7 +58,7 @@ impl MockSessionState {
     }
 
     pub fn with_type_planner(mut self, type_planner: Arc<dyn TypePlanner>) -> Self {
-        self.type_planner = Some(type_planner);
+        self.type_planners.push(type_planner);
         self
     }
 
@@ -354,12 +354,8 @@ impl ContextProvider for MockContextProvider {
         &self.state.expr_planners
     }
 
-    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
-        if let Some(type_planner) = &self.state.type_planner {
-            Some(Arc::clone(type_planner))
-        } else {
-            None
-        }
+    fn get_type_planners(&self) -> &[Arc<dyn TypePlanner>] {
+        &self.state.type_planners
     }
 }
 
