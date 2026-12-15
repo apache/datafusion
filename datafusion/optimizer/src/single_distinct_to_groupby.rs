@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use crate::optimizer::ApplyOrder;
+use crate::utils::is_repeatable;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, HashSet, Result, internal_err,
-    tree_node::Transformed,
+    DFSchema, DataFusionError, HashSet, Result, internal_err, tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::AggregateFunctionParams;
@@ -117,6 +117,7 @@ fn single_distinct_argument(
     use_native_grouped_distinct: bool,
 ) -> Result<Option<Expr>> {
     let mut argument = None;
+    let mut argument_occurrences = 0;
     let mut distinct_aggs = vec![];
     let mut has_count_rollup = false;
     for expr in aggr_expr {
@@ -143,6 +144,7 @@ fn single_distinct_argument(
                 if args.iter().any(|arg| arg != shared) {
                     return Ok(None);
                 }
+                argument_occurrences += args.len();
                 distinct_aggs.push((func, args.as_slice()));
             } else if count_rollup.is_some_and(|rollup| rollup.is_count(func)) {
                 has_count_rollup = true;
@@ -159,6 +161,10 @@ fn single_distinct_argument(
     let Some(argument) = argument else {
         return Ok(None);
     };
+    // One inner key would merge independent calls, even within one aggregate.
+    if argument_occurrences > 1 && !is_repeatable(argument) {
+        return Ok(None);
+    }
     // Aggregates with DistinctHandling::Unsupported (e.g. stddev, approx_median) cannot
     // run natively with DISTINCT; they must always be rewritten.
     if distinct_aggs
@@ -383,7 +389,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
         let mut projection = Vec::with_capacity(schema.fields().len());
         for (i, (qualifier, field)) in schema.iter().enumerate() {
             let (source_qualifier, source_field) = outer_aggr.schema().qualified_field(i);
-            let mut expr = Expr::Column(Column::from((source_qualifier, source_field)));
+            let mut expr = Expr::from((source_qualifier, source_field));
             if count_outputs.contains(&i) {
                 // SUM of no rows is NULL, while COUNT must return zero.
                 expr = when(expr.clone().is_not_null(), expr).otherwise(lit(0_i64))?;

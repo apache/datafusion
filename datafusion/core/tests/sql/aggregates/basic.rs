@@ -165,6 +165,57 @@ async fn aggregate_scalar_filter() -> Result<()> {
 }
 
 #[tokio::test]
+async fn distinct_aggregates_evaluate_volatile_arguments_independently() -> Result<()> {
+    use arrow::array::Int64Array;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for passes in [1, 3] {
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        config.options_mut().optimizer.max_passes = passes;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.sql(
+            "CREATE TABLE p(k BIGINT PRIMARY KEY, v BIGINT) AS VALUES (1, 10), (2, 20)",
+        )
+        .await?;
+        let tickets = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tickets);
+        ctx.register_udf(create_udf(
+            "ticket",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(move |args| {
+                let len = ColumnarValue::values_to_arrays(args)?[0].len();
+                let start = counter.fetch_add(len, Ordering::Relaxed) as i64;
+                Ok(ColumnarValue::Array(Arc::new(
+                    Int64Array::from_iter_values(start..start + len as i64),
+                )))
+            }),
+        ));
+
+        for group in ["p.k", "p.k, p.v"] {
+            for (aggregates, expected) in [
+                ("stddev(DISTINCT ticket(q.z))", 5),
+                (
+                    "count(DISTINCT ticket(q.z) * 2), sum(DISTINCT ticket(q.z) * 2)",
+                    10,
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT p.k, p.v, {aggregates}
+                     FROM p JOIN (VALUES (1, 1), (1, 1), (1, 4), (2, 2), (2, 5)) q(k, z)
+                     ON p.k = q.k GROUP BY {group}"
+                );
+                ctx.sql(&sql).await?.collect().await?;
+                assert_eq!(tickets.swap(0, Ordering::Relaxed), expected, "{sql}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn csv_query_array_agg_distinct() -> Result<()> {
     let ctx = SessionContext::new();
     register_aggregate_csv(&ctx).await?;

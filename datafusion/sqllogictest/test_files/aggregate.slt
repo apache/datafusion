@@ -439,6 +439,13 @@ SELECT corr(DISTINCT x, y) FROM (VALUES (1.0, 1.0), (1.0, 1.0), (2.0, 3.0)) t(x,
 DataFusion error: This feature is not implemented: CORR(DISTINCT) aggregations are not available
 
 
+# Each call draws its own value, so the two arguments need separate keys.
+statement error
+SELECT corr(DISTINCT random(), random()) FROM (VALUES (1), (2)) t(x)
+----
+DataFusion error: This feature is not implemented: CORR(DISTINCT) aggregations are not available
+
+
 statement error
 SELECT g, corr(DISTINCT x, y) FROM (VALUES (1, 1.0, 1.0), (1, 1.0, 1.0), (1, 2.0, 3.0)) t(g, x, y) GROUP BY g
 ----
