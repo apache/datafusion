@@ -5048,7 +5048,7 @@ mod tests {
         let task_ctx = Arc::new(TaskContext::default().with_session_config(
             SessionConfig::new().with_batch_size(2).set(
                 "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
-                &ScalarValue::Float64(Some(2.0)),
+                &ScalarValue::Float64(Some(1.0)),
             ),
         ));
 
