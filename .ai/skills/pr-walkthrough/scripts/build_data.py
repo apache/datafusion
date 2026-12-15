@@ -16,6 +16,7 @@ outline.md lists the keys walkthrough.js can use: file keys, function keys
 (marked new / changed / removed), hunk ids and comment ids.
 """
 
+import fnmatch
 import json
 import re
 import sys
@@ -34,7 +35,8 @@ spec = json.loads((W / 'threads.json').read_text()) if (W / 'threads.json').exis
 # ---------- files: key `base_<alias>` / `head_<alias>` ----------
 paths = [f['path'] for f in pr['files']]
 if spec.get('files'):
-    paths = [p for p in paths if any(Path(p).match(g) for g in spec['files'])]
+    # `*` matches across folders too, so `**/x.rs` and `native/*.rs` work as expected.
+    paths = [p for p in paths if any(fnmatch.fnmatch(p, g) for g in spec["files"])]
 
 
 def read(side, p):
@@ -91,11 +93,13 @@ def item_end(ls, i):
 
 
 def item_ranges(ls):
-    out, bare, ctx = {}, {}, None
+    out, bare, ctx, ctx_end = {}, {}, None, -1
     for i, l in enumerate(ls):
+        if i > ctx_end:
+            ctx = None
         m = IMPL.match(l) or MOD.match(l)
         if m:
-            ctx = m.group(1)
+            ctx, ctx_end = m.group(1), item_end(ls, i) or len(ls)
             continue
         m = DECL.match(l)
         if not m:
@@ -218,8 +222,10 @@ def quote(q, tid):
     c = src[key]
     body, excerpt = c['body'], None
     if 'from' in q:
-        a = body.index(q['from'])
-        b = body.index(q['to'], a) if q.get('to') else len(body)
+        a = body.find(q['from'])
+        b = body.find(q['to'], a) if q.get('to') else len(body)
+        if a < 0 or b < 0:
+            sys.exit(f"thread {tid}: marker {q['from'] if a < 0 else q['to']!r} not in {key}")
         excerpt = body[a:b].strip()
     elif 'excerpt' in q:
         excerpt = q['excerpt']
@@ -230,7 +236,7 @@ def quote(q, tid):
                 body=excerpt if excerpt is not None else body, excerpt=excerpt is not None, tag=tag)
 
 
-KINDS = {'risk', 'alternative', 'evidence', 'status'}
+KINDS = {'decision', 'risk', 'alternative', 'evidence', 'status'}
 threads = {}
 for tid, t in spec.get('threads', {}).items():
     if t['kind'] not in KINDS:

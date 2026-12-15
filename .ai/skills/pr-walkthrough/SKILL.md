@@ -82,7 +82,7 @@ the PR closes, and each changed file at the merge base (`base/`) and the head (`
 Read the description, the linked issue (it often holds the plan and the profiling),
 every human review thread, and the base code's main loop and data structures. Then
 read the head. Group the change into 3–5 parts. For each part, note which threads
-discuss it, and tag each thread `risk`, `alternative`, `evidence` or `status`.
+discuss it, and tag each thread `decision`, `risk`, `alternative`, `evidence` or `status`.
 
 ### 3. Pick the quotes: `$W/threads.json`
 
@@ -134,8 +134,9 @@ can reference:
 
 ### 5. Write `$W/walkthrough.js`
 
-Copy `examples/pr-27928/walkthrough.js` and replace its content. The engine runs it
-in its own scope and provides:
+Copy `examples/pr-27928/walkthrough.js` and replace its content. Write every item key
+as a whole string literal, such as `'head_x:Type::name'`, never built from pieces, so the
+bundler can check it. The engine runs the file in its own scope and provides:
 
 - **Helpers:** `esc`, `ic` (backticks become `<code>`), `svg(W,H,body,label)`, and
   `graph(W,H,nodes,edges,label,extra)`.
@@ -175,8 +176,19 @@ python3 $SKILL/scripts/bundle.py $W    # writes $W/walkthrough.html
 ```
 
 The bundler fails on any unknown item key, hunk id or thread id, and on any `hi`
-pattern missing from the code it highlights. Then open the file and look at every
-step at a wide and a narrow width:
+pattern missing from the code it highlights. Then run the self-test, which renders
+every step and clicks every box:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --dump-dom \
+  "file://$PWD/$W/walkthrough.html#selftest" | grep -A20 '<pre id="selftest">'
+```
+
+It prints `ok: N steps` or one line per problem, such as a diagram that throws, a box
+with no code, or a highlight that is missing. On Linux, use `google-chrome` or
+`chromium`, or open `walkthrough.html#selftest` in any browser.
+
+Then open the file and look at every step at a wide and a narrow width:
 
 - Is each screen readable without zooming?
 - Do the clicked boxes stay visible?

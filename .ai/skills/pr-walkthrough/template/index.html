@@ -150,7 +150,7 @@ details.th>summary{cursor:pointer;padding:14px 16px;display:flex;gap:10px;align-
 details.th>summary::-webkit-details-marker{display:none}
 details.th>summary::before{content:"\25B8";color:var(--mute)}details.th[open]>summary::before{content:"\25BE"}
 .kind{font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
-.kind.risk{border-color:var(--delk);color:var(--delk)}.kind.alternative{border-color:var(--acc);color:var(--acc)}.kind.evidence{border-color:var(--addk);color:var(--addk)}
+.kind.risk{border-color:var(--delk);color:var(--delk)}.kind.alternative{border-color:var(--acc);color:var(--acc)}.kind.evidence{border-color:var(--addk);color:var(--addk)}.kind.decision{border-color:var(--ty);color:var(--ty)}
 .who{font-size:13px;color:var(--mute);margin-left:auto}
 .q{border-top:1px solid var(--line);padding:12px 16px 6px}
 .q .qh{font-size:13px;color:var(--mute);display:flex;flex-wrap:wrap;gap:4px 10px;margin-bottom:4px}
@@ -229,7 +229,7 @@ function benchBars(title,rows,src){return `<div class="bench"><h3>${esc(title)}<
   `<div class="src">${esc(src||'')}</div></div>`}
 
 /* ---------- threads drawer ---------- */
-const KIND={risk:'risk raised',alternative:'alternative discussed',evidence:'evidence',status:'status'};
+const KIND={decision:'decision',risk:'risk raised',alternative:'alternative discussed',evidence:'evidence',status:'status'};
 function threadsHtml(ids){return ids.map((id,k)=>{const t=D.threads[id];const who=[...new Set(t.quotes.map(q=>q.author))].join(', ');
   return `<details class="th"${k===0?' open':''}><summary><span class="kind ${t.kind}">${KIND[t.kind]}</span><b>${esc(t.title)}</b><span class="who">${esc(who)}</span></summary>`+
   t.quotes.map(q=>`<div class="q ${q.tag==='reviewer'?'rv':'au'}"><div class="qh"><b>${esc(q.author)}</b><span>${q.tag==='reviewer'?'reviewer':'author'}</span><span>${esc(q.where)}</span><span>${esc(q.date)}</span><a href="${esc(q.url)}">GitHub ↗</a></div><div class="md">${md(q.body)}</div>${q.excerpt?'<div class="ex">excerpt, verbatim</div>':''}</div>`).join('')+`</details>`}).join('')}
@@ -356,7 +356,24 @@ document.addEventListener('keydown',e=>{const h=e.target.closest&&e.target.close
   else{const side=h.parentElement;setSide(side,side.firstElementChild.getBoundingClientRect().width+d)}},true);
 for(const [f,ns] of Object.entries(D.added))addSet[f]=new Set(ns);for(const [f,ns] of Object.entries(D.removed))remSet[f]=new Set(ns);
 const prl=document.getElementById('prLink');prl.href=D.pr.url;prl.textContent=D.pr.repo+' #'+D.pr.number;
-{const m=location.hash.match(/^#step-(\d+)$/);show(m?+m[1]:0)}
+/* #selftest: render every step and click every box; the result is in the title and in #selftest.
+   Headless: chrome --headless --dump-dom 'file:///…/walkthrough.html#selftest' | grep -A99 selftest */
+function selftest(){const bad=[];const chk=(c,msg)=>{if(!c)bad.push(msg)};
+  S.forEach((s,i)=>{try{show(i);const at='step '+i+' ('+(s.title||'start')+')';
+    chk(vis.innerHTML.trim(),at+': nothing shown');(s.th||[]).forEach(t=>chk(D.threads[t],at+': unknown thread '+t));
+    vis.querySelectorAll('.fn').forEach(g=>{const what=at+': box '+(g.dataset.name||g.dataset.fn||g.dataset.id);
+      if(g.dataset.sel){const m=SEL[g.dataset.sel];chk(m,what+' has no SEL entry');if(!m)return;selectBox(g);
+        chk(document.querySelectorAll('#dBody table.c tr').length,what+': no code');
+        m.code.forEach(c=>{chk(D.fns[c.k],what+': unknown '+c.k)});
+        chk(!m.code.some(c=>c.hi)||document.querySelector('#dBody tr.hi'),what+': highlight not found');
+        chk(document.querySelector('#exFig svg'),what+': example not drawn')}
+      else{chk(D.fns[g.dataset.fn],what+': unknown '+g.dataset.fn);if(D.fns[g.dataset.fn]){openFn(g.dataset.fn);chk(document.querySelectorAll('#dBody table.c tr').length,what+': no code')}}
+      closeDrawer()});
+    if(s.vis.code&&s.vis.code.hi)chk(vis.querySelector('tr.hi'),at+': highlight not found')}catch(e){bad.push('step '+i+': '+e.message)}});
+  const pre=document.createElement('pre');pre.id='selftest';pre.textContent=bad.length?bad.join('\n'):'ok: '+S.length+' steps';
+  document.body.prepend(pre);document.title='selftest: '+(bad.length?bad.length+' problems':'ok');return bad}
+if(location.hash==='#selftest')selftest();
+else{const m=location.hash.match(/^#step-(\d+)$/);show(m?+m[1]:0)}
 addEventListener('hashchange',()=>{const h=location.hash.match(/^#step-(\d+)$/);if(h&&+h[1]!==cur)show(+h[1])});
 }
 </script>
