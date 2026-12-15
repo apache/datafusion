@@ -49,9 +49,6 @@ For more information:
 3. [DataFusion 2026 Q4 Roadmap](https://github.com/apache/datafusion/issues/26684)
 4. [DataFusion 2026 Q3-Q4 Roadmap Discussion](https://github.com/apache/datafusion/issues/22882)
 5. [DataFusion Road Map: Q1 2026](https://github.com/apache/datafusion/issues/18494)
-6. [DataFusion Road Map: Q3-Q4 2025](https://github.com/apache/datafusion/issues/15878)
-7. [2025 Q1-Q2 Roadmap](https://github.com/apache/datafusion/issues/14580)
-8. [2024 Q4 / 2025 Q1 Roadmap](https://github.com/apache/datafusion/issues/13274)
 
 ## Improvement Proposals
 
