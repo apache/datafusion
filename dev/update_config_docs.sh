@@ -207,6 +207,15 @@ more details.
 
 [Best Practices for Single Row Lookups (Point Queries)]: https://datafusion.apache.org/blog/2026/10/24/point-queries/
 
+## Batch Size
+
+The `datafusion.execution.batch_size` setting controls the target number of rows
+for output batches and internal processing steps. Larger batches support efficient
+vectorized processing. Smaller batches can improve cache locality and reduce
+temporary memory use.
+
+The default batch size of 8,192 rows aims to balance these tradeoffs.
+
 ## Memory-limited Queries
 
 When executing a memory-consuming query under a tight memory limit, DataFusion 
