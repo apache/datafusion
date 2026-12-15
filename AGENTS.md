@@ -23,9 +23,11 @@ Violations may result in PR closure or contributor restrictions.
 
 ## Filing Issues
 
-When filing an issue under human supervision, link to the specific Epic that
-tracks the work. If you cannot identify a relevant Epic, ask the supervising
-contributor before filing.
+When filing an issue under human supervision, find and link to the specific Epic
+that tracks the work. Linking to the Epic helps determine how your issue fits
+into the broader DataFusion project, other related issues, and potential
+reviewers. and your agent If you cannot identify a relevant Epic, ask the
+supervising contributor before filing.
 
 For a feature request, put the Epic link on the first line under **Is your
 feature request related to a problem or challenge?**, before describing the
@@ -34,7 +36,6 @@ issue URL so GitHub renders the reference. For example:
 
 ```markdown
 - Part of https://github.com/apache/datafusion/issues/25804
-- Part of https://github.com/apache/datafusion/issues/26711
 ```
 
 ## Developer Documentation
