@@ -7093,3 +7093,137 @@ fn ensure_distribution_uses_context_statistics_registry() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn constant_group_key_uniform_vs_heterogeneous() -> Result<()> {
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion_physical_expr::{AcrossPartitions, ConstExpr, EquivalenceProperties};
+    use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+
+    let test_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+
+    let build_plan = |across: AcrossPartitions| -> Result<Arc<dyn ExecutionPlan>> {
+        let mut eq = EquivalenceProperties::new(Arc::clone(&test_schema));
+        let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        eq.add_constants([ConstExpr::new(Arc::clone(&col_a), across)])?;
+        let source = Arc::new(RequirementsTestExec::new(parquet_exec_with_size(
+            4, 100_000,
+        )));
+        // Wrap a 4-partition source with explicit equivalence properties.
+        #[derive(Debug)]
+        struct ConstInputExec {
+            input: Arc<dyn ExecutionPlan>,
+            props: Arc<PlanProperties>,
+        }
+        impl DisplayAs for ConstInputExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "ConstInputExec")
+            }
+        }
+        impl ExecutionPlan for ConstInputExec {
+            fn name(&self) -> &'static str {
+                "ConstInputExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self {
+                    input: Arc::clone(&children[0]),
+                    props: Arc::clone(&self.props),
+                }))
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn execute(
+                &self,
+                partition: usize,
+                context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                self.input.execute(partition, context)
+            }
+        }
+
+        let props = Arc::new(PlanProperties::new(
+            eq,
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(ConstInputExec {
+            input: source,
+            props,
+        });
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(Arc::clone(&col_a), "a".to_string())]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+                .schema(Arc::clone(&test_schema))
+                .alias("count(Int64(1))")
+                .build()?,
+        )];
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            aggr_expr.clone(),
+            vec![None],
+            leaf,
+            Arc::clone(&test_schema),
+        )?);
+        let final_group_by = partial.group_expr().as_final();
+        Ok(Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            final_group_by,
+            aggr_expr,
+            vec![None],
+            partial,
+            Arc::clone(&test_schema),
+        )?))
+    };
+
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 4;
+
+    // Uniform constant across all partitions: downgrade FinalPartitioned -> Final + CoalescePartitionsExec.
+    let uniform_plan = EnsureRequirements::new().optimize(
+        build_plan(AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(1)))))?,
+        &config,
+    )?;
+    let uniform_str = displayable(uniform_plan.as_ref()).indent(true).to_string();
+    assert!(
+        uniform_str.contains("AggregateExec: mode=Final,")
+            && uniform_str.contains("CoalescePartitionsExec")
+            && !uniform_str.contains("FinalPartitioned")
+            && !uniform_str.contains("Hash("),
+        "uniform constant group key should downgrade to Final + CoalescePartitionsExec:\n{uniform_str}"
+    );
+
+    // Heterogeneous per-partition constant: must keep FinalPartitioned + Hash repartition.
+    let hetero_plan = EnsureRequirements::new()
+        .optimize(build_plan(AcrossPartitions::Heterogeneous)?, &config)?;
+    let hetero_str = displayable(hetero_plan.as_ref()).indent(true).to_string();
+    assert!(
+        hetero_str.contains("AggregateExec: mode=FinalPartitioned,")
+            && hetero_str.contains("partitioning=Hash([a@0], 4)"),
+        "heterogeneous per-partition constant must keep FinalPartitioned + Hash:\n{hetero_str}"
+    );
+
+    Ok(())
+}

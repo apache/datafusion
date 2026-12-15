@@ -2226,6 +2226,7 @@ impl DefaultPhysicalPlanner {
         )?);
 
         let can_repartition = !groups.is_empty()
+            && !initial_aggr.has_uniform_constant_group_keys()
             && session_state.config().target_partitions() > 1
             && session_state.config().repartition_aggregations();
 
