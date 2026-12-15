@@ -511,7 +511,22 @@ impl ConfigExtension for GcpOptions {
     const PREFIX: &'static str = "gcp";
 }
 
-pub(crate) async fn get_object_store(
+pub(crate) async fn register_object_store(
+    state: &SessionState,
+    scheme: &str,
+    url: &Url,
+    table_options: &TableOptions,
+    resolve_region: bool,
+    register: impl FnOnce(Arc<dyn ObjectStore>),
+) -> Result<(), DataFusionError> {
+    if scheme == stdin::StdinUtils::SCHEME {
+        return stdin::StdinUtils::register(state, url, register).await;
+    }
+    register(get_object_store(state, scheme, url, table_options, resolve_region).await?);
+    Ok(())
+}
+
+async fn get_object_store(
     state: &SessionState,
     scheme: &str,
     url: &Url,
@@ -562,9 +577,6 @@ pub(crate) async fn get_object_store(
                 .with_url(url.origin().ascii_serialization())
                 .build()?,
         ),
-        _ if scheme == stdin::StdinUtils::SCHEME => {
-            stdin::StdinUtils::get_or_create(state, url).await?
-        }
         _ => {
             // For other types, try to get from `object_store_registry`:
             state

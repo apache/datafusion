@@ -2,20 +2,61 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::env;
-use std::path::Path;
 use std::sync::Arc;
 
-use crate::args::CliArgs;
 use crate::catalog::DynamicObjectStoreCatalog;
+use crate::exec;
 use crate::functions::{
     ListFilesCacheFunc, MetadataCacheFunc, ParquetFileMetadataFunc, ParquetMetadataFunc,
     ParquetPageIndexFunc, StatisticsCacheFunc,
 };
 use crate::object_storage::instrumented::InstrumentedObjectStoreRegistry;
-use crate::{DATAFUSION_CLI_VERSION, exec, print_options::PrintOptions};
+use crate::object_storage::{is_stdin_location, stdin::StdinReservation};
+use crate::print_format::PrintFormat;
+use crate::print_options::{MaxRows, PrintOptions, TargetWidth};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::SessionContext;
+
+/// SQL input and output settings for a [`CliSession`].
+pub struct CliSessionOptions {
+    /// SQL commands to run after the SQL files.
+    pub commands: Vec<String>,
+    /// SQL files to run. With no files or commands, the CLI enters the REPL.
+    pub files: Vec<String>,
+    /// REPL startup files. `None` uses the default startup file.
+    pub rc: Option<Vec<String>>,
+    /// Output settings. To enable object-store profiling, use the same
+    /// instrumented registry as the session runtime.
+    pub print_options: PrintOptions,
+}
+
+impl Default for CliSessionOptions {
+    fn default() -> Self {
+        Self {
+            commands: Vec::new(),
+            files: Vec::new(),
+            rc: None,
+            print_options: PrintOptions {
+                format: PrintFormat::Automatic,
+                quiet: false,
+                maxrows: MaxRows::Limited(40),
+                target_width: TargetWidth::Auto,
+                color: false,
+                instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
+            },
+        }
+    }
+}
+
+impl CliSessionOptions {
+    fn repl_mode(&self) -> bool {
+        self.files.is_empty() && self.commands.is_empty()
+    }
+
+    fn reads_sql_from_stdin(&self) -> bool {
+        self.repl_mode() || self.files.iter().any(|file| is_stdin_location(file))
+    }
+}
 
 /// A configured DataFusion CLI session.
 ///
@@ -39,50 +80,23 @@ use datafusion::prelude::SessionContext;
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<()> {
-///     let mut cli = CliSession::new(CliArgs::parse())?;
+///     let mut cli = CliArgs::parse().into_session()?;
 ///     register_tables(cli.session_context_mut())?;
 ///     cli.run().await
 /// }
 /// ```
 pub struct CliSession {
-    args: CliArgs,
     ctx: SessionContext,
-    instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
+    options: CliSessionOptions,
 }
 
 impl CliSession {
-    /// Applies CLI settings and enables URL tables.
+    /// Uses an existing context with programmatically supplied CLI options.
     ///
-    /// When enabled, the default catalog is created here.
-    /// If a data path is supplied, this changes the process working directory.
-    pub fn new(args: CliArgs) -> Result<Self> {
-        if !args.quiet {
-            println!("DataFusion CLI v{DATAFUSION_CLI_VERSION}");
-        }
-
-        if let Some(ref path) = args.data_path {
-            let p = Path::new(path);
-            env::set_current_dir(p).map_err(|err| {
-                DataFusionError::from(err).context(format!(
-                    "Failed to change working directory to '{}'",
-                    p.display()
-                ))
-            })?;
-        }
-
-        let session_config = args.session_config()?;
-        let instrumented_registry = Arc::new(
-            InstrumentedObjectStoreRegistry::new()
-                .with_profile_mode(args.object_store_profiling),
-        );
-        let runtime_env = args.runtime_env(Arc::clone(&instrumented_registry))?;
-        let ctx = SessionContext::new_with_config_rt(session_config, runtime_env)
-            .enable_url_table();
-        Ok(Self {
-            args,
-            ctx,
-            instrumented_registry,
-        })
+    /// Configure the context and its runtime before calling this method. To
+    /// enable queries against file paths, call [`SessionContext::enable_url_table`].
+    pub fn new(ctx: SessionContext, options: CliSessionOptions) -> Self {
+        Self { ctx, options }
     }
 
     /// Borrows the context for extension registration before [`Self::run`].
@@ -94,17 +108,34 @@ impl CliSession {
 
     /// Refreshes catalogs and dispatches SQL from files, commands, or the terminal.
     pub async fn run(self) -> Result<()> {
-        let Self {
-            args,
-            ctx,
-            instrumented_registry,
-        } = self;
-        ctx.refresh_catalogs().await?;
-        // install dynamic catalog provider that can register required object stores
-        ctx.register_catalog_list(Arc::new(DynamicObjectStoreCatalog::new(
-            ctx.state().catalog_list().clone(),
-            ctx.state_weak_ref(),
-        )));
+        let _reservation = self
+            .options
+            .reads_sql_from_stdin()
+            .then(StdinReservation::try_acquire)
+            .transpose()?;
+        let Self { ctx, options } = self;
+        let mut state = ctx.state();
+        if let Some(catalog) = state
+            .catalog_list()
+            .downcast_ref::<DynamicObjectStoreCatalog>()
+        {
+            // Refresh the underlying catalog without changing the shared context.
+            state.register_catalog_list(Arc::clone(catalog.inner()));
+        }
+        SessionContext::new_with_state(state)
+            .refresh_catalogs()
+            .await?;
+        {
+            let state_ref = ctx.state_ref();
+            let mut state = state_ref.write();
+            if !state.catalog_list().is::<DynamicObjectStoreCatalog>() {
+                let catalog = DynamicObjectStoreCatalog::new(
+                    Arc::clone(state.catalog_list()),
+                    ctx.state_weak_ref(),
+                );
+                state.register_catalog_list(Arc::new(catalog));
+            }
+        }
         // register `parquet_metadata` table function to get metadata from parquet files
         ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
 
@@ -140,19 +171,14 @@ impl CliSession {
             )),
         );
 
-        let mut print_options = PrintOptions {
-            format: args.format,
-            quiet: args.quiet,
-            maxrows: args.maxrows,
-            target_width: args.target_width,
-            color: args.color,
-            instrumented_registry,
-        };
-
-        let repl_mode = args.repl_mode();
-        let commands = args.command;
-        let files = args.file;
-        let rc = match args.rc {
+        let repl_mode = options.repl_mode();
+        let CliSessionOptions {
+            commands,
+            files,
+            rc,
+            mut print_options,
+        } = options;
+        let rc = match rc {
             Some(file) => file,
             None => {
                 let mut files = Vec::new();
@@ -194,6 +220,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::CliArgs;
     use clap::Parser;
     use datafusion::catalog::Session;
     use datafusion::common::GetExt;
@@ -259,7 +286,7 @@ mod tests {
             "CREATE TABLE checked AS SELECT n FROM imported;",
         ]);
 
-        let mut cli = CliSession::new(args.cli)?;
+        let mut cli = args.cli.into_session()?;
         let session = cli.session_context_mut().clone();
         if args.test_csv {
             let ctx = cli.session_context_mut();
@@ -306,7 +333,7 @@ mod tests {
             "-c",
             "CREATE TABLE checked AS SELECT n FROM discovery.inventory;",
         ]);
-        let mut cli = CliSession::new(args)?;
+        let mut cli = args.into_session()?;
         let ctx = cli.session_context_mut();
         store
             .put(&Path::from("tables/inventory.csv"), "n\n42\n".into())
@@ -320,7 +347,7 @@ mod tests {
                 "mem://cli-test".to_string(),
                 Path::from("tables"),
                 Arc::new(DefaultTableFactory::new()),
-                store,
+                store.clone(),
                 "CSV".to_string(),
             )),
         )?;
@@ -331,25 +358,78 @@ mod tests {
             ["+----+", "| n  |", "+----+", "| 42 |", "+----+"],
             &batches
         );
+        let first_catalog = Arc::clone(session.state().catalog_list());
+        store
+            .put(&Path::from("tables/second.csv"), "n\n43\n".into())
+            .await?;
+        let mut options = CliSessionOptions {
+            commands: vec![
+                "CREATE TABLE checked_second AS SELECT n FROM discovery.second".into(),
+            ],
+            ..Default::default()
+        };
+        options.print_options.quiet = true;
+        CliSession::new(session.clone(), options).run().await?;
+        let batches = session.table("checked_second").await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            ["+----+", "| n  |", "+----+", "| 43 |", "+----+"],
+            &batches
+        );
+        assert!(Arc::ptr_eq(&first_catalog, session.state().catalog_list()));
         Ok(())
     }
 
     #[test]
-    fn cli_reports_working_directory_error() {
-        // A parsed data path can stop referring to a directory before session construction.
-        let mut args = CliArgs::parse_from(["datafusion-cli", "--quiet"]);
-        let path = "tests/sql/select.sql";
-        args.data_path = Some(path.to_string());
-
-        let err = CliSession::new(args)
-            .err()
-            .expect("invalid working directory");
-
-        assert!(matches!(err.find_root(), DataFusionError::IoError(_)));
+    fn cli_session_construction_preserves_stdin_reservation() {
+        use crate::object_storage::StdinCarriesCommands;
+        let ctx = SessionContext::new();
+        drop(CliSession::new(ctx.clone(), CliSessionOptions::default()));
         assert!(
-            err.to_string()
-                .contains(&format!("Failed to change working directory to '{path}'"))
+            ctx.state()
+                .config()
+                .get_extension::<StdinCarriesCommands>()
+                .is_none()
         );
+
+        let marker = Arc::new(StdinCarriesCommands);
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::clone(&marker));
+        drop(CliSession::new(ctx.clone(), CliSessionOptions::default()));
+        assert!(Arc::ptr_eq(
+            &marker,
+            &ctx.state()
+                .config()
+                .get_extension::<StdinCarriesCommands>()
+                .unwrap(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn cli_session_accepts_a_caller_context() -> Result<()> {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE input AS SELECT 42 AS value").await?;
+        let mut options = CliSessionOptions {
+            commands: vec!["CREATE TABLE checked AS SELECT value FROM input".into()],
+            ..Default::default()
+        };
+        options.print_options.quiet = true;
+
+        CliSession::new(ctx.clone(), options).run().await?;
+
+        let batches = ctx.table("checked").await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 42    |",
+                "+-------+"
+            ],
+            &batches
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use datafusion_cli::{CliArgs, CliSession};
+use datafusion_cli::CliArgs;
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -14,7 +14,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[tokio::main]
 async fn main() -> ExitCode {
     env_logger::init();
-    let result = match CliSession::new(CliArgs::parse()) {
+    let result = match CliArgs::parse().into_session() {
         Ok(cli) => cli.run().await,
         Err(err) => Err(err),
     };

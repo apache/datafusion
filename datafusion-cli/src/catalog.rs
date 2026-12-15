@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::object_storage::{AwsOptions, GcpOptions, get_object_store};
+use crate::object_storage::{AwsOptions, GcpOptions, register_object_store};
 
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 
@@ -32,6 +32,10 @@ impl DynamicObjectStoreCatalog {
         state: Weak<RwLock<SessionState>>,
     ) -> Self {
         Self { inner, state }
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<dyn CatalogProviderList> {
+        &self.inner
     }
 }
 
@@ -177,15 +181,17 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
                     _ => {}
                 }
                 state = builder.build();
-                let store = get_object_store(
+                register_object_store(
                     &state,
                     table_url.scheme(),
                     url,
                     &state.default_table_options(),
                     false,
+                    |store| {
+                        state.runtime_env().register_object_store(url, store);
+                    },
                 )
                 .await?;
-                state.runtime_env().register_object_store(url, store);
             }
         }
         self.inner.table(name).await

@@ -5,16 +5,16 @@
 use crate::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
 };
-use crate::object_storage::{StdinCarriesCommands, is_stdin_location};
+use crate::{CliSession, CliSessionOptions, DATAFUSION_CLI_VERSION};
 use crate::{
     pool_type::PoolType,
     print_format::PrintFormat,
-    print_options::{MaxRows, TargetWidth},
+    print_options::{MaxRows, PrintOptions, TargetWidth},
 };
 use clap::Parser;
 use datafusion::common::config_err;
 use datafusion::config::ConfigOptions;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
@@ -22,6 +22,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::logical_expr::ExplainFormat;
+use datafusion::prelude::SessionContext;
 use std::collections::HashMap;
 use std::env;
 use std::num::NonZeroUsize;
@@ -42,7 +43,7 @@ pub struct CliArgs {
         help = "Path to your data, default to current directory",
         value_parser(parse_valid_data_dir)
     )]
-    pub(crate) data_path: Option<String>,
+    data_path: Option<String>,
 
     #[clap(
         short = 'b',
@@ -59,7 +60,7 @@ pub struct CliArgs {
         help = "Execute the given command string(s), then exit. Commands are expected to be non empty.",
         value_parser(parse_command)
     )]
-    pub(crate) command: Vec<String>,
+    command: Vec<String>,
 
     #[clap(
         short = 'm',
@@ -76,7 +77,7 @@ pub struct CliArgs {
         help = "Execute commands from file(s), then exit",
         value_parser(parse_valid_file)
     )]
-    pub(crate) file: Vec<String>,
+    file: Vec<String>,
 
     #[clap(
         short = 'r',
@@ -86,17 +87,17 @@ pub struct CliArgs {
         value_parser(parse_valid_file),
         conflicts_with = "file"
     )]
-    pub(crate) rc: Option<Vec<String>>,
+    rc: Option<Vec<String>>,
 
     #[clap(long, value_enum, default_value_t = PrintFormat::Automatic)]
-    pub(crate) format: PrintFormat,
+    format: PrintFormat,
 
     #[clap(
         short,
         long,
         help = "Reduce printing other than the results and work quietly"
     )]
-    pub(crate) quiet: bool,
+    quiet: bool,
 
     #[clap(
         long,
@@ -117,17 +118,17 @@ pub struct CliArgs {
         help = "The max number of rows to display for 'Table' format\n[possible values: numbers(0/10/...), inf(no limit)]",
         default_value = "40"
     )]
-    pub(crate) maxrows: MaxRows,
+    maxrows: MaxRows,
 
     #[clap(
         long,
         help = "Target output width in terminal columns (auto, 1..65535, 0 or inf for no limit). A wide character or TREE node may exceed this width.",
         default_value = "auto"
     )]
-    pub(crate) target_width: TargetWidth,
+    target_width: TargetWidth,
 
     #[clap(long, help = "Enables console syntax highlighting")]
-    pub(crate) color: bool,
+    color: bool,
 
     #[clap(
         short = 'd',
@@ -142,28 +143,53 @@ pub struct CliArgs {
         help = "Specify the default object_store_profiling mode, defaults to 'disabled'.\n[possible values: disabled, summary, trace]",
         default_value_t = InstrumentedObjectStoreMode::Disabled
     )]
-    pub(crate) object_store_profiling: InstrumentedObjectStoreMode,
+    object_store_profiling: InstrumentedObjectStoreMode,
 }
 
 impl CliArgs {
-    /// Without -c/-f the CLI enters the REPL, which reads its SQL from
-    /// stdin — interactively or piped.
-    pub(crate) fn repl_mode(&self) -> bool {
-        self.command.is_empty() && self.file.is_empty()
-    }
+    /// Builds a session with the stock CLI settings.
+    ///
+    /// Prints the startup banner unless quiet mode is enabled. If a data path
+    /// is supplied, changes the process working directory.
+    pub fn into_session(self) -> Result<CliSession> {
+        if !self.quiet {
+            println!("DataFusion CLI v{DATAFUSION_CLI_VERSION}");
+        }
 
-    /// Whether the CLI consumes stdin for its own SQL input. This covers the
-    /// REPL (no -c/-f, reading SQL interactively or piped) as well as an
-    /// explicit `-f /dev/stdin` (or the other stdin pseudo-paths), where the
-    /// SQL file *is* stdin. In either case stdin is already spoken for and
-    /// cannot also back a `LOCATION '/dev/stdin'` table.
-    fn reads_sql_from_stdin(&self) -> bool {
-        self.repl_mode() || self.file.iter().any(|f| is_stdin_location(f))
+        if let Some(path) = &self.data_path {
+            env::set_current_dir(path).map_err(|err| {
+                DataFusionError::from(err)
+                    .context(format!("Failed to change working directory to '{path}'"))
+            })?;
+        }
+
+        let session_config = self.session_config()?;
+        let instrumented_registry = Arc::new(
+            InstrumentedObjectStoreRegistry::new()
+                .with_profile_mode(self.object_store_profiling),
+        );
+        let runtime_env = self.runtime_env(Arc::clone(&instrumented_registry))?;
+        let ctx = SessionContext::new_with_config_rt(session_config, runtime_env)
+            .enable_url_table();
+        let options = CliSessionOptions {
+            commands: self.command,
+            files: self.file,
+            rc: self.rc,
+            print_options: PrintOptions {
+                format: self.format,
+                quiet: self.quiet,
+                maxrows: self.maxrows,
+                target_width: self.target_width,
+                color: self.color,
+                instrumented_registry,
+            },
+        };
+        Ok(CliSession::new(ctx, options))
     }
 
     /// Get the session configuration based on the provided arguments
     /// and environment settings.
-    pub(crate) fn session_config(&self) -> Result<SessionConfig> {
+    fn session_config(&self) -> Result<SessionConfig> {
         // Read options from environment variables and merge with command line options
         let mut config_options = ConfigOptions::from_env()?;
 
@@ -186,21 +212,10 @@ impl CliArgs {
             config_options.format.null = String::from("NULL");
         }
 
-        let mut session_config =
-            SessionConfig::from(config_options).with_information_schema(true);
-
-        if self.reads_sql_from_stdin() {
-            // When stdin carries the session's SQL — the REPL (including any rc
-            // file run before it) or an explicit `-f /dev/stdin` — it cannot also
-            // serve as a data source for `LOCATION '/dev/stdin'`.
-            session_config =
-                session_config.with_extension(Arc::new(StdinCarriesCommands));
-        }
-
-        Ok(session_config)
+        Ok(SessionConfig::from(config_options).with_information_schema(true))
     }
 
-    pub(crate) fn runtime_env(
+    fn runtime_env(
         &self,
         instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
     ) -> Result<Arc<RuntimeEnv>> {
@@ -346,6 +361,25 @@ fn extract_disk_limit(size: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_reports_working_directory_error() {
+        // A parsed data path can stop referring to a directory before session construction.
+        let mut args = CliArgs::parse_from(["datafusion-cli", "--quiet"]);
+        let path = "tests/sql/select.sql";
+        args.data_path = Some(path.to_string());
+
+        let err = args
+            .into_session()
+            .err()
+            .expect("invalid working directory");
+
+        assert!(matches!(err.find_root(), DataFusionError::IoError(_)));
+        assert!(
+            err.to_string()
+                .contains(&format!("Failed to change working directory to '{path}'"))
+        );
+    }
 
     fn assert_conversion(input: &str, expected: Result<usize, String>) {
         let result = extract_memory_pool_size(input);
