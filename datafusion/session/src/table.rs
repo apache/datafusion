@@ -66,21 +66,6 @@ pub trait TableProvider: Any + Debug + Sync + Send {
         false
     }
 
-    /// Whether one ordinary, bounded scan can supply all requests in a join.
-    /// Planning the scan may access metadata and fail even if execution never
-    /// starts. The rows must be independent of the requesting row. No replay
-    /// or speculative execution is implied.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    fn supports_single_bounded_scan(&self) -> bool {
-        false
-    }
-
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType;
 

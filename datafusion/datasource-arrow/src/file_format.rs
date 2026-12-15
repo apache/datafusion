@@ -141,10 +141,6 @@ impl ArrowFormat {
 
 #[async_trait]
 impl FileFormat for ArrowFormat {
-    fn supports_single_bounded_scan(&self) -> bool {
-        true
-    }
-
     fn get_ext(&self) -> String {
         ArrowFormatFactory::new().get_ext()
     }

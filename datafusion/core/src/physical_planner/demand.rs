@@ -8,7 +8,6 @@ use std::{fmt, sync::Arc};
 use crate::datasource::source_as_provider;
 use arrow::array::{Array, BooleanArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
-use datafusion_catalog::streaming::StreamingTable;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -435,9 +434,10 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
 }
 
 fn live_stream(plan: &LogicalPlan) -> Result<bool> {
-    plan.exists(|node| Ok(matches!(node, LogicalPlan::TableScan(scan)
-        if source_as_provider(&scan.source).is_ok_and(|provider|
-            provider.downcast_ref::<StreamingTable>().is_some_and(StreamingTable::is_infinite)))))
+    plan.exists(|node| {
+        Ok(matches!(node, LogicalPlan::TableScan(scan)
+        if scan.source.is_unbounded_stream()))
+    })
 }
 
 #[derive(Debug)]

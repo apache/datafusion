@@ -503,21 +503,13 @@ async fn raw_lateral_asof_uses_reader_provider() -> Result<()> {
             .await?
     );
 
-    let unknown = sender().await?;
+    let empty = sender().await?;
     let schema = reader.table_provider("obs").await?.schema();
-    unknown.register_table("obs", Arc::new(EmptyTable::new(schema)))?;
-    let decoded = from_substrait_plan(&unknown.state(), &wire).await?;
-    let error = unknown
-        .execute_logical_plan(decoded)
-        .await?
-        .collect()
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("requires a bounded, decorrelatable plan"),
-        "{error}"
+    empty.register_table("obs", Arc::new(EmptyTable::new(schema)))?;
+    let decoded = from_substrait_plan(&empty.state(), &wire).await?;
+    datafusion::assert_batches_eq!(
+        ["+----+", "| ts |", "+----+", "|    |", "|    |", "+----+"],
+        &empty.execute_logical_plan(decoded).await?.collect().await?
     );
     Ok(())
 }

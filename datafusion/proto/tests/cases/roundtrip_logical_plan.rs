@@ -1611,7 +1611,8 @@ async fn create_csv_scan(ctx: &SessionContext) -> Result<LogicalPlan, DataFusion
 }
 
 #[tokio::test]
-async fn json_listing_preserves_the_scan_capability() -> Result<()> {
+async fn json_listing_preserves_stream_boundedness() -> Result<()> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
     for infinite in [false, true] {
         let ctx = SessionContext::new();
         ctx.register_json(
@@ -1621,20 +1622,25 @@ async fn json_listing_preserves_the_scan_capability() -> Result<()> {
         )
         .await?;
         let plan = ctx.table("events").await?.into_optimized_plan()?;
-        let check = |plan: &LogicalPlan| {
-            let LogicalPlan::TableScan(scan) = plan else {
-                panic!("expected a table scan, got {plan:?}");
-            };
-            assert_eq!(scan.source.supports_single_bounded_scan(), !infinite);
+        let check = async |plan: &LogicalPlan| -> Result<()> {
+            let scan = ctx.state().create_physical_plan(plan).await?;
+            assert_eq!(scan.boundedness().is_unbounded(), infinite);
+            let batches =
+                datafusion::physical_plan::collect(scan, ctx.task_ctx()).await?;
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                4
+            );
+            Ok(())
         };
-        check(&plan);
+        check(&plan).await?;
         let bytes = logical_plan_to_bytes(&plan)?;
-        check(&logical_plan_from_bytes(&bytes, &ctx.task_ctx())?);
+        check(&logical_plan_from_bytes(&bytes, &ctx.task_ctx())?).await?;
         #[cfg(feature = "json")]
         {
             use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
             let json = logical_plan_to_json(&plan)?;
-            check(&logical_plan_from_json(&json, &ctx.task_ctx())?);
+            check(&logical_plan_from_json(&json, &ctx.task_ctx())?).await?;
         }
     }
     Ok(())

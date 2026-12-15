@@ -616,8 +616,8 @@ would use. The direct search excludes such casts, division and
 You can replace either or both `VALUES` inputs above with in-memory tables
 or file tables. The direct search can read each table once, including
 through aliases, safe projections and safe filters. A scan may read
-multiple files and partitions. Other providers must guarantee a bounded
-scan whose rows are independent of the current request.
+multiple files and partitions. The physical plan for each ASOF input
+must report `Boundedness::Bounded`. This includes finite streams.
 
 The complete right input must fit in memory, including readings later
 than every request in a backward search. For a two-sided interval,

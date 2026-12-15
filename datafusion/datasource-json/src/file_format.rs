@@ -42,7 +42,11 @@ use datafusion_datasource::write::orchestration::spawn_writer_tasks_and_join;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr_common::sort_expr::LexRequirement;
-use datafusion_physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+};
 use datafusion_session::Session;
 
 use crate::utils::JsonArrayToNdjsonReader;
@@ -249,10 +253,6 @@ fn infer_schema_from_json_array<R: Read>(
 
 #[async_trait]
 impl FileFormat for JsonFormat {
-    fn supports_single_bounded_scan(&self) -> bool {
-        !self.infinite
-    }
-
     fn get_ext(&self) -> String {
         JsonFormatFactory::new().get_ext()
     }
@@ -368,7 +368,32 @@ impl FileFormat for JsonFormat {
                 self.options.compression,
             ))
             .build();
-        Ok(DataSourceExec::from_data_source(conf))
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(conf);
+        if !self.infinite {
+            return Ok(scan);
+        }
+        // An explicitly unbounded JSON input (e.g. a FIFO) uses the same
+        // stream properties as an UNBOUNDED external table. A plain file
+        // scan would advertise that it always reaches EOF.
+        let partitions = (0..scan.output_partitioning().partition_count())
+            .map(|index| {
+                Arc::new(JsonStreamPartition {
+                    scan: Arc::clone(&scan),
+                    index,
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        Ok(Arc::new(
+            StreamingTableExec::try_new(
+                scan.schema(),
+                partitions,
+                None,
+                scan.output_ordering().cloned(),
+                true,
+                None,
+            )?
+            .with_output_partitioning(scan.output_partitioning().clone())?,
+        ))
     }
 
     async fn create_writer_physical_plan(
@@ -400,6 +425,27 @@ impl FileFormat for JsonFormat {
 impl Default for JsonSerializer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Debug)]
+struct JsonStreamPartition {
+    scan: Arc<dyn ExecutionPlan>,
+    index: usize,
+}
+
+impl PartitionStream for JsonStreamPartition {
+    fn schema(&self) -> &SchemaRef {
+        self.scan.equivalence_properties().schema()
+    }
+
+    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        self.scan.execute(self.index, ctx).unwrap_or_else(|error| {
+            Box::pin(RecordBatchStreamAdapter::new(
+                self.scan.schema(),
+                futures::stream::once(async move { Err(error) }),
+            ))
+        })
     }
 }
 

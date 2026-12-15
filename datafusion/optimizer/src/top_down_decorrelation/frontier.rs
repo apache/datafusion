@@ -80,7 +80,15 @@ pub(super) fn rewrite(
             dep.is_correlated() || dep.parent.is_some_and(|p| binding_domains[p]);
         binding_domains.push(has_domain);
         let aggregate = has_domain && has_aggregate(&dep.right.plan)?;
-        let set = has_domain && sets::has_set(&dep.right.plan)?;
+        // A final DISTINCT cannot change whether a row exists. A set
+        // operation below it may still need a separate input per binding.
+        let set_input = match (&dep.consumer, dep.right.plan.as_ref()) {
+            (Consumer::Exists { .. }, LogicalPlan::Distinct(Distinct::All(input))) => {
+                input.as_ref()
+            }
+            (_, plan) => plan,
+        };
+        let set = has_domain && sets::has_set(set_input)?;
         let join = matches!(dep.consumer, Consumer::AsOf)
             || dep.owner.edge == EvaluationEdge::Pair
             || has_domain && joins::has_join(&dep.right.plan)?;
@@ -454,10 +462,16 @@ impl ScanMode {
 
     fn admits(self, scan: &datafusion_expr::TableScan) -> bool {
         scan.filters.is_empty()
-            && !matches!(self, Self::None)
-            && (scan.source.is_bounded_memory_scan()
-                || matches!(self, Self::Single)
-                    && scan.source.supports_single_bounded_scan())
+            && match self {
+                Self::None => false,
+                Self::Snapshot => scan.source.is_bounded_memory_scan(),
+                // Keep the streaming route for known live inputs. Providers
+                // report the actual boundedness when they plan the scan.
+                Self::Single => {
+                    !scan.source.is_unbounded_stream()
+                        && scan.source.cte_work_table_name().is_none()
+                }
+            }
     }
 }
 
@@ -983,8 +997,8 @@ impl Domain {
         // uses of the domain read the same materialized rows.
         let needs_request = input.exists(|node| {
             Ok(matches!(node, LogicalPlan::TableScan(scan)
-                if scan.source.supports_single_bounded_scan()
-                    && !scan.source.is_bounded_memory_scan()))
+                if !scan.source.is_bounded_memory_scan()
+                    && scan.source.cte_work_table_name().is_none()))
         })?;
         let input = if needs_request {
             let request = LogicalPlan::Limit(datafusion_expr::Limit {

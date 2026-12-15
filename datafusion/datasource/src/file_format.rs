@@ -88,20 +88,6 @@ impl FileMeta {
 /// [`TableProvider`]: https://docs.rs/datafusion/latest/datafusion/catalog/trait.TableProvider.html
 #[async_trait]
 pub trait FileFormat: Any + Send + Sync + fmt::Debug {
-    /// Whether a listing can prepare a bounded, request-independent scan
-    /// of its files even when execution may never start. Listing and metadata
-    /// errors can surface during planning. This makes no guarantee about replay.
-    ///
-    /// # Public Only for Internal Use:
-    ///
-    /// This is not a public API and is for internal use only; see [API policy] for details.
-    ///
-    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-    #[doc(hidden)]
-    fn supports_single_bounded_scan(&self) -> bool {
-        false
-    }
-
     /// Returns the extension for this FileFormat, e.g. "file.csv" -> csv
     fn get_ext(&self) -> String;
 

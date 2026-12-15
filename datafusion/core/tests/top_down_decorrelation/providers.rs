@@ -1054,16 +1054,12 @@ async fn lateral_asof_validates_a_decimal_parquet_bound() -> DFResult<()> {
 #[derive(Debug, Clone)]
 struct Observations {
     schema: arrow::datatypes::SchemaRef,
-    bounded: bool,
+    infinite: bool,
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
 #[async_trait::async_trait]
 impl TableProvider for Observations {
-    fn supports_single_bounded_scan(&self) -> bool {
-        self.bounded
-    }
-
     fn schema(&self) -> arrow::datatypes::SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -1086,7 +1082,7 @@ impl TableProvider for Observations {
                 vec![Arc::new(self.clone())],
                 projection,
                 [],
-                false,
+                self.infinite,
                 limit,
             )?,
         ))
@@ -1142,10 +1138,10 @@ fn register_observations(
         Field::new("v", DataType::Int64, false),
     ]));
     let calls = Arc::new(Mutex::new(vec![]));
-    for (table, bounded) in [("obs", true), ("unknown", false)] {
+    for (table, infinite) in [("obs", false), ("live_obs", true)] {
         let provider = Arc::new(Observations {
             schema: Arc::clone(&schema),
-            bounded,
+            infinite,
             calls: Arc::clone(&calls),
         });
         ctx.register_udtf(table, provider.clone());
@@ -1204,6 +1200,68 @@ async fn binding_domain_reads_the_provider_only_when_needed() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn finite_streaming_table_can_supply_a_binding_domain() -> DFResult<()> {
+    use datafusion::catalog::streaming::StreamingTable;
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    let provider = ctx.table_provider("obs").await?;
+    let partition = Arc::new(provider.downcast_ref::<Observations>().unwrap().clone());
+    for (name, infinite) in [("finite", false), ("live", true)] {
+        let table = StreamingTable::try_new(provider.schema(), vec![partition.clone()])?
+            .with_infinite_table(infinite);
+        ctx.register_table(name, Arc::new(table))?;
+    }
+    let sql = "SELECT r.ts FROM (VALUES (10,2), (10,4), (10,4)) l(ts,hi)
+        ASOF JOIN LATERAL (
+            SELECT i.ts FROM finite i WHERE i.v < l.hi ORDER BY i.ts DESC LIMIT 1
+        ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
+    let error = ctx
+        .sql(&sql.replace("finite", "live"))
+        .await?
+        .create_physical_plan()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a bounded, decorrelatable plan"),
+        "{error}"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        first_column(&ctx.sql(sql).await?.collect().await?)?,
+        [7, 9, 9]
+    );
+    assert_eq!(*calls.lock().unwrap(), ["execute", "read"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbounded_scan_cannot_feed_a_blocking_rewrite() -> DFResult<()> {
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    for sql in [
+        "SELECT (SELECT count(*) FROM live_obs i WHERE i.v < o.k) FROM (VALUES (2)) o(k)",
+        "SELECT (SELECT count(*) FROM (VALUES (1)) i(k) WHERE i.k < o.v) FROM live_obs o",
+    ] {
+        let error = ctx
+            .sql(sql)
+            .await?
+            .create_physical_plan()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unbounded source")
+                || error.to_string().contains("pipeline breaking"),
+            "{sql}: {error}"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["scan"]);
+        calls.lock().unwrap().clear();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
     let mut config = SessionConfig::new().with_target_partitions(4);
     config.options_mut().set(DECORRELATION_OPTION, "true")?;
@@ -1213,17 +1271,18 @@ async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
         ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v < l.hi) r
         MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
     let err = ctx
-        .sql(&sql.replace("obs i", "unknown i"))
+        .sql(&sql.replace("obs i", "live_obs i"))
         .await?
         .collect()
         .await
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("requires a bounded, decorrelatable plan"),
+            .contains("AsOfJoinExec requires bounded inputs"),
         "{err}"
     );
-    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(*calls.lock().unwrap(), ["scan"]);
+    calls.lock().unwrap().clear();
     let empty = ctx.sql(&format!("{sql} LIMIT 0")).await?.collect().await?;
     assert!(empty.is_empty());
     assert!(calls.lock().unwrap().is_empty());
@@ -1293,17 +1352,17 @@ async fn resolved_function_asof_scan() -> DFResult<()> {
         ASOF JOIN LATERAL (SELECT i.ts FROM obs(40 + 2) i WHERE i.v < l.hi) r
         MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
     for rejected in [
-        sql.replace("obs(", "unknown("),
-        sql.replace("obs(", "unknown(")
+        sql.replace("obs(", "live_obs("),
+        sql.replace("obs(", "live_obs(")
             .replace("l.hi)", "l.hi LIMIT 1)"),
     ] {
         let err = ctx.sql(&rejected).await?.collect().await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("requires a bounded, decorrelatable plan"),
+                .contains("AsOfJoinExec requires bounded inputs"),
             "{err}"
         );
-        assert_eq!(*calls.lock().unwrap(), ["resolve"]);
+        assert_eq!(*calls.lock().unwrap(), ["resolve", "scan"]);
         calls.lock().unwrap().clear();
     }
     let batch = RecordBatch::try_from_iter([
@@ -1360,7 +1419,6 @@ async fn lateral_asof_checks_each_provider_in_a_union() -> DFResult<()> {
         (inherited, vec![Some(7)]),
         (using, vec![None]),
         (left_only, vec![None, Some(7)]),
-        ("SELECT ts FROM obs", vec![Some(7), Some(9)]),
         (inequality, vec![Some(9)]),
     ];
     for (sql, expected) in &supported {
@@ -1381,6 +1439,17 @@ async fn lateral_asof_checks_each_provider_in_a_union() -> DFResult<()> {
         assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
         calls.lock().unwrap().clear();
     }
+    // An unbounded sibling does not feed either ASOF operand.
+    for sql in [
+        format!("{direct} UNION ALL SELECT ts FROM live_obs"),
+        format!("SELECT ts FROM live_obs UNION ALL {direct}"),
+    ] {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        assert!(plan.boundedness().is_unbounded());
+        assert_eq!(*calls.lock().unwrap(), ["scan", "scan"]);
+        calls.lock().unwrap().clear();
+    }
     let rejected = [
         "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
             ASOF JOIN LATERAL (
@@ -1390,24 +1459,37 @@ async fn lateral_asof_checks_each_provider_in_a_union() -> DFResult<()> {
             ) r MATCH_CONDITION (l.ts >= r.ts)",
         "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
             ASOF JOIN LATERAL (
-                SELECT i.ts FROM unknown i WHERE i.v * 2 > 0 AND l.v - 1 > 0
+                SELECT i.ts FROM live_obs i WHERE i.v * 2 > 0 AND l.v - 1 > 0
             ) r MATCH_CONDITION (l.ts >= r.ts)",
     ];
     for rejected in supported
         .into_iter()
-        .map(|(sql, _)| sql.replace("FROM obs", "FROM unknown"))
+        .map(|(sql, _)| sql.replace("FROM obs", "FROM live_obs"))
         .chain(rejected.map(str::to_owned))
     {
         for sql in [
             format!("{direct} UNION ALL {rejected}"),
             format!("{rejected} UNION ALL {direct}"),
         ] {
-            let err = ctx.sql(&sql).await?.collect().await.unwrap_err();
+            let err = ctx
+                .sql(&sql)
+                .await?
+                .create_physical_plan()
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("requires a bounded, decorrelatable plan"),
+                    .contains("requires a bounded, decorrelatable plan")
+                    || err
+                        .to_string()
+                        .contains("AsOfJoinExec requires bounded inputs")
+                    || err
+                        .to_string()
+                        .contains("unbounded source, which cannot be materialized"),
                 "{sql}: {err}"
             );
+            assert!(calls.lock().unwrap().iter().all(|call| *call == "scan"));
+            calls.lock().unwrap().clear();
         }
     }
     let original = Arc::new(ctx.sql(direct).await?.into_unoptimized_plan());

@@ -133,6 +133,26 @@ async fn assert_cancelled(counts: &ReadCounts) {
 }
 
 #[tokio::test]
+async fn unbounded_external_table_uses_the_live_exists_path() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql(
+        "CREATE UNBOUNDED EXTERNAL TABLE events(k BIGINT)
+             STORED AS CSV LOCATION 'tests/data/empty.csv'",
+    )
+    .await?;
+    let plan = ctx
+        .sql("SELECT 1 WHERE EXISTS (SELECT 1 FROM events WHERE k = 1)")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(text.contains("PrefixSubqueryExec"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn decisive_live_inner_cancels_the_stream_before_eof() -> DFResult<()> {
     for (sql, expected) in [
         (

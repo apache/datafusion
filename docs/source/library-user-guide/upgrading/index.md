@@ -45,6 +45,8 @@ including the left key of an ASOF join. See [Join keys inside a subquery](../../
 
 Top-down decorrelation can share a single scan of a finite JSON file.
 For an input that might never end, set `JsonReadOptions::mark_infinite(true)`.
+The resulting scan reports `Boundedness::Unbounded`, so operators that must
+buffer the whole input can reject it before execution.
 The logical protobuf message `NdJsonFormat` now carries that flag in
 `infinite` (field 2). Update Rust struct literals to include the field.
 Older messages omit it and decode as finite. Regenerate plans for unbounded

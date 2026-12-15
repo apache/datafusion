@@ -448,10 +448,6 @@ async fn fetch_stats_and_ordering(
 
 #[async_trait]
 impl FileFormat for ParquetFormat {
-    fn supports_single_bounded_scan(&self) -> bool {
-        true
-    }
-
     fn get_ext(&self) -> String {
         ParquetFormatFactory::new().get_ext()
     }

@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use crate::TableProvider;
 use crate::cte_worktable::CteWorkTable;
+use crate::stream::StreamTable;
+use crate::streaming::StreamingTable;
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, internal_err};
@@ -66,8 +68,12 @@ impl TableSource for DefaultTableSource {
         self.table_provider.supports_skip_pushdown()
     }
 
-    fn supports_single_bounded_scan(&self) -> bool {
-        self.table_provider.supports_single_bounded_scan()
+    fn is_unbounded_stream(&self) -> bool {
+        self.table_provider.is::<StreamTable>()
+            || self
+                .table_provider
+                .downcast_ref::<StreamingTable>()
+                .is_some_and(StreamingTable::is_infinite)
     }
 
     fn is_bounded_memory_scan(&self) -> bool {
@@ -150,8 +156,8 @@ impl TableSource for TableFunctionSource {
         self.source.supports_skip_pushdown()
     }
 
-    fn supports_single_bounded_scan(&self) -> bool {
-        self.source.supports_single_bounded_scan()
+    fn is_unbounded_stream(&self) -> bool {
+        self.source.is_unbounded_stream()
     }
 
     fn is_bounded_memory_scan(&self) -> bool {

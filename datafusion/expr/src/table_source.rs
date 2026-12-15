@@ -124,9 +124,8 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
-    /// Whether one bounded scan can serve all requests independently of
-    /// their values. Preparation may fail before the first request. A plan
-    /// can share the rows it reads, but cannot assume it can repeat the scan.
+    /// Whether the source declares a live stream before physical planning.
+    /// A false result leaves boundedness to the physical plan.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -134,7 +133,7 @@ pub trait TableSource: Any + Sync + Send {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    fn supports_single_bounded_scan(&self) -> bool {
+    fn is_unbounded_stream(&self) -> bool {
         false
     }
 

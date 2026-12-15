@@ -252,8 +252,8 @@ let decoded = from_substrait_plan(&reader.state(), &wire).await?;
 let rows = reader.execute_logical_plan(decoded).await?.collect().await?;
 ```
 
-Register any named tables in the receiving session. Its providers
-determine whether the optimizer can read a table in one bounded scan.
+Register any named tables in the receiving session. DataFusion checks
+the boundedness of the physical plans those providers produce.
 If the sender already produced a direct join, the reader can run it with
 top-down decorrelation disabled.
 
@@ -376,10 +376,15 @@ original values. Using the same key for sorting would let `v = 1` win.
   Parquet, Arrow IPC, CSV, JSON and Avro file listings. A file written in
   Arrow's streaming format still has an end. A live feed may never finish.
   Some equality-correlated `EXISTS` queries can use a streaming semi join.
-- A custom provider can opt in with `supports_single_bounded_scan` if a
-  single scan produces a finite set of rows independent of the request.
-  This does not permit speculative reads or repeated scans in a recursive
-  step. DataFusion can read buffered results more than once.
+- A custom provider uses the existing `Boundedness` property of its
+  physical scan. A `StreamingTable` can supply a finite input too.
+  Use `with_infinite_table(true)` for a feed that may never finish.
+  A materialized binding relation or ASOF join rejects an unbounded
+  input before execution. An unrelated stream in another branch of
+  `UNION ALL` can still run.
+- A finite scan can fail or consume its input. DataFusion can reuse the
+  rows it saves without assuming it can open that scan speculatively
+  or repeat it at each step of a recursive query.
 - In supported correlated grouping, an empty binding still contributes an empty
   grouping set. An ordered slice applies independently to each binding. See
   the examples in [correlated subqueries](subqueries.md#correlated-subqueries).
