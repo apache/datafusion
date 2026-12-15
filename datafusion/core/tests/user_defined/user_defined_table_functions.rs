@@ -243,6 +243,10 @@ async fn test_udtf_named_arguments() -> Result<()> {
     }
 
     impl TableFunctionImpl for NamedArgsTableFunc {
+        fn supports_named_args(&self) -> bool {
+            true
+        }
+
         fn call_with_args(
             &self,
             args: TableFunctionArgs,
@@ -301,6 +305,28 @@ async fn test_udtf_named_arguments() -> Result<()> {
             ScalarValue::Utf8(Some("c.csv".to_string())),
             None
         )]
+    );
+
+    // Positional-only UDTFs (supports_named_args() == false) reject named arguments
+    #[derive(Debug)]
+    struct PositionalOnlyTableFunc;
+
+    impl TableFunctionImpl for PositionalOnlyTableFunc {
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let schema = Arc::new(arrow::datatypes::Schema::empty());
+            Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
+        }
+    }
+
+    ctx.register_udtf("pos_only_udtf", Arc::new(PositionalOnlyTableFunc));
+    let err = ctx
+        .sql("SELECT * FROM pos_only_udtf(x => 1)")
+        .await
+        .expect_err("positional-only UDTF should reject named arguments");
+    assert!(
+        err.to_string()
+            .contains("pos_only_udtf does not support named arguments, got 'x'"),
+        "unexpected error: {err}"
     );
 
     Ok(())

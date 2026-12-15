@@ -778,6 +778,14 @@ impl<'e, 's> TableFunctionArgs<'e, 's> {
 
 /// A trait for table function implementations
 pub trait TableFunctionImpl: Debug + Sync + Send + Any {
+    /// Whether this table function supports named arguments (`name => value`).
+    ///
+    /// Defaults to `false` so existing positional-only table functions fail
+    /// cleanly instead of silently ignoring argument names.
+    fn supports_named_args(&self) -> bool {
+        false
+    }
+
     /// Create a table provider
     #[deprecated(
         since = "53.0.0",
@@ -836,6 +844,14 @@ impl TableFunction {
         &self,
         args: TableFunctionArgs,
     ) -> Result<Arc<dyn TableProvider>> {
+        if !self.fun.supports_named_args()
+            && let Some(arg_name) = args.arg_names().iter().flatten().next()
+        {
+            return datafusion_common::plan_err!(
+                "{} does not support named arguments, got '{arg_name}'",
+                self.name
+            );
+        }
         self.fun.call_with_args(args)
     }
 }
