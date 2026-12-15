@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use crate::optimizer::ApplyOrder;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, uses_argument_fields};
 use datafusion_common::alias::AliasGenerator;
 
 use datafusion_common::cse::{CSE, CSEController, FoundCommonNodes};
@@ -757,6 +757,10 @@ impl CSEController for ExprCSEController<'_> {
     fn is_valid(node: &Expr) -> bool {
         !node.is_volatile_node()
             && !matches!(node, Expr::Lambda(_) | Expr::LambdaVariable(_))
+    }
+
+    fn is_opaque(node: &Expr) -> bool {
+        uses_argument_fields(node)
     }
 
     fn is_ignored(&self, node: &Expr) -> bool {

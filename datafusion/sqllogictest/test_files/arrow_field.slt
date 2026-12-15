@@ -137,3 +137,38 @@ query I
 SELECT count(*) FROM table_with_metadata WHERE arrow_field(id)['nullable']
 ----
 3
+
+# CSE must not expose its temporary column names to a parent function.
+statement ok
+CREATE TABLE arrow_field_cse(x TEXT, y TEXT) AS VALUES ('ab', 'pq'), ('Cd', 'Rs'), (NULL, 'Tu');
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query TTTT rowsort
+SELECT arrow_field(upper(x))['name'], upper(x), arrow_field(upper(y))['name'], upper(y) FROM arrow_field_cse;
+----
+upper AB upper PQ
+upper CD upper RS
+upper NULL upper TU
+
+# Extracting the repeated predicate must not change the CASE field observed by a UDF.
+query BB rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'], x IS NOT NULL FROM arrow_field_cse;
+----
+false false
+false true
+false true
+
+statement ok
+DROP TABLE arrow_field_cse;
+
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = true;
+
+# Boolean lowering clones expressions and changes the physical tree shape.
+query TT
+SELECT concat(CAST((arrow_field(upper(x))['name'] = 'upper') IS TRUE AS TEXT), '!'), upper(x)
+FROM (VALUES ('Ab')) AS t(x);
+----
+true! AB
