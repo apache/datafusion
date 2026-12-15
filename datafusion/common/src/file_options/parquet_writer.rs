@@ -253,7 +253,7 @@ impl ParquetOptions {
                     .map(Into::into)
                     .unwrap_or(DEFAULT_STATISTICS_ENABLED),
             )
-            .set_max_row_group_row_count(Some(*max_row_group_size))
+            .set_max_row_group_row_count(Some(max_row_group_size.get()))
             .set_max_row_group_bytes(max_row_group_bytes.as_ref().map(|v| v.get()))
             .set_created_by(created_by.clone())
             .set_column_index_truncate_length(*column_index_truncate_length)
@@ -322,7 +322,7 @@ mod tests {
     #[cfg(feature = "parquet_encryption")]
     use crate::config::ConfigFileEncryptionProperties;
     use crate::config::{
-        MaxRowGroupBytes, ParquetCdcOptions, ParquetColumnOptions,
+        ConfigNonZeroUsize, MaxRowGroupBytes, ParquetCdcOptions, ParquetColumnOptions,
         ParquetEncryptionOptions, ParquetOptions,
     };
     use crate::parquet_config::{
@@ -332,7 +332,7 @@ mod tests {
     use parquet::basic::Compression;
     use parquet::file::properties::{
         BloomFilterProperties, DEFAULT_BLOOM_FILTER_FPP, DEFAULT_BLOOM_FILTER_NDV,
-        DEFAULT_MAX_ROW_GROUP_ROW_COUNT, EnabledStatistics,
+        EnabledStatistics,
     };
     use std::collections::HashMap;
 
@@ -370,7 +370,7 @@ mod tests {
             dictionary_enabled: Some(!defaults.dictionary_enabled.unwrap_or(false)),
             dictionary_page_size_limit: 43,
             statistics_enabled: Some(DFParquetStatistics::Chunk),
-            max_row_group_size: 42,
+            max_row_group_size: ConfigNonZeroUsize::try_new(42).unwrap(),
             max_row_group_bytes: Some(MaxRowGroupBytes::try_new(42).unwrap()),
             created_by: "wordy".into(),
             column_index_truncate_length: Some(42),
@@ -488,7 +488,8 @@ mod tests {
                 dictionary_page_size_limit: props.dictionary_page_size_limit(),
                 max_row_group_size: props
                     .max_row_group_row_count()
-                    .unwrap_or(DEFAULT_MAX_ROW_GROUP_ROW_COUNT),
+                    .and_then(|v| ConfigNonZeroUsize::try_new(v).ok())
+                    .unwrap_or(global_options_defaults.max_row_group_size),
                 max_row_group_bytes: props
                     .max_row_group_bytes()
                     .and_then(|v| MaxRowGroupBytes::try_new(v).ok()),

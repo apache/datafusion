@@ -58,7 +58,7 @@ use datafusion::functions_window::rank::rank_udwf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::*;
 use datafusion::test_util::{TestTableFactory, TestTableProvider};
-use datafusion_common::config::TableOptions;
+use datafusion_common::config::{ConfigNonZeroUsize, TableOptions};
 use datafusion_common::format::{
     ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
 };
@@ -980,7 +980,7 @@ async fn roundtrip_logical_plan_copy_to_writer_options() -> Result<()> {
     parquet_format.global.data_pagesize_limit = 222;
     parquet_format.global.data_page_row_count_limit = 333;
     parquet_format.global.dictionary_page_size_limit = 444;
-    parquet_format.global.max_row_group_size = 555;
+    parquet_format.global.max_row_group_size = ConfigNonZeroUsize::try_new(555).unwrap();
 
     let file_type = format_as_file_type(Arc::new(
         ParquetFormatFactory::new_with_options(parquet_format),

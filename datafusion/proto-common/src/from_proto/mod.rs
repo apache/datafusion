@@ -27,7 +27,7 @@ use datafusion_common::{
     DataFusionError, JoinSide, ScalarValue, Statistics, TableReference,
     arrow_datafusion_err,
     config::{
-        CsvOptions, JsonOptions, MaxRowGroupBytes, ParquetCdcOptions,
+        ConfigNonZeroUsize, CsvOptions, JsonOptions, MaxRowGroupBytes, ParquetCdcOptions,
         ParquetColumnOptions, ParquetOptions, TableParquetOptions,
     },
     file_options::{csv_writer::CsvWriterOptions, json_writer::JsonWriterOptions},
@@ -1258,7 +1258,10 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
                     protobuf::parquet_options::StatisticsEnabledOpt::StatisticsEnabled(v) => v.parse(),
                 })
                 .transpose()?,
-            max_row_group_size: to_usize(value.max_row_group_size, "max_row_group_size")?,
+            max_row_group_size: ConfigNonZeroUsize::try_new(to_usize(
+                value.max_row_group_size,
+                "max_row_group_size",
+            )?)?,
             max_in_list_size: to_usize(value.max_in_list_size, "max_in_list_size")?,
             row_group_range_assignment: RowGroupRangeAssignment::from_proto_str(
                 &value.row_group_range_assignment,
@@ -1642,6 +1645,7 @@ mod tests {
             global: Some(crate::protobuf_common::ParquetOptions {
                 data_pagesize_limit: u64::MAX,
                 writer_version: "1.0".to_string(),
+                max_row_group_size: 1,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1663,6 +1667,7 @@ mod tests {
         let proto = crate::protobuf_common::TableParquetOptions {
             global: Some(crate::protobuf_common::ParquetOptions {
                 writer_version: "1.0".to_string(),
+                max_row_group_size: 1,
                 max_row_group_bytes_opt: Some(
                     crate::protobuf_common::parquet_options::MaxRowGroupBytesOpt::MaxRowGroupBytes(0),
                 ),

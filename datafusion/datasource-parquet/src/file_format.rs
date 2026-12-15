@@ -884,7 +884,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             statistics_enabled_opt: global_options.global.statistics_enabled.map(|enabled| {
                 parquet_options::StatisticsEnabledOpt::StatisticsEnabled(enabled.to_string())
             }),
-            max_row_group_size: global_options.global.max_row_group_size as u64,
+            max_row_group_size: global_options.global.max_row_group_size.get() as u64,
             max_in_list_size: global_options.global.max_in_list_size as u64,
             row_group_range_assignment: global_options.global.row_group_range_assignment.to_string(),
             created_by: global_options.global.created_by.clone(),

@@ -225,7 +225,8 @@ mod tests {
             let ctx = &test_df.session_state;
             ctx.runtime_env().register_object_store(&local_url, local);
             let mut options = TableParquetOptions::default();
-            options.global.max_row_group_size = rg_size;
+            options.global.max_row_group_size =
+                datafusion_common::config::ConfigNonZeroUsize::try_new(rg_size)?;
             options.global.allow_single_file_parallelism = true;
             df.write_parquet(
                 output_path,
