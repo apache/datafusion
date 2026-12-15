@@ -193,13 +193,9 @@ pub(crate) fn has_untrusted_byte_array_stats<'a>(
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        // The deprecated `min`/`max` fields are in signed order, so they are wrong for
-        // any column whose order is unsigned: strings and binary, but also UINT_8..UINT_64
-        // integers (parquet-mr < 1.10 wrote them for such columns).
-        (requires_unsigned_byte_array_order(&column)
-            && column.sort_order() != SortOrder::UNSIGNED)
-            || (column.sort_order() == SortOrder::UNSIGNED
-                && row_groups.into_iter().any(|group| {
+        requires_unsigned_byte_array_order(&column)
+            && (column.sort_order() != SortOrder::UNSIGNED
+                || row_groups.into_iter().any(|group| {
                     group.column(index).statistics().is_some_and(|stats| {
                         stats.is_min_max_deprecated()
                             && (stats.min_bytes_opt().is_some()
