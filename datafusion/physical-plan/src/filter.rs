@@ -1246,7 +1246,6 @@ fn restricted_column(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
 /// The column a literal `IN` list tests, its distinct non-null values, and
 /// whether the list holds a NULL. The list must test a bare column and hold
 /// only literals.
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn literal_in_list(
     in_list: &InListExpr,
 ) -> Option<(usize, impl ExactSizeIterator<Item = &ScalarValue>, bool)> {
@@ -2132,16 +2131,6 @@ impl RecordBatchStream for FilterExecStream {
 }
 
 /// Return the equals Column-Pairs and Non-equals Column-Pairs
-#[deprecated(
-    since = "51.0.0",
-    note = "This function will be internal in the future"
-)]
-pub fn collect_columns_from_predicate(
-    predicate: &'_ Arc<dyn PhysicalExpr>,
-) -> EqualAndNonEqual<'_> {
-    collect_columns_from_predicate_inner(predicate)
-}
-
 fn collect_columns_from_predicate_inner(
     predicate: &'_ Arc<dyn PhysicalExpr>,
 ) -> EqualAndNonEqual<'_> {

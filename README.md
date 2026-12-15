@@ -57,6 +57,8 @@ See [use cases] for examples. The following related subprojects target end users
   queries.
 - [DataFusion Comet](https://github.com/apache/datafusion-comet/) is an accelerator for Apache Spark based on
   DataFusion.
+- [DataFusion Spark](https://github.com/apache/datafusion-spark/) provides Apache Spark-compatible scalar,
+  aggregate, and table functions for DataFusion.
 - [DataFusion Ballista](https://github.com/apache/datafusion-ballista/) is a distributed query execution engine
   that scales DataFusion across a cluster of nodes.
 
