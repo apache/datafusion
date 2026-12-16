@@ -7,13 +7,14 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, JoinType, NullEquality, Result, TableReference, not_impl_err,
+    Column, DFSchema, JoinType, NullEquality, Result, ScalarValue, TableReference,
+    not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr::{Alias, UNNEST_COLUMN_PREFIX};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::{InvariantLevel, Subquery};
+use datafusion_expr::logical_plan::{InvariantLevel, MaterializedCtePlan, Subquery};
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     Expr, ExprSchemable, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Operator,
@@ -48,8 +49,14 @@ pub(super) fn restore_dependent_scalars(
                 if let Expr::ScalarFunction(call) = expr
                     && call.func.inner().is::<DependentScalar>()
                 {
-                    for binding in call.args.iter().skip(1) {
-                        if matches!(binding, Expr::OuterReferenceColumn(..)) {
+                    // SQL can keep the probe in the caller's guard. Hoisting it
+                    // here could evaluate a skipped division or a volatile call.
+                    let probe =
+                        comparison_input(&call.args).map(|(probe, _)| probe.slot());
+                    for (slot, binding) in call.args.iter().skip(1).enumerate() {
+                        if Some(slot) == probe
+                            || matches!(binding, Expr::OuterReferenceColumn(..))
+                        {
                             continue;
                         }
                         if let Expr::Column(column) = binding {
@@ -84,6 +91,9 @@ pub(super) fn restore_dependent_scalars(
         }
         let schema = Arc::clone(input.schema());
         let bind = |expr: &Expr| -> Result<Expr> {
+            if !qualify {
+                return Ok(expr.clone());
+            }
             let slot = match expr {
                 Expr::Column(column) => original.index_of_column(column)?,
                 Expr::OuterReferenceColumn(..) => return Ok(expr.clone()),
@@ -105,21 +115,18 @@ pub(super) fn restore_dependent_scalars(
             }
             let name = names.save(&expr);
             Ok(expr
-                .transform_down(|mut expr| {
+                .transform_down(|expr| {
                     if qualify && matches!(expr, Expr::Column(_)) {
                         return bind(&expr).map(Transformed::yes);
                     }
-                    if let Expr::ScalarFunction(call) = &mut expr
+                    if let Expr::ScalarFunction(call) = &expr
                         && let Some(demand) =
                             call.func.inner().downcast_ref::<DependentScalar>()
                     {
-                        if qualify {
-                            for binding in call.args.iter_mut().skip(1) {
-                                *binding = bind(binding)?;
-                            }
-                        }
-                        return restore_scalar_subquery(demand, &call.args, &schema)
-                            .map(Transformed::yes);
+                        return restore_scalar_subquery(
+                            demand, &call.args, &original, &schema, &bind,
+                        )
+                        .map(Transformed::yes);
                     }
                     Ok(Transformed::no(expr))
                 })?
@@ -161,6 +168,22 @@ fn check_scalar_binding(binding: &Expr, schema: &DFSchema) -> Result<()> {
                 binary.left.get_type(schema)? != DataType::Int64
                     || binary.right.get_type(schema)? != DataType::Int64
             }
+            Expr::BinaryExpr(binary)
+                if matches!(binary.op, Operator::Divide | Operator::Modulo) =>
+            {
+                let ty = binary.left.get_type(schema)?;
+                let Some(divisor) = binary.right.as_literal() else {
+                    return Ok(true);
+                };
+                // MIN / -1 overflows. Arrow wraps the corresponding remainder.
+                !ty.is_integer()
+                    || divisor.data_type() != ty
+                    || divisor.is_null()
+                    || divisor == &ScalarValue::new_zero(&ty)?
+                    || (binary.op == Operator::Divide
+                        && ty.is_signed_integer()
+                        && divisor == &ScalarValue::new_negative_one(&ty)?)
+            }
             _ => true,
         })
     })?;
@@ -172,10 +195,41 @@ fn check_scalar_binding(binding: &Expr, schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
+// A bound comparison keeps its one-row probe on the retained side of
+// each mark join. Following only that input keeps nested producers and
+// their capture slots in their own scopes.
+fn comparison_input(args: &[Expr]) -> Option<(&ScalarCapture, &LogicalPlan)> {
+    let Expr::ScalarSubquery(body) = args.first()? else {
+        return None;
+    };
+    let LogicalPlan::SubqueryAlias(alias) = body.subquery.as_ref() else {
+        return None;
+    };
+    let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) =
+        alias.input.as_ref()
+    else {
+        return None;
+    };
+    let mut retained = cte.continuation().as_ref();
+    loop {
+        retained = match retained {
+            LogicalPlan::Projection(p) => &p.input,
+            LogicalPlan::Join(join) if join.join_type == JoinType::LeftMark => &join.left,
+            LogicalPlan::Extension(ext) if cte.body().schema().fields().len() == 1 => {
+                let probe = ext.node.as_any().downcast_ref::<ScalarCapture>()?;
+                return Some((probe, cte.body()));
+            }
+            _ => return None,
+        };
+    }
+}
+
 fn restore_scalar_subquery(
     demand: &DependentScalar,
     args: &[Expr],
+    original: &DFSchema,
     schema: &DFSchema,
+    bind: &impl Fn(&Expr) -> Result<Expr>,
 ) -> Result<Expr> {
     let [Expr::ScalarSubquery(body), bindings @ ..] = args else {
         return not_impl_err!(
@@ -199,7 +253,8 @@ fn restore_scalar_subquery(
                     "No input column for dependent scalar capture {slot}"
                 );
             };
-            let (field, column) = match binding {
+            let binding = bind(binding)?;
+            let (field, column) = match &binding {
                 Expr::Column(column) => {
                     let qualified = schema.qualified_field_from_column(column)?;
                     (qualified.1, Column::from(qualified))
@@ -216,10 +271,8 @@ fn restore_scalar_subquery(
                     "Dependent scalar capture {slot} has a different type from '{column}'"
                 );
             }
-            return Ok(Some((
-                binding,
-                Expr::OuterReferenceColumn(Arc::clone(field), column),
-            )));
+            let reference = Expr::OuterReferenceColumn(Arc::clone(field), column);
+            return Ok(Some((binding, reference)));
         }
         Ok(None)
     };
@@ -230,7 +283,7 @@ fn restore_scalar_subquery(
         && let [expr] = p.expr.as_slice()
         && let Some((binding, _)) = capture_binding(&expr.clone().unalias())?
     {
-        return Ok(binding.clone());
+        return Ok(binding);
     }
     let restore_capture = |expr| {
         Ok(match capture_binding(&expr)? {
@@ -238,9 +291,9 @@ fn restore_scalar_subquery(
             None => Transformed::no(expr),
         })
     };
-    let input = alias
-        .input
-        .as_ref()
+    let comparison = comparison_input(args);
+    let input = comparison
+        .map_or_else(|| alias.input.as_ref(), |(_, source)| source)
         .clone()
         .transform_up(|node| {
             node.map_expressions(|expr| expr.transform_up(restore_capture))
@@ -250,6 +303,25 @@ fn restore_scalar_subquery(
     if captures.is_empty() && !demand.allows_memoization() {
         return not_impl_err!(
             "SQL would share a per-row scalar without a captured column"
+        );
+    }
+    if let Some((probe, _)) = comparison {
+        let slot = probe.slot();
+        let Some(argument) = bindings.get(slot) else {
+            return not_impl_err!("No input for comparison probe {slot}");
+        };
+        if argument.get_type(original)? != *probe.schema().field(0).data_type() {
+            return not_impl_err!(
+                "Comparison probe {slot} has a different type from its argument"
+            );
+        }
+        return probe.restore_comparison(
+            argument.clone(),
+            Subquery {
+                subquery: Arc::new(input),
+                outer_ref_columns: captures,
+                spans: body.spans.clone(),
+            },
         );
     }
     Ok(Expr::ScalarSubquery(Subquery {

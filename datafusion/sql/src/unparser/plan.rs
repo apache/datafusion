@@ -2242,10 +2242,30 @@ impl Unparser<'_> {
                 self.derive_relation_input(plan, relation)?;
                 Ok(())
             }
-            LogicalPlan::EmptyRelation(_) => {
+            LogicalPlan::EmptyRelation(empty) => {
                 // An EmptyRelation could be behind an UNNEST node. If the dialect supports UNNEST as a table factor,
                 // a TableRelationBuilder will be created for the UNNEST node first.
                 if !relation.has_relation() {
+                    // A filter with no columns still needs a row to test.
+                    // A wildcard without a FROM clause cannot supply it.
+                    if !select.already_projected() && empty.schema.fields().is_empty() {
+                        let one = datafusion_expr::lit(1_i64);
+                        if self.dialect.supports_empty_select_list() {
+                            select.projection(vec![]);
+                            let row = LogicalPlanBuilder::empty(true)
+                                .project([one])?
+                                .build()?;
+                            let alias = self.same_query().next_input_name("__empty")?;
+                            return self.derive_with_dialect_alias(
+                                &alias,
+                                &row,
+                                relation,
+                                false,
+                                vec![],
+                            );
+                        }
+                        select.projection(vec![self.select_item_to_sql(&one)?]);
+                    }
                     relation.empty();
                 }
                 Ok(())

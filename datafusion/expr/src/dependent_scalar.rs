@@ -7,12 +7,13 @@
 use std::{cmp::Ordering, fmt, sync::Arc};
 
 use arrow::datatypes::{DataType, FieldRef};
-use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err};
+use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err, not_impl_err};
 
-use crate::logical_plan::{Extension, UserDefinedLogicalNodeCore};
+use crate::expr::{InSubquery, SetComparison, SetQuantifier};
+use crate::logical_plan::{Extension, Subquery, UserDefinedLogicalNodeCore};
 use crate::{
-    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
 /// Reads a binding value supplied by an active dependent scalar call.
@@ -27,18 +28,73 @@ use crate::{
 pub struct ScalarCapture {
     slot: usize,
     schema: DFSchemaRef,
+    comparison: Option<Comparison>,
+}
+
+// The optimizer can split the comparison into separate searches for a
+// decisive row and a NULL. Neither search alone represents the original SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Comparison {
+    In {
+        negated: bool,
+    },
+    Quantified {
+        op: Operator,
+        quantifier: SetQuantifier,
+    },
 }
 
 impl ScalarCapture {
     /// Constructs a logical leaf for this binding ordinal.
     #[doc(hidden)]
     pub fn plan(slot: usize, field: FieldRef) -> Result<LogicalPlan> {
+        Self::build(slot, field, None)
+    }
+
+    /// Binds the probe of a membership or quantified comparison.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn comparison_probe(
+        slot: usize,
+        expr: &Expr,
+        input: &DFSchema,
+    ) -> Result<LogicalPlan> {
+        let (probe, comparison) = match expr {
+            Expr::InSubquery(i) => (&i.expr, Comparison::In { negated: i.negated }),
+            Expr::SetComparison(c) => (
+                &c.expr,
+                Comparison::Quantified {
+                    op: c.op,
+                    quantifier: c.quantifier,
+                },
+            ),
+            _ => return internal_err!("expected a membership or quantified comparison"),
+        };
+        let (_, field) = probe.to_field(input)?;
+        let field = Arc::unwrap_or_clone(field).with_name("__datafusion_mark_probe");
+        Self::build(slot, Arc::new(field), Some(comparison))
+    }
+
+    fn build(
+        slot: usize,
+        field: FieldRef,
+        comparison: Option<Comparison>,
+    ) -> Result<LogicalPlan> {
         let schema = Arc::new(DFSchema::from_unqualified_fields(
             vec![field].into(),
             arrow::datatypes::Metadata::default(),
         )?);
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(Self { slot, schema }),
+            node: Arc::new(Self {
+                slot,
+                schema,
+                comparison,
+            }),
         }))
     }
 
@@ -46,6 +102,27 @@ impl ScalarCapture {
     #[doc(hidden)]
     pub fn slot(&self) -> usize {
         self.slot
+    }
+
+    /// Restores the original comparison with the current probe and input.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn restore_comparison(&self, probe: Expr, query: Subquery) -> Result<Expr> {
+        let probe = Box::new(probe);
+        match self.comparison {
+            Some(Comparison::In { negated }) => {
+                Ok(Expr::InSubquery(InSubquery::new(probe, query, negated)))
+            }
+            Some(Comparison::Quantified { op, quantifier }) => Ok(Expr::SetComparison(
+                SetComparison::new(probe, query, op, quantifier),
+            )),
+            None => not_impl_err!("SQL cannot render a captured scalar as a relation"),
+        }
     }
 }
 

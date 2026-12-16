@@ -9,7 +9,7 @@ use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::utils::{at_most_one, split_conjunction};
-use datafusion_expr::{ExprSchemable, LogicalPlanBuilder, MaterializedCteBuilder, lit};
+use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, lit};
 
 use super::*;
 use crate::decorrelate::partitionable_equality;
@@ -306,6 +306,7 @@ fn bound_mark(
     input: &LogicalPlan,
     slot: usize,
 ) -> Result<(LogicalPlan, Expr)> {
+    let left = ScalarCapture::comparison_probe(slot, &expr, input.schema())?;
     let (Expr::InSubquery(InSubquery {
         expr: probe,
         subquery,
@@ -321,9 +322,6 @@ fn bound_mark(
     };
     // Compare one captured probe with the selected rows. The ordinary
     // three-valued rewrite can inspect those rows more than once.
-    let (_, field) = probe.to_field(input.schema())?;
-    let field = Arc::unwrap_or_clone(field).with_name("__datafusion_mark_probe");
-    let left = ScalarCapture::plan(slot, Arc::new(field))?;
     subquery.outer_ref_columns.clear();
     if at_most_one(input) && has_declared_unbounded_stream(&body)? {
         // The live prefix can decide the answer without waiting for EOF.

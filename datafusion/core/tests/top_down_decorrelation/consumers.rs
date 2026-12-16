@@ -1651,6 +1651,42 @@ async fn reconstructed_expansion_reads_each_argument_once() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn reconstructed_comparison_evaluates_the_probe_under_its_guard() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_batch_size(1)
+            .set_bool(DECORRELATION_OPTION, true),
+    );
+    let calls = ticket(&ctx);
+    let query = "SELECT CASE WHEN o.d <> 0 THEN ticket() / o.d > ANY (
+                    SELECT i.v FROM (VALUES (1,1), (1,NULL)) i(k,v) WHERE i.k = o.k
+                 ) ELSE false END AS flag
+                 FROM (VALUES (1,1), (1,0), (1,1)) o(k,d)";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    for sql in [query.to_owned(), plan_to_sql(&plan)?.to_string()] {
+        calls.store(0, Ordering::Relaxed);
+        let rows = run(&ctx, &sql).await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "{sql}");
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| flag  |",
+                "+-------+",
+                "|       |",
+                "| false |",
+                "| true  |",
+                "+-------+",
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
     use datafusion::logical_expr::{LogicalPlanBuilder, lit, when};
     use datafusion::sql::unparser::plan_to_sql;

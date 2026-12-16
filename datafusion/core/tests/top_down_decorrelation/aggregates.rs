@@ -172,18 +172,135 @@ async fn reconstructed_aggregate_forwards_an_outer_reference() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn reconstructed_aggregate_rejects_a_capture_as_a_relation() -> DFResult<()> {
+async fn reconstructed_aggregate_binds_the_local_probe() -> DFResult<()> {
     let query = "SELECT o.x, (SELECT SUM(CASE WHEN r.x IN (
                      SELECT d.x FROM (VALUES (1), (2), (NULL)) d(x)
                      WHERE d.x IS NOT DISTINCT FROM o.x
                  ) THEN 1 ELSE 0 END) FROM (VALUES (1)) r(x)) AS n
                  FROM (VALUES (1), (2), (NULL)) o(x)";
-    let plan = enabled().sql(query).await?.into_optimized_plan()?;
+    for sql in original_and_optimized_sql(query).await? {
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+",
+                "| x | n |",
+                "+---+---+",
+                "|   | 0 |",
+                "| 1 | 1 |",
+                "| 2 | 0 |",
+                "+---+---+",
+            ],
+            &run_with_postgres_dialect(&sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reconstructed_unbound_capture_has_no_caller() -> DFResult<()> {
+    let plan = datafusion::logical_expr::dependent_scalar::ScalarCapture::plan(
+        0,
+        Arc::new(arrow::datatypes::Field::new("x", DataType::Int64, true)),
+    )?;
     let error = datafusion::sql::unparser::plan_to_sql(&plan).unwrap_err();
     datafusion_common::assert_contains!(
         error.to_string(),
         "SQL cannot render a captured scalar as a relation"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_comparison_binds_the_projected_scalar() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    let ctx = SessionContext::new_with_config(
+        enabled_config().set_str("datafusion.sql_parser.dialect", "PostgreSQL"),
+    );
+    for (guard, op, throws) in [
+        ("o.k <> 2", "IN", false),
+        ("o.k <> 2", ">= ALL", false),
+        ("o.k = 2", "> ALL", true),
+    ] {
+        let query = format!(
+            "SELECT o.k, o.__datafusion_mark_probe AS x,
+                    CASE WHEN {guard} THEN o.__datafusion_mark_probe {op} (
+                        SELECT (SELECT count(*) FROM (
+                            SELECT i.k FROM (VALUES (3,3), (2,0)) i(k,d)
+                            WHERE i.k = o.k GROUP BY i.k, 10 / i.d
+                        ) g) + 2 AS __datafusion_mark_probe
+                    ) ELSE false END AS flag
+             FROM (VALUES (3,3), (3,3), (4,0), (3,NULL), (2,2)) o(k,__datafusion_mark_probe)"
+        );
+        let plan = ctx.state().create_logical_plan(&query).await?;
+        let optimized = ctx.state().optimize(&plan)?;
+        for sql in [
+            query,
+            plan_to_sql(&plan)?.to_string(),
+            plan_to_sql(&optimized)?.to_string(),
+        ] {
+            let frame = ctx.sql(&sql).await?;
+            assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+            let result = frame.collect().await;
+            if throws {
+                datafusion_common::assert_contains!(
+                    result.unwrap_err().to_string(),
+                    "Divide by zero"
+                );
+            } else {
+                datafusion::assert_batches_sorted_eq!(
+                    [
+                        "+---+---+-------+",
+                        "| k | x | flag  |",
+                        "+---+---+-------+",
+                        "| 2 | 2 | false |",
+                        "| 3 |   |       |",
+                        "| 3 | 3 | true  |",
+                        "| 3 | 3 | true  |",
+                        "| 4 | 0 | false |",
+                        "+---+---+-------+",
+                    ],
+                    &result?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_comparison_filters_a_computed_key() -> DFResult<()> {
+    let query = "SELECT o.k FROM (SELECT z % 10 AS k FROM (VALUES (11), (13), (9), (NULL)) q(z)) o
+                 WHERE abs(o.k) >= ANY (SELECT count(*) FROM (VALUES (1), (1), (3)) i(k)
+                                         WHERE i.k = o.k HAVING count(*) > 0)";
+    for sql in original_and_optimized_sql(query).await? {
+        datafusion::assert_batches_eq!(
+            ["+---+", "| k |", "+---+", "| 3 |", "+---+"],
+            &run_with_postgres_dialect(&sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_exists_filters_a_zero_column_row() -> DFResult<()> {
+    use datafusion::sql::unparser::{Unparser, dialect::PostgreSqlDialect};
+    let query = "SELECT o.k, EXISTS (SELECT 1 WHERE (
+                     SELECT count(*) FROM (VALUES (1), (2)) i(k) WHERE i.k = o.k
+                 ) > 0) AS flag FROM (VALUES (1), (3)) o(k)";
+    let plan = enabled().sql(query).await?.into_optimized_plan()?;
+    for unparser in [Unparser::default(), Unparser::new(&PostgreSqlDialect {})] {
+        let sql = unparser.plan_to_sql(&plan)?.to_string();
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+-------+",
+                "| k | flag  |",
+                "+---+-------+",
+                "| 1 | true  |",
+                "| 3 | false |",
+                "+---+-------+",
+            ],
+            &run_with_postgres_dialect(&sql).await?
+        );
+    }
     Ok(())
 }
 
