@@ -64,6 +64,10 @@ enum EvalMethod {
     ///
     /// CASE WHEN condition THEN infallible_expression [ELSE NULL] END
     InfallibleExprOrNull,
+    /// The mirror of [`EvalMethod::InfallibleExprOrNull`]
+    ///
+    /// CASE WHEN condition THEN NULL ELSE infallible_expression END
+    NullOrInfallibleExpr,
     /// This is a specialization for a specific use case where we can take a fast path
     /// if there is just one when/then pair and both the `then` and `else` expressions
     /// are literal values
@@ -932,6 +936,11 @@ impl CaseExpr {
         {
             EvalMethod::InfallibleExprOrNull
         } else if body.when_then_expr.len() == 1
+            && is_null_literal(&body.when_then_expr[0].1)
+            && body.else_expr.as_ref().is_some_and(is_cheap_and_infallible)
+        {
+            EvalMethod::NullOrInfallibleExpr
+        } else if body.when_then_expr.len() == 1
             && body.when_then_expr[0].1.is::<Literal>()
             && !null_else
             && body.else_expr.as_ref().unwrap().is::<Literal>()
@@ -1466,6 +1475,51 @@ impl CaseExpr {
         }
     }
 
+    /// This function evaluates the specialized case of:
+    ///
+    /// CASE WHEN condition THEN NULL
+    ///      ELSE column
+    /// END
+    ///
+    /// Note that this function is only safe to use for "else" expressions
+    /// that are infallible because the expression will be evaluated for all
+    /// rows in the input batch.
+    fn case_null_or_column(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let when_expr = &self.body.when_then_expr[0].0;
+        let Some(else_expr) = &self.body.else_expr else {
+            return internal_err!("expected an ELSE expression");
+        };
+        let return_type = self.data_type(&batch.schema())?;
+
+        let else_value = match when_expr.evaluate(batch)? {
+            // WHEN true --> NULL
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {
+                return ScalarValue::try_new_null(&return_type)
+                    .map(ColumnarValue::Scalar);
+            }
+            // WHEN [false | null] --> column
+            ColumnarValue::Scalar(ScalarValue::Boolean(_)) => {
+                else_expr.evaluate(batch)?
+            }
+            ColumnarValue::Scalar(_) => {
+                return internal_err!("WHEN expression did not return a BooleanArray");
+            }
+            // WHEN column --> column, with NULL where the condition is true
+            ColumnarValue::Array(bit_mask) => {
+                let bit_mask = as_boolean_array(&bit_mask)?;
+                let array = else_expr.evaluate(batch)?.into_array(batch.num_rows())?;
+                // `nullif` treats a null in the bitmask as false
+                ColumnarValue::Array(nullif(&array, bit_mask)?)
+            }
+        };
+        // Cast after `nullif` so that only the rows taking the ELSE branch are cast
+        if else_value.data_type() == return_type {
+            Ok(else_value)
+        } else {
+            else_value.cast_to(&return_type, None)
+        }
+    }
+
     fn scalar_or_scalar(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let return_type = self.data_type(&batch.schema())?;
 
@@ -1603,6 +1657,10 @@ impl PhysicalExpr for CaseExpr {
             EvalMethod::InfallibleExprOrNull => {
                 // Specialization for CASE WHEN expr THEN column [ELSE NULL] END
                 self.case_column_or_null(batch)
+            }
+            EvalMethod::NullOrInfallibleExpr => {
+                // Specialization for CASE WHEN expr THEN NULL ELSE column END
+                self.case_null_or_column(batch)
             }
             EvalMethod::ScalarOrScalar => self.scalar_or_scalar(batch),
             EvalMethod::ExpressionOrExpression(p) => {
@@ -1874,7 +1932,7 @@ mod tests {
     use arrow::buffer::Buffer;
     use arrow::datatypes::DataType::Float64;
     use arrow::datatypes::{Field, i256};
-    use datafusion_common::cast::{as_float64_array, as_int32_array};
+    use datafusion_common::cast::{as_float64_array, as_int32_array, as_int64_array};
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::plan_err;
     use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -3499,6 +3557,109 @@ mod tests {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_or_column_specialization() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("c1", DataType::Int32, true),
+            Field::new("c2", DataType::Utf8, true),
+        ]);
+        let c1 = Int32Array::from(vec![Some(1), Some(2), None, Some(1), Some(2)]);
+        let c2 = StringArray::from(vec![Some("a"), Some("b"), Some("c"), None, None]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(c1), Arc::new(c2)])?;
+
+        // CASE WHEN c1 = 1 THEN NULL ELSE c2 END
+        let predicate = Arc::new(BinaryExpr::new(
+            make_col("c1", 0),
+            Operator::Eq,
+            make_lit_i32(1),
+        ));
+        let expr = CaseExpr::try_new(
+            None,
+            vec![(predicate, lit(ScalarValue::Utf8(None)))],
+            Some(make_col("c2", 1)),
+        )?;
+        assert_matches!(expr.eval_method, EvalMethod::NullOrInfallibleExpr);
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        // a null condition selects the ELSE
+        let expected = StringArray::from(vec![None, Some("b"), Some("c"), None, None]);
+        assert_eq!(&expected, as_string_array(&result));
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_or_column_specialization_with_scalar_condition() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("c1", DataType::Utf8, true)]);
+        let c1 = StringArray::from(vec![Some("a"), None]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(c1.clone())])?;
+
+        for (condition, expected) in [
+            (Some(true), StringArray::new_null(2)),
+            (Some(false), c1.clone()),
+            (None, c1),
+        ] {
+            let expr = CaseExpr::try_new(
+                None,
+                vec![(
+                    lit(ScalarValue::Boolean(condition)),
+                    lit(ScalarValue::Utf8(None)),
+                )],
+                Some(make_col("c1", 0)),
+            )?;
+            assert_matches!(expr.eval_method, EvalMethod::NullOrInfallibleExpr);
+            let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            assert_eq!(&expected, as_string_array(&result));
+        }
+
+        let expr = CaseExpr::try_new(
+            None,
+            vec![(make_lit_i32(1), lit(ScalarValue::Utf8(None)))],
+            Some(make_col("c1", 0)),
+        )?;
+        assert_matches!(expr.eval_method, EvalMethod::NullOrInfallibleExpr);
+        assert!(expr.evaluate(&batch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_or_column_specialization_casts_else_rows_only() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("c1", DataType::Boolean, true),
+            Field::new("c2", DataType::Int32, true),
+            Field::new("c3", DataType::Utf8, true),
+        ]);
+        let c1 = BooleanArray::from(vec![Some(true), Some(false), None]);
+        let c2 = Int32Array::from(vec![Some(1), Some(2), Some(3)]);
+        let c3 = StringArray::from(vec![Some("x"), Some("2"), Some("3")]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(c1), Arc::new(c2), Arc::new(c3)],
+        )?;
+
+        // The result has the THEN's type
+        let expr = CaseExpr::try_new(
+            None,
+            vec![(make_col("c1", 0), lit(ScalarValue::Int64(None)))],
+            Some(make_col("c2", 1)),
+        )?;
+        assert_matches!(expr.eval_method, EvalMethod::NullOrInfallibleExpr);
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected = Int64Array::from(vec![None, Some(2), Some(3)]);
+        assert_eq!(&expected, as_int64_array(&result)?);
+
+        // "x" is in a row that takes the THEN, so it is not cast
+        let expr = CaseExpr::try_new(
+            None,
+            vec![(make_col("c1", 0), lit(ScalarValue::Int32(None)))],
+            Some(make_col("c3", 2)),
+        )?;
+        assert_matches!(expr.eval_method, EvalMethod::NullOrInfallibleExpr);
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected = Int32Array::from(vec![None, Some(2), Some(3)]);
+        assert_eq!(&expected, as_int32_array(&result)?);
         Ok(())
     }
 
