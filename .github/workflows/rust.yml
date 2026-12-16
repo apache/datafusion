@@ -74,6 +74,8 @@ env:
   ASF_RUNNER_8_CPU: &ASF_RUNNER_8_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
   # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
   ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 32 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_32_CPU: &ASF_RUNNER_32_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
 
   # Skip fork PRs to main; CI runs on the fork and again in the merge queue.
   RUN_UNLESS_FORK_PR_TO_MAIN: &RUN_UNLESS_FORK_PR_TO_MAIN ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
@@ -432,7 +434,10 @@ jobs:
     name: cargo test (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: *ASF_RUNNER_16_CPU
+    # This job is often on the merge queue's critical path. A larger runner
+    # lets more tests run in parallel so PRs can merge sooner.
+    # https://github.com/apache/datafusion/actions/workflows/rust.yml?query=event%3Amerge_group
+    runs-on: *ASF_RUNNER_32_CPU
     timeout-minutes: 90
     container:
       image: amd64/rust
