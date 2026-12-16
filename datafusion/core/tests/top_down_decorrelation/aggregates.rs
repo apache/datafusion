@@ -25,6 +25,90 @@ async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
 }
 
+async fn original_and_optimized_sql(query: &str) -> DFResult<[String; 2]> {
+    let plan = enabled().sql(query).await?.into_optimized_plan()?;
+    let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+    Ok([query.to_owned(), sql])
+}
+
+async fn run_with_postgres_dialect(sql: &str) -> DFResult<Vec<RecordBatch>> {
+    let ctx = SessionContext::new_with_config(
+        enabled_config().set_str("datafusion.sql_parser.dialect", "PostgreSQL"),
+    );
+    run(&ctx, sql).await
+}
+
+#[tokio::test]
+async fn reconstructed_aggregate_keeps_intervening_rows() -> DFResult<()> {
+    let values = "(VALUES (1, 1), (1, 1), (1, NULL), (2, 3), (2, 2), (3, NULL)) o(g, x)";
+    let query = format!(
+        "SELECT o.g, (SELECT COUNT(o.x) FROM (VALUES (19), (21)) r(x)) AS n
+         FROM {values} GROUP BY o.g"
+    );
+    for sql in original_and_optimized_sql(&query).await? {
+        let error = run_with_postgres_dialect(&sql).await.unwrap_err();
+        assert_eq!(
+            NativeOutcome::error(&error, "collection"),
+            NativeOutcome::SqlError(SqlError::ScalarCardinality),
+            "{sql}"
+        );
+    }
+    let query = format!(
+        "SELECT (SELECT DISTINCT COUNT(o.x) FROM (VALUES (19), (21)) r(x)) AS n
+         FROM {values}"
+    );
+    for sql in original_and_optimized_sql(&query).await? {
+        datafusion::assert_batches_eq!(
+            ["+---+", "| n |", "+---+", "| 4 |", "+---+"],
+            &run_with_postgres_dialect(&sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_aggregate_forwards_an_outer_reference() -> DFResult<()> {
+    for argument in ["(SELECT m.x + o.x)", "m.x + (SELECT o.x)"] {
+        let query = format!(
+            "SELECT o.x, (SELECT SUM({argument}) FROM (VALUES (1), (2), (2), (NULL)) m(x)
+                          WHERE m.x <= o.x) AS n
+             FROM (VALUES (1), (1), (4), (NULL)) o(x)"
+        );
+        for sql in original_and_optimized_sql(&query).await? {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+----+",
+                    "| x | n  |",
+                    "+---+----+",
+                    "|   |    |",
+                    "| 1 | 2  |",
+                    "| 1 | 2  |",
+                    "| 4 | 17 |",
+                    "+---+----+",
+                ],
+                &run_with_postgres_dialect(&sql).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_aggregate_rejects_a_capture_as_a_relation() -> DFResult<()> {
+    let query = "SELECT o.x, (SELECT SUM(CASE WHEN r.x IN (
+                     SELECT d.x FROM (VALUES (1), (2), (NULL)) d(x)
+                     WHERE d.x IS NOT DISTINCT FROM o.x
+                 ) THEN 1 ELSE 0 END) FROM (VALUES (1)) r(x)) AS n
+                 FROM (VALUES (1), (2), (NULL)) o(x)";
+    let plan = enabled().sql(query).await?.into_optimized_plan()?;
+    let error = datafusion::sql::unparser::plan_to_sql(&plan).unwrap_err();
+    datafusion_common::assert_contains!(
+        error.to_string(),
+        "SQL cannot render a captured scalar as a relation"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn aggregate_owner_keeps_intervening_rows() -> DFResult<()> {
     let ctx = enabled();
@@ -75,8 +159,10 @@ async fn aggregate_owner_is_the_nearest_referenced_query() -> DFResult<()> {
 
 #[tokio::test]
 async fn aggregate_owner_separates_equal_typed_results() -> DFResult<()> {
-    let ctx = enabled();
     for expr in [
+        "10 * COUNT(*) FILTER (WHERE EXISTS (SELECT 1 WHERE o.x IS NOT NULL))
+            + COUNT(*) FILTER (WHERE EXISTS (SELECT 1 WHERE m.x IS NOT NULL))",
+        "(SELECT DISTINCT 10 * COUNT(o.x) + COUNT(m.x) FROM (VALUES (4), (4)) r(x))",
         "(SELECT 10 * COUNT(o.x) + COUNT(m.x))",
         "10 * (SELECT COUNT(o.x)) + (SELECT COUNT(m.x))",
         "(SELECT 10 * COUNT(*) FILTER (WHERE EXISTS (SELECT 1 WHERE o.x IS NOT NULL))
@@ -86,18 +172,20 @@ async fn aggregate_owner_separates_equal_typed_results() -> DFResult<()> {
             "SELECT o.g, (SELECT {expr} FROM (VALUES (7), (7), (7)) m(x)) AS n
              FROM (VALUES (1, 1), (1, 1), (2, 2), (3, NULL)) o(g, x) GROUP BY o.g"
         );
-        datafusion::assert_batches_sorted_eq!(
-            [
-                "+---+----+",
-                "| g | n  |",
-                "+---+----+",
-                "| 1 | 23 |",
-                "| 2 | 13 |",
-                "| 3 | 3  |",
-                "+---+----+",
-            ],
-            &run(&ctx, &query).await?
-        );
+        for sql in original_and_optimized_sql(&query).await? {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+----+",
+                    "| g | n  |",
+                    "+---+----+",
+                    "| 1 | 23 |",
+                    "| 2 | 13 |",
+                    "| 3 | 3  |",
+                    "+---+----+",
+                ],
+                &run_with_postgres_dialect(&sql).await?
+            );
+        }
     }
     Ok(())
 }

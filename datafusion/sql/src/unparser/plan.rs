@@ -32,10 +32,11 @@ use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, NullEquality, Result, ScalarValue,
     TableReference, assert_or_internal_err, internal_datafusion_err, internal_err,
-    not_impl_err,
+    not_impl_datafusion_err, not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     utils::combine_limit,
 };
+use datafusion_expr::dependent_scalar::ScalarCapture;
 use datafusion_expr::expr::{
     OUTER_REFERENCE_COLUMN_PREFIX, SqlAggregateBinding, SqlOuterReference,
     UNNEST_COLUMN_PREFIX,
@@ -262,6 +263,14 @@ fn uses_outer_aggregate(
     Ok(TreeNodeRecursion::Continue)
 }
 
+fn unsupported_extension(node: &dyn UserDefinedLogicalNode) -> DataFusionError {
+    if node.as_any().is::<ScalarCapture>() {
+        not_impl_datafusion_err!("SQL cannot render a captured scalar as a relation")
+    } else {
+        not_impl_datafusion_err!("Unsupported extension node: {node:?}")
+    }
+}
+
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
         self.query_to_sql(plan, false)
@@ -383,21 +392,13 @@ impl Unparser<'_> {
         &self,
         node: &dyn UserDefinedLogicalNode,
     ) -> Result<ast::Statement> {
-        let mut statement = None;
         for unparser in &self.extension_unparsers {
             match unparser.unparse_to_statement(node, self)? {
-                UnparseToStatementResult::Modified(stmt) => {
-                    statement = Some(stmt);
-                    break;
-                }
+                UnparseToStatementResult::Modified(stmt) => return Ok(stmt),
                 UnparseToStatementResult::Unmodified => {}
             }
         }
-        if let Some(statement) = statement {
-            Ok(statement)
-        } else {
-            not_impl_err!("Unsupported extension node: {node:?}")
-        }
+        Err(unsupported_extension(node))
     }
 
     /// Try to unparse a [UserDefinedLogicalNode] to a SQL statement.
@@ -416,7 +417,7 @@ impl Unparser<'_> {
                 UnparseWithinStatementResult::Unmodified => {}
             }
         }
-        not_impl_err!("Unsupported extension node: {node:?}")
+        Err(unsupported_extension(node))
     }
 
     fn select_to_sql_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
