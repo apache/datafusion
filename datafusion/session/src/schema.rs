@@ -56,7 +56,9 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// Creates the `name` table for `CREATE TABLE`, and returns it.
     ///
     /// Override this in a schema that owns its tables' storage, such as one
-    /// backed by a remote catalog, to create the table there.
+    /// backed by a remote catalog, to create the table there. DataFusion does
+    /// not register the returned table, so later statements find it only if
+    /// [`Self::table`] returns it.
     ///
     /// DataFusion checks that `name` does not exist first, with
     /// [`Self::table_type`], and handles `IF NOT EXISTS` and `OR REPLACE` (with
@@ -69,8 +71,9 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// The default returns `Ok(None)`: DataFusion then creates an in-memory
     /// table and adds it with [`Self::register_table`].
     ///
-    /// `CREATE VIEW` doesn't call this method: it adds the view with
-    /// [`Self::register_table`], so a schema that holds views must support it.
+    /// `CREATE VIEW` and `CREATE EXTERNAL TABLE` don't call this method: they
+    /// add the view or table with [`Self::register_table`], so a schema that
+    /// holds views or external tables must support it.
     async fn create_table(
         &self,
         state: &dyn Session,

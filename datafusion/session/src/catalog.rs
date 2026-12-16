@@ -160,7 +160,9 @@ pub trait CatalogProvider: Any + Debug + Sync + Send {
     /// an error if it exists.
     ///
     /// The default returns `Ok(None)`: DataFusion then creates an in-memory
-    /// schema and adds it with [`Self::register_schema`].
+    /// schema and adds it with [`Self::register_schema`]. DataFusion uses the
+    /// returned schema only to tell it from `None`, so later statements find
+    /// it only if [`Self::schema`] returns it.
     async fn create_schema(
         &self,
         state: &dyn Session,

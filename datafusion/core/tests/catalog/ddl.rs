@@ -16,12 +16,16 @@ use datafusion::catalog::{
     CatalogProvider, SchemaProvider, Session, TableDefinition, TableProvider,
 };
 use datafusion::datasource::MemTable;
-use datafusion::logical_expr::TableType;
 use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::{
+    CreateMemoryTable, DdlStatement, LogicalPlan, LogicalPlanBuilder, TableType,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{Expr, SessionConfig, SessionContext, lit};
 use datafusion_common::test_util::batches_to_string;
-use datafusion_common::{Constraint, Constraints, Result, exec_datafusion_err};
+use datafusion_common::{
+    Constraint, Constraints, Result, TableReference, exec_datafusion_err,
+};
 use insta::assert_snapshot;
 use parking_lot::Mutex;
 
@@ -298,6 +302,61 @@ async fn create_table_as_inserts_every_partition() -> Result<()> {
     Ok(())
 }
 
+/// A query that the optimizer proves empty has no rows to insert.
+#[tokio::test]
+async fn create_table_as_empty_query_inserts_nothing() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    run(&ctx, "CREATE SCHEMA remote.s").await?;
+    calls.take();
+
+    run(
+        &ctx,
+        "CREATE TABLE remote.s.t AS SELECT a FROM src WHERE false",
+    )
+    .await?;
+
+    assert_eq!(calls.take(), ["create_table t"]);
+    assert_snapshot!(run(&ctx, "SELECT count(*) AS n FROM remote.s.t").await?, @"
+    +---+
+    | n |
+    +---+
+    | 0 |
+    +---+
+    ");
+    Ok(())
+}
+
+/// A query of one row without columns still has a row to insert. SQL can't
+/// express it, so this executes the logical plan directly.
+#[tokio::test]
+async fn create_table_as_one_row_without_columns_inserts_it() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    run(&ctx, "CREATE SCHEMA remote.s").await?;
+    calls.take();
+
+    let create = CreateMemoryTable {
+        name: TableReference::full("remote", "s", "t"),
+        constraints: Constraints::default(),
+        input: Arc::new(LogicalPlanBuilder::empty(true).build()?),
+        if_not_exists: false,
+        or_replace: false,
+        column_defaults: vec![],
+        temporary: false,
+    };
+    let plan = LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create));
+    ctx.execute_logical_plan(plan).await?.collect().await?;
+
+    assert_eq!(calls.take(), ["create_table t", "insert_into t"]);
+    assert_snapshot!(run(&ctx, "SELECT count(*) AS n FROM remote.s.t").await?, @"
+    +---+
+    | n |
+    +---+
+    | 1 |
+    +---+
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_or_replace_table_reads_the_table_it_replaces() -> Result<()> {
     let (ctx, calls) = remote_catalog_context();
@@ -323,6 +382,37 @@ async fn create_or_replace_table_reads_the_table_it_replaces() -> Result<()> {
     | 50 |
     | 60 |
     +----+
+    ");
+    Ok(())
+}
+
+/// A query that fails planning keeps the table it would replace.
+#[tokio::test]
+async fn failed_create_or_replace_table_keeps_the_old_table() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    run(&ctx, "CREATE SCHEMA remote.s").await?;
+    run(&ctx, "CREATE TABLE remote.s.t AS SELECT a FROM src").await?;
+    calls.take();
+
+    // The qualifiers tell the two columns apart in the query, but not in the
+    // table, so DataFusion rejects the query before it drops `t`.
+    let sql = "CREATE OR REPLACE TABLE remote.s.t AS \
+               SELECT x.a, y.a FROM src x JOIN src y ON x.a = y.a";
+    let err = run(&ctx, sql).await.unwrap_err();
+
+    assert_snapshot!(err.strip_backtrace(), @"Schema error: Schema contains duplicate unqualified field name a");
+    assert_eq!(calls.take(), Vec::<String>::new());
+    assert_snapshot!(run(&ctx, "SELECT a FROM remote.s.t ORDER BY a").await?, @"
+    +---+
+    | a |
+    +---+
+    | 1 |
+    | 2 |
+    | 3 |
+    | 4 |
+    | 5 |
+    | 6 |
+    +---+
     ");
     Ok(())
 }
@@ -371,6 +461,36 @@ async fn create_or_replace_view_drops_the_table_it_replaces() -> Result<()> {
     | 6 |
     | 7 |
     +---+
+    ");
+    Ok(())
+}
+
+/// `CREATE EXTERNAL TABLE` adds the table with `register_table`, and
+/// `OR REPLACE` drops the old one with `drop_table`.
+#[tokio::test]
+async fn create_or_replace_external_table_drops_the_table_it_replaces() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    run(&ctx, "CREATE SCHEMA remote.s").await?;
+    let sql = "CREATE EXTERNAL TABLE remote.s.t STORED AS CSV \
+               LOCATION 'tests/data/example.csv' OPTIONS ('format.has_header' 'true')";
+    run(&ctx, sql).await?;
+    calls.take();
+
+    let sql = "CREATE OR REPLACE EXTERNAL TABLE remote.s.t STORED AS CSV \
+               LOCATION 'tests/data/capitalized_example.csv' \
+               OPTIONS ('format.has_header' 'true')";
+    run(&ctx, sql).await?;
+
+    assert_eq!(calls.take(), ["drop_table t", "register_table t"]);
+    assert_snapshot!(run(&ctx, "SELECT * FROM remote.s.t ORDER BY 1, 2").await?, @"
+    +---+----+---+
+    | A | b  | c |
+    +---+----+---+
+    | 1 | 2  | 3 |
+    | 1 | 10 | 5 |
+    | 2 | 1  | 4 |
+    | 2 | 5  | 6 |
+    +---+----+---+
     ");
     Ok(())
 }
