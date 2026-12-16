@@ -196,32 +196,39 @@ impl BytesValueState {
         })
     }
 
-    fn build_array<'a>(
+    fn build_array<B: AsRef<[u8]>>(
         &self,
-        values: impl Iterator<Item = Option<&'a [u8]>>,
+        values: impl Iterator<Item = Option<B>>,
         len: usize,
         total_len: usize,
     ) -> Result<ArrayRef> {
-        let as_str = |value: Option<&'a [u8]>| {
+        fn as_str(bytes: &impl AsRef<[u8]>) -> &str {
             // SAFETY: update copies string values only from valid UTF-8 arrays.
-            value.map(|bytes| unsafe { std::str::from_utf8_unchecked(bytes) })
-        };
+            unsafe { std::str::from_utf8_unchecked(bytes.as_ref()) }
+        }
+
         match self.data_type {
             DataType::Utf8 => {
                 validate_selected_value_offset::<i32>(total_len)?;
                 let mut builder = StringBuilder::with_capacity(len, total_len);
-                builder.extend(values.map(as_str));
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::LargeUtf8 => {
                 validate_selected_value_offset::<i64>(total_len)?;
                 let mut builder = LargeStringBuilder::with_capacity(len, total_len);
-                builder.extend(values.map(as_str));
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::Utf8View => {
                 let mut builder = StringViewBuilder::with_capacity(len);
-                builder.extend(values.map(as_str));
+                for value in values {
+                    builder.append_option(value.as_ref().map(as_str));
+                }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::Binary => {
@@ -308,7 +315,10 @@ impl ValueState for BytesValueState {
             });
         self.total_capacity -= taken_capacity;
 
-        self.build_array(values.iter().map(Option::as_deref), values.len(), total_len)
+        // Drop each buffer as it is copied, rather than retaining all of them
+        // while the output view buffers grow.
+        let len = values.len();
+        self.build_array(values.into_iter(), len, total_len)
     }
 
     fn build_preserving(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
