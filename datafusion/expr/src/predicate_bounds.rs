@@ -69,6 +69,17 @@ impl PredicateBoundsEvaluator<'_> {
                     }
                 }
             }
+            Expr::Not(e) => self.evaluate_bounds(e)?.not()?,
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: op @ (Operator::And | Operator::Or),
+                right,
+            }) => self
+                .evaluate_bounds(left)?
+                .apply_operator(op, &self.evaluate_bounds(right)?)?,
+            // Match the physical CASE proof. It can combine Boolean bounds
+            // but cannot evaluate a volatile operand to narrow them.
+            e if e.is_volatile() => NullableInterval::ANY_TRUTH_VALUE,
             Expr::IsNull(e) => {
                 // If `e` is not nullable, then `e IS NULL` is provably false
                 if !e.nullable(self.input_schema)? {
@@ -103,23 +114,6 @@ impl PredicateBoundsEvaluator<'_> {
             Expr::IsNotFalse(e) => self.evaluate_bounds(e)?.is_false()?.not()?,
             Expr::IsUnknown(e) => self.evaluate_bounds(e)?.is_unknown()?,
             Expr::IsNotUnknown(e) => self.evaluate_bounds(e)?.is_unknown()?.not()?,
-            Expr::Not(e) => self.evaluate_bounds(e)?.not()?,
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::And,
-                right,
-            }) => NullableInterval::and(
-                &self.evaluate_bounds(left)?,
-                &self.evaluate_bounds(right)?,
-            )?,
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::Or,
-                right,
-            }) => NullableInterval::or(
-                &self.evaluate_bounds(left)?,
-                &self.evaluate_bounds(right)?,
-            )?,
             e => {
                 let is_null = self.is_null(e);
 

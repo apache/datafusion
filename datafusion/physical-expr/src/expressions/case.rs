@@ -1009,23 +1009,13 @@ impl CaseExpr {
                 return Some(Ok(()));
             }
 
-            // For branches with a nullable 'then' expression, try to determine
-            // if the 'then' expression is ever reachable in the situation where
-            // it would evaluate to null.
-
-            // Replace the `then` expression with `NULL` in the `when` expression
-            let with_null = match replace_with_null(
-                w,
-                unwrap_certainly_null_expr(t.as_ref()),
-                input_schema,
-            ) {
-                Err(e) => return Some(Err(e)),
-                Ok(e) => e,
-            };
-
-            let can_be_true = match evaluate_predicate(&with_null).and_then(|bounds| {
-                bounds.contains_value(ScalarValue::Boolean(Some(true)))
-            }) {
+            // A volatile call in WHEN can differ from the same call in THEN.
+            let certainly_null =
+                (!is_volatile(t)).then(|| unwrap_certainly_null_expr(t.as_ref()));
+            let can_be_true = match evaluate_predicate(w, certainly_null, input_schema)
+                .and_then(|bounds| {
+                    bounds.contains_value(ScalarValue::Boolean(Some(true)))
+                }) {
                 Err(e) => return Some(Err(e)),
                 Ok(b) => b,
             };
@@ -1787,29 +1777,38 @@ impl CaseExpr {
     }
 }
 
-/// Uses three-valued bounds when input columns prevent constant evaluation.
-fn evaluate_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<NullableInterval> {
-    // Create a dummy record with no columns and one row
+/// A volatile predicate can still contain a condition that rules out NULL,
+/// as in `WHEN random() > 0.5 AND x IS NOT NULL THEN x`.
+fn evaluate_predicate(
+    predicate: &Arc<dyn PhysicalExpr>,
+    certainly_null: Option<&dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> Result<NullableInterval> {
+    if let Some(expr) = predicate.downcast_ref::<BinaryExpr>()
+        && matches!(expr.op(), Operator::And | Operator::Or)
+    {
+        let left = evaluate_predicate(expr.left(), certainly_null, input_schema)?;
+        let right = evaluate_predicate(expr.right(), certainly_null, input_schema)?;
+        return left.apply_operator(expr.op(), &right);
+    }
+    if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
+        return evaluate_predicate(expr.arg(), certainly_null, input_schema)?.not();
+    }
+    if is_volatile(predicate) {
+        return Ok(NullableInterval::ANY_TRUTH_VALUE);
+    }
+
+    let predicate = match certainly_null {
+        Some(expr) => replace_with_null(predicate, expr, input_schema)?,
+        None => Arc::clone(predicate),
+    };
     let batch = RecordBatch::try_new_with_options(
         Arc::new(Schema::empty()),
         vec![],
         &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
-
-    // Evaluate the predicate and interpret the result as a boolean
     let result = match predicate.evaluate(&batch) {
-        Err(_) => {
-            if let Some(expr) = predicate.downcast_ref::<BinaryExpr>()
-                && matches!(expr.op(), Operator::And | Operator::Or)
-            {
-                return evaluate_predicate(expr.left())?
-                    .apply_operator(expr.op(), &evaluate_predicate(expr.right())?);
-            }
-            if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
-                return evaluate_predicate(expr.arg())?.not();
-            }
-            return Ok(NullableInterval::ANY_TRUTH_VALUE);
-        }
+        Err(_) => return Ok(NullableInterval::ANY_TRUTH_VALUE),
         Ok(ColumnarValue::Array(array)) => {
             ScalarValue::try_from_array(array.as_ref(), 0)?
         }
@@ -1824,8 +1823,19 @@ fn replace_with_null(
     input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
     let with_null = Arc::clone(expr)
-        .transform_down(|e| {
-            if e.as_ref().dyn_eq(expr_to_replace) {
+        .transform_up(|e| {
+            // A second column can prevent evaluation even when a NULL
+            // operand already determines the result, as in `x + 1 = y`.
+            let strict = e.is::<CastExpr>()
+                || e.is::<NegativeExpr>()
+                || e.is::<NotExpr>()
+                || e.downcast_ref::<BinaryExpr>()
+                    .is_some_and(|b| b.op().returns_null_on_null())
+                || e.downcast_ref::<ScalarFunctionExpr>()
+                    .is_some_and(|f| f.fun().is_strict());
+            if e.as_ref().dyn_eq(expr_to_replace)
+                || (strict && e.children().into_iter().any(is_null_literal))
+            {
                 let data_type = e.data_type(input_schema)?;
                 let null_literal = lit(ScalarValue::try_new_null(&data_type)?);
                 Ok(Transformed::yes(null_literal))

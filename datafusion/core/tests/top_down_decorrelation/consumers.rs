@@ -982,6 +982,88 @@ fn ticket(ctx: &SessionContext) -> Arc<std::sync::atomic::AtomicUsize> {
 }
 
 #[tokio::test]
+async fn volatile_case_guard_selects_the_correlated_scalar_at_execution() -> DFResult<()>
+{
+    use datafusion::physical_plan::collect;
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT CASE WHEN ticket() = 1
+                    THEN (SELECT v FROM (VALUES (1), (2)) i(v) WHERE v <= o.k)
+                    ELSE 7 END AS n
+               FROM (VALUES (2)) o(k)";
+    let frame = ctx.sql(sql).await?;
+    let first = frame.clone().create_physical_plan().await?;
+    let second = frame.create_physical_plan().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let err = collect(first, ctx.task_ctx())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("more than one row"), "{err}");
+    datafusion::assert_batches_eq!(
+        ["+---+", "| n |", "+---+", "| 7 |", "+---+"],
+        &collect(second, ctx.task_ctx()).await?
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_case_calls_in_when_and_then_are_independent() -> DFResult<()> {
+    let ctx = enabled()?;
+    ticket(&ctx);
+    let sql = "SELECT CASE WHEN nullif(ticket(), 2) IS NOT NULL THEN nullif(ticket(), 2)
+                    ELSE (SELECT count(*) FROM (VALUES (1), (2)) i(v) WHERE v = o.k)
+               END AS n FROM (VALUES (2)) o(k)";
+    let frame = ctx.sql(sql).await?;
+    let rows = frame.clone().collect().await?;
+    assert!(frame.schema().field(0).is_nullable());
+    assert!(rows[0].schema().field(0).is_nullable());
+    datafusion::assert_batches_eq!(["+---+", "| n |", "+---+", "|   |", "+---+"], &rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_case_guard_preserves_the_column_null_check() -> DFResult<()> {
+    let ctx = enabled()?;
+    ticket(&ctx);
+    let sql = "SELECT CASE WHEN ticket() = 1 AND k IS NOT NULL THEN k ELSE 0 END AS n
+               FROM (VALUES (2), (NULL)) o(k)";
+    let frame = ctx.sql(sql).await?;
+    assert!(!frame.schema().field(0).is_nullable());
+    let rows = frame.collect().await?;
+    assert!(!rows[0].schema().field(0).is_nullable());
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| n |", "+---+", "| 0 |", "| 2 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_case_comparison_under_count() -> DFResult<()> {
+    let ctx = enabled()?;
+    ticket(&ctx);
+    for guard in ["o.k = x.k AND ticket() = 1", "ticket() = o.k"] {
+        let sql = format!(
+            "SELECT count(n) AS c FROM (
+                 SELECT CASE WHEN {guard} THEN o.k
+                      ELSE (SELECT count(*) FROM (VALUES (1), (2)) i(v) WHERE v = o.k)
+                 END AS n FROM (VALUES (1), (NULL)) o(k) CROSS JOIN (VALUES (1), (4)) x(k)
+             ) t"
+        );
+        datafusion::assert_batches_eq!(
+            ["+---+", "| c |", "+---+", "| 4 |", "+---+"],
+            &run(&ctx, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_volatile_occurrences_survive_optimizer_and_cache_by_slot()
 -> DFResult<()> {
     use std::sync::atomic::Ordering;

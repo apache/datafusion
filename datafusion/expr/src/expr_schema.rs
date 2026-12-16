@@ -844,12 +844,12 @@ fn case_nullable(
                 return Some(Ok(()));
             }
 
-            // For branches with a nullable 'then' expression, try to determine
-            // if the 'then' expression is ever reachable in the situation where
-            // it would evaluate to null.
+            // A volatile call in WHEN can differ from the same call in THEN.
+            let certainly_null =
+                (!t.is_volatile()).then(|| unwrap_certainly_null_expr(t));
             let bounds = match predicate_bounds::evaluate_bounds(
                 w,
-                Some(unwrap_certainly_null_expr(t)),
+                certainly_null,
                 input_schema,
             ) {
                 Err(e) => return Some(Err(e)),
