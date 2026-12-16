@@ -475,8 +475,9 @@ query TT
 EXPLAIN SELECT array_transform(arr, b -> b + 1)[1] AS u, array_transform(arr, b -> b + 1)[1] + b AS v FROM cse_lambda_nested
 ----
 logical_plan
-01)Projection: array_element(array_transform(cse_lambda_nested.arr, (b) -> CAST(b AS Int64) + Int64(1)), Int64(1)) AS u, array_element(array_transform(cse_lambda_nested.arr, (b) -> CAST(b AS Int64) + Int64(1)), Int64(1)) + CAST(cse_lambda_nested.b AS Int64) AS v
-02)--TableScan: cse_lambda_nested projection=[arr, b]
+01)Projection: __common_expr_1 AS u, __common_expr_1 + CAST(cse_lambda_nested.b AS Int64) AS v
+02)--Projection: array_element(array_transform(cse_lambda_nested.arr, (b) -> CAST(b AS Int64) + Int64(1)), Int64(1)) AS __common_expr_1, cse_lambda_nested.b
+03)----TableScan: cse_lambda_nested projection=[arr, b]
 
 query II rowsort
 SELECT array_transform(arr, b -> b + 1)[1] AS u, array_transform(arr, b -> b + 1)[1] + b AS v FROM cse_lambda_nested
