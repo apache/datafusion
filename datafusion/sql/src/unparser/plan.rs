@@ -1451,13 +1451,13 @@ impl Unparser<'_> {
                 self.inputs.clone(),
                 inner.inputs.clone(),
             ));
-            body.selection(Some(both.expr_to_sql(filter)?));
+            body.selection(Some(both.expr_to_sql_inner(filter)?));
         }
         let mut values = vec![];
         let mut items = vec![];
         for (index, (l, r)) in join.on.iter().enumerate() {
-            let l = left.expr_to_sql(l)?;
-            let r = right.expr_to_sql(r)?;
+            let l = left.predicate_operand(l)?;
+            let r = right.predicate_operand(r)?;
             if index < value_keys {
                 let (outer, inner) = if retained_is_left { (l, r) } else { (r, l) };
                 values.push(outer);
@@ -3189,66 +3189,46 @@ impl Unparser<'_> {
             // SubqueryAlias could be rewritten to a plan with a projection as the top node by [rewrite::subquery_alias_inner_query_and_columns].
             // The inner table scan could be a scan with pushdown operations.
             LogicalPlan::Projection(projection) => {
-                if let Some(plan) = self.unparse_table_scan_pushdown(
+                let Some(input) = self.unparse_table_scan_pushdown(
                     &projection.input,
                     alias.clone(),
                     already_projected,
-                )? {
-                    // The pushed-down scan alias is only in scope for the
-                    // projection directly above the aliased table scan. `plan`
-                    // is the result of pushing the alias further down: if it is
-                    // itself a `Projection`, the input was another projection
-                    // (e.g. common subexpression elimination stacked one), so
-                    // this projection sits over a derived table rather than
-                    // directly over the aliased scan, and the alias is out of
-                    // scope here. Its qualified pass-through columns must then
-                    // reference the derived table's output unqualified instead
-                    // of being rebased to the alias. Build it directly so the
-                    // unqualified columns are not re-normalized back to the
-                    // alias. (Otherwise `plan` is the scan-derived plan and we
-                    // fall through to rebase to the alias, correct one level
-                    // above the scan.)
-                    if alias.is_some() && matches!(plan, LogicalPlan::Projection(_)) {
-                        let exprs = projection
-                            .expr
-                            .iter()
-                            .cloned()
-                            .map(Self::strip_column_qualifiers)
-                            .collect::<Result<Vec<_>>>()?;
-                        return Ok(Some(LogicalPlan::Projection(Projection::try_new(
-                            exprs,
-                            Arc::new(plan),
-                        )?)));
-                    }
+                )?
+                else {
+                    return Ok(None);
+                };
 
-                    let exprs = if alias.is_some() {
-                        let mut alias_rewriter =
-                            alias.as_ref().map(|alias_name| TableAliasRewriter {
-                                table_schema: plan.schema().as_ref(),
-                                alias_name: alias_name.clone(),
-                                rewrite_unqualified: false,
-                            });
-                        projection
-                            .expr
-                            .iter()
-                            .cloned()
-                            .map(|expr| {
-                                if let Some(ref mut rewriter) = alias_rewriter {
-                                    expr.rewrite(rewriter).data()
-                                } else {
-                                    Ok(expr)
-                                }
-                            })
-                            .collect::<Result<Vec<_>>>()?
-                    } else {
-                        projection.expr.clone()
+                // Requalifying a cast or calculation can change its inferred
+                // name. The enclosing query still reads the original fields.
+                let mut projection = projection.clone();
+                projection.input = Arc::new(input);
+                if let Some(alias_name) = alias {
+                    let mut rewriter = TableAliasRewriter {
+                        table_schema: projection.input.schema(),
+                        alias_name,
+                        rewrite_unqualified: false,
                     };
-                    Ok(Some(
-                        LogicalPlanBuilder::from(plan).project(exprs)?.build()?,
-                    ))
-                } else {
-                    Ok(None)
+                    let scan_alias_hidden =
+                        matches!(projection.input.as_ref(), LogicalPlan::Projection(_));
+                    projection.expr = projection
+                        .expr
+                        .into_iter()
+                        .zip(projection.schema.fields())
+                        .map(|(expr, field)| {
+                            let expr = if scan_alias_hidden {
+                                Self::strip_column_qualifiers(expr)?
+                            } else {
+                                expr.rewrite(&mut rewriter).data()?
+                            };
+                            Ok(if &expr.qualified_name().1 == field.name() {
+                                expr
+                            } else {
+                                expr.alias(field.name())
+                            })
+                        })
+                        .collect::<Result<_>>()?;
                 }
+                Ok(Some(LogicalPlan::Projection(projection)))
             }
             _ => Ok(None),
         }
@@ -3384,20 +3364,6 @@ impl Unparser<'_> {
         right: ast::Expr,
         equality: NullEquality,
     ) -> Result<ast::Expr> {
-        // IS predicates bind more weakly than equality. Without the
-        // parentheses, a NULL flag can be compared with the value itself.
-        let operand = |expr| match expr {
-            ast::Expr::IsNull(_)
-            | ast::Expr::IsNotNull(_)
-            | ast::Expr::IsTrue(_)
-            | ast::Expr::IsNotTrue(_)
-            | ast::Expr::IsFalse(_)
-            | ast::Expr::IsNotFalse(_)
-            | ast::Expr::IsUnknown(_)
-            | ast::Expr::IsNotUnknown(_) => ast::Expr::Nested(Box::new(expr)),
-            _ => expr,
-        };
-        let (left, right) = (operand(left), operand(right));
         match equality {
             NullEquality::NullEqualsNothing => {
                 Ok(self.binary_op_to_sql(left, right, ast::BinaryOperator::Eq))
@@ -3424,8 +3390,8 @@ impl Unparser<'_> {
         let mut predicate = None;
         for (left, right) in conditions {
             let key = self.join_key_to_sql(
-                self.expr_to_sql(left)?,
-                self.expr_to_sql(right)?,
+                self.predicate_operand(left)?,
+                self.predicate_operand(right)?,
                 equality,
             )?;
             predicate = Some(match predicate {
@@ -3434,10 +3400,9 @@ impl Unparser<'_> {
             });
         }
         if let Some(filter) = filter {
-            let filter = self.expr_to_sql(filter)?;
             predicate = Some(match predicate {
-                Some(expr) => self.and_op_to_sql(expr, filter),
-                None => filter,
+                Some(expr) => self.and_op_to_sql(expr, self.expr_to_sql_inner(filter)?),
+                None => self.expr_to_sql(filter)?,
             });
         }
         Ok(predicate.map_or(ast::JoinConstraint::None, ast::JoinConstraint::On))

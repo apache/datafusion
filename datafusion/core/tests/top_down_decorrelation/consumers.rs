@@ -1686,6 +1686,164 @@ async fn reconstructed_comparison_evaluates_the_probe_under_its_guard() -> DFRes
     Ok(())
 }
 
+async fn membership_tables() -> DFResult<SessionContext> {
+    let ctx = enabled()?;
+    ctx.sql(
+        "CREATE TABLE probes (id INT, g INT) AS VALUES
+         (1,10), (1,10), (2,20), (3,30), (NULL,10)",
+    )
+    .await?;
+    ctx.sql(
+        "CREATE TABLE candidates (id INT, g INT) AS VALUES (1,10), (NULL,20), (4,30)",
+    )
+    .await?;
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn reconstructed_membership_keeps_the_projected_field() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+
+    let ctx = membership_tables().await?;
+    for (probe, candidate) in [("CAST(o.id AS BIGINT)", "i.id"), ("o.id + 1", "i.id + 1")]
+    {
+        let query = format!(
+            "SELECT o.g, {probe} IN (SELECT {candidate} FROM candidates i WHERE i.g = o.g)
+                 AS flag, o.id FROM probes o"
+        );
+        let plan = ctx.sql(&query).await?.into_optimized_plan()?;
+        for sql in [query, plan_to_sql(&plan)?.to_string()] {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+----+-------+----+",
+                    "| g  | flag  | id |",
+                    "+----+-------+----+",
+                    "| 10 | true  | 1  |",
+                    "| 10 | true  | 1  |",
+                    "| 10 |       |    |",
+                    "| 20 |       | 2  |",
+                    "| 30 | false | 3  |",
+                    "+----+-------+----+",
+                ],
+                &run(&ctx, &sql).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn check_reconstructed_rows(
+    ctx: &SessionContext,
+    frame: datafusion::dataframe::DataFrame,
+) -> DFResult<()> {
+    use datafusion::common::test_util::batches_to_sort_string;
+    use datafusion::sql::unparser::Unparser;
+
+    let expected = batches_to_sort_string(&frame.clone().collect().await?);
+    let (state, original) = frame.into_parts();
+    let optimized = state.optimize(&original)?;
+    for plan in [&original, &optimized] {
+        for pretty in [false, true] {
+            let sql = Unparser::default()
+                .with_pretty(pretty)
+                .plan_to_sql(plan)?
+                .to_string();
+            assert_eq!(
+                batches_to_sort_string(&run(ctx, &sql).await?),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_scan_preserves_stacked_projection_names() -> DFResult<()> {
+    use datafusion::logical_expr::{LogicalPlanBuilder, cast, lit};
+
+    let ctx = membership_tables().await?;
+    let input = ctx
+        .sql("SELECT id, g FROM candidates")
+        .await?
+        .into_optimized_plan()?;
+    let plan = LogicalPlanBuilder::from(input)
+        .project([col("candidates.id"), col("candidates.g")])?
+        .project([
+            cast(col("candidates.id"), DataType::Int64),
+            col("candidates.g") + lit(1_i32),
+        ])?
+        .alias("r")?
+        .build()?;
+    let fields = plan.schema().columns();
+    let plan = LogicalPlanBuilder::from(plan).project(fields)?.build()?;
+    check_reconstructed_rows(&ctx, ctx.execute_logical_plan(plan).await?).await
+}
+
+#[tokio::test]
+async fn reconstructed_membership_tests_the_negated_result() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    for test in [
+        "IS NULL",
+        "IS NOT UNKNOWN",
+        "IS TRUE",
+        "IS NOT FALSE",
+        "IS DISTINCT FROM (o.g > 10)",
+        "IN (TRUE, FALSE)",
+        "BETWEEN FALSE AND TRUE",
+    ] {
+        let query = format!(
+            "SELECT o.id, o.g FROM probes o
+             WHERE (o.id NOT IN (SELECT i.id FROM candidates i WHERE i.g = o.g)) {test}"
+        );
+        check_reconstructed_rows(&ctx, ctx.sql(&query).await?).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_membership_keeps_a_negated_probe() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    ctx.sql("CREATE TABLE flags (g INT, active BOOLEAN) AS VALUES (30,true), (0,false)")
+        .await?;
+    for probe in ["NOT o.active", "NOT (o.active OR o.g = 0)"] {
+        let query = format!(
+            "SELECT o.g, ({probe}) IN (SELECT i.id = 1 FROM candidates i WHERE i.g <= o.g)
+             AS flag FROM flags o"
+        );
+        check_reconstructed_rows(&ctx, ctx.sql(&query).await?).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_membership_keeps_the_group_filter() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    let query = "SELECT o.id, o.g, o.id IN (SELECT i.id FROM candidates i
+                 WHERE i.g = o.g AND (i.id IS NULL OR i.id = o.id)) AS m FROM probes o";
+    check_reconstructed_rows(&ctx, ctx.sql(query).await?).await
+}
+
+#[tokio::test]
+async fn reconstructed_join_preserves_boolean_operands() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    for query in [
+        "SELECT o.id, o.g, (SELECT COUNT(*) FROM candidates i
+         WHERE i.g = o.g AND (i.id = o.id OR i.id IS NULL)) AS n FROM probes o",
+        "SELECT o.id, o.g, (SELECT COUNT(*) FROM candidates i
+         WHERE (o.id = 1 OR o.g = 30) = (i.id IS NULL)) AS n FROM probes o",
+        "SELECT o.id, o.g, (SELECT COUNT(*) FROM candidates i
+         WHERE i.g = o.g AND (o.g IS DISTINCT FROM 10) = (i.id = 4)) AS n FROM probes o",
+        "SELECT o.id, o.g, (SELECT COUNT(*) FROM candidates i
+         WHERE i.g = o.g AND (o.g > 10) = (i.id > 1)) AS n FROM probes o",
+    ] {
+        check_reconstructed_rows(&ctx, ctx.sql(query).await?).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reconstructed_filter_reads_a_computed_mark() -> DFResult<()> {
     use datafusion::logical_expr::{LogicalPlanBuilder, lit, when};

@@ -148,7 +148,30 @@ impl Unparser<'_> {
         }
     }
 
-    fn expr_to_sql_inner(&self, expr: &Expr) -> Result<ast::Expr> {
+    /// NOT and IS bind more weakly than comparisons. A join key can also
+    /// become a filter operand when the optimizer moves a predicate.
+    pub(super) fn predicate_operand(&self, expr: &Expr) -> Result<ast::Expr> {
+        let operand = self.expr_to_sql_inner(expr)?;
+        Ok(match operand {
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                ..
+            }
+            | ast::Expr::IsNull(_)
+            | ast::Expr::IsNotNull(_)
+            | ast::Expr::IsTrue(_)
+            | ast::Expr::IsNotTrue(_)
+            | ast::Expr::IsFalse(_)
+            | ast::Expr::IsNotFalse(_)
+            | ast::Expr::IsUnknown(_)
+            | ast::Expr::IsNotUnknown(_) => ast::Expr::Nested(Box::new(operand)),
+            _ => operand,
+        })
+    }
+
+    /// Pretty printing a join key in isolation can drop parentheses that
+    /// its enclosing predicate needs.
+    pub(super) fn expr_to_sql_inner(&self, expr: &Expr) -> Result<ast::Expr> {
         crate::stack::maybe_grow(|| match expr {
             Expr::InList(InList {
                 expr,
@@ -160,7 +183,7 @@ impl Unparser<'_> {
                     .map(|e| self.expr_to_sql_inner(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(ast::Expr::InList {
-                    expr: Box::new(self.expr_to_sql_inner(expr)?),
+                    expr: Box::new(self.predicate_operand(expr)?),
                     list: list_expr,
                     negated: *negated,
                 })
@@ -196,9 +219,9 @@ impl Unparser<'_> {
                 low,
                 high,
             }) => {
-                let sql_parser_expr = self.expr_to_sql_inner(expr)?;
-                let sql_low = self.expr_to_sql_inner(low)?;
-                let sql_high = self.expr_to_sql_inner(high)?;
+                let sql_parser_expr = self.predicate_operand(expr)?;
+                let sql_low = self.predicate_operand(low)?;
+                let sql_high = self.predicate_operand(high)?;
                 Ok(ast::Expr::Nested(Box::new(self.between_op_to_sql(
                     sql_parser_expr,
                     *negated,
@@ -207,30 +230,29 @@ impl Unparser<'_> {
                 ))))
             }
             Expr::Column(col) => self.col_to_sql(col),
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::IsDistinctFrom,
-                right,
-            }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
-                self.distinct_from_to_sql(l, r, true)
-            }
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Operator::IsNotDistinctFrom,
-                right,
-            }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
-                self.distinct_from_to_sql(l, r, false)
-            }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let l = self.expr_to_sql_inner(left.as_ref())?;
-                let r = self.expr_to_sql_inner(right.as_ref())?;
-                let op = self.op_to_sql(op)?;
-
-                Ok(ast::Expr::Nested(Box::new(self.binary_op_to_sql(l, r, op))))
+                let operand = |expr: &Expr| {
+                    if op.is_logic_operator() {
+                        self.expr_to_sql_inner(expr)
+                    } else {
+                        self.predicate_operand(expr)
+                    }
+                };
+                let left = operand(left)?;
+                let right = operand(right)?;
+                match op {
+                    Operator::IsDistinctFrom => {
+                        self.distinct_from_to_sql(left, right, true)
+                    }
+                    Operator::IsNotDistinctFrom => {
+                        self.distinct_from_to_sql(left, right, false)
+                    }
+                    _ => Ok(ast::Expr::Nested(Box::new(self.binary_op_to_sql(
+                        left,
+                        right,
+                        self.op_to_sql(op)?,
+                    )))),
+                }
             }
             Expr::Case(Case {
                 expr,
@@ -499,7 +521,7 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Subquery(sub_query))
             }
             Expr::InSubquery(insubq) => {
-                let inexpr = Box::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
+                let inexpr = Box::new(self.predicate_operand(&insubq.expr)?);
                 let sub_statement = self
                     .correlated_query()
                     .plan_to_sql(insubq.subquery.subquery.as_ref())?;
@@ -515,7 +537,7 @@ impl Unparser<'_> {
                 })
             }
             Expr::SetComparison(set_cmp) => {
-                let left = Box::new(self.expr_to_sql_inner(set_cmp.expr.as_ref())?);
+                let left = Box::new(self.predicate_operand(&set_cmp.expr)?);
                 let sub_statement = self
                     .correlated_query()
                     .plan_to_sql(set_cmp.subquery.subquery.as_ref())?;
@@ -554,28 +576,28 @@ impl Unparser<'_> {
                 })
             }
             Expr::IsNull(expr) => {
-                Ok(ast::Expr::IsNull(Box::new(self.expr_to_sql_inner(expr)?)))
+                Ok(ast::Expr::IsNull(Box::new(self.predicate_operand(expr)?)))
             }
             Expr::IsNotNull(expr) => Ok(ast::Expr::IsNotNull(Box::new(
-                self.expr_to_sql_inner(expr)?,
+                self.predicate_operand(expr)?,
             ))),
             Expr::IsTrue(expr) => {
-                Ok(ast::Expr::IsTrue(Box::new(self.expr_to_sql_inner(expr)?)))
+                Ok(ast::Expr::IsTrue(Box::new(self.predicate_operand(expr)?)))
             }
             Expr::IsNotTrue(expr) => Ok(ast::Expr::IsNotTrue(Box::new(
-                self.expr_to_sql_inner(expr)?,
+                self.predicate_operand(expr)?,
             ))),
             Expr::IsFalse(expr) => {
-                Ok(ast::Expr::IsFalse(Box::new(self.expr_to_sql_inner(expr)?)))
+                Ok(ast::Expr::IsFalse(Box::new(self.predicate_operand(expr)?)))
             }
             Expr::IsNotFalse(expr) => Ok(ast::Expr::IsNotFalse(Box::new(
-                self.expr_to_sql_inner(expr)?,
+                self.predicate_operand(expr)?,
             ))),
             Expr::IsUnknown(expr) => Ok(ast::Expr::IsUnknown(Box::new(
-                self.expr_to_sql_inner(expr)?,
+                self.predicate_operand(expr)?,
             ))),
             Expr::IsNotUnknown(expr) => Ok(ast::Expr::IsNotUnknown(Box::new(
-                self.expr_to_sql_inner(expr)?,
+                self.predicate_operand(expr)?,
             ))),
             Expr::Not(expr) => {
                 let sql_parser_expr = self.expr_to_sql_inner(expr)?;
@@ -1076,19 +1098,31 @@ impl Unparser<'_> {
 
                 let inner_precedence = self.inner_precedence(&nested);
 
-                let not_associative =
-                    matches!(left_op, BinaryOperator::Minus | BinaryOperator::Divide);
-
-                if inner_precedence == surrounding_precedence && not_associative {
+                let is_comparison = |op: &BinaryOperator| {
+                    matches!(
+                        op,
+                        BinaryOperator::Eq
+                            | BinaryOperator::NotEq
+                            | BinaryOperator::Lt
+                            | BinaryOperator::LtEq
+                            | BinaryOperator::Gt
+                            | BinaryOperator::GtEq
+                    )
+                };
+                // Dropping either pair in (a = b) = (c = d) chains comparisons.
+                let chains_comparisons = matches!(nested.as_ref(), ast::Expr::BinaryOp { op, .. }
+                    if is_comparison(op) && (is_comparison(left_op) || is_comparison(right_op)));
+                let changes_association = inner_precedence == surrounding_precedence
+                    && matches!(left_op, BinaryOperator::Minus | BinaryOperator::Divide);
+                if chains_comparisons
+                    || changes_association
+                    || inner_precedence < surrounding_precedence
+                {
                     ast::Expr::Nested(Box::new(
                         self.remove_unnecessary_nesting(*nested, LOWEST, LOWEST),
                     ))
-                } else if inner_precedence >= surrounding_precedence {
-                    self.remove_unnecessary_nesting(*nested, left_op, right_op)
                 } else {
-                    ast::Expr::Nested(Box::new(
-                        self.remove_unnecessary_nesting(*nested, LOWEST, LOWEST),
-                    ))
+                    self.remove_unnecessary_nesting(*nested, left_op, right_op)
                 }
             }
             ast::Expr::BinaryOp { left, op, right } => ast::Expr::BinaryOp {
