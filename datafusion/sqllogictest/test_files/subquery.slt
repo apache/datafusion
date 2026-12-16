@@ -669,10 +669,9 @@ SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id group by t2_
 33 NULL
 44 3
 
+# The legacy plans leave outer references inside the aggregate.
 statement ok
-RESET datafusion.optimizer.enable_top_down_decorrelation;
-
-
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 #support_agg_correlated_columns
 query TT
@@ -702,6 +701,26 @@ logical_plan
 07)------------Filter: outer_ref(t1.t1_name) = t2.t2_name
 08)--------------TableScan: t2
 09)----TableScan: t1 projection=[t1_id, t1_name, t1_int]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+# The names never match. The global aggregate still returns one row.
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (
+  SELECT sum(t1.t1_int + t2.t2_id) FROM t2 WHERE t1.t1_name = t2.t2_name
+)
+----
+11 a
+22 b
+33 c
+44 d
+
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (
+  SELECT count(*) FROM t2 WHERE t1.t1_name = t2.t2_name HAVING sum(t1_int + t2_id) > 0
+)
+----
 
 #support_join_correlated_columns
 # Snapshot of the legacy optimizer plan.
@@ -2603,6 +2622,15 @@ CREATE TABLE dedup_outer(k INT) AS VALUES (1), (2);
 statement ok
 CREATE TABLE dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('1', 20), ('01', 30), ('01', 40);
 
+statement ok
+CREATE TABLE cte_dedup_outer(k INT) AS VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE cte_dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20), ('2', 30);
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 # TODO(#26014): should match DuckDB (1, 2), not main's answer.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup
 query I rowsort
@@ -2621,18 +2649,6 @@ SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
 ----
 1
 2
-
-statement ok
-DROP TABLE dedup_outer;
-
-statement ok
-DROP TABLE dedup_inner;
-
-statement ok
-CREATE TABLE cte_dedup_outer(k INT) AS VALUES (1), (2), (3);
-
-statement ok
-CREATE TABLE cte_dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20), ('2', 30);
 
 # TODO(#26014): should match DuckDB, not main's answer.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup_via_cte
@@ -2654,6 +2670,51 @@ SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
 1
 2
 3
+
+# The rows for '1' and '01' contribute to the same count after the cast.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT o.k FROM dedup_outer o WHERE EXISTS (
+  SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k
+)
+----
+1
+2
+
+query I rowsort
+SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
+  SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k HAVING count(*) = 0
+)
+----
+1
+
+query I
+SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
+  WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
+  SELECT c FROM agg WHERE c = 2
+)
+----
+1
+
+query I rowsort
+SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
+  WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
+  SELECT c FROM agg WHERE c = 2
+)
+----
+2
+3
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
+statement ok
+DROP TABLE dedup_outer;
+
+statement ok
+DROP TABLE dedup_inner;
 
 statement ok
 DROP TABLE cte_dedup_outer;

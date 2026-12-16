@@ -111,7 +111,63 @@ pub(super) enum ExprContext {
     Guarded,
 }
 
-pub(super) fn prune_unreachable_case_branches(
+fn constant_guard(
+    predicate: &Expr,
+    schema: &DFSchemaRef,
+    config: &Arc<ConfigOptions>,
+) -> Result<Option<bool>> {
+    // The constant simplifier may call functions. Only give it closed
+    // guards with a built-in totality proof.
+    if predicate.any_column_refs() || !frontier::total(predicate, schema, false)? {
+        return Ok(None);
+    }
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(schema))
+            .with_config_options(Arc::clone(config))
+            .build(),
+    );
+    Ok(match simplifier.simplify(predicate.clone())? {
+        Expr::Literal(ScalarValue::Boolean(value), _) => Some(value.unwrap_or(false)),
+        Expr::Literal(ScalarValue::Null, _) => Some(false),
+        _ => None,
+    })
+}
+
+fn prune_empty_mark(
+    expr: Expr,
+    config: &Arc<ConfigOptions>,
+) -> Result<Transformed<Expr>> {
+    let (query, on_empty) = match &expr {
+        Expr::InSubquery(i) => (&i.subquery, i.negated),
+        Expr::SetComparison(c) => (&c.subquery, c.quantifier == SetQuantifier::All),
+        _ => return Ok(Transformed::no(expr)),
+    };
+    if query.outer_ref_columns.is_empty() {
+        return Ok(Transformed::no(expr));
+    }
+    // With no rows to compare, neither the probe nor a projected scalar is needed.
+    let mut input = query.subquery.as_ref();
+    loop {
+        input = match input {
+            LogicalPlan::Projection(p) => &p.input,
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => break,
+            LogicalPlan::Filter(filter) => {
+                if constant_guard(&filter.predicate, filter.input.schema(), config)?
+                    == Some(false)
+                {
+                    break;
+                }
+                &filter.input
+            }
+            _ => return Ok(Transformed::no(expr)),
+        };
+    }
+    Ok(Transformed::yes(lit(on_empty)))
+}
+
+pub(super) fn prune_unreachable_expressions(
     plan: LogicalPlan,
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
@@ -119,63 +175,59 @@ pub(super) fn prune_unreachable_case_branches(
     plan.transform_down_with_subqueries(|plan| {
         let names = NamePreserver::new(&plan);
         let LogicalPlan::Projection(mut projection) = plan else {
-            return Ok(Transformed::no(plan));
+            return plan.map_expressions(|expr| {
+                let name = names.save(&expr);
+                Ok(expr
+                    .transform_down(|expr| prune_empty_mark(expr, &config))?
+                    .update_data(|expr| name.restore(expr)))
+            });
         };
+        // Folding a comparison to a literal can narrow its declared nullability.
+        // Keep the projection's original field and any SQL binding annotations.
         let schema = projection.input.schema();
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::clone(schema))
-                .with_config_options(Arc::clone(&config))
-                .build(),
-        );
         let mut changed = false;
         for expr in &mut projection.expr {
-            if !expr.exists(|child| Ok(matches!(child, Expr::Exists(_))))? {
+            let has_exists = expr.exists(|child| Ok(matches!(child, Expr::Exists(_))))?;
+            if !has_exists
+                && !expr.exists(|child| {
+                    Ok(matches!(
+                        child,
+                        Expr::InSubquery(_) | Expr::SetComparison(_)
+                    ))
+                })?
+            {
                 continue;
             }
             let name = names.save(expr);
             let rewritten = expr.clone().transform_down(|expr| {
                 let Expr::Case(case) = &expr else {
-                    return Ok(Transformed::no(expr));
+                    return prune_empty_mark(expr, &config);
                 };
-                if case.expr.is_some() {
+                if case.expr.is_some() || !has_exists {
                     return Ok(Transformed::no(expr));
                 }
                 let mut case = case.clone();
                 for (when, _) in &mut case.when_then_expr {
-                    // The constant simplifier may call functions. Only give it
-                    // closed guards with a built-in totality proof.
-                    if !when.any_column_refs()
-                        && frontier::total(when, schema, false)?
-                        && let Expr::Literal(value, _) =
-                            simplifier.simplify((**when).clone())?
-                    {
-                        match value {
-                            ScalarValue::Boolean(Some(true)) => {
-                                **when = lit(true);
-                                break;
-                            }
-                            ScalarValue::Boolean(_) | ScalarValue::Null => {
-                                **when = lit(false)
-                            }
-                            _ => {}
+                    if let Some(truth) = constant_guard(when, schema, &config)? {
+                        **when = lit(truth);
+                        if truth {
+                            break;
                         }
                     }
                 }
                 let rewritten = prune_constant_case_branches(case, schema)?;
                 if rewritten.transformed {
-                    changed = true;
                     Ok(rewritten)
                 } else {
                     Ok(Transformed::no(expr))
                 }
             })?;
+            changed |= rewritten.transformed;
             *expr = name.restore(rewritten.data);
         }
-        Ok(Transformed::new(
+        Ok(Transformed::new_transformed(
             LogicalPlan::Projection(projection),
             changed,
-            TreeNodeRecursion::Continue,
         ))
     })
     .data()

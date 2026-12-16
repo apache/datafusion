@@ -95,7 +95,7 @@ impl AnalyzerRule for TopDownDecorrelation {
         let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
         let pruned = table_functions::lower_lateral_expansions(pruned)?;
         let pruned = consumer::prepare_subquery_inputs(pruned)?;
-        let pruned = consumer::prune_unreachable_case_branches(pruned, config)?;
+        let pruned = consumer::prune_unreachable_expressions(pruned, config)?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
         let result = frontier::rewrite(pruned, &analysis, config)?;

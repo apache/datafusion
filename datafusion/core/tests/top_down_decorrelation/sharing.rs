@@ -197,6 +197,103 @@ fn tickets(ctx: &SessionContext, name: &'static str) -> Arc<TicketCount> {
     calls
 }
 
+#[tokio::test]
+async fn predicate_input_without_rows_needs_no_comparison() -> DFResult<()> {
+    let ctx = enabled(1)?;
+    let calls = tickets(&ctx, "tick");
+    for (condition, comparison, expected) in [
+        ("FALSE", "> ALL", true),
+        ("1 = 2", "> ANY", false),
+        ("FALSE", "IN", false),
+        ("FALSE", "NOT IN", true),
+    ] {
+        let right = format!(
+            "(SELECT (SELECT count(*) FROM (VALUES (1), (2)) i(k) WHERE i.k = o.k)
+              WHERE {condition})"
+        );
+        let input = "(VALUES (0), (NULL)) o(k)";
+        let sql = format!("SELECT 10 / o.k {comparison} {right} AS v FROM {input}");
+        let query = ctx.sql(&sql).await?;
+        let plan = query
+            .clone()
+            .into_optimized_plan()?
+            .display_indent()
+            .to_string();
+        assert!(!plan.contains("__datafusion_dependent_scalar"), "{plan}");
+        assert_eq!(
+            rows(&query.collect().await?)?,
+            vec![vec![ScalarValue::Boolean(Some(expected))]; 2],
+            "{sql}"
+        );
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE tick() {comparison} {right}) FROM {input}"
+        );
+        assert_eq!(
+            rows(&ctx.sql(&sql).await?.collect().await?)?,
+            vec![vec![ScalarValue::Int64(Some(if expected { 2 } else { 0 }))]],
+            "{sql}"
+        );
+        assert_eq!(calls.0.swap(0, Ordering::Relaxed), 0, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicate_input_runs_per_request_for_duplicate_keys() -> DFResult<()> {
+    let ctx = enabled(1)?;
+    let calls = tickets(&ctx, "tick");
+    for predicate in [
+        "tick() > ANY (SELECT i.k FROM (VALUES (1)) i(k) WHERE i.k = o.x)",
+        "o.x IN (SELECT tick() FROM (VALUES (1)) i(k) WHERE i.k = o.x)",
+        "EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k = o.x AND tick() = 1)",
+    ] {
+        let input = "(VALUES (1), (1)) o(x)";
+        for (sql, expected, count) in [
+            (
+                format!("SELECT {predicate} AS p FROM {input} ORDER BY p"),
+                vec![
+                    ScalarValue::Boolean(Some(false)),
+                    ScalarValue::Boolean(Some(true)),
+                ],
+                2,
+            ),
+            (
+                format!("SELECT x FROM {input} WHERE {predicate}"),
+                vec![ScalarValue::Int64(Some(1))],
+                2,
+            ),
+            (
+                format!("SELECT count(*) FILTER (WHERE {predicate}) FROM {input}"),
+                vec![ScalarValue::Int64(Some(1))],
+                2,
+            ),
+            (
+                format!(
+                    "SELECT count(*) FILTER (WHERE CASE WHEN x = 0 THEN {predicate} END) FROM {input}"
+                ),
+                vec![ScalarValue::Int64(Some(0))],
+                0,
+            ),
+        ] {
+            let output = rows(&ctx.sql(&sql).await?.collect().await?)?;
+            assert_eq!(
+                output.into_iter().flatten().collect::<Vec<_>>(),
+                expected,
+                "{sql}"
+            );
+            assert_eq!(calls.0.swap(0, Ordering::Relaxed), count, "{sql}");
+        }
+    }
+    let sql = "SELECT EXISTS (SELECT tick() FROM (VALUES (1)) i(k) WHERE i.k = o.x)
+               FROM (VALUES (1), (1)) o(x)";
+    assert_eq!(
+        rows(&ctx.sql(sql).await?.collect().await?)?,
+        vec![vec![ScalarValue::Boolean(Some(true))]; 2]
+    );
+    assert_eq!(calls.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn descendant_readers_rematch_the_lexical_occurrence_and_reset() -> DFResult<()> {
     use datafusion::physical_plan::{

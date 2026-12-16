@@ -11,7 +11,9 @@ use datafusion_common::{
     ExprSchema, JoinSide, JoinType, NullEquality, ScalarValue, internal_datafusion_err,
 };
 use datafusion_expr::expr::BinaryExpr;
-use datafusion_expr::utils::{conjunction, passthrough_field_index, split_conjunction};
+use datafusion_expr::utils::{
+    can_hash, conjunction, passthrough_field_index, split_conjunction,
+};
 use datafusion_expr::{
     AsOfJoin, Distinct, ExprSchemable, Filter, Join, JoinConstraint,
     MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, lit,
@@ -132,6 +134,18 @@ pub(super) fn rewrite(
         {
             join_applies.insert(id);
         }
+        if let Some(item) = &dep.usage.outer_projection
+            && item.whole_item
+        {
+            if let Some(output) = output_projection(&plan, index, dep) {
+                let expr = unalias(&output.expr[dep.usage.root]);
+                domain_scans |=
+                    has_domain && needs_shared_mark_input(expr, &item.input_schema)?;
+            } else if reads_provider(&dep.right)? {
+                admissible.push(false);
+                continue;
+            }
+        }
         admissible.push(match &dep.consumer {
             Consumer::Exists { negated } => {
                 !negated
@@ -151,9 +165,6 @@ pub(super) fn rewrite(
                         || has_domain
                             && (!dep.usage.context.guarded()
                                 || ordered && projection.is_some()))
-                    && (!projection.is_some_and(|item| item.whole_item)
-                        || output_projection(&plan, index, dep).is_some()
-                        || !reads_provider(&dep.right)?)
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
@@ -1133,6 +1144,38 @@ fn retained_projection(
         ))
     })?;
     Ok(has_consumer && !unsupported)
+}
+
+// A hashable IN can use one null-aware join. An ordinary quantified
+// comparison needs a second search when the result can be UNKNOWN.
+pub(super) fn needs_shared_mark_input(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    let (probe, right) = match expr {
+        Expr::SetComparison(c) => (&c.expr, &c.subquery.subquery),
+        Expr::InSubquery(i) => (&i.expr, &i.subquery.subquery),
+        _ => return Ok(false),
+    };
+    let [field] = right.schema().fields().as_ref() else {
+        return Ok(false);
+    };
+    Ok((field.is_nullable() || probe.nullable(schema)?)
+        && (matches!(expr, Expr::SetComparison(_))
+            || !can_hash(field.data_type())
+            || !can_hash(&probe.get_type(schema)?))
+        && reads_provider(right)?)
+}
+
+pub(super) fn can_repeat_scalar(query: &Subquery) -> Result<bool> {
+    let context = RewriteContext {
+        scans: ScanMode::Snapshot,
+        ..Default::default()
+    };
+    Ok(query.outer_ref_columns.is_empty()
+        && can_use_frontier(
+            &query.subquery,
+            DependencyMode::None,
+            false,
+            context.speculative(),
+        )?)
 }
 
 pub(super) fn can_join_local_predicate(expr: &Expr, schema: &DFSchema) -> Result<bool> {

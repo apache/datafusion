@@ -25,7 +25,8 @@ use datafusion_expr::logical_plan::{
 };
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Operator, Subquery,
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
+    Operator, Subquery,
 };
 use datafusion_physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, create_physical_expr,
@@ -475,6 +476,31 @@ impl ExecutionPlan for PrefixSubqueryExec {
     }
 }
 
+fn captured_probe(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarSubquery(scalar)
+        if matches!(scalar.subquery.as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<ScalarCapture>()))
+}
+
+fn prefix_comparisons(
+    probe: &Expr,
+    op: Operator,
+    input: &Arc<LogicalPlan>,
+) -> Result<Arc<LogicalPlan>> {
+    let right = Expr::Column(input.schema().columns()[0].clone());
+    let value = Expr::BinaryExpr(BinaryExpr::new(
+        Box::new(probe.clone()),
+        op,
+        Box::new(right),
+    ))
+    .alias("__prefix_value");
+    Ok(Arc::new(
+        LogicalPlanBuilder::from(Arc::clone(input))
+            .project(vec![value])?
+            .build()?,
+    ))
+}
+
 pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
         plan.map_expressions(|expr| {
@@ -496,27 +522,42 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
                     }
                     Expr::SetComparison(comparison)
                         if comparison.subquery.outer_ref_columns.is_empty()
-                            && matches!(comparison.expr.as_ref(), Expr::Literal(..))
+                            && (matches!(
+                                comparison.expr.as_ref(),
+                                Expr::Literal(..)
+                            ) || captured_probe(&comparison.expr))
                             && has_declared_unbounded_stream(
                                 &comparison.subquery.subquery,
                             )? =>
                     {
-                        let input = Arc::clone(&comparison.subquery.subquery);
-                        let right = Expr::Column(input.schema().columns()[0].clone());
-                        let value = Expr::BinaryExpr(BinaryExpr::new(
-                            comparison.expr.clone(),
-                            comparison.op,
-                            Box::new(right),
-                        ))
-                        .alias("__prefix_value");
-                        let input = LogicalPlanBuilder::from(input)
-                            .project(vec![value])?
-                            .build()?;
                         (
-                            Arc::new(input),
+                            prefix_comparisons(
+                                &comparison.expr,
+                                comparison.op,
+                                &comparison.subquery.subquery,
+                            )?,
                             PrefixTest::Comparison {
                                 decisive: comparison.quantifier == SetQuantifier::Any,
                                 negated: false,
+                            },
+                        )
+                    }
+                    Expr::InSubquery(membership)
+                        if membership.subquery.outer_ref_columns.is_empty()
+                            && captured_probe(&membership.expr)
+                            && has_declared_unbounded_stream(
+                                &membership.subquery.subquery,
+                            )? =>
+                    {
+                        (
+                            prefix_comparisons(
+                                &membership.expr,
+                                Operator::Eq,
+                                &membership.subquery.subquery,
+                            )?,
+                            PrefixTest::Comparison {
+                                decisive: true,
+                                negated: membership.negated,
                             },
                         )
                     }
@@ -527,7 +568,7 @@ pub(crate) fn lower_live_prefixes(plan: LogicalPlan) -> Result<LogicalPlan> {
                     Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(
                         name,
                         DataType::Boolean,
-                        matches!(test, PrefixTest::Comparison { .. }),
+                        expr.nullable(&DFSchema::empty())?,
                     )]))?);
                 let node = Arc::new(PrefixSubquery {
                     input,

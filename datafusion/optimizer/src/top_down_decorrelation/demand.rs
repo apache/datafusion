@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNodeRewriter};
-use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
+use datafusion_common::{DFSchema, NullEquality, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::NamePreserver;
@@ -12,6 +12,7 @@ use datafusion_expr::utils::{at_most_one, split_conjunction};
 use datafusion_expr::{ExprSchemable, LogicalPlanBuilder, MaterializedCteBuilder, lit};
 
 use super::*;
+use crate::decorrelate::partitionable_equality;
 use crate::utils::is_repeatable;
 
 pub(super) fn lower_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -26,7 +27,7 @@ struct LowerDependents {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ScalarPlacement {
+struct ExpressionPlacement {
     whole_item: bool,
     may_be_skipped: bool,
 }
@@ -80,7 +81,7 @@ impl TreeNodeRewriter for LowerDependents {
         let context = ExprContext::root(&node);
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
-            let placement = ScalarPlacement {
+            let placement = ExpressionPlacement {
                 whole_item: projection_item,
                 may_be_skipped: projection_item && !columns.contains(slot),
             };
@@ -103,29 +104,48 @@ fn has_declared_unbounded_stream(plan: &LogicalPlan) -> Result<bool> {
     })
 }
 
-// Pulling a correlated predicate into a join can change which rows enter a
-// slice, window or grouping set, or separate a call from its binding.
-fn requires_bound_predicate(plan: &LogicalPlan) -> Result<bool> {
-    if frontier::ordered::has_ordered(plan)? {
+fn requires_bound_predicate(
+    plan: &LogicalPlan,
+    placement: ExpressionPlacement,
+) -> Result<bool> {
+    if frontier::ordered::has_ordered(plan)?
+        || placement.may_be_skipped && frontier::reads_provider(plan)?
+    {
         return Ok(true);
     }
     plan.exists(|node| {
-        if let LogicalPlan::Aggregate(aggregate) = node
-            && aggregate
+        // A volatile calculation below the correlation belongs to the
+        // independent input. Above it, each request can see a different value.
+        if node.expressions().iter().any(Expr::is_volatile)
+            && node.exists(|input| Ok(input.contains_outer_reference()))?
+        {
+            return Ok(true);
+        }
+        let LogicalPlan::Aggregate(aggregate) = node else {
+            return Ok(false);
+        };
+        // An ungrouped aggregate returns a row even for a missing binding.
+        // The ordinary pull-up through GROUP BY needs a partitioning equality.
+        if aggregate.group_expr.is_empty()
+            || aggregate
                 .group_expr
                 .iter()
                 .any(|expr| matches!(expr, Expr::GroupingSet(_)))
         {
             return Ok(true);
         }
-        if let LogicalPlan::Filter(filter) = node {
-            for expr in split_conjunction(&filter.predicate) {
-                if expr.contains_outer() && expr.exists(|e| Ok(is_dependent_call(e)))? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        aggregate.input.exists(|input| {
+            let LogicalPlan::Filter(filter) = input else {
+                return Ok(false);
+            };
+            Ok(split_conjunction(&filter.predicate)
+                .into_iter()
+                .any(|expr| {
+                    expr.contains_outer()
+                        && partitionable_equality(expr, filter.input.schema())
+                            != Some(NullEquality::NullEqualsNothing)
+                }))
+        })
     })
 }
 
@@ -134,13 +154,13 @@ fn lower(
     expr: Expr,
     input: &LogicalPlan,
     context: ExprContext,
-    placement: ScalarPlacement,
+    placement: ExpressionPlacement,
     enclosing: &[Expr],
 ) -> Result<Transformed<Expr>> {
     // A mark can take a scalar probe. Bind it where its input and guard
     // are still available, before the mark becomes a join condition.
     let child_contexts = context.child_contexts(&expr);
-    let child_placement = ScalarPlacement {
+    let child_placement = ExpressionPlacement {
         whole_item: placement.whole_item && matches!(expr, Expr::Alias(_)),
         ..placement
     };
@@ -152,7 +172,8 @@ fn lower(
     })?;
     let expr = &lowered.data;
     if let Expr::Exists(exists) = expr
-        && let Some(result) = lower_exists(expr, exists, input, context, enclosing)?
+        && let Some(result) =
+            lower_exists(expr, exists, input, context, placement, enclosing)?
     {
         return Ok(Transformed::yes(result));
     }
@@ -168,15 +189,24 @@ fn lower(
     }) = expr
         && subquery.subquery.schema().fields().len() == 1
         && !probe.contains_outer()
-        && (probe.exists(|e| Ok(is_dependent_call(e)))?
+    {
+        let needs_binding = probe.exists(|e| Ok(is_dependent_call(e)))?
             || !subquery.outer_ref_columns.is_empty()
                 && (forwards_capture(subquery, input, enclosing)
-                    || requires_bound_predicate(&subquery.subquery)?
+                    || probe.is_volatile()
+                    || requires_bound_predicate(&subquery.subquery, placement)?
+                    || has_declared_unbounded_stream(&subquery.subquery)?
+                    || frontier::needs_shared_mark_input(expr, input.schema())?
                     || context == ExprContext::Guarded
-                        && !frontier::can_join_local_predicate(expr, input.schema())?))
-        && let Some(result) = dependent(expr, subquery, input, enclosing)?
-    {
-        return Ok(Transformed::yes(result));
+                        && !frontier::can_join_local_predicate(expr, input.schema())?);
+        if needs_binding {
+            let Some(result) = dependent(expr, subquery, input, enclosing)? else {
+                return datafusion_common::not_impl_err!(
+                    "No demand-preserving plan for this subquery comparison"
+                );
+            };
+            return Ok(Transformed::yes(result));
+        }
     }
     let above_aggregate = matches!(input, LogicalPlan::Aggregate(_));
     if let Expr::ScalarSubquery(subquery) = expr
@@ -218,6 +248,7 @@ fn lower_exists(
     exists: &Exists,
     input: &LogicalPlan,
     context: ExprContext,
+    placement: ExpressionPlacement,
     enclosing: &[Expr],
 ) -> Result<Option<Expr>> {
     let query = &exists.subquery;
@@ -229,7 +260,7 @@ fn lower_exists(
                 && frontier::ordered::has_ordered(&query.subquery)?;
     let needs_binding = !query.outer_ref_columns.is_empty()
         && (forwards_capture(query, input, enclosing)
-            || requires_bound_predicate(&query.subquery)?
+            || requires_bound_predicate(&query.subquery, placement)?
             || at_most_one(input) && has_declared_unbounded_stream(&query.subquery)?);
     if !conditional && !needs_binding {
         return Ok(None);
@@ -247,12 +278,18 @@ fn lower_exists(
         )
     } else if let Some(scalar) = dependent(expr, query, input, enclosing)? {
         scalar
-    } else if conditional {
-        return datafusion_common::not_impl_err!(
-            "No demand-preserving plan for conditional EXISTS"
-        );
-    } else {
+    } else if !conditional
+        && !placement.may_be_skipped
+        && let LogicalPlan::Limit(limit) = query.subquery.as_ref()
+        && frontier::ordered::slice_bounds(limit)?.is_none()
+    {
+        // The legacy rule keeps the correlated filter below a dynamic
+        // slice, so EXPLAIN can still show the original plan.
         return Ok(None);
+    } else {
+        return datafusion_common::not_impl_err!(
+            "No demand-preserving plan for this EXISTS subquery"
+        );
     };
     // The scalar yields one non-null row on the first match, or a typed NULL
     // on an empty input. Test presence at the original point of use.
@@ -266,7 +303,7 @@ fn lower_exists(
 fn bound_mark(
     mut expr: Expr,
     body: LogicalPlan,
-    schema: &DFSchema,
+    input: &LogicalPlan,
     slot: usize,
 ) -> Result<(LogicalPlan, Expr)> {
     let (Expr::InSubquery(InSubquery {
@@ -284,9 +321,24 @@ fn bound_mark(
     };
     // Compare one captured probe with the selected rows. The ordinary
     // three-valued rewrite can inspect those rows more than once.
-    let (_, field) = probe.to_field(schema)?;
+    let (_, field) = probe.to_field(input.schema())?;
     let field = Arc::unwrap_or_clone(field).with_name("__datafusion_mark_probe");
     let left = ScalarCapture::plan(slot, Arc::new(field))?;
+    subquery.outer_ref_columns.clear();
+    if at_most_one(input) && has_declared_unbounded_stream(&body)? {
+        // The live prefix can decide the answer without waiting for EOF.
+        let capture = Expr::ScalarSubquery(Subquery {
+            subquery: Arc::new(left),
+            outer_ref_columns: vec![],
+            spans: Spans::new(),
+        });
+        let argument = std::mem::replace(probe.as_mut(), capture);
+        subquery.subquery = Arc::new(body);
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![expr])?
+            .build()?;
+        return Ok((plan, argument));
+    }
     let argument =
         std::mem::replace(probe.as_mut(), frontier::column_at(left.schema(), 0));
     let right = MaterializedCteBuilder::new("__datafusion_mark_input", body);
@@ -297,7 +349,6 @@ fn bound_mark(
             .project(vec![value])?
             .build()?,
     );
-    subquery.outer_ref_columns.clear();
     let result = LogicalPlanBuilder::from(left)
         .project(vec![expr])?
         .build()?;
@@ -378,8 +429,9 @@ fn dependent(
                 snapshot_scan |= snapshot;
                 repeatable &= snapshot && scan.filters.is_empty();
             }
+            LogicalPlan::Unnest(_) if predicate => repeatable = false,
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
-                if !cte.body().all_out_ref_exprs().is_empty()
+                if (predicate || !cte.body().all_out_ref_exprs().is_empty())
                     && !frontier::sharing::observable_cte(cte)? =>
             {
                 repeatable = false
@@ -399,7 +451,10 @@ fn dependent(
             if expr.apply(|child| {
                 if matches!(node, LogicalPlan::Projection(_) | LogicalPlan::Filter(_))
                     && (is_dependent_call(child)
-                        || frontier::can_join_local_predicate(child, input)?)
+                        || frontier::can_join_local_predicate(child, input)?
+                        || predicate
+                            && matches!(child, Expr::ScalarSubquery(scalar)
+                            if frontier::can_repeat_scalar(scalar)?))
                 {
                     repeatable = false;
                     return Ok(TreeNodeRecursion::Jump);
@@ -437,8 +492,8 @@ fn dependent(
         Expr::ScalarSubquery(_) => (body, None),
         Expr::Exists(_) => (presence_input(body)?, None),
         _ => {
-            let (body, argument) =
-                bound_mark(expr.clone(), body, input.schema(), slots.len())?;
+            let (body, argument) = bound_mark(expr.clone(), body, input, slots.len())?;
+            repeatable &= is_repeatable(&argument);
             (body, Some(argument))
         }
     };
@@ -598,7 +653,7 @@ impl<'a> InputDemands<'a> {
             expression,
             &self.input,
             ExprContext::Direct,
-            ScalarPlacement::default(),
+            ExpressionPlacement::default(),
             self.enclosing,
         )?
         .data;

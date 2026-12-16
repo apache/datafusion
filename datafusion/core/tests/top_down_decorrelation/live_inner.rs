@@ -326,9 +326,145 @@ async fn conditional_exists_preserves_derived_inputs() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn predicate_input_is_shared_by_decisive_and_unknown_checks() -> DFResult<()> {
+    for (comparison, hit) in [("> ALL", false), (">= ANY", true)] {
+        let (ctx, source) = stream_fixture(true, false, 3)?;
+        let (feed, receive) = mpsc::unbounded_channel();
+        for value in [Some(1), None, Some(2)] {
+            feed.send(Ok(value)).unwrap();
+        }
+        drop(feed);
+        *source.feed.lock().unwrap() = Some(receive);
+        let sql = format!(
+            "SELECT o.x {comparison} (SELECT i.k FROM live i
+                                     WHERE i.k IS NOT DISTINCT FROM o.x)
+             FROM (VALUES (1), (2), (NULL), (4), (2)) o(x) ORDER BY x NULLS LAST"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let description = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(!description.contains("ScalarDemandExec"), "{description}");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        let actual: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_boolean().iter())
+            .collect();
+        assert_eq!(
+            actual,
+            [Some(hit), Some(hit), Some(hit), Some(!hit), None],
+            "{sql}"
+        );
+        assert_eq!(source.counts.starts.load(Ordering::SeqCst), 1, "{sql}");
+        assert_eq!(source.counts.reads.load(Ordering::SeqCst), 3, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicate_input_error_only_reaches_a_selected_output() -> DFResult<()> {
+    for predicate in [
+        "EXISTS (SELECT i.k FROM live i WHERE i.k = o.x)",
+        "o.x IN (SELECT i.k FROM live i WHERE i.k = o.x)",
+        "o.x > ANY (SELECT i.k FROM live i WHERE i.k = o.x)",
+        "o.x > ALL (SELECT i.k FROM live i WHERE i.k = o.x AND i.k = (SELECT 1))",
+        "o.x > ALL (WITH q AS MATERIALIZED (SELECT k FROM live)
+                    SELECT k FROM q WHERE k = o.x)",
+    ] {
+        let (ctx, source) = stream_fixture(true, false, 1)?;
+        ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+            .await?;
+        let (feed, receive) = mpsc::unbounded_channel();
+        feed.send(Err(DataFusionError::Execution("first batch failed".into())))
+            .unwrap();
+        drop(feed);
+        *source.feed.lock().unwrap() = Some(receive);
+        let subquery = format!(
+            "SELECT o.x, {predicate} AS answer
+             FROM (VALUES (1), (NULL), (1)) o(x)"
+        );
+        let dropped = format!("SELECT x FROM ({subquery}) q");
+        let batches = ctx.sql(&dropped).await?.collect().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert_eq!(source.counts.starts.load(Ordering::SeqCst), 0, "{dropped}");
+        let err = ctx.sql(&subquery).await?.collect().await.unwrap_err();
+        assert!(err.to_string().contains("first batch failed"), "{err}");
+        assert_eq!(source.counts.starts.load(Ordering::SeqCst), 1, "{subquery}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicate_input_counts_global_and_missing_groups() -> DFResult<()> {
+    for (op, grouping, miss) in [
+        ("=", "", true),
+        ("IS NOT DISTINCT FROM", "GROUP BY i.k", false),
+    ] {
+        let (ctx, source) = stream_fixture(true, false, 1)?;
+        let (feed, receive) = mpsc::unbounded_channel();
+        for value in [1, 2, 3] {
+            feed.send(Ok(Some(value))).unwrap();
+        }
+        drop(feed);
+        *source.feed.lock().unwrap() = Some(receive);
+        let sql = format!(
+            "SELECT o.key >= ANY (SELECT count(*) FROM (VALUES (1), (1), (NULL)) i(k)
+                                  WHERE i.k {op} o.key {grouping}) AS p
+             FROM (SELECT k, CASE WHEN k = 2 THEN NULL ELSE k % 3 END AS key
+                   FROM live) o ORDER BY k"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_boolean().iter())
+            .collect();
+        assert_eq!(values, [Some(false), None, Some(miss)], "{sql}");
+        assert_eq!(source.counts.starts.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicate_input_live_match_can_decide_one_request() -> DFResult<()> {
+    for (comparison, limit, expected) in [
+        ("o.x IN", "", Some(true)),
+        ("o.x NOT IN", "", Some(false)),
+        ("2 > ANY", "", Some(true)),
+        ("1 > ALL", "", Some(false)),
+        ("o.x IN", "LIMIT 1", None),
+        ("o.x NOT IN", "LIMIT 0", Some(true)),
+    ] {
+        let (ctx, source) = stream_fixture(true, true, 1)?;
+        let (feed, receive) = mpsc::unbounded_channel();
+        *source.feed.lock().unwrap() = Some(receive);
+        feed.send(Ok(None)).unwrap();
+        feed.send(Ok(Some(1))).unwrap();
+        let sql = format!(
+            "SELECT {comparison} (SELECT k FROM live WHERE k = o.x OR k IS NULL {limit})
+             FROM (VALUES (1)) o(x)"
+        );
+        let batches = tokio::time::timeout(DEADLINE, ctx.sql(&sql).await?.collect())
+            .await
+            .expect(&sql)?;
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0)?,
+            ScalarValue::Boolean(expected),
+            "{sql}"
+        );
+        if limit == "LIMIT 0" {
+            assert_eq!(source.counts.starts.load(Ordering::SeqCst), 0, "{sql}");
+        } else {
+            assert_eq!(source.counts.starts.load(Ordering::SeqCst), 1, "{sql}");
+            assert_cancelled(&source.counts).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_membership_shares_only_the_requested_source() -> DFResult<()> {
     for expr in [
         "o.x IN (SELECT i.k FROM live i WHERE i.k <= o.x)",
+        "o.x >= ANY (SELECT v FROM (SELECT unnest([k]) AS v FROM live) i
+                     WHERE v = o.x)",
         "o.x IN (SELECT i.k FROM (VALUES (1), (2), (4)) i(k)
                  WHERE CASE WHEN i.k > o.x THEN false ELSE EXISTS (
                      SELECT 1 FROM live j WHERE j.k = i.k
