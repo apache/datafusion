@@ -464,10 +464,8 @@ SELECT * FROM (
 statement ok
 DROP TABLE g;
 
-# Spill: the body does not fit in the memory limit, so it is written to disk
-# and replayed from there by every reference. Part of the in-memory prefix is
-# also moved to disk, so that the two references have memory to decode the
-# spill files (spill_count=2).
+# The body exceeds the memory limit. The sum reads the spilled values.
+# The count needs only the number of rows in the buffered partition.
 statement ok
 SET datafusion.execution.target_partitions = 1
 
@@ -480,12 +478,14 @@ SELECT (SELECT count(*) FROM g), (SELECT sum(x) FROM g)
 ----
 200000 20000100000
 
+# Both scans select no columns. The body spills once. Neither scan needs
+# a decode buffer, so the first batches can stay in memory.
 query TT
 EXPLAIN ANALYZE WITH g AS MATERIALIZED (SELECT value AS x FROM generate_series(1, 200000))
 SELECT count(*) FROM (SELECT x FROM g UNION ALL SELECT x FROM g)
 ----
 Plan with Metrics
-01)MaterializedCteExec: name=g, metrics=[spill_count=2, <slt:ignore>buffered_rows=200.0 K]
+01)MaterializedCteExec: name=g, metrics=[spill_count=1, <slt:ignore>buffered_rows=200.0 K]
 02)--ProjectionExec: expr=[value@0 as x], metrics=[output_rows=200.0 K, <slt:ignore>]
 03)----LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=200000, batch_size=8192], metrics=[output_rows=200.0 K, <slt:ignore>]
 04)--ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[<slt:ignore>]
@@ -509,9 +509,9 @@ WITH c AS MATERIALIZED (
   SELECT repeat('x', CASE WHEN value <= 8192 THEN 2000 ELSE 375 END) AS s
   FROM generate_series(1, 50000)
 )
-SELECT count(*) FROM (SELECT s FROM c UNION ALL SELECT s FROM c)
+SELECT sum(length(s)) FROM (SELECT s FROM c UNION ALL SELECT s FROM c)
 ----
-100000
+64124000
 
 statement ok
 RESET datafusion.runtime.memory_limit

@@ -16,16 +16,15 @@
 //! hash join), which a bounded fan-out channel can.
 //!
 //! Buffered batches are accounted in the memory pool. When a reservation
-//! fails, the rest of that partition is written to a spill file, and the scans
-//! read the in-memory prefix and then the spill files, so row order within a
-//! partition is kept.
+//! fails, the rest of that partition is written to a spill file. A scan with
+//! no output columns uses the row count of each buffered partition. Other
+//! scans read the in-memory prefix and then the spill files in order.
 //!
-//! A scan reads a spill file one batch at a time, without read-ahead. After
-//! the body is buffered, memory for one decoded batch per concurrent reader is
-//! reserved. If the pool cannot grant it, in-memory batches are moved to spill
-//! files until it can. An in-memory batch that is larger than the batches on
-//! disk is written in pieces, so that the move does not raise the memory that
-//! each reader needs.
+//! Scans read spill files one batch at a time, without read-ahead. The buffer
+//! reserves memory for one decoded batch per concurrent reader of spilled
+//! values. If the reservation fails, the buffer moves in-memory batches to
+//! spill files until it fits. It writes a batch larger than those already on
+//! disk in pieces to avoid increasing the reservation.
 //!
 //! A scan is a leaf, and the body is not its child, so a scan cannot compute
 //! the statistics of the body. The planner copies them to the scan with
@@ -39,11 +38,13 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::task::{Context, Poll};
 
 use arrow::datatypes::{Schema, SchemaRef};
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
-use datafusion_common::{Result, Statistics, exec_err, internal_err};
+use datafusion_common::{
+    Result, Statistics, exec_datafusion_err, exec_err, internal_err,
+};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
@@ -75,6 +76,7 @@ use crate::{
 /// The buffered output of one body partition: an in-memory prefix followed by
 /// spill files with the remaining batches, in order.
 struct BufferedPartition {
+    num_rows: usize,
     batches: Vec<RecordBatch>,
     spill_files: Vec<Arc<dyn SpillFile>>,
     /// The memory size of the largest batch in `spill_files` when decoded.
@@ -100,7 +102,7 @@ impl BufferedPartition {
     /// file, to gain at least `bytes`.
     ///
     /// A spilled batch that is larger than every batch already on disk makes
-    /// each scan reserve more memory to decode it. `added_replay_memory`
+    /// each value scan reserve more memory to decode it. `added_replay_memory`
     /// returns that increase for a new `max_spilled_batch_size`. To keep it
     /// small, a batch larger than `piece_size` is written in pieces.
     ///
@@ -271,8 +273,8 @@ pub struct MaterializedCteBuffer {
     /// `MaterializedCteExec` executes, for example from a scalar subquery.
     body: Mutex<Option<Arc<dyn ExecutionPlan>>>,
     output: Mutex<Arc<OnceAsync<MaterializedOutput>>>,
-    /// The partition count of every scan bound to this buffer.
-    scan_partitions: Mutex<Vec<usize>>,
+    /// The partition count of each bound scan that can read spill files.
+    value_scan_partitions: Mutex<Vec<usize>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -291,7 +293,7 @@ impl MaterializedCteBuffer {
             name: name.into(),
             body: Mutex::new(None),
             output: Mutex::new(Arc::default()),
-            scan_partitions: Mutex::new(vec![]),
+            value_scan_partitions: Mutex::new(vec![]),
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -334,7 +336,7 @@ impl MaterializedCteBuffer {
         };
         let once = Arc::clone(&self.output.lock());
         let name = self.name.clone();
-        let scan_partitions = self.scan_partitions.lock().clone();
+        let scan_partitions = self.value_scan_partitions.lock().clone();
         let metrics = self.metrics.clone();
         once.try_once(move || {
             Ok(buffer_body(name, body, scan_partitions, context, metrics))
@@ -434,17 +436,25 @@ async fn buffer_body(
     })
 }
 
+fn add_row_counts(total: usize, rows: usize) -> Result<usize> {
+    total.checked_add(rows).ok_or_else(|| {
+        exec_datafusion_err!("Materialized CTE row count exceeds usize::MAX")
+    })
+}
+
 async fn buffer_partition(
     mut stream: SendableRecordBatchStream,
     reservation: MemoryReservation,
     spill_manager: &SpillManager,
     buffered_rows: &crate::metrics::Count,
 ) -> Result<BufferedPartition> {
+    let mut num_rows = 0;
     let mut batches = vec![];
     let mut spill = None;
     let mut max_spilled_batch_size = 0;
     let mut memory = RecordBatchMemoryTracker::new();
     while let Some(batch) = stream.next().await.transpose()? {
+        num_rows = add_row_counts(num_rows, batch.num_rows())?;
         buffered_rows.add(batch.num_rows());
         // Once a partition spills, every later batch goes to the same file,
         // so replay keeps the order of the partition.
@@ -469,6 +479,7 @@ async fn buffer_partition(
         None => None,
     };
     Ok(BufferedPartition {
+        num_rows,
         batches,
         spill_files: spill_file.into_iter().collect(),
         max_spilled_batch_size,
@@ -477,20 +488,49 @@ async fn buffer_partition(
     })
 }
 
+enum ReplayProjection {
+    Values(Option<Vec<usize>>),
+    RowsOnly {
+        schema: SchemaRef,
+        batch_size: usize,
+    },
+}
+
 /// Stream the buffered partitions `partition, partition + n, ...` of `output`,
 /// where `n` is the number of output partitions of the scan.
 fn replay(
     output: Arc<MaterializedOutput>,
     partition: usize,
     output_partitions: usize,
+    projection: ReplayProjection,
 ) -> Result<ReplayStream> {
-    let mut streams = vec![];
-    for buffered in output
+    let partitions = output
         .partitions
         .iter()
         .skip(partition)
-        .step_by(output_partitions)
-    {
+        .step_by(output_partitions);
+    let projection = match projection {
+        ReplayProjection::Values(indices) => indices,
+        ReplayProjection::RowsOnly { schema, batch_size } => {
+            let rows = partitions.map(|p| p.num_rows).try_fold(0, add_row_counts)?;
+            let batches = (0..rows).step_by(batch_size).map(move |offset| {
+                let options = RecordBatchOptions::new()
+                    .with_row_count(Some((rows - offset).min(batch_size)));
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&schema),
+                    vec![],
+                    &options,
+                )?)
+            });
+            return Ok(ReplayStream {
+                stream: futures::stream::iter(batches).boxed(),
+                _output: output,
+            });
+        }
+    };
+
+    let mut streams = vec![];
+    for buffered in partitions {
         let schema = Arc::clone(output.spill_manager.schema());
         let batches = buffered.batches.clone();
         streams.push(Box::pin(RecordBatchStreamAdapter::new(
@@ -506,8 +546,15 @@ fn replay(
             )?);
         }
     }
+    let stream =
+        futures::stream::iter(streams)
+            .flatten()
+            .map(move |batch| match &projection {
+                Some(indices) => Ok(batch?.project(indices)?),
+                None => batch,
+            });
     Ok(ReplayStream {
-        stream: futures::stream::iter(streams).flatten().boxed(),
+        stream: stream.boxed(),
         _output: output,
     })
 }
@@ -897,12 +944,19 @@ impl MaterializedCteScanExec {
         Ok(())
     }
 
+    // The output schema is fixed even if the projection is set after binding.
+    fn reads_values(&self) -> bool {
+        !self.schema.fields().is_empty()
+    }
+
     /// Bind this scan to the buffer of its [`MaterializedCteExec`].
     pub fn bind(&self, buffer: Arc<MaterializedCteBuffer>) -> Self {
-        buffer
-            .scan_partitions
-            .lock()
-            .push(self.cache.partitioning.partition_count());
+        if self.reads_values() {
+            buffer
+                .value_scan_partitions
+                .lock()
+                .push(self.cache.partitioning.partition_count());
+        }
         Self {
             id: self.id,
             name: self.name.clone(),
@@ -1044,22 +1098,22 @@ impl ExecutionPlan for MaterializedCteScanExec {
         if let Some(body) = buffer.body_schema() {
             self.check_body_schema(&body)?;
         }
+        let projection = if self.reads_values() {
+            ReplayProjection::Values(self.projection.clone())
+        } else {
+            ReplayProjection::RowsOnly {
+                schema: Arc::clone(&self.schema),
+                batch_size: context.session_config().batch_size(),
+            }
+        };
         let mut output = buffer.materialize(context)?;
         let output_partitions = self.cache.partitioning.partition_count();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let projection = self.projection.clone();
         let stream = futures::stream::once(async move {
             let output = std::future::poll_fn(|cx| output.get_shared(cx)).await?;
-            replay(output, partition, output_partitions)
+            replay(output, partition, output_partitions, projection)
         })
         .try_flatten()
-        .map(move |batch| match (batch, &projection) {
-            // The buffered batches are shared, so only the scan drops the
-            // columns that it does not output. The row count is kept when
-            // no column is left.
-            (Ok(batch), Some(projection)) => Ok(batch.project(projection)?),
-            (batch, _) => batch,
-        })
         .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
         // The replay of in-memory batches never returns `Pending`, so it must
         // consume the Tokio budget explicitly.
@@ -1207,10 +1261,12 @@ mod tests {
     use crate::empty::EmptyExec;
     use crate::filter_pushdown::PushedDown;
     use crate::statistics::StatisticsContext;
-    use crate::test::TestMemoryExec;
+    use crate::test::{TestMemoryExec, make_partition};
     use arrow::array::{Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::assert_contains;
     use datafusion_common::stats::Precision;
+    use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::expressions::{col, lit};
 
@@ -1412,15 +1468,153 @@ mod tests {
         assert_eq!(column(1), [1, 2, 3]);
 
         let empty_schema = Arc::new(Schema::empty());
-        let none = MaterializedCteScanExec::new(0, "c", empty_schema, 1)
-            .with_body_projection(vec![])?;
+        let none = MaterializedCteScanExec::new(0, "c", empty_schema, 1).bind(buffer);
+        assert!(none.execute(0, Arc::clone(&context)).is_err());
+        let none = none.with_body_projection(vec![])?;
         none.check_body_schema(&schema)?;
         assert_eq!(none.projection(), Some([].as_slice()));
-        let none = none.bind(Arc::clone(&buffer));
         let batches = collect(none.execute(0, context)?).await?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_columns(), 0);
         assert_eq!(batches[0].num_rows(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_projection_shares_a_spill_with_a_value_scan() -> Result<()> {
+        // The slice retains 16 KiB in memory but needs only 4 KiB on replay.
+        let batch = make_partition(4096).slice(0, 1024);
+        let body =
+            TestMemoryExec::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let values = MaterializedCteScanExec::new(0, "c", batch.schema(), 1)
+            .bind(Arc::clone(&buffer));
+        let rows = MaterializedCteScanExec::new(0, "c", Arc::new(Schema::empty()), 1)
+            .bind(Arc::clone(&buffer))
+            .with_body_projection(vec![])?;
+        let exec = Arc::new(MaterializedCteExec::new(body, Arc::new(rows), buffer));
+        let context = |limit| -> Result<_> {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_limit(limit, 1.0)
+                .build_arc()?;
+            Ok(Arc::new(TaskContext::default().with_runtime(runtime)))
+        };
+
+        let ctx = context(6 * 1024)?;
+        let batches = collect(exec.execute(0, Arc::clone(&ctx))?).await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1024
+        );
+        assert_eq!(ctx.memory_pool().reserved(), 4 * 1024);
+        assert_eq!(
+            collect(values.execute(0, Arc::clone(&ctx))?).await?,
+            [batch]
+        );
+        assert_eq!(exec.metrics().unwrap().spilled_rows(), Some(1024));
+
+        let exec = exec.reset_state()?;
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+        let err = collect(exec.execute(0, context(3 * 1024)?)?)
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "MaterializedCte[c] replay");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_column_scan_replays_its_partitions_in_bounded_batches() -> Result<()> {
+        let partitions = [
+            vec![make_partition(5)],
+            vec![],
+            vec![make_partition(4)],
+            vec![make_partition(1), make_partition(1)],
+        ];
+        let body = TestMemoryExec::try_new_exec(
+            &partitions,
+            partitions[0][0].schema(),
+            Some(vec![]),
+        )?;
+        let schema = Arc::new(
+            Schema::empty()
+                .with_metadata(HashMap::from([("source".into(), "scan".into())])),
+        );
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 3)
+            .bind(Arc::clone(&buffer));
+        let exec = MaterializedCteExec::new(body, Arc::new(scan), buffer);
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(3)),
+        );
+        for (partition, rows) in [7, 0, 4].into_iter().enumerate() {
+            let batches = collect(exec.execute(partition, Arc::clone(&context))?).await?;
+            assert!(
+                batches
+                    .iter()
+                    .all(|b| b.schema() == schema && (1..=3).contains(&b.num_rows()))
+            );
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_column_row_count_overflow() -> Result<()> {
+        let schema = Arc::new(Schema::empty());
+        let huge = RecordBatch::try_new_with_options(
+            Arc::clone(&schema),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(usize::MAX)),
+        )?;
+        let one = huge.slice(0, 1);
+        for partitions in [
+            vec![vec![huge.clone(), one.clone()]],
+            vec![vec![huge], vec![one]],
+        ] {
+            let body =
+                TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+            let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+            let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1)
+                .bind(Arc::clone(&buffer));
+            let exec = MaterializedCteExec::new(body, Arc::new(scan), buffer);
+            let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+            let err = stream.next().await.unwrap().unwrap_err();
+            assert_contains!(err.to_string(), "row count exceeds usize::MAX");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_projection_waits_for_the_body_to_finish() -> Result<()> {
+        use crate::test::exec::MockExec;
+
+        let batch = make_partition(1);
+        let schema = batch.schema();
+        let body = Arc::new(MockExec::new(
+            vec![Ok(batch), exec_err!("late error")],
+            schema,
+        ));
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::new(Schema::empty()), 1)
+            .bind(Arc::clone(&buffer));
+        let exec = MaterializedCteExec::new(
+            body,
+            Arc::new(scan.with_body_projection(vec![])?),
+            buffer,
+        );
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        assert!(
+            exec.metrics()
+                .unwrap()
+                .sum_by_name("buffered_rows")
+                .is_none()
+        );
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_contains!(err.to_string(), "late error");
         Ok(())
     }
 
