@@ -1,11 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! # Incremental Changelog Aggregation POC
+//!
+//! Demonstrates incremental grouped aggregation (`COUNT`, `SUM`, `AVG`, and retractable `MAX`)
+//! over `+1` / `-1` changelog batches using DataFusion's `GroupValues` and `GroupSelection` APIs,
+//! and benchmarks incremental micro-batch updates against full SQL `GROUP BY` recomputation.
+//!
+//! ## Usage
+//! ```bash
+//! cargo run --release --example changelog_incremental_agg
+//! ```
+//!
+//! ## Sections Included
+//! - **SQL Reference Correctness** — verifies incremental state updates (`+1` inserts, `-1` retractions, and active vs. dirty snapshots) against DataFusion SQL `GROUP BY`.
+//! - **Micro-Batch Sweep** — compares incremental latency against full `GROUP BY` recomputation across varying group cardinalities, delta sizes, and retraction shares.
+//! - **Edge Cases & Retraction Underflow** — tests all-`NULL` groups, `BTreeMap` multiset `MAX` retraction, group deactivation/re-insertion, and underflow errors.
+//! - **Scale & Key Churn** — benchmarks 25 incremental steps over 1M rows (2,000 groups) and 50k-key insert/retract/replace churn.
+//! - **Partition Routing & Emission Gaps** — validates hash-routed vs. un-routed `+1`/`-1` pairs, hot-key skew across 4 partitions, `Poll::Pending` flush behavior, and asymmetric partition readiness.
+
+use datafusion::common::instant::Instant;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, AsArray, Float64Array, Int8Array, Int64Array, RecordBatch,
+    StringArray,
 };
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::{Result, exec_err};
@@ -17,6 +41,9 @@ use datafusion::physical_plan::aggregates::group_values::{
 };
 use datafusion::physical_plan::aggregates::order::GroupClustering;
 use futures::Stream;
+
+type AggSnapshot = BTreeMap<String, (i64, i64, Option<f64>)>;
+type AggSnapshotWithMax = BTreeMap<String, (i64, i64, Option<f64>, Option<i64>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GroupAggState {
@@ -73,8 +100,10 @@ struct IncrementalChangelogAgg {
 
 impl IncrementalChangelogAgg {
     fn try_new() -> Result<Self> {
-        let key_schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, true)]));
-        let group_values = new_group_values(Arc::clone(&key_schema), &GroupClustering::None)?;
+        let key_schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, true)]));
+        let group_values =
+            new_group_values(Arc::clone(&key_schema), &GroupClustering::None)?;
         Ok(Self {
             key_schema,
             group_values,
@@ -87,13 +116,9 @@ impl IncrementalChangelogAgg {
     fn apply_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let keys = batch.column(0).as_string::<i32>();
         let vals = batch.column(1).as_primitive::<Int64Type>();
-        let weights = match batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int8Array>() {
-                Some(arr) => arr,
-                None => return exec_err!("weight column must be Int8"),
-            };
+        let Some(weights) = batch.column(2).as_any().downcast_ref::<Int8Array>() else {
+            return exec_err!("weight column must be Int8");
+        };
 
         let mut group_ids = Vec::with_capacity(batch.num_rows());
         let key_cols: Vec<ArrayRef> = vec![Arc::new(keys.clone())];
@@ -106,8 +131,7 @@ impl IncrementalChangelogAgg {
             self.max_multisets.resize_with(total_groups, BTreeMap::new);
         }
 
-        for row in 0..batch.num_rows() {
-            let gid = group_ids[row];
+        for (row, &gid) in group_ids.iter().enumerate().take(batch.num_rows()) {
             let w = weights.value(row);
             let v = if vals.is_null(row) {
                 None
@@ -144,10 +168,7 @@ impl IncrementalChangelogAgg {
             .flatten()
     }
 
-    fn snapshot_indices(
-        &mut self,
-        indices: &[usize],
-    ) -> Result<BTreeMap<String, (i64, i64, Option<f64>, Option<i64>)>> {
+    fn snapshot_indices(&mut self, indices: &[usize]) -> Result<AggSnapshotWithMax> {
         let mut out = BTreeMap::new();
         if indices.is_empty() {
             return Ok(out);
@@ -172,7 +193,7 @@ impl IncrementalChangelogAgg {
         Ok(out)
     }
 
-    fn snapshot_active(&mut self) -> Result<BTreeMap<String, (i64, i64, Option<f64>)>> {
+    fn snapshot_active(&mut self) -> Result<AggSnapshot> {
         let active_indices: Vec<usize> = self
             .states
             .iter()
@@ -185,7 +206,8 @@ impl IncrementalChangelogAgg {
             return Ok(out);
         }
 
-        let sel = GroupSelection::try_from_indices(&active_indices, self.group_values.len())?;
+        let sel =
+            GroupSelection::try_from_indices(&active_indices, self.group_values.len())?;
         let key_arrays = if self.group_values.supports_values_preserving() {
             self.group_values.values_preserving(sel)?
         } else {
@@ -204,7 +226,7 @@ impl IncrementalChangelogAgg {
         Ok(out)
     }
 
-    fn snapshot_dirty(&mut self) -> Result<BTreeMap<String, (i64, i64, Option<f64>, Option<i64>)>> {
+    fn snapshot_dirty(&mut self) -> Result<AggSnapshotWithMax> {
         let dirty_indices: Vec<usize> = self
             .dirty
             .iter()
@@ -290,11 +312,7 @@ async fn run_batch_sql_reference(
         let k_col = b.column(0).as_string::<i32>();
         let cnt_col = b.column(1).as_primitive::<Int64Type>();
         let sum_col = b.column(2).as_primitive::<Int64Type>();
-        let avg_col = b
-            .column(3)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
+        let avg_col = b.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
 
         for r in 0..b.num_rows() {
             let k = k_col.value(r).to_string();
@@ -338,7 +356,8 @@ async fn run_sweep_case(
     let mut vals = Vec::with_capacity(total_initial);
     let mut weights = Vec::with_capacity(total_initial);
 
-    let group_names: Vec<String> = (0..case.num_groups).map(|g| format!("grp_{g}")).collect();
+    let group_names: Vec<String> =
+        (0..case.num_groups).map(|g| format!("grp_{g}")).collect();
 
     for g in &group_names {
         for r in 0..case.initial_rows_per_group {
@@ -366,22 +385,13 @@ async fn run_sweep_case(
         let g = group_names[i % case.num_groups].as_str();
         let is_retract_only =
             ((i * 100) / case.delta_pairs_per_batch.max(1)) < case.retract_share_pct;
-        if is_retract_only {
-            // Retract old value and re-insert so repeated micro-batches don't underflow count=0
-            delta_keys.push(g);
-            delta_vals.push(Some(1));
-            delta_weights.push(-1i8);
-            delta_keys.push(g);
-            delta_vals.push(Some(1));
-            delta_weights.push(1i8);
-        } else {
-            delta_keys.push(g);
-            delta_vals.push(Some(1));
-            delta_weights.push(-1i8);
-            delta_keys.push(g);
-            delta_vals.push(Some(999));
-            delta_weights.push(1i8);
-        }
+
+        delta_keys.push(g);
+        delta_vals.push(Some(1));
+        delta_weights.push(-1i8);
+        delta_keys.push(g);
+        delta_vals.push(Some(if is_retract_only { 1 } else { 999 }));
+        delta_weights.push(1i8);
     }
 
     let delta_batch = RecordBatch::try_new(
@@ -411,14 +421,15 @@ async fn run_sweep_case(
     let t1 = Instant::now();
     for _ in 0..case.micro_batches {
         let phys_plan = state.create_physical_plan(&logical_plan).await?;
-        let _ = datafusion::physical_plan::collect(phys_plan, Arc::clone(&task_ctx)).await?;
+        let _ =
+            datafusion::physical_plan::collect(phys_plan, Arc::clone(&task_ctx)).await?;
     }
     let df_recompute_elapsed = t1.elapsed();
 
     let groups_to_clear = case.num_groups / 2;
     let mut clear_rows = Vec::new();
-    for g_idx in 0..groups_to_clear {
-        let g = group_names[g_idx].as_str();
+    for group_name in group_names.iter().take(groups_to_clear) {
+        let g = group_name.as_str();
         for r in 0..case.initial_rows_per_group {
             clear_rows.push((g, Some((r as i64) + 1), -1i8));
         }
@@ -445,12 +456,12 @@ async fn run_sweep_case(
     Ok(())
 }
 
-fn run_edge_case_tests(cl_schema: SchemaRef) -> Result<()> {
+fn run_edge_case_tests(cl_schema: &SchemaRef) -> Result<()> {
     let mut agg = IncrementalChangelogAgg::try_new()?;
 
     // All-NULL group + MAX retraction + retract-to-zero + re-insert
     let b1 = make_changelog_batch(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         &[
             ("null_grp", None, 1),
             ("null_grp", None, 1),
@@ -467,7 +478,7 @@ fn run_edge_case_tests(cl_schema: SchemaRef) -> Result<()> {
 
     // Retract current max (50) and retract null_grp completely
     let b2 = make_changelog_batch(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         &[("max_grp", Some(50), -1), ("null_grp", None, -1)],
     )?;
     agg.apply_batch(&b2)?;
@@ -477,21 +488,22 @@ fn run_edge_case_tests(cl_schema: SchemaRef) -> Result<()> {
     assert_eq!(s2["max_grp"], (2, 40, Some(20.0), Some(30)));
 
     // Re-insert into previously retracted group
-    let b3 = make_changelog_batch(Arc::clone(&cl_schema), &[("null_grp", Some(7), 1)])?;
+    let b3 = make_changelog_batch(Arc::clone(cl_schema), &[("null_grp", Some(7), 1)])?;
     agg.apply_batch(&b3)?;
     let s3 = agg.snapshot_indices(&[0])?;
     assert_eq!(s3["null_grp"], (1, 7, Some(7.0), Some(7)));
 
     // Dirty-only snapshot test
     let _ = agg.snapshot_dirty()?;
-    let b4 = make_changelog_batch(Arc::clone(&cl_schema), &[("max_grp", Some(10), -1)])?;
+    let b4 = make_changelog_batch(Arc::clone(cl_schema), &[("max_grp", Some(10), -1)])?;
     agg.apply_batch(&b4)?;
     let dirty = agg.snapshot_dirty()?;
     assert_eq!(dirty.len(), 1);
     assert!(dirty.contains_key("max_grp"));
 
     // Underflow check
-    let bad = make_changelog_batch(Arc::clone(&cl_schema), &[("nonexistent", Some(1), -1)])?;
+    let bad =
+        make_changelog_batch(Arc::clone(cl_schema), &[("nonexistent", Some(1), -1)])?;
     let err = agg.apply_batch(&bad).unwrap_err();
     assert!(
         err.to_string().contains("Retraction underflow"),
@@ -502,7 +514,10 @@ fn run_edge_case_tests(cl_schema: SchemaRef) -> Result<()> {
     Ok(())
 }
 
-async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: SchemaRef) -> Result<()> {
+async fn run_scale_and_churn_benchmarks(
+    cl_schema: &SchemaRef,
+    base_schema: SchemaRef,
+) -> Result<()> {
     // 1. 1M-row scale test (2,000 groups * 500 rows/group)
     let num_groups = 2_000usize;
     let rows_per_group = 500usize; // 1,000,000 rows
@@ -519,7 +534,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
         }
     }
     let init_batch = RecordBatch::try_new(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         vec![
             Arc::new(StringArray::from(init_k.clone())),
             Arc::new(Int64Array::from(init_v.clone())),
@@ -537,7 +552,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
         d_w.push(if i == 0 { -1i8 } else { 1i8 });
     }
     let delta_batch = RecordBatch::try_new(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         vec![
             Arc::new(StringArray::from(d_k)),
             Arc::new(Int64Array::from(d_v)),
@@ -575,7 +590,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
     let mut churn = IncrementalChangelogAgg::try_new()?;
     let old_keys: Vec<String> = (0..50_000).map(|i| format!("old_{i}")).collect();
     let ins_old = RecordBatch::try_new(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         vec![
             Arc::new(StringArray::from(old_keys.clone())),
             Arc::new(Int64Array::from(vec![Some(10i64); 50_000])),
@@ -586,7 +601,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
     let after_insert = churn.group_values.len();
 
     let ret_old = RecordBatch::try_new(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         vec![
             Arc::new(StringArray::from(old_keys)),
             Arc::new(Int64Array::from(vec![Some(10i64); 50_000])),
@@ -598,7 +613,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
 
     let new_keys: Vec<String> = (0..50_000).map(|i| format!("new_{i}")).collect();
     let ins_new = RecordBatch::try_new(
-        Arc::clone(&cl_schema),
+        Arc::clone(cl_schema),
         vec![
             Arc::new(StringArray::from(new_keys)),
             Arc::new(Int64Array::from(vec![Some(20i64); 50_000])),
@@ -607,9 +622,7 @@ async fn run_scale_and_churn_benchmarks(cl_schema: SchemaRef, base_schema: Schem
     )?;
     churn.apply_batch(&ins_new)?;
 
-    println!(
-        "[1M_rows_25_steps] inc(dirty+MAX)={inc_1m:?} vs df_recompute={df_1m:?}"
-    );
+    println!("[1M_rows_25_steps] inc(dirty+MAX)={inc_1m:?} vs df_recompute={df_1m:?}");
     println!(
         "[50k_group_churn] interned_after_50k={after_insert}, active_after_retract={active_after_retract}, interned_after_50k_new={}",
         churn.group_values.len()
@@ -634,7 +647,10 @@ struct UnboundedThenPendingStream {
 impl Stream for UnboundedThenPendingStream {
     type Item = Result<RecordBatch>;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
         if !self.yielded {
             self.yielded = true;
             if let Some(b) = self.batch.take() {
@@ -673,36 +689,46 @@ impl SizeOnlyBuffer {
     }
 }
 
-async fn run_partition_and_emission_gap_tests(cl_schema: SchemaRef) -> Result<()> {
+fn run_partition_and_emission_gap_tests(cl_schema: &SchemaRef) -> Result<()> {
     // 1. Split +1 / -1 across two un-routed partitions vs hash-routed partitions
     let mut p0 = IncrementalChangelogAgg::try_new()?;
     let mut p1 = IncrementalChangelogAgg::try_new()?;
-    p0.apply_batch(&make_changelog_batch(Arc::clone(&cl_schema), &[("k1", Some(10), 1)])?)?;
+    p0.apply_batch(&make_changelog_batch(
+        Arc::clone(cl_schema),
+        &[("k1", Some(10), 1)],
+    )?)?;
     assert!(
-        p1.apply_batch(&make_changelog_batch(Arc::clone(&cl_schema), &[("k1", Some(10), -1)])?)
-            .is_err(),
+        p1.apply_batch(&make_changelog_batch(
+            Arc::clone(cl_schema),
+            &[("k1", Some(10), -1)]
+        )?)
+        .is_err(),
         "un-routed partition p1 should underflow when -1 lands without +1"
     );
 
-    let mut routed = vec![
+    let mut routed = [
         IncrementalChangelogAgg::try_new()?,
         IncrementalChangelogAgg::try_new()?,
     ];
     for row in [("k1", Some(10i64), 1i8), ("k1", Some(10i64), -1i8)] {
         let part = partition_for_key(row.0, routed.len());
-        routed[part].apply_batch(&make_changelog_batch(Arc::clone(&cl_schema), &[row])?)?;
+        routed[part]
+            .apply_batch(&make_changelog_batch(Arc::clone(cl_schema), &[row])?)?;
     }
     let total_active: usize = routed.iter().map(|e| e.active_group_count()).sum();
-    assert_eq!(total_active, 0, "hash-routed +1/-1 should cancel out cleanly");
+    assert_eq!(
+        total_active, 0,
+        "hash-routed +1/-1 should cancel out cleanly"
+    );
 
     // 2. Hot-key skew across 4 partitions
-    let mut skewed_parts = vec![
+    let mut skewed_parts = [
         IncrementalChangelogAgg::try_new()?,
         IncrementalChangelogAgg::try_new()?,
         IncrementalChangelogAgg::try_new()?,
         IncrementalChangelogAgg::try_new()?,
     ];
-    let mut per_part_elapsed = vec![Duration::ZERO; 4];
+    let mut per_part_elapsed = [Duration::ZERO; 4];
     for i in 0..4_000 {
         let key = if i % 5 != 0 {
             "hot_key".to_string()
@@ -710,7 +736,8 @@ async fn run_partition_and_emission_gap_tests(cl_schema: SchemaRef) -> Result<()
             format!("cold_{}", i % 500)
         };
         let part = partition_for_key(&key, 4);
-        let b = make_changelog_batch(Arc::clone(&cl_schema), &[(key.as_str(), Some(1), 1)])?;
+        let b =
+            make_changelog_batch(Arc::clone(cl_schema), &[(key.as_str(), Some(1), 1)])?;
         let t = Instant::now();
         skewed_parts[part].apply_batch(&b)?;
         per_part_elapsed[part] += t.elapsed();
@@ -726,7 +753,8 @@ async fn run_partition_and_emission_gap_tests(cl_schema: SchemaRef) -> Result<()
     );
 
     // 3. Unbounded stream + Poll::Pending stall under size-only buffering vs drain-on-pending
-    let sample_batch = make_changelog_batch(Arc::clone(&cl_schema), &[("k1", Some(5), 1)])?;
+    let sample_batch =
+        make_changelog_batch(Arc::clone(cl_schema), &[("k1", Some(5), 1)])?;
     let mut stream = UnboundedThenPendingStream {
         yielded: false,
         batch: Some(sample_batch),
@@ -735,9 +763,9 @@ async fn run_partition_and_emission_gap_tests(cl_schema: SchemaRef) -> Result<()
         max_rows: 1024,
         buffered_rows: 0,
     };
-    let mut waker_data = ();
+    let waker_data = ();
     let raw_waker = std::task::RawWaker::new(
-        &mut waker_data,
+        &raw const waker_data,
         &std::task::RawWakerVTable::new(
             |p| std::task::RawWaker::new(p, &NOOP_VTABLE),
             |_| {},
@@ -777,7 +805,9 @@ async fn run_partition_and_emission_gap_tests(cl_schema: SchemaRef) -> Result<()
     );
     assert!(!coordinated_can_emit);
 
-    println!("Partition routing, skew, Poll::Pending stall, and asymmetric partition tests passed.");
+    println!(
+        "Partition routing, skew, Poll::Pending stall, and asymmetric partition tests passed."
+    );
     Ok(())
 }
 
@@ -808,7 +838,11 @@ async fn main() -> Result<()> {
     let steps: Vec<Vec<(&str, Option<i64>, i8)>> = vec![
         vec![("a", Some(10), 1), ("a", Some(20), 1), ("b", Some(5), 1)],
         vec![("a", Some(10), -1), ("a", Some(30), 1), ("b", Some(5), -1)],
-        vec![("a", Some(20), -1), ("a", Some(30), -1), ("c", Some(100), 1)],
+        vec![
+            ("a", Some(20), -1),
+            ("a", Some(30), -1),
+            ("c", Some(100), 1),
+        ],
     ];
 
     for (step_idx, step_rows) in steps.iter().enumerate() {
@@ -865,16 +899,15 @@ async fn main() -> Result<()> {
     ];
 
     for case in cases {
-        println!("Starting sweep case: {}", case.name);
         run_sweep_case(Arc::clone(&cl_schema), Arc::clone(&base_schema), case).await?;
     }
 
     println!("Running edge cases...");
-    run_edge_case_tests(Arc::clone(&cl_schema))?;
+    run_edge_case_tests(&cl_schema)?;
     println!("Running scale and churn...");
-    run_scale_and_churn_benchmarks(Arc::clone(&cl_schema), base_schema).await?;
+    run_scale_and_churn_benchmarks(&cl_schema, base_schema).await?;
     println!("Running partition and emission gap tests...");
-    run_partition_and_emission_gap_tests(cl_schema).await?;
+    run_partition_and_emission_gap_tests(&cl_schema)?;
 
     Ok(())
 }
