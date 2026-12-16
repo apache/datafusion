@@ -14,6 +14,7 @@ use arrow::{
 };
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::internal_datafusion_err;
+use datafusion_common::nested_struct::validate_data_type_compatibility;
 use datafusion_common::types::LogicalType;
 use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
@@ -1362,6 +1363,26 @@ fn coerced_from<'a>(
                 })
                 .collect::<Option<Fields>>()?;
             Some(Struct(fields))
+        }
+        (Map(into, _), Map(from, _)) if !into.is_nullable() && !from.is_nullable() => {
+            // Map keys and values are positional. Only metadata, container labels,
+            // and widening the value's nullability can differ here.
+            let (Struct(target), Struct(source)) = (into.data_type(), from.data_type())
+            else {
+                return None;
+            };
+            let ([key, value], [src_key, src_value]) = (target.as_ref(), source.as_ref())
+            else {
+                return None;
+            };
+            (!key.is_nullable()
+                && !src_key.is_nullable()
+                && (!src_value.is_nullable() || value.is_nullable())
+                && same_storage_type(src_key.data_type(), key.data_type())
+                && same_storage_type(src_value.data_type(), value.data_type())
+                && validate_data_type_compatibility(into.name(), type_from, type_into)
+                    .is_ok())
+            .then(|| type_into.clone())
         }
         (Timestamp(unit, Some(tz)), _) if tz.as_ref() == TIMEZONE_WILDCARD => {
             match type_from {
@@ -2806,6 +2827,74 @@ mod tests {
         );
         assert_eq!(
             coerced_from(&list(DataType::Utf8, 2), &list(inner, 2)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_map_coercion_preserves_positional_fields() {
+        let map = |entry, key: Field, value: Field, sorted| {
+            DataType::Map(
+                Arc::new(Field::new(
+                    entry,
+                    DataType::Struct(vec![key, value].into()),
+                    false,
+                )),
+                sorted,
+            )
+        };
+        let key = Field::new("key", DataType::Utf8, false);
+        let value = Field::new("value", DataType::Int64, true);
+        let target = map(
+            "pairs",
+            key.clone().with_name("k"),
+            value.clone().with_name("v"),
+            true,
+        );
+        let first = map(
+            "entries",
+            key.clone()
+                .with_metadata(arrow::datatypes::Metadata::new().with("k", "1")),
+            value.clone().with_nullable(false),
+            true,
+        );
+        let second = map("entries", key.clone(), value.clone(), true);
+        let merged = reconcile_nested_type(&[&first, &second], &target, false).unwrap();
+        let expected = map(
+            "pairs",
+            key.clone()
+                .with_name("k")
+                .with_metadata(arrow::datatypes::Metadata::new().with("k", "1")),
+            value.clone().with_name("v"),
+            true,
+        );
+        assert_eq!(merged, expected);
+        assert_eq!(coerced_from(&merged, &first), Some(merged.clone()));
+        assert_eq!(coerced_from(&first, &merged), None);
+        for invalid in [
+            map(
+                "entries",
+                key.clone().with_nullable(true),
+                value.clone(),
+                true,
+            ),
+            map("entries", key.clone(), value.clone(), false),
+            map("entries", key, value.with_data_type(DataType::Int32), true),
+        ] {
+            assert_eq!(coerced_from(&merged, &invalid), None);
+        }
+        let sorted_struct_key = |v| {
+            let k = Field::new("id", DataType::Utf8, false)
+                .with_metadata(arrow::datatypes::Metadata::new().with("a", v));
+            map(
+                "entries",
+                Field::new("key", DataType::Struct(vec![k].into()), false),
+                Field::new("value", DataType::Int64, true),
+                true,
+            )
+        };
+        assert_eq!(
+            coerced_from(&sorted_struct_key("1"), &sorted_struct_key("2")),
             None
         );
     }

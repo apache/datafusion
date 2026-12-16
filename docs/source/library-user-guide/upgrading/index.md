@@ -606,8 +606,9 @@ input array and replacement value, including `_n` / `_all` variants) now
 propagate element field metadata and fail during planning when inputs with the
 same storage type carry different `ARROW:extension:name` annotations ([#27502]).
 The same check applies recursively to nested `List`, `LargeList`,
-`FixedSizeList`, and `Struct` fields (including in `coalesce`). Cast inputs to
-their storage type before combining values from different extension types:
+`FixedSizeList`, `Struct`, and `Map` fields (including in `coalesce`). Cast
+inputs to their storage type before combining values from different extension
+types:
 
 ```sql
 -- Before: succeeded with List(Utf8) and dropped extension metadata

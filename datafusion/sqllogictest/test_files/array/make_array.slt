@@ -627,6 +627,42 @@ SELECT coalesce(make_array(x), make_array(y)) FROM ext_list;
 statement error DataFusion error: Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
 SELECT coalesce(named_struct('v', x), named_struct('v', y)) FROM ext_list;
 
+# A Map value can itself contain an annotated list item.
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT arrow_typeof(make_array(map(['k'], [[x]]), map(['k'], [[y]]))) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Execution error: Function 'make_array' user-defined coercion failed with: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.second' and 'example.first'
+SELECT make_array(map(['k'], [[y]]), map(['k'], [[x]])) FROM ext_list;
+
+statement error DataFusion error: Error during planning: Cannot merge field metadata with differing values of 'ARROW:extension:name': 'example.first' and 'example.second'
+SELECT array_append([map([x], [1])], map([y], [2])) FROM ext_list;
+
+query ?T
+SELECT a, arrow_typeof(a) FROM (
+  SELECT array_append(
+    [map(['k'], [with_metadata('a', 'origin', 'first')])],
+    map(['k'], [with_metadata('b', 'origin', 'second')])
+  ) AS a
+);
+----
+[{k: a}, {k: b}] List(Map("entries": non-null Struct("key": non-null Utf8, "value": Utf8, metadata: {"origin": "first"}), unsorted))
+
+# Merge metadata from opposite sides of the Map without mixing keys and values.
+query ?T
+SELECT a, arrow_typeof(a) FROM (
+  SELECT make_array(map([x], [['plain']]), map(['k'], [[xw]])) AS a FROM ext_list
+);
+----
+[{a: [plain]}, {k: [a]}] List(Map("entries": non-null Struct("key": non-null Utf8, metadata: {"ARROW:extension:name": "example.first"}, "value": List(Utf8, metadata: {"ARROW:extension:name": "example.first", "k1": "v1"})), unsorted))
+
+query ?T
+SELECT a, arrow_typeof(a) FROM (
+  SELECT make_array(map(['k'], [with_metadata(arrow_cast(1, 'Int32'),
+    'ARROW:extension:name', 'example.v32', 'origin', 'first')]), map(['k'], [2])) AS a
+);
+----
+[{k: 1}, {k: 2}] List(Map("entries": non-null Struct("key": non-null Utf8, "value": Int64, metadata: {"origin": "first"}), unsorted))
+
 statement ok
 DROP VIEW ext_list;
 
