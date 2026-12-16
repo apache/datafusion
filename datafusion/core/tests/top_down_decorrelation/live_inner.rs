@@ -425,6 +425,91 @@ async fn repeated_calls_keep_the_limit_on_its_input() -> DFResult<()> {
     .await
 }
 
+#[tokio::test]
+async fn repeated_aggregates_share_the_ordered_input_after_offset() -> DFResult<()> {
+    check_input_reuse(
+        "(SELECT count(*) FROM (
+            SELECT k FROM (SELECT k FROM live ORDER BY k LIMIT 3) j OFFSET 1
+          ) i WHERE i.k IS NOT DISTINCT FROM o.x)",
+        ["0", "0", "1", "0"],
+        3,
+    )
+    .await?;
+    check_input_reuse(
+        "(SELECT min(i.k) FROM (
+            SELECT k FROM (SELECT k FROM live LIMIT 3) j ORDER BY k OFFSET 1
+          ) i WHERE i.k = o.x)",
+        ["NULL", "NULL", "2", "NULL"],
+        3,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn repeated_aggregates_share_the_offset_on_a_capped_live_input() -> DFResult<()> {
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+    use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
+
+    let (ctx, feed, counts) = live_fixture(true)?;
+    feed.send(Ok(Some(1))).unwrap();
+    feed.send(Ok(Some(2))).unwrap();
+    let sql = "SELECT CASE WHEN x > 0 THEN (
+                 SELECT count(*) FROM (
+                   SELECT k FROM (SELECT k FROM live LIMIT 2) j ORDER BY k DESC OFFSET 1
+                 ) i WHERE i.k IS NOT DISTINCT FROM o.x
+               ) END AS n FROM (VALUES (1), (1), (2)) o(x) ORDER BY x";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    // Reapplying OFFSET after repartitioning can skip a different row on each call.
+    assert!(plan.exists(|node| {
+        let Some(cte) = node.downcast_ref::<MaterializedCteExec>() else {
+            return Ok(false);
+        };
+        cte.body().exists(|input| {
+            Ok(input
+                .downcast_ref::<GlobalLimitExec>()
+                .is_some_and(|limit| limit.skip() == 1))
+        })
+    })?);
+    let rows = tokio::time::timeout(
+        DEADLINE,
+        datafusion::physical_plan::collect(plan, ctx.task_ctx()),
+    )
+    .await
+    .expect(sql)?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+", "| n |", "+---+", "| 1 |", "| 1 |", "| 0 |", "+---+"
+        ],
+        &rows
+    );
+    assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
+    assert_cancelled(&counts).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_declines_an_independent_three_row_fetch() -> DFResult<()> {
+    use datafusion::logical_expr::{
+        LogicalPlanBuilder, lit, out_ref_col, scalar_subquery, when,
+    };
+
+    let (ctx, _) = stream_fixture(true, false, 1)?;
+    let input = ctx.table("live").await?.into_unoptimized_plan();
+    let body = LogicalPlanBuilder::from(input)
+        .sort_with_limit([col("k").sort(true, false)], Some(3))?
+        .filter(col("k").lt_eq(out_ref_col(DataType::Int64, "o.x")))?
+        .build()?;
+    let value = when(col("o.x").gt(lit(0_i64)), scalar_subquery(Arc::new(body))).end()?;
+    let err = ctx
+        .sql("SELECT * FROM (VALUES (3), (2)) o(x)")
+        .await?
+        .select(vec![value])?
+        .into_optimized_plan()
+        .unwrap_err();
+    datafusion::common::assert_contains!(err.to_string(), "return at most one row");
+    Ok(())
+}
+
 async fn check_input_reuse(
     body: &str,
     expected: [&str; 4],
@@ -533,6 +618,8 @@ async fn repeated_calls_release_a_pending_finite_input_on_cancellation() -> DFRe
 async fn single_live_request_can_stop_at_the_first_match() -> DFResult<()> {
     for sql in [
         "SELECT EXISTS (SELECT 1 FROM live WHERE k = o.x) FROM (VALUES (1)) o(x)",
+        "SELECT EXISTS (SELECT 1 FROM (SELECT k FROM live LIMIT 4) i WHERE i.k = o.x)
+         FROM (VALUES (1)) o(x)",
         "SELECT x FROM (VALUES (1)) o(x) WHERE NOT EXISTS (SELECT 1 FROM live WHERE k = o.x)",
     ] {
         let (ctx, feed, counts) = live_fixture(true)?;
@@ -557,6 +644,10 @@ async fn single_live_request_can_stop_at_the_first_match() -> DFResult<()> {
 async fn live_filters_return_the_second_match_before_eof() -> DFResult<()> {
     for (expr, cardinality_error) in [
         ("EXISTS (SELECT k FROM live WHERE k <= o.x OFFSET 1)", false),
+        (
+            "EXISTS (SELECT k FROM (SELECT k FROM live OFFSET 1) i WHERE i.k <= o.x)",
+            false,
+        ),
         ("(SELECT k FROM live WHERE k <= o.x)", true),
     ] {
         let (ctx, source) = stream_fixture(true, true, 3)?;

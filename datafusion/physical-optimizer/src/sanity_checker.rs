@@ -126,20 +126,22 @@ pub fn check_finiteness_requirements(
         );
     }
 
-    if matches!(
-        input.boundedness(),
-        Boundedness::Unbounded {
-            requires_infinite_memory: true
-        }
-    ) || (input.boundedness().is_unbounded()
-        && input.pipeline_behavior() == EmissionType::Final)
-    {
+    if breaks_unbounded_pipeline(input) {
         plan_err!(
             "Cannot execute pipeline breaking queries, operator: {}",
             displayable(input).one_line().to_string().trim_end()
         )
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn breaks_unbounded_pipeline(input: &dyn ExecutionPlan) -> bool {
+    match input.boundedness() {
+        Boundedness::Bounded => false,
+        Boundedness::Unbounded {
+            requires_infinite_memory,
+        } => requires_infinite_memory || input.pipeline_behavior() == EmissionType::Final,
     }
 }
 

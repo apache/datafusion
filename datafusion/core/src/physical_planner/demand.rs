@@ -56,7 +56,10 @@ pub(super) struct ScalarSources {
 
 impl ScalarSources {
     pub(super) fn should_share(node: &LogicalPlan) -> Result<bool> {
-        if !matches!(node, LogicalPlan::TableScan(_) | LogicalPlan::Limit(_)) {
+        // A sort can carry a pushed-down LIMIT.
+        if !matches!(node, LogicalPlan::TableScan(_) | LogicalPlan::Limit(_))
+            && node.fetch()?.is_none()
+        {
             return Ok(false);
         }
         // A LIMIT above a captured predicate must run for each binding.

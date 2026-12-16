@@ -55,6 +55,7 @@ use crate::optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
 };
 use crate::row_bound::{RowBound, limit_node, place};
+use crate::sanity_checker::breaks_unbounded_pipeline;
 
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
@@ -245,10 +246,21 @@ fn push_limits(
             Ok(new_child)
         })
         .collect::<Result<_>>()?;
-    if changed {
-        replace_children_if_necessary(plan, new_children)
-    } else {
+    if !changed {
+        return Ok(plan);
+    }
+
+    let pushed = replace_children_if_necessary(Arc::clone(&plan), new_children)?;
+    // A scan can enforce a fetch and still report an unbounded stream.
+    // Keep the explicit limit if a blocking operator needs it. The original
+    // children are safe only when they owe no bound to an ancestor.
+    if below == Above::Nothing
+        && breaks_unbounded_pipeline(pushed.as_ref())
+        && !breaks_unbounded_pipeline(plan.as_ref())
+    {
         Ok(plan)
+    } else {
+        Ok(pushed)
     }
 }
 

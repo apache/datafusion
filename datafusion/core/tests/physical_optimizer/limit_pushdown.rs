@@ -134,6 +134,23 @@ fn transforms_streaming_table_exec_into_fetching_version_when_skip_is_zero() -> 
 }
 
 #[test]
+fn keeps_the_input_bound_below_a_top_k() -> Result<()> {
+    let schema = create_schema();
+    let input = global_limit_exec(stream_exec(&schema), 0, Some(5));
+    let order = [PhysicalSortExpr::new_default(col("c1", &schema)?)].into();
+    let sort = sort_exec(order, filter_exec(schema, input)?);
+    let plan = global_limit_exec(sort, 0, Some(2));
+
+    let config = ConfigOptions::new();
+    let optimized = LimitPushdown::new().optimize(plan, &config)?;
+    assert_eq!(optimized.fetch(), Some(2));
+    datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity(
+        &optimized,
+        &config.optimizer,
+    )
+}
+
+#[test]
 fn transforms_streaming_table_exec_into_fetching_version_and_keeps_the_global_limit_when_skip_is_nonzero()
 -> Result<()> {
     let schema = create_schema();

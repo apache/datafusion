@@ -325,7 +325,11 @@ fn dependent(
                 repeatable &=
                     frontier::aggregate::supports_aggregate(aggregate, true, false)?;
             }
-            LogicalPlan::Sort(_) | LogicalPlan::Distinct(_) | LogicalPlan::Window(_) => {
+            LogicalPlan::Sort(sort) => {
+                has_scalar_limit |= !predicate && sort.fetch.is_some();
+                repeatable = false;
+            }
+            LogicalPlan::Distinct(_) | LogicalPlan::Window(_) => {
                 repeatable = false;
             }
             LogicalPlan::Limit(limit)
@@ -450,7 +454,10 @@ fn supports_limited_inputs(plan: &LogicalPlan, read: ReadRequirement) -> Result<
         LogicalPlan::Projection(_)
         | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Filter(_) => read,
-        LogicalPlan::Limit(limit) if limit.fetch.is_some() => {
+        LogicalPlan::Limit(limit) if limit.fetch.is_none() => read,
+        // A sort can disappear when its input already has the requested order.
+        LogicalPlan::Sort(sort) if sort.fetch.is_none() => read,
+        LogicalPlan::Limit(_) | LogicalPlan::Sort(_) => {
             // Only an independent provider slice can become a shared input.
             // A slice above a captured predicate stays inside each call.
             let mut reads_provider = false;

@@ -64,7 +64,7 @@ pub struct GlobalLimitExec {
 impl GlobalLimitExec {
     /// Create a new GlobalLimitExec
     pub fn new(input: Arc<dyn ExecutionPlan>, skip: usize, fetch: Option<usize>) -> Self {
-        let cache = Self::compute_properties(&input);
+        let cache = Self::compute_properties(&input, fetch);
         GlobalLimitExec {
             input,
             skip,
@@ -90,7 +90,10 @@ impl GlobalLimitExec {
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
-    fn compute_properties(input: &Arc<dyn ExecutionPlan>) -> PlanProperties {
+    fn compute_properties(
+        input: &Arc<dyn ExecutionPlan>,
+        fetch: Option<usize>,
+    ) -> PlanProperties {
         let mut eq_properties = input.equivalence_properties().clone();
         if input.output_partitioning().partition_count() > 1 {
             eq_properties.clear_groupings();
@@ -99,8 +102,11 @@ impl GlobalLimitExec {
             eq_properties,                        // Equivalence Properties
             Partitioning::UnknownPartitioning(1), // Output Partitioning
             input.pipeline_behavior(),
-            // Limit operations are always bounded since they output a finite number of rows
-            Boundedness::Bounded,
+            if fetch.is_some() {
+                Boundedness::Bounded
+            } else {
+                input.boundedness()
+            },
         )
     }
 
