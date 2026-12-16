@@ -16,6 +16,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::datatype::FieldExt;
 use datafusion_common::metadata::merge_metadata_for_union;
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
@@ -27,12 +28,14 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{
     self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists,
-    HigherOrderFunction, InList, InSubquery, Like, ScalarFunction, SetComparison, Sort,
-    WindowFunction, in_subquery_tuple_values,
+    FieldMetadata, HigherOrderFunction, InList, InSubquery, Like, ScalarFunction,
+    SetComparison, Sort, WindowFunction, in_subquery_tuple_values,
 };
 use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
 use datafusion_expr::expr_schema::{
-    cast_subquery, cast_subquery_columns, cast_to_with_type,
+    case_output_field, cast_output_field, cast_subquery, cast_subquery_columns,
+    cast_to_with_type, scalar_arguments_for_fields, to_unnamed_field,
+    window_udf_output_field,
 };
 use datafusion_expr::logical_plan::Subquery;
 use datafusion_expr::type_coercion::binary::{
@@ -50,9 +53,9 @@ use datafusion_expr::type_coercion::{
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit,
-    LogicalPlan, MaterializedCtePlan, Operator, Projection, Union, ValueOrLambda,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false, is_not_false,
-    is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
+    LogicalPlan, MaterializedCtePlan, Operator, Projection, ReturnFieldArgs, TryCast,
+    Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp,
+    is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 
 /// Performs type coercion by determining the schema
@@ -689,15 +692,25 @@ impl<'a> TypeCoercionRewriter<'a> {
         coercion: fn(&DataType, &DataType) -> Option<DataType>,
         op_name: &str,
         preserve_utf8_encoding: bool,
-    ) -> Result<(Box<Expr>, Box<Expr>)> {
-        let (expr, left_type) = self.coerce_typed(expr)?;
-        let (pattern, right_type) = self.coerce_typed(pattern)?;
-        let coerced_type = coercion(&left_type, &right_type).ok_or_else(|| {
+        need: CoerceNeed,
+    ) -> Result<(Box<Expr>, Box<Expr>, bool)> {
+        let child_need = need.at_least_type();
+        let (expr, left_meta) = self.coerce_expr_inner(expr, child_need)?;
+        let (pattern, right_meta) = self.coerce_expr_inner(pattern, child_need)?;
+        let Some(left_meta) = left_meta else {
+            return internal_err!("coerce_expr_inner returned no type");
+        };
+        let Some(right_meta) = right_meta else {
+            return internal_err!("coerce_expr_inner returned no type");
+        };
+        let left_type = left_meta.data_type();
+        let right_type = right_meta.data_type();
+        let coerced_type = coercion(left_type, right_type).ok_or_else(|| {
             plan_datafusion_err!(
                 "There isn't a common type to coerce {left_type} and {right_type} in {op_name} expression"
             )
         })?;
-        let expr = match &left_type {
+        let expr = match left_type {
             DataType::Dictionary(_, inner)
                 if preserve_utf8_encoding && **inner == DataType::Utf8 =>
             {
@@ -714,23 +727,38 @@ impl<'a> TypeCoercionRewriter<'a> {
             {
                 Box::new(expr.data)
             }
-            _ => Box::new(cast_to_with_type(expr.data, &left_type, &coerced_type)?),
+            _ => Box::new(cast_to_with_type(expr.data, left_type, &coerced_type)?),
         };
         let pattern =
-            Box::new(cast_to_with_type(pattern.data, &right_type, &coerced_type)?);
-        Ok((expr, pattern))
+            Box::new(cast_to_with_type(pattern.data, right_type, &coerced_type)?);
+        let nullable = if need == CoerceNeed::Field {
+            left_meta.into_field()?.is_nullable()
+                || right_meta.into_field()?.is_nullable()
+        } else {
+            false
+        };
+        Ok((expr, pattern, nullable))
     }
 
     fn coerce_expr_transformed(&self, expr: Expr) -> Result<Transformed<Expr>> {
-        self.coerce_expr_inner(expr, false).map(|(t, _)| t)
+        self.coerce_expr_inner(expr, CoerceNeed::None)
+            .map(|(t, _)| t)
     }
 
     fn coerce_typed(&self, expr: Expr) -> Result<(Transformed<Expr>, DataType)> {
-        let (coerced, dt) = self.coerce_expr_inner(expr, true)?;
-        let Some(dt) = dt else {
+        let (coerced, meta) = self.coerce_expr_inner(expr, CoerceNeed::Type)?;
+        let Some(meta) = meta else {
             return internal_err!("coerce_expr_inner returned no type");
         };
-        Ok((coerced, dt))
+        Ok((coerced, meta.into_data_type()))
+    }
+
+    fn coerce_field(&self, expr: Expr) -> Result<(Transformed<Expr>, FieldRef)> {
+        let (coerced, meta) = self.coerce_expr_inner(expr, CoerceNeed::Field)?;
+        let Some(meta) = meta else {
+            return internal_err!("coerce_expr_inner returned no field");
+        };
+        Ok((coerced, meta.into_field()?))
     }
 
     fn analyze_subquery(&self, subquery: Subquery) -> Result<Subquery> {
@@ -746,15 +774,28 @@ impl<'a> TypeCoercionRewriter<'a> {
         })
     }
 
-    /// Casts the operand of `NOT` or `IS [NOT] {TRUE,FALSE,UNKNOWN}` to
-    /// Boolean. The `IS` operators are planned as `IS [NOT] DISTINCT FROM`
-    /// comparisons with a Boolean literal, so the operand must be coercible for
-    /// that comparison.
-    fn coerce_bool_op_operand(&self, expr: Expr) -> Result<Expr> {
-        let (expr, expr_type) = self.coerce_typed(expr)?;
-        BinaryTypeCoercer::new(&expr_type, &Operator::IsDistinctFrom, &DataType::Boolean)
+    fn coerce_bool_op_operand(
+        &self,
+        expr: Expr,
+        need: CoerceNeed,
+    ) -> Result<(Expr, bool)> {
+        let child_need = need.at_least_type();
+        let (expr, meta) = self.coerce_expr_inner(expr, child_need)?;
+        let Some(meta) = meta else {
+            return internal_err!("coerce_expr_inner returned no type");
+        };
+        let nullable = if need == CoerceNeed::Field {
+            meta.clone().into_field()?.is_nullable()
+        } else {
+            false
+        };
+        let expr_type = meta.data_type();
+        BinaryTypeCoercer::new(expr_type, &Operator::IsDistinctFrom, &DataType::Boolean)
             .get_input_types()?;
-        cast_to_with_type(expr.data, &expr_type, &DataType::Boolean)
+        Ok((
+            cast_to_with_type(expr.data, expr_type, &DataType::Boolean)?,
+            nullable,
+        ))
     }
 
     fn coerce_filter(&self, filter: Option<Box<Expr>>) -> Result<Option<Box<Expr>>> {
@@ -766,24 +807,86 @@ impl<'a> TypeCoercionRewriter<'a> {
             .transpose()
     }
 
+    fn coerce_udf_args<F: UDFCoercionExt>(
+        &self,
+        args: Vec<Expr>,
+        func: &F,
+        materialize_literals: bool,
+        need_fields: bool,
+    ) -> Result<(Vec<Expr>, Vec<FieldRef>)> {
+        let mut coerced_exprs = Vec::with_capacity(args.len());
+        let mut current_fields = Vec::with_capacity(args.len());
+        for arg in args {
+            let (expr, field) = self.coerce_field(arg)?;
+            coerced_exprs.push(expr.data);
+            current_fields.push(field);
+        }
+
+        let coerced_fields = fields_with_udf(&current_fields, func)?;
+
+        let mut new_args = Vec::with_capacity(coerced_exprs.len());
+        let mut post_fields =
+            Vec::with_capacity(if need_fields { coerced_exprs.len() } else { 0 });
+
+        for (expr, (current, coerced)) in coerced_exprs
+            .into_iter()
+            .zip(current_fields.into_iter().zip(coerced_fields))
+        {
+            let new_arg = if materialize_literals {
+                coerce_scalar_function_argument(
+                    expr,
+                    current.data_type(),
+                    coerced.data_type(),
+                )?
+            } else {
+                cast_to_with_type(expr, current.data_type(), coerced.data_type())?
+            };
+            if need_fields {
+                let post_field = if current.data_type() != coerced.data_type()
+                    && matches!(&new_arg, Expr::Cast(_))
+                {
+                    let target =
+                        Arc::new(Field::new("", coerced.data_type().clone(), true));
+                    cast_output_field(&current, &target, false)
+                } else {
+                    coerced
+                };
+                post_fields.push(post_field);
+            }
+            new_args.push(new_arg);
+        }
+
+        Ok((new_args, post_fields))
+    }
+
+    #[inline(never)]
     fn coerce_scalar_function(
         &self,
         ScalarFunction { func, args }: ScalarFunction,
-    ) -> Result<ScalarFunction> {
-        let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
-        let args = coerce_scalar_function_arguments_for_signature(
-            args,
-            self.schema,
-            func.as_ref(),
-        )?;
-        Ok(ScalarFunction::new_udf(func, args))
+        need: CoerceNeed,
+    ) -> Result<(ScalarFunction, Option<CoercedMeta>)> {
+        let (new_args, post_fields) =
+            self.coerce_udf_args(args, func.as_ref(), true, need.needs_value())?;
+        let new_func = ScalarFunction::new_udf(func, new_args);
+        let meta = if need.needs_value() {
+            let arguments = scalar_arguments_for_fields(&new_func.args, &post_fields);
+            let argument_refs = arguments.iter().map(Option::as_ref).collect::<Vec<_>>();
+            let return_field = new_func.func.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &post_fields,
+                scalar_arguments: &argument_refs,
+            })?;
+            Some(CoercedMeta::Field(return_field))
+        } else {
+            None
+        };
+        Ok((new_func, meta))
     }
 
-    // Coerces `expr` bottom-up and returns its post-coercion `DataType` when
-    // `need_type` is true. Computing types on the way up avoids repeated
-    // `get_type` walks over children. Skipping type resolution when `need_type`
-    // is false is required for nodes that cannot be typed yet (e.g. ambiguous
-    // join keys or UDFs under `IS NULL`).
+    // Coerces `expr` bottom-up and returns its post-coercion `DataType` or
+    // `FieldRef` when `need` is `Type` or `Field`. Computing metadata on the
+    // way up avoids repeated `get_type` / `to_field` walks over children.
+    // Skipping resolution when `need` is `None` is required for nodes that
+    // cannot be typed yet (e.g. ambiguous join keys or UDFs under `IS NULL`).
     //
     // Keep `BinaryExpr` in this small wrapper and dispatch all other variants
     // to `coerce_non_binary_expr` so deep binary chains use a small stack frame.
@@ -791,30 +894,62 @@ impl<'a> TypeCoercionRewriter<'a> {
     fn coerce_expr_inner(
         &self,
         expr: Expr,
-        need_type: bool,
-    ) -> Result<(Transformed<Expr>, Option<DataType>)> {
+        need: CoerceNeed,
+    ) -> Result<(Transformed<Expr>, Option<CoercedMeta>)> {
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-                let (left, left_type) = self.coerce_typed(*left)?;
-                let (right, right_type) = self.coerce_typed(*right)?;
+                let child_need = need.at_least_type();
+                let (left, left_meta) = self.coerce_expr_inner(*left, child_need)?;
+                let (right, right_meta) = self.coerce_expr_inner(*right, child_need)?;
+                let Some(left_meta) = left_meta else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
+                let Some(right_meta) = right_meta else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
                 let (left, right, result_type) = self.coerce_binary_op_with_types(
                     left.data,
-                    &left_type,
+                    left_meta.data_type(),
                     op,
                     right.data,
-                    &right_type,
-                    need_type,
+                    right_meta.data_type(),
+                    need.needs_value(),
                 )?;
+                let meta = match (need, result_type) {
+                    (CoerceNeed::None, _) => None,
+                    (CoerceNeed::Type, Some(dt)) => Some(CoercedMeta::Type(dt)),
+                    (CoerceNeed::Field, Some(dt)) => {
+                        let nullable = match op {
+                            Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => {
+                                false
+                            }
+                            _ => {
+                                left_meta.into_field()?.is_nullable()
+                                    || right_meta.into_field()?.is_nullable()
+                            }
+                        };
+                        Some(CoercedMeta::Field(Arc::new(Field::new("", dt, nullable))))
+                    }
+                    (_, None) => {
+                        return internal_err!(
+                            "coerce_binary_op_with_types returned no type"
+                        );
+                    }
+                };
                 Ok((
                     Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(left),
                         op,
                         Box::new(right),
                     ))),
-                    result_type,
+                    meta,
                 ))
             }
-            other => self.coerce_non_binary_expr(other, need_type),
+            Expr::ScalarFunction(func) => {
+                let (func, meta) = self.coerce_scalar_function(func, need)?;
+                Ok((Transformed::yes(Expr::ScalarFunction(func)), meta))
+            }
+            other => self.coerce_non_binary_expr(other, need),
         }
     }
 
@@ -822,31 +957,44 @@ impl<'a> TypeCoercionRewriter<'a> {
     fn coerce_non_binary_expr(
         &self,
         expr: Expr,
-        need_type: bool,
-    ) -> Result<(Transformed<Expr>, Option<DataType>)> {
-        let boolean = |expr| {
-            (
-                Transformed::yes(expr),
-                need_type.then_some(DataType::Boolean),
-            )
+        need: CoerceNeed,
+    ) -> Result<(Transformed<Expr>, Option<CoercedMeta>)> {
+        let boolean = |expr, nullable: bool| {
+            let meta = match need {
+                CoerceNeed::None => None,
+                CoerceNeed::Type => Some(CoercedMeta::Type(DataType::Boolean)),
+                CoerceNeed::Field => Some(CoercedMeta::Field(Arc::new(Field::new(
+                    "",
+                    DataType::Boolean,
+                    nullable,
+                )))),
+            };
+            (Transformed::yes(expr), meta)
         };
-        let typed = |expr: Expr| -> Result<_> {
-            let dt = need_type.then(|| expr.get_type(self.schema)).transpose()?;
-            Ok((Transformed::yes(expr), dt))
+        let resolve_fallback = |expr: Expr| -> Result<_> {
+            let meta = match need {
+                CoerceNeed::None => None,
+                CoerceNeed::Type => Some(CoercedMeta::Type(expr.get_type(self.schema)?)),
+                CoerceNeed::Field => {
+                    Some(CoercedMeta::Field(to_unnamed_field(&expr, self.schema)?))
+                }
+            };
+            Ok((Transformed::yes(expr), meta))
         };
         match expr {
             Expr::Unnest(_) => not_impl_err!(
                 "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
             ),
             Expr::ScalarSubquery(subquery) => {
-                typed(Expr::ScalarSubquery(self.analyze_subquery(subquery)?))
+                resolve_fallback(Expr::ScalarSubquery(self.analyze_subquery(subquery)?))
             }
-            Expr::Exists(Exists { subquery, negated }) => {
-                Ok(boolean(Expr::Exists(Exists {
+            Expr::Exists(Exists { subquery, negated }) => Ok(boolean(
+                Expr::Exists(Exists {
                     subquery: self.analyze_subquery(subquery)?,
                     negated,
-                })))
-            }
+                }),
+                false,
+            )),
             Expr::InSubquery(InSubquery {
                 expr,
                 subquery,
@@ -860,40 +1008,54 @@ impl<'a> TypeCoercionRewriter<'a> {
                     // planned as a `struct` call whose arguments are compared
                     // pairwise with the subquery columns, so coerce each pair.
                     Expr::ScalarFunction(func) if is_tuple => {
-                        let func = self.coerce_scalar_function(func)?;
+                        let (func, _) =
+                            self.coerce_scalar_function(func, CoerceNeed::None)?;
                         let (expr, subquery) = coerce_multi_column_in_subquery(
                             func,
                             subquery,
                             self.schema,
                             self.session_time_zone,
                         )?;
-                        Ok(boolean(Expr::InSubquery(InSubquery::new(
+                        let new_expr = Expr::InSubquery(InSubquery::new(
                             Box::new(expr),
                             subquery,
                             negated,
-                        ))))
+                        ));
+                        resolve_fallback(new_expr)
                     }
                     expr => {
-                        let (expr, expr_type) = self.coerce_typed(expr)?;
-                        let subquery_type =
-                            subquery.subquery.schema().field(0).data_type();
+                        let (expr, expr_meta) =
+                            self.coerce_expr_inner(expr, need.at_least_type())?;
+                        let Some(expr_meta) = expr_meta else {
+                            return internal_err!("coerce_expr_inner returned no type");
+                        };
+                        let subquery_field = subquery.subquery.schema().field(0);
+                        let subquery_type = subquery_field.data_type();
+                        let expr_type = expr_meta.data_type();
                         let common_type = comparison_coercion_with_session_timezone(
-                            &expr_type,
+                            expr_type,
                             subquery_type,
                             self.session_time_zone,
                         )
                         .ok_or(plan_datafusion_err!(
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
-                        Ok(boolean(Expr::InSubquery(InSubquery::new(
-                            Box::new(cast_to_with_type(
-                                expr.data,
-                                &expr_type,
-                                &common_type,
-                            )?),
-                            cast_subquery(subquery, &common_type)?,
-                            negated,
-                        ))))
+                        let cast_expr =
+                            cast_to_with_type(expr.data, expr_type, &common_type)?;
+                        let nullable = if need == CoerceNeed::Field {
+                            expr_meta.into_field()?.is_nullable()
+                                | subquery_field.is_nullable()
+                        } else {
+                            false
+                        };
+                        Ok(boolean(
+                            Expr::InSubquery(InSubquery::new(
+                                Box::new(cast_expr),
+                                cast_subquery(subquery, &common_type)?,
+                                negated,
+                            )),
+                            nullable,
+                        ))
                     }
                 }
             }
@@ -921,42 +1083,58 @@ impl<'a> TypeCoercionRewriter<'a> {
                 .ok_or(plan_datafusion_err!(
                     "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                 ))?;
-                Ok(boolean(Expr::SetComparison(SetComparison::new(
-                    Box::new(cast_to_with_type(expr.data, &expr_type, &common_type)?),
-                    cast_subquery(subquery, &common_type)?,
-                    op,
-                    quantifier,
-                ))))
+                Ok(boolean(
+                    Expr::SetComparison(SetComparison::new(
+                        Box::new(cast_to_with_type(expr.data, &expr_type, &common_type)?),
+                        cast_subquery(subquery, &common_type)?,
+                        op,
+                        quantifier,
+                    )),
+                    true,
+                ))
             }
-            Expr::Not(expr) => Ok(boolean(not(self.coerce_bool_op_operand(*expr)?))),
+            Expr::Not(expr) => {
+                let (expr, nullable) = self.coerce_bool_op_operand(*expr, need)?;
+                Ok(boolean(not(expr), nullable))
+            }
             Expr::IsTrue(expr) => {
-                Ok(boolean(is_true(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_true(expr), false))
             }
             Expr::IsNotTrue(expr) => {
-                Ok(boolean(is_not_true(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_not_true(expr), false))
             }
             Expr::IsFalse(expr) => {
-                Ok(boolean(is_false(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_false(expr), false))
             }
             Expr::IsNotFalse(expr) => {
-                Ok(boolean(is_not_false(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_not_false(expr), false))
             }
             Expr::IsUnknown(expr) => {
-                Ok(boolean(is_unknown(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_unknown(expr), false))
             }
             Expr::IsNotUnknown(expr) => {
-                Ok(boolean(is_not_unknown(self.coerce_bool_op_operand(*expr)?)))
+                let (expr, _) = self.coerce_bool_op_operand(*expr, CoerceNeed::Type)?;
+                Ok(boolean(is_not_unknown(expr), false))
             }
             Expr::Negative(expr) => {
-                let (expr, data_type) = self.coerce_typed(*expr)?;
+                let (expr, meta) = self.coerce_expr_inner(*expr, need.at_least_type())?;
+                let Some(meta) = meta else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
+                let data_type = meta.data_type();
                 if data_type.is_null()
-                    || is_signed_numeric(&data_type)
-                    || is_interval(&data_type)
-                    || is_timestamp(&data_type)
+                    || is_signed_numeric(data_type)
+                    || is_interval(data_type)
+                    || is_timestamp(data_type)
                 {
                     Ok((
                         expr.update_data(|e| Expr::Negative(Box::new(e))),
-                        need_type.then_some(data_type),
+                        need.needs_value().then_some(meta),
                     ))
                 } else {
                     plan_err!(
@@ -972,20 +1150,24 @@ impl<'a> TypeCoercionRewriter<'a> {
                 case_insensitive,
             }) => {
                 let op_name = if case_insensitive { "ILIKE" } else { "LIKE" };
-                let (expr, pattern) = self.coerce_like_operands(
+                let (expr, pattern, nullable) = self.coerce_like_operands(
                     *expr,
                     *pattern,
                     like_coercion,
                     op_name,
                     true,
+                    need,
                 )?;
-                Ok(boolean(Expr::Like(Like::new(
-                    negated,
-                    expr,
-                    pattern,
-                    escape_char,
-                    case_insensitive,
-                ))))
+                Ok(boolean(
+                    Expr::Like(Like::new(
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
+                        case_insensitive,
+                    )),
+                    nullable,
+                ))
             }
             Expr::SimilarTo(Like {
                 negated,
@@ -998,20 +1180,24 @@ impl<'a> TypeCoercionRewriter<'a> {
                 // must be coerced to a common string type using the same
                 // coercion rules as the physical regex operators. Otherwise
                 // mismatched operand types panic during execution.
-                let (expr, pattern) = self.coerce_like_operands(
+                let (expr, pattern, nullable) = self.coerce_like_operands(
                     *expr,
                     *pattern,
                     regex_coercion,
                     "SIMILAR TO",
                     false,
+                    need,
                 )?;
-                Ok(boolean(Expr::SimilarTo(Like::new(
-                    negated,
-                    expr,
-                    pattern,
-                    escape_char,
-                    case_insensitive,
-                ))))
+                Ok(boolean(
+                    Expr::SimilarTo(Like::new(
+                        negated,
+                        expr,
+                        pattern,
+                        escape_char,
+                        case_insensitive,
+                    )),
+                    nullable,
+                ))
             }
             Expr::BinaryExpr(_) => {
                 internal_err!("BinaryExpr is coerced in coerce_expr_inner")
@@ -1022,11 +1208,17 @@ impl<'a> TypeCoercionRewriter<'a> {
                 low,
                 high,
             }) => {
-                let (expr, expr_type) = self.coerce_typed(*expr)?;
-                let (low, low_type) = self.coerce_typed(*low)?;
+                let child_need = need.at_least_type();
+                let (expr, expr_meta) = self.coerce_expr_inner(*expr, child_need)?;
+                let (low, low_meta) = self.coerce_expr_inner(*low, child_need)?;
+                let (Some(expr_meta), Some(low_meta)) = (expr_meta, low_meta) else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
+                let expr_type = expr_meta.data_type();
+                let low_type = low_meta.data_type();
                 let low_coerced_type = comparison_coercion_with_session_timezone(
-                    &expr_type,
-                    &low_type,
+                    expr_type,
+                    low_type,
                     self.session_time_zone,
                 )
                 .ok_or_else(|| {
@@ -1034,10 +1226,14 @@ impl<'a> TypeCoercionRewriter<'a> {
                         "Failed to coerce types {expr_type} and {low_type} in BETWEEN expression"
                     )
                 })?;
-                let (high, high_type) = self.coerce_typed(*high)?;
+                let (high, high_meta) = self.coerce_expr_inner(*high, child_need)?;
+                let Some(high_meta) = high_meta else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
+                let high_type = high_meta.data_type();
                 let coercion_type = comparison_coercion_with_session_timezone(
                     &low_coerced_type,
-                    &high_type,
+                    high_type,
                     self.session_time_zone,
                 )
                 .ok_or_else(|| {
@@ -1045,32 +1241,54 @@ impl<'a> TypeCoercionRewriter<'a> {
                         "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
                     )
                 })?;
-                Ok(boolean(Expr::Between(Between::new(
-                    Box::new(cast_to_with_type(expr.data, &expr_type, &coercion_type)?),
-                    negated,
-                    Box::new(cast_to_with_type(low.data, &low_type, &coercion_type)?),
-                    Box::new(cast_to_with_type(high.data, &high_type, &coercion_type)?),
-                ))))
+                let cast_expr = cast_to_with_type(expr.data, expr_type, &coercion_type)?;
+                let cast_low = cast_to_with_type(low.data, low_type, &coercion_type)?;
+                let cast_high = cast_to_with_type(high.data, high_type, &coercion_type)?;
+                let nullable = if need == CoerceNeed::Field {
+                    expr_meta.into_field()?.is_nullable()
+                        || low_meta.into_field()?.is_nullable()
+                        || high_meta.into_field()?.is_nullable()
+                } else {
+                    false
+                };
+                Ok(boolean(
+                    Expr::Between(Between::new(
+                        Box::new(cast_expr),
+                        negated,
+                        Box::new(cast_low),
+                        Box::new(cast_high),
+                    )),
+                    nullable,
+                ))
             }
             Expr::InList(InList {
                 expr,
                 list,
                 negated,
             }) => {
-                let (expr, expr_data_type) = self.coerce_typed(*expr)?;
+                let child_need = need.at_least_type();
+                let (expr, expr_meta) = self.coerce_expr_inner(*expr, child_need)?;
+                let Some(expr_meta) = expr_meta else {
+                    return internal_err!("coerce_expr_inner returned no type");
+                };
                 let mut coerced_list = Vec::with_capacity(list.len());
-                let mut list_data_types = Vec::with_capacity(list.len());
+                let mut list_metas = Vec::with_capacity(list.len());
                 for list_expr in list {
-                    let (list_expr, list_dt) = self.coerce_typed(list_expr)?;
+                    let (list_expr, list_meta) =
+                        self.coerce_expr_inner(list_expr, child_need)?;
+                    let Some(list_meta) = list_meta else {
+                        return internal_err!("coerce_expr_inner returned no type");
+                    };
                     coerced_list.push(list_expr.data);
-                    list_data_types.push(list_dt);
+                    list_metas.push(list_meta);
                 }
-                let result_type = list_data_types.iter().try_fold(
+                let expr_data_type = expr_meta.data_type();
+                let result_type = list_metas.iter().try_fold(
                     expr_data_type.clone(),
-                    |coerced_type, list_data_type| {
+                    |coerced_type, list_meta| {
                         comparison_coercion_with_session_timezone(
                             &coerced_type,
-                            list_data_type,
+                            list_meta.data_type(),
                             self.session_time_zone,
                         )
                     },
@@ -1078,35 +1296,55 @@ impl<'a> TypeCoercionRewriter<'a> {
                 match result_type {
                     None => plan_err!(
                         "Can not find compatible types to compare {expr_data_type} with [{}]",
-                        list_data_types.iter().join(", ")
+                        list_metas.iter().map(|m| m.data_type()).join(", ")
                     ),
                     Some(coerced_type) => {
                         let cast_expr =
-                            cast_to_with_type(expr.data, &expr_data_type, &coerced_type)?;
+                            cast_to_with_type(expr.data, expr_data_type, &coerced_type)?;
                         let cast_list_expr = coerced_list
                             .into_iter()
-                            .zip(list_data_types.iter())
-                            .map(|(list_expr, list_dt)| {
-                                cast_to_with_type(list_expr, list_dt, &coerced_type)
+                            .zip(list_metas.iter())
+                            .map(|(list_expr, list_meta)| {
+                                cast_to_with_type(
+                                    list_expr,
+                                    list_meta.data_type(),
+                                    &coerced_type,
+                                )
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(boolean(Expr::InList(InList::new(
-                            Box::new(cast_expr),
-                            cast_list_expr,
-                            negated,
-                        ))))
+                        let nullable = if need == CoerceNeed::Field {
+                            const MAX_INSPECT_LIMIT: usize = 6;
+                            let mut any_nullable = false;
+                            for meta in std::iter::once(&expr_meta)
+                                .chain(&list_metas)
+                                .take(MAX_INSPECT_LIMIT)
+                            {
+                                if meta.clone().into_field()?.is_nullable() {
+                                    any_nullable = true;
+                                    break;
+                                }
+                            }
+                            any_nullable || list_metas.len() + 1 > MAX_INSPECT_LIMIT
+                        } else {
+                            false
+                        };
+                        Ok(boolean(
+                            Expr::InList(InList::new(
+                                Box::new(cast_expr),
+                                cast_list_expr,
+                                negated,
+                            )),
+                            nullable,
+                        ))
                     }
                 }
             }
             Expr::Case(case) => {
-                let (case, result_type) = coerce_case(case, self)?;
-                Ok((
-                    Transformed::yes(Expr::Case(case)),
-                    need_type.then_some(result_type),
-                ))
+                let (case, meta) = coerce_case(case, self, need)?;
+                Ok((Transformed::yes(Expr::Case(case)), meta))
             }
-            Expr::ScalarFunction(func) => {
-                typed(Expr::ScalarFunction(self.coerce_scalar_function(func)?))
+            Expr::ScalarFunction(_) => {
+                internal_err!("ScalarFunction is coerced in coerce_expr_inner")
             }
             Expr::AggregateFunction(expr::AggregateFunction {
                 func,
@@ -1119,23 +1357,30 @@ impl<'a> TypeCoercionRewriter<'a> {
                         null_treatment,
                     },
             }) => {
-                let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
+                let (new_args, post_fields) =
+                    self.coerce_udf_args(args, func.as_ref(), false, need.needs_value())?;
                 let filter = self.coerce_filter(filter)?;
                 let order_by = order_by
                     .map_elements(|c| self.coerce_expr_transformed(c))?
                     .data;
 
-                let new_expr =
-                    coerce_arguments_for_signature(args, self.schema, func.as_ref())?;
-
-                typed(Expr::AggregateFunction(expr::AggregateFunction::new_udf(
+                let new_expr = Expr::AggregateFunction(expr::AggregateFunction::new_udf(
                     func,
-                    new_expr,
+                    new_args,
                     distinct,
                     filter,
                     order_by,
                     null_treatment,
-                )))
+                ));
+                let meta = if need.needs_value() {
+                    let Expr::AggregateFunction(ref agg) = new_expr else {
+                        unreachable!()
+                    };
+                    Some(CoercedMeta::Field(agg.func.return_field(&post_fields)?))
+                } else {
+                    None
+                };
+                Ok((Transformed::yes(new_expr), meta))
             }
             Expr::WindowFunction(window_fun) => {
                 let WindowFunction {
@@ -1151,7 +1396,12 @@ impl<'a> TypeCoercionRewriter<'a> {
                             distinct,
                         },
                 } = *window_fun;
-                let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
+                let (args, post_fields) = match &fun {
+                    expr::WindowFunctionDefinition::AggregateUDF(udf) => self
+                        .coerce_udf_args(args, udf.as_ref(), false, need.needs_value())?,
+                    expr::WindowFunctionDefinition::WindowUDF(udf) => self
+                        .coerce_udf_args(args, udf.as_ref(), false, need.needs_value())?,
+                };
                 let partition_by = partition_by
                     .map_elements(|c| self.coerce_expr_transformed(c))?
                     .data;
@@ -1162,15 +1412,6 @@ impl<'a> TypeCoercionRewriter<'a> {
 
                 let window_frame =
                     coerce_window_frame(window_frame, self.schema, &order_by)?;
-
-                let args = match &fun {
-                    expr::WindowFunctionDefinition::AggregateUDF(udf) => {
-                        coerce_arguments_for_signature(args, self.schema, udf.as_ref())?
-                    }
-                    expr::WindowFunctionDefinition::WindowUDF(udf) => {
-                        coerce_arguments_for_signature(args, self.schema, udf.as_ref())?
-                    }
-                };
 
                 let new_expr = Expr::from(WindowFunction {
                     fun,
@@ -1184,26 +1425,60 @@ impl<'a> TypeCoercionRewriter<'a> {
                         distinct,
                     },
                 });
-                typed(new_expr)
+                let meta = if need.needs_value() {
+                    let Expr::WindowFunction(ref wf) = new_expr else {
+                        unreachable!()
+                    };
+                    let field = match &wf.fun {
+                        expr::WindowFunctionDefinition::AggregateUDF(udaf) => {
+                            udaf.return_field(&post_fields)?
+                        }
+                        expr::WindowFunctionDefinition::WindowUDF(udwf) => {
+                            let (_, schema_name) = new_expr.qualified_name();
+                            window_udf_output_field(udwf, &post_fields, &schema_name)?
+                        }
+                    };
+                    Some(CoercedMeta::Field(field))
+                } else {
+                    None
+                };
+                Ok((Transformed::yes(new_expr), meta))
             }
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
-                let args = args.map_elements(|c| self.coerce_expr_transformed(c))?.data;
-                let current_fields = args
-                    .iter()
-                    .map(|arg| match arg {
-                        Expr::Lambda(lambda) => Ok(ValueOrLambda::Lambda(
-                            lambda.body.to_field(self.schema)?.1,
-                        )),
-                        _ => Ok(ValueOrLambda::Value(arg.to_field(self.schema)?.1)),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut coerced_args = Vec::with_capacity(args.len());
+                let mut current_fields = Vec::with_capacity(args.len());
+                for arg in args {
+                    match arg {
+                        Expr::Lambda(lambda) => {
+                            let body = self.coerce_expr_transformed(*lambda.body)?.data;
+                            let coerced_lambda = Expr::Lambda(expr::Lambda {
+                                params: lambda.params,
+                                body: Box::new(body),
+                            });
+                            let body_field = match &coerced_lambda {
+                                Expr::Lambda(l) => {
+                                    to_unnamed_field(&l.body, self.schema)?
+                                        .renamed(&coerced_lambda.qualified_name().1)
+                                }
+                                _ => unreachable!(),
+                            };
+                            current_fields.push(ValueOrLambda::Lambda(body_field));
+                            coerced_args.push(coerced_lambda);
+                        }
+                        other => {
+                            let (expr, field) = self.coerce_field(other)?;
+                            current_fields.push(ValueOrLambda::Value(field));
+                            coerced_args.push(expr.data);
+                        }
+                    }
+                }
 
                 let new_fields = value_fields_with_higher_order_udf_and_lambdas(
                     &current_fields,
                     func.as_ref(),
                 )?;
 
-                let new_args = args
+                let new_args = coerced_args
                     .into_iter()
                     .zip(current_fields)
                     .zip(new_fields)
@@ -1237,7 +1512,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                     )
                     .collect::<Result<_>>()?;
 
-                typed(Expr::HigherOrderFunction(HigherOrderFunction::new(
+                resolve_fallback(Expr::HigherOrderFunction(HigherOrderFunction::new(
                     func, new_args,
                 )))
             }
@@ -1248,7 +1523,17 @@ impl<'a> TypeCoercionRewriter<'a> {
                 name,
                 metadata,
             }) => {
-                let (child, dt) = self.coerce_expr_inner(*expr, need_type)?;
+                let (child, child_meta) = self.coerce_expr_inner(*expr, need)?;
+                let meta = match (need, child_meta, metadata.as_ref()) {
+                    (CoerceNeed::None, _, _) => None,
+                    (CoerceNeed::Field, Some(m), Some(alias_meta)) => {
+                        let field = m.into_field()?;
+                        let mut combined = FieldMetadata::from(field.metadata());
+                        combined.extend(alias_meta.clone());
+                        Some(CoercedMeta::Field(field.with_field_metadata(&combined)))
+                    }
+                    (_, m, _) => m,
+                };
                 let alias = child.update_data(|expr| {
                     Expr::Alias(Alias {
                         expr: Box::new(expr),
@@ -1257,28 +1542,121 @@ impl<'a> TypeCoercionRewriter<'a> {
                         metadata,
                     })
                 });
-                Ok((alias, dt))
+                Ok((alias, meta))
             }
-            // `get_type` does not visit the children of these variants, so
-            // computing their type is O(1).
+            Expr::Cast(Cast { expr, field }) => {
+                let (child, child_meta) = self.coerce_expr_inner(*expr, need)?;
+                let meta = match (need, child_meta) {
+                    (CoerceNeed::None, _) => None,
+                    (CoerceNeed::Type, _) => {
+                        Some(CoercedMeta::Type(field.data_type().clone()))
+                    }
+                    (CoerceNeed::Field, Some(m)) => Some(CoercedMeta::Field(
+                        cast_output_field(&m.into_field()?, &field, false),
+                    )),
+                    (CoerceNeed::Field, None) => {
+                        return internal_err!("coerce_expr_inner returned no field");
+                    }
+                };
+                let cast = child.update_data(|expr| {
+                    Expr::Cast(Cast {
+                        expr: Box::new(expr),
+                        field,
+                    })
+                });
+                Ok((cast, meta))
+            }
+            Expr::TryCast(TryCast { expr, field }) => {
+                let (child, child_meta) = self.coerce_expr_inner(*expr, need)?;
+                let meta = match (need, child_meta) {
+                    (CoerceNeed::None, _) => None,
+                    (CoerceNeed::Type, _) => {
+                        Some(CoercedMeta::Type(field.data_type().clone()))
+                    }
+                    (CoerceNeed::Field, Some(m)) => Some(CoercedMeta::Field(
+                        cast_output_field(&m.into_field()?, &field, true),
+                    )),
+                    (CoerceNeed::Field, None) => {
+                        return internal_err!("coerce_expr_inner returned no field");
+                    }
+                };
+                let cast = child.update_data(|expr| {
+                    Expr::TryCast(TryCast {
+                        expr: Box::new(expr),
+                        field,
+                    })
+                });
+                Ok((cast, meta))
+            }
+            Expr::IsNull(expr) => {
+                let child = self.coerce_expr_transformed(*expr)?;
+                Ok(boolean(Expr::IsNull(Box::new(child.data)), false))
+            }
+            Expr::IsNotNull(expr) => {
+                let child = self.coerce_expr_transformed(*expr)?;
+                Ok(boolean(Expr::IsNotNull(Box::new(child.data)), false))
+            }
+            // Computing the type or field of these leaf/simple variants is O(1).
             Expr::Column(_)
             | Expr::ScalarVariable(_, _)
             | Expr::Literal(_, _)
-            | Expr::IsNotNull(_)
-            | Expr::IsNull(_)
-            | Expr::Cast(_)
-            | Expr::TryCast(_)
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn(_, _)
             | Expr::Lambda(_)
             | Expr::LambdaVariable(_) => {
                 let coerced = expr.map_children(|c| self.coerce_expr_transformed(c))?;
-                let dt = need_type
-                    .then(|| coerced.data.get_type(self.schema))
-                    .transpose()?;
-                Ok((coerced, dt))
+                resolve_fallback(coerced.data)
             }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoerceNeed {
+    None,
+    Type,
+    Field,
+}
+
+impl CoerceNeed {
+    fn needs_value(self) -> bool {
+        self != Self::None
+    }
+
+    fn at_least_type(self) -> Self {
+        match self {
+            Self::Field => Self::Field,
+            Self::None | Self::Type => Self::Type,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CoercedMeta {
+    Type(DataType),
+    Field(FieldRef),
+}
+
+impl CoercedMeta {
+    fn data_type(&self) -> &DataType {
+        match self {
+            Self::Type(dt) => dt,
+            Self::Field(field) => field.data_type(),
+        }
+    }
+
+    fn into_data_type(self) -> DataType {
+        match self {
+            Self::Type(dt) => dt,
+            Self::Field(field) => field.data_type().clone(),
+        }
+    }
+
+    fn into_field(self) -> Result<FieldRef> {
+        match self {
+            Self::Type(_) => internal_err!("coerce_expr_inner returned no field"),
+            Self::Field(field) => Ok(field),
         }
     }
 }
@@ -1552,66 +1930,6 @@ fn coerce_window_frame(
     Ok(window_frame)
 }
 
-/// Returns `expressions` coerced to types compatible with
-/// `signature`, if possible.
-///
-/// See the module level documentation for more detail on coercion.
-fn coerce_arguments_for_signature<F: UDFCoercionExt>(
-    expressions: Vec<Expr>,
-    schema: &DFSchema,
-    func: &F,
-) -> Result<Vec<Expr>> {
-    let fields = coerced_argument_fields(&expressions, schema, func)?;
-
-    expressions
-        .into_iter()
-        .zip(fields)
-        .map(|(expr, (current, coerced))| {
-            cast_to_with_type(expr, current.data_type(), coerced.data_type())
-        })
-        .collect()
-}
-
-/// Coerces scalar function arguments while materializing successful implicit
-/// casts of literals. This preserves the literal for subsequent calls to
-/// `return_field_from_args` without treating user-written `Cast` or `TryCast`
-/// expressions as scalar arguments.
-fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
-    expressions: Vec<Expr>,
-    schema: &DFSchema,
-    func: &F,
-) -> Result<Vec<Expr>> {
-    let fields = coerced_argument_fields(&expressions, schema, func)?;
-
-    expressions
-        .into_iter()
-        .zip(fields)
-        .map(|(expr, (current, coerced))| {
-            coerce_scalar_function_argument(
-                expr,
-                current.data_type(),
-                coerced.data_type(),
-            )
-        })
-        .collect()
-}
-
-/// Returns each argument's current field paired with the field that `func`'s
-/// signature coerces it to.
-fn coerced_argument_fields<F: UDFCoercionExt>(
-    expressions: &[Expr],
-    schema: &DFSchema,
-    func: &F,
-) -> Result<Vec<(FieldRef, FieldRef)>> {
-    let current_fields = expressions
-        .iter()
-        .map(|e| e.to_field(schema).map(|(_, f)| f))
-        .collect::<Result<Vec<_>>>()?;
-
-    let coerced_fields = fields_with_udf(&current_fields, func)?;
-    Ok(current_fields.into_iter().zip(coerced_fields).collect())
-}
-
 fn coerce_scalar_function_argument(
     expr: Expr,
     current_type: &DataType,
@@ -1637,7 +1955,11 @@ fn coerce_scalar_function_argument(
     cast_to_with_type(Expr::Literal(value, metadata), current_type, data_type)
 }
 
-fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, DataType)> {
+fn coerce_case(
+    case: Case,
+    rewriter: &TypeCoercionRewriter,
+    need: CoerceNeed,
+) -> Result<(Case, Option<CoercedMeta>)> {
     // Given expressions like:
     //
     // CASE a1
@@ -1668,26 +1990,42 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
     // Note that case-when and when-boolean expression coercions are mutually exclusive
     // Only one or the other can occur for a case expression, whilst then-else expression coercion will always occur
 
-    let coerce_optional = |expr: Option<Box<Expr>>| {
-        expr.map(|expr| rewriter.coerce_typed(*expr).map(|(e, dt)| (e.data, dt)))
-            .transpose()
-            .map(Option::unzip)
-    };
+    let (case_expr, case_type) = case
+        .expr
+        .map(|expr| rewriter.coerce_typed(*expr).map(|(e, dt)| (e.data, dt)))
+        .transpose()?
+        .unzip();
 
-    let (case_expr, case_type) = coerce_optional(case.expr)?;
-
+    let branch_need = need.at_least_type();
     let mut when_then_exprs = Vec::with_capacity(case.when_then_expr.len());
     let mut when_types = Vec::with_capacity(case.when_then_expr.len());
-    let mut then_types = Vec::with_capacity(case.when_then_expr.len());
+    let mut then_metas = Vec::with_capacity(case.when_then_expr.len());
     for (when, then) in case.when_then_expr {
         let (when, when_dt) = rewriter.coerce_typed(*when)?;
-        let (then, then_dt) = rewriter.coerce_typed(*then)?;
+        let (then, then_meta) = rewriter.coerce_expr_inner(*then, branch_need)?;
+        let Some(then_meta) = then_meta else {
+            return internal_err!("coerce_expr_inner returned no type");
+        };
         when_then_exprs.push((when.data, then.data));
         when_types.push(when_dt);
-        then_types.push(then_dt);
+        then_metas.push(then_meta);
     }
 
-    let (else_expr, else_type) = coerce_optional(case.else_expr)?;
+    let (else_expr, else_meta) = case
+        .else_expr
+        .map(|expr| {
+            let (e, meta) = rewriter.coerce_expr_inner(*expr, branch_need)?;
+            let Some(meta) = meta else {
+                return internal_err!("coerce_expr_inner returned no type");
+            };
+            Ok((e.data, meta))
+        })
+        .transpose()?
+        .unzip();
+
+    let then_types: Vec<DataType> =
+        then_metas.iter().map(|m| m.data_type().clone()).collect();
+    let else_type = else_meta.as_ref().map(|m| m.data_type());
 
     // find common coercible types
     let case_when_coerce_type = case_type
@@ -1713,23 +2051,21 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         })
         .transpose()?;
     let then_else_coerce_type =
-        get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
-            || {
-                if let Some(else_type) = else_type.as_ref() {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else ({else_type}) \
-                         to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                } else {
-                    plan_datafusion_err!(
-                        "Failed to coerce then ({}) and else (None) \
-                         to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                }
-            },
-        )?;
+        get_coerce_type_for_case_expression(&then_types, else_type).ok_or_else(|| {
+            if let Some(else_type) = else_type {
+                plan_datafusion_err!(
+                    "Failed to coerce then ({}) and else ({else_type}) \
+                     to common types in CASE WHEN expression",
+                    then_types.iter().join(", ")
+                )
+            } else {
+                plan_datafusion_err!(
+                    "Failed to coerce then ({}) and else (None) \
+                     to common types in CASE WHEN expression",
+                    then_types.iter().join(", ")
+                )
+            }
+        })?;
 
     // do cast if found common coercible types
     let case_expr = case_expr
@@ -1740,10 +2076,32 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
         })
         .transpose()?
         .map(Box::new);
+    let mut branch_fields = Vec::with_capacity(if need == CoerceNeed::Field {
+        then_metas.len() + usize::from(else_meta.is_some())
+    } else {
+        0
+    });
+    let cast_branch_field = |meta: CoercedMeta, casted: &Expr| -> Result<FieldRef> {
+        let field = meta.into_field()?;
+        if field.data_type() != &then_else_coerce_type && matches!(casted, Expr::Cast(_))
+        {
+            let target = Arc::new(Field::new("", then_else_coerce_type.clone(), true));
+            Ok(cast_output_field(&field, &target, false))
+        } else if field.data_type() != &then_else_coerce_type {
+            Ok(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(then_else_coerce_type.clone()),
+            ))
+        } else {
+            Ok(field)
+        }
+    };
     let when_then = when_then_exprs
         .into_iter()
-        .zip(when_types.iter().zip(then_types.iter()))
-        .map(|((when, then), (orig_when_type, orig_then_type))| {
+        .zip(when_types.iter().zip(then_metas))
+        .map(|((when, then), (orig_when_type, then_meta))| {
             let when_type = case_when_coerce_type.as_ref().unwrap_or(&DataType::Boolean);
             let when =
                 cast_to_with_type(when, orig_when_type, when_type).map_err(|e| {
@@ -1755,22 +2113,39 @@ fn coerce_case(case: Case, rewriter: &TypeCoercionRewriter) -> Result<(Case, Dat
                         Box::new(e),
                     )
                 })?;
-            let then = cast_to_with_type(then, orig_then_type, &then_else_coerce_type)?;
+            let then =
+                cast_to_with_type(then, then_meta.data_type(), &then_else_coerce_type)?;
+            if need == CoerceNeed::Field {
+                branch_fields.push(cast_branch_field(then_meta, &then)?);
+            }
             Ok((Box::new(when), Box::new(then)))
         })
         .collect::<Result<Vec<_>>>()?;
     let else_expr = else_expr
-        .zip(else_type.as_ref())
-        .map(|(expr, orig_else_type)| {
-            cast_to_with_type(expr, orig_else_type, &then_else_coerce_type)
+        .zip(else_meta)
+        .map(|(expr, else_meta)| {
+            let casted =
+                cast_to_with_type(expr, else_meta.data_type(), &then_else_coerce_type)?;
+            if need == CoerceNeed::Field {
+                branch_fields.push(cast_branch_field(else_meta, &casted)?);
+            }
+            Ok::<_, DataFusionError>(Box::new(casted))
         })
-        .transpose()?
-        .map(Box::new);
+        .transpose()?;
 
-    Ok((
-        Case::new(case_expr, when_then, else_expr),
-        then_else_coerce_type,
-    ))
+    let new_case = Case::new(case_expr, when_then, else_expr);
+    let meta = match need {
+        CoerceNeed::None => None,
+        CoerceNeed::Type => Some(CoercedMeta::Type(then_else_coerce_type)),
+        CoerceNeed::Field => Some(CoercedMeta::Field(case_output_field(
+            &new_case,
+            rewriter.schema,
+            then_else_coerce_type,
+            &branch_fields,
+        )?)),
+    };
+
+    Ok((new_case, meta))
 }
 
 /// Get a common schema that is compatible with all inputs of UNION.
@@ -1987,7 +2362,7 @@ mod test {
     ) -> Result<Case> {
         let rewriter =
             TypeCoercionRewriter::new(schema).with_session_time_zone(session_time_zone);
-        let (coerced, _) = super::coerce_case(case, &rewriter)?;
+        let (coerced, _) = super::coerce_case(case, &rewriter, super::CoerceNeed::None)?;
         Ok(coerced)
     }
 
@@ -3972,6 +4347,130 @@ mod test {
         };
         assert_eq!(join.on[0].0, cast(col("a"), DataType::Int64));
         assert_eq!(join.on[0].1, col("a"));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_scalar_udf_coercion_is_linear_and_preserves_metadata() -> Result<()> {
+        use arrow::datatypes::FieldRef;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingUdf {
+            signature: Signature,
+            return_field_calls: Arc<AtomicUsize>,
+            nullable: bool,
+            metadata: HashMap<String, String>,
+        }
+
+        impl PartialEq for CountingUdf {
+            fn eq(&self, other: &Self) -> bool {
+                self.signature == other.signature && self.nullable == other.nullable
+            }
+        }
+        impl Eq for CountingUdf {}
+
+        impl std::hash::Hash for CountingUdf {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.signature.hash(state);
+                self.nullable.hash(state);
+            }
+        }
+
+        impl ScalarUDFImpl for CountingUdf {
+            fn name(&self) -> &str {
+                "counting_id"
+            }
+
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Float64)
+            }
+
+            fn return_field_from_args(
+                &self,
+                args: datafusion_expr::ReturnFieldArgs,
+            ) -> Result<FieldRef> {
+                self.return_field_calls.fetch_add(1, Ordering::Relaxed);
+                let mut meta = args.arg_fields[0].metadata().clone();
+                meta.extend(self.metadata.clone());
+                Ok(Arc::new(
+                    Field::new(self.name(), DataType::Float64, self.nullable)
+                        .with_metadata(meta),
+                ))
+            }
+
+            fn invoke_with_args(
+                &self,
+                _args: ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Float64(None)))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut custom_meta = HashMap::new();
+        custom_meta.insert("udf_key".to_string(), "udf_val".to_string());
+        let udf = ScalarUDF::from(CountingUdf {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Float64],
+                Volatility::Immutable,
+            ),
+            return_field_calls: Arc::clone(&calls),
+            nullable: false,
+            metadata: custom_meta,
+        });
+
+        let schema = DFSchema::from_unqualified_fields(
+            vec![Field::new("a", DataType::Int32, false)].into(),
+            HashMap::new(),
+        )?;
+
+        const DEPTH: usize = 64;
+        let mut expr = col("a");
+        for _ in 0..DEPTH {
+            expr = udf.call(vec![expr]);
+        }
+
+        // 1. Standalone nested UDF coercion: root skips computing its own
+        //    return field, so return_field_from_args is called DEPTH - 1 times.
+        calls.store(0, Ordering::Relaxed);
+        let coerced = TypeCoercionRewriter::new(&schema).coerce_expr(expr.clone())?;
+        assert_eq!(calls.load(Ordering::Relaxed), DEPTH - 1);
+
+        // 2. to_field on the coerced tree walks each node once (DEPTH calls).
+        calls.store(0, Ordering::Relaxed);
+        let (_, field) = coerced.to_field(&schema)?;
+        assert_eq!(calls.load(Ordering::Relaxed), DEPTH);
+        assert!(!field.is_nullable());
+        assert_eq!(
+            field.metadata().get("udf_key"),
+            Some(&"udf_val".to_string())
+        );
+
+        // 3. Nested UDF under a typed parent (`+ 1_i64`) and intermediate
+        //    wrappers (`Cast`, `Alias`, `Negative`) stays linear.
+        let wrapped = udf.call(vec![cast(
+            udf.call(vec![expr]).alias("inner"),
+            DataType::Float64,
+        )]) + lit(1_i64);
+        calls.store(0, Ordering::Relaxed);
+        let coerced_wrapped = TypeCoercionRewriter::new(&schema).coerce_expr(wrapped)?;
+        assert_eq!(calls.load(Ordering::Relaxed), DEPTH + 2);
+        let (_, wrapped_field) = coerced_wrapped.to_field(&schema)?;
+        assert_eq!(wrapped_field.data_type(), &DataType::Float64);
+
+        // 4. UDF directly under IS NULL remains lazily un-typed during coercion.
+        let is_null_expr = udf.call(vec![col("a")]).is_null();
+        calls.store(0, Ordering::Relaxed);
+        TypeCoercionRewriter::new(&schema).coerce_expr(is_null_expr)?;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
         Ok(())
     }
 }

@@ -7,11 +7,16 @@
 use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::logical_plan::table_scan;
-use datafusion_expr::{Case, Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+use datafusion_expr::{
+    Case, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, col, lit,
+};
 use datafusion_functions_aggregate::expr_fn::sum;
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::analyzer::type_coercion::TypeCoercion;
+use std::sync::LazyLock;
 
 /// Scan of `t(a0, ..., a{num_cols-1})`, every column of type `data_type`.
 fn scan(num_cols: usize, data_type: &DataType) -> LogicalPlanBuilder {
@@ -81,6 +86,52 @@ fn build_wide_bare_columns_plan(width: usize) -> LogicalPlan {
         .unwrap()
 }
 
+/// `depth`-deep nested scalar UDF call `id(id(...id(a0)))` (`a0: Float64`).
+fn build_nested_udf_plan(depth: usize) -> LogicalPlan {
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct IdUdf {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for IdUdf {
+        fn name(&self) -> &str {
+            "id"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Float64)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(ColumnarValue::Scalar(ScalarValue::Float64(None)))
+        }
+    }
+
+    static ID_UDF: LazyLock<ScalarUDF> = LazyLock::new(|| {
+        ScalarUDF::from(IdUdf {
+            signature: Signature::uniform(
+                1,
+                vec![DataType::Float64],
+                Volatility::Immutable,
+            ),
+        })
+    });
+
+    let mut expr = col("a0");
+    for _ in 0..depth {
+        expr = ID_UDF.call(vec![expr]);
+    }
+    scan(1, &DataType::Float64)
+        .project(vec![expr])
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
 /// `SELECT SUM(a0), ..., SUM(a{width-1}) FROM t`.
 fn build_wide_flat_aggregates_plan(width: usize) -> LogicalPlan {
     scan(width, &DataType::Int32)
@@ -102,6 +153,7 @@ fn bench_type_coercion(c: &mut Criterion) {
     let cases: &[BenchCase] = &[
         ("binary_chain", build_binary_chain_plan, &[32, 256]),
         ("nested_case", build_nested_case_plan, &[64]),
+        ("nested_udf", build_nested_udf_plan, &[32, 256]),
         ("wide_shallow_case", build_wide_shallow_case_plan, &[500]),
         ("wide_bare_columns", build_wide_bare_columns_plan, &[500]),
         (
