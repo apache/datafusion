@@ -861,7 +861,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
         use datafusion_expr::Operator::{
             And, BitwiseAnd, BitwiseOr, BitwiseShiftLeft, BitwiseShiftRight, BitwiseXor,
             Divide, Eq, Modulo, Multiply, NotEq, Or, RegexIMatch, RegexMatch,
-            RegexNotIMatch, RegexNotMatch,
+            RegexNotIMatch, RegexNotMatch, StringConcat,
         };
 
         let info = self.info;
@@ -1420,6 +1420,20 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 op: BitwiseShiftLeft,
                 right,
             }) if is_zero(&right) => Transformed::yes(*left),
+
+            //
+            // Rules for StringConcat
+            //
+
+            // 'a' || 'b' -> 'ab'
+            // (A || 'a') || 'b' -> A || 'ab'
+            // 'a' || ('b' || B) -> 'ab' || B
+            // (A || 'a') || ('b' || B) -> (A || 'ab') || B
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: StringConcat,
+                right,
+            }) => simplify_string_concat(left, right),
 
             //
             // Rules for Not
@@ -2264,6 +2278,99 @@ impl<'a> StringScalar<'a> {
             }
         }
     }
+}
+
+/// Concatenates `right` onto `left` in place when both are non-null string
+/// literals of the same [`DataType`] with no [`FieldMetadata`].
+///
+/// Matching identical string types preserves the coerced operand types of
+/// surrounding [`Operator::StringConcat`] nodes without another coercion pass.
+fn concat_string_literals_in_place(left: &mut Expr, right: &Expr) -> bool {
+    match (left, right) {
+        (
+            Expr::Literal(ScalarValue::Utf8(Some(l)), None),
+            Expr::Literal(ScalarValue::Utf8(Some(r)), None),
+        )
+        | (
+            Expr::Literal(ScalarValue::LargeUtf8(Some(l)), None),
+            Expr::Literal(ScalarValue::LargeUtf8(Some(r)), None),
+        )
+        | (
+            Expr::Literal(ScalarValue::Utf8View(Some(l)), None),
+            Expr::Literal(ScalarValue::Utf8View(Some(r)), None),
+        ) => {
+            l.push_str(r);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Folds adjacent string literals across [`Operator::StringConcat`] in O(1)
+/// per node by inspecting only immediate children.
+///
+/// Intentionally bounded to depth-1 immediate children rather than walking
+/// deep spines of nested `||` trees, which preserves strict O(N) total
+/// simplification complexity on wide/deep expression trees and avoids
+/// type-coercion hazards on uncoerced subtrees.
+///
+/// Each rewrite strictly decreases the number of [`Operator::StringConcat`]
+/// nodes, guaranteeing termination without oscillation.
+fn simplify_string_concat(
+    mut left: Box<Expr>,
+    mut right: Box<Expr>,
+) -> Transformed<Expr> {
+    if concat_string_literals_in_place(&mut left, &right) {
+        return Transformed::yes(*left);
+    }
+
+    // (A || 'a') || 'b' -> A || 'ab'
+    if let Expr::BinaryExpr(BinaryExpr {
+        op: Operator::StringConcat,
+        right: inner_right,
+        ..
+    }) = left.as_mut()
+        && concat_string_literals_in_place(inner_right, &right)
+    {
+        return Transformed::yes(*left);
+    }
+
+    // 'a' || ('b' || B) -> 'ab' || B
+    if let Expr::BinaryExpr(BinaryExpr {
+        left: inner_left,
+        op: Operator::StringConcat,
+        ..
+    }) = right.as_mut()
+        && concat_string_literals_in_place(&mut left, inner_left)
+    {
+        *inner_left = left;
+        return Transformed::yes(*right);
+    }
+
+    // (A || 'a') || ('b' || B) -> (A || 'ab') || B
+    if let (
+        Expr::BinaryExpr(BinaryExpr {
+            op: Operator::StringConcat,
+            right: lhs_right,
+            ..
+        }),
+        Expr::BinaryExpr(BinaryExpr {
+            left: rhs_left,
+            op: Operator::StringConcat,
+            ..
+        }),
+    ) = (left.as_mut(), right.as_mut())
+        && concat_string_literals_in_place(lhs_right, rhs_left)
+    {
+        *rhs_left = left;
+        return Transformed::yes(*right);
+    }
+
+    Transformed::no(Expr::BinaryExpr(BinaryExpr::new(
+        left,
+        Operator::StringConcat,
+        right,
+    )))
 }
 
 fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
@@ -3253,6 +3360,155 @@ mod tests {
             let expr = binary_expr(null.clone(), Operator::StringConcat, col("c1"));
             assert_eq!(simplify(expr), null);
         }
+    }
+
+    #[test]
+    fn test_simplify_string_concat_adjacent_literals() {
+        let concat = |l: Expr, r: Expr| binary_expr(l, Operator::StringConcat, r);
+
+        // Left-associated: ((c1 || 'a') || 'b') || c1_non_null -> (c1 || 'ab') || c1_non_null
+        let expr = concat(
+            concat(concat(col("c1"), lit("a")), lit("b")),
+            col("c1_non_null"),
+        );
+        let expected = concat(concat(col("c1"), lit("ab")), col("c1_non_null"));
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, expected);
+        assert_eq!(cycles, 2);
+
+        // Long left-associated chain (> DEFAULT_MAX_SIMPLIFIER_CYCLES literals) folds in 1 pass
+        let expr = concat(
+            concat(
+                concat(concat(concat(col("c1"), lit("a")), lit("b")), lit("c")),
+                lit("d"),
+            ),
+            col("c1_non_null"),
+        );
+        let expected = concat(concat(col("c1"), lit("abcd")), col("c1_non_null"));
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, expected);
+        assert_eq!(cycles, 2);
+
+        // Multiple groups of adjacent literals in one chain
+        let expr = concat(
+            concat(
+                concat(
+                    concat(concat(col("c1"), lit("a")), lit("b")),
+                    col("c1_non_null"),
+                ),
+                lit("c"),
+            ),
+            lit("d"),
+        );
+        let expected = concat(
+            concat(concat(col("c1"), lit("ab")), col("c1_non_null")),
+            lit("cd"),
+        );
+        assert_eq!(simplify(expr), expected);
+
+        // Right-associated: 'a' || ('b' || ('c' || c1)) -> 'abc' || c1
+        let expr = concat(lit("a"), concat(lit("b"), concat(lit("c"), col("c1"))));
+        let expected = concat(lit("abc"), col("c1"));
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, expected);
+        assert_eq!(cycles, 2);
+
+        // Balanced / mixed: (c1 || 'a') || ('b' || c1_non_null) -> (c1 || 'ab') || c1_non_null
+        let expr = concat(
+            concat(col("c1"), lit("a")),
+            concat(lit("b"), col("c1_non_null")),
+        );
+        let expected = concat(concat(col("c1"), lit("ab")), col("c1_non_null"));
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, expected);
+        assert_eq!(cycles, 2);
+
+        // Empty string literals fold with adjacent literals, while single `c1 || ''` is preserved
+        assert_eq!(
+            simplify(concat(concat(col("c1"), lit("")), lit("a"))),
+            concat(col("c1"), lit("a"))
+        );
+        assert_eq!(
+            simplify(concat(concat(col("c1"), lit("a")), lit(""))),
+            concat(col("c1"), lit("a"))
+        );
+        assert_eq!(
+            simplify(concat(col("c1"), lit(""))),
+            concat(col("c1"), lit(""))
+        );
+
+        // LargeUtf8 and Utf8View literals
+        let large =
+            |s: &str| Expr::Literal(ScalarValue::LargeUtf8(Some(s.to_string())), None);
+        let view =
+            |s: &str| Expr::Literal(ScalarValue::Utf8View(Some(s.to_string())), None);
+        assert_eq!(
+            simplify(concat(concat(col("c1"), large("a")), large("b"))),
+            concat(col("c1"), large("ab"))
+        );
+        assert_eq!(
+            simplify(concat(view("a"), concat(view("b"), col("c1")))),
+            concat(view("ab"), col("c1"))
+        );
+
+        // Column-dependent expression simplified to a literal during f_up folds
+        // directly with an adjacent literal in the same pass (ConstEvaluator skips
+        // it because it references a column).
+        let expr = concat(
+            concat(
+                when(col("c2_non_null").eq(col("c2_non_null")), lit("a"))
+                    .end()
+                    .unwrap(),
+                lit("b"),
+            ),
+            col("c1"),
+        );
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, concat(lit("ab"), col("c1")));
+        assert_eq!(cycles, 2);
+
+        // NULL anywhere in chain still folds to NULL
+        let null_utf8 = Expr::Literal(ScalarValue::Utf8(None), None);
+        let expr = concat(
+            concat(concat(col("c1"), lit("a")), null_utf8.clone()),
+            lit("b"),
+        );
+        assert_eq!(simplify(expr), null_utf8);
+
+        // Non-adjacent literals remain untouched in 1 cycle
+        let expr = concat(
+            concat(concat(col("c1"), lit("a")), col("c1_non_null")),
+            lit("b"),
+        );
+        let (simplified, cycles) = simplify_with_cycle_count(expr.clone());
+        assert_eq!(simplified, expr);
+        assert_eq!(cycles, 1);
+
+        // Mismatched string literal types are not folded without type coercion
+        let mixed = concat(concat(col("c1"), lit("a")), large("b"));
+        assert_eq!(simplify(mixed.clone()), mixed);
+
+        // Literals carrying field metadata on either side are not folded
+        let metadata =
+            FieldMetadata::from(HashMap::from([("ext".to_string(), "val".to_string())]));
+        let meta_lit =
+            Expr::Literal(ScalarValue::Utf8(Some("a".to_string())), Some(metadata));
+        let expr_with_left_meta = concat(concat(col("c1"), meta_lit.clone()), lit("b"));
+        assert_eq!(simplify(expr_with_left_meta.clone()), expr_with_left_meta);
+        let expr_with_right_meta = concat(concat(col("c1"), lit("a")), meta_lit);
+        assert_eq!(simplify(expr_with_right_meta.clone()), expr_with_right_meta);
+
+        // Non-string Operator::StringConcat (e.g. Binary / FixedSizeBinary) is not folded
+        let bin_a = Expr::Literal(ScalarValue::Binary(Some(b"a".to_vec())), None);
+        let bin_b = Expr::Literal(ScalarValue::Binary(Some(b"b".to_vec())), None);
+        let bin_expr = concat(concat(col("c1"), bin_a), bin_b);
+        assert_eq!(simplify(bin_expr.clone()), bin_expr);
+        let fixed_a =
+            Expr::Literal(ScalarValue::FixedSizeBinary(1, Some(b"a".to_vec())), None);
+        let fixed_b =
+            Expr::Literal(ScalarValue::FixedSizeBinary(1, Some(b"b".to_vec())), None);
+        let fixed_expr = concat(concat(col("c1"), fixed_a), fixed_b);
+        assert_eq!(simplify(fixed_expr.clone()), fixed_expr);
     }
 
     #[test]

@@ -1583,3 +1583,71 @@ WHERE CAST(d64 AS TIMESTAMP(9)) > TIMESTAMP '1970-01-01 00:00:00';
 
 statement ok
 DROP TABLE cast_preimage_date_overflow;
+
+# Simplify adjacent string literals across || (StringConcat)
+statement ok
+CREATE TABLE string_concat_t AS
+SELECT
+  id,
+  c1,
+  c2,
+  arrow_cast(c1, 'LargeUtf8') AS l1,
+  arrow_cast(c2, 'LargeUtf8') AS l2,
+  arrow_cast(c1, 'Utf8View') AS v1,
+  arrow_cast(c2, 'Utf8View') AS v2
+FROM (VALUES
+  (1, 'x', 'y'),
+  (2, '', 'z'),
+  (3, 'x', NULL),
+  (4, NULL, 'y')
+) AS t(id, c1, c2);
+
+query TT
+EXPLAIN SELECT c1 || 'a' || 'b' || c2 FROM string_concat_t;
+----
+logical_plan
+01)Projection: string_concat_t.c1 || Utf8("ab") || string_concat_t.c2 AS string_concat_t.c1 || Utf8("a") || Utf8("b") || string_concat_t.c2
+02)--TableScan: string_concat_t projection=[c1, c2]
+physical_plan
+01)ProjectionExec: expr=[c1@0 || ab || c2@1 as string_concat_t.c1 || Utf8("a") || Utf8("b") || string_concat_t.c2]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT
+EXPLAIN SELECT
+  c1 || 'a' || 'b' || 'c' || 'd' || c2 AS chained,
+  'a' || ('b' || ('c' || c1)) AS right_assoc,
+  (c1 || 'a') || ('b' || c2) AS balanced,
+  l1 || 'a' || 'b' || l2 AS large_utf8,
+  v1 || 'a' || 'b' || v2 AS utf8_view,
+  c1 || '' || 'a' || '' || c2 AS empty_lit,
+  c1 || 'a' || NULL || 'b' AS with_null
+FROM string_concat_t;
+----
+logical_plan
+01)Projection: string_concat_t.c1 || Utf8("abcd") || string_concat_t.c2 AS chained, Utf8("abc") || string_concat_t.c1 AS right_assoc, string_concat_t.c1 || Utf8("ab") || string_concat_t.c2 AS balanced, string_concat_t.l1 || LargeUtf8("ab") || string_concat_t.l2 AS large_utf8, string_concat_t.v1 || Utf8View("ab") || string_concat_t.v2 AS utf8_view, string_concat_t.c1 || Utf8("a") || string_concat_t.c2 AS empty_lit, Utf8(NULL) AS with_null
+02)--TableScan: string_concat_t projection=[c1, c2, l1, l2, v1, v2]
+physical_plan
+01)ProjectionExec: expr=[c1@0 || abcd || c2@1 as chained, abc || c1@0 as right_assoc, c1@0 || ab || c2@1 as balanced, l1@2 || ab || l2@3 as large_utf8, v1@4 || ab || v2@5 as utf8_view, c1@0 || a || c2@1 as empty_lit, NULL as with_null]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query ITTTTTTTT
+SELECT
+  id,
+  c1 || 'a' || 'b' || c2,
+  c1 || 'a' || 'b' || 'c' || 'd' || c2,
+  'a' || ('b' || ('c' || c1)),
+  (c1 || 'a') || ('b' || c2) AS balanced,
+  l1 || 'a' || 'b' || l2,
+  v1 || 'a' || 'b' || v2,
+  c1 || '' || 'a' || '' || c2,
+  c1 || 'a' || NULL || 'b'
+FROM string_concat_t
+ORDER BY id;
+----
+1 xaby xabcdy abcx xaby xaby xaby xay NULL
+2 abz abcdz abc abz abz abz az NULL
+3 NULL NULL abcx NULL NULL NULL NULL NULL
+4 NULL NULL NULL NULL NULL NULL NULL NULL
+
+statement ok
+DROP TABLE string_concat_t;
