@@ -5310,12 +5310,10 @@ mod tests {
                 &schema,
             ))?;
         let predicate_expr = predicate.predicate_expr().to_string();
-        assert!(predicate_expr.contains("42"), "{predicate_expr}");
-        assert!(predicate_expr.contains("<="), "{predicate_expr}");
-        assert!(
-            predicate_expr.contains(">=") || predicate_expr.contains("<= 42"),
-            "{predicate_expr}"
-        );
+        assert!(predicate_expr.contains("c1_min"), "{predicate_expr}");
+        assert!(predicate_expr.contains("c1_max"), "{predicate_expr}");
+        assert!(predicate_expr.contains("<= 42"), "{predicate_expr}");
+        assert!(predicate_expr.contains("42 <="), "{predicate_expr}");
         let stats = TestStatistics::new().with(
             "c1",
             ContainerStats::new_i32(
