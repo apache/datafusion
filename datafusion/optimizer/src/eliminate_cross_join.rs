@@ -408,8 +408,9 @@ fn find_inner_join(
 fn extract_possible_join_keys(expr: &Expr, join_keys: &mut JoinKeySet) {
     if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr {
         match op {
-            Operator::Eq => {
-                // insert handles ensuring  we don't add the same Join keys multiple times
+            // A join key runs once per input row. A volatile predicate,
+            // including a dependent scalar, belongs to the matching pair.
+            Operator::Eq if !expr.is_volatile() => {
                 join_keys.insert(left, right);
             }
             Operator::And => {

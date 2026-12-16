@@ -91,13 +91,17 @@ impl Consumer {
 pub(super) struct ExpressionUse {
     pub(super) root: usize,
     pub(super) path: Vec<usize>,
-    pub(super) guard: Option<Guard>,
+    pub(super) context: ExprContext,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Guard {
-    Case,
-    Other,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ExprContext {
+    #[default]
+    Direct,
+    FilterConjunct,
+    FilterDisjunct,
+    EagerArgument,
+    Guarded,
 }
 
 pub(super) fn prune_unreachable_case_branches(
@@ -236,78 +240,92 @@ pub(super) fn prune_unused_exists_payloads(plan: LogicalPlan) -> Result<LogicalP
     .data()
 }
 
-pub(super) fn visit_children(
-    expression: &Expr,
-    mut visit: impl FnMut(&Expr, usize, Option<Guard>) -> Result<()>,
-) -> Result<()> {
-    match expression {
-        Expr::Case(case) => {
-            if let Some(base) = &case.expr {
-                visit(base, 0, None)?;
-            }
-            // A NULL base skips even the first comparison in a simple CASE.
-            let start = usize::from(case.expr.is_some());
-            for (i, (when, then)) in case.when_then_expr.iter().enumerate() {
-                visit(
-                    when,
-                    start + 2 * i,
-                    (i > 0 || case.expr.is_some()).then_some(Guard::Case),
-                )?;
-                visit(then, start + 2 * i + 1, Some(Guard::Case))?;
-            }
-            if let Some(otherwise) = &case.else_expr {
-                visit(
-                    otherwise,
-                    start + 2 * case.when_then_expr.len(),
-                    Some(Guard::Case),
-                )?;
-            }
-        }
-        Expr::ScalarFunction(function) if function.func.evaluates_until_non_null() => {
-            for (i, arg) in function.args.iter().enumerate() {
-                visit(arg, i, (i > 0).then_some(Guard::Other))?;
-            }
-        }
-        Expr::ScalarFunction(function) if function.func.short_circuits() => {
-            let partition = function.func.conditional_arguments(&function.args);
-            for (i, arg) in function.args.iter().enumerate() {
-                let eager = partition.as_ref().is_some_and(|(eager, _)| {
-                    eager.iter().any(|&a| std::ptr::eq(a, arg))
-                });
-                visit(arg, i, (!eager).then_some(Guard::Other))?;
-            }
-        }
-        Expr::AggregateFunction(function)
-            if let Some(filter) = &function.params.filter =>
+impl ExprContext {
+    pub(super) fn root(plan: &LogicalPlan) -> Self {
+        if let LogicalPlan::Filter(filter) = plan
+            && let Expr::BinaryExpr(binary) = &filter.predicate
         {
-            let count = function.params.args.len();
-            visit(filter, count, None)?;
-            for (i, arg) in function.params.args.iter().enumerate() {
-                visit(arg, i, Some(Guard::Other))?;
-            }
-            for (i, sort) in function.params.order_by.iter().enumerate() {
-                visit(&sort.expr, count + 1 + i, Some(Guard::Other))?;
+            match binary.op {
+                Operator::And => return Self::FilterConjunct,
+                Operator::Or => return Self::FilterDisjunct,
+                _ => {}
             }
         }
-        Expr::BinaryExpr(binary)
-            if binary.op == Operator::And || binary.op == Operator::Or =>
-        {
-            visit(&binary.left, 0, None)?;
-            visit(&binary.right, 1, Some(Guard::Other))?;
+        Self::Direct
+    }
+
+    pub(super) fn guarded(self) -> bool {
+        matches!(self, Self::Guarded | Self::FilterDisjunct)
+    }
+
+    // The predicate rule follows AND and OR from the filter root. A comparison
+    // or a conditional operator starts a value expression instead.
+    pub(super) fn child_contexts(
+        self,
+        expression: &Expr,
+    ) -> impl Fn(usize) -> Self + use<> {
+        enum Children {
+            Uniform(ExprContext),
+            OnlyEager(usize),
+            ByArgument(Vec<ExprContext>),
         }
-        _ => {
-            let guard =
-                matches!(expression, Expr::Lambda(_) | Expr::HigherOrderFunction(_))
-                    .then_some(Guard::Other);
-            let mut ordinal = 0;
-            expression.apply_children(|child| {
-                visit(child, ordinal, guard)?;
-                ordinal += 1;
-                Ok(TreeNodeRecursion::Continue)
-            })?;
+        let children = match expression {
+            Expr::BinaryExpr(binary)
+                if matches!(self, Self::FilterConjunct | Self::FilterDisjunct)
+                    && matches!(binary.op, Operator::And | Operator::Or) =>
+            {
+                Children::Uniform(if binary.op == Operator::Or {
+                    Self::FilterDisjunct
+                } else {
+                    self
+                })
+            }
+            _ if self.guarded() => Children::Uniform(Self::Guarded),
+            // In a simple CASE a NULL base skips even the first comparison.
+            Expr::Case(_) => Children::OnlyEager(0),
+            Expr::BinaryExpr(binary)
+                if matches!(binary.op, Operator::And | Operator::Or) =>
+            {
+                Children::OnlyEager(0)
+            }
+            Expr::ScalarFunction(function)
+                if function.func.evaluates_until_non_null() =>
+            {
+                Children::OnlyEager(0)
+            }
+            Expr::ScalarFunction(function) if function.func.short_circuits() => {
+                let partition = function.func.conditional_arguments(&function.args);
+                let contexts = function
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        if partition.as_ref().is_some_and(|(eager, _)| {
+                            eager.iter().any(|&a| std::ptr::eq(a, arg))
+                        }) {
+                            Self::EagerArgument
+                        } else {
+                            Self::Guarded
+                        }
+                    })
+                    .collect();
+                Children::ByArgument(contexts)
+            }
+            Expr::AggregateFunction(function) if function.params.filter.is_some() => {
+                Children::OnlyEager(function.params.args.len())
+            }
+            Expr::Lambda(_) | Expr::HigherOrderFunction(_) => {
+                Children::Uniform(Self::Guarded)
+            }
+            _ if self == Self::FilterConjunct => Children::Uniform(Self::EagerArgument),
+            _ => Children::Uniform(self),
+        };
+        move |ordinal| match &children {
+            Children::Uniform(context) => *context,
+            Children::OnlyEager(i) if ordinal == *i => Self::EagerArgument,
+            Children::ByArgument(contexts) => contexts[ordinal],
+            _ => Self::Guarded,
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -367,15 +385,15 @@ mod tests {
         assert_eq!(
             slots
                 .iter()
-                .map(|slot| (slot.path.as_slice(), slot.guard))
+                .map(|slot| (slot.path.as_slice(), slot.context))
                 .collect::<Vec<_>>(),
             [
-                (&[0, 0][..], None),
-                (&[0, 1], Some(Guard::Case)),
-                (&[0, 2, 1], Some(Guard::Case)),
-                (&[0, 2, 2], Some(Guard::Case)),
-                (&[0, 3, 1], Some(Guard::Case)),
-                (&[1], None),
+                (&[0, 0][..], ExprContext::EagerArgument),
+                (&[0, 1], ExprContext::Guarded),
+                (&[0, 2, 1], ExprContext::Guarded),
+                (&[0, 2, 2], ExprContext::Guarded),
+                (&[0, 3, 1], ExprContext::Guarded),
+                (&[1], ExprContext::Direct),
             ],
         );
         Ok(())
@@ -423,8 +441,8 @@ mod tests {
     #[test]
     fn function_selection_uses_the_contract_not_the_name() -> Result<()> {
         for (null_prefix, expected) in [
-            (true, [None, Some(Guard::Other)]),
-            (false, [Some(Guard::Other), None]),
+            (true, [ExprContext::EagerArgument, ExprContext::Guarded]),
+            (false, [ExprContext::Guarded, ExprContext::EagerArgument]),
         ] {
             let udf = ScalarUDF::new_from_impl(Conditional {
                 signature: Signature::any(2, Volatility::Volatile),
@@ -432,7 +450,7 @@ mod tests {
             });
             let expr = udf.call(vec![scalar()?, scalar()?]);
             let slots = uses(expr)?;
-            assert_eq!([slots[0].guard, slots[1].guard], expected);
+            assert_eq!([slots[0].context, slots[1].context], expected);
         }
         Ok(())
     }

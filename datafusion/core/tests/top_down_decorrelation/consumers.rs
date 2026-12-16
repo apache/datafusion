@@ -328,6 +328,143 @@ async fn correlated_membership_keeps_null_aware_keys_with_an_independent_cast()
 }
 
 #[tokio::test]
+async fn conditional_scalar_stays_above_the_join() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k
+               FROM (VALUES (1), (2), (3)) o(k)
+               CROSS JOIN (VALUES (1, 7), (2, 9), (3, 11)) b(k, cost)
+               WHERE b.k = o.k AND b.cost = CASE WHEN o.k <> 2 THEN (
+                   SELECT i.cost FROM (VALUES (1, 7), (2, 8), (2, 9), (3, 0)) i(k, cost)
+                   WHERE i.k = o.k
+               ) ELSE 9 END";
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+        &run(&ctx, sql).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_exists_in_a_filter_keeps_its_binding() -> DFResult<()> {
+    let ctx = enabled()?;
+    run(
+        &ctx,
+        "CREATE TABLE probes (x BIGINT) AS VALUES (1), (3), (3)",
+    )
+    .await?;
+    run(
+        &ctx,
+        "CREATE TABLE candidates (k BIGINT) AS VALUES (1), (2)",
+    )
+    .await?;
+    run(&ctx, "CREATE TABLE matches (v BIGINT) AS VALUES (2)").await?;
+    let exists = "EXISTS (SELECT 1 FROM matches j WHERE j.v = i.k)";
+    for predicate in [
+        format!("o.x = i.k OR {exists}"),
+        format!("o.x = i.k OR (i.k > 0 AND {exists})"),
+        format!("NOT (o.x <> i.k AND NOT {exists})"),
+        format!("CASE WHEN o.x = i.k THEN true ELSE {exists} END"),
+        format!("COALESCE(CASE WHEN o.x = i.k THEN true END, {exists})"),
+        format!("o.x = i.k OR (CASE WHEN {exists} THEN 1 ELSE 0 END) + 1 = 2"),
+        "o.x = i.k OR (SELECT count(*) FROM matches j WHERE j.v = i.k) > 0".into(),
+    ] {
+        let sql = format!(
+            "SELECT o.x FROM probes o WHERE EXISTS (
+                 SELECT 1 FROM candidates i WHERE {predicate}
+             )"
+        );
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+", "| x |", "+---+", "| 1 |", "| 3 |", "| 3 |", "+---+"
+            ],
+            &run(&ctx, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_membership_keeps_the_probe_and_the_filter_together() -> DFResult<()> {
+    let ctx = enabled()?;
+    for predicate in [
+        "coalesce(nullif(i.k = o.k, false), EXISTS (
+             SELECT 1 FROM (VALUES (1)) j(v) WHERE j.v = i.k
+         ))",
+        "i.k = o.k OR (SELECT count(*) FROM (VALUES (1)) j(v) WHERE j.v = i.k) > 0",
+        "i.k = o.k OR EXISTS (SELECT 1 FROM (VALUES (1)) j(v) WHERE j.v = i.k)",
+    ] {
+        for (probe, op, expected) in [
+            ("o.mark", "IN", ["true", "NULL", "false", "NULL", "false"]),
+            (
+                "6 / o.p",
+                "NOT IN",
+                ["false", "NULL", "true", "NULL", "false"],
+            ),
+            (
+                "6 / o.p",
+                "> ANY",
+                ["false", "true", "true", "NULL", "false"],
+            ),
+            (
+                "6 / o.p",
+                "< ALL",
+                ["false", "false", "false", "NULL", "false"],
+            ),
+        ] {
+            let sql = format!(
+                "SELECT CASE WHEN ask THEN {probe} {op} (
+                     SELECT nullif(i.k, 2) FROM (VALUES (1), (2)) i(k)
+                     WHERE {predicate}
+                 ) ELSE false END AS answer
+                 FROM (VALUES (1, 1, 6, 1, true), (2, 2, 3, 2, true), (3, 3, 2, 3, true),
+                              (4, NULL, NULL, 1, true), (5, 0, 0, 1, false)) o(id, mark, p, k, ask)
+                 ORDER BY id"
+            );
+            let rows = run(&ctx, &sql).await?;
+            let mut answers = Vec::new();
+            for batch in rows {
+                for row in 0..batch.num_rows() {
+                    answers.push(
+                        ScalarValue::try_from_array(batch.column(0), row)?.to_string(),
+                    );
+                }
+            }
+            assert_eq!(answers, expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_membership_preserves_non_nullable_results() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = |ask| {
+        format!(
+            "SELECT CASE WHEN ask THEN 6 / o.p IN (
+             SELECT k FROM (VALUES (1), (2)) i(k) WHERE i.k = o.x
+         ) ELSE false END AS hit
+         FROM (VALUES (1, 6, true), (2, 0, {ask})) o(x, p, ask)"
+        )
+    };
+    let frame = ctx.sql(&sql(false)).await?;
+    assert!(!frame.schema().field(0).is_nullable());
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+-------+",
+            "| hit   |",
+            "+-------+",
+            "| false |",
+            "| true  |",
+            "+-------+"
+        ],
+        &frame.collect().await?
+    );
+    let err = run(&ctx, &sql(true)).await.unwrap_err().to_string();
+    assert!(err.contains("Divide by zero"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn case_over_correlated_set_replaces_each_exists_in_place() -> DFResult<()> {
     let ctx = enabled()?;
     let set =
@@ -795,6 +932,25 @@ async fn volatile_case_base_and_coalesce_prefix_remain_single_evaluations() -> D
 }
 
 #[tokio::test]
+async fn eager_case_and_coalesce_inputs_check_scalar_cardinality() -> DFResult<()> {
+    let ctx = enabled()?;
+    let scalar = "(SELECT i.k FROM (VALUES (1), (2), (2)) i(k) WHERE i.k = o.k)";
+    for expr in [
+        format!("COALESCE({scalar}, 7)"),
+        format!("CASE {scalar} WHEN 1 THEN 1 ELSE 7 END"),
+    ] {
+        let sql = |k| format!("SELECT {expr} AS v FROM (VALUES (1), ({k})) o(k)");
+        datafusion::assert_batches_sorted_eq!(
+            ["+---+", "| v |", "+---+", "| 1 |", "| 7 |", "+---+"],
+            &run(&ctx, &sql(3)).await?
+        );
+        let err = run(&ctx, &sql(2)).await.unwrap_err().to_string();
+        assert!(err.contains("more than one row"), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn inactive_independent_scalar_skips_the_build() -> DFResult<()> {
     let ctx = enabled()?;
     let sql = "SELECT CASE WHEN active THEN
@@ -1104,6 +1260,39 @@ async fn volatile_correlated_scalar_runs_per_selected_outer_occurrence() -> DFRe
         ],
         &rows
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_predicates_in_aggregate_inputs() -> DFResult<()> {
+    let ctx = enabled()?;
+    let exists = "EXISTS (SELECT 1 FROM generate_series(1, 2) i(k)
+                         WHERE k = o.x AND 10 / (o.x - 2) <> 0)";
+    let values = "(SELECT k FROM (VALUES (1), (2)) i(k) WHERE k = o.x)";
+    for expr in [
+        format!("bool_or({exists}) FILTER (WHERE active)"),
+        format!("bool_or(CASE WHEN active THEN {exists} END)"),
+        format!("count(*) FILTER (WHERE active AND {exists}) > 0"),
+        format!("bool_or(1 / (2 - o.x) IN {values}) FILTER (WHERE active)"),
+        format!("count(*) FILTER (WHERE active AND 2 / (2 - o.x) > ANY {values}) > 0"),
+    ] {
+        let sql = format!(
+            "SELECT {expr} AS answer FROM (VALUES (1, true), (2, false)) o(x, active)"
+        );
+        datafusion::assert_batches_eq!(
+            [
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| true   |",
+                "+--------+"
+            ],
+            &run(&ctx, &sql).await?
+        );
+        let selected = sql.replace("(2, false)", "(2, true)");
+        let err = run(&ctx, &selected).await.unwrap_err().to_string();
+        assert!(err.contains("Divide by zero"), "{err}");
+    }
     Ok(())
 }
 

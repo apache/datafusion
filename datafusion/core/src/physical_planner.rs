@@ -470,7 +470,9 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    fn collect_scalar_subqueries(plan: &LogicalPlan) -> IndexMap<Subquery, ScalarUse> {
+    fn collect_scalar_subqueries(
+        plan: &LogicalPlan,
+    ) -> Result<IndexMap<Subquery, ScalarUse>> {
         let mut subqueries = IndexMap::new();
         let mut pending = vec![(plan, false)];
         while let Some((node, in_recursive_term)) = pending.pop() {
@@ -493,7 +495,13 @@ impl DefaultPhysicalPlanner {
                         let once = match node {
                             LogicalPlan::Projection(p) => at_most_one(&p.input),
                             LogicalPlan::Filter(f) => at_most_one(&f.input),
-                            _ => false,
+                            LogicalPlan::Join(join) => return not_impl_err!(
+                                "{} join conditions cannot evaluate a dependent scalar",
+                                join.join_type
+                            ),
+                            _ => return not_impl_err!(
+                                "A dependent scalar requires a filter or projection"
+                            ),
                         };
                         let repeated =
                             in_recursive_term || !once || subqueries.contains_key(sq);
@@ -506,8 +514,7 @@ impl DefaultPhysicalPlanner {
                         );
                     }
                     Ok(TreeNodeRecursion::Continue)
-                })
-                .expect("infallible");
+                })?;
             }
             // Even a one-row recursive term can request the same scalar on
             // every iteration. The static term runs just once.
@@ -523,7 +530,7 @@ impl DefaultPhysicalPlanner {
                 );
             }
         }
-        subqueries
+        Ok(subqueries)
     }
 
     /// Create a physical plan from a logical plan.
@@ -563,7 +570,7 @@ impl DefaultPhysicalPlanner {
             let all_subqueries = if options.enable_physical_uncorrelated_scalar_subquery
                 || options.enable_top_down_decorrelation
             {
-                Self::collect_scalar_subqueries(logical_plan)
+                Self::collect_scalar_subqueries(logical_plan)?
             } else {
                 IndexMap::new()
             };

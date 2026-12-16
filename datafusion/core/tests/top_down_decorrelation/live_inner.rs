@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -300,6 +300,94 @@ async fn repeated_calls_to_exists_share_the_input() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn conditional_exists_preserves_derived_inputs() -> DFResult<()> {
+    for body in [
+        "SELECT k FROM live WHERE k <= o.x ORDER BY k OFFSET 1 LIMIT 1",
+        "SELECT DISTINCT k FROM (SELECT k FROM live UNION ALL SELECT 1) i
+         WHERE k <= o.x OFFSET 1",
+        "SELECT k FROM (SELECT k, row_number() OVER (ORDER BY k) AS n FROM live) i
+         WHERE k <= o.x AND n = 2",
+        "SELECT k FROM (SELECT k FROM live ORDER BY k DESC LIMIT 2) i WHERE k <= o.x",
+        "SELECT k FROM live i WHERE i.k <= o.x AND EXISTS (
+           SELECT 1 FROM (VALUES (2)) j(k) WHERE j.k = i.k
+         )",
+        "SELECT k FROM live i WHERE i.k <= o.x AND i.k IN (
+           SELECT v FROM (VALUES (2), (NULL)) j(v) WHERE j.v = i.k OR j.v IS NULL
+         )",
+    ] {
+        check_input_reuse(
+            &format!("NOT EXISTS ({body})"),
+            ["true", "true", "false", "false"],
+            3,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_membership_shares_only_the_requested_source() -> DFResult<()> {
+    for expr in [
+        "o.x IN (SELECT i.k FROM live i WHERE i.k <= o.x)",
+        "o.x IN (SELECT i.k FROM (VALUES (1), (2), (4)) i(k)
+                 WHERE CASE WHEN i.k > o.x THEN false ELSE EXISTS (
+                     SELECT 1 FROM live j WHERE j.k = i.k
+                 ) END)",
+    ] {
+        check_input_reuse(expr, ["true", "true", "true", "false"], 3).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_exists_respects_the_selected_rows() -> DFResult<()> {
+    let predicate = "EXISTS (SELECT 1 FROM live WHERE k = o.x AND 10 / (o.x - 2) <> 0)";
+    for expr in [
+        format!(
+            "COALESCE(CASE WHEN active THEN NULL::BOOLEAN ELSE false END, {predicate})"
+        ),
+        format!("NVL(CASE WHEN active THEN NULL::BOOLEAN ELSE false END, {predicate})"),
+        format!("(active IS TRUE) AND {predicate}"),
+        format!("NOT ((active IS NOT TRUE) OR NOT {predicate})"),
+    ] {
+        for active in [false, true] {
+            let (ctx, source) = stream_fixture(true, false, 3)?;
+            let (send, receive) = mpsc::unbounded_channel();
+            if active {
+                send.send(Ok(Some(1))).unwrap();
+                send.send(Ok(Some(2))).unwrap();
+            } else {
+                send.send(Err(DataFusionError::Execution("unused input".into())))
+                    .unwrap();
+            }
+            drop(send);
+            *source.feed.lock().unwrap() = Some(receive);
+            let sql = format!(
+                "SELECT {expr} AS answer FROM (VALUES
+                  (1, {active}), (1, {active}), (2, false), (2, NULL), (NULL, {active})
+                 ) o(x, active) ORDER BY x NULLS LAST"
+            );
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            let results: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| batch.column(0).as_boolean().iter())
+                .collect();
+            assert_eq!(
+                results,
+                [active, active, false, false, false].map(Some),
+                "{sql}"
+            );
+            assert_eq!(
+                source.counts.starts.load(Ordering::SeqCst),
+                usize::from(active),
+                "{sql}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_calls_to_a_scalar_share_the_input() -> DFResult<()> {
     check_input_reuse(
         "(SELECT k FROM live WHERE k = o.x)",
@@ -491,6 +579,53 @@ async fn repeated_calls_do_not_reopen_a_live_input() -> DFResult<()> {
         }
         assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
         assert_cancelled(&counts).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn eager_exists_selectors_stop_at_the_first_match() -> DFResult<()> {
+    let exists = "EXISTS (SELECT 1 FROM live WHERE k = o.x)";
+    for expr in [
+        format!("CASE WHEN {exists} THEN 1 ELSE 0 END = 1"),
+        format!("CASE {exists} WHEN true THEN 1 ELSE 0 END = 1"),
+        format!("COALESCE({exists}, false)"),
+        format!("{exists} AND o.x > 0"),
+        format!("{exists} OR o.x < 0"),
+    ] {
+        for active in [true, false] {
+            let (ctx, feed, counts) = live_fixture(true)?;
+            feed.send(Ok(Some(1))).unwrap();
+            let input = if active {
+                "(VALUES (1))"
+            } else {
+                "(SELECT value FROM generate_series(1, 3) WHERE value < 0)"
+            };
+            let sql = format!("SELECT {expr} AS found FROM {input} o(x)");
+            let rows = tokio::time::timeout(DEADLINE, ctx.sql(&sql).await?.collect())
+                .await
+                .expect(&sql)?;
+            if active {
+                datafusion::assert_batches_eq!(
+                    [
+                        "+-------+",
+                        "| found |",
+                        "+-------+",
+                        "| true  |",
+                        "+-------+"
+                    ],
+                    &rows
+                );
+                assert_cancelled(&counts).await;
+            } else {
+                assert!(rows.iter().all(|batch| batch.num_rows() == 0), "{sql}");
+            }
+            assert_eq!(
+                counts.starts.load(Ordering::SeqCst),
+                usize::from(active),
+                "{sql}"
+            );
+        }
     }
     Ok(())
 }

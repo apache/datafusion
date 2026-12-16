@@ -27,7 +27,7 @@ use datafusion_expr::{
 use crate::analyzer::AnalyzerRule;
 use crate::utils::{set_operation, unalias};
 
-use consumer::{Consumer, ExpressionUse, Guard};
+use consumer::{Consumer, ExprContext, ExpressionUse};
 
 #[derive(Debug)]
 pub(crate) struct TopDownDecorrelation;
@@ -378,6 +378,7 @@ impl BindingIndex {
         let mut visit_expr = |index: &mut Self, expr: &Expr, edge, inputs| {
             let mut usage = ExpressionUse {
                 root,
+                context: ExprContext::root(plan),
                 ..Default::default()
             };
             root += 1;
@@ -526,18 +527,19 @@ impl BindingIndex {
                 Err(error) => self.unresolved.push(error),
             }
         }
-        let parent_guard = usage.guard;
-        consumer::visit_children(expr, |child, ordinal, guard| {
+        let parent = usage.context;
+        let context = parent.child_contexts(expr);
+        let mut ordinal = 0;
+        expr.apply_children(|child| {
             usage.path.push(ordinal);
-            // An enclosing CASE still controls EXISTS inside a short-circuiting function.
-            if parent_guard.is_none() || guard == Some(Guard::Case) {
-                usage.guard = guard;
-            }
-            let result = self.expression(child, evaluation, inputs, scopes, usage);
+            usage.context = context(ordinal);
+            ordinal += 1;
+            self.expression(child, evaluation, inputs, scopes, usage)?;
             usage.path.pop();
-            usage.guard = parent_guard;
-            result
-        })
+            usage.context = parent;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
     }
 
     fn dependent(

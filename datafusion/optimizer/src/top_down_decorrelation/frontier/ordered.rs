@@ -16,7 +16,7 @@ use crate::simplify_expressions::ExprSimplifier;
 
 use super::*;
 
-pub(super) fn has_ordered(plan: &LogicalPlan) -> Result<bool> {
+pub(in crate::top_down_decorrelation) fn has_ordered(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|plan| {
         Ok(matches!(
             plan,
@@ -152,7 +152,9 @@ pub(super) fn supports_sort(
     Ok(true)
 }
 
-pub(super) fn slice_bounds(limit: &Limit) -> Result<Option<(u64, Option<u64>)>> {
+pub(in crate::top_down_decorrelation) fn slice_bounds(
+    limit: &Limit,
+) -> Result<Option<(u64, Option<u64>)>> {
     let mut bounds = limit.clone();
     // SQL and the physical Limit evaluate bounds in an empty scope. Only fold
     // native constant expressions here. An unresolved parameter, capture or UDF

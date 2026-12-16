@@ -878,9 +878,22 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #exists_subquery_with_offset_in_disjunction
-#not de-correlated, errors rather than returning wrong rows
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT t1_id, t1_name FROM t1 WHERE t1_id > 40 OR EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE t1_id > 40 OR EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+----
+44 d
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #exists_subquery_with_limit0_and_offset
 #de-correlated, limit 0 is empty whatever the offset

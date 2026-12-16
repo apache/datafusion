@@ -1803,6 +1803,9 @@ impl LogicalPlan {
                 produce_one_row, ..
             }) => usize::from(*produce_one_row),
             LogicalPlan::Subquery(Subquery { subquery, .. }) => subquery.min_rows(),
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                cte.continuation().min_rows()
+            }
             LogicalPlan::Limit(limit) => {
                 match (limit.get_skip_type(), limit.get_fetch_type()) {
                     (Ok(SkipType::Literal(skip)), Ok(FetchType::Literal(fetch))) => fetch
@@ -1833,7 +1836,7 @@ impl LogicalPlan {
             | LogicalPlan::Show(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Extension(_)
-            | LogicalPlan::MaterializedCte(_) => 0,
+            | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => 0,
         }
     }
 
@@ -7279,6 +7282,14 @@ mod tests {
             .filter(lit(true))?
             .build()?;
         assert_eq!(filter.min_rows(), 0);
+
+        let cte = crate::MaterializedCteBuilder::new("t", no_rows.clone());
+        let scan = LogicalPlan::from(cte.scan());
+        assert_eq!(scan.min_rows(), 0);
+        let continuation = LogicalPlanBuilder::from(scan)
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+            .build()?;
+        assert_eq!(LogicalPlan::from(cte.build(continuation)?).min_rows(), 1);
 
         let aggregate = LogicalPlanBuilder::from(no_rows)
             .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?

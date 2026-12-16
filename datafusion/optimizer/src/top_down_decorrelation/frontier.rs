@@ -95,7 +95,7 @@ pub(super) fn rewrite(
         let ordered = has_domain && ordered::has_ordered(&dep.right)?;
         let shared = sharing::has_shared_input(&dep.right)?;
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
-            && dep.usage.guard == Some(Guard::Case);
+            && dep.usage.context == ExprContext::Guarded;
         // Simple lateral filters can use a direct join without collecting
         // the distinct bindings first.
         domain_scans |= dep.nested_capture
@@ -129,11 +129,11 @@ pub(super) fn rewrite(
             Consumer::Single { at_most_one } => {
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
-                        || has_domain && dep.usage.guard.is_none())
+                        || has_domain && !dep.usage.context.guarded())
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
-                    || has_domain && dep.usage.guard.is_none()
+                    || has_domain && !dep.usage.context.guarded()
             }
             Consumer::Apply(kind) => {
                 matches!(kind, JoinType::Inner | JoinType::Left)
@@ -814,7 +814,7 @@ fn can_use_frontier(
 
 // These expressions remain above the rewritten input and are not evaluated
 // while building a binding domain.
-fn independent_expression(expr: &Expr) -> Result<bool> {
+pub(super) fn independent_expression(expr: &Expr) -> Result<bool> {
     Ok(!expr.exists(|expr| {
         Ok(subquery(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
     })?)
@@ -842,6 +842,36 @@ fn retained_projection(
         ))
     })?;
     Ok(has_consumer && !unsupported)
+}
+
+pub(super) fn can_join_local_predicate(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    if !matches!(
+        expr,
+        Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)
+    ) {
+        return Ok(false);
+    }
+    let Some((query, consumer)) = Consumer::from_expr(expr)? else {
+        return Ok(false);
+    };
+    if !query.outer_ref_columns.iter().all(|capture| {
+        matches!(capture, Expr::OuterReferenceColumn(field, column)
+            if demand::unique_capture(schema, field, column).is_some())
+    }) {
+        return Ok(false);
+    }
+    // A conditional EXISTS already runs on demand. A mark join may evaluate
+    // both the probe and the input before the enclosing expression needs them.
+    if let Consumer::Mark(mark) = consumer {
+        let context = RewriteContext {
+            scans: ScanMode::Snapshot,
+            ..Default::default()
+        };
+        return Ok(!mark.left.iter().any(Expr::contains_outer)
+            && supports_mark(&mark, query, schema)?
+            && can_use_frontier(&query.subquery, true, false, context.speculative())?);
+    }
+    Ok(true)
 }
 
 fn supports_mark(

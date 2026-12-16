@@ -5,10 +5,11 @@
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
-use datafusion_expr::expr::Exists;
+use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
-use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, Operator, lit};
+use datafusion_expr::utils::split_conjunction;
+use datafusion_expr::{ExprSchemable, LogicalPlanBuilder, MaterializedCteBuilder, lit};
 
 use super::*;
 use crate::utils::is_repeatable;
@@ -31,83 +32,99 @@ pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan>
             }
         };
         let input = Arc::clone(input);
-        let selection = if matches!(input.as_ref(), LogicalPlan::Aggregate(_)) {
-            Selection::Guarded
-        } else if let LogicalPlan::Filter(filter) = &node
-            && let Expr::BinaryExpr(binary) = &filter.predicate
-            && binary.op == Operator::And
-        {
-            Selection::Conjunction
-        } else {
-            Selection::Direct
-        };
+        let context = ExprContext::root(&node);
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
             let name = names.save(&expr);
-            Ok(lower(expr, &input, selection)?.update_data(|expr| name.restore(expr)))
+            Ok(lower(expr, &input, context)?.update_data(|expr| name.restore(expr)))
         })
     })
     .data()
 }
 
-#[derive(Clone, Copy)]
-enum Selection {
-    Direct,
-    Conjunction,
-    Conjunct,
-    Guarded,
-    Case,
+fn is_dependent_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(call) if call.func.inner().is::<DependentScalar>())
+}
+
+// Pulling a correlated conjunct into a join would separate the call from
+// the filter that supplies its binding. Independent conjuncts stay local.
+fn requires_bound_filter(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        if let LogicalPlan::Filter(filter) = node {
+            for expr in split_conjunction(&filter.predicate) {
+                if expr.contains_outer() && expr.exists(|e| Ok(is_dependent_call(e)))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
 }
 
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn lower(
     expr: Expr,
     input: &LogicalPlan,
-    selection: Selection,
+    context: ExprContext,
 ) -> Result<Transformed<Expr>> {
+    // An eager selector still needs an outer row. A mark join could open an
+    // unused input or wait for EOF after the first match on a live stream.
     if let Expr::Exists(exists) = &expr
-        && matches!(selection, Selection::Case)
+        && (matches!(context, ExprContext::Guarded | ExprContext::EagerArgument)
+            || context == ExprContext::FilterDisjunct
+                && frontier::ordered::has_ordered(&exists.subquery.subquery)?
+            || requires_bound_filter(&exists.subquery.subquery)?)
     {
-        return lower_guarded_exists(&expr, exists, input).map(Transformed::yes);
+        return lower_exists(&expr, exists, input).map(Transformed::yes);
     }
+    if let Expr::InSubquery(InSubquery {
+        subquery,
+        expr: probe,
+        ..
+    })
+    | Expr::SetComparison(SetComparison {
+        subquery,
+        expr: probe,
+        ..
+    }) = &expr
+        && subquery.subquery.schema().fields().len() == 1
+        && frontier::independent_expression(probe)?
+        && (requires_bound_filter(&subquery.subquery)?
+            || context == ExprContext::Guarded
+                && !subquery.outer_ref_columns.is_empty()
+                && !frontier::can_join_local_predicate(&expr, input.schema())?)
+        && let Some(result) = dependent(&expr, subquery, input)?
+    {
+        return Ok(Transformed::yes(result));
+    }
+    let above_aggregate = matches!(input, LogicalPlan::Aggregate(_));
     if let Expr::ScalarSubquery(subquery) = &expr
         && !subquery.outer_ref_columns.is_empty()
-        && (!matches!(selection, Selection::Direct)
+        && (context != ExprContext::Direct
+            || above_aggregate
             || has_aggregate(&subquery.subquery)?
             || subquery.subquery.exists(|plan| {
                 Ok(matches!(plan, LogicalPlan::Extension(extension)
                     if extension.node.as_any().is::<TableFunctionExpansion>()))
             })?)
     {
-        if !matches!(selection, Selection::Guarded | Selection::Case)
+        if !context.guarded()
+            && !above_aggregate
             && let Some(grouped) = frontier::equality::grouped_scalar(subquery)?
         {
             return Ok(grouped);
         }
-        if let Some(result) = dependent(&expr, subquery, input, ScalarOutput::Value)? {
+        if let Some(result) = dependent(&expr, subquery, input)? {
             return Ok(Transformed::yes(result));
         }
     }
-    let child_selection = match (selection, &expr) {
-        (Selection::Case, _) | (_, Expr::Case(_)) => Selection::Case,
-        // The optimizer can split top-level filter conjuncts into separate
-        // filters. A short-circuiting value expression still selects its inputs.
-        (Selection::Conjunction, Expr::BinaryExpr(binary))
-            if binary.op == Operator::And =>
-        {
-            Selection::Conjunction
-        }
-        _ if expr.short_circuits() => Selection::Guarded,
-        (Selection::Conjunction, _) => Selection::Conjunct,
-        _ => selection,
-    };
-    expr.map_children(|child| lower(child, input, child_selection))
-}
-
-#[derive(Clone, Copy)]
-enum ScalarOutput {
-    Value,
-    Presence,
+    let child_contexts = context.child_contexts(&expr);
+    let mut ordinal = 0;
+    expr.map_children(|child| {
+        let child_context = child_contexts(ordinal);
+        ordinal += 1;
+        lower(child, input, child_context)
+    })
 }
 
 fn presence_input(input: LogicalPlan) -> Result<LogicalPlan> {
@@ -117,11 +134,7 @@ fn presence_input(input: LogicalPlan) -> Result<LogicalPlan> {
         .build()
 }
 
-fn lower_guarded_exists(
-    expr: &Expr,
-    exists: &Exists,
-    input: &LogicalPlan,
-) -> Result<Expr> {
+fn lower_exists(expr: &Expr, exists: &Exists, input: &LogicalPlan) -> Result<Expr> {
     let query = &exists.subquery;
     let scalar = if query.outer_ref_columns.is_empty()
         && query.subquery.all_out_ref_exprs().is_empty()
@@ -135,9 +148,9 @@ fn lower_guarded_exists(
             .with_scalar_occurrence()?,
         )
     } else {
-        dependent(expr, query, input, ScalarOutput::Presence)?.ok_or_else(|| {
+        dependent(expr, query, input)?.ok_or_else(|| {
             datafusion_common::not_impl_datafusion_err!(
-                "No demand-preserving plan for EXISTS in a conditional CASE branch"
+                "No demand-preserving plan for conditional EXISTS"
             )
         })?
     };
@@ -150,20 +163,61 @@ fn lower_guarded_exists(
     })
 }
 
-fn dependent(
-    expr: &Expr,
-    query: &Subquery,
-    input: &LogicalPlan,
-    output: ScalarOutput,
-) -> Result<Option<Expr>> {
-    if matches!(output, ScalarOutput::Presence)
-        && query.subquery.exists(|plan| {
-            Ok(matches!(plan, LogicalPlan::Projection(projection)
-                if projection.sql_bindings().is_some_and(|bindings|
-                    bindings.references.iter().any(|reference| reference.levels_out > 1))))
-        })?
-    {
-        return Ok(None);
+fn bound_mark(
+    mut expr: Expr,
+    body: LogicalPlan,
+    schema: &DFSchema,
+    slot: usize,
+) -> Result<(LogicalPlan, Expr)> {
+    let (Expr::InSubquery(InSubquery {
+        expr: probe,
+        subquery,
+        ..
+    })
+    | Expr::SetComparison(SetComparison {
+        expr: probe,
+        subquery,
+        ..
+    })) = &mut expr
+    else {
+        return internal_err!("expected a membership or quantified comparison");
+    };
+    // Compare one captured probe with the selected rows. The ordinary
+    // three-valued rewrite can inspect those rows more than once.
+    let (_, field) = probe.to_field(schema)?;
+    let field = Arc::unwrap_or_clone(field).with_name("__datafusion_mark_probe");
+    let left = ScalarCapture::plan(slot, Arc::new(field))?;
+    let argument =
+        std::mem::replace(probe.as_mut(), frontier::column_at(left.schema(), 0));
+    let right = MaterializedCteBuilder::new("__datafusion_mark_input", body);
+    let scan = LogicalPlan::from(right.scan());
+    let value = frontier::column_at(scan.schema(), 0).alias("__datafusion_mark_value");
+    subquery.subquery = Arc::new(
+        LogicalPlanBuilder::from(scan)
+            .project(vec![value])?
+            .build()?,
+    );
+    subquery.outer_ref_columns.clear();
+    let result = LogicalPlanBuilder::from(left)
+        .project(vec![expr])?
+        .build()?;
+    Ok((right.build(result)?.into(), argument))
+}
+
+fn dependent(expr: &Expr, query: &Subquery, input: &LogicalPlan) -> Result<Option<Expr>> {
+    let predicate = !matches!(expr, Expr::ScalarSubquery(_));
+    if predicate {
+        query.subquery.apply_with_subqueries(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && projection.sql_bindings().is_some_and(|bindings|
+                    bindings.references.iter().any(|reference| reference.levels_out > 1))
+            {
+                return datafusion_common::not_impl_err!(
+                    "Conditional predicate cannot bind a reference across multiple query scopes"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
     }
     let mut slots = Vec::with_capacity(query.outer_ref_columns.len());
     for capture in &query.outer_ref_columns {
@@ -180,7 +234,7 @@ fn dependent(
     let mut repeatable = true;
     let mut snapshot_scan = false;
     let has_aggregate = has_aggregate(&query.subquery)?;
-    let mut has_limit = false;
+    let mut has_scalar_limit = false;
     let admissible = !query.subquery.exists(|node| {
         match node {
             LogicalPlan::Projection(_)
@@ -202,14 +256,23 @@ fn dependent(
                 repeatable &=
                     frontier::aggregate::supports_aggregate(aggregate, true, false)?;
             }
-            // Fetch and offset must be fixed. The input may still depend
-            // on the current binding.
+            // Check the predicate after the original operators, including OFFSET.
+            LogicalPlan::Sort(_) | LogicalPlan::Distinct(_) | LogicalPlan::Window(_)
+                if predicate =>
+            {
+                repeatable = false;
+            }
             LogicalPlan::Limit(limit)
-                if matches!(output, ScalarOutput::Value)
+                if predicate && frontier::ordered::slice_bounds(limit)?.is_some() =>
+            {
+                repeatable = false;
+            }
+            LogicalPlan::Limit(limit)
+                if !predicate
                     && limit.fetch.is_some()
                     && !node.contains_outer_reference() =>
             {
-                has_limit = true;
+                has_scalar_limit = true;
                 repeatable = false;
             }
             LogicalPlan::TableScan(scan) => {
@@ -238,14 +301,27 @@ fn dependent(
             .first()
             .map_or_else(|| node.schema(), |input| input.schema());
         for expr in node.expressions() {
-            if expr.exists(|child| {
-                Ok(subquery(child).is_some()
+            if expr.apply(|child| {
+                if predicate
+                    && matches!(node, LogicalPlan::Filter(_))
+                    && (is_dependent_call(child)
+                        || frontier::can_join_local_predicate(child, input)?)
+                {
+                    repeatable = false;
+                    return Ok(TreeNodeRecursion::Jump);
+                }
+                if subquery(child).is_some()
                     || matches!(child, Expr::OuterReferenceColumn(..))
                         && (matches!(
                             node,
                             LogicalPlan::Values(_) | LogicalPlan::TableScan(_)
-                        ) || slots.iter().all(|(capture, _)| **capture != *child)))
-            })? {
+                        ) || slots.iter().all(|(capture, _)| **capture != *child))
+                {
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })? == TreeNodeRecursion::Stop
+            {
                 return Ok(true);
             }
             if repeatable && !matches!(node, LogicalPlan::Aggregate(_)) {
@@ -257,13 +333,20 @@ fn dependent(
     if !admissible {
         return Ok(None);
     }
-    if has_limit && !supports_limited_inputs(&query.subquery, ReadRequirement::Scalar)? {
+    if has_scalar_limit
+        && !supports_limited_inputs(&query.subquery, ReadRequirement::Scalar)?
+    {
         return Ok(None);
     }
     let body = bind_body(query.subquery.as_ref().clone(), &slots)?;
-    let body = match output {
-        ScalarOutput::Value => body,
-        ScalarOutput::Presence => presence_input(body)?,
+    let (body, probe) = match expr {
+        Expr::ScalarSubquery(_) => (body, None),
+        Expr::Exists(_) => (presence_input(body)?, None),
+        _ => {
+            let (body, argument) =
+                bound_mark(expr.clone(), body, input.schema(), slots.len())?;
+            (body, Some(argument))
+        }
     };
     let scalar = Subquery {
         subquery: Arc::new(body),
@@ -276,12 +359,10 @@ fn dependent(
             || input
                 .max_rows()
                 .is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
-    let allow_lookup = matches!(output, ScalarOutput::Value)
-        && repeatable
-        && !has_aggregate
-        && slots.len() == 1;
+    let allow_lookup = !predicate && repeatable && !has_aggregate && slots.len() == 1;
     let args = std::iter::once(Expr::ScalarSubquery(scalar))
         .chain(slots.into_iter().map(|(_, argument)| argument))
+        .chain(probe)
         .collect();
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),
@@ -366,8 +447,8 @@ fn bind_body(plan: LogicalPlan, slots: &[(&Expr, Expr)]) -> Result<LogicalPlan> 
     .data()
 }
 
-fn expression_guard(expr: &Expr) -> bool {
-    expr.exists(|node| Ok(node.short_circuits() && node.contains_scalar_subquery()))
+fn contains_subquery(expr: &Expr) -> bool {
+    expr.exists(|node| Ok(subquery(node).is_some()))
         .expect("infallible")
 }
 
@@ -388,7 +469,7 @@ impl InputDemands {
     }
 
     fn add(&mut self, expression: Expr) -> Result<Expr> {
-        let expression = lower(expression, &self.input, Selection::Direct)?.data;
+        let expression = lower(expression, &self.input, ExprContext::Direct)?.data;
         let mut columns: Vec<_> = self
             .input
             .schema()
@@ -422,18 +503,21 @@ impl InputDemands {
     }
 
     fn guarded(&mut self, expr: Expr, guard: Option<&Expr>) -> Result<Expr> {
-        if !expr.contains_scalar_subquery() || !expression_guard(&expr) && guard.is_none()
-        {
-            return Ok(expr);
-        }
         let expr = if let Some(guard) = guard {
+            if !contains_subquery(&expr) {
+                return Ok(expr);
+            }
             Expr::Case(datafusion_expr::expr::Case::new(
                 None,
                 vec![(Box::new(guard.clone()), Box::new(expr))],
                 None,
             ))
-        } else {
+        } else if expr
+            .exists(|node| Ok(node.short_circuits() && contains_subquery(node)))?
+        {
             expr
+        } else {
+            return Ok(expr);
         };
         self.add(expr)
     }
@@ -455,15 +539,18 @@ fn localize_aggregate_demands(
         };
         let params = &mut function.params;
         let guarded = params.filter.is_some()
-            && (params.args.iter().any(Expr::contains_scalar_subquery)
+            && (params.args.iter().any(contains_subquery)
                 || params
                     .order_by
                     .iter()
-                    .any(|sort| sort.expr.contains_scalar_subquery()));
-        if guarded {
+                    .any(|sort| contains_subquery(&sort.expr)));
+        if let Some(filter) = params.filter.take() {
             // FILTER selects the input before any guarded argument or sort key.
-            let filter = params.filter.take().expect("matched aggregate filter");
-            params.filter = Some(Box::new(demands.add(*filter)?));
+            params.filter = Some(Box::new(if guarded {
+                demands.add(*filter)?
+            } else {
+                demands.guarded(*filter, None)?
+            }));
         }
         let guard = guarded.then_some(params.filter.as_deref()).flatten();
         for arg in &mut params.args {
@@ -648,12 +735,8 @@ fn lateral_values_demands(
                     subquery: source,
                     spans: Spans::new(),
                 };
-                let Some(expression) = dependent(
-                    &Expr::ScalarSubquery(scalar.clone()),
-                    &scalar,
-                    &left,
-                    ScalarOutput::Value,
-                )?
+                let Some(expression) =
+                    dependent(&Expr::ScalarSubquery(scalar.clone()), &scalar, &left)?
                 else {
                     return Ok(original());
                 };

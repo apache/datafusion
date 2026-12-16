@@ -154,7 +154,7 @@ impl Frontier<'_> {
     ) -> Result<Option<(RewrittenSubtree, ScalarValue)>> {
         let dependency = &self.index.dependencies[id];
         if !matches!(dependency.consumer, Consumer::Single { at_most_one: true })
-            || dependency.usage.guard.is_some()
+            || dependency.usage.context.guarded()
         {
             return Ok(None);
         }
