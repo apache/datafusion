@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use crate::scalar_subquery::ScalarSubqueryExpr;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
 
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{JoinType, Result, ScalarValue};
+use datafusion_common::{HashMap, JoinType, Result, ScalarValue};
 use datafusion_expr::sort_properties::SortProperties;
 use datafusion_physical_expr_common::physical_expr::{
     format_physical_expr_list, is_volatile,
@@ -336,10 +335,15 @@ impl From<EquivalenceClass> for Vec<Arc<dyn PhysicalExpr>> {
     }
 }
 
-type AugmentedMapping<'a> = IndexMap<
-    &'a Arc<dyn PhysicalExpr>,
-    (&'a ProjectionTargets, Option<&'a EquivalenceClass>),
->;
+/// A [`ProjectionMapping`] paired with the subset of its entries whose source
+/// belongs to an [`EquivalenceClass`].
+///
+/// Exact source lookups go straight to `mapping` without copying all entries,
+/// while fallback equivalence-class scans only inspect `class_entries`.
+struct AugmentedMapping<'a> {
+    mapping: &'a ProjectionMapping,
+    class_entries: Vec<(&'a ProjectionTargets, &'a EquivalenceClass)>,
+}
 
 /// A set of distinct [`EquivalenceClass`]es.
 ///
@@ -683,9 +687,16 @@ impl EquivalenceGroup {
 
     /// Projects `expr` through its children or an equivalent expression in the
     /// mapping, preferring to preserve its structure.
+    ///
+    /// If `equivalents` is given and `expr` still cannot be projected, this
+    /// projects another member of the class of `expr` in that group. `tried`
+    /// holds the result of that step for each class, keyed by its index in
+    /// `equivalents`, for one top-level call.
     fn project_expr_indirect(
         aug_mapping: &AugmentedMapping,
         expr: &Arc<dyn PhysicalExpr>,
+        equivalents: Option<&Self>,
+        tried: &mut HashMap<usize, Option<Arc<dyn PhysicalExpr>>>,
     ) -> Option<Arc<dyn PhysicalExpr>> {
         // These leaves do not read columns from the projected input schema.
         if expr.is::<Literal>() || expr.is::<ScalarSubqueryExpr>() {
@@ -702,12 +713,17 @@ impl EquivalenceGroup {
                 .map(|child| {
                     // First, we try to project children with an exact match. If
                     // we are unable to do this, we consult equivalence classes.
-                    if let Some((targets, _)) = aug_mapping.get(child) {
+                    if let Some(targets) = aug_mapping.mapping.get(child) {
                         // If we match the source, we can project directly:
                         let (target, _) = targets.first();
                         Some(Arc::clone(target))
                     } else {
-                        Self::project_expr_indirect(aug_mapping, child)
+                        Self::project_expr_indirect(
+                            aug_mapping,
+                            child,
+                            equivalents,
+                            tried,
+                        )
                     }
                 })
                 .collect::<Option<Vec<_>>>();
@@ -718,40 +734,83 @@ impl EquivalenceGroup {
 
         // Project expressions whose children could not be projected by consulting
         // equivalence classes.
-        for (targets, eq_class) in aug_mapping.values() {
+        for (targets, eq_class) in &aug_mapping.class_entries {
             // If we match an equivalent expression to a source expression in
             // the mapping, then we can project. For example, if we have the
             // mapping `(a as a1, a + c)` and the equivalence `a == b`,
             // expression `b` projects to `a1`.
-            if eq_class.as_ref().is_some_and(|cls| cls.contains(expr)) {
+            if eq_class.contains(expr) {
                 let (target, _) = targets.first();
                 return Some(Arc::clone(target));
             }
         }
-        None
+        // Members of a class are equal on every row, so a projectable member
+        // stands in for `expr`.
+        let group = equivalents?;
+        let &idx = group.map.get(expr)?;
+        if let Some(known) = tried.get(&idx) {
+            return known.clone();
+        }
+        // Until the class has a result, `None` stops cycles such as `x = f(y)`,
+        // `y = g(x)`. The stored result then serves every later member of the
+        // class, such as the second `x` in `x * x`.
+        tried.insert(idx, None);
+        let projected = group.classes[idx]
+            .iter()
+            .filter(|member| *member != expr)
+            .find_map(|member| {
+                Self::project_expr_indirect(aug_mapping, member, equivalents, tried)
+            });
+        tried.insert(idx, projected.clone());
+        projected
     }
 
     fn augment_projection_mapping<'a>(
         &'a self,
         mapping: &'a ProjectionMapping,
     ) -> AugmentedMapping<'a> {
-        mapping
-            .iter()
-            .map(|(k, v)| {
-                // A source expression may only be in a class in its normalized
-                // form. For example, if `a == b`, `a + c` is in a class, and
-                // the mapping has `b + c`, then the class of `b + c` is found
-                // only through `a + c`. A leaf that is in no class normalizes
-                // to itself, so only expressions with children are normalized.
-                let eq_class = self.get_equivalence_class(k).or_else(|| {
-                    if k.children().is_empty() {
-                        return None;
-                    }
-                    self.get_equivalence_class(&self.normalize_expr(Arc::clone(k)))
-                });
-                (k, (v, eq_class))
-            })
-            .collect()
+        let class_entries = if self.map.is_empty() {
+            Vec::new()
+        } else {
+            mapping
+                .iter()
+                .filter_map(|(k, v)| {
+                    // A source expression may only be in a class in its normalized
+                    // form. For example, if `a == b`, `a + c` is in a class, and
+                    // the mapping has `b + c`, then the class of `b + c` is found
+                    // only through `a + c`. A leaf that is in no class normalizes
+                    // to itself, so only expressions with children are normalized.
+                    let eq_class = self.get_equivalence_class(k).or_else(|| {
+                        if k.children().is_empty() {
+                            return None;
+                        }
+                        self.get_equivalence_class(&self.normalize_expr(Arc::clone(k)))
+                    });
+                    eq_class.map(|cls| (v, cls))
+                })
+                .collect()
+        };
+        AugmentedMapping {
+            mapping,
+            class_entries,
+        }
+    }
+
+    /// Projects `expr` through the mapping, or else projects another member of
+    /// its equivalence class.
+    ///
+    /// The members of a class are equal on every row, so a projected member
+    /// describes the same partitioning or ordering as `expr`. For example, if
+    /// `x` is in a class with `get_field(s, 'k')`, a projection that keeps `s`
+    /// but drops `x` projects `x` to `get_field(s, 'k')`. This also applies to
+    /// the children of `expr`, so `x || 'z'` projects to
+    /// `get_field(s, 'k') || 'z'`.
+    fn project_expr_or_equivalent(
+        &self,
+        aug_mapping: &AugmentedMapping,
+        expr: &Arc<dyn PhysicalExpr>,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        Self::project_expr_indirect(aug_mapping, expr, Some(self), &mut HashMap::new())
     }
 
     /// Projects `expr` according to the given projection mapping.
@@ -767,7 +826,7 @@ impl EquivalenceGroup {
             Some(Arc::clone(target))
         } else {
             let aug_mapping = self.augment_projection_mapping(mapping);
-            Self::project_expr_indirect(&aug_mapping, expr)
+            self.project_expr_or_equivalent(&aug_mapping, expr)
         }
     }
 
@@ -789,7 +848,7 @@ impl EquivalenceGroup {
             } else {
                 let aug_mapping = aug_mapping
                     .get_or_insert_with(|| self.augment_projection_mapping(mapping));
-                Self::project_expr_indirect(aug_mapping, expr)
+                self.project_expr_or_equivalent(aug_mapping, expr)
             }
         })
     }
@@ -805,11 +864,16 @@ impl EquivalenceGroup {
             projected
         });
 
-        // The key is the source expression, and the value is the equivalence
-        // class that contains the corresponding target expression.
+        // When `self` has input equivalence classes, distinct sources can
+        // normalize to the same expression (e.g. `a + c` and `b + c` when
+        // `a == b`), so we group targets in a map keyed by normalized source.
+        // When `self` is empty, `normalize_expr` is the identity and
+        // `ProjectionMapping` keys are already distinct, so sources cannot
+        // collide and we collect non-trivial classes directly in a `Vec`.
         let mut new_constants = vec![];
-        let mut new_classes =
-            IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len());
+        let mut grouped_classes = (!self.map.is_empty())
+            .then(|| IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len()));
+        let mut direct_classes = Vec::new();
         let mut augmented = None;
         for (source, targets) in mapping.iter() {
             // Each target evaluates a volatile source again, so the targets are
@@ -817,24 +881,40 @@ impl EquivalenceGroup {
             if is_volatile(source) {
                 continue;
             }
-            // We need to find equivalent projected expressions. For example,
-            // consider a table with columns `[a, b, c]` with `a` == `b`, and
-            // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
-            // we first normalize all source expressions in the mapping, then
-            // merge all equivalent expressions into the classes.
-            let normalized_expr = self.normalize_expr(Arc::clone(source));
-            let cls = new_classes.entry(normalized_expr).or_default();
-            for (target, _) in targets.iter() {
-                cls.push(Arc::clone(target));
-            }
             // Retain deterministic expressions as equalities so orderings derived
             // through strict functions can be inferred after a merge clears orderings.
-            if !source.children().is_empty() {
+            let indirect = if !source.children().is_empty() {
                 let augmented = augmented
                     .get_or_insert_with(|| self.augment_projection_mapping(mapping));
-                if let Some(projected) = Self::project_expr_indirect(augmented, source) {
+                Self::project_expr_indirect(augmented, source, None, &mut HashMap::new())
+            } else {
+                None
+            };
+            if let Some(grouped_classes) = &mut grouped_classes {
+                let normalized_expr = self.normalize_expr(Arc::clone(source));
+                let cls = grouped_classes.entry(normalized_expr).or_default();
+                for (target, _) in targets.iter() {
+                    cls.push(Arc::clone(target));
+                }
+                if let Some(projected) = indirect {
                     cls.push(projected);
                 }
+            } else if targets.len() > 1
+                || indirect.is_some()
+                || (targets.len() == 1 && targets.first().0.is::<Literal>())
+            {
+                // Skip single-target non-literal entries: without collisions,
+                // they would form a trivial 1-element class that is filtered
+                // out below. A `Literal` target is kept because `EquivalenceClass`
+                // marks literals as constant, making even a 1-element class
+                // non-trivial (`!cls.is_trivial()`).
+                let mut cls = EquivalenceClass::new(
+                    targets.iter().map(|(target, _)| Arc::clone(target)),
+                );
+                if let Some(projected) = indirect {
+                    cls.push(projected);
+                }
+                direct_classes.push(cls);
             }
             // Save new constants arising from the projection:
             if let Some(across) = self.is_expr_constant(source) {
@@ -847,7 +927,8 @@ impl EquivalenceGroup {
 
         // Union projected classes with new classes to make up the result:
         let classes = projected_classes
-            .chain(new_classes.into_values())
+            .chain(direct_classes)
+            .chain(grouped_classes.into_iter().flat_map(|m| m.into_values()))
             .filter(|cls| !cls.is_trivial());
         let mut result = Self::new(classes);
         // Add new constants arising from the projection to the equivalence group:
@@ -1007,7 +1088,7 @@ impl EquivalenceGroup {
         }
 
         // Type equality check through reflection
-        if (left as &dyn Any).type_id() != (right as &dyn Any).type_id() {
+        if left.as_ref().type_id() != right.as_ref().type_id() {
             return false;
         }
 
@@ -1016,7 +1097,22 @@ impl EquivalenceGroup {
             return false;
         }
 
-        // Check if all children are equal
+        // Compare properties stored on the node itself (for example, the operator
+        // of a BinaryExpr) by giving the left node the right node's children.
+        // PhysicalExpr equality then only differs if a non-child property differs.
+        let Ok(left_with_right_children) = Arc::clone(left).with_new_children(
+            right_children
+                .iter()
+                .map(|child| Arc::clone(child))
+                .collect(),
+        ) else {
+            return false;
+        };
+        if !left_with_right_children.eq(right) {
+            return false;
+        }
+
+        // Check if all children are equal, including through equivalence classes
         left_children
             .into_iter()
             .zip(right_children)
@@ -1076,7 +1172,7 @@ impl From<Vec<EquivalenceClass>> for EquivalenceGroup {
 mod tests {
     use super::*;
     use crate::equivalence::tests::create_test_params;
-    use crate::expressions::{BinaryExpr, Column, binary, col, lit};
+    use crate::expressions::{BinaryExpr, CastExpr, Column, binary, col, lit};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
     use datafusion_expr::Operator;
@@ -1276,6 +1372,56 @@ mod tests {
                 )) as _,
                 expected: true,
                 description: "Binary expressions with equivalent operands should be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: true,
+                description: "Identical binary expressions should be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Modulo,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: false,
+                description: "Binary expressions with different operators should not be equal",
+            },
+            TestCase {
+                left: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Plus,
+                    Arc::clone(&lit_1),
+                )) as _,
+                right: Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_x),
+                    Operator::Modulo,
+                    Arc::clone(&lit_1),
+                )) as _,
+                expected: false,
+                description: "Different operators should not be equal when operands are equivalent",
+            },
+            TestCase {
+                left: Arc::new(CastExpr::new(Arc::clone(&col_a), DataType::Int32, None))
+                    as _,
+                right: Arc::new(CastExpr::new(Arc::clone(&col_a), DataType::Int64, None))
+                    as _,
+                expected: false,
+                description: "Casts with different target types should not be equal",
             },
             TestCase {
                 left: Arc::new(BinaryExpr::new(
@@ -1542,6 +1688,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_project_dropped_column_through_equivalent_expression() -> Result<()> {
+        // - columns: [a, b, c, d], with a = b + c.
+        // - a projection that keeps b and c but drops a projects a to b + c,
+        //   as a join that drops its hashed key column needs for its partitioning.
+        let schema = abc_schema();
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(
+            col("a", &schema)?,
+            binary(
+                col("b", &schema)?,
+                Operator::Plus,
+                col("c", &schema)?,
+                &schema,
+            )?,
+        );
+        let mapping = ProjectionMapping::from_indices(&[1, 2], &schema)?;
+        let projected_schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let expected = binary(
+            col("b", &projected_schema)?,
+            Operator::Plus,
+            col("c", &projected_schema)?,
+            &projected_schema,
+        )?;
+
+        let projected = group.project_expr(&mapping, &col("a", &schema)?);
+        assert!(projected.is_some_and(|expr| expr.eq(&expected)));
+        let projected = group
+            .project_expressions(&mapping, [&col("a", &schema)?])
+            .next()
+            .flatten();
+        assert!(projected.is_some_and(|expr| expr.eq(&expected)));
+
+        // Without the equivalence, a dropped column has no projection.
+        let projected =
+            EquivalenceGroup::default().project_expr(&mapping, &col("a", &schema)?);
+        assert!(projected.is_none());
+
+        Ok(())
+    }
+
     /// Builds a group from a list of equated column pairs.
     fn group_of(schema: &SchemaRef, pairs: &[(&str, &str)]) -> Result<EquivalenceGroup> {
         let mut group = EquivalenceGroup::default();
@@ -1549,6 +1739,108 @@ mod tests {
             group.add_equal_conditions(col(lhs, schema)?, col(rhs, schema)?);
         }
         Ok(group)
+    }
+
+    #[test]
+    fn test_project_dropped_child_through_equivalent_expression() -> Result<()> {
+        // - columns: [a, b, c, d], with a = b + c and d = a * 2.
+        // - a projection that keeps b and c projects d to (b + c) * 2, which
+        //   needs a's equivalent inside d's equivalent.
+        let schema = abc_schema();
+        let a = col("a", &schema)?;
+        let b_plus_c = binary(
+            col("b", &schema)?,
+            Operator::Plus,
+            col("c", &schema)?,
+            &schema,
+        )?;
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(Arc::clone(&a), b_plus_c);
+        group.add_equal_conditions(
+            col("d", &schema)?,
+            binary(a, Operator::Multiply, lit(2), &schema)?,
+        );
+        let mapping = ProjectionMapping::from_indices(&[1, 2], &schema)?;
+        let projected_schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let expected = binary(
+            binary(
+                col("b", &projected_schema)?,
+                Operator::Plus,
+                col("c", &projected_schema)?,
+                &projected_schema,
+            )?,
+            Operator::Multiply,
+            lit(2),
+            &projected_schema,
+        )?;
+
+        let projected = group.project_expr(&mapping, &col("d", &schema)?);
+        assert!(projected.is_some_and(|expr| expr.eq(&expected)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_cyclic_equivalent_expressions_terminates() -> Result<()> {
+        // a = b + 1 and b = a + 1 refer to each other; a projection that keeps
+        // only c cannot project a, and must not recurse forever.
+        let schema = abc_schema();
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(
+            Arc::clone(&a),
+            binary(Arc::clone(&b), Operator::Plus, lit(1), &schema)?,
+        );
+        group.add_equal_conditions(
+            Arc::clone(&b),
+            binary(Arc::clone(&a), Operator::Plus, lit(1), &schema)?,
+        );
+        let mapping = ProjectionMapping::from_indices(&[2], &schema)?;
+        assert!(group.project_expr(&mapping, &a).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_dropped_child_used_twice() -> Result<()> {
+        // - columns: [a, b, c, d], with a = b + c.
+        // - a projection that keeps b and c projects a * a to
+        //   (b + c) * (b + c): both uses of a need its equivalent.
+        let schema = abc_schema();
+        let a = col("a", &schema)?;
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(
+            Arc::clone(&a),
+            binary(
+                col("b", &schema)?,
+                Operator::Plus,
+                col("c", &schema)?,
+                &schema,
+            )?,
+        );
+        let a_squared = binary(Arc::clone(&a), Operator::Multiply, a, &schema)?;
+        let mapping = ProjectionMapping::from_indices(&[1, 2], &schema)?;
+        let projected_schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let b_plus_c = binary(
+            col("b", &projected_schema)?,
+            Operator::Plus,
+            col("c", &projected_schema)?,
+            &projected_schema,
+        )?;
+        let expected = binary(
+            Arc::clone(&b_plus_c),
+            Operator::Multiply,
+            b_plus_c,
+            &projected_schema,
+        )?;
+
+        let projected = group.project_expr(&mapping, &a_squared);
+        assert!(projected.is_some_and(|expr| expr.eq(&expected)));
+        Ok(())
     }
 
     fn abc_schema() -> SchemaRef {
@@ -1865,6 +2157,38 @@ mod tests {
 
         let projected = EquivalenceGroup::default().project(&mapping);
         assert!(projected.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_dropped_column_not_through_volatile_expression() -> Result<()> {
+        use crate::ScalarFunctionExpr;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        // a = f(b) with a volatile f is not an equivalence, so a projection
+        // that keeps only b must not project a to f(b).
+        let schema = abc_schema();
+        let udf = Arc::new(create_udf(
+            "f",
+            vec![DataType::Int32],
+            DataType::Int32,
+            Volatility::Volatile,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        ));
+        let volatile: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            udf,
+            vec![col("b", &schema)?],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        let a = col("a", &schema)?;
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(Arc::clone(&a), volatile);
+        let mapping = ProjectionMapping::from_indices(&[1], &schema)?;
+
+        assert!(group.project_expr(&mapping, &a).is_none());
 
         Ok(())
     }
