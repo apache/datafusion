@@ -12,21 +12,19 @@ align to that vision.
 
 ## Planning `EPIC`s
 
-DataFusion uses [GitHub issues] to track planned work. An epic is a tracking
-issue that collects the discussion and links to related issues. Use the `EPIC`
-label for all such tracking issues, including proposals that no one has yet
-volunteered to help move forward. Browse [all open epics] to find them.
+DataFusion uses [GitHub issues] to track planned work. We collect related
+tickets using [tracking issues marked with the `EPIC` label][all open epics], containing
+discussion and links to more detailed items:
 
 [github issues]: https://github.com/apache/datafusion/issues
 [all open epics]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC
 
-To find epics underway in a particular release, filter open epics by the
-release label, for example [`v57-EPIC` for DataFusion 57]. If you are a
-committer or maintainer, add that label to the tracking issue **when you are
-volunteering to help move its related issues forward during that release**.
-For example, you might help contributors settle a design question or review
-their PRs. The label signals who is available to help, not a promise that the
-epic will ship in that release.
+We mark active epics with a release specific label, for example the
+[`v57-EPIC` for DataFusion 57]. Committers, add that label to the tracking issue **when they
+volunteering to help review and move related issues forward during that release**.
+For example, they help contributors come to design consensus and review (or find other reviewers)
+for relevant PRs. Note these labels do not mean the epic will ship in that release,
+only that we intend to work on it.
 
 [`v57-EPIC` for DataFusion 57]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC
 
@@ -67,10 +65,9 @@ a good idea to open one for discussion. Advanced discussion helps avoid wasted
 effort by determining if the feature is a good fit for DataFusion before too
 much time is invested. Discussion on a ticket can help gather feedback from the
 community and is likely easier to discuss than a 1000 line PR.
-
-For major proposals that span several issues, use an [epic](#planning-epics)
-to keep the discussion and related work together. If you open a ticket and it
-doesn't get any response, try `@`-mentioning recently active community members
+If you open a ticket and it
+doesn't get any response, try finding a related epic or
+try `@`-mentioning recently active community members
 in the ticket, or [posting to the mailing list or Discord](communication.md).
 
 ### Supervising Maintainers
