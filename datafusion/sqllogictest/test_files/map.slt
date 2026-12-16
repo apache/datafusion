@@ -412,6 +412,19 @@ SELECT MAP(arrow_cast(make_array('POST', 'HEAD', 'PATCH'), 'LargeList(Utf8)'), a
 {POST: 41, HEAD: 33, PATCH: 30}
 {POST: 41, HEAD: 33, PATCH: 30}
 
+# keys and values of different list types, as columns
+query ??????
+SELECT MAP(k, large_v), MAP(k, fixed_v), MAP(large_k, v), MAP(large_k, fixed_v), MAP(fixed_k, v), MAP(fixed_k, large_v)
+FROM (
+  SELECT k, v,
+    arrow_cast(k, 'LargeList(Int64)') AS large_k, arrow_cast(v, 'LargeList(Int64)') AS large_v,
+    arrow_cast(k, 'FixedSizeList(2, Int64)') AS fixed_k, arrow_cast(v, 'FixedSizeList(2, Int64)') AS fixed_v
+  FROM (VALUES ([1, 2], [10, 20]), ([3, 4], [30, 40])) AS t(k, v)
+);
+----
+{1: 10, 2: 20} {1: 10, 2: 20} {1: 10, 2: 20} {1: 10, 2: 20} {1: 10, 2: 20} {1: 10, 2: 20}
+{3: 30, 4: 40} {3: 30, 4: 40} {3: 30, 4: 40} {3: 30, 4: 40} {3: 30, 4: 40} {3: 30, 4: 40}
+
 
 query ?
 VALUES (MAP(['a'], [1])), (MAP(['b'], [2])), (MAP(['c', 'a'], [3, 1]))
