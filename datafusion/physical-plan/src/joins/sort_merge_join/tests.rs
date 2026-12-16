@@ -33,10 +33,12 @@ use crate::{
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, DictionaryArray,
-    FixedSizeBinaryArray, Int32Array, RecordBatch, StringArray, UInt64Array,
+    FixedSizeBinaryArray, Int8Array, Int32Array, RecordBatch, StringArray, UInt64Array,
+    new_null_array,
 };
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{BatchCoalescer, SortOptions, filter_record_batch};
-use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::datatypes::{DataType, Field, Int8Type, Int32Type, Schema};
 use arrow_ord::sort::SortColumn;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
@@ -64,6 +66,7 @@ use datafusion_execution::spill_file::{SpillFile, SpillWriter, TempFileFactory};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::expressions::IsNullExpr;
 use datafusion_physical_expr::expressions::Literal;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -5500,9 +5503,9 @@ async fn join_filtered_with_multiple_buffered_batches() -> Result<()> {
 /// `pair_streamed_row_with_group` walks the group from buffered batch 0 for
 /// *every* streamed row (`scanning_reset`), and freezes whenever `batch_size`
 /// pairs have accumulated -- which happens mid-scan when `batch_size` is not a
-/// multiple of the group size. So one `freeze_streamed()` can see chunks whose
+/// multiple of the group size. So one `freeze_streamed()` can see runs whose
 /// `buffered_batch_idx` wraps (`.. 4, 5, 0, 1 ..`) or never reaches 0 at all,
-/// rather than a single ascending run. `buffered_rows` maps those
+/// rather than a single ascending sequence. `buffered_rows` maps those
 /// indices to `interleave` source slots, so it must not assume either.
 ///
 /// 6 one-row buffered batches x 2 streamed rows at `batch_size` 5 produces
@@ -5642,12 +5645,344 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
     Ok(())
 }
 
+/// Runs of buffered rows that continue each other are copied as one range, but
+/// only within one buffered batch. Key 1's group starts at row 32 of one
+/// buffered batch and ends at row 32 of the next, so the first streamed row's
+/// run in the second batch ends at the row where the second streamed row's run
+/// starts in the first batch. The dictionary column is gathered with
+/// `interleave`, since copying would concatenate the batches' dictionaries, here
+/// 200 values for `Int8` keys.
+#[tokio::test]
+async fn join_runs_continue_only_within_a_buffered_batch() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 1]),
+        ("b1", &vec![0, 0]),
+        ("c1", &vec![10, 11]),
+    );
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new("c2", DataType::Int32, false),
+        Field::new_dictionary("d2", DataType::Int8, DataType::Utf8, false),
+    ]));
+    // Row `i` has `c2 = first_c2 + i` and `d2 = "v{c2}"`.
+    let batch = |first_key: i32, first_c2: i32| {
+        let values = (first_c2..first_c2 + 100).map(|i| format!("v{i}"));
+        RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..64).map(|i| first_key + i / 32),
+                )),
+                Arc::new(Int32Array::from_iter_values(first_c2..first_c2 + 64)),
+                Arc::new(DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from_iter_values(0..64),
+                    Arc::new(StringArray::from_iter_values(values)),
+                )?),
+            ],
+        )
+    };
+    let right = build_table_from_batches(vec![batch(0, 0)?, batch(1, 64)?]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Inner).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let c2 = output
+        .column(4)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let expected: Vec<i32> = (32..96).chain(32..96).collect();
+    assert_eq!(c2.values().to_vec(), expected);
+    let d2 = arrow::compute::cast(output.column(5), &DataType::Utf8)?;
+    let d2 = d2.as_any().downcast_ref::<StringArray>().unwrap();
+    let expected: Vec<String> = expected.iter().map(|i| format!("v{i}")).collect();
+    assert_eq!(d2.iter().flatten().collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
+/// Long runs of buffered rows are copied as ranges. Here they come from two
+/// buffered batches, with a null-joined pair between them, into a key and
+/// strings without nulls and integers with nulls. Booleans with nulls are
+/// gathered.
+#[tokio::test]
+async fn join_left_copies_runs_of_several_batches() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 2, 3]),
+        ("b1", &vec![0, 0, 0]),
+        ("c1", &vec![10, 20, 30]),
+    );
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("a2", DataType::Int32, false),
+        Field::new("b2", DataType::Int32, true),
+        Field::new("c2", DataType::Utf8, false),
+        Field::new("d2", DataType::Boolean, true),
+    ]));
+    // Key 1 has rows 0 to 39 of the first batch, and key 3 its rows 40 to 59
+    // and rows 0 to 19 of the second.
+    let batch = |keys: Vec<i32>, first: i32| {
+        let rows = first..first + keys.len() as i32;
+        RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(Int32Array::from_iter(
+                    rows.clone().map(|i| (i % 5 != 4).then_some(i)),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    rows.clone().map(|i| format!("r{i}")),
+                )),
+                Arc::new(BooleanArray::from_iter(
+                    rows.map(|i| (i % 11 != 10).then_some(i % 3 == 0)),
+                )),
+            ],
+        )
+    };
+    let first = batch([vec![1; 40], vec![3; 20]].concat(), 0)?;
+    let second = batch([vec![3; 20], vec![4; 5]].concat(), 60)?;
+    let right = build_table_from_batches(vec![first.clone(), second.clone()]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Left).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    for column in 0..4 {
+        let expected = arrow::compute::concat(&[
+            first.column(column).slice(0, 40).as_ref(),
+            new_null_array(first.column(column).data_type(), 1).as_ref(),
+            first.column(column).slice(40, 20).as_ref(),
+            second.column(column).slice(0, 20).as_ref(),
+        ])?;
+        assert_eq!(output.column(3 + column), &expected, "column {column}");
+    }
+    Ok(())
+}
+
+/// Buffered byte values with nulls are gathered with `take` even in long runs,
+/// since a null value can still span bytes (e.g. after `nullif`), which `take`
+/// skips and copying the run's byte range would repeat for every streamed row.
+#[tokio::test]
+async fn join_skips_bytes_behind_null_buffered_values() -> Result<()> {
+    use arrow::array::Array;
+    let left = build_table(
+        ("a1", &vec![1; 512]),
+        ("b1", &vec![0; 512]),
+        ("c1", &vec![0; 512]),
+    );
+    // 15 empty values, then a null that spans 1 KiB
+    let mut offsets = vec![0; 17];
+    offsets[16] = 1024;
+    let payload = BinaryArray::try_new(
+        OffsetBuffer::new(offsets.into()),
+        vec![0u8; 1024].into(),
+        Some(NullBuffer::from_iter((0..16).map(|i| i < 15))),
+    )?;
+    let right = build_table_from_batches(vec![build_batch_two_cols(
+        ("a2", Arc::new(Int32Array::from(vec![1; 16]))),
+        ("b2", Arc::new(payload)),
+    )?]);
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    let (_, batches) = join_collect(left, right, on, Inner).await?;
+    let output = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let payload = output
+        .column(4)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!((payload.len(), payload.null_count()), (8192, 512));
+    assert!(payload.value_data().is_empty());
+    Ok(())
+}
+
+/// A null-joined pair that passes the filter keeps its NULL buffered values
+/// when its freeze filters a run of buffered rows: the run of key 1 and the
+/// pair of key 2, which key 3 keeps in one freeze.
+#[tokio::test]
+async fn join_left_keeps_nulls_of_passing_null_joined_pair() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![1, 2]),
+        ("b1", &vec![0, 0]),
+        ("c1", &vec![10, 20]),
+    );
+    let right = build_table(
+        ("a2", &[vec![1; 24], vec![3]].concat()),
+        ("b2", &(0..25).collect()),
+        ("c2", &vec![0; 25]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    // `a2 IS NULL OR b2 < 5`
+    let filter = JoinFilter::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(IsNullExpr::new(Arc::new(Column::new("a2", 0)))),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b2", 1)),
+                Operator::Lt,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(5)))),
+            )),
+        )),
+        vec![
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![
+            Field::new("a2", DataType::Int32, true),
+            Field::new("b2", DataType::Int32, true),
+        ])),
+    );
+    let (_, batches) = join_collect_with_filter(left, right, on, filter, Left).await?;
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +----+----+----+----+----+----+
+    | a1 | b1 | c1 | a2 | b2 | c2 |
+    +----+----+----+----+----+----+
+    | 1  | 0  | 10 | 1  | 0  | 0  |
+    | 1  | 0  | 10 | 1  | 1  | 0  |
+    | 1  | 0  | 10 | 1  | 2  | 0  |
+    | 1  | 0  | 10 | 1  | 3  | 0  |
+    | 1  | 0  | 10 | 1  | 4  | 0  |
+    | 2  | 0  | 20 |    |    |    |
+    +----+----+----+----+----+----+
+    ");
+    Ok(())
+}
+
+/// A Left join stages its pairs for the deferred filter in batches whose
+/// dictionaries merge, so a buffered dictionary keeps only the values of the
+/// pairs that passed. Here 129 rows each fail with their own buffered batch,
+/// whose `Int8` dictionaries hold more values in all than the keys can address,
+/// of strings and of booleans, which no cast packs into a dictionary.
+#[tokio::test]
+async fn join_left_stages_dictionary_values_of_passing_pairs() -> Result<()> {
+    let keys: Vec<i32> = (0..129).collect();
+    let left = build_table(("a1", &keys), ("b1", &keys), ("c1", &keys));
+    let right = build_table_from_batches(
+        keys.iter()
+            .map(|&key| {
+                let dictionary = |values: ArrayRef| -> ArrayRef {
+                    Arc::new(DictionaryArray::<Int8Type>::new(
+                        Int8Array::from(vec![0; 4]),
+                        values,
+                    ))
+                };
+                RecordBatch::try_from_iter([
+                    ("a2", Arc::new(Int32Array::from(vec![key; 4])) as ArrayRef),
+                    (
+                        "d2",
+                        dictionary(Arc::new(StringArray::from(vec![format!("v{key}")]))),
+                    ),
+                    (
+                        "e2",
+                        dictionary(Arc::new(BooleanArray::from(vec![key % 2 == 0]))),
+                    ),
+                ])
+            })
+            .collect::<Result<_, _>>()?,
+    );
+    let on = early_filtering_on(&left.schema(), &right.schema())?;
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        column_free_early_filter(false),
+        Left,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(256)),
+    );
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 129);
+    for column in [4, 5] {
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.column(column).null_count() == b.num_rows())
+        );
+    }
+    Ok(())
+}
+
+/// A Full join row whose pairs straddle a freeze, and of which only the first
+/// passes the filter, keeps just that pair when a buffered group that matches
+/// nothing comes before the rest of its pairs reach the deferred filter.
+#[tokio::test]
+async fn join_full_filtered_row_straddling_a_freeze() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![5, 7, 8, 9]),
+        ("b1", &vec![0, 0, 0, 0]),
+        ("c1", &vec![1, 2, 3, 4]),
+    );
+    let right = build_table(
+        ("a2", &vec![5, 5, 5, 5, 5, 6, 10]),
+        ("b2", &vec![0, 1, 1, 1, 1, 0, 0]),
+        ("c2", &vec![10, 11, 12, 13, 14, 15, 16]),
+    );
+    let on = vec![(
+        Arc::new(Column::new_with_schema("a1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a2", &right.schema())?) as _,
+    )];
+    // `b2 < 1`
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("b2", 0)),
+        Operator::Lt,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+    ));
+    let filter = early_filter(expression, &["b2"], &left.schema(), &right.schema());
+    let join = join_with_filter(
+        left,
+        right,
+        on,
+        filter,
+        Full,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )?;
+    let task_ctx = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(4)),
+    );
+    let batches = common::collect(join.execute(0, task_ctx)?).await?;
+    assert_snapshot!(batches_to_sort_string(&batches), @r"
+    +----+----+----+----+----+----+
+    | a1 | b1 | c1 | a2 | b2 | c2 |
+    +----+----+----+----+----+----+
+    |    |    |    | 10 | 0  | 16 |
+    |    |    |    | 5  | 1  | 11 |
+    |    |    |    | 5  | 1  | 12 |
+    |    |    |    | 5  | 1  | 13 |
+    |    |    |    | 5  | 1  | 14 |
+    |    |    |    | 6  | 0  | 15 |
+    | 5  | 0  | 1  | 5  | 0  | 10 |
+    | 7  | 0  | 2  |    |    |    |
+    | 8  | 0  | 3  |    |    |    |
+    | 9  | 0  | 4  |    |    |    |
+    +----+----+----+----+----+----+
+    ");
+    Ok(())
+}
+
 /// A wrapped multi-source freeze that also carries a null buffered index.
 ///
 /// `buffered_rows` has two independent offsets in play on the
 /// interleave path: `batch_idx - min_batch_idx` addresses the source table,
-/// and `+ source_offset` shifts past the null sentinel that occupies
-/// `interleave` slot 0. Only their combination is interesting, and the two
+/// and `+ offset` in `gather_ranges` shifts past the null sentinel that
+/// occupies `interleave` slot 0. Only their combination is interesting, and the two
 /// halves are awkward to get into the same freeze: `freeze_dequeuing_buffered`
 /// freezes before popping consumed batches, so a null-joined streamed row
 /// normally lands in its own single-source freeze.
@@ -5656,11 +5991,11 @@ async fn join_inner_group_spans_buffered_and_output_batches() -> Result<()> {
 /// a key group spanning several batches, with two streamed rows matching that
 /// group so the scan wraps:
 ///
-///   chunk sequence [0, 1, 2, 0, 1, 2], chunk 0 carrying the null
+///   run sequence [null, 0, 1, 2, 0, 1, 2]
 ///
 /// Streamed key 5 finds no buffered match, so `null_join_streamed_row` appends
-/// a null pair at scan position 0; the two streamed 10s then each re-walk
-/// batches 0..2 (`scanning_reset`), wrapping inside the same freeze.
+/// a null-joined pair; the two streamed 10s then each re-walk batches 0..2
+/// (`scanning_reset`), wrapping inside the same freeze.
 #[tokio::test]
 async fn join_wrapped_multi_source_freeze_with_null_buffered_index() -> Result<()> {
     let left_schema = Arc::new(Schema::new(vec![
@@ -8578,6 +8913,8 @@ fn early_filtering_inputs()
 /// join without it followed by the projection, for every join type that
 /// materializes pairs, with and without a filter, and for projections that
 /// reorder the columns, repeat one, drop the filter's columns, or keep none.
+/// The projections drop the buffered key, so the buffered batches that spill
+/// are reduced to the columns that the join emits or the filter reads.
 #[tokio::test]
 async fn join_with_projection_matches_projected_join() -> Result<()> {
     let ((left_batches, left_schema), (right_batches, right_schema)) =
@@ -8589,6 +8926,12 @@ async fn join_with_projection_matches_projected_join() -> Result<()> {
     ];
     // Columns of the join schema `a1, b1, c1, a2, b2, c2`
     let projections: [&[usize]; 4] = [&[5, 1], &[2, 2, 4], &[0, 3], &[]];
+    let spilling = RuntimeEnvBuilder::new()
+        .with_memory_limit(100, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
     for join_type in [Inner, Left, Right, Full] {
         for filter in &filters {
             let join = SortMergeJoinExec::try_new(
@@ -8616,17 +8959,27 @@ async fn join_with_projection_matches_projected_join() -> Result<()> {
                     ],
                     "which sides of the {join_type} join emit rows without a match"
                 );
+                let spilling_ctx = Arc::new(
+                    TaskContext::default()
+                        .with_session_config(
+                            SessionConfig::new().with_batch_size(batch_size),
+                        )
+                        .with_runtime(Arc::clone(&spilling)),
+                );
                 for projection in projections {
                     let projected = join.with_projection(Some(projection.to_vec()))?;
-                    let output =
-                        common::collect(projected.execute(0, Arc::clone(&task_ctx))?)
-                            .await?;
-                    assert_eq!(
-                        arrow::compute::concat_batches(&projected.schema(), &output)?,
-                        unprojected.project(projection)?,
-                        "{join_type} join, filter {filter:?}, projection {projection:?}, \
-                         batch_size {batch_size}"
-                    );
+                    for ctx in [&task_ctx, &spilling_ctx] {
+                        let output =
+                            common::collect(projected.execute(0, Arc::clone(ctx))?)
+                                .await?;
+                        assert_eq!(
+                            arrow::compute::concat_batches(&projected.schema(), &output)?,
+                            unprojected.project(projection)?,
+                            "{join_type} join, filter {filter:?}, projection \
+                             {projection:?}, batch_size {batch_size}"
+                        );
+                    }
+                    assert!(projected.metrics().unwrap().spill_count().unwrap() > 0);
                 }
             }
         }
@@ -8762,16 +9115,18 @@ fn assert_streamed_order(batches: &[RecordBatch]) {
     );
 }
 
-/// An Inner join with a filter filters the pairs of each freeze before it
-/// materializes them. It must keep the same pairs as a hash join whatever the
-/// batch size, which decides where a freeze cuts a group, and whatever the order
-/// of the filter's columns. The pseudo-random values pass `c2 > c1` for about
-/// half of the pairs, and their NULLs pass for none. Freezes that materialize
-/// whole batches are covered by the high-pass filter and by the single pairs of
+/// A join with a filter filters the pairs of each freeze before it materializes
+/// them. It must keep the same rows as a hash join whatever the batch size, which
+/// decides where a freeze cuts a group, and whatever the order of the filter's
+/// columns. The pseudo-random values pass `c2 > c1` for about half of the pairs,
+/// and their NULLs pass for none. Freezes that materialize whole batches are
+/// covered by the high-pass filter of an Inner join and by the single pairs of
 /// `batch_size` 1, whose indices form ranges. A filter that reads no columns must
-/// still run for every pair.
+/// still run for every pair. An outer join null-joins a streamed row whose pairs
+/// all fail, also a row with one pair, and a Full join a buffered row only when it
+/// fails with every streamed row.
 #[tokio::test]
-async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
+async fn join_early_filtering_matches_hash_join() -> Result<()> {
     let ((left_batches, left_schema), (right_batches, right_schema)) =
         early_filtering_inputs();
     let on = early_filtering_on(&left_schema, &right_schema)?;
@@ -8782,28 +9137,137 @@ async fn join_inner_early_filtering_matches_hash_join() -> Result<()> {
         (column_free_early_filter(true), true),
         (column_free_early_filter(false), false),
     ];
-    for (filter, keeps_pairs) in filters {
-        for batch_size in [1, 7, 300, 8192] {
-            let (stream, expected) = join_get_stream_and_get_expected(
-                build_table_from_batches(left_batches.clone()),
-                build_table_from_batches(right_batches.clone()),
-                build_table_from_batches(left_batches.clone()),
-                build_table_from_batches(right_batches.clone()),
-                on.clone(),
-                Inner,
-                Some(filter.clone()),
-                batch_size,
-            )
-            .await?;
-            let output = common::collect(stream).await?;
-            assert_eq!(expected.num_rows() > 0, keeps_pairs, "filter {filter}");
-            assert_streamed_order(&output);
-            assert_eq!(
-                prepare_record_batches_for_cmp(&expected.schema(), output),
-                expected,
-                "filter {filter} with batch_size {batch_size}"
-            );
+    for join_type in [Inner, Left, Right, Full] {
+        for (filter, keeps_pairs) in &filters {
+            for batch_size in [1, 7, 300, 8192] {
+                let (stream, expected) = join_get_stream_and_get_expected(
+                    build_table_from_batches(left_batches.clone()),
+                    build_table_from_batches(right_batches.clone()),
+                    build_table_from_batches(left_batches.clone()),
+                    build_table_from_batches(right_batches.clone()),
+                    on.clone(),
+                    join_type,
+                    Some(filter.clone()),
+                    batch_size,
+                )
+                .await?;
+                let output = common::collect(stream).await?;
+                if join_type == Inner {
+                    assert_eq!(expected.num_rows() > 0, *keeps_pairs, "filter {filter}");
+                    assert_streamed_order(&output);
+                }
+                assert_eq!(
+                    prepare_record_batches_for_cmp(&expected.schema(), output),
+                    expected,
+                    "{join_type} join, filter {filter} with batch_size {batch_size}"
+                );
+            }
         }
+    }
+    Ok(())
+}
+
+/// An Inner join whose filter keeps few pairs, as TPC-DS q72's does, holds the
+/// pairs that pass over several freezes and materializes them a batch at a time.
+/// Every streamed row of a key meets the key's 150 buffered rows, which the
+/// 64-row buffered batches split, and `c2 * 10 < c1` keeps about 5% of the
+/// pairs. So the kept pairs span many freezes, and they are pending when a
+/// 25-row streamed batch ends and when a key's buffered batches are dequeued.
+/// The output must be the rows of the unfiltered join that pass the filter, in
+/// the same order, also when the buffered batches spill, and every batch but the
+/// last must be full. Below `batch_size` 32, a freeze can keep more pairs than
+/// the output coalescer copies, which then pass it as a batch of their own.
+#[tokio::test]
+async fn join_inner_selective_filter_materializes_kept_pairs_in_batches() -> Result<()> {
+    let (left_batches, left_schema) =
+        early_filtering_batches(["a1", "b1", "c1"], 5, |_| 40, 3, 25);
+    let (right_batches, right_schema) =
+        early_filtering_batches(["a2", "b2", "c2"], 5, |_| 150, 4, 64);
+    let on = early_filtering_on(&left_schema, &right_schema)?;
+    let expression = Arc::new(BinaryExpr::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c2", 0)),
+            Operator::Multiply,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+        )),
+        Operator::Lt,
+        Arc::new(Column::new("c1", 1)),
+    ));
+    let filter = early_filter(expression, &["c2", "c1"], &left_schema, &right_schema);
+    let join = |filter| {
+        SortMergeJoinExec::try_new(
+            build_table_from_batches(left_batches.clone()),
+            build_table_from_batches(right_batches.clone()),
+            on.clone(),
+            filter,
+            Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )
+    };
+    let unfiltered = join(None)?;
+    let filtered = join(Some(filter))?;
+    let spilling = RuntimeEnvBuilder::new()
+        .with_memory_limit(100, 1.0)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+        )
+        .build_arc()?;
+    for batch_size in [5, 32, 300, 8192] {
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(config.clone()));
+        let pairs = arrow::compute::concat_batches(
+            &unfiltered.schema(),
+            &common::collect(unfiltered.execute(0, Arc::clone(&task_ctx))?).await?,
+        )?;
+        // Columns of the join schema `a1, b1, c1, a2, b2, c2`
+        let column = |i: usize| {
+            pairs
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .clone()
+        };
+        let passed: BooleanArray = column(2)
+            .iter()
+            .zip(column(5).iter())
+            .map(|pair| Some(matches!(pair, (Some(c1), Some(c2)) if c2 * 10 < c1)))
+            .collect();
+        let expected = filter_record_batch(&pairs, &passed)?;
+        let percent_kept = 100 * expected.num_rows() / pairs.num_rows();
+        assert!(
+            (1..10).contains(&percent_kept),
+            "{percent_kept}% of pairs kept"
+        );
+
+        let spilling_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(Arc::clone(&spilling)),
+        );
+        for ctx in [&task_ctx, &spilling_ctx] {
+            let output = common::collect(filtered.execute(0, Arc::clone(ctx))?).await?;
+            assert_eq!(
+                arrow::compute::concat_batches(&filtered.schema(), &output)?,
+                expected,
+                "batch_size {batch_size}"
+            );
+            // Unlike the rows above, this depends on the output coalescer passing
+            // large batches on uncopied (see
+            // https://github.com/apache/datafusion/issues/25515).
+            if batch_size >= 32 {
+                let (last, others) = output.split_last().unwrap();
+                assert!(
+                    others.iter().all(|b| b.num_rows() == batch_size)
+                        && last.num_rows() <= batch_size,
+                    "batch sizes {:?} with batch_size {batch_size}",
+                    output.iter().map(|b| b.num_rows()).collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(filtered.metrics().unwrap().spill_count().unwrap() > 0);
     }
     Ok(())
 }
