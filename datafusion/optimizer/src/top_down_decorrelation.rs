@@ -94,13 +94,11 @@ impl AnalyzerRule for TopDownDecorrelation {
         }
         let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
         let pruned = table_functions::lower_lateral_expansions(pruned)?;
-        let pruned = consumer::prune_unused_exists_payloads(pruned)?;
+        let pruned = consumer::prepare_subquery_inputs(pruned)?;
         let pruned = consumer::prune_unreachable_case_branches(pruned, config)?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
-        let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
-        let result =
-            demand::lower_dependents(frontier::rewrite(pruned, &analysis, time_zone)?)?;
+        let result = frontier::rewrite(pruned, &analysis, config)?;
         OutputMap::checked(
             plan.schema(),
             result.schema(),

@@ -11,14 +11,255 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn enabled_config() -> SessionConfig {
+    SessionConfig::new()
+        .with_target_partitions(2)
+        .set_bool(DECORRELATION_OPTION, true)
+}
+
 fn enabled() -> SessionContext {
-    let mut config = SessionConfig::new().with_target_partitions(2);
-    config.options_mut().optimizer.enable_top_down_decorrelation = true;
-    SessionContext::new_with_config(config)
+    SessionContext::new_with_config(enabled_config())
 }
 
 async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
+}
+
+#[tokio::test]
+async fn group_input_filters_before_computing_keys() -> DFResult<()> {
+    let ctx = enabled();
+    let source = "generate_series(1, 3) t(k)";
+    let select = format!("SELECT k, 10 / (k - 2) AS p FROM {source}");
+    for body in [
+        format!("SELECT k FROM ({select}) z WHERE k < o.x GROUP BY k, p"),
+        format!("SELECT k FROM ({select} WHERE k < o.x) z GROUP BY k, p"),
+        format!("SELECT k FROM {source} WHERE k < o.x GROUP BY k, 10 / (k - 2)"),
+    ] {
+        for consumer in [
+            format!("WHERE EXISTS ({body})"),
+            format!("CROSS JOIN LATERAL ({body}) s"),
+        ] {
+            let query = |x| format!("SELECT x FROM (VALUES ({x})) o(x) {consumer}");
+            datafusion::assert_batches_eq!(
+                ["+---+", "| x |", "+---+", "| 2 |", "+---+"],
+                &run(&ctx, &query(2)).await?
+            );
+            let error = run(&ctx, &query(3)).await.unwrap_err();
+            datafusion::common::assert_contains!(error.to_string(), "Divide by zero");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_runs_before_the_membership_test() -> DFResult<()> {
+    let ctx = enabled();
+    let query = |keys| {
+        format!(
+            "SELECT 1 IN (SELECT k FROM (SELECT k, 12 / v AS p
+              FROM (VALUES (1, 3), (2, 0)) t(k, v)) z
+              WHERE k <= o.x GROUP BY {keys}) AS found
+             FROM (VALUES (2)) o(x)"
+        )
+    };
+    datafusion::assert_batches_eq!(
+        [
+            "+-------+",
+            "| found |",
+            "+-------+",
+            "| true  |",
+            "+-------+"
+        ],
+        &run(&ctx, &query("k")).await?
+    );
+    let error = run(&ctx, &query("k, p")).await.unwrap_err();
+    datafusion::common::assert_contains!(error.to_string(), "Divide by zero");
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_rebinds_reordered_columns() -> DFResult<()> {
+    let ctx = enabled();
+    let rows = run(
+        &ctx,
+        "SELECT o.k, s.k, s.p, s.n FROM (VALUES (0), (1), (1)) o(k)
+         LEFT JOIN LATERAL (
+           SELECT z.k, z.p, count(*) AS n
+           FROM (SELECT b AS p, a AS k FROM (
+             SELECT k AS a, 12 / v AS b FROM (
+               SELECT k, v, row_number() OVER (ORDER BY i) AS rn
+               FROM (VALUES (0,1,6),(1,1,3),(2,1,3),(3,1,-6),(4,2,0)) t(i,k,v)
+             ) w WHERE rn BETWEEN 2 AND 5
+           ) d) z WHERE z.k <= o.k GROUP BY z.k, z.p
+         ) s ON true",
+    )
+    .await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+----+---+",
+            "| k | k | p  | n |",
+            "+---+---+----+---+",
+            "| 0 |   |    |   |",
+            "| 1 | 1 | -2 | 1 |",
+            "| 1 | 1 | -2 | 1 |",
+            "| 1 | 1 | 4  | 2 |",
+            "| 1 | 1 | 4  | 2 |",
+            "+---+---+----+---+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_keeps_a_computed_filter_key() -> DFResult<()> {
+    let ctx = enabled();
+    let base = "(VALUES (1, 3), (2, 0)) t(i, v)";
+    for (input, key, predicate) in [
+        (
+            format!(
+                "SELECT k, 12/v p FROM (SELECT a+a k, v FROM (SELECT i+i a, v FROM {base}) u) b"
+            ),
+            "p",
+            "k <= o.x AND k > o.y",
+        ),
+        (
+            format!("SELECT a+a k, p FROM (SELECT i+i a, 12/v p FROM {base}) u"),
+            "p",
+            "k <= o.x AND k > o.y",
+        ),
+        (
+            format!("SELECT i+i k, v FROM {base}"),
+            "12/v",
+            "k BETWEEN o.y + 1 AND o.x - 1",
+        ),
+        (
+            format!("SELECT i*2 k, v FROM {base}"),
+            "12/v",
+            "k BETWEEN o.y + 1 AND o.x - 1",
+        ),
+    ] {
+        let query = format!(
+            "SELECT x FROM (VALUES (4, 1)) o(x, y) WHERE EXISTS (
+               SELECT k FROM ({input}) z WHERE {predicate} GROUP BY k, {key}
+             )"
+        );
+        datafusion::assert_batches_eq!(
+            ["+---+", "| x |", "+---+", "| 4 |", "+---+"],
+            &run(&ctx, &query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_skips_unread_inferred_columns() -> DFResult<()> {
+    let ctx = enabled();
+    let rows = run(
+        &ctx,
+        "SELECT x, s.k FROM (VALUES (2)) o(x)
+         CROSS JOIN LATERAL (
+           SELECT k FROM (
+             SELECT k, 10 / (k - 2) AS p, 10 / (k - 1) AS q
+             FROM generate_series(1, 3) t(k)
+           ) z WHERE k < o.x GROUP BY k, p
+         ) s",
+    )
+    .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| x | k |",
+            "+---+---+",
+            "| 2 | 1 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_retains_read_inferred_columns() -> DFResult<()> {
+    let ctx = SessionContext::new_with_config(
+        enabled_config().set_str("datafusion.sql_parser.dialect", "PostgreSQL"),
+    );
+    let query = "SELECT x, s.p FROM (VALUES (2)) o(x)
+         CROSS JOIN LATERAL (
+           SELECT k, p FROM (
+             SELECT k, 12 / (k - 2) AS p, 12 / (k - 1) AS q
+             FROM generate_series(1, 3) t(k)
+           ) z WHERE k < o.x GROUP BY k
+         ) s";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+    for query in [query, &sql] {
+        datafusion::assert_batches_eq!(
+            [
+                "+---+-----+",
+                "| x | p   |",
+                "+---+-----+",
+                "| 2 | -12 |",
+                "+---+-----+"
+            ],
+            &run(&ctx, query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_keeps_having_after_the_match() -> DFResult<()> {
+    let ctx = enabled();
+    let exists = "EXISTS (SELECT k FROM (SELECT k, 12 / (k - 2) AS p
+                  FROM (VALUES (1), (2)) t(k)) z
+                  WHERE k < o.x GROUP BY k, p HAVING p <> 0)";
+    for query in [
+        format!("SELECT x FROM (VALUES (1), (2)) o(x) WHERE {exists}"),
+        format!(
+            "SELECT x FROM (VALUES (1), (2), (3)) o(x)
+                 WHERE CASE WHEN x < 3 THEN {exists} END"
+        ),
+    ] {
+        datafusion::assert_batches_eq!(
+            ["+---+", "| x |", "+---+", "| 2 |", "+---+"],
+            &run(&ctx, &query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_input_preserves_a_guarded_materialized_cte() -> DFResult<()> {
+    let ctx = SessionContext::new_with_config(
+        enabled_config().set_str("datafusion.sql_parser.dialect", "PostgreSQL"),
+    );
+    let query = |active| {
+        format!(
+            "SELECT x, CASE WHEN active THEN (
+               WITH r AS MATERIALIZED (
+                 SELECT i AS k, 12 / (i - 2) AS p
+                 FROM (VALUES (1), (1), (2)) t(i) WHERE i = o.x
+               )
+               SELECT count(*) FROM r WHERE p <> 0
+             ) END AS n FROM (VALUES (1, true), (2, {active}), (3, true)) o(x, active)"
+        )
+    };
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| x | n |",
+            "+---+---+",
+            "| 1 | 2 |",
+            "| 2 |   |",
+            "| 3 | 0 |",
+            "+---+---+"
+        ],
+        &run(&ctx, &query(false)).await?
+    );
+    let error = run(&ctx, &query(true)).await.unwrap_err();
+    datafusion::common::assert_contains!(error.to_string(), "Divide by zero");
+    Ok(())
 }
 
 #[tokio::test]

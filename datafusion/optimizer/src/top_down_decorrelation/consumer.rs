@@ -181,10 +181,15 @@ pub(super) fn prune_unreachable_case_branches(
     .data()
 }
 
-// Without OFFSET, removing duplicates keeps emptiness. A join, filter or
-// ordered/limited input may consume the values feeding it.
-pub(super) fn prune_unused_exists_payloads(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|plan| {
+pub(super) fn prepare_subquery_inputs(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|mut plan| {
+        let changed = if let LogicalPlan::Aggregate(aggregate) = &mut plan {
+            frontier::aggregate::prepare_group_input(aggregate)?
+        } else {
+            false
+        };
+        // Without OFFSET, removing duplicates keeps emptiness. A join, filter or
+        // ordered/limited input may consume the values feeding it.
         let mut has_exists = false;
         plan.apply_expressions(|expr| {
             has_exists = expr.exists(|expr| Ok(matches!(expr, Expr::Exists(_))))?;
@@ -195,9 +200,9 @@ pub(super) fn prune_unused_exists_payloads(plan: LogicalPlan) -> Result<LogicalP
             })
         })?;
         if !has_exists {
-            return Ok(Transformed::no(plan));
+            return Ok(Transformed::new_transformed(plan, changed));
         }
-        plan.map_expressions(|expr| {
+        let mut transformed = plan.map_expressions(|expr| {
             expr.transform_up(|expr| {
                 let Expr::Exists(mut exists) = expr else {
                     return Ok(Transformed::no(expr));
@@ -242,7 +247,9 @@ pub(super) fn prune_unused_exists_payloads(plan: LogicalPlan) -> Result<LogicalP
                 exists.subquery.subquery = input;
                 Ok(Transformed::yes(Expr::Exists(exists)))
             })
-        })
+        })?;
+        transformed.transformed |= changed;
+        Ok(transformed)
     })
     .data()
 }

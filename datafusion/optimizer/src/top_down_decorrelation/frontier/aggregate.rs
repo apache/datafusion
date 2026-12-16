@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion_common::{Spans, not_impl_err};
+use datafusion_common::{
+    FunctionalDependence, FunctionalDependencies, Spans, not_impl_err,
+};
 use datafusion_expr::expr::Case;
 use datafusion_expr::utils::grouping_set_to_exprlist;
 use datafusion_expr::{Aggregate, EmptyRelation, GroupingSet, Volatility};
 
 use super::*;
+use crate::utils::is_repeatable;
 
 pub(in crate::top_down_decorrelation) fn supports_aggregate(
     aggregate: &Aggregate,
@@ -53,6 +56,200 @@ pub(in crate::top_down_decorrelation) fn supports_aggregate(
         }
     }
     Ok(true)
+}
+
+pub(in crate::top_down_decorrelation) fn prepare_group_input(
+    aggregate: &mut Aggregate,
+) -> Result<bool> {
+    let Some((filter, _)) = group_filter(aggregate)? else {
+        return Ok(false);
+    };
+    let moved = move_group_filter(filter)?;
+    let changed = moved.is_some();
+    if let Some(moved) = moved {
+        let mut input = &mut aggregate.input;
+        loop {
+            input = match Arc::make_mut(input) {
+                LogicalPlan::SubqueryAlias(a) => &mut a.input,
+                LogicalPlan::Projection(p) => &mut p.input,
+                node => {
+                    *node = Arc::unwrap_or_clone(moved);
+                    break;
+                }
+            };
+        }
+    }
+    // A deterministic expression of another group key can still fail. Keep it
+    // in an input field so simplification preserves the requested calculation.
+    let mut demands = demand::InputDemands::new(Arc::clone(&aggregate.input));
+    let mut fields = HashMap::<Expr, Expr>::new();
+    let mut project = |expr: Expr| -> Result<Transformed<Expr>> {
+        if total(&expr, aggregate.input.schema(), true)?
+            || expr.contains_outer()
+            || !is_repeatable(&expr)
+        {
+            return Ok(Transformed::no(expr));
+        }
+        if let Some(field) = fields.get(&expr) {
+            return Ok(Transformed::yes(field.clone()));
+        }
+        let (relation, name) = expr.qualified_name();
+        let field = demands.add(expr.clone())?.alias_qualified(relation, name);
+        fields.insert(expr, field.clone());
+        Ok(Transformed::yes(field))
+    };
+    for key in &mut aggregate.group_expr {
+        *key = if matches!(key, Expr::GroupingSet(_)) {
+            key.clone().map_children(&mut project)?.data
+        } else {
+            project(key.clone())?.data
+        };
+    }
+    aggregate.input = demands.input;
+    Ok(changed || !fields.is_empty())
+}
+
+fn projection_input(plan: &LogicalPlan) -> Result<Option<(&Arc<LogicalPlan>, bool)>> {
+    match plan {
+        LogicalPlan::SubqueryAlias(a) => Ok(Some((&a.input, false))),
+        LogicalPlan::Projection(p) => {
+            let mut fallible = false;
+            for expr in &p.expr {
+                if expr.contains_outer() || !is_repeatable(expr) {
+                    return Ok(None);
+                }
+                fallible |= !total(expr, p.input.schema(), false)?;
+            }
+            Ok(Some((&p.input, fallible)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn group_filter(aggregate: &Aggregate) -> Result<Option<(&Filter, bool)>> {
+    if aggregate.group_expr.is_empty() {
+        return Ok(None);
+    }
+    let mut input = aggregate.input.as_ref();
+    let mut fallible = false;
+    while let Some((next, may_fail)) = projection_input(input)? {
+        fallible |= may_fail;
+        input = next;
+    }
+    if let LogicalPlan::Filter(filter) = input
+        && filter.predicate.contains_outer()
+        && total(&filter.predicate, filter.input.schema(), true)?
+    {
+        return Ok(Some((filter, fallible)));
+    }
+    Ok(None)
+}
+
+pub(in crate::top_down_decorrelation) fn matched_group_source(
+    aggregate: &Aggregate,
+) -> Result<Option<&LogicalPlan>> {
+    Ok(group_filter(aggregate)?
+        .and_then(|(filter, fallible)| fallible.then_some(filter.input.as_ref())))
+}
+
+fn move_group_filter(filter: &Filter) -> Result<Option<Arc<LogicalPlan>>> {
+    let mut source = &filter.input;
+    let mut projections = vec![];
+    let mut last_fallible = None;
+    while let Some((input, fallible)) = projection_input(source)? {
+        projections.push(source.as_ref());
+        if fallible {
+            last_fallible = Some((projections.len(), input));
+        }
+        source = input;
+    }
+    let Some((depth, source)) = last_fallible else {
+        return Ok(None);
+    };
+    projections.truncate(depth);
+    let mut required = filter
+        .predicate
+        .column_refs()
+        .into_iter()
+        .map(|column| filter.input.schema().index_of_column(column))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let mut keys = vec![];
+    for layer in &projections {
+        let LogicalPlan::Projection(projection) = layer else {
+            continue;
+        };
+        let schema = projection.input.schema();
+        let mut inputs = BTreeSet::new();
+        for &slot in &required {
+            let key = &projection.expr[slot];
+            if !total(key, schema, false)? {
+                return Ok(None);
+            }
+            for column in key.column_refs() {
+                inputs.insert(schema.index_of_column(column)?);
+            }
+        }
+        keys.push((projection, required));
+        required = inputs;
+    }
+
+    // Keep each calculated key in one field. Inlining k + k through a chain of
+    // projections could double the size of the predicate at each step.
+    let mut slots = required
+        .into_iter()
+        .map(|i| (i, column_at(source.schema(), i)))
+        .collect();
+    let mut demands = demand::InputDemands::new(Arc::clone(source));
+    for (projection, required) in keys.into_iter().rev() {
+        let mut projected = BTreeMap::new();
+        for slot in required {
+            let key = remap_group_columns(
+                unalias(&projection.expr[slot]),
+                projection.input.schema(),
+                &slots,
+            )?;
+            let key = if matches!(key, Expr::Column(_)) {
+                key
+            } else {
+                demands.add(key)?
+            };
+            projected.insert(slot, key);
+        }
+        slots = projected;
+    }
+    let predicate =
+        remap_group_columns(&filter.predicate, filter.input.schema(), &slots)?;
+    let mut input = Arc::new(LogicalPlan::Filter(Filter::try_new(
+        predicate,
+        demands.input,
+    )?));
+    for layer in projections.into_iter().rev() {
+        let mut layer = layer.clone();
+        match &mut layer {
+            LogicalPlan::Projection(p) => p.input = input,
+            LogicalPlan::SubqueryAlias(a) => a.input = input,
+            _ => unreachable!(),
+        }
+        input = Arc::new(layer);
+    }
+    Ok(Some(input))
+}
+
+fn remap_group_columns(
+    expr: &Expr,
+    schema: &DFSchema,
+    slots: &BTreeMap<usize, Expr>,
+) -> Result<Expr> {
+    expr.clone()
+        .transform_up(|expr| {
+            let Expr::Column(column) = &expr else {
+                return Ok(Transformed::no(expr));
+            };
+            Ok(Transformed::yes(
+                slots[&schema.index_of_column(column)?].clone(),
+            ))
+        })
+        .data()
 }
 
 // The analyzer expresses GROUPING as an integer calculation on the native ID.
@@ -151,6 +348,36 @@ fn groupings(aggregate: &Aggregate, columns: &[&Expr]) -> Result<Vec<Grouping>> 
 }
 
 impl Frontier<'_> {
+    pub(super) fn prune_inferred_groups(
+        &self,
+        plan: Arc<LogicalPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<LogicalPlan>> {
+        use crate::optimize_projections::OptimizeProjections;
+        use crate::{OptimizerContext, OptimizerRule};
+
+        if self.inferred_groups.is_empty() {
+            return Ok(plan);
+        }
+        // Only the complete plan tells us which inferred columns the caller reads.
+        // SQL cannot reconstruct the added dependency across the binding join.
+        let context = OptimizerContext::new_with_config_options(Arc::new(config.clone()));
+        let pruned =
+            OptimizeProjections::new().rewrite(Arc::unwrap_or_clone(plan), &context)?;
+        let result = pruned.data.transform_up_with_subqueries(|mut plan| {
+            if let LogicalPlan::Aggregate(aggregate) = &mut plan
+                && let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) =
+                    aggregate.input.as_ref()
+                && self.inferred_groups.contains(&scan.id())
+            {
+                aggregate.implicit_group_expr_count = 0;
+                return Ok(Transformed::yes(plan));
+            }
+            Ok(Transformed::no(plan))
+        })?;
+        Ok(Arc::new(result.data))
+    }
+
     pub(super) fn aggregate(
         &mut self,
         original: &LogicalPlan,
@@ -169,7 +396,38 @@ impl Frontier<'_> {
             rebuilt.implicit_group_expr_count = aggregate.implicit_group_expr_count;
             return checked(original, LogicalPlan::Aggregate(rebuilt), BTreeMap::new());
         };
-        let columns = grouping_set_to_exprlist(&aggregate.group_expr)?;
+        let matched = matched_group_source(aggregate)?.is_some();
+        let explicit = if matched {
+            aggregate.explicit_group_exprs()?
+        } else {
+            &aggregate.group_expr
+        };
+        let implicit = &aggregate.group_expr[explicit.len()..];
+        if !implicit.is_empty() {
+            // Different bindings can give the same key different values.
+            // Include the binding columns before reusing the original dependencies.
+            let original = aggregate.input.schema();
+            let dependencies = original
+                .functional_dependencies()
+                .iter()
+                .filter(|fd| fd.is_valid_across_nulls(original))
+                .map(|fd| {
+                    let mut keys = fd.source_indices.clone();
+                    keys.extend(input.output.representatives.values().copied());
+                    FunctionalDependence::new(keys, fd.target_indices.clone(), true)
+                        .with_null_equality(NullEquality::NullEqualsNull)
+                })
+                .collect();
+            let schema = match Arc::make_mut(&mut input.plan) {
+                LogicalPlan::Projection(p) => &mut p.schema,
+                LogicalPlan::SubqueryAlias(a) => &mut a.schema,
+                _ => unreachable!(),
+            };
+            *schema = Arc::new(schema.as_ref().clone().with_functional_dependencies(
+                FunctionalDependencies::new(dependencies),
+            )?);
+        }
+        let columns = grouping_set_to_exprlist(explicit)?;
         let groupings = groupings(aggregate, &columns)?;
         let visible = columns
             .into_iter()
@@ -186,12 +444,18 @@ impl Frontier<'_> {
                     .map(|expr| expr.alias(self.name()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let shared = if groupings.len() > 1 {
+        // HAVING can move through an aggregate and evaluate a projected group
+        // key below the binding join, including on rows the join excluded.
+        let shared = if groupings.len() > 1 || matched {
             let shared = MaterializedCteBuilder::new(
                 self.name(),
                 Arc::unwrap_or_clone(input.plan),
             );
-            input.plan = Arc::new(LogicalPlan::from(shared.scan()));
+            let scan = shared.scan();
+            if !implicit.is_empty() {
+                self.inferred_groups.insert(scan.id());
+            }
+            input.plan = Arc::new(LogicalPlan::from(scan));
             Some(shared)
         } else {
             None
@@ -219,11 +483,11 @@ impl Frontier<'_> {
                 .collect::<Vec<_>>();
             let group_count = groups.len();
             groups.extend(binding_groups.iter().cloned());
-            let aggregate = LogicalPlan::Aggregate(Aggregate::try_new(
-                Arc::clone(&input.plan),
-                groups,
-                functions.clone(),
-            )?);
+            groups.extend_from_slice(implicit);
+            let mut rebuilt =
+                Aggregate::try_new(Arc::clone(&input.plan), groups, functions.clone())?;
+            rebuilt.implicit_group_expr_count = implicit.len();
+            let aggregate = LogicalPlan::Aggregate(rebuilt);
             let representatives = bindings.iter().copied().zip(group_count..).collect();
             let mut result = RewrittenSubtree {
                 plan: Arc::new(aggregate),

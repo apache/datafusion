@@ -6674,6 +6674,11 @@ SELECT o.a FROM t27691 o WHERE NOT EXISTS (
   SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
 
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
+  SELECT e.c FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+
 statement ok
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
 
@@ -6692,14 +6697,16 @@ SELECT o.a FROM t27691 o WHERE NOT EXISTS (
 ) ORDER BY o.a;
 ----
 
-statement ok
-RESET datafusion.optimizer.enable_top_down_decorrelation;
-
-# Expected: 4 (its count is 0).
-query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+# Only 4 has no matches, so its count equals o.a - 4.
+query I
 SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
   SELECT e.c FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
+----
+4
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Expected: (1, true), (2, true), (4, true).
 statement ok

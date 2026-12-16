@@ -83,7 +83,7 @@ impl Lineage {
 }
 
 fn asof_total(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    total_with_consumers(expr, schema, Totality::DirectAsOf, &|_| Ok(false))
+    Totality::DirectAsOf.check(expr, schema)
 }
 
 fn classify_predicate<'a>(
@@ -156,7 +156,7 @@ fn flat_input(
                     if expr.contains_outer() || !asof_total(expr, schema)? {
                         return Ok(None);
                     }
-                    requires_direct |= !total(expr, schema, false)?;
+                    requires_direct |= !Totality::AsOfDomain.check(expr, schema)?;
                 }
                 path.push(Layer::Project(plan));
                 plan = &projection.input;
@@ -165,7 +165,7 @@ fn flat_input(
                 let schema = filter.input.schema();
                 let mut predicates = vec![];
                 for expr in split_conjunction(&filter.predicate) {
-                    let domain = total(expr, schema, true)?;
+                    let domain = Totality::AsOfDomain.check(expr, schema)?;
                     requires_direct |= !domain;
                     predicates.push(match classify_predicate(expr, schema, side)? {
                         Some(predicate) => predicate,

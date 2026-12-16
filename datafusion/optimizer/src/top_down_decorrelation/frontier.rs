@@ -31,7 +31,7 @@ pub(super) mod sharing;
 pub(super) fn rewrite(
     plan: LogicalPlan,
     index: &BindingIndex,
-    time_zone: Option<&str>,
+    config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
     let lateral_asof = index
         .dependencies
@@ -47,7 +47,7 @@ pub(super) fn rewrite(
         if index.shadowed_capture {
             return unsupported_shadowed_capture();
         }
-        return sharing::inline_correlated_ctes(plan);
+        return demand::lower_dependents(sharing::inline_correlated_ctes(plan)?);
     }
     let plan = Arc::new(plan);
     let mut domain_scans = false;
@@ -195,6 +195,7 @@ pub(super) fn rewrite(
 
     let result = match admission {
         Admission::Frontier(retained) => {
+            let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
             let mut frontier =
                 Frontier::new(index, &plan, time_zone, join_applies, &retained)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
@@ -203,7 +204,7 @@ pub(super) fn rewrite(
                     "top-down decorrelation left an unprocessed dependency"
                 );
             }
-            result.plan
+            frontier.prune_inferred_groups(result.plan, config)?
         }
         Admission::StreamingEquality(join) => Arc::new(
             plan.as_ref()
@@ -231,7 +232,10 @@ pub(super) fn rewrite(
             );
         }
         Admission::Original => {
-            return sharing::inline_correlated_ctes(Arc::unwrap_or_clone(plan));
+            // A guarded consumer can bind the producer inside its call. Inlining
+            // it earlier lets reader predicates run before the binding filter.
+            let bound = demand::lower_dependents(Arc::unwrap_or_clone(plan))?;
+            return sharing::inline_correlated_ctes(bound);
         }
     };
     if plan.schema().fields().len() != result.schema().fields().len() {
@@ -243,7 +247,7 @@ pub(super) fn rewrite(
         (0..plan.schema().fields().len()).collect(),
         BTreeMap::new(),
     )?;
-    Ok(Arc::unwrap_or_clone(result))
+    demand::lower_dependents(Arc::unwrap_or_clone(result))
 }
 
 fn unsupported_lateral_asof<T>() -> Result<T> {
@@ -269,6 +273,7 @@ enum DependencyMode {
     None,
     Joint,
     IndependentProjections,
+    AsOfOperand,
 }
 
 fn retained_consumers(
@@ -338,13 +343,20 @@ fn exact_type(data_type: &DataType) -> bool {
 // The rewrite can evaluate an expression on extra rows. It must be
 // repeatable and cannot fail on those rows.
 pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
-    total_with_consumers(expr, schema, Totality::Domain { outer }, &|_| Ok(false))
+    Totality::Domain { outer }.check(expr, schema)
 }
 
 #[derive(Clone, Copy)]
 enum Totality {
     Domain { outer: bool },
+    AsOfDomain,
     DirectAsOf,
+}
+
+impl Totality {
+    fn check(self, expr: &Expr, schema: &DFSchema) -> Result<bool> {
+        total_with_consumers(expr, schema, self, &|_| Ok(false))
+    }
 }
 
 fn total_with_consumers(
@@ -353,11 +365,12 @@ fn total_with_consumers(
     scope: Totality,
     admit_consumer: &impl Fn(&Expr) -> Result<bool>,
 ) -> Result<bool> {
-    let total = |expr| total_with_consumers(expr, schema, scope, admit_consumer);
+    let total = |expr: &Expr| total_with_consumers(expr, schema, scope, admit_consumer);
     Ok(match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::OuterReferenceColumn(field, _) => match scope {
             Totality::Domain { outer } => outer && exact_type(field.data_type()),
+            Totality::AsOfDomain => exact_type(field.data_type()),
             Totality::DirectAsOf => {
                 AsOfJoin::supports_bound(field.data_type(), field.data_type())
             }
@@ -365,7 +378,7 @@ fn total_with_consumers(
         Expr::Alias(alias) => total(&alias.expr)?,
         Expr::BinaryExpr(BinaryExpr { left, op, right })
             if *op == Operator::Plus
-                || matches!(scope, Totality::DirectAsOf)
+                || !matches!(scope, Totality::AsOfDomain)
                     && matches!(op, Operator::Minus | Operator::Multiply) =>
         {
             // Ordinary SQL uses the wrapping Int64 kernels for these operators.
@@ -387,11 +400,18 @@ fn total_with_consumers(
                     | Operator::Or
                     | Operator::IsDistinctFrom
                     | Operator::IsNotDistinctFrom
-            ) && total(left)?
-                && total(right)?
-                && (exact_type(&left.get_type(schema)?)
-                    || left.get_type(schema)? == DataType::Decimal128(20, 0))
-                && left.get_type(schema)? == right.get_type(schema)?
+            ) && total_comparison(left, [right.as_ref()], schema, total)?
+        }
+        Expr::InList(list) if matches!(scope, Totality::Domain { .. }) => {
+            total_comparison(&list.expr, &list.list, schema, total)?
+        }
+        Expr::Between(range) if matches!(scope, Totality::Domain { .. }) => {
+            total_comparison(
+                &range.expr,
+                [range.low.as_ref(), range.high.as_ref()],
+                schema,
+                total,
+            )?
         }
         Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => total(expr)?,
         Expr::Case(case) => {
@@ -449,6 +469,26 @@ fn total_with_consumers(
         | Expr::SetComparison(_) => admit_consumer(expr)?,
         _ => false,
     })
+}
+
+fn total_comparison<'a>(
+    left: &Expr,
+    right: impl IntoIterator<Item = &'a Expr>,
+    schema: &DFSchema,
+    total: impl Fn(&Expr) -> Result<bool>,
+) -> Result<bool> {
+    let data_type = left.get_type(schema)?;
+    if !(exact_type(&data_type) || data_type == DataType::Decimal128(20, 0))
+        || !total(left)?
+    {
+        return Ok(false);
+    }
+    for value in right {
+        if value.get_type(schema)? != data_type || !total(value)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // The native membership join can carry a computed comparison value and a
@@ -582,10 +622,17 @@ fn can_use_frontier(
     context: RewriteContext,
 ) -> Result<bool> {
     let dependencies = mode != DependencyMode::None;
+    let scope = if mode == DependencyMode::AsOfOperand {
+        Totality::AsOfDomain
+    } else {
+        Totality::Domain {
+            outer: dependencies,
+        }
+    };
     match plan {
         LogicalPlan::Values(values) => {
             for expr in values.values.iter().flatten() {
-                if !total(expr, &values.schema, dependencies)? {
+                if !scope.check(expr, &values.schema)? {
                     return Ok(false);
                 }
             }
@@ -675,14 +722,7 @@ fn can_use_frontier(
                 };
                 if !(independent
                     || outside && retained_projection(expr, &admit_consumer)?
-                    || total_with_consumers(
-                        expr,
-                        schema,
-                        Totality::Domain {
-                            outer: dependencies,
-                        },
-                        &admit_consumer,
-                    )?
+                    || total_with_consumers(expr, schema, scope, &admit_consumer)?
                     || context.recursive_step
                         && sharing::iteration_projection(
                             expr,
@@ -729,7 +769,14 @@ fn can_use_frontier(
                     aggregate,
                     dependencies,
                     context.fallible_operands,
-                )? => {}
+                )? =>
+        {
+            if dependencies
+                && let Some(source) = aggregate::matched_group_source(aggregate)?
+            {
+                return can_use_frontier(source, mode, false, context);
+            }
+        }
         LogicalPlan::Filter(filter) => {
             for expr in split_conjunction(&filter.predicate) {
                 if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
@@ -760,7 +807,7 @@ fn can_use_frontier(
                     {
                         return Ok(false);
                     }
-                } else if !total(expr, filter.input.schema(), dependencies)? {
+                } else if !scope.check(expr, filter.input.schema())? {
                     return Ok(false);
                 }
             }
@@ -812,7 +859,7 @@ fn can_use_frontier(
                 let operand = |plan: &Arc<LogicalPlan>, side| -> Result<bool> {
                     Ok(can_use_frontier(
                         plan,
-                        DependencyMode::Joint,
+                        DependencyMode::AsOfOperand,
                         false,
                         RewriteContext {
                             defer_asof_inputs: false,
@@ -1138,6 +1185,7 @@ struct Frontier<'a> {
     accesses: BTreeMap<Binding, Vec<OperatorId>>,
     cte_reads: BTreeMap<OperatorId, MaterializedCteId>,
     ctes: BTreeMap<MaterializedCteId, sharing::SharedInput>,
+    inferred_groups: BTreeSet<MaterializedCteId>,
     work_tables: BTreeMap<OperatorId, sharing::SharedInput>,
     volatile_join_evaluations: BTreeSet<OperatorId>,
     join_applies: BTreeSet<usize>,
@@ -1219,6 +1267,7 @@ impl<'a> Frontier<'a> {
             accesses,
             cte_reads,
             ctes: BTreeMap::new(),
+            inferred_groups: BTreeSet::new(),
             work_tables: BTreeMap::new(),
             volatile_join_evaluations,
             join_applies,

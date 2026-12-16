@@ -312,6 +312,12 @@ fn dependent(expr: &Expr, query: &Subquery, input: &LogicalPlan) -> Result<Optio
                 snapshot_scan |= snapshot;
                 repeatable &= snapshot && scan.filters.is_empty();
             }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
+                if !cte.body().all_out_ref_exprs().is_empty()
+                    && !frontier::sharing::observable_cte(cte)? =>
+            {
+                repeatable = false
+            }
             LogicalPlan::Join(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {
@@ -445,7 +451,21 @@ fn supports_limited_inputs(plan: &LogicalPlan, read: ReadRequirement) -> Result<
 }
 
 fn bind_body(plan: LogicalPlan, slots: &[(&Expr, Expr)]) -> Result<LogicalPlan> {
-    plan.transform_up(|node| {
+    let protect_group_input = |mut node| {
+        if let LogicalPlan::Aggregate(aggregate) = &mut node
+            && frontier::aggregate::matched_group_source(aggregate)?.is_some()
+        {
+            let shared = MaterializedCteBuilder::new(
+                "__datafusion_group_input",
+                aggregate.input.as_ref().clone(),
+            );
+            let scan = shared.scan();
+            aggregate.input = Arc::new(shared.build(scan.into())?.into());
+            return Ok(Transformed::yes(node));
+        }
+        Ok(Transformed::no(node))
+    };
+    plan.transform_down_up(protect_group_input, |node| {
         let names = NamePreserver::new(&node);
         let mut substitute = |expr: Expr| {
             let name = names.save(&expr);
@@ -485,14 +505,14 @@ fn contains_subquery(expr: &Expr) -> bool {
         .expect("infallible")
 }
 
-struct InputDemands {
-    input: Arc<LogicalPlan>,
+pub(super) struct InputDemands {
+    pub(super) input: Arc<LogicalPlan>,
     original_width: usize,
     next: usize,
 }
 
 impl InputDemands {
-    fn new(input: Arc<LogicalPlan>) -> Self {
+    pub(super) fn new(input: Arc<LogicalPlan>) -> Self {
         let original_width = input.schema().fields().len();
         Self {
             input,
@@ -501,7 +521,7 @@ impl InputDemands {
         }
     }
 
-    fn add(&mut self, expression: Expr) -> Result<Expr> {
+    pub(super) fn add(&mut self, expression: Expr) -> Result<Expr> {
         let expression = lower(expression, &self.input, ExprContext::Direct, false)?.data;
         let mut columns: Vec<_> = self
             .input
