@@ -699,6 +699,20 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         false
     }
 
+    /// Returns true if the function cannot fail for any values of the
+    /// given argument types after coercion. Callers must check volatility
+    /// and the evaluation of the arguments separately.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_infallible(&self, _arg_types: &[DataType]) -> bool {
+        false
+    }
+
     /// Invoke the function returning the appropriate result.
     ///
     /// # Performance
@@ -1190,6 +1204,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn is_strict(&self) -> bool {
         self.inner.is_strict()
+    }
+
+    fn is_infallible(&self, arg_types: &[DataType]) -> bool {
+        self.inner.is_infallible(arg_types)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

@@ -69,7 +69,7 @@ use datafusion_common::{
 };
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::memory::MemorySourceConfig;
-use datafusion_expr::dependent_scalar::DependentScalar;
+use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::dml::{CopyTo, InsertOp};
 use datafusion_expr::expr::{
     Alias, GroupingSet, NullTreatment, WindowFunction, WindowFunctionParams,
@@ -434,7 +434,22 @@ struct LogicalNode<'a> {
 
 enum ScalarUse {
     Independent,
+    IndependentProbe,
     Dependent { repeated: bool, allow_lookup: bool },
+}
+
+// Physical sources can outlive a nested call. A scalar in a comparison
+// probe belongs to the caller that originally evaluated the probe.
+#[derive(Clone, Copy)]
+struct RepeatedScalar<'a> {
+    caller: &'a ScalarSources,
+    outer: Option<&'a ScalarSources>,
+}
+
+impl<'a> RepeatedScalar<'a> {
+    fn source_owner(self) -> &'a ScalarSources {
+        self.outer.unwrap_or(self.caller)
+    }
 }
 
 impl DefaultPhysicalPlanner {
@@ -474,16 +489,22 @@ impl DefaultPhysicalPlanner {
         plan: &LogicalPlan,
     ) -> Result<IndexMap<Subquery, ScalarUse>> {
         let mut subqueries = IndexMap::new();
-        let mut pending = vec![(plan, false)];
-        while let Some((node, in_recursive_term)) = pending.pop() {
+        let mut pending = vec![(plan, false, false)];
+        while let Some((node, in_recursive_term, in_probe)) = pending.pop() {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
                         && sq.outer_ref_columns.is_empty()
                     {
-                        subqueries
-                            .entry(sq.clone())
-                            .or_insert(ScalarUse::Independent);
+                        subqueries.entry(sq.clone()).or_insert_with(|| {
+                            if in_probe && matches!(sq.subquery.as_ref(),
+                                LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence())
+                            {
+                                ScalarUse::IndependentProbe
+                            } else {
+                                ScalarUse::Independent
+                            }
+                        });
                     }
                     if let Expr::ScalarFunction(call) = e
                         && let Some(dependent) =
@@ -519,14 +540,16 @@ impl DefaultPhysicalPlanner {
             // Even a one-row recursive term can request the same scalar on
             // every iteration. The static term runs just once.
             if let LogicalPlan::RecursiveQuery(query) = node {
-                pending.push((query.recursive_term.as_ref(), true));
-                pending.push((query.static_term.as_ref(), in_recursive_term));
+                pending.push((query.recursive_term.as_ref(), true, in_probe));
+                pending.push((query.static_term.as_ref(), in_recursive_term, in_probe));
             } else {
+                let in_probe = matches!(node, LogicalPlan::Extension(ext)
+                    if ext.node.as_any().is::<ScalarCapture>());
                 pending.extend(
                     node.inputs()
                         .into_iter()
                         .rev()
-                        .map(|input| (input, in_recursive_term)),
+                        .map(|input| (input, in_recursive_term, in_probe)),
                 );
             }
         }
@@ -558,7 +581,7 @@ impl DefaultPhysicalPlanner {
         &'a self,
         logical_plan: &'a LogicalPlan,
         session_state: &'a dyn Session,
-        repeated_inputs: Option<&'a ScalarSources>,
+        enclosing: Option<RepeatedScalar<'a>>,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(async move {
             // When `enable_physical_uncorrelated_scalar_subquery` is disabled, the
@@ -579,10 +602,11 @@ impl DefaultPhysicalPlanner {
                 .plan_scalar_subqueries(
                     all_subqueries,
                     session_state,
-                    repeated_inputs,
+                    enclosing,
                     &sources,
                 )
                 .await?;
+            let repeated_inputs = enclosing.map(RepeatedScalar::source_owner);
 
             if links.is_empty() {
                 return self
@@ -2110,11 +2134,12 @@ impl DefaultPhysicalPlanner {
                         Arc::clone(&children[0]),
                     )?));
                 } else if let Some(capture) =
-                    node.as_any()
-                        .downcast_ref::<datafusion_expr::dependent_scalar::ScalarCapture>(
-                        )
+                    node.as_any().downcast_ref::<ScalarCapture>()
                 {
-                    maybe_plan = Some(Arc::new(ScalarCaptureExec::new(capture)));
+                    maybe_plan = Some(match capture.slot() {
+                        Some(slot) => Arc::new(ScalarCaptureExec::new(slot, capture)),
+                        None => Arc::clone(&children[0]),
+                    });
                 } else if let Some(expansion) =
                     node.as_any().downcast_ref::<TableFunctionExpansion>()
                 {
@@ -3650,28 +3675,39 @@ impl DefaultPhysicalPlanner {
         &self,
         subqueries: IndexMap<Subquery, ScalarUse>,
         session_state: &dyn Session,
-        repeated_inputs: Option<&ScalarSources>,
+        enclosing: Option<RepeatedScalar<'_>>,
         sources: &ScalarSources,
     ) -> Result<(Vec<ScalarSubqueryLink>, DFHashMap<Subquery, SubqueryIndex>)> {
         let mut links = Vec::with_capacity(subqueries.len());
         let mut index_map = DFHashMap::with_capacity(subqueries.len());
         for (sq, usage) in subqueries {
-            // The outermost repeated call owns each source, even if a nested
-            // expression runs at most once per invocation of its parent.
             let (inputs, allow_lookup) = match usage {
-                ScalarUse::Independent => (repeated_inputs, false),
+                ScalarUse::Independent => (enclosing, false),
+                ScalarUse::IndependentProbe => {
+                    (enclosing.filter(|scope| scope.outer.is_some()), false)
+                }
                 ScalarUse::Dependent {
                     repeated,
                     allow_lookup,
                 } => (
-                    repeated_inputs.or_else(|| repeated.then_some(sources)),
+                    (repeated || enclosing.is_some()).then_some(RepeatedScalar {
+                        caller: sources,
+                        outer: enclosing.map(RepeatedScalar::source_owner),
+                    }),
                     allow_lookup,
                 ),
             };
             let fallback = self
                 .create_initial_plan(&sq.subquery, session_state, inputs)
                 .await?;
-            let physical_plan = if allow_lookup {
+            let physical_plan = if matches!(usage, ScalarUse::IndependentProbe)
+                && let Some(scope) = enclosing
+            {
+                // The caller owns this independent scalar. Its second row
+                // settles the cardinality check even if more rows could follow.
+                let input = Arc::new(GlobalLimitExec::new(fallback, 0, Some(2)));
+                scope.caller.share(&sq.subquery, input)?
+            } else if allow_lookup {
                 demand::plan_scalar_lookup(
                     &sq.subquery,
                     fallback,

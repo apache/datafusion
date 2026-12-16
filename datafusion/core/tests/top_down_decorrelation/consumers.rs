@@ -1019,7 +1019,7 @@ async fn inactive_independent_scalar_skips_the_build() -> DFResult<()> {
     Ok(())
 }
 
-fn ticket(ctx: &SessionContext) -> Arc<std::sync::atomic::AtomicUsize> {
+pub(super) fn ticket(ctx: &SessionContext) -> Arc<std::sync::atomic::AtomicUsize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let counter = Arc::new(AtomicUsize::new(0));
     let udf_calls = Arc::clone(&counter);
@@ -1706,6 +1706,109 @@ async fn reconstructed_expansion_reads_each_argument_once() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn comparison_join_needs_a_total_probe() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT o.k FROM (
+            SELECT CAST(v AS INT UNSIGNED) AS k FROM (VALUES (0), (1)) t(v)
+        ) o WHERE nullif(o.k + 12, 1) NOT IN (
+            SELECT i.k FROM (VALUES (3), (4)) i(k) WHERE i.k = o.k
+        )";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let anti = plan.exists(|node| {
+        Ok(matches!(node, LogicalPlan::Join(join) if join.join_type == JoinType::LeftAnti))
+    })?;
+    assert!(anti, "{}", plan.display_indent());
+    let expected = ["+---+", "| k |", "+---+", "| 0 |", "| 1 |", "+---+"];
+    let division = sql.replace("o.k + 12", "12 / o.k");
+    datafusion::assert_batches_sorted_eq!(expected, &run(&ctx, &division).await?);
+    ctx.register_udf(create_udf(
+        "nullif",
+        vec![DataType::Int64, DataType::Int64],
+        DataType::Int64,
+        Volatility::Immutable,
+        Arc::new(|_| datafusion::common::exec_err!("replacement called")),
+    ));
+    datafusion::assert_batches_sorted_eq!(expected, &run(&ctx, sql).await?);
+    let error = run(&ctx, &sql.replace("(3)", "(1)")).await.unwrap_err();
+    assert!(error.to_string().contains("replacement called"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_reuses_an_independent_scalar_probe() -> DFResult<()> {
+    use datafusion::logical_expr::{in_subquery, scalar_subquery};
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let outer = ctx.sql("SELECT * FROM (VALUES (1), (2), (1)) o(k)").await?;
+    let key = LogicalExpr::OuterReferenceColumn(
+        Arc::clone(outer.schema().field(0)),
+        Column::from_qualified_name("o.k"),
+    );
+    let inner = ctx
+        .sql("SELECT * FROM (VALUES (1, 1), (2, 1)) i(k, v)")
+        .await?
+        .filter(col("i.k").eq(key))?
+        .select(vec![col("i.v")])?;
+    let value = ctx.sql("SELECT ticket()").await?.into_unoptimized_plan();
+    let probe = scalar_subquery(Arc::new(value));
+    let flag = in_subquery(probe, Arc::new(inner.into_unoptimized_plan()));
+    let rows = outer.select(vec![flag.alias("flag")])?.collect().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    datafusion::assert_batches_eq!(
+        [
+            "+------+", "| flag |", "+------+", "| true |", "| true |", "| true |",
+            "+------+"
+        ],
+        &rows
+    );
+    calls.store(0, Ordering::Relaxed);
+    let sql = "SELECT CASE WHEN p.n > 0 THEN (
+        SELECT count(*) FROM (VALUES (1),(2),(1)) o(k) WHERE o.k <= p.n
+        AND (SELECT ticket()) IN (
+            SELECT i.v FROM (VALUES (1,1),(2,1)) i(k,v) WHERE i.k=o.k
+        )
+    ) ELSE 0 END AS n FROM (VALUES (1),(2)) p(n)";
+    let rows = run(&ctx, sql).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    datafusion::assert_batches_eq!(
+        ["+---+", "| n |", "+---+", "| 2 |", "| 0 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_comparison_keeps_an_empty_group_under_the_guard() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+
+    let ctx = enabled()?;
+    for (op, group) in [("NOT IN", "GROUP BY i.v"), ("> ALL", "")] {
+        let sql = format!(
+            "SELECT CASE WHEN o.x <> 0 THEN (10 / o.x) {op} (
+                SELECT count(*) FROM (VALUES (1)) i(v) WHERE i.v = o.x AND false {group}
+             ) ELSE false END AS flag FROM (VALUES (0), (1)) o(x) ORDER BY o.x"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        for query in [sql, plan_to_sql(&plan)?.to_string()] {
+            datafusion::assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| flag  |",
+                    "+-------+",
+                    "| false |",
+                    "| true  |",
+                    "+-------+"
+                ],
+                &run(&ctx, &query).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_comparison_evaluates_the_probe_under_its_guard() -> DFResult<()> {
     use datafusion::sql::unparser::plan_to_sql;
     use std::sync::atomic::Ordering;
@@ -1719,7 +1822,7 @@ async fn reconstructed_comparison_evaluates_the_probe_under_its_guard() -> DFRes
     let query = "SELECT CASE WHEN o.d <> 0 THEN ticket() / o.d > ANY (
                     SELECT i.v FROM (VALUES (1,1), (1,NULL)) i(k,v) WHERE i.k = o.k
                  ) ELSE false END AS flag
-                 FROM (VALUES (1,1), (1,0), (1,1)) o(k,d)";
+                 FROM (VALUES (1,1), (1,0), (2,1), (1,1)) o(k,d)";
     let plan = ctx.sql(query).await?.into_optimized_plan()?;
     for sql in [query.to_owned(), plan_to_sql(&plan)?.to_string()] {
         calls.store(0, Ordering::Relaxed);
@@ -1731,6 +1834,7 @@ async fn reconstructed_comparison_evaluates_the_probe_under_its_guard() -> DFRes
                 "| flag  |",
                 "+-------+",
                 "|       |",
+                "| false |",
                 "| false |",
                 "| true  |",
                 "+-------+",

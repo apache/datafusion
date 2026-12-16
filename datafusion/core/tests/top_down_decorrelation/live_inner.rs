@@ -423,6 +423,49 @@ async fn predicate_input_counts_global_and_missing_groups() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn live_comparison_requests_one_probe_at_the_first_candidate() -> DFResult<()> {
+    for (limit, divisor, expected) in [("LIMIT 2", 0, false), ("", 1, true)] {
+        let (ctx, feed, counts) = live_fixture(true)?;
+        let calls = consumers::ticket(&ctx);
+        let sql = format!(
+            "SELECT (ticket() / o.d) = ANY (
+                SELECT i.k FROM (SELECT k FROM live {limit}) i
+                WHERE i.k = o.x OR i.k IS NULL
+             ) FROM (VALUES (1, {divisor})) o(x, d)"
+        );
+        let mut stream = ctx.sql(&sql).await?.execute_stream().await?;
+        feed.send(Ok(Some(0))).unwrap();
+        feed.send(Ok(Some(0))).unwrap();
+        if expected {
+            feed.send(Ok(None)).unwrap();
+            assert!(
+                tokio::time::timeout(MUST_WAIT, stream.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            feed.send(Ok(Some(1))).unwrap();
+        }
+        let row = tokio::time::timeout(DEADLINE, stream.next())
+            .await
+            .expect(&sql)
+            .unwrap()?;
+        assert_eq!(
+            row.column(0).as_boolean().iter().next(),
+            Some(Some(expected))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(expected));
+        assert_eq!(
+            counts.reads.load(Ordering::SeqCst),
+            if expected { 4 } else { 2 }
+        );
+        drop(stream);
+        assert_cancelled(&counts).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn predicate_input_live_match_can_decide_one_request() -> DFResult<()> {
     for (comparison, limit, expected) in [
         ("o.x IN", "", Some(true)),

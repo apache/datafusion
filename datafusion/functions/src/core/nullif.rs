@@ -84,6 +84,10 @@ impl ScalarUDFImpl for NullIfFunc {
         Ok(arg_types[0].to_owned())
     }
 
+    fn is_infallible(&self, arg_types: &[DataType]) -> bool {
+        matches!(arg_types, [left, right] if left == right && left.is_integer())
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         nullif_func(&args.args)
     }

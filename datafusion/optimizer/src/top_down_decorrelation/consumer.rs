@@ -4,6 +4,7 @@
 
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{JoinType, ScalarValue};
+use datafusion_expr::dependent_scalar::ScalarCapture;
 use datafusion_expr::expr::{SetQuantifier, in_subquery_tuple_values};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::at_most_one;
@@ -144,10 +145,8 @@ fn prune_empty_mark(
     expr: Expr,
     config: &Arc<ConfigOptions>,
 ) -> Result<Transformed<Expr>> {
-    let (query, on_empty) = match &expr {
-        Expr::InSubquery(i) => (&i.subquery, i.negated),
-        Expr::SetComparison(c) => (&c.subquery, c.quantifier == SetQuantifier::All),
-        _ => return Ok(Transformed::no(expr)),
+    let Some((query, on_empty)) = ScalarCapture::comparison_on_empty(&expr) else {
+        return Ok(Transformed::no(expr));
     };
     if query.outer_ref_columns.is_empty() {
         return Ok(Transformed::no(expr));

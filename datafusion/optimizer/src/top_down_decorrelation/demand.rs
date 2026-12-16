@@ -9,7 +9,7 @@ use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::utils::{at_most_one, split_conjunction};
-use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, lit};
+use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, lit, scalar_subquery};
 
 use super::*;
 use crate::decorrelate::partitionable_equality;
@@ -197,7 +197,7 @@ fn lower(
         let needs_binding = probe.exists(|e| Ok(is_dependent_call(e)))?
             || !subquery.outer_ref_columns.is_empty()
                 && (forwards_capture(subquery, input, enclosing)
-                    || probe.is_volatile()
+                    || !frontier::total_for_reuse(probe, input.schema())?
                     || requires_bound_predicate(&subquery.subquery, placement)?
                     || has_declared_unbounded_stream(&subquery.subquery)?
                     || frontier::needs_shared_mark_input(expr, input.schema())?
@@ -310,9 +310,34 @@ fn bound_mark(
     mut expr: Expr,
     body: LogicalPlan,
     input: &LogicalPlan,
-    slot: usize,
-) -> Result<(LogicalPlan, Expr)> {
-    let left = ScalarCapture::comparison_probe(slot, &expr, input.schema())?;
+    args: &mut Vec<Expr>,
+    defer_probe: bool,
+) -> Result<LogicalPlan> {
+    let (right, rows, has_candidate) =
+        if at_most_one(input) && has_declared_unbounded_stream(&body)? {
+            // The prefix projection runs on candidate rows. It can request
+            // the scalar on its first row without waiting for EOF.
+            (None, body, defer_probe.then(|| lit(true)))
+        } else {
+            // The mark and the probe's presence check must read the same candidates.
+            let right = MaterializedCteBuilder::new("__datafusion_mark_input", body);
+            let has_candidate = if defer_probe {
+                Some(scalar_subquery(Arc::new(presence_input(
+                    right.scan().with_projection(&[])?.into(),
+                )?)))
+            } else {
+                None
+            };
+            let scan = LogicalPlan::from(right.scan());
+            let value =
+                frontier::column_at(scan.schema(), 0).alias("__datafusion_mark_value");
+            let rows = LogicalPlanBuilder::from(scan)
+                .project(vec![value])?
+                .build()?;
+            (Some(right), rows, has_candidate)
+        };
+    let left =
+        ScalarCapture::comparison_probe(&expr, input.schema(), args, has_candidate)?;
     let (Expr::InSubquery(InSubquery {
         expr: probe,
         subquery,
@@ -326,37 +351,17 @@ fn bound_mark(
     else {
         return internal_err!("expected a membership or quantified comparison");
     };
-    // Compare one captured probe with the selected rows. The ordinary
-    // three-valued rewrite can inspect those rows more than once.
     subquery.outer_ref_columns.clear();
-    if at_most_one(input) && has_declared_unbounded_stream(&body)? {
-        // The live prefix can decide the answer without waiting for EOF.
-        let capture = Expr::ScalarSubquery(Subquery {
-            subquery: Arc::new(left),
-            outer_ref_columns: vec![],
-            spans: Spans::new(),
-        });
-        let argument = std::mem::replace(probe.as_mut(), capture);
-        subquery.subquery = Arc::new(body);
-        let plan = LogicalPlanBuilder::empty(true)
-            .project(vec![expr])?
-            .build()?;
-        return Ok((plan, argument));
-    }
-    let argument =
-        std::mem::replace(probe.as_mut(), frontier::column_at(left.schema(), 0));
-    let right = MaterializedCteBuilder::new("__datafusion_mark_input", body);
-    let scan = LogicalPlan::from(right.scan());
-    let value = frontier::column_at(scan.schema(), 0).alias("__datafusion_mark_value");
-    subquery.subquery = Arc::new(
-        LogicalPlanBuilder::from(scan)
-            .project(vec![value])?
-            .build()?,
-    );
+    subquery.subquery = Arc::new(rows);
+    let Some(right) = right else {
+        *probe.as_mut() = scalar_subquery(Arc::new(left));
+        return LogicalPlanBuilder::empty(true).project(vec![expr])?.build();
+    };
+    *probe.as_mut() = frontier::column_at(left.schema(), 0);
     let result = LogicalPlanBuilder::from(left)
         .project(vec![expr])?
         .build()?;
-    Ok((right.build(result)?.into(), argument))
+    Ok(right.build(result)?.into())
 }
 
 fn dependent(
@@ -492,14 +497,17 @@ fn dependent(
         return Ok(None);
     }
     let body = bind_body(query.subquery.as_ref().clone(), &slots)?;
-    let (body, mark_probe) = match expr {
-        Expr::ScalarSubquery(_) => (body, None),
-        Expr::Exists(_) => (presence_input(body)?, None),
-        _ => {
-            let (body, argument) = bound_mark(expr.clone(), body, input, slots.len())?;
-            repeatable &= is_repeatable(&argument);
-            (body, Some(argument))
+    let mut args: Vec<_> = slots.into_iter().map(|(_, argument)| argument).collect();
+    let body = match expr {
+        Expr::ScalarSubquery(_) => body,
+        Expr::Exists(_) => presence_input(body)?,
+        Expr::InSubquery(InSubquery { expr: probe, .. })
+        | Expr::SetComparison(SetComparison { expr: probe, .. }) => {
+            repeatable &= is_repeatable(probe);
+            let defer_probe = !frontier::total_for_reuse(probe, input.schema())?;
+            bound_mark(expr.clone(), body, input, &mut args, defer_probe)?
         }
+        _ => return internal_err!("expected a dependent subquery"),
     };
     let scalar = Subquery {
         subquery: Arc::new(body),
@@ -512,12 +520,11 @@ fn dependent(
             || input
                 .max_rows()
                 .is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
-    let allow_lookup =
-        mark_probe.is_none() && repeatable && !has_aggregate && slots.len() == 1;
-    let args = std::iter::once(Expr::ScalarSubquery(scalar))
-        .chain(slots.into_iter().map(|(_, argument)| argument))
-        .chain(mark_probe)
-        .collect();
+    let allow_lookup = matches!(expr, Expr::ScalarSubquery(_) | Expr::Exists(_))
+        && repeatable
+        && !has_aggregate
+        && args.len() == 1;
+    args.insert(0, Expr::ScalarSubquery(scalar));
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),
         allow_memoization,

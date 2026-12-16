@@ -250,6 +250,36 @@ async fn independent_scalar_probe_over_an_ordered_body() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn comparison_probe_needs_a_candidate() -> DFResult<()> {
+    let ctx = enabled();
+    for (op, empty, hit) in [
+        ("IN", "false", "true"),
+        ("NOT IN", "true", "false"),
+        ("< ANY", "false", "true"),
+        ("> ALL", "true", "false"),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN ask THEN (10 / o.d) {op} (
+                 SELECT i.v FROM (VALUES (1, 5), (1, 6), (2, NULL), (3, 5)) i(k, v)
+                 WHERE i.k = o.k
+             ) ELSE false END AS flag
+             FROM (VALUES (0, 0, true), (1, 2, true), (1, 2, true),
+                          (2, 1, true), (3, 0, false)) o(k, d, ask)
+             ORDER BY o.k"
+        );
+        assert_eq!(
+            rows(&ctx, &sql).await?,
+            [[empty], [hit], [hit], ["NULL"], ["false"]],
+            "{sql}"
+        );
+        let count = sql.replace("SELECT i.v", "SELECT count(*)");
+        let error = rows(&ctx, &count).await.unwrap_err();
+        assert!(error.to_string().contains("Divide by zero"), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn scalar_bodies_in_membership_probes_keep_their_guards() -> DFResult<()> {
     let ctx = enabled();
     let query = "(SELECT v FROM (VALUES (1, 10), (1, 11), (2, 20), (3, NULL)) d(k,v)
@@ -258,14 +288,14 @@ async fn scalar_bodies_in_membership_probes_keep_their_guards() -> DFResult<()> 
                   WHERE k = o.x ORDER BY v)";
     for op in ["IN", "= ANY"] {
         let sql = format!(
-            "SELECT CASE WHEN o.x = 2 THEN false ELSE {probe} {op} {query} END AS flag
-             FROM (VALUES (1,1), (2,2), (1,3), (NULL,4)) o(x,y) ORDER BY o.y"
+            "SELECT CASE WHEN o.y = 2 THEN false ELSE {probe} {op} {query} END AS flag
+             FROM (VALUES (1,1), (2,2), (1,3), (NULL,4), (2,5)) o(x,y) ORDER BY o.y"
         );
         assert_eq!(
             rows(&ctx, &sql).await?,
-            [["true"], ["false"], ["NULL"], ["false"]]
+            [["true"], ["false"], ["NULL"], ["false"], ["false"]]
         );
-        let err = rows(&ctx, &sql.replace("o.x = 2", "o.x = 1"))
+        let err = rows(&ctx, &sql.replace("o.y = 2", "o.y = 1"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("more than one row"), "{err}");

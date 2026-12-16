@@ -266,7 +266,7 @@ fn lookup_probe(expr: &Expr) -> Result<Option<(Expr, FieldRef)>> {
                 && let LogicalPlan::Extension(extension) = strip_aliases(&scalar.subquery)
                 && let Some(capture) =
                     extension.node.as_any().downcast_ref::<ScalarCapture>()
-                && capture.slot() == 0
+                && capture.slot() == Some(0)
             {
                 let field = scalar.subquery.schema().field(0);
                 if binding.as_ref().is_some_and(|other| other != field) {
@@ -602,9 +602,9 @@ pub(super) struct ScalarCaptureExec {
 }
 
 impl ScalarCaptureExec {
-    pub(super) fn new(logical: &ScalarCapture) -> Self {
+    pub(super) fn new(slot: usize, logical: &ScalarCapture) -> Self {
         Self {
-            slot: logical.slot(),
+            slot,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(Arc::new(logical.schema().as_arrow().clone())),
                 Partitioning::UnknownPartitioning(1),

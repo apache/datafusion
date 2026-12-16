@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use datafusion_common::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{
     ExprSchema, JoinSide, JoinType, NullEquality, ScalarValue, internal_datafusion_err,
@@ -606,6 +607,20 @@ fn total_with_consumers(
             )?
         }
         Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => total(expr)?,
+        Expr::ScalarFunction(call)
+            if matches!(scope, Totality::BoundScalar)
+                && call.func.signature().volatility
+                    == datafusion_expr::Volatility::Immutable =>
+        {
+            let mut types = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                if !total(arg)? {
+                    return Ok(false);
+                }
+                types.push(arg.get_type(schema)?);
+            }
+            call.func.inner().is_infallible(&types)
+        }
         Expr::Case(case) => {
             let comparison_type = if let Some(base) = &case.expr {
                 let data_type = base.get_type(schema)?;
@@ -636,10 +651,9 @@ fn total_with_consumers(
                 && (&source == target
                     || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
                     || source == DataType::Null
-                    || (matches!(scope, Totality::DirectAsOf)
+                    || (matches!(scope, Totality::DirectAsOf | Totality::BoundScalar)
                         && source.is_integer() && target.is_integer()
-                        && (source.is_unsigned_integer() || target.is_signed_integer())
-                        && source.primitive_width() < target.primitive_width())
+                        && is_injective_cast(&source, target))
                     // Arrow's integer formatter can represent every signed or
                     // unsigned integer as UTF-8, and propagates NULL unchanged.
                     || (source.is_integer() && target.is_string())

@@ -7,16 +7,21 @@
 use std::{cmp::Ordering, fmt, sync::Arc};
 
 use arrow::datatypes::{DataType, FieldRef};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err, not_impl_err};
 
 use crate::expr::{InSubquery, SetComparison, SetQuantifier};
-use crate::logical_plan::{Extension, Subquery, UserDefinedLogicalNodeCore};
+use crate::logical_plan::{
+    Extension, MaterializedCteId, MaterializedCteScan, Subquery,
+    UserDefinedLogicalNodeCore,
+};
 use crate::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    binary_expr, lit, scalar_subquery, when,
 };
 
-/// Reads a binding value supplied by an active dependent scalar call.
+/// Reads a binding or computes a comparison probe for one dependent scalar call.
 ///
 /// # Public Only for Internal Use:
 ///
@@ -26,9 +31,14 @@ use crate::{
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScalarCapture {
-    slot: usize,
-    schema: DFSchemaRef,
+    source: CaptureSource,
     comparison: Option<Comparison>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CaptureSource {
+    Argument { slot: usize, schema: DFSchemaRef },
+    DeferredProbe(Arc<LogicalPlan>),
 }
 
 // The optimizer can split the comparison into separate searches for a
@@ -44,11 +54,50 @@ enum Comparison {
     },
 }
 
+impl Comparison {
+    fn from_expr(expr: &Expr) -> Option<(&Expr, &Subquery, Self)> {
+        match expr {
+            Expr::InSubquery(i) => {
+                Some((&i.expr, &i.subquery, Self::In { negated: i.negated }))
+            }
+            Expr::SetComparison(c) => Some((
+                &c.expr,
+                &c.subquery,
+                Self::Quantified {
+                    op: c.op,
+                    quantifier: c.quantifier,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    fn on_empty(self) -> bool {
+        match self {
+            Self::In { negated } => negated,
+            Self::Quantified { quantifier, .. } => quantifier == SetQuantifier::All,
+        }
+    }
+}
+
 impl ScalarCapture {
     /// Constructs a logical leaf for this binding ordinal.
     #[doc(hidden)]
     pub fn plan(slot: usize, field: FieldRef) -> Result<LogicalPlan> {
-        Self::build(slot, field, None)
+        Self::argument(slot, field, None)
+    }
+
+    /// Returns the right input of a comparison and its result on an empty input.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn comparison_on_empty(expr: &Expr) -> Option<(&Subquery, bool)> {
+        Comparison::from_expr(expr)
+            .map(|(_, query, comparison)| (query, comparison.on_empty()))
     }
 
     /// Binds the probe of a membership or quantified comparison.
@@ -60,27 +109,59 @@ impl ScalarCapture {
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
     pub fn comparison_probe(
-        slot: usize,
         expr: &Expr,
         input: &DFSchema,
+        args: &mut Vec<Expr>,
+        has_candidate: Option<Expr>,
     ) -> Result<LogicalPlan> {
-        let (probe, comparison) = match expr {
-            Expr::InSubquery(i) => (&i.expr, Comparison::In { negated: i.negated }),
-            Expr::SetComparison(c) => (
-                &c.expr,
-                Comparison::Quantified {
-                    op: c.op,
-                    quantifier: c.quantifier,
-                },
-            ),
-            _ => return internal_err!("expected a membership or quantified comparison"),
+        let Some((probe, _, comparison)) = Comparison::from_expr(expr) else {
+            return internal_err!("expected a membership or quantified comparison");
         };
-        let (_, field) = probe.to_field(input)?;
-        let field = Arc::unwrap_or_clone(field).with_name("__datafusion_mark_probe");
-        Self::build(slot, Arc::new(field), Some(comparison))
+        let name = "__datafusion_mark_probe";
+        let Some(has_candidate) = has_candidate else {
+            let (_, field) = probe.to_field(input)?;
+            let field = Arc::unwrap_or_clone(field).with_name(name);
+            let slot = args.len();
+            args.push(probe.clone());
+            return Self::argument(slot, Arc::new(field), Some(comparison));
+        };
+        let value = probe
+            .clone()
+            .transform_up(|expr| {
+                // A DataFrame can supply a scalar without a SQL occurrence.
+                // Keep it distinct from the presence check and the bindings.
+                if let Expr::ScalarSubquery(scalar) = expr {
+                    return Ok(Transformed::yes(Expr::ScalarSubquery(
+                        scalar.with_scalar_occurrence()?,
+                    )));
+                }
+                let Expr::Column(column) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let (_, field) = input.qualified_field_from_column(column)?;
+                let slot =
+                    args.iter().position(|arg| *arg == expr).unwrap_or_else(|| {
+                        args.push(expr);
+                        args.len() - 1
+                    });
+                let capture = Self::plan(slot, Arc::clone(field))?;
+                Ok(Transformed::yes(scalar_subquery(Arc::new(capture))))
+            })?
+            .data;
+        // The mark needs one probe row even when no candidate exists.
+        let value = when(has_candidate, value).end()?.alias(name);
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![value])?
+            .build()?;
+        Ok(LogicalPlan::Extension(Extension {
+            node: Arc::new(Self {
+                source: CaptureSource::DeferredProbe(Arc::new(plan)),
+                comparison: Some(comparison),
+            }),
+        }))
     }
 
-    fn build(
+    fn argument(
         slot: usize,
         field: FieldRef,
         comparison: Option<Comparison>,
@@ -91,17 +172,49 @@ impl ScalarCapture {
         )?);
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(Self {
-                slot,
-                schema,
+                source: CaptureSource::Argument { slot, schema },
                 comparison,
             }),
         }))
     }
 
-    /// Returns the ordinal in the calling dependent scalar.
+    /// Returns the ordinal for a value supplied by the caller.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    pub fn slot(&self) -> usize {
-        self.slot
+    pub fn slot(&self) -> Option<usize> {
+        match self.source {
+            CaptureSource::Argument { slot, .. } => Some(slot),
+            CaptureSource::DeferredProbe(_) => None,
+        }
+    }
+
+    /// Recovers the probe inside the candidate check for SQL reconstruction.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn deferred_probe(&self, input_id: MaterializedCteId) -> Result<Expr> {
+        if let CaptureSource::DeferredProbe(input) = &self.source
+            && let LogicalPlan::Projection(projection) = input.as_ref()
+            && let [value] = projection.expr.as_slice()
+            && let Expr::Case(case) = value.clone().unalias()
+            && case.expr.is_none()
+            && case.else_expr.is_none()
+            && let [(when, probe)] = case.when_then_expr.as_slice()
+            && let Expr::ScalarSubquery(query) = when.as_ref()
+            && !MaterializedCteScan::find_in(&query.subquery, input_id)?.is_empty()
+        {
+            return Ok(probe.as_ref().clone());
+        }
+        not_impl_err!("SQL cannot restore this deferred comparison probe")
     }
 
     /// Restores the original comparison with the current probe and input.
@@ -113,22 +226,41 @@ impl ScalarCapture {
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
     pub fn restore_comparison(&self, probe: Expr, query: Subquery) -> Result<Expr> {
+        let Some(comparison) = self.comparison else {
+            return not_impl_err!("SQL cannot render a captured scalar as a relation");
+        };
+        if matches!(query.subquery.as_ref(), LogicalPlan::EmptyRelation(e) if !e.produce_one_row)
+        {
+            return Ok(lit(comparison.on_empty()));
+        }
+        // Folding away the last capture can turn a guarded comparison into
+        // an eager join on replan. A singleton needs just one scalar comparison.
+        if query.outer_ref_columns.is_empty()
+            && query.subquery.min_rows() == 1
+            && query.subquery.max_rows() == Some(1)
+        {
+            let op = match comparison {
+                Comparison::In { negated: false } => Operator::Eq,
+                Comparison::In { negated: true } => Operator::NotEq,
+                Comparison::Quantified { op, .. } => op,
+            };
+            return Ok(binary_expr(probe, op, Expr::ScalarSubquery(query)));
+        }
         let probe = Box::new(probe);
-        match self.comparison {
-            Some(Comparison::In { negated }) => {
+        match comparison {
+            Comparison::In { negated } => {
                 Ok(Expr::InSubquery(InSubquery::new(probe, query, negated)))
             }
-            Some(Comparison::Quantified { op, quantifier }) => Ok(Expr::SetComparison(
+            Comparison::Quantified { op, quantifier } => Ok(Expr::SetComparison(
                 SetComparison::new(probe, query, op, quantifier),
             )),
-            None => not_impl_err!("SQL cannot render a captured scalar as a relation"),
         }
     }
 }
 
 impl PartialOrd for ScalarCapture {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.slot.cmp(&other.slot))
+        Some(self.slot().cmp(&other.slot()))
             .filter(|order| *order != Ordering::Equal || self == other)
     }
 }
@@ -138,17 +270,26 @@ impl UserDefinedLogicalNodeCore for ScalarCapture {
         "ScalarCapture"
     }
     fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![]
+        match &self.source {
+            CaptureSource::Argument { .. } => vec![],
+            CaptureSource::DeferredProbe(input) => vec![input],
+        }
     }
     fn schema(&self) -> &DFSchemaRef {
-        &self.schema
+        match &self.source {
+            CaptureSource::Argument { schema, .. } => schema,
+            CaptureSource::DeferredProbe(input) => input.schema(),
+        }
     }
     fn expressions(&self) -> Vec<Expr> {
         vec![]
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "ScalarCapture: slot={}", self.slot)
+        match self.slot() {
+            Some(slot) => write!(f, "ScalarCapture: slot={slot}"),
+            None => write!(f, "ScalarCapture: deferred probe"),
+        }
     }
 
     fn with_exprs_and_inputs(
@@ -156,10 +297,14 @@ impl UserDefinedLogicalNodeCore for ScalarCapture {
         exprs: Vec<Expr>,
         inputs: Vec<LogicalPlan>,
     ) -> Result<Self> {
-        if !exprs.is_empty() || !inputs.is_empty() {
-            return internal_err!("ScalarCapture is a leaf");
+        if !exprs.is_empty() || inputs.len() != usize::from(self.slot().is_none()) {
+            return internal_err!("Invalid inputs for ScalarCapture");
         }
-        Ok(self.clone())
+        let mut result = self.clone();
+        if let Some(input) = inputs.into_iter().next() {
+            result.source = CaptureSource::DeferredProbe(Arc::new(input));
+        }
+        Ok(result)
     }
 }
 
