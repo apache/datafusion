@@ -75,7 +75,7 @@ encoding.slt
 errors.slt
 expr.slt
 first_last_primitive_key.slt
-floor_preimage.slt
+floor_ceil_preimage.slt
 from_unixtime_timezone.slt
 functional_dependencies.slt
 functions.slt
