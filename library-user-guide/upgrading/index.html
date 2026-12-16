@@ -954,6 +954,25 @@ repeated subtree walks (<a class="reference external" href="https://github.com/a
 direct <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter::f_up</span></code> calls previously coerced only the outermost
 node.</p>
 </section>
+<section id="array-constructors-reject-conflicting-arrow-extension-types">
+<h3>Array constructors reject conflicting Arrow extension types<a class="headerlink" href="#array-constructors-reject-conflicting-arrow-extension-types" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">make_array</span></code>, <code class="docutils literal notranslate"><span class="pre">array_append</span></code>, <code class="docutils literal notranslate"><span class="pre">array_prepend</span></code>, and <code class="docutils literal notranslate"><span class="pre">array_replace</span></code> (between the
+input array and replacement value, including <code class="docutils literal notranslate"><span class="pre">_n</span></code> / <code class="docutils literal notranslate"><span class="pre">_all</span></code> variants) now
+propagate element field metadata and fail during planning when inputs with the
+same storage type carry different <code class="docutils literal notranslate"><span class="pre">ARROW:extension:name</span></code> annotations (<a class="reference external" href="https://github.com/apache/datafusion/pull/27502">#27502</a>).
+The same check applies recursively to nested <code class="docutils literal notranslate"><span class="pre">List</span></code>, <code class="docutils literal notranslate"><span class="pre">LargeList</span></code>,
+<code class="docutils literal notranslate"><span class="pre">FixedSizeList</span></code>, <code class="docutils literal notranslate"><span class="pre">Struct</span></code>, and <code class="docutils literal notranslate"><span class="pre">Map</span></code> fields (including in <code class="docutils literal notranslate"><span class="pre">coalesce</span></code>). Cast
+inputs to their storage type before combining values from different extension
+types:</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- Before: succeeded with List(Utf8) and dropped extension metadata</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">make_array</span><span class="p">(</span><span class="n">first_ext</span><span class="p">,</span><span class="w"> </span><span class="n">second_ext</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="p">;</span>
+
+<span class="c1">-- After: fails during planning with differing values of &#39;ARROW:extension:name&#39;;</span>
+<span class="c1">-- cast explicitly when plain storage values are intended</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">make_array</span><span class="p">(</span><span class="k">CAST</span><span class="p">(</span><span class="n">first_ext</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">),</span><span class="w"> </span><span class="k">CAST</span><span class="p">(</span><span class="n">second_ext</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">))</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="p">;</span>
+</pre></div>
+</div>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1046,6 +1065,7 @@ node.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#catalogprovider-and-schemaprovider-lookup-methods-now-return-result"><code class="docutils literal notranslate"><span class="pre">CatalogProvider</span></code> and <code class="docutils literal notranslate"><span class="pre">SchemaProvider</span></code> lookup methods now return <code class="docutils literal notranslate"><span class="pre">Result</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#typecoercionrewriter-no-longer-implements-treenoderewriter"><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#array-constructors-reject-conflicting-arrow-extension-types">Array constructors reject conflicting Arrow extension types</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
