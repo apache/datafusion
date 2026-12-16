@@ -434,6 +434,9 @@ jobs:
     name: cargo test (amd64)
     needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
+    # This job is often on the merge queue's critical path. A larger runner
+    # lets more tests run in parallel so PRs can merge sooner.
+    # https://github.com/apache/datafusion/actions/workflows/rust.yml?query=event%3Amerge_group
     runs-on: *ASF_RUNNER_32_CPU
     timeout-minutes: 90
     container:
