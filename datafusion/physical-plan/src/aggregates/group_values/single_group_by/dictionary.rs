@@ -625,8 +625,8 @@ pub(in crate::aggregates::group_values) fn new_group_values(
 #[cfg(test)]
 mod tests {
     use arrow::array::{
-        ArrayRef, DictionaryArray, Int8Array, Int32Array, RunArray, StringArray,
-        UnionArray,
+        ArrayRef, BooleanArray, DictionaryArray, Int8Array, Int32Array, RunArray,
+        StringArray, UnionArray,
     };
     use arrow::buffer::ScalarBuffer;
     use arrow::compute::cast;
@@ -967,26 +967,33 @@ mod tests {
 
     #[test]
     fn dense_union_dictionary_child_is_reencoded() {
-        let child: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+        let string_child: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
             Int32Array::from(vec![0]),
             Arc::new(StringArray::from(vec!["a"])),
         ));
+        let boolean_child: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0]),
+            Arc::new(BooleanArray::from(vec![true])),
+        ));
         let union_fields = UnionFields::try_new(
-            vec![5],
-            vec![Field::new("value", child.data_type().clone(), false)],
+            vec![5, 7],
+            vec![
+                Field::new("string", string_child.data_type().clone(), false),
+                Field::new("boolean", boolean_child.data_type().clone(), false),
+            ],
         )
         .unwrap();
         let union: ArrayRef = Arc::new(
             UnionArray::try_new(
                 union_fields,
-                ScalarBuffer::from(vec![5]),
-                Some(ScalarBuffer::from(vec![0])),
-                vec![child],
+                ScalarBuffer::from(vec![5, 7]),
+                Some(ScalarBuffer::from(vec![0, 0])),
+                vec![string_child, boolean_child],
             )
             .unwrap(),
         );
         let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
-            Int32Array::from(vec![0]),
+            Int32Array::from(vec![0, 1]),
             union,
         ));
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -1003,7 +1010,7 @@ mod tests {
 
         group_values.intern(&[dictionary], &mut groups).unwrap();
 
-        assert_eq!(groups, vec![0]);
+        assert_eq!(groups, vec![0, 1]);
         let emitted = group_values.emit(EmitTo::All).unwrap();
         assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
         emitted[0].to_data().validate_full().unwrap();
@@ -1013,11 +1020,17 @@ mod tests {
             .as_any()
             .downcast_ref::<UnionArray>()
             .unwrap();
-        let child = union.child(5).as_dictionary::<Int32Type>();
-        assert_eq!(child.keys(), &Int32Array::from(vec![0]));
+        let string_child = union.child(5).as_dictionary::<Int32Type>();
+        assert_eq!(string_child.keys(), &Int32Array::from(vec![0]));
         assert_eq!(
-            child.values().as_string::<i32>(),
+            string_child.values().as_string::<i32>(),
             &StringArray::from(vec!["a"])
+        );
+        let boolean_child = union.child(7).as_dictionary::<Int32Type>();
+        assert_eq!(boolean_child.keys(), &Int32Array::from(vec![0]));
+        assert_eq!(
+            boolean_child.values().as_boolean(),
+            &BooleanArray::from(vec![true])
         );
     }
 

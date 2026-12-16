@@ -9,12 +9,16 @@ use arrow::array::{
     downcast_run_end_index,
 };
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{
+    DataType, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::Result;
 use datafusion_common::float_semantics;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::scalar::dict_from_values;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use hashbrown::hash_table::HashTable;
@@ -430,7 +434,33 @@ pub(crate) fn encode_array_if_necessary(
                 *ordered,
             )?))
         }
-        (DataType::Dictionary(_, _), _) => Ok(cast(array.as_ref(), expected)?),
+        (DataType::Dictionary(key_type, value_type), _) => {
+            if array.data_type() == expected {
+                return Ok(Arc::clone(array));
+            }
+
+            match cast(array.as_ref(), expected) {
+                Ok(dictionary) => return Ok(dictionary),
+                Err(error) if array.data_type() != value_type.as_ref() => {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
+
+            // Arrow's dictionary packer does not support every value type.
+            // Identity keys preserve the decoded values without another cast.
+            match key_type.as_ref() {
+                DataType::Int8 => dict_from_values::<Int8Type>(Arc::clone(array)),
+                DataType::Int16 => dict_from_values::<Int16Type>(Arc::clone(array)),
+                DataType::Int32 => dict_from_values::<Int32Type>(Arc::clone(array)),
+                DataType::Int64 => dict_from_values::<Int64Type>(Arc::clone(array)),
+                DataType::UInt8 => dict_from_values::<UInt8Type>(Arc::clone(array)),
+                DataType::UInt16 => dict_from_values::<UInt16Type>(Arc::clone(array)),
+                DataType::UInt32 => dict_from_values::<UInt32Type>(Arc::clone(array)),
+                DataType::UInt64 => dict_from_values::<UInt64Type>(Arc::clone(array)),
+                _ => unreachable!("invalid dictionary key type: {key_type}"),
+            }
+        }
         (
             DataType::RunEndEncoded(run_ends_field, expected_values_field),
             &DataType::RunEndEncoded(_, _),
