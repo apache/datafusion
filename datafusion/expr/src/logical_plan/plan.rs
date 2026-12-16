@@ -294,7 +294,7 @@ pub enum LogicalPlan {
     Sort(Sort),
     /// Joins two logical plans to implement SQL `JOIN`.
     ///
-    /// See [`Join`] for more details. 
+    /// See [`Join`] for more details.
     Join(Join),
     /// Repartitions the input based on a partitioning scheme. This is
     /// used to add parallelism and is sometimes referred to as an
@@ -4688,19 +4688,8 @@ pub struct Sort {
 
 /// Joins two logical plans according to the [`JoinType`] and join conditions.
 ///
-/// # Output Schema
-///
-/// The output schema of a Join is determined by the output schema of each input
-/// and the type of join (see [`JoinType`] for type specific rules). 
-/// 
-/// When a join returns fields from both inputs, it retains both copies of
-/// columns referenced in the  `USING` clause.
-/// 
-/// The output schema includes schema-level metadata from both inputs, even when
-/// only one input contributes output fields. If a metadata key appears in both
-/// schemas, the right input's value takes precedence for right outer, right
-/// semi, right anti, and right mark joins. The left input's value takes
-/// precedence for all other joins, including inner joins.
+/// See the [output schema rules](JoinType#output-schema) for field order,
+/// nullability, and metadata precedence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
     /// Left input
@@ -4715,7 +4704,7 @@ pub struct Join {
     pub join_type: JoinType,
     /// Join constraint
     pub join_constraint: JoinConstraint,
-    /// The [output schema](Join#output-schema) for this join type.
+    /// The [output schema](JoinType#output-schema) for this join type.
     pub schema: DFSchemaRef,
     /// Defines the null equality for the join.
     pub null_equality: NullEquality,
@@ -4724,8 +4713,8 @@ pub struct Join {
     /// For `LeftAnti`, if the right side contains any NULL in join keys, no rows are output and
     /// left rows with NULL join keys are also excluded.
     ///
-    /// For `LeftMark`, the generated `mark` column becomes nullable so unmatched rows can produce
-    /// `NULL` rather than `false` when SQL three-valued logic requires it.
+    /// For [`JoinType::LeftMark`], an unmatched row can produce a NULL mark
+    /// when the result is SQL UNKNOWN.
     pub null_aware: bool,
     /// Number of `NOT IN` value keys of a null-aware join; ignored unless
     /// [`Self::null_aware`] is set.
@@ -4793,7 +4782,7 @@ impl Display for AsOfMatch {
 
 /// Match each left row with at most one ordered row from the right input.
 ///
-/// The [output schema](Join#output-schema) follows the rules for a left outer join.
+/// The [output schema](JoinType#output-schema) follows the rules for a left outer join.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AsOfJoin {
     /// Left input. Every left row is preserved exactly once.
@@ -4932,10 +4921,8 @@ impl PartialOrd for AsOfJoin {
 }
 
 impl Join {
-    /// Creates a new Join operator with automatically computed schema.
-    ///
-    /// This constructor computes the schema based on the join type and inputs,
-    /// removing the need to manually specify the schema or call `recompute_schema`.
+    /// Creates a [`Join`] and computes its [output schema](JoinType#output-schema)
+    /// from the join type and inputs.
     ///
     /// # Arguments
     ///

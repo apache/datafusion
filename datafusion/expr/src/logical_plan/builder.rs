@@ -1413,8 +1413,10 @@ impl LogicalPlanBuilder {
         })))
     }
 
-    /// Apply a join with a `USING` constraint. See the
-    /// [join output schema](Join#output-schema) for how join keys are retained.
+    /// Apply a join with a `USING` constraint. 
+    /// 
+    /// See [join output schema](JoinType#output-schema) for how join keys are
+    /// retained.
     pub fn join_using(
         self,
         right: LogicalPlan,
@@ -1898,7 +1900,7 @@ fn mark_field(schema: &DFSchema) -> (Option<TableReference>, Arc<Field>) {
     )
 }
 
-/// Builds the [output schema of a logical join](Join#output-schema).
+/// Builds the [output schema of a logical join](JoinType#output-schema).
 pub fn build_join_schema(
     left: &DFSchema,
     right: &DFSchema,
@@ -1999,11 +2001,8 @@ pub fn build_join_schema(
     dfschema.with_functional_dependencies(func_dependencies)
 }
 
-/// Creates the [output schema](Join#output-schema) for an ASOF join using
-/// the field and metadata rules of a left outer join.
-///
-/// Both `ON` and `USING` preserve all qualified input fields. SQL wildcard
-/// expansion handles the unqualified `USING` key as a single column.
+/// Builds the ASOF [output schema](JoinType#output-schema) using [`JoinType::Left`]
+/// and preserves the functional dependencies of the left input.
 pub fn build_asof_join_schema(left: &DFSchema, right: &DFSchema) -> Result<DFSchema> {
     // ASOF emits exactly one output row for each left row. Unlike a general
     // left join, it cannot duplicate left rows, so left dependencies retain

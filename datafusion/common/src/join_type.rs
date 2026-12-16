@@ -12,53 +12,85 @@ use std::{
 use crate::error::_not_impl_err;
 use crate::{DataFusionError, Result};
 
-/// Join type
+/// Determines which rows and fields a join returns.
+///
+/// # Output Schema
+///
+/// Each variant describes which fields the join returns and their nullability.
+/// Fields from each input retain their order and field-level metadata. When
+/// both inputs contribute fields, the left fields come first and the join
+/// retains both copies of each `USING` key. An unqualified `SELECT *` includes
+/// each such key only once.
+///
+/// The output schema includes schema-level metadata from both inputs, even
+/// when only one input contributes fields. If a key appears in both schemas,
+/// the right input's value takes precedence for [`Right`](Self::Right),
+/// [`RightSemi`](Self::RightSemi), [`RightAnti`](Self::RightAnti), and
+/// [`RightMark`](Self::RightMark). The left input's value takes precedence
+/// for all other joins, including inner and cross joins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum JoinType {
-    /// Inner Join - Returns only rows where there is a matching value in both tables based on the join condition.
-    /// For example, if joining table A and B on A.id = B.id, only rows where A.id equals B.id will be included.
-    /// All columns from both tables are returned for the matching rows. Non-matching rows are excluded entirely.
+    /// An inner join returns each pair of rows that satisfies the join condition.
+    /// A cross join is an inner join with no condition, so every pair matches.
+    ///
+    /// The output schema contains all left fields followed by all right fields,
+    /// with their original nullability.
     Inner,
-    /// Left Join - Returns all rows from the left table and matching rows from the right table.
-    /// If no match, NULL values are returned for columns from the right table.
+    /// A left outer join returns all matching pairs and every unmatched left
+    /// row padded with NULLs on the right.
+    ///
+    /// The output schema contains all left fields unchanged, followed by all
+    /// right fields made nullable.
     Left,
-    /// Right Join - Returns all rows from the right table and matching rows from the left table.
-    /// If no match, NULL values are returned for columns from the left table.
+    /// A right outer join returns all matching pairs and every unmatched right
+    /// row padded with NULLs on the left.
+    ///
+    /// The output schema contains all left fields made nullable, followed by
+    /// all right fields unchanged.
     Right,
-    /// Full Join (also called Full Outer Join) - Returns all rows from both tables, matching rows where possible.
-    /// When a row from either table has no match in the other table, the missing columns are filled with NULL values.
-    /// For example, if table A has row X with no match in table B, the result will contain row X with NULL values for all of table B's columns.
-    /// This join type preserves all records from both tables, making it useful when you need to see all data regardless of matches.
+    /// A full outer join returns all matching pairs and every unmatched row
+    /// from either input, padded with NULLs on the missing side.
+    ///
+    /// The output schema contains all left fields followed by all right fields.
+    /// All fields are nullable.
     Full,
-    /// Left Semi Join - Returns rows from the left table that have matching rows in the right table.
-    /// Only columns from the left table are returned.
+    /// A left semi join returns each left row that has at least one match on the right.
+    ///
+    /// The output schema contains only the left fields, unchanged.
     LeftSemi,
-    /// Right Semi Join - Returns rows from the right table that have matching rows in the left table.
-    /// Only columns from the right table are returned.
+    /// A right semi join returns each right row that has at least one match on the left.
+    ///
+    /// The output schema contains only the right fields, unchanged.
     RightSemi,
-    /// Left Anti Join - Returns rows from the left table that do not have a matching row in the right table.
+    /// A left anti join returns left rows that have no match on the right.
+    ///
+    /// The output schema contains only the left fields, unchanged.
     LeftAnti,
-    /// Right Anti Join - Returns rows from the right table that do not have a matching row in the left table.
+    /// A right anti join returns right rows that have no match on the left.
+    ///
+    /// The output schema contains only the right fields, unchanged.
     RightAnti,
-    /// Left Mark join
+    /// A left mark join returns one row for each left row.
     ///
-    /// Returns one record for each record from the left input. The output contains an additional
-    /// column "mark" which is true if there is at least one match in the right input where the
-    /// join condition evaluates to true. Otherwise, the mark column is false. For more details see
-    /// [1]. This join type is used to decorrelate EXISTS subqueries used inside disjunctive
-    /// predicates.
+    /// The output schema contains all left fields unchanged, followed by a
+    /// nullable Boolean field named `mark`.
     ///
-    /// For scalar `NOT IN`, DataFusion can plan a null-aware hash mark join where the
-    /// mark column is nullable: TRUE for a match, NULL for SQL UNKNOWN, and FALSE
+    /// Normally, `mark` is TRUE if at least one right row matches and FALSE
+    /// otherwise. DataFusion uses this join to decorrelate `EXISTS` subqueries
+    /// in disjunctive predicates. See [1] for details.
+    ///
+    /// For scalar `NOT IN`, DataFusion can plan a null-aware hash mark join
+    /// where `mark` is TRUE for a match, NULL for SQL UNKNOWN, and FALSE
     /// otherwise. Row-valued multi-column `NOT IN` and non-hash residual predicate
     /// null-aware mark semantics are not implemented.
     ///
     /// [1]: http://btw2017.informatik.uni-stuttgart.de/slidesandpapers/F1-10-37/paper_web.pdf
     LeftMark,
-    /// Right Mark Join
+    /// A right mark join returns one row for each right row.
     ///
-    /// Same logic as the LeftMark Join above, however it returns a record for each record from the
-    /// right input.
+    /// The output schema contains all right fields unchanged, followed by a
+    /// nullable Boolean field named `mark`. It is TRUE if at least one left
+    /// row matches and FALSE otherwise.
     RightMark,
 }
 

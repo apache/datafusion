@@ -110,8 +110,7 @@ impl NullAwareMode {
 /// join algorithm and applies an optional filter post join. Can be used to join arbitrarily large
 /// inputs where one or both of the inputs don't fit in the available memory.
 ///
-/// See the logical [join output schema](datafusion_expr::Join#output-schema)
-/// for the schema before projection.
+/// See the [join output schema](JoinType#output-schema) before projection.
 ///
 /// # Join Expressions
 ///

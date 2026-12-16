@@ -705,8 +705,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
 /// partitions using a hash table and an optional filter list to apply post
 /// join.
 ///
-/// See the logical [join output schema](datafusion_expr::Join#output-schema)
-/// for the schema before projection.
+/// See the [join output schema](JoinType#output-schema) before projection.
 ///
 /// # Join Expressions
 ///
@@ -926,7 +925,7 @@ pub struct HashJoinExec {
     pub mode: PartitionMode,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
-    /// The projection indices of the columns in the output schema of join
+    /// Indices into [`Self::join_schema`] in output order.
     pub projection: Option<ProjectionRef>,
     /// Information of index and left / right placement of columns
     column_indices: Vec<ColumnIndex>,
@@ -1235,7 +1234,8 @@ impl HashJoinExec {
         &self.join_type
     }
 
-    /// The [join output schema](datafusion_expr::Join#output-schema) before projection.
+    /// The [join output schema](JoinType#output-schema) before projection.
+    ///
     /// Use [`ExecutionPlan::schema`] for the schema after projection.
     pub fn join_schema(&self) -> &SchemaRef {
         &self.join_schema
