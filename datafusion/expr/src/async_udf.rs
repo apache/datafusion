@@ -97,6 +97,10 @@ impl ScalarUDFImpl for AsyncScalarUDF {
         self.inner.signature()
     }
 
+    fn uses_argument_fields(&self) -> bool {
+        self.inner.uses_argument_fields()
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         self.inner.return_type(arg_types)
     }

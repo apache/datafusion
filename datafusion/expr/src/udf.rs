@@ -273,6 +273,13 @@ impl ScalarUDF {
         Ok(result)
     }
 
+    /// Whether evaluation depends on argument fields beyond their types.
+    ///
+    /// See [`ScalarUDFImpl::uses_argument_fields`] for the optimizer contract.
+    pub fn uses_argument_fields(&self) -> bool {
+        self.inner.uses_argument_fields()
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -862,6 +869,24 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         false
     }
 
+    /// Whether evaluation depends on argument names, nullability, or metadata,
+    /// in addition to argument values and data types.
+    ///
+    /// Return `true` for functions such as `arrow_field` that inspect
+    /// [`ScalarFunctionArgs::arg_fields`]. DataFusion then avoids logical
+    /// rewrites that substitute their arguments with other expressions or
+    /// generated columns, and retains fields across physical rewrites.
+    /// Names of computed expressions are unspecified and may change during
+    /// simplification or physical planning. Column and nested-field names are
+    /// preserved.
+    ///
+    /// The default is `false`, allowing value-preserving optimizations.
+    /// Using input types or nullability to infer the return field does not,
+    /// by itself, require opting in.
+    fn uses_argument_fields(&self) -> bool {
+        false
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -1208,6 +1233,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn short_circuits(&self) -> bool {
         self.inner.short_circuits()
+    }
+
+    fn uses_argument_fields(&self) -> bool {
+        self.inner.uses_argument_fields()
     }
 
     fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {

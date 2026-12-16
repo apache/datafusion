@@ -79,6 +79,10 @@ impl ScalarUDFImpl for ArrowMetadataFunc {
         &self.signature
     }
 
+    fn uses_argument_fields(&self) -> bool {
+        true
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }

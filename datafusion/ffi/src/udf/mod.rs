@@ -129,6 +129,9 @@ pub struct FFI_ScalarUDF {
         udf: &Self,
         inputs: SVec<FFI_ExprProperties>,
     ) -> FFI_Result<bool>,
+
+    /// FFI equivalent to [`ScalarUDFImpl::uses_argument_fields`].
+    uses_argument_fields: unsafe extern "C" fn(udf: &Self) -> bool,
 }
 
 unsafe impl Send for FFI_ScalarUDF {}
@@ -190,6 +193,10 @@ unsafe extern "C" fn placement_fn_wrapper(
         .collect::<Vec<_>>();
 
     udf.inner().placement(&args).into()
+}
+
+unsafe extern "C" fn uses_argument_fields_fn_wrapper(udf: &FFI_ScalarUDF) -> bool {
+    udf.inner().uses_argument_fields()
 }
 
 unsafe extern "C" fn preserves_lex_ordering_fn_wrapper(
@@ -349,6 +356,7 @@ impl From<Arc<ScalarUDF>> for FFI_ScalarUDF {
             with_updated_config: with_updated_config_fn_wrapper,
             output_ordering: output_ordering_fn_wrapper,
             strictly_order_preserving: strictly_order_preserving_fn_wrapper,
+            uses_argument_fields: uses_argument_fields_fn_wrapper,
         }
     }
 }
@@ -530,6 +538,10 @@ impl ScalarUDFImpl for ForeignScalarUDF {
         self.udf.short_circuits
     }
 
+    fn uses_argument_fields(&self) -> bool {
+        unsafe { (self.udf.uses_argument_fields)(&self.udf) }
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         unsafe {
             let arg_types = vec_datatype_to_rvec_wrapped(arg_types)?;
@@ -626,6 +638,10 @@ mod tests {
             internal_err!("placement_udf is not meant to be invoked")
         }
 
+        fn uses_argument_fields(&self) -> bool {
+            true
+        }
+
         fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
             // Push to the leaves only for a (Column, Literal) pairing, so the
             // test catches dropped, reordered, or truncated arguments.
@@ -684,6 +700,7 @@ mod tests {
         let foreign_udf: Arc<dyn ScalarUDFImpl> = (&local_udf).into();
 
         assert_eq!(original_udf.name(), foreign_udf.name());
+        assert!(!foreign_udf.uses_argument_fields());
         assert!(
             foreign_udf
                 .with_updated_config(&ConfigOptions::default())
@@ -736,6 +753,7 @@ mod tests {
         // Without the plumbing the override is dropped and every call is
         // KeepInPlace. The three cases also check the arguments survive the
         // round trip in order.
+        assert!(foreign_udf.uses_argument_fields());
         assert_eq!(
             foreign_udf
                 .placement(&[ExpressionPlacement::Column, ExpressionPlacement::Literal]),

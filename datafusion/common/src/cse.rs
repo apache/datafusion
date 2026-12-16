@@ -175,6 +175,19 @@ pub trait CSEController {
     // be extracted.)
     fn is_valid(node: &Self::Node) -> bool;
 
+    /// Whether to leave this entire subtree unchanged. Opaque nodes also
+    /// prevent extraction of their ancestors.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_opaque(_node: &Self::Node) -> bool {
+        false
+    }
+
     // Returns true if a node should be ignored during CSE. Contrary to validity of a node,
     // it is not propagated up.
     fn is_ignored(&self, node: &Self::Node) -> bool;
@@ -346,6 +359,10 @@ where
             .push(VisitRecord::EnterMark(self.down_index));
         self.down_index += 1;
 
+        if C::is_opaque(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+
         // If a node can short-circuit then some of its children might not be executed so
         // count the occurrence either normal or conditional.
         Ok(if self.conditional {
@@ -387,7 +404,7 @@ where
             self.pop_enter_mark(node.can_normalize());
 
         let node_id = Identifier::new(node, self.random_state).combine(sub_node_id);
-        let is_valid = C::is_valid(node) && sub_node_is_valid;
+        let is_valid = !C::is_opaque(node) && C::is_valid(node) && sub_node_is_valid;
 
         self.id_array[down_index].0 = self.up_index;
         if is_valid && !self.controller.is_ignored(node) {
@@ -455,6 +472,10 @@ where
 
         let (up_index, node_id) = self.id_array[self.down_index];
         self.down_index += 1;
+
+        if C::is_opaque(&node) {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
 
         // Handle nodes with identifiers only
         if let Some(node_id) = node_id {

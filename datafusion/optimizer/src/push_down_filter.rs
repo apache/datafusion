@@ -67,7 +67,7 @@ use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
-    is_restrict_null_predicate, schema_columns,
+    is_restrict_null_predicate, schema_columns, uses_argument_fields,
 };
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_expr::ExpressionPlacement;
@@ -865,7 +865,25 @@ impl OptimizerRule for PushDownFilter {
             return Ok(Transformed::no(plan));
         };
 
-        let predicate = split_conjunction_owned(filter.predicate.clone());
+        let mut keep = vec![];
+        let mut push = vec![];
+        for predicate in split_conjunction_owned(filter.predicate.clone()) {
+            if predicate.exists(|node| Ok(uses_argument_fields(node)))? {
+                keep.push(predicate);
+            } else {
+                push.push(predicate);
+            }
+        }
+        if !keep.is_empty() {
+            let Some(predicate) = conjunction(push) else {
+                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+            };
+            let input = LogicalPlan::Filter(Filter::new(predicate, filter.input));
+            let pushed = self.rewrite(input, config)?.data;
+            return Ok(Transformed::yes(with_filters(keep, pushed)));
+        }
+
+        let predicate = push;
         let old_predicate_len = predicate.len();
         let new_predicates =
             with_debug_timing("simplify_predicates", || simplify_predicates(predicate))?;

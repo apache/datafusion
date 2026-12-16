@@ -34,7 +34,7 @@ use datafusion_expr::{
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, uses_argument_fields};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeContainer};
 
 /// Optimizer rule to prune unnecessary columns from intermediate schemas
@@ -620,8 +620,13 @@ fn merge_consecutive_projections_one_level(
 
     // Count usages (referrals) of each projection expression in its input fields:
     let mut column_referral_map = HashMap::<&Column, usize>::new();
-    for expr in &expr {
-        expr.add_column_ref_counts(&mut column_referral_map);
+    for e in &expr {
+        if e.exists(|node| Ok(uses_argument_fields(node)))? {
+            drop(column_referral_map);
+            return Projection::try_new_with_schema(expr, input, schema)
+                .map(Transformed::no);
+        }
+        e.add_column_ref_counts(&mut column_referral_map);
     }
 
     // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
