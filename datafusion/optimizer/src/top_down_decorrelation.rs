@@ -96,13 +96,30 @@ impl AnalyzerRule for TopDownDecorrelation {
         let pruned = table_functions::lower_lateral_expansions(pruned)?;
         let pruned = consumer::prepare_subquery_inputs(pruned)?;
         let pruned = consumer::prune_unreachable_expressions(pruned, config)?;
+        // Folding an empty comparison can prove an enclosing expression non-null.
+        // All other field properties must survive pruning.
+        let schema = Arc::clone(pruned.schema());
+        let original = plan.schema();
+        if !Arc::ptr_eq(original, &schema) {
+            let same_fields = original.iter().zip(schema.iter()).all(
+                |((qualifier, field), (relation, inferred))| {
+                    qualifier == relation
+                        && field.contains(inferred)
+                        && field.metadata() == inferred.metadata()
+                        && field.data_type() == inferred.data_type()
+                },
+            );
+            if original.fields().len() != schema.fields().len() || !same_fields {
+                return internal_err!("subquery pruning changed the output fields");
+            }
+        }
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
         let result = frontier::rewrite(pruned, &analysis, config)?;
         OutputMap::checked(
-            plan.schema(),
+            &schema,
             result.schema(),
-            (0..plan.schema().fields().len()).collect(),
+            (0..schema.fields().len()).collect(),
             BTreeMap::new(),
         )?;
         Ok(result)

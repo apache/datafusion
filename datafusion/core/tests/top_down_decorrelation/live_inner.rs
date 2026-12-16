@@ -754,6 +754,8 @@ async fn repeated_calls_release_a_pending_finite_input_on_cancellation() -> DFRe
 async fn single_live_request_can_stop_at_the_first_match() -> DFResult<()> {
     for sql in [
         "SELECT EXISTS (SELECT 1 FROM live WHERE k = o.x) FROM (VALUES (1)) o(x)",
+        "SELECT (o.x IS NOT NULL) IN (SELECT k IS NOT NULL FROM live WHERE k = o.x)
+         FROM (VALUES (1)) o(x)",
         "SELECT EXISTS (SELECT 1 FROM (SELECT k FROM live LIMIT 4) i WHERE i.k = o.x)
          FROM (VALUES (1)) o(x)",
         "SELECT x FROM (VALUES (1)) o(x) WHERE NOT EXISTS (SELECT 1 FROM live WHERE k = o.x)",
@@ -766,6 +768,7 @@ async fn single_live_request_can_stop_at_the_first_match() -> DFResult<()> {
         if sql.contains("NOT EXISTS") {
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
         } else {
+            assert!(!batches[0].schema().field(0).is_nullable(), "{sql}");
             assert_eq!(
                 ScalarValue::try_from_array(batches[0].column(0), 0)?,
                 ScalarValue::Boolean(Some(true))

@@ -28,6 +28,7 @@ struct LowerDependents {
 
 #[derive(Clone, Copy, Default)]
 struct ExpressionPlacement {
+    in_filter: bool,
     whole_item: bool,
     may_be_skipped: bool,
 }
@@ -82,6 +83,7 @@ impl TreeNodeRewriter for LowerDependents {
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
             let placement = ExpressionPlacement {
+                in_filter: !projection_item,
                 whole_item: projection_item,
                 may_be_skipped: projection_item && !columns.contains(slot),
             };
@@ -159,13 +161,15 @@ fn lower(
 ) -> Result<Transformed<Expr>> {
     // A mark can take a scalar probe. Bind it where its input and guard
     // are still available, before the mark becomes a join condition.
+    let two_valued =
+        !placement.in_filter && consumer::two_valued_mark(&expr, input.schema())?;
     let child_contexts = context.child_contexts(&expr);
     let child_placement = ExpressionPlacement {
         whole_item: placement.whole_item && matches!(expr, Expr::Alias(_)),
         ..placement
     };
     let mut ordinal = 0;
-    let lowered = expr.map_children(|child| {
+    let mut lowered = expr.map_children(|child| {
         let child_context = child_contexts(ordinal);
         ordinal += 1;
         lower(child, input, child_context, child_placement, enclosing)
@@ -205,15 +209,13 @@ fn lower(
                     "No demand-preserving plan for this subquery comparison"
                 );
             };
-            return Ok(Transformed::yes(result));
+            lowered = Transformed::yes(result);
         }
-    }
-    let above_aggregate = matches!(input, LogicalPlan::Aggregate(_));
-    if let Expr::ScalarSubquery(subquery) = expr
+    } else if let Expr::ScalarSubquery(subquery) = expr
         && !subquery.outer_ref_columns.is_empty()
     {
         if !context.guarded()
-            && !above_aggregate
+            && !matches!(input, LogicalPlan::Aggregate(_))
             && !forwards_capture(subquery, input, enclosing)
             && (!placement.may_be_skipped
                 || !frontier::reads_provider(&subquery.subquery)?)
@@ -226,7 +228,11 @@ fn lower(
             return Ok(Transformed::yes(result));
         }
     }
-    Ok(lowered)
+    if two_valued {
+        Ok(Transformed::yes(lowered.data.is_true()))
+    } else {
+        Ok(lowered)
+    }
 }
 
 fn forwards_capture(query: &Subquery, input: &LogicalPlan, enclosing: &[Expr]) -> bool {

@@ -1685,6 +1685,14 @@ impl<'a> Frontier<'a> {
                             &mut Vec::new(),
                             &mut replacements,
                             &mut |original, value| {
+                                let value = if consumer::two_valued_mark(
+                                    original,
+                                    projection.input.schema(),
+                                )? {
+                                    value.is_true()
+                                } else {
+                                    value
+                                };
                                 if !mixed {
                                     return Ok(value);
                                 }

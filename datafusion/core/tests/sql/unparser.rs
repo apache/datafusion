@@ -2075,8 +2075,6 @@ fn assert_output_schema(mode: &str, sql: &str, expected: &Schema, actual: &Schem
 
 enum OutputNullability {
     Unchanged,
-    // Only the optimizer's internal mark is nullable. SQL EXISTS is total.
-    ExistsMark(usize),
     // Optimizing a scalar COUNT to a left join loses the non-null guarantee
     // before rendering. Replanning that join retains its nullable field.
     LeftJoinedCount(usize),
@@ -2092,9 +2090,7 @@ async fn join_roundtrips(
     let optimized = ctx.state().optimize(original)?;
     let public = original.schema().as_arrow();
     let mut fields = public.fields().to_vec();
-    if let OutputNullability::ExistsMark(index)
-    | OutputNullability::LeftJoinedCount(index) = nullability
-    {
+    if let OutputNullability::LeftJoinedCount(index) = nullability {
         assert!(!public.field(index).is_nullable());
         fields[index] = Arc::new(public.field(index).clone().with_nullable(true));
     }
@@ -2105,14 +2101,10 @@ async fn join_roundtrips(
         &expected_plan,
         optimized.schema().as_arrow(),
     );
-    let expected_sql = match nullability {
-        OutputNullability::Unchanged | OutputNullability::ExistsMark(_) => public,
-        OutputNullability::LeftJoinedCount(_) => &expected_plan,
-    };
     let mut frames = vec![];
     for (mode, source, expected) in [
         ("original SQL", original, public),
-        ("optimized SQL", &optimized, expected_sql),
+        ("optimized SQL", &optimized, &expected_plan),
     ] {
         let query = plan_to_sql(source)
             .map_err(|e| e.context(format!("{mode}: {sql}")))?
@@ -2293,7 +2285,7 @@ async fn roundtrip_nearest_using_key() -> Result<()> {
                  ) AS hit FROM (VALUES (1), (2), (3)) o({name}) ORDER BY o.{name}"
             );
             for (mode, frame) in
-                join_roundtrips(&ctx, &sql, OutputNullability::ExistsMark(1)).await?
+                join_roundtrips(&ctx, &sql, OutputNullability::Unchanged).await?
             {
                 let schema = frame.schema().inner().clone();
                 let batch =
@@ -3725,10 +3717,9 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
                            WHERE i.k = o.k)";
     let present = "EXISTS (SELECT 1 FROM (VALUES (1), (3)) j(k) WHERE j.k = o.k)";
     let requests = "(VALUES (1,1), (2,2), (3,3), (4,2), (5,NULL)) o(id,k)";
-    for (select, nullability, expected) in [
+    for (select, expected) in [
         (
             format!("({member}) AS mem, {present} AS present"),
-            OutputNullability::ExistsMark(2),
             [
                 "+----+-------+---------+",
                 "| id | mem   | present |",
@@ -3743,7 +3734,6 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
         ),
         (
             format!("{present} AS present, ({member}) AS mem"),
-            OutputNullability::ExistsMark(1),
             [
                 "+----+---------+-------+",
                 "| id | present | mem   |",
@@ -3760,7 +3750,6 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
             format!(
                 "CASE WHEN {member} THEN 2 WHEN {present} THEN 1 ELSE 0 END AS weight"
             ),
-            OutputNullability::Unchanged,
             [
                 "+----+--------+",
                 "| id | weight |",
@@ -3775,12 +3764,7 @@ async fn roundtrip_join_nested_marks() -> Result<()> {
         ),
     ] {
         let sql = format!("SELECT o.id, {select} FROM {requests} ORDER BY o.id");
-        // The optimizer gives EXISTS a nullable mark. Both SQL plans recover
-        // the required Boolean, including when it follows an IN result.
-        for (_, df) in join_roundtrips(&ctx, &sql, nullability).await? {
-            let result = df.collect().await?;
-            datafusion::assert_batches_eq!(expected, &result);
-        }
+        assert_join_roundtrip_in(&ctx, &sql, &expected).await?;
     }
     Ok(())
 }

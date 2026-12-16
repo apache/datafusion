@@ -7,7 +7,7 @@ use datafusion_common::{JoinType, ScalarValue};
 use datafusion_expr::expr::{SetQuantifier, in_subquery_tuple_values};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::at_most_one;
-use datafusion_expr::{Distinct, Operator, Projection, lit};
+use datafusion_expr::{Distinct, ExprSchemable, Operator, Projection, lit};
 
 use crate::simplify_expressions::{
     ExprSimplifier, SimplifyContext, prune_constant_case_branches,
@@ -85,6 +85,12 @@ impl Consumer {
             _ => None,
         })
     }
+}
+
+// The join's marker is nullable even for a two-valued predicate. Use the
+// original probe and subquery fields before replacing either operand.
+pub(super) fn two_valued_mark(expr: &Expr, input: &DFSchema) -> Result<bool> {
+    Ok(matches!(expr, Expr::Exists(_) | Expr::InSubquery(_)) && !expr.nullable(input)?)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -171,66 +177,73 @@ pub(super) fn prune_unreachable_expressions(
     plan: LogicalPlan,
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
-    let config = Arc::new(config.clone());
-    plan.transform_down_with_subqueries(|plan| {
-        let names = NamePreserver::new(&plan);
-        let LogicalPlan::Projection(mut projection) = plan else {
-            return plan.map_expressions(|expr| {
-                let name = names.save(&expr);
-                Ok(expr
-                    .transform_down(|expr| prune_empty_mark(expr, &config))?
-                    .update_data(|expr| name.restore(expr)))
-            });
-        };
-        // Folding a comparison to a literal can narrow its declared nullability.
-        // Keep the projection's original field and any SQL binding annotations.
-        let schema = projection.input.schema();
-        let mut changed = false;
-        for expr in &mut projection.expr {
-            let has_exists = expr.exists(|child| Ok(matches!(child, Expr::Exists(_))))?;
-            if !has_exists
-                && !expr.exists(|child| {
-                    Ok(matches!(
-                        child,
-                        Expr::InSubquery(_) | Expr::SetComparison(_)
-                    ))
-                })?
+    prune_subtree(plan, &Arc::new(config.clone())).data()
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn prune_subtree(
+    plan: LogicalPlan,
+    config: &Arc<ConfigOptions>,
+) -> Result<Transformed<LogicalPlan>> {
+    let names = NamePreserver::new(&plan);
+    let projection_input = match &plan {
+        LogicalPlan::Projection(p) => Some(Arc::clone(p.input.schema())),
+        _ => None,
+    };
+    let pruned = plan.map_expressions(|expr| {
+        let name = names.save(&expr);
+        let case_input = match &projection_input {
+            Some(schema)
+                if expr.exists(|child| Ok(matches!(child, Expr::Exists(_))))? =>
             {
-                continue;
+                Some(schema)
             }
-            let name = names.save(expr);
-            let rewritten = expr.clone().transform_down(|expr| {
-                let Expr::Case(case) = &expr else {
-                    return prune_empty_mark(expr, &config);
-                };
-                if case.expr.is_some() || !has_exists {
-                    return Ok(Transformed::no(expr));
-                }
-                let mut case = case.clone();
-                for (when, _) in &mut case.when_then_expr {
-                    if let Some(truth) = constant_guard(when, schema, &config)? {
-                        **when = lit(truth);
-                        if truth {
-                            break;
-                        }
+            _ => None,
+        };
+        let rewritten = expr.transform_down(|expr| {
+            let (Expr::Case(case), Some(schema)) = (&expr, case_input) else {
+                return prune_empty_mark(expr, config);
+            };
+            if case.expr.is_some() {
+                return Ok(Transformed::no(expr));
+            }
+            let mut case = case.clone();
+            for (when, _) in &mut case.when_then_expr {
+                if let Some(truth) = constant_guard(when, schema, config)? {
+                    **when = lit(truth);
+                    if truth {
+                        break;
                     }
                 }
-                let rewritten = prune_constant_case_branches(case, schema)?;
-                if rewritten.transformed {
-                    Ok(rewritten)
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })?;
-            changed |= rewritten.transformed;
-            *expr = name.restore(rewritten.data);
-        }
-        Ok(Transformed::new_transformed(
-            LogicalPlan::Projection(projection),
-            changed,
-        ))
-    })
-    .data()
+            }
+            let rewritten = prune_constant_case_branches(case, schema)?;
+            if rewritten.transformed {
+                Ok(rewritten)
+            } else {
+                Ok(Transformed::no(expr))
+            }
+        })?;
+        Ok(rewritten.update_data(|expr| name.restore(expr)))
+    })?;
+    // Drop unused expressions before entering their subqueries. A parent
+    // projection can still carry the old nullability through a sort or alias.
+    let mut input_schema_changed = false;
+    let pruned = pruned
+        .transform_data(|plan| plan.map_subqueries(|child| prune_subtree(child, config)))?
+        .transform_data(|plan| {
+            plan.map_children(|child| {
+                let before = Arc::clone(child.schema());
+                let child = prune_subtree(child, config)?;
+                input_schema_changed |=
+                    child.transformed && &before != child.data.schema();
+                Ok(child)
+            })
+        })?;
+    if input_schema_changed {
+        pruned.map_data(LogicalPlan::recompute_schema)
+    } else {
+        Ok(pruned)
+    }
 }
 
 pub(super) fn prepare_subquery_inputs(plan: LogicalPlan) -> Result<LogicalPlan> {

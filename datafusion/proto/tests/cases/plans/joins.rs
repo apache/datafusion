@@ -791,6 +791,88 @@ fn roundtrip_sort_merge_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_subquery_boolean_fields() -> Result<()> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::SessionConfig;
+    use datafusion_proto::bytes::{
+        logical_plan_from_bytes, logical_plan_to_bytes, physical_plan_from_bytes,
+        physical_plan_to_bytes,
+    };
+    #[cfg(feature = "json")]
+    use datafusion_proto::bytes::{
+        logical_plan_from_json, logical_plan_to_json, physical_plan_from_json,
+        physical_plan_to_json,
+    };
+
+    let session = |enabled| {
+        SessionContext::new_with_config(SessionConfig::new().set_bool(
+            "datafusion.optimizer.enable_top_down_decorrelation",
+            enabled,
+        ))
+    };
+    let sender = session(true);
+    for (predicate, expected) in [
+        (
+            "CASE WHEN o.k > 0 THEN o.k IN (SELECT o.k WHERE false) ELSE false END",
+            [Some(false), Some(false)],
+        ),
+        ("EXISTS (SELECT 1)", [Some(true), Some(true)]),
+        ("o.k NOT IN (SELECT 1)", [Some(false), None]),
+    ] {
+        let sql = format!(
+            "SELECT {predicate} AS flag FROM (VALUES (1), (NULL)) o(k) ORDER BY o.k NULLS LAST"
+        );
+        let frame = sender.sql(&sql).await?;
+        let logical = frame.clone().into_optimized_plan()?;
+        let physical = frame.create_physical_plan().await?;
+        assert_eq!(
+            physical.schema().field(0).is_nullable(),
+            expected.contains(&None),
+            "{sql}"
+        );
+        assert_eq!(
+            logical.schema().as_arrow(),
+            physical.schema().as_ref(),
+            "{sql}"
+        );
+        for enabled in [true, false] {
+            let receiver = session(enabled);
+            let task = receiver.task_ctx();
+            let mut plans = vec![
+                physical_plan_from_bytes(
+                    &physical_plan_to_bytes(Arc::clone(&physical))?,
+                    &task,
+                )?,
+                #[cfg(feature = "json")]
+                physical_plan_from_json(
+                    &physical_plan_to_json(Arc::clone(&physical))?,
+                    &task,
+                )?,
+            ];
+            for decoded in [
+                logical_plan_from_bytes(&logical_plan_to_bytes(&logical)?, &task)?,
+                #[cfg(feature = "json")]
+                logical_plan_from_json(&logical_plan_to_json(&logical)?, &task)?,
+            ] {
+                assert_eq!(logical.schema(), decoded.schema(), "{sql}");
+                plans.push(receiver.state().create_physical_plan(&decoded).await?);
+            }
+            for plan in plans {
+                assert_eq!(physical.schema(), plan.schema(), "{sql}");
+                let rows = collect(plan, Arc::clone(&task)).await?;
+                let values = rows
+                    .iter()
+                    .flat_map(|batch| batch.column(0).as_boolean().iter())
+                    .collect::<Vec<_>>();
+                assert_eq!(values, expected, "{sql}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_logical_plan_sort_merge_join() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.register_csv(

@@ -276,6 +276,9 @@ Plan with Metrics
 06)--------ProjectionExec: expr=[value@0 as value, value@0 + 100 as join_proj_push_down_1], metrics=[<slt:ignore>]
 07)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=1024, batch_size=64], metrics=[<slt:ignore>]
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false
+
 query TT
 EXPLAIN ANALYZE SELECT l.k, EXISTS (
   SELECT 1 FROM range(1024) r WHERE l.k < r.value + 100
@@ -287,7 +290,24 @@ Plan with Metrics
 03)----DataSourceExec: partitions=1, partition_sizes=[2], metrics=[<slt:ignore>]
 04)----LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=1024, batch_size=64], metrics=[<slt:ignore>]
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true
+
+query TT
+EXPLAIN ANALYZE SELECT l.k, EXISTS (
+  SELECT 1 FROM range(1024) r WHERE l.k < r.value + 100
+) FROM existence_left_early l
+----
+Plan with Metrics
+01)ProjectionExec: expr=[k@0 as k, mark@1 IS NOT DISTINCT FROM true as EXISTS], metrics=[<slt:ignore>]
+02)--NestedLoopJoinExec: join_type=LeftMark, filter=k@0 < value@1 + 100, metrics=[output_rows=65, <slt:ignore> spill_count=0, <slt:ignore> input_batches=1, input_rows=64, <slt:ignore>]
+03)----DataSourceExec: partitions=1, partition_sizes=[2], metrics=[<slt:ignore>]
+04)----LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=1024, batch_size=64], metrics=[<slt:ignore>]
+
 # Restore the runner defaults.
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation
+
 statement ok
 RESET datafusion.execution.batch_size
 

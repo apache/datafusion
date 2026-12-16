@@ -2366,7 +2366,7 @@ SELECT
 FROM simple_struct outer_t;
 ----
 logical_plan
-01)Projection: outer_t.id, __datafusion_dependent_scalar((<subquery>), outer_t.id, outer_t.id) AS has_matching_label
+01)Projection: outer_t.id, __datafusion_dependent_scalar((<subquery>), outer_t.id, outer_t.id) IS TRUE AS has_matching_label
 02)--Subquery:
 03)----MaterializedCte: name=__datafusion_mark_input
 04)------SubqueryAlias: inner_t

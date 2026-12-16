@@ -436,6 +436,61 @@ async fn nested_membership_keeps_the_probe_and_the_filter_together() -> DFResult
 }
 
 #[tokio::test]
+async fn subquery_boolean_fields() -> DFResult<()> {
+    use arrow::array::AsArray;
+
+    let ctx = enabled()?;
+    ctx.sql("CREATE TABLE pairs AS SELECT * FROM (VALUES (1, 1), (2, NULL)) i(k, v)")
+        .await?;
+    for (predicate, expected) in [
+        (
+            "EXISTS (SELECT 1 FROM pairs i WHERE i.k = o.x)",
+            [Some(true), Some(true), Some(false)],
+        ),
+        (
+            "NOT EXISTS (SELECT 1 FROM pairs i WHERE i.k = o.x LIMIT 1)",
+            [Some(false), Some(false), Some(true)],
+        ),
+        (
+            "(o.x IS NOT NULL) IN (SELECT i.v IS NOT NULL FROM pairs i WHERE i.k = o.x)",
+            [Some(true), Some(false), Some(false)],
+        ),
+        (
+            "(o.x IS NULL) NOT IN (SELECT i.v IS NULL FROM pairs i
+             WHERE i.k = o.x AND (i.v = o.x OR i.v IS NULL))",
+            [Some(false), Some(true), Some(true)],
+        ),
+        (
+            "CASE WHEN o.x > 0 THEN coalesce(o.x, 0) IN
+             (SELECT COUNT(*) FROM pairs i WHERE i.k = o.x) ELSE false END",
+            [Some(true), Some(false), Some(false)],
+        ),
+        (
+            "o.x NOT IN (SELECT i.v FROM pairs i WHERE i.k = o.x)",
+            [Some(false), None, Some(true)],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT {predicate} AS answer FROM (VALUES (1), (2), (NULL)) o(x)
+             ORDER BY o.x NULLS LAST"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let fields = frame.schema().as_arrow().fields().clone();
+        assert_eq!(fields[0].is_nullable(), expected.contains(&None), "{sql}");
+        let optimized = frame.clone().into_optimized_plan()?;
+        assert_eq!(optimized.schema().as_arrow().fields(), &fields, "{sql}");
+        let batches = frame.collect().await?;
+        let mut actual = vec![];
+        for batch in &batches {
+            assert_eq!(batch.schema().fields(), &fields, "{sql}");
+            actual.extend(batch.column(0).as_boolean().iter());
+        }
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_membership_preserves_non_nullable_results() -> DFResult<()> {
     let ctx = enabled()?;
     let sql = |ask| {
