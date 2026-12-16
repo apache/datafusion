@@ -178,7 +178,12 @@ fn flat_input(
             }
             LogicalPlan::TableScan(scan) if ScanMode::Single.admits(scan) => break,
             LogicalPlan::Values(_)
-                if can_use_frontier(plan, false, false, RewriteContext::default())? =>
+                if can_use_frontier(
+                    plan,
+                    DependencyMode::None,
+                    false,
+                    RewriteContext::default(),
+                )? =>
             {
                 break;
             }

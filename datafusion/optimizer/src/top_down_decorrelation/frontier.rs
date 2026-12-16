@@ -51,7 +51,7 @@ pub(super) fn rewrite(
     }
     let plan = Arc::new(plan);
     let mut domain_scans = false;
-    let mut admissible = true;
+    let mut admissible = Vec::with_capacity(index.dependencies.len());
     let mut ordered_dependency = false;
     let mut shared_dependency = false;
     let mut join_applies = BTreeSet::new();
@@ -116,7 +116,7 @@ pub(super) fn rewrite(
         {
             join_applies.insert(id);
         }
-        admissible &= match &dep.consumer {
+        admissible.push(match &dep.consumer {
             Consumer::Exists { negated } => {
                 !negated
                     || dep.nested_capture
@@ -127,9 +127,13 @@ pub(super) fn rewrite(
                     || shared
             }
             Consumer::Single { at_most_one } => {
+                // Ordered scalars can require per-binding slices. A guarded
+                // slice still needs the speculative evaluation proof below.
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
-                        || has_domain && !dep.usage.context.guarded())
+                        || has_domain
+                            && (!dep.usage.context.guarded()
+                                || ordered && dep.usage.outer_projection.is_some()))
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
@@ -140,7 +144,7 @@ pub(super) fn rewrite(
                     && (has_domain || shared || cte_applies.contains(&id))
             }
             Consumer::AsOf => true,
-        };
+        });
     }
     let context = RewriteContext {
         scans: if domain_scans {
@@ -169,8 +173,20 @@ pub(super) fn rewrite(
         ),
     };
     join_applies.extend(&cte_applies);
-    let admission = if admissible && can_use_frontier(&plan, true, true, context)? {
-        Admission::Frontier
+    let mode = if lateral_asof
+        || index.shadowed_capture
+        || !join_applies.is_empty()
+        || index.operators.iter().any(|op| op.work_table_read)
+    {
+        DependencyMode::Joint
+    } else {
+        DependencyMode::IndependentProjections
+    };
+    let admission = if let Some(retained) =
+        retained_consumers(index, admissible, mode, context)?
+        && can_use_frontier(&plan, mode, true, context)?
+    {
+        Admission::Frontier(retained)
     } else if let Some(join) = streaming_equality(&plan, index)? {
         Admission::StreamingEquality(join)
     } else {
@@ -178,10 +194,11 @@ pub(super) fn rewrite(
     };
 
     let result = match admission {
-        Admission::Frontier => {
-            let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
+        Admission::Frontier(retained) => {
+            let mut frontier =
+                Frontier::new(index, &plan, time_zone, join_applies, &retained)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
-            if frontier.processed.len() != index.dependencies.len() {
+            if frontier.processed.len() + retained.len() != index.dependencies.len() {
                 return internal_err!(
                     "top-down decorrelation left an unprocessed dependency"
                 );
@@ -242,9 +259,60 @@ pub(super) fn unsupported_shadowed_capture<T>() -> Result<T> {
 }
 
 enum Admission {
-    Frontier,
+    Frontier(BTreeSet<usize>),
     StreamingEquality(Join),
     Original,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyMode {
+    None,
+    Joint,
+    IndependentProjections,
+}
+
+fn retained_consumers(
+    index: &BindingIndex,
+    mut admissible: Vec<bool>,
+    mode: DependencyMode,
+    context: RewriteContext,
+) -> Result<Option<BTreeSet<usize>>> {
+    // Moving a nested consumer can change which binding its parent supplies.
+    // Decide each subtree as a unit, then propagate the choice to its children.
+    for (id, dep) in index.dependencies.iter().enumerate().rev() {
+        if let Some(parent) = dep.parent {
+            admissible[parent] &= admissible[id];
+        }
+    }
+    let mut retained = BTreeSet::new();
+    for (id, dep) in index.dependencies.iter().enumerate() {
+        if let Some(parent) = dep.parent {
+            if retained.contains(&parent) {
+                retained.insert(id);
+            }
+        } else if mode == DependencyMode::IndependentProjections
+            && let Some(usage) = &dep.usage.outer_projection
+        {
+            let context = if usage.whole_item {
+                context.total()
+            } else {
+                context.speculative()
+            };
+            if !admissible[id]
+                || !supports_projected_consumer(
+                    &dep.consumer,
+                    &dep.right,
+                    &usage.input_schema,
+                    context,
+                )?
+            {
+                retained.insert(id);
+            }
+        } else if !admissible[id] {
+            return Ok(None);
+        }
+    }
+    Ok((retained.len() < index.dependencies.len()).then_some(retained))
 }
 
 fn exact_type(data_type: &DataType) -> bool {
@@ -509,10 +577,11 @@ impl RewriteContext {
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn can_use_frontier(
     plan: &LogicalPlan,
-    dependencies: bool,
+    mode: DependencyMode,
     outside: bool,
     context: RewriteContext,
 ) -> Result<bool> {
+    let dependencies = mode != DependencyMode::None;
     match plan {
         LogicalPlan::Values(values) => {
             for expr in values.values.iter().flatten() {
@@ -540,30 +609,25 @@ fn can_use_frontier(
             }
             return Ok(can_use_frontier(
                 cte.body(),
-                dependencies,
+                mode,
                 false,
                 RewriteContext {
                     volatile_cte_body: volatile,
                     ..context.total()
                 },
-            )? && can_use_frontier(
-                cte.continuation(),
-                dependencies,
-                false,
-                context,
-            )?);
+            )? && can_use_frontier(cte.continuation(), mode, false, context)?);
         }
         LogicalPlan::RecursiveQuery(query)
             if !context.speculative && sharing::working_table(query)?.is_some() =>
         {
             return Ok(can_use_frontier(
                 &query.static_term,
-                dependencies,
+                mode,
                 false,
                 context.total(),
             )? && can_use_frontier(
                 &query.recursive_term,
-                dependencies,
+                mode,
                 false,
                 RewriteContext {
                     defer_asof_inputs: false,
@@ -590,16 +654,11 @@ fn can_use_frontier(
                     && independent_expression(expr)?;
                 input_retained_output &= independent;
                 let admit_consumer = |child: &Expr| {
+                    if mode == DependencyMode::IndependentProjections {
+                        return Ok(true);
+                    }
                     let Some((subquery, consumer)) = Consumer::from_expr(child)? else {
                         return Ok(false);
-                    };
-                    let admitted = match consumer {
-                        Consumer::Exists { .. } => true,
-                        Consumer::Single { at_most_one } => {
-                            at_most_one && subquery.subquery.schema().fields().len() == 1
-                        }
-                        Consumer::Mark(mark) => supports_mark(&mark, subquery, schema)?,
-                        Consumer::Apply(_) | Consumer::AsOf => false,
                     };
                     let context = if std::ptr::eq(unalias(expr), child) {
                         context.total()
@@ -607,8 +666,12 @@ fn can_use_frontier(
                         context.speculative()
                     };
                     Ok(dependencies
-                        && admitted
-                        && can_use_frontier(&subquery.subquery, true, false, context)?)
+                        && supports_projected_consumer(
+                            &consumer,
+                            &subquery.subquery,
+                            schema,
+                            context,
+                        )?)
                 };
                 if !(independent
                     || outside && retained_projection(expr, &admit_consumer)?
@@ -651,7 +714,7 @@ fn can_use_frontier(
             // so expressions below it still need the ordinary admission proof.
             return can_use_frontier(
                 &projection.input,
-                dependencies,
+                mode,
                 outside,
                 RewriteContext {
                     retained_output: input_retained_output,
@@ -682,7 +745,7 @@ fn can_use_frontier(
                                     || ordered::has_ordered(&subquery.subquery)?)
                                     && supports_mark(
                                         &mark,
-                                        subquery,
+                                        &subquery.subquery,
                                         filter.input.schema(),
                                     )?
                             }
@@ -690,7 +753,7 @@ fn can_use_frontier(
                         }
                         || !can_use_frontier(
                             &subquery.subquery,
-                            dependencies,
+                            DependencyMode::Joint,
                             false,
                             context.total(),
                         )?
@@ -705,7 +768,7 @@ fn can_use_frontier(
             // surround this rewrite but cannot be absorbed into that bag.
             return can_use_frontier(
                 &filter.input,
-                dependencies,
+                mode,
                 false,
                 RewriteContext {
                     cte_demand: false,
@@ -722,8 +785,13 @@ fn can_use_frontier(
                 && join.filter.as_ref().is_none_or(|filter| {
                     matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
                 })
-                && can_use_frontier(&join.left, true, false, context.total())?
-                && can_use_frontier(&subquery.subquery, true, false, context)?);
+                && can_use_frontier(&join.left, mode, false, context.total())?
+                && can_use_frontier(
+                    &subquery.subquery,
+                    DependencyMode::Joint,
+                    false,
+                    context,
+                )?);
         }
         LogicalPlan::Join(join) if joins::supports_join(join, dependencies, context)? => {
             return joins::supports_operands(
@@ -733,7 +801,7 @@ fn can_use_frontier(
                     join.join_type,
                     JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
                 ),
-                dependencies,
+                mode,
                 context,
             );
         }
@@ -744,7 +812,7 @@ fn can_use_frontier(
                 let operand = |plan: &Arc<LogicalPlan>, side| -> Result<bool> {
                     Ok(can_use_frontier(
                         plan,
-                        true,
+                        DependencyMode::Joint,
                         false,
                         RewriteContext {
                             defer_asof_inputs: false,
@@ -761,7 +829,7 @@ fn can_use_frontier(
                 &join.left,
                 &join.right,
                 true,
-                dependencies,
+                mode,
                 context,
             );
         }
@@ -777,12 +845,7 @@ fn can_use_frontier(
         LogicalPlan::Limit(limit)
             if outside || ordered::slice_bounds(limit)?.is_some() =>
         {
-            return can_use_frontier(
-                &limit.input,
-                dependencies,
-                outside,
-                context.total(),
-            );
+            return can_use_frontier(&limit.input, mode, outside, context.total());
         }
         LogicalPlan::Sort(sort)
             if (outside
@@ -799,13 +862,13 @@ fn can_use_frontier(
             } else {
                 context
             };
-            return can_use_frontier(&sort.input, dependencies, outside, context);
+            return can_use_frontier(&sort.input, mode, outside, context);
         }
         _ => return Ok(false),
     }
     let outside = outside && matches!(plan, LogicalPlan::SubqueryAlias(_));
     for input in plan.inputs() {
-        if !can_use_frontier(input, dependencies, outside, context)? {
+        if !can_use_frontier(input, mode, outside, context)? {
             return Ok(false);
         }
     }
@@ -868,18 +931,40 @@ pub(super) fn can_join_local_predicate(expr: &Expr, schema: &DFSchema) -> Result
             ..Default::default()
         };
         return Ok(!mark.left.iter().any(Expr::contains_outer)
-            && supports_mark(&mark, query, schema)?
-            && can_use_frontier(&query.subquery, true, false, context.speculative())?);
+            && supports_mark(&mark, &query.subquery, schema)?
+            && can_use_frontier(
+                &query.subquery,
+                DependencyMode::Joint,
+                false,
+                context.speculative(),
+            )?);
     }
     Ok(true)
 }
 
+fn supports_projected_consumer(
+    consumer: &Consumer,
+    right: &LogicalPlan,
+    schema: &DFSchema,
+    context: RewriteContext,
+) -> Result<bool> {
+    let admitted = match consumer {
+        Consumer::Exists { .. } => true,
+        Consumer::Single { at_most_one } => {
+            *at_most_one && right.schema().fields().len() == 1
+        }
+        Consumer::Mark(mark) => supports_mark(mark, right, schema)?,
+        Consumer::Apply(_) | Consumer::AsOf => false,
+    };
+    Ok(admitted && can_use_frontier(right, DependencyMode::Joint, false, context)?)
+}
+
 fn supports_mark(
     mark: &consumer::Mark,
-    subquery: &Subquery,
+    subquery: &LogicalPlan,
     schema: &DFSchema,
 ) -> Result<bool> {
-    let fields = subquery.subquery.schema().fields();
+    let fields = subquery.schema().fields();
     if !matches!(
         mark.comparison,
         Operator::Eq
@@ -977,7 +1062,12 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
     };
     if !exact_type(field.data_type())
         || field.data_type() != inner.input.schema().field_from_column(local)?.data_type()
-        || !can_use_frontier(&inner.input, false, false, RewriteContext::default())?
+        || !can_use_frontier(
+            &inner.input,
+            DependencyMode::None,
+            false,
+            RewriteContext::default(),
+        )?
     {
         return Ok(None);
     }
@@ -1044,6 +1134,7 @@ struct Frontier<'a> {
     time_zone: Option<&'a str>,
     operators: BTreeMap<InputEdge, OperatorId>,
     owners: BTreeMap<OperatorId, Vec<usize>>,
+    retained_projections: BTreeSet<OperatorId>,
     accesses: BTreeMap<Binding, Vec<OperatorId>>,
     cte_reads: BTreeMap<OperatorId, MaterializedCteId>,
     ctes: BTreeMap<MaterializedCteId, sharing::SharedInput>,
@@ -1061,6 +1152,7 @@ impl<'a> Frontier<'a> {
         plan: &LogicalPlan,
         time_zone: Option<&'a str>,
         join_applies: BTreeSet<usize>,
+        retained: &BTreeSet<usize>,
     ) -> Result<Self> {
         let operators = index
             .operators
@@ -1069,8 +1161,15 @@ impl<'a> Frontier<'a> {
             .map(|(id, occurrence)| (occurrence.input, OperatorId(id)))
             .collect();
         let mut owners = BTreeMap::<_, Vec<_>>::new();
+        let mut retained_projections = BTreeSet::new();
         let mut accesses = BTreeMap::<_, Vec<_>>::new();
         for (id, dependency) in index.dependencies.iter().enumerate() {
+            if retained.contains(&id) {
+                if dependency.usage.outer_projection.is_some() {
+                    retained_projections.insert(dependency.owner.operator);
+                }
+                continue;
+            }
             owners
                 .entry(dependency.owner.operator)
                 .or_default()
@@ -1116,6 +1215,7 @@ impl<'a> Frontier<'a> {
             time_zone,
             operators,
             owners,
+            retained_projections,
             accesses,
             cte_reads,
             ctes: BTreeMap::new(),
@@ -1280,6 +1380,8 @@ impl<'a> Frontier<'a> {
                     None
                 };
                 let mut owners = owners.into_iter().peekable();
+                let mixed = self.retained_projections.contains(&operator);
+                let mut projected_values = Vec::new();
                 for (slot, expression) in projection.expr.iter().enumerate() {
                     let mut replacements = BTreeMap::new();
                     while let Some(id) = owners
@@ -1300,6 +1402,18 @@ impl<'a> Frontier<'a> {
                             expression.clone(),
                             &mut Vec::new(),
                             &mut replacements,
+                            &mut |original, value| {
+                                if !mixed {
+                                    return Ok(value);
+                                }
+                                let name = self.name();
+                                let (_, field) =
+                                    original.to_field(projection.input.schema())?;
+                                let field = Arc::unwrap_or_clone(field).with_name(&name);
+                                projected_values
+                                    .push((value.alias(&name), (None, Arc::new(field))));
+                                Ok(Expr::Column(Column::from_name(name)))
+                            },
                         )?
                         .data;
                         if !replacements.is_empty() {
@@ -1308,6 +1422,37 @@ impl<'a> Frontier<'a> {
                         rewritten
                     };
                     expressions.push(self.bind(&expression, operator, &result)?);
+                }
+                if !projected_values.is_empty() {
+                    // Extra join columns can hide an unqualified capture. Give
+                    // each result a private name and its original nullability,
+                    // since a left join can make even COUNT look nullable.
+                    let schema = projection.input.schema();
+                    let (columns, fields) = schema
+                        .iter()
+                        .zip(&result.output.visible)
+                        .map(|((relation, field), &slot)| {
+                            (
+                                column_at(result.plan.schema(), slot),
+                                (relation.cloned(), Arc::clone(field)),
+                            )
+                        })
+                        .chain(projected_values)
+                        .unzip();
+                    let schema = DFSchema::new_with_metadata(
+                        fields,
+                        schema.as_ref().metadata().clone(),
+                    )?;
+                    let input = Projection::try_new_with_schema(
+                        columns,
+                        result.plan,
+                        Arc::new(schema),
+                    )?;
+                    result = checked(
+                        &projection.input,
+                        LogicalPlan::Projection(input),
+                        BTreeMap::new(),
+                    )?;
                 }
                 project(plan, expressions, &result)
             }
@@ -1458,12 +1603,13 @@ fn replace_consumers(
     expr: Expr,
     path: &mut Vec<usize>,
     replacements: &mut BTreeMap<Vec<usize>, Expr>,
+    replacement: &mut impl FnMut(&Expr, Expr) -> Result<Expr>,
 ) -> Result<Transformed<Expr>> {
     if let Some(value) = replacements.remove(path.as_slice()) {
         if subquery(&expr).is_none() {
             return internal_err!("the indexed projection expression is not a subquery");
         }
-        return Ok(Transformed::yes(value));
+        return Ok(Transformed::yes(replacement(&expr, value)?));
     }
     if !replacements.keys().any(|key| key.starts_with(path)) {
         return Ok(Transformed::no(expr));
@@ -1474,7 +1620,7 @@ fn replace_consumers(
     expr.map_children(|child| {
         path.push(ordinal);
         ordinal += 1;
-        let result = replace_consumers(child, path, replacements);
+        let result = replace_consumers(child, path, replacements, replacement);
         path.pop();
         result
     })

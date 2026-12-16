@@ -318,7 +318,7 @@ impl Frontier<'_> {
                 .all(|binding| representatives.contains_key(binding))
             || !can_use_frontier(
                 right,
-                false,
+                DependencyMode::None,
                 false,
                 RewriteContext {
                     scans: if grouping_threshold.is_some() {

@@ -16,6 +16,25 @@ keep their own comparison and `NULL` semantics.
 The experimental option `datafusion.optimizer.enable_top_down_decorrelation`
 defaults to `false`. Use `SET` and `RESET` to change it for the current session.
 
+## Independent subqueries in a SELECT list
+
+DataFusion can rewrite a correlated subquery while another expression in
+the same projection keeps its own scalar subquery. Here the ordered lookup
+returns `11` for both occurrences of key `1`, `20` for key `2` and `NULL` for
+the other two rows. The independent subquery returns `7` for every row.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x,
+       (SELECT v FROM (VALUES (1, 10), (1, 11), (2, 20), (NULL, 30)) AS i(k, v)
+        WHERE i.k = o.x ORDER BY v DESC LIMIT 1) AS answer,
+       (SELECT 7) AS other
+FROM (VALUES (1), (1), (2), (3), (NULL)) AS o(x);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ## Membership uses the comparison type
 
 `IN` and `NOT IN` compare the typed values produced by the subquery. A cast

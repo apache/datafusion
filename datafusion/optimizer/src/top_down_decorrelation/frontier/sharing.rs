@@ -318,6 +318,23 @@ impl Frontier<'_> {
         domain: Option<&Domain>,
     ) -> Result<RewrittenSubtree> {
         let body = self.rewrite(cte.body(), InputEdge::CteBody(operator), domain)?;
+        // A retained subquery still refers to the original producer. Without
+        // extra binding columns all its scans can keep their lexical identity.
+        if domain.is_none() {
+            let continuation = self.rewrite(
+                cte.continuation(),
+                InputEdge::CteContinuation(operator),
+                None,
+            )?;
+            let plan = original.with_new_exprs(
+                vec![],
+                vec![
+                    Arc::unwrap_or_clone(body.plan),
+                    Arc::unwrap_or_clone(continuation.plan),
+                ],
+            )?;
+            return checked(original, plan, continuation.output.representatives);
+        }
         let builder =
             MaterializedCteBuilder::new(cte.name(), Arc::unwrap_or_clone(body.plan));
         let previous = self

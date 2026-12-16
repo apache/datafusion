@@ -21,7 +21,7 @@ pub(super) fn supports_operands(
     left: &LogicalPlan,
     right: &LogicalPlan,
     allow_volatile: bool,
-    dependencies: bool,
+    mode: DependencyMode,
     context: RewriteContext,
 ) -> Result<bool> {
     let context = if allow_volatile {
@@ -33,8 +33,8 @@ pub(super) fn supports_operands(
     } else {
         context.total()
     };
-    Ok(can_use_frontier(left, dependencies, false, context)?
-        && can_use_frontier(right, dependencies, false, context)?)
+    Ok(can_use_frontier(left, mode, false, context)?
+        && can_use_frontier(right, mode, false, context)?)
 }
 
 pub(super) fn volatile_scalar(
@@ -96,7 +96,9 @@ pub(super) fn supports_join(
             {
                 let safe = match consumer {
                     Consumer::Exists { .. } => true,
-                    Consumer::Mark(mark) => supports_mark(&mark, subquery, &schema)?,
+                    Consumer::Mark(mark) => {
+                        supports_mark(&mark, &subquery.subquery, &schema)?
+                    }
                     Consumer::Single { at_most_one: true } => {
                         subquery.subquery.schema().fields().len() == 1
                             && subquery.subquery.schema().field(0).data_type()
@@ -107,7 +109,7 @@ pub(super) fn supports_join(
                 if !safe
                     || !can_use_frontier(
                         &subquery.subquery,
-                        true,
+                        DependencyMode::Joint,
                         false,
                         context.total(),
                     )?

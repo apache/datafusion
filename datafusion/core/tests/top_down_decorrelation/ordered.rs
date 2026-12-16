@@ -32,6 +32,89 @@ async fn rows(ctx: &SessionContext, sql: &str) -> DFResult<Vec<Vec<String>>> {
 }
 
 #[tokio::test]
+async fn independent_projection_items_keep_their_own_bindings() -> DFResult<()> {
+    let ctx = enabled();
+    let input = "(VALUES (1, 2), (1, 2), (2, 1), (NULL, 1)) o(x, y)";
+    let top = "(SELECT v FROM (VALUES (1, 10), (1, 11), (2, 20)) i(k, v)
+                WHERE i.k = o.x ORDER BY v DESC LIMIT 1)";
+    for projection in [
+        format!("{top} AS n, 7 AS m"),
+        format!("{top} AS n, (SELECT 7) AS m"),
+        format!("(SELECT 7) AS m, {top} AS n"),
+    ] {
+        let sql = format!(
+            "SELECT x, n, m FROM (SELECT x, {projection} FROM {input}) p ORDER BY x"
+        );
+        assert_eq!(
+            rows(&ctx, &sql).await?,
+            [
+                ["1", "11", "7"],
+                ["1", "11", "7"],
+                ["2", "20", "7"],
+                ["NULL", "NULL", "7"]
+            ],
+            "{projection}"
+        );
+    }
+
+    let guarded = "CASE WHEN o.y = 1 THEN -1 ELSE
+        (SELECT v FROM (VALUES (1, 4), (1, 5), (2, 6)) i(k, v) WHERE i.k = o.y) END";
+    let sql = format!(
+        "SELECT o.x, {top} + (SELECT 7) AS n, o.m FROM
+            (SELECT y, {guarded} AS m, x FROM {input}) o ORDER BY o.x"
+    );
+    assert_eq!(
+        rows(&ctx, &sql).await?,
+        [
+            ["1", "18", "6"],
+            ["1", "18", "6"],
+            ["2", "27", "-1"],
+            ["NULL", "NULL", "-1"]
+        ]
+    );
+    let error = rows(&ctx, &sql.replace("o.y = 1", "o.y = 2"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("more than one row"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_projection_preserves_non_nullable_results() -> DFResult<()> {
+    let ctx = enabled();
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    let sql = "WITH s AS MATERIALIZED (SELECT * FROM (VALUES (1), (1), (2)) t(k))
+        SELECT o.x, EXISTS (SELECT 1 FROM s WHERE k = o.x OFFSET 1) AS found,
+               (SELECT count(*) FROM s WHERE k = o.x) AS n,
+               CASE WHEN o.x = 1 THEN 0 ELSE (SELECT k FROM s WHERE k = o.x) END AS v
+        FROM (VALUES (1), (2), (3)) o(x) ORDER BY x";
+    assert_eq!(
+        rows(&ctx, sql).await?,
+        [
+            ["1", "true", "2", "0"],
+            ["2", "false", "1", "2"],
+            ["3", "false", "0", "NULL"]
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_projection_keeps_the_filter_input() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT o.x,
+               (SELECT x FROM (VALUES (1), (2)) o(x) WHERE o.x = 1) AS shadowed,
+               (SELECT x FROM (VALUES (1), (2), (3)) i(x)
+                WHERE i.x <= o.x ORDER BY x DESC LIMIT 1) AS top
+        FROM (VALUES (1), (2), (3), (NULL)) o(x)
+        WHERE EXISTS (SELECT 1 FROM (VALUES (1), (3)) k(x) WHERE k.x = o.x)
+        ORDER BY o.x";
+    assert_eq!(rows(&ctx, sql).await?, [["1", "1", "1"], ["3", "1", "3"]]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn window_membership_stays_in_its_binding() -> DFResult<()> {
     let ctx = enabled();
     for sql in [

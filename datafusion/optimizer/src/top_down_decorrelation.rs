@@ -375,10 +375,16 @@ impl BindingIndex {
         scopes: &mut Vec<Scope>,
     ) -> Result<()> {
         let mut root = 0;
-        let mut visit_expr = |index: &mut Self, expr: &Expr, edge, inputs| {
+        let mut visit_expr = |index: &mut Self, expr: &Expr, edge, inputs: Inputs<'_>| {
             let mut usage = ExpressionUse {
                 root,
                 context: ExprContext::root(plan),
+                outer_projection: (scopes.is_empty()
+                    && matches!(plan, LogicalPlan::Projection(_)))
+                .then(|| consumer::ProjectionUse {
+                    input_schema: Arc::clone(inputs.left),
+                    whole_item: subquery(unalias(expr)).is_some(),
+                }),
                 ..Default::default()
             };
             root += 1;
@@ -491,6 +497,11 @@ impl BindingIndex {
                 inputs,
                 scopes,
             )?;
+            // A subquery in the probe of IN or ANY shares its parent's
+            // projection slot, but only the comparison spans the whole item.
+            if let Some(projection) = &mut usage.outer_projection {
+                projection.whole_item = false;
+            }
         }
         if let Expr::OuterReferenceColumn(field, column) = expr {
             let annotated = self.sql_references.get(&Arc::as_ptr(field));

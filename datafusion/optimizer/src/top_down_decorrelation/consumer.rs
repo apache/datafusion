@@ -92,6 +92,13 @@ pub(super) struct ExpressionUse {
     pub(super) root: usize,
     pub(super) path: Vec<usize>,
     pub(super) context: ExprContext,
+    pub(super) outer_projection: Option<ProjectionUse>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ProjectionUse {
+    pub(super) input_schema: DFSchemaRef,
+    pub(super) whole_item: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
