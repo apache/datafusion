@@ -44,8 +44,9 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, StructArray, UInt64Array, new_empty_array,
+    Array, ArrayData, ArrayRef, AsArray, FixedSizeListArray, GenericListArray,
+    GenericListViewArray, MapArray, OffsetSizeTrait, StructArray, UInt64Array,
+    downcast_dictionary_array, make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, concat, take};
@@ -55,7 +56,10 @@ use arrow::row::{RowConverter, SortField};
 use crate::array_agg::compact_payload;
 use datafusion_common::cast::as_map_array;
 use datafusion_common::nested_struct::compact_list_view_values;
-use datafusion_common::utils::{SingleRowListArrayBuilder, take_function_args};
+use datafusion_common::utils::{
+    MAX_DICTIONARY_VALUES_PER_ROW, SingleRowListArrayBuilder, compact_dictionary,
+    take_function_args,
+};
 use datafusion_common::{
     Result, ScalarValue, assert_eq_or_internal_err, exec_err, internal_err, not_impl_err,
 };
@@ -284,6 +288,15 @@ impl Accumulator for MapAggAccumulator {
         }
         let mut indices = Vec::new();
         let nested_keys = self.key_type.is_nested();
+        // Dictionary GC builds a remapping table for each row below. Trim sparse
+        // dictionaries once per batch so those tables don't cover unused values.
+        let keys = if nested_keys {
+            compact_sparse_key_dictionaries(&keys.to_data())?
+                .map(make_array)
+                .unwrap_or(keys)
+        } else {
+            keys
+        };
         for row in 0..keys.len() {
             let key = if nested_keys {
                 // Scalar compaction alone leaves nested dictionary values shared
@@ -586,6 +599,37 @@ fn build_single_map(keys: ArrayRef, values: ArrayRef) -> Result<ScalarValue> {
 fn map_row_to_arrays(map: &MapArray, row: usize) -> [ArrayRef; 2] {
     let entries = map.value(row);
     [Arc::clone(entries.column(0)), Arc::clone(entries.column(1))]
+}
+
+/// Returns replacement data only when a dictionary in the array was compacted.
+fn compact_sparse_key_dictionaries(data: &ArrayData) -> Result<Option<ArrayData>> {
+    let compacted = if matches!(data.data_type(), DataType::Dictionary(_, _))
+        && data.child_data()[0].len()
+            > MAX_DICTIONARY_VALUES_PER_ROW.saturating_mul(data.len())
+    {
+        let dictionary = make_array(data.clone());
+        let array = dictionary.as_ref();
+        Some(downcast_dictionary_array! {
+            array => compact_dictionary(array)?.into_data(),
+            t => return internal_err!("expected a dictionary array, got {t}"),
+        })
+    } else {
+        None
+    };
+
+    let data = compacted.as_ref().unwrap_or(data);
+    let mut children = None;
+    for (i, child) in data.child_data().iter().enumerate() {
+        if let Some(child) = compact_sparse_key_dictionaries(child)? {
+            children.get_or_insert_with(|| data.child_data().to_vec())[i] = child;
+        }
+    }
+    match children {
+        Some(children) => Ok(Some(
+            data.clone().into_builder().child_data(children).build()?,
+        )),
+        None => Ok(compacted),
+    }
 }
 
 fn contains_list_view(data_type: &DataType) -> bool {
