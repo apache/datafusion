@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, StringBuilder, new_empty_array};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::array::{Array, ArrayRef, StringBuilder};
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::json::writer::{EncoderOptions, make_encoder};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_datafusion_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
     Volatility,
@@ -67,13 +67,9 @@ impl ScalarUDFImpl for ToJsonFunc {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         let [arg_type] = take_function_args(self.name(), arg_types)?;
-        // arrow-json decides what it can encode; probe with an empty array so an
-        // unsupported type fails when the query is planned, not per batch
-        let field = Arc::new(Field::new("value", arg_type.clone(), true));
-        let empty = new_empty_array(arg_type);
-        make_encoder(&field, empty.as_ref(), &EncoderOptions::default()).map_err(
-            |e| plan_datafusion_err!("to_json does not support {arg_type}: {e}"),
-        )?;
+        if !is_json_encodable(arg_type) {
+            return plan_err!("to_json does not support {arg_type}");
+        }
         Ok(DataType::Utf8)
     }
 
@@ -102,6 +98,32 @@ impl ScalarUDFImpl for ToJsonFunc {
     }
 }
 
+/// Whether arrow-json can encode `data_type`: every type except unions and
+/// maps with non-string keys, at any nesting level.
+fn is_json_encodable(data_type: &DataType) -> bool {
+    use DataType::*;
+    match data_type {
+        Union(..) => false,
+        Map(entries, _) => match entries.data_type() {
+            Struct(kv) if kv.len() == 2 => {
+                matches!(kv[0].data_type(), Utf8 | LargeUtf8 | Utf8View)
+                    && is_json_encodable(kv[1].data_type())
+            }
+            _ => false,
+        },
+        List(field)
+        | LargeList(field)
+        | ListView(field)
+        | LargeListView(field)
+        | FixedSizeList(field, _) => is_json_encodable(field.data_type()),
+        Struct(fields) => fields.iter().all(|f| is_json_encodable(f.data_type())),
+        Dictionary(_, values) => is_json_encodable(values),
+        RunEndEncoded(_, values) => is_json_encodable(values.data_type()),
+        // every other type has an encoder
+        _ => true,
+    }
+}
+
 /// Encodes every row of `array` as JSON text; a NULL row produces NULL.
 /// `field` describes `array` and supplies the key names of nested fields.
 fn to_json(field: &FieldRef, array: &ArrayRef) -> Result<ArrayRef> {
@@ -127,20 +149,94 @@ fn to_json(field: &FieldRef, array: &ArrayRef) -> Result<ArrayRef> {
 mod tests {
     use super::*;
 
-    use arrow::datatypes::{UnionFields, UnionMode};
+    use arrow::array::new_empty_array;
+    use arrow::datatypes::{
+        Field, Fields, IntervalUnit, TimeUnit, UnionFields, UnionMode,
+    };
 
-    // A union cannot be built from SQL, so the planning-time rejection of a
-    // type without a JSON form is checked here; the rest is in to_json.slt
+    fn map_of(keys: DataType, values: DataType) -> DataType {
+        let entries = Fields::from(vec![
+            Field::new("keys", keys, false),
+            Field::new("values", values, true),
+        ]);
+        DataType::Map(
+            Arc::new(Field::new("entries", DataType::Struct(entries), false)),
+            false,
+        )
+    }
+
+    /// `is_json_encodable` must agree with what arrow-json's `make_encoder`
+    /// accepts. If this fails after an arrow upgrade, update the function.
     #[test]
-    fn test_return_type_rejects_union() {
+    fn test_is_json_encodable_matches_arrow_json() {
+        let item = |t: DataType| Arc::new(Field::new("item", t, true));
         let union = DataType::Union(
             UnionFields::from_fields(vec![Field::new("a", DataType::Int32, true)]),
             UnionMode::Sparse,
         );
-        let err = ToJsonFunc::new().return_type(&[union]).unwrap_err();
-        assert!(
-            err.to_string().contains("to_json does not support Union"),
-            "{err}"
-        );
+        let int_keys = map_of(DataType::Int32, DataType::Int32);
+
+        let types = vec![
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::UInt64,
+            DataType::Float16,
+            DataType::Float64,
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(50, 2),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::FixedSizeBinary(3),
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Second),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            DataType::List(item(DataType::Int32)),
+            DataType::LargeList(item(DataType::Int32)),
+            DataType::ListView(item(DataType::Int32)),
+            DataType::LargeListView(item(DataType::Int32)),
+            DataType::FixedSizeList(item(DataType::Int32), 2),
+            DataType::Struct(Fields::from(vec![Field::new("x", DataType::Utf8, true)])),
+            map_of(DataType::Utf8, DataType::Int32),
+            map_of(DataType::LargeUtf8, DataType::Int32),
+            map_of(DataType::Utf8View, DataType::Int32),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Utf8, true)),
+            ),
+            // not encodable, at the top level and nested
+            union.clone(),
+            int_keys.clone(),
+            DataType::List(item(union.clone())),
+            DataType::Struct(Fields::from(vec![Field::new("m", int_keys.clone(), true)])),
+            map_of(DataType::Utf8, union.clone()),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(int_keys)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", union, true)),
+            ),
+        ];
+
+        for data_type in types {
+            let field = Arc::new(Field::new("v", data_type.clone(), true));
+            let empty = new_empty_array(&data_type);
+            let encodable =
+                make_encoder(&field, empty.as_ref(), &EncoderOptions::default()).is_ok();
+            assert_eq!(is_json_encodable(&data_type), encodable, "{data_type}");
+            assert_eq!(
+                ToJsonFunc::new().return_type(&[data_type]).is_ok(),
+                encodable
+            );
+        }
     }
 }
