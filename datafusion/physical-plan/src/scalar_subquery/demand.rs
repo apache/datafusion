@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, new_null_array};
 use arrow::compute::kernels::zip::zip;
@@ -43,7 +43,12 @@ use crate::{DisplayAs, DisplayFormatType, SendableRecordBatchStream};
 type Expr = Arc<dyn PhysicalExpr>;
 type SharedValue = std::result::Result<ScalarValue, Arc<DataFusionError>>;
 type Computation = BoxFuture<'static, SharedValue>;
-type BoundCache = tokio::sync::Mutex<BoundMemo>;
+
+#[derive(Debug, Default)]
+struct BoundExecution {
+    memo: BoundMemo,
+    has_unbounded_input: Option<bool>,
+}
 
 #[derive(Debug, Default)]
 struct BoundMemo {
@@ -140,7 +145,7 @@ enum Pending {
 #[derive(Debug, Default)]
 pub(super) struct DemandCache {
     slots: Vec<Arc<Mutex<SlotState>>>,
-    dependent: Vec<BoundCache>,
+    dependent: Vec<tokio::sync::Mutex<BoundExecution>>,
     lookups: Vec<tokio::sync::OnceCell<Option<ScalarLookup>>>,
 }
 
@@ -148,7 +153,7 @@ impl DemandCache {
     pub(super) fn new(size: usize) -> Self {
         Self {
             slots: (0..size).map(|_| Arc::default()).collect(),
-            dependent: (0..size).map(|_| BoundCache::default()).collect(),
+            dependent: (0..size).map(|_| tokio::sync::Mutex::default()).collect(),
             lookups: (0..size).map(|_| tokio::sync::OnceCell::new()).collect(),
         }
     }
@@ -310,13 +315,27 @@ impl DemandCache {
     ) -> Result<ScalarValue> {
         // Reset mutates the native scalar result slots in this RHS template.
         // Serialize uses of the template even when upstream partitions overlap.
-        let mut cache = self.dependent[index].lock().await;
+        let BoundExecution {
+            memo,
+            has_unbounded_input,
+        } = &mut *self.dependent[index].lock().await;
         let lookup_rejected = || matches!(self.lookups[index].get(), Some(None));
-        if lookup_rejected() && !cache.disabled {
-            cache.disable();
+        if lookup_rejected() && !memo.disabled {
+            memo.disable();
         }
-        if allow_memoization && let Some(value) = cache.entries.get(&binding) {
+        if allow_memoization && let Some(value) = memo.entries.get(&binding) {
             return Ok(value.clone());
+        }
+        // A LIMIT can hide an unbounded scan. Only a second selected call
+        // would need to reopen the stream that supplied the first answer.
+        if *has_unbounded_input == Some(true) {
+            return not_impl_err!(
+                "A repeated dependent subquery cannot reopen an unbounded input"
+            );
+        }
+        if has_unbounded_input.is_none() {
+            *has_unbounded_input =
+                Some(template.exists(|input| Ok(input.boundedness().is_unbounded()))?);
         }
         let bound_context = Arc::new(
             context.clone().with_session_config(
@@ -333,14 +352,14 @@ impl DemandCache {
                 .map_err(|error| DataFusionError::Shared(Arc::new(error)))
         };
         let mut result = execute().await;
-        if !cache.entries.is_empty()
+        if !memo.entries.is_empty()
             && result.as_ref().is_err_and(|error| {
                 matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
             })
         {
             // Memoized templates are repeatable. An optional memo must yield
             // its memory before a required execution reports exhaustion.
-            cache.disable();
+            memo.disable();
             result = execute().await;
         }
         // A bounded snapshot can be probed by an unbounded outer input. A
@@ -349,7 +368,7 @@ impl DemandCache {
             && !lookup_rejected()
             && let Ok(value) = &result
         {
-            cache.insert(binding, value, context);
+            memo.insert(binding, value, context);
         }
         result
     }
@@ -358,7 +377,7 @@ impl DemandCache {
 #[derive(Clone)]
 struct Scope {
     cache: Arc<DemandCache>,
-    links: Arc<[ScalarSubqueryLink]>,
+    links: Weak<[ScalarSubqueryLink]>,
 }
 
 #[derive(Clone, Default)]
@@ -384,11 +403,21 @@ pub fn active_scalar_capture(context: &TaskContext, slot: usize) -> Result<Scala
         })
 }
 
-fn scalar_scope(scalar: &ScalarSubqueryExpr, context: &TaskContext) -> Result<Scope> {
+fn scalar_link(
+    scalar: &ScalarSubqueryExpr,
+    context: &TaskContext,
+) -> Result<(Arc<DemandCache>, ScalarSubqueryLink)> {
     context
         .session_config()
         .get_extension::<DemandScopes>()
-        .and_then(|scopes| scopes.0.get(scalar.results()).cloned())
+        .and_then(|scopes| {
+            let scope = scopes.0.get(scalar.results())?;
+            let links = scope.links.upgrade()?;
+            Some((
+                Arc::clone(&scope.cache),
+                links[scalar.index().as_usize()].clone(),
+            ))
+        })
         .ok_or_else(|| {
             internal_datafusion_err!("missing execution scope for scalar subquery")
         })
@@ -397,14 +426,20 @@ fn scalar_scope(scalar: &ScalarSubqueryExpr, context: &TaskContext) -> Result<Sc
 pub(super) fn with_scope(
     context: &Arc<TaskContext>,
     results: ScalarSubqueryResults,
-    links: Arc<[ScalarSubqueryLink]>,
+    links: &Arc<[ScalarSubqueryLink]>,
     cache: Arc<DemandCache>,
 ) -> Arc<TaskContext> {
     let config = context.session_config();
     let mut scopes = config
         .get_extension::<DemandScopes>()
         .map_or_else(DemandScopes::default, Arc::unwrap_or_clone);
-    scopes.0.insert(results, Scope { cache, links });
+    scopes.0.insert(
+        results,
+        Scope {
+            cache,
+            links: Arc::downgrade(links),
+        },
+    );
     Arc::new(
         context
             .as_ref()
@@ -677,11 +712,9 @@ fn evaluate<'a>(
             if let Some(value) = scalar.results().get(scalar.index()) {
                 return Ok(ColumnarValue::Scalar(value));
             }
-            let scope = scalar_scope(scalar, context)?;
-            let link = &scope.links[scalar.index().as_usize()];
-            return scope
-                .cache
-                .get(link, Arc::clone(context), None)
+            let (cache, link) = scalar_link(scalar, context)?;
+            return cache
+                .get(&link, Arc::clone(context), None)
                 .await
                 .map(ColumnarValue::Scalar);
         }
@@ -704,8 +737,7 @@ fn evaluate<'a>(
                 scalar.downcast_ref::<ScalarSubqueryExpr>().ok_or_else(|| {
                     internal_datafusion_err!("invalid dependent scalar input")
                 })?;
-            let scope = scalar_scope(scalar, context)?;
-            let link = &scope.links[scalar.index().as_usize()];
+            let (cache, link) = scalar_link(scalar, context)?;
             let mut args = Vec::with_capacity(captures.len());
             for capture in captures {
                 args.push(
@@ -714,10 +746,9 @@ fn evaluate<'a>(
                         .into_array(batch.num_rows())?,
                 );
             }
-            return scope
-                .cache
+            return cache
                 .get_bound(
-                    link,
+                    &link,
                     &args,
                     batch.num_rows(),
                     dependent.allows_memoization(),
@@ -972,7 +1003,7 @@ mod tests {
     async fn bound_memo_yields_memory_to_next_binding() -> Result<()> {
         let (context, pool) = limited_context()?;
         let cache = DemandCache::new(1);
-        cache.dependent[0].lock().await.insert(
+        cache.dependent[0].lock().await.memo.insert(
             vec![ScalarValue::Int64(Some(1))],
             &ScalarValue::Utf8(Some("x".repeat(2500))),
             &context,

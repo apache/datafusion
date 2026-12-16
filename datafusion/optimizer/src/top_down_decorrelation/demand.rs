@@ -11,6 +11,7 @@ use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{LogicalPlanBuilder, MaterializedCteBuilder, Operator, lit};
 
 use super::*;
+use crate::utils::is_repeatable;
 
 pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
@@ -29,7 +30,7 @@ pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan>
                 };
             }
         };
-        let mut scope = DemandScope::new(input);
+        let input = Arc::clone(input);
         let selection = if matches!(input.as_ref(), LogicalPlan::Aggregate(_)) {
             Selection::Guarded
         } else if let LogicalPlan::Filter(filter) = &node
@@ -43,38 +44,10 @@ pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan>
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
             let name = names.save(&expr);
-            Ok(
-                lower(expr, &mut scope, selection)?
-                    .update_data(|expr| name.restore(expr)),
-            )
-        })?
-        .map_data(|plan| scope.attach_producers(plan))
+            Ok(lower(expr, &input, selection)?.update_data(|expr| name.restore(expr)))
+        })
     })
     .data()
-}
-
-struct DemandScope {
-    schema: DFSchemaRef,
-    max_rows: Option<usize>,
-    producers: Vec<MaterializedCteBuilder>,
-}
-
-impl DemandScope {
-    fn new(input: &LogicalPlan) -> Self {
-        Self {
-            schema: Arc::clone(input.schema()),
-            max_rows: input.max_rows(),
-            producers: vec![],
-        }
-    }
-
-    fn attach_producers(self, owner: LogicalPlan) -> Result<LogicalPlan> {
-        // Each binding resets the scalar body. Its lazy producers must live
-        // outside that reset, alongside the operator requesting the scalar.
-        self.producers.into_iter().try_fold(owner, |plan, source| {
-            Ok(LogicalPlan::from(source.build(plan)?))
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -89,13 +62,13 @@ enum Selection {
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn lower(
     expr: Expr,
-    scope: &mut DemandScope,
+    input: &LogicalPlan,
     selection: Selection,
 ) -> Result<Transformed<Expr>> {
     if let Expr::Exists(exists) = &expr
         && matches!(selection, Selection::Case)
     {
-        return lower_guarded_exists(&expr, exists, scope).map(Transformed::yes);
+        return lower_guarded_exists(&expr, exists, input).map(Transformed::yes);
     }
     if let Expr::ScalarSubquery(subquery) = &expr
         && !subquery.outer_ref_columns.is_empty()
@@ -111,7 +84,7 @@ fn lower(
         {
             return Ok(grouped);
         }
-        if let Some(result) = dependent(&expr, subquery, scope, ScalarOutput::Value)? {
+        if let Some(result) = dependent(&expr, subquery, input, ScalarOutput::Value)? {
             return Ok(Transformed::yes(result));
         }
     }
@@ -128,7 +101,7 @@ fn lower(
         (Selection::Conjunction, _) => Selection::Conjunct,
         _ => selection,
     };
-    expr.map_children(|child| lower(child, scope, child_selection))
+    expr.map_children(|child| lower(child, input, child_selection))
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +120,7 @@ fn presence_input(input: LogicalPlan) -> Result<LogicalPlan> {
 fn lower_guarded_exists(
     expr: &Expr,
     exists: &Exists,
-    scope: &mut DemandScope,
+    input: &LogicalPlan,
 ) -> Result<Expr> {
     let query = &exists.subquery;
     let scalar = if query.outer_ref_columns.is_empty()
@@ -162,7 +135,7 @@ fn lower_guarded_exists(
             .with_scalar_occurrence()?,
         )
     } else {
-        dependent(expr, query, scope, ScalarOutput::Presence)?.ok_or_else(|| {
+        dependent(expr, query, input, ScalarOutput::Presence)?.ok_or_else(|| {
             datafusion_common::not_impl_datafusion_err!(
                 "No demand-preserving plan for EXISTS in a conditional CASE branch"
             )
@@ -180,7 +153,7 @@ fn lower_guarded_exists(
 fn dependent(
     expr: &Expr,
     query: &Subquery,
-    scope: &mut DemandScope,
+    input: &LogicalPlan,
     output: ScalarOutput,
 ) -> Result<Option<Expr>> {
     if matches!(output, ScalarOutput::Presence)
@@ -197,16 +170,17 @@ fn dependent(
         let Expr::OuterReferenceColumn(field, column) = capture else {
             return Ok(None);
         };
-        let Some(slot) = unique_capture(&scope.schema, field, column) else {
+        let Some(slot) = unique_capture(input.schema(), field, column) else {
             return Ok(None);
         };
-        slots.push((capture, frontier::column_at(&scope.schema, slot)));
+        slots.push((capture, frontier::column_at(input.schema(), slot)));
     }
 
     const MAX_CACHED_BINDINGS: usize = 4096;
     let mut repeatable = true;
     let mut snapshot_scan = false;
     let has_aggregate = has_aggregate(&query.subquery)?;
+    let mut has_limit = false;
     let admissible = !query.subquery.exists(|node| {
         match node {
             LogicalPlan::Projection(_)
@@ -227,6 +201,16 @@ fn dependent(
             LogicalPlan::Aggregate(aggregate) => {
                 repeatable &=
                     frontier::aggregate::supports_aggregate(aggregate, true, false)?;
+            }
+            // Fetch and offset must be fixed. The input may still depend
+            // on the current binding.
+            LogicalPlan::Limit(limit)
+                if matches!(output, ScalarOutput::Value)
+                    && limit.fetch.is_some()
+                    && !node.contains_outer_reference() =>
+            {
+                has_limit = true;
+                repeatable = false;
             }
             LogicalPlan::TableScan(scan) => {
                 let snapshot = scan.source.is_bounded_memory_scan();
@@ -273,13 +257,10 @@ fn dependent(
     if !admissible {
         return Ok(None);
     }
-    let body = bind_body(
-        query.subquery.as_ref().clone(),
-        &slots,
-        false,
-        &mut scope.producers,
-    )?
-    .data;
+    if has_limit && !supports_limited_inputs(&query.subquery, ReadRequirement::Scalar)? {
+        return Ok(None);
+    }
+    let body = bind_body(query.subquery.as_ref().clone(), &slots)?;
     let body = match output {
         ScalarOutput::Value => body,
         ScalarOutput::Presence => presence_input(body)?,
@@ -292,8 +273,8 @@ fn dependent(
     .with_scalar_occurrence()?;
     let allow_memoization = repeatable
         && (snapshot_scan
-            || scope
-                .max_rows
+            || input
+                .max_rows()
                 .is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
     let allow_lookup = matches!(output, ScalarOutput::Value)
         && repeatable
@@ -310,57 +291,79 @@ fn dependent(
     )))
 }
 
+#[derive(Clone, Copy)]
+enum ReadRequirement {
+    Scalar,
+    ToEnd,
+    MayStop,
+}
+
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn bind_body(
-    plan: LogicalPlan,
-    slots: &[(&Expr, Expr)],
-    under_aggregate: bool,
-    producers: &mut Vec<MaterializedCteBuilder>,
-) -> Result<Transformed<LogicalPlan>> {
-    // A sibling aggregate says nothing about how far EXISTS reads this branch.
-    let under_aggregate = under_aggregate || matches!(plan, LogicalPlan::Aggregate(_));
-    if under_aggregate
-        && let LogicalPlan::TableScan(scan) = &plan
-        && !scan.source.is_bounded_memory_scan()
-    {
-        let source = MaterializedCteBuilder::new("__datafusion_scalar_source", plan);
-        let read = LogicalPlan::from(source.scan());
-        producers.push(source);
-        return Ok(Transformed::yes(read));
-    }
-    plan.map_children(|child| bind_body(child, slots, under_aggregate, producers))?
-        .transform_data(|node| {
-            let names = NamePreserver::new(&node);
-            let mut substitute = |expr: Expr| {
-                let name = names.save(&expr);
-                Ok(expr
-                    .transform_up(|expr| {
-                        let Expr::OuterReferenceColumn(field, _) = &expr else {
-                            return Ok(Transformed::no(expr));
-                        };
-                        let slot = slots
-                            .iter()
-                            .position(|(capture, _)| **capture == expr)
-                            .ok_or_else(|| {
-                                internal_datafusion_err!("no bound slot for {expr}")
-                            })?;
-                        let body = ScalarCapture::plan(slot, Arc::clone(field))?;
-                        Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
-                            subquery: Arc::new(body),
-                            outer_ref_columns: vec![],
-                            spans: Spans::new(),
-                        })))
-                    })?
-                    .update_data(|expr| name.restore(expr)))
+fn supports_limited_inputs(plan: &LogicalPlan, read: ReadRequirement) -> Result<bool> {
+    let input_read = match plan {
+        LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
+            ReadRequirement::ToEnd
+        }
+        LogicalPlan::Projection(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_) => read,
+        LogicalPlan::Limit(_) => {
+            // A scalar reads through the second row to check cardinality.
+            // An aggregate needs the whole slice, even when it is larger.
+            let complete = match read {
+                ReadRequirement::ToEnd => true,
+                ReadRequirement::Scalar => plan.max_rows().is_some_and(|rows| rows <= 2),
+                ReadRequirement::MayStop => false,
             };
-            node.map_expressions(|expr| {
-                if matches!(expr, Expr::GroupingSet(_)) {
-                    expr.map_children(&mut substitute)
-                } else {
-                    substitute(expr)
-                }
-            })
+            return Ok(complete
+                && !plan.exists(|node| {
+                    Ok(node.expressions().iter().any(|expr| !is_repeatable(expr)))
+                })?);
+        }
+        _ => ReadRequirement::MayStop,
+    };
+    for input in plan.inputs() {
+        if !supports_limited_inputs(input, input_read)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn bind_body(plan: LogicalPlan, slots: &[(&Expr, Expr)]) -> Result<LogicalPlan> {
+    plan.transform_up(|node| {
+        let names = NamePreserver::new(&node);
+        let mut substitute = |expr: Expr| {
+            let name = names.save(&expr);
+            Ok(expr
+                .transform_up(|expr| {
+                    let Expr::OuterReferenceColumn(field, _) = &expr else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    let slot = slots
+                        .iter()
+                        .position(|(capture, _)| **capture == expr)
+                        .ok_or_else(|| {
+                            internal_datafusion_err!("no bound slot for {expr}")
+                        })?;
+                    let body = ScalarCapture::plan(slot, Arc::clone(field))?;
+                    Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
+                        subquery: Arc::new(body),
+                        outer_ref_columns: vec![],
+                        spans: Spans::new(),
+                    })))
+                })?
+                .update_data(|expr| name.restore(expr)))
+        };
+        node.map_expressions(|expr| {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                expr.map_children(&mut substitute)
+            } else {
+                substitute(expr)
+            }
         })
+    })
+    .data()
 }
 
 fn expression_guard(expr: &Expr) -> bool {
@@ -385,8 +388,7 @@ impl InputDemands {
     }
 
     fn add(&mut self, expression: Expr) -> Result<Expr> {
-        let mut scope = DemandScope::new(&self.input);
-        let expression = lower(expression, &mut scope, Selection::Direct)?.data;
+        let expression = lower(expression, &self.input, Selection::Direct)?.data;
         let mut columns: Vec<_> = self
             .input
             .schema()
@@ -409,9 +411,9 @@ impl InputDemands {
         };
         let slot = columns.len();
         columns.push(expression.alias(name));
-        self.input = Arc::new(scope.attach_producers(LogicalPlan::Projection(
+        self.input = Arc::new(LogicalPlan::Projection(
             datafusion_expr::Projection::try_new(columns, Arc::clone(&self.input))?,
-        ))?);
+        ));
         Ok(frontier::column_at(self.input.schema(), slot))
     }
 
@@ -624,7 +626,6 @@ fn lateral_values_demands(
         .map_or(input, |cte| Arc::new(LogicalPlan::from(cte.scan())));
     let left_width = left.schema().fields().len();
     let mut branches = Vec::with_capacity(values.values.len());
-    let mut scope = DemandScope::new(&left);
     for row in &values.values {
         let mut output = left
             .schema()
@@ -650,7 +651,7 @@ fn lateral_values_demands(
                 let Some(expression) = dependent(
                     &Expr::ScalarSubquery(scalar.clone()),
                     &scalar,
-                    &mut scope,
+                    &left,
                     ScalarOutput::Value,
                 )?
                 else {
@@ -698,5 +699,5 @@ fn lateral_values_demands(
     } else {
         Arc::unwrap_or_clone(branches.remove(0))
     };
-    Ok(Transformed::yes(scope.attach_producers(plan)?))
+    Ok(Transformed::yes(plan))
 }

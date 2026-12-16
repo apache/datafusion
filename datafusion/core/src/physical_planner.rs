@@ -81,7 +81,7 @@ use datafusion_expr::logical_plan::builder::wrap_projection_for_join_if_necessar
 use datafusion_expr::physical_planning_context::{
     PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
 };
-use datafusion_expr::utils::{expr_to_columns, split_conjunction};
+use datafusion_expr::utils::{at_most_one, expr_to_columns, split_conjunction};
 use datafusion_expr::{
     Analyze, AsOfMatch, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension,
     FetchType, Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show,
@@ -108,6 +108,7 @@ use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
 pub(crate) mod demand;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_functions_table::table_function_expansion::TableFunctionExpansionExec;
+use demand::ScalarSources;
 use demand::{PrefixSubquery, PrefixSubqueryExec, ScalarCaptureExec};
 
 use datafusion_physical_plan::scalar_subquery::{
@@ -240,7 +241,7 @@ impl DefaultPhysicalPlanner {
         let renumbered = renumber_materialized_ctes(logical_plan)?;
         let logical_plan = renumbered.as_ref().unwrap_or(logical_plan);
         let plan = self
-            .create_initial_plan(logical_plan, session_state)
+            .create_initial_plan(logical_plan, session_state, None)
             .await?;
         self.optimize_physical_plan(plan, session_state, |_, _| {})
     }
@@ -427,7 +428,13 @@ struct LogicalNode<'a> {
     node: &'a LogicalPlan,
     // None if root
     parent_index: Option<usize>,
+    scalar_sources: Option<&'a ScalarSources>,
     state: NodeState,
+}
+
+enum ScalarUse {
+    Independent,
+    Dependent { repeated: bool, allow_lookup: bool },
 }
 
 impl DefaultPhysicalPlanner {
@@ -463,36 +470,59 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    fn collect_scalar_subqueries(plan: &LogicalPlan) -> IndexMap<Subquery, bool> {
+    fn collect_scalar_subqueries(plan: &LogicalPlan) -> IndexMap<Subquery, ScalarUse> {
         let mut subqueries = IndexMap::new();
-        plan.apply(|node| {
+        let mut pending = vec![(plan, false)];
+        while let Some((node, in_recursive_term)) = pending.pop() {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
                         && sq.outer_ref_columns.is_empty()
                     {
-                        subqueries.entry(sq.clone()).or_insert(false);
+                        subqueries
+                            .entry(sq.clone())
+                            .or_insert(ScalarUse::Independent);
                     }
-                    // Use the existing demand proof without modifying the
-                    // SQL-visible plan or the scalar's occurrence identity.
                     if let Expr::ScalarFunction(call) = e
-                        && call
-                            .func
-                            .inner()
-                            .downcast_ref::<DependentScalar>()
-                            .is_some_and(DependentScalar::allows_lookup)
-                        && let [Expr::ScalarSubquery(sq), _] = call.args.as_slice()
+                        && let Some(dependent) =
+                            call.func.inner().downcast_ref::<DependentScalar>()
+                        && let [Expr::ScalarSubquery(sq), ..] = call.args.as_slice()
                         && sq.outer_ref_columns.is_empty()
                     {
-                        subqueries.insert(sq.clone(), true);
+                        // A filter can request the subquery for more rows than it returns.
+                        let once = match node {
+                            LogicalPlan::Projection(p) => at_most_one(&p.input),
+                            LogicalPlan::Filter(f) => at_most_one(&f.input),
+                            _ => false,
+                        };
+                        let repeated =
+                            in_recursive_term || !once || subqueries.contains_key(sq);
+                        subqueries.insert(
+                            sq.clone(),
+                            ScalarUse::Dependent {
+                                repeated,
+                                allow_lookup: dependent.allows_lookup(),
+                            },
+                        );
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
                 .expect("infallible");
             }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .expect("infallible");
+            // Even a one-row recursive term can request the same scalar on
+            // every iteration. The static term runs just once.
+            if let LogicalPlan::RecursiveQuery(query) = node {
+                pending.push((query.recursive_term.as_ref(), true));
+                pending.push((query.static_term.as_ref(), in_recursive_term));
+            } else {
+                pending.extend(
+                    node.inputs()
+                        .into_iter()
+                        .rev()
+                        .map(|input| (input, in_recursive_term)),
+                );
+            }
+        }
         subqueries
     }
 
@@ -521,6 +551,7 @@ impl DefaultPhysicalPlanner {
         &'a self,
         logical_plan: &'a LogicalPlan,
         session_state: &'a dyn Session,
+        repeated_inputs: Option<&'a ScalarSources>,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(async move {
             // When `enable_physical_uncorrelated_scalar_subquery` is disabled, the
@@ -536,8 +567,14 @@ impl DefaultPhysicalPlanner {
             } else {
                 IndexMap::new()
             };
+            let sources = ScalarSources::default();
             let (links, index_map) = self
-                .plan_scalar_subqueries(all_subqueries, session_state)
+                .plan_scalar_subqueries(
+                    all_subqueries,
+                    session_state,
+                    repeated_inputs,
+                    &sources,
+                )
                 .await?;
 
             if links.is_empty() {
@@ -546,6 +583,7 @@ impl DefaultPhysicalPlanner {
                         logical_plan,
                         session_state,
                         &PhysicalPlanningContext::default(),
+                        repeated_inputs,
                     )
                     .await;
             }
@@ -560,14 +598,18 @@ impl DefaultPhysicalPlanner {
             let planning_ctx = PhysicalPlanningContext::new(index_map, results.clone());
 
             let plan = self
-                .create_initial_plan_inner(logical_plan, session_state, &planning_ctx)
+                .create_initial_plan_inner(
+                    logical_plan,
+                    session_state,
+                    &planning_ctx,
+                    repeated_inputs,
+                )
                 .await?;
-            let exec = ScalarSubqueryExec::new(plan, links, results);
-            Ok(Arc::new(if options.enable_top_down_decorrelation {
-                exec.with_demand()?
-            } else {
-                exec
-            }))
+            let mut exec = ScalarSubqueryExec::new(plan, links, results);
+            if options.enable_top_down_decorrelation {
+                exec = exec.with_demand()?;
+            }
+            Ok(sources.attach(Arc::new(exec)))
         })
     }
 
@@ -578,6 +620,7 @@ impl DefaultPhysicalPlanner {
         logical_plan: &LogicalPlan,
         session_state: &dyn Session,
         planning_ctx: &PhysicalPlanningContext,
+        repeated_inputs: Option<&ScalarSources>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // DFS the tree to flatten it into a Vec.
         // This will allow us to build the Physical Plan from the leaves up
@@ -586,17 +629,26 @@ impl DefaultPhysicalPlanner {
         // representation (since parents need to know their children at
         // construction time).
         let mut flat_tree = vec![];
-        let mut dfs_visit_stack = vec![(None, logical_plan)];
+        let mut dfs_visit_stack = vec![(None, logical_plan, repeated_inputs)];
         // Use this to be able to find the leaves to start construction bottom
         // up concurrently.
         let mut flat_tree_leaf_indices = vec![];
-        while let Some((parent_index, node)) = dfs_visit_stack.pop() {
+        while let Some((parent_index, node, sources)) = dfs_visit_stack.pop() {
+            let (scalar_sources, child_sources) =
+                if sources.is_some() && ScalarSources::should_share(node)? {
+                    (sources, None)
+                } else {
+                    (None, sources)
+                };
             let current_index = flat_tree.len();
             // Because of how we extend the visit stack here, we visit the children
             // in reverse order of how they appear, so later we need to reverse
             // the order of children when building the nodes.
-            dfs_visit_stack
-                .extend(node.inputs().iter().map(|&n| (Some(current_index), n)));
+            dfs_visit_stack.extend(
+                node.inputs()
+                    .iter()
+                    .map(|&n| (Some(current_index), n, child_sources)),
+            );
             let state = match node.inputs().len() {
                 0 => {
                     flat_tree_leaf_indices.push(current_index);
@@ -612,6 +664,7 @@ impl DefaultPhysicalPlanner {
             let node = LogicalNode {
                 node,
                 parent_index,
+                scalar_sources,
                 state,
             };
             flat_tree.push(node);
@@ -675,8 +728,13 @@ impl DefaultPhysicalPlanner {
             )
             .await?;
         let mut current_index = leaf_starter_index;
-        // parent_index is None only for root
-        while let Some(parent_index) = node.parent_index {
+        loop {
+            if let Some(sources) = node.scalar_sources {
+                plan = sources.share(node.node, plan)?;
+            }
+            let Some(parent_index) = node.parent_index else {
+                break;
+            };
             node = flat_tree.get(parent_index).ok_or_else(|| {
                 internal_datafusion_err!(
                     "Invalid index whilst creating initial physical plan"
@@ -3287,7 +3345,7 @@ impl DefaultPhysicalPlanner {
             ExplainFormat::Tree => {
                 // Tree render does not try to explain errors,
                 let physical_plan = self
-                    .create_initial_plan(e.plan.as_ref(), session_state)
+                    .create_initial_plan(e.plan.as_ref(), session_state, None)
                     .await?;
 
                 let optimized_plan = self.optimize_physical_plan(
@@ -3348,7 +3406,7 @@ impl DefaultPhysicalPlanner {
                         .to_string()
                 };
             match self
-                .create_initial_plan(e.plan.as_ref(), session_state)
+                .create_initial_plan(e.plan.as_ref(), session_state, None)
                 .await
             {
                 Ok(input) => {
@@ -3583,14 +3641,28 @@ impl DefaultPhysicalPlanner {
     /// `Subquery` to its index.
     async fn plan_scalar_subqueries(
         &self,
-        subqueries: IndexMap<Subquery, bool>,
+        subqueries: IndexMap<Subquery, ScalarUse>,
         session_state: &dyn Session,
+        repeated_inputs: Option<&ScalarSources>,
+        sources: &ScalarSources,
     ) -> Result<(Vec<ScalarSubqueryLink>, DFHashMap<Subquery, SubqueryIndex>)> {
         let mut links = Vec::with_capacity(subqueries.len());
         let mut index_map = DFHashMap::with_capacity(subqueries.len());
-        for (sq, allow_lookup) in subqueries {
+        for (sq, usage) in subqueries {
+            // The outermost repeated call owns each source, even if a nested
+            // expression runs at most once per invocation of its parent.
+            let (inputs, allow_lookup) = match usage {
+                ScalarUse::Independent => (repeated_inputs, false),
+                ScalarUse::Dependent {
+                    repeated,
+                    allow_lookup,
+                } => (
+                    repeated_inputs.or_else(|| repeated.then_some(sources)),
+                    allow_lookup,
+                ),
+            };
             let fallback = self
-                .create_initial_plan(&sq.subquery, session_state)
+                .create_initial_plan(&sq.subquery, session_state, inputs)
                 .await?;
             let physical_plan = if allow_lookup {
                 demand::plan_scalar_lookup(
@@ -4367,7 +4439,7 @@ mod tests {
 
         let planner = DefaultPhysicalPlanner::default();
         let physical_plan = planner
-            .create_initial_plan(&logical_plan, &make_session_state())
+            .create_initial_plan(&logical_plan, &make_session_state(), None)
             .await?;
         let repartition = physical_plan
             .as_ref()

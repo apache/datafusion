@@ -83,7 +83,7 @@ pub struct ScalarSubqueryExec {
     /// The main input plan whose output is passed through.
     input: Arc<dyn ExecutionPlan>,
     /// Subquery plans and their result indexes.
-    subqueries: Vec<ScalarSubqueryLink>,
+    subqueries: Arc<[ScalarSubqueryLink]>,
     /// Shared execution-local cache of scalar work and results.
     subquery_cache: Arc<DemandCache>,
     /// Shared results container; the corresponding `ScalarSubqueryExpr`
@@ -104,7 +104,7 @@ impl ScalarSubqueryExec {
         let subquery_cache = Arc::new(DemandCache::new(subqueries.len()));
         Self {
             input,
-            subqueries,
+            subqueries: subqueries.into(),
             subquery_cache,
             results,
             cache,
@@ -203,7 +203,7 @@ impl ExecutionPlan for ScalarSubqueryExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         let mut children = vec![&self.input];
-        for sq in &self.subqueries {
+        for sq in self.subqueries.iter() {
             children.push(&sq.plan);
         }
         children
@@ -247,7 +247,7 @@ impl ExecutionPlan for ScalarSubqueryExec {
         self.results.clear();
         Ok(Arc::new(ScalarSubqueryExec {
             input: Arc::clone(&self.input),
-            subqueries: self.subqueries.clone(),
+            subqueries: Arc::clone(&self.subqueries),
             subquery_cache: Arc::new(DemandCache::new(self.subqueries.len())),
             results: self.results.clone(),
             cache: Arc::clone(&self.cache),
@@ -260,40 +260,53 @@ impl ExecutionPlan for ScalarSubqueryExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let mut subqueries = self.subqueries.clone();
         let results = self.results.clone();
         let subquery_cache = Arc::clone(&self.subquery_cache);
-        let context = if let Some(eager) = &self.eager {
-            let context = with_scope(
+        let mut eager = self.subqueries.to_vec();
+        let context = if let Some(indices) = &self.eager {
+            eager.retain(|link| indices.contains(&link.index));
+            with_scope(
                 &context,
                 results.clone(),
-                subqueries.clone().into(),
+                &self.subqueries,
                 Arc::clone(&subquery_cache),
-            );
-            subqueries.retain(|link| eager.contains(&link.index));
-            if subqueries.is_empty() {
-                return self.input.execute(partition, context);
-            }
-            context
+            )
         } else {
             context
         };
+
         let input = Arc::clone(&self.input);
-        let schema = self.schema();
-
+        let mut stream: SendableRecordBatchStream = if eager.is_empty() {
+            input.execute(partition, context)?
+        } else {
+            Box::pin(RecordBatchStreamAdapter::new(
+                self.schema(),
+                futures::stream::once(async move {
+                    let futures = eager.iter().map(|link| {
+                        subquery_cache.get(
+                            link,
+                            Arc::clone(&context),
+                            Some(results.clone()),
+                        )
+                    });
+                    futures::future::try_join_all(futures).await?;
+                    input.execute(partition, context)
+                })
+                .try_flatten(),
+            ))
+        };
+        if self.eager.is_none() {
+            return Ok(stream);
+        }
+        // A pending CTE read holds its task context. Owning the links here
+        // keeps the context from retaining the CTE after cancellation.
+        let links = Arc::clone(&self.subqueries);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures::stream::once(async move {
-                let futures = subqueries.iter().map(|link| {
-                    subquery_cache.get(link, Arc::clone(&context), Some(results.clone()))
-                });
-                futures::future::try_join_all(futures).await?;
-
-                // Now that the subqueries have finished execution, we can
-                // safely execute the main input
-                input.execute(partition, context)
-            })
-            .try_flatten(),
+            self.schema(),
+            futures::stream::poll_fn(move |cx| {
+                let _keep_alive = &links;
+                stream.as_mut().poll_next(cx)
+            }),
         )))
     }
 
@@ -765,20 +778,20 @@ mod tests {
             results.clone(),
         ));
         let weak = Arc::downgrade(&exec);
+        let links = Arc::from([ScalarSubqueryLink {
+            plan: Arc::clone(&exec),
+            index: SubqueryIndex::new(0),
+        }]);
         let context = with_scope(
             &legacy_eager_context(),
             results,
-            vec![ScalarSubqueryLink {
-                plan: Arc::clone(&exec),
-                index: SubqueryIndex::new(0),
-            }]
-            .into(),
+            &links,
             Arc::new(DemandCache::new(1)),
         );
         let mut stream = exec.execute(0, Arc::clone(&context))?;
         assert!(futures::poll!(stream.next()).is_pending());
         drop(stream);
-        drop(context);
+        drop(links);
         drop(exec);
         assert!(weak.upgrade().is_none());
         Ok(())

@@ -30,13 +30,13 @@ struct ReadCounts {
 #[derive(Debug)]
 struct LiveInput {
     schema: SchemaRef,
-    feed: Mutex<Option<UnboundedReceiver<Option<i64>>>>,
+    feed: Mutex<Option<UnboundedReceiver<DFResult<Option<i64>>>>>,
     counts: Arc<ReadCounts>,
 }
 
 struct LiveStream {
     schema: SchemaRef,
-    feed: UnboundedReceiver<Option<i64>>,
+    feed: UnboundedReceiver<DFResult<Option<i64>>>,
     counts: Arc<ReadCounts>,
 }
 
@@ -58,7 +58,7 @@ impl Stream for LiveStream {
                 self.counts.reads.fetch_add(1, Ordering::SeqCst);
                 Ok(RecordBatch::try_new(
                     Arc::clone(&self.schema),
-                    vec![Arc::new(Int64Array::from(vec![value]))],
+                    vec![Arc::new(Int64Array::from(vec![value?]))],
                 )?)
             })
         })
@@ -80,7 +80,12 @@ impl PartitionStream for LiveInput {
         self.counts.starts.fetch_add(1, Ordering::SeqCst);
         Box::pin(LiveStream {
             schema: Arc::clone(&self.schema),
-            feed: self.feed.lock().unwrap().take().expect("one demand"),
+            feed: self
+                .feed
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| mpsc::unbounded_channel().1),
             counts: Arc::clone(&self.counts),
         })
     }
@@ -88,12 +93,23 @@ impl PartitionStream for LiveInput {
 
 type LiveFixture = (
     SessionContext,
-    UnboundedSender<Option<i64>>,
+    UnboundedSender<DFResult<Option<i64>>>,
     Arc<ReadCounts>,
 );
 
 fn live_fixture(scalar_exec: bool) -> DFResult<LiveFixture> {
-    let mut config = SessionConfig::new().with_target_partitions(4);
+    let (ctx, source) = stream_fixture(scalar_exec, true, 4)?;
+    let (send, receive) = mpsc::unbounded_channel();
+    *source.feed.lock().unwrap() = Some(receive);
+    Ok((ctx, send, Arc::clone(&source.counts)))
+}
+
+fn stream_fixture(
+    scalar_exec: bool,
+    infinite: bool,
+    partitions: usize,
+) -> DFResult<(SessionContext, Arc<LiveInput>)> {
+    let mut config = SessionConfig::new().with_target_partitions(partitions);
     config.options_mut().set(DECORRELATION_OPTION, "true")?;
     config
         .options_mut()
@@ -101,21 +117,19 @@ fn live_fixture(scalar_exec: bool) -> DFResult<LiveFixture> {
         .enable_physical_uncorrelated_scalar_subquery = scalar_exec;
     let ctx = SessionContext::new_with_config(config);
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-    let counts = Arc::new(ReadCounts::default());
-    let (send, receive) = mpsc::unbounded_channel();
-    let source = LiveInput {
+    let source = Arc::new(LiveInput {
         schema: Arc::clone(&schema),
-        feed: Mutex::new(Some(receive)),
-        counts: Arc::clone(&counts),
-    };
+        feed: Mutex::new(None),
+        counts: Arc::default(),
+    });
     ctx.register_table(
         "live",
         Arc::new(
-            StreamingTable::try_new(schema, vec![Arc::new(source)])?
-                .with_infinite_table(true),
+            StreamingTable::try_new(schema, vec![Arc::<LiveInput>::clone(&source)])?
+                .with_infinite_table(infinite),
         ),
     )?;
-    Ok((ctx, send, counts))
+    Ok((ctx, source))
 }
 
 const DEADLINE: Duration = Duration::from_secs(3);
@@ -167,7 +181,7 @@ async fn decisive_live_inner_cancels_the_stream_before_eof() -> DFResult<()> {
         ("SELECT 1 <> ALL (SELECT k FROM live) AS mark", "false"),
     ] {
         let (ctx, feed, counts) = live_fixture(true)?;
-        feed.send(Some(1)).unwrap();
+        feed.send(Ok(Some(1))).unwrap();
         let frame = ctx.sql(sql).await?;
         let task = Arc::new(frame.task_ctx());
         let plan = frame.create_physical_plan().await?;
@@ -197,7 +211,7 @@ async fn unknown_waits_for_decision_or_eof_and_cancels_when_abandoned() -> DFRes
         [(Some(1), Some("true")), (None, Some("NULL")), (None, None)]
     {
         let (ctx, feed, counts) = live_fixture(true)?;
-        feed.send(None).unwrap();
+        feed.send(Ok(None)).unwrap();
         let frame = ctx
             .sql("SELECT 1 = ANY (SELECT k FROM live) AS mark")
             .await?;
@@ -212,7 +226,7 @@ async fn unknown_waits_for_decision_or_eof_and_cancels_when_abandoned() -> DFRes
         assert_eq!(counts.reads.load(Ordering::SeqCst), 1);
         if let Some(expected) = expected {
             if let Some(decisive) = decisive {
-                feed.send(Some(decisive)).unwrap();
+                feed.send(Ok(Some(decisive))).unwrap();
             } else {
                 drop(feed);
             }
@@ -238,8 +252,8 @@ async fn guarded_live_scalar_does_not_open_when_skipped_and_errors_on_second_row
     for scalar_exec in [true, false] {
         for (active, expected_reads) in [(false, 0), (true, 2)] {
             let (ctx, feed, counts) = live_fixture(scalar_exec)?;
-            feed.send(Some(1)).unwrap();
-            feed.send(Some(2)).unwrap();
+            feed.send(Ok(Some(1))).unwrap();
+            feed.send(Ok(Some(2))).unwrap();
             let sql = format!(
                 "SELECT CASE WHEN active THEN (SELECT k FROM live) ELSE 7 END AS v\n\
                  FROM (VALUES ({active})) o(active)"
@@ -276,11 +290,217 @@ async fn guarded_live_scalar_does_not_open_when_skipped_and_errors_on_second_row
 }
 
 #[tokio::test]
+async fn repeated_calls_to_exists_share_the_input() -> DFResult<()> {
+    check_input_reuse(
+        "EXISTS (SELECT 1 FROM live WHERE k = o.x)",
+        ["true", "true", "true", "false"],
+        3,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn repeated_calls_to_a_scalar_share_the_input() -> DFResult<()> {
+    check_input_reuse(
+        "(SELECT k FROM live WHERE k = o.x)",
+        ["1", "1", "2", "NULL"],
+        3,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn repeated_calls_keep_the_limit_on_its_input() -> DFResult<()> {
+    check_input_reuse(
+        "(SELECT k FROM live WHERE k = o.x LIMIT 1)",
+        ["1", "1", "2", "NULL"],
+        3,
+    )
+    .await?;
+    check_input_reuse(
+        "(SELECT k FROM (SELECT k FROM live LIMIT 1) i WHERE k = o.x)",
+        ["1", "1", "NULL", "NULL"],
+        1,
+    )
+    .await?;
+    check_input_reuse(
+        "(SELECT count(*) FROM (SELECT k FROM live LIMIT 1) i WHERE k = o.x)",
+        ["1", "1", "0", "0"],
+        1,
+    )
+    .await
+}
+
+async fn check_input_reuse(
+    body: &str,
+    expected: [&str; 4],
+    reads: usize,
+) -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let (ctx, source) = stream_fixture(true, false, 4)?;
+    for active in [true, false] {
+        let sql = format!(
+            "SELECT CASE WHEN x {} 0 THEN {body} END AS v
+                       FROM (VALUES (1), (1), (2), (4)) o(x) ORDER BY x",
+            if active { ">" } else { "<" }
+        );
+        let mut plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        for _ in 0..2 {
+            let (send, receive) = mpsc::unbounded_channel();
+            for k in 1..=reads as i64 {
+                send.send(Ok(Some(k))).unwrap();
+            }
+            if reads == 1 {
+                send.send(Err(DataFusionError::Execution("read beyond LIMIT".into())))
+                    .unwrap();
+            }
+            drop(send);
+            *source.feed.lock().unwrap() = Some(receive);
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let mut actual = vec![];
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    actual.push(
+                        ScalarValue::try_from_array(batch.column(0), row)?.to_string(),
+                    );
+                }
+            }
+            assert_eq!(actual, if active { expected } else { ["NULL"; 4] }, "{sql}");
+            assert_eq!(
+                source.counts.starts.swap(0, Ordering::SeqCst),
+                usize::from(active),
+                "{sql}"
+            );
+            assert_eq!(
+                source.counts.reads.swap(0, Ordering::SeqCst),
+                if active { reads } else { 0 },
+                "{sql}"
+            );
+            plan = reset_plan_states(plan)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_calls_in_a_recursive_term_share_the_input() -> DFResult<()> {
+    for input in ["live", "(SELECT k FROM live LIMIT 2) i"] {
+        let (ctx, source) = stream_fixture(true, false, 1)?;
+        let (send, receive) = mpsc::unbounded_channel();
+        send.send(Ok(Some(1))).unwrap();
+        send.send(Ok(Some(2))).unwrap();
+        drop(send);
+        *source.feed.lock().unwrap() = Some(receive);
+        let sql = format!(
+            "WITH RECURSIVE t(x) AS (
+              SELECT 1 UNION ALL
+              SELECT CASE WHEN w.x > 0 THEN (
+                SELECT k + 1 FROM {input} WHERE k = w.x
+              ) END FROM (SELECT x FROM t WHERE x < 3 LIMIT 1) w
+             ) SELECT * FROM t ORDER BY x"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+", "| x |", "+---+", "| 1 |", "| 2 |", "| 3 |", "+---+"
+            ],
+            &batches
+        );
+        assert_eq!(source.counts.starts.load(Ordering::SeqCst), 1, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_calls_release_a_pending_finite_input_on_cancellation() -> DFResult<()> {
+    let (ctx, source) = stream_fixture(true, false, 4)?;
+    let (_send, receive) = mpsc::unbounded_channel();
+    *source.feed.lock().unwrap() = Some(receive);
+    let mut stream = ctx
+        .sql(
+            "SELECT CASE WHEN x > 0 THEN EXISTS (SELECT 1 FROM live WHERE k = o.x)
+                           END FROM (VALUES (1), (2)) o(x)",
+        )
+        .await?
+        .execute_stream()
+        .await?;
+    assert!(
+        tokio::time::timeout(MUST_WAIT, stream.next())
+            .await
+            .is_err()
+    );
+    drop(stream);
+    assert_cancelled(&source.counts).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_call_stops_before_a_failing_batch() -> DFResult<()> {
+    // A round-robin exchange can prefetch a later batch.
+    let (ctx, source) = stream_fixture(true, false, 1)?;
+    let (send, receive) = mpsc::unbounded_channel();
+    send.send(Ok(Some(1))).unwrap();
+    send.send(Err(DataFusionError::Execution("past first match".into())))
+        .unwrap();
+    *source.feed.lock().unwrap() = Some(receive);
+    let batches = ctx
+        .sql(
+            "SELECT CASE WHEN x > 0 THEN EXISTS (SELECT 1 FROM live WHERE k = o.x)
+                           END FROM (VALUES (1)) o(x)",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0)?,
+        ScalarValue::Boolean(Some(true))
+    );
+    assert_eq!(source.counts.reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_calls_do_not_reopen_a_live_input() -> DFResult<()> {
+    for (guard, repeated) in [("x = 1", false), ("x > 0", true)] {
+        let (ctx, feed, counts) = live_fixture(true)?;
+        feed.send(Ok(Some(1))).unwrap();
+        feed.send(Ok(Some(2))).unwrap();
+        let sql = format!(
+            "SELECT CASE WHEN {guard} THEN EXISTS (SELECT 1 FROM live WHERE k = o.x)
+                     ELSE false END AS found FROM (VALUES (1), (2)) o(x)"
+        );
+        let result = tokio::time::timeout(DEADLINE, ctx.sql(&sql).await?.collect())
+            .await
+            .expect(&sql);
+        if repeated {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("unbounded"), "{error}");
+        } else {
+            datafusion::assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| found |",
+                    "+-------+",
+                    "| true  |",
+                    "| false |",
+                    "+-------+"
+                ],
+                &result?
+            );
+        }
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
+        assert_cancelled(&counts).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_live_exists_skips_the_input_or_returns_before_eof() -> DFResult<()> {
     for predicate in ["k = 1", "k = o.k"] {
         for active in [false, true] {
             let (ctx, feed, counts) = live_fixture(true)?;
-            feed.send(Some(1)).unwrap();
+            feed.send(Ok(Some(1))).unwrap();
             let sql = format!(
                 "SELECT CASE WHEN o.active THEN EXISTS (SELECT 1 FROM live WHERE {predicate})
                       ELSE false END AS found

@@ -11,7 +11,9 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, Spans, internal_err};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, Result, Spans, internal_err, not_impl_err,
+};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::TaskContext;
@@ -20,7 +22,9 @@ use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
 use datafusion_expr::logical_plan::{Extension, UserDefinedLogicalNodeCore};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
+use datafusion_expr::{
+    Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Operator, Subquery,
+};
 use datafusion_physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, create_physical_expr,
 };
@@ -28,16 +32,91 @@ use datafusion_physical_plan::execution_plan::{
     Boundedness, EmissionType, PlanProperties,
 };
 use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::materialized_cte::{
+    MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
+};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::scalar_subquery::{
     ScalarLookupExec, active_scalar_capture,
 };
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, SendableRecordBatchStream,
-    execute_stream,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    SendableRecordBatchStream, execute_stream,
 };
 use futures::TryStreamExt;
+use parking_lot::Mutex;
+
+type ScalarProducer = (Arc<dyn ExecutionPlan>, Arc<MaterializedCteBuffer>);
+
+#[derive(Debug, Default)]
+pub(super) struct ScalarSources {
+    producers: Mutex<Vec<ScalarProducer>>,
+}
+
+impl ScalarSources {
+    pub(super) fn should_share(node: &LogicalPlan) -> Result<bool> {
+        if !matches!(node, LogicalPlan::TableScan(_) | LogicalPlan::Limit(_)) {
+            return Ok(false);
+        }
+        // A LIMIT above a captured predicate must run for each binding.
+        // Below that predicate, replay the slice instead of draining its scan.
+        let mut needs_replay = false;
+        let dependent = node.exists(|input| {
+            let per_call = input
+                .expressions()
+                .iter()
+                .any(|expr| expr.is_volatile() || expr.contains_scalar_subquery());
+            if let LogicalPlan::TableScan(scan) = input
+                && !scan.source.is_bounded_memory_scan()
+            {
+                if per_call || scan.source.cte_work_table_name().is_some() {
+                    return not_impl_err!(
+                        "Cannot share binding-dependent scan {} across scalar calls",
+                        scan.table_name
+                    );
+                }
+                needs_replay = true;
+            }
+            Ok(per_call)
+        })?;
+        Ok(needs_replay && !dependent)
+    }
+
+    pub(super) fn share(
+        &self,
+        node: &LogicalPlan,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // A custom provider can first report an unbounded stream here.
+        // A single read can still stop as soon as it finds a match.
+        if plan.boundedness().is_unbounded() {
+            return Ok(plan);
+        }
+        let source =
+            MaterializedCteBuilder::new("__datafusion_scalar_source", node.clone())
+                .scan();
+        let id = source.id().as_u64();
+        let buffer = Arc::new(MaterializedCteBuffer::new(id, source.name()));
+        let read = MaterializedCteScanExec::new(
+            id,
+            source.name(),
+            plan.schema(),
+            plan.output_partitioning().partition_count(),
+        );
+        self.producers.lock().push((plan, buffer));
+        Ok(Arc::new(read))
+    }
+
+    pub(super) fn attach(self, owner: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        self.producers
+            .into_inner()
+            .into_iter()
+            .fold(owner, |plan, (input, buffer)| {
+                Arc::new(MaterializedCteExec::new(input, plan, buffer))
+            })
+    }
+}
 
 fn strip_aliases(mut plan: &LogicalPlan) -> &LogicalPlan {
     while let LogicalPlan::SubqueryAlias(alias) = plan {
