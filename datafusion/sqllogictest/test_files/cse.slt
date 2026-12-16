@@ -387,12 +387,14 @@ query TT
 EXPLAIN SELECT array_transform(arr, x -> (x / b) + (1 / b) + (1 / b)) FROM cse_lambda_body
 ----
 logical_plan
-01)Projection: array_transform(cse_lambda_body.arr, (x) -> CAST(x / cse_lambda_body.b AS Int64) + __common_expr_1 AS Int64(1) / cse_lambda_body.b + __common_expr_1 AS Int64(1) / cse_lambda_body.b)
-02)--Projection: Int64(1) / CAST(cse_lambda_body.b AS Int64) AS __common_expr_1, cse_lambda_body.arr, cse_lambda_body.b
-03)----TableScan: cse_lambda_body projection=[arr, b]
+01)Projection: array_transform(cse_lambda_body.arr, (x) -> CAST(x / cse_lambda_body.b AS Int64) + Int64(1) / CAST(cse_lambda_body.b AS Int64) + Int64(1) / CAST(cse_lambda_body.b AS Int64))
+02)--TableScan: cse_lambda_body projection=[arr, b]
 
-query error DataFusion error: Arrow error: Divide by zero error
+query ?
 SELECT array_transform(arr, x -> (x / b) + (1 / b) + (1 / b)) FROM cse_lambda_body
+----
+[3, 4]
+[]
 
 statement ok
 DROP TABLE cse_lambda_body
