@@ -8,7 +8,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{
     Column, DFSchema, Dependency, Diagnostic, HashMap, HashSet, Result, Span,
     datatype::FieldExt, internal_datafusion_err, internal_err, not_impl_err,
@@ -1304,63 +1304,39 @@ fn aggregate_owner<'a>(
     if planner_context.outer_queries_schemas().is_empty() {
         return Ok(0);
     }
-    let references = planner_context
+    let references: HashMap<_, _> = planner_context
         .sql_bindings
         .references
         .iter()
         .map(|reference| (Arc::as_ptr(&reference.reference), reference.levels_out))
         .collect();
     let mut closest = None;
-    let mut nested_capture = false;
     for operand in operands {
-        let (level, captures) =
-            aggregate_operand_level(operand, &references, move_to_owner)?;
-        closest = closest.into_iter().chain(level).min();
-        nested_capture |= captures;
-    }
-    let levels_out = closest.unwrap_or(0);
-    if levels_out > 0 && nested_capture {
-        return not_impl_err!(
-            "An outer-owned aggregate with a correlated subquery operand cannot be moved to its owner"
-        );
-    }
-    Ok(levels_out)
-}
-
-#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn aggregate_operand_level(
-    operand: &Expr,
-    references: &HashMap<*const Field, usize>,
-    inspect_subqueries: bool,
-) -> Result<(Option<usize>, bool)> {
-    let mut closest = None;
-    let mut nested_capture = false;
-    operand.apply(|node| {
-        let subquery = match node {
-            Expr::ScalarSubquery(subquery) => Some(subquery),
-            Expr::Exists(exists) => Some(&exists.subquery),
-            Expr::InSubquery(in_list) => Some(&in_list.subquery),
-            Expr::SetComparison(comparison) => Some(&comparison.subquery),
-            _ => None,
-        };
-        let level = match node {
-            Expr::Column(_) => Some(0),
-            Expr::OuterReferenceColumn(field, _) => {
-                references.get(&Arc::as_ptr(field)).copied()
-            }
-            _ => None,
-        };
-        closest = closest.into_iter().chain(level).min();
-        if inspect_subqueries && let Some(subquery) = subquery {
-            let level = crate::query::free_references(&subquery.subquery)?
-                .map(|(level, _)| level - 1)
-                .min();
-            nested_capture |= level.is_some();
+        operand.apply(|node| {
+            let level = match node {
+                Expr::Column(_) => Some(0),
+                Expr::OuterReferenceColumn(field, _) => {
+                    references.get(&Arc::as_ptr(field)).copied()
+                }
+                Expr::ScalarSubquery(query)
+                | Expr::Exists(expr::Exists {
+                    subquery: query, ..
+                })
+                | Expr::InSubquery(expr::InSubquery {
+                    subquery: query, ..
+                })
+                | Expr::SetComparison(expr::SetComparison {
+                    subquery: query, ..
+                }) if move_to_owner => crate::query::free_references(&query.subquery)?
+                    .map(|(level, _)| level - 1)
+                    .min(),
+                _ => None,
+            };
             closest = closest.into_iter().chain(level).min();
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok((closest, nested_capture))
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(closest.unwrap_or(0))
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

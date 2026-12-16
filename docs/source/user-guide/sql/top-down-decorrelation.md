@@ -103,10 +103,34 @@ FROM (VALUES (5), (NULL), (5)) AS o(k);
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
-The aggregate belongs to the query that supplies its argument. With an
-empty outer input, the query still returns one row with a count of `0`.
+With an empty outer input, the query still returns one row with a count of `0`.
 Replacing `COUNT(o.k)` with `COUNT(o.k) + i.k` reads both scopes and
 returns `3` for the rows above.
+
+## Aggregates with nested subqueries
+
+When an aggregate refers only to enclosing queries, the nearest one it
+references supplies the rows. Its arguments, `FILTER` and `ORDER BY` can
+reach those columns through a nested subquery. Here `m` supplies the rows
+for `SUM` and `o.x` stays fixed while the sum runs.
+For `o.x = 1`, the sum is `2 + 3 + 3 = 8`.
+For `o.x = 4`, it is `5 + 6 + 6 = 17`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x, (SELECT (SELECT SUM(m.x + (SELECT o.x)))
+             FROM (VALUES (1), (2), (2), (NULL)) AS m(x)) AS n
+FROM (VALUES (1), (4), (NULL)) AS o(x)
+ORDER BY o.x;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+For `o.x IS NULL`, every term is `NULL`, so `SUM` returns `NULL`. The scalar
+subquery containing the call still has its own row count. Adding
+`FROM (VALUES (7), (8)) AS s(x)` to that subquery gives two rows and
+raises a scalar cardinality error.
 
 ## Correlated set operations in `CASE`
 

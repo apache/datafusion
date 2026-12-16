@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion_common::tree_node::{Transformed, TransformedResult};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
@@ -15,17 +15,43 @@ use super::*;
 use crate::utils::is_repeatable;
 
 pub(super) fn lower_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|node| {
+    plan.rewrite_with_subqueries(&mut LowerDependents::default())
+        .data()
+}
+
+#[derive(Default)]
+struct LowerDependents {
+    captures: Vec<Vec<Expr>>,
+}
+
+impl TreeNodeRewriter for LowerDependents {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Subquery(query) = &node {
+            self.captures.push(query.outer_ref_columns.clone());
+        }
+        Ok(Transformed::no(node))
+    }
+
+    fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            self.captures.pop();
+            return Ok(Transformed::no(node));
+        }
+        let enclosing = self.captures.last().map_or(&[][..], Vec::as_slice);
         let input = match &node {
             LogicalPlan::Projection(projection) => &projection.input,
             LogicalPlan::Filter(filter) => &filter.input,
             _ => {
                 return match node {
                     LogicalPlan::Aggregate(aggregate) => {
-                        localize_aggregate_demands(aggregate)
+                        localize_aggregate_demands(aggregate, enclosing)
                     }
-                    LogicalPlan::Sort(sort) => localize_sort_demands(sort),
-                    LogicalPlan::Window(window) => localize_window_demands(window),
+                    LogicalPlan::Sort(sort) => localize_sort_demands(sort, enclosing),
+                    LogicalPlan::Window(window) => {
+                        localize_window_demands(window, enclosing)
+                    }
                     LogicalPlan::Join(ref join) => lateral_values_demands(join),
                     _ => Ok(Transformed::no(node)),
                 };
@@ -37,11 +63,10 @@ pub(super) fn lower_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
             let name = names.save(&expr);
-            Ok(lower(expr, &input, context, projection_item)?
+            Ok(lower(expr, &input, context, projection_item, enclosing)?
                 .update_data(|expr| name.restore(expr)))
         })
-    })
-    .data()
+    }
 }
 
 fn is_dependent_call(expr: &Expr) -> bool {
@@ -87,6 +112,7 @@ fn lower(
     input: &LogicalPlan,
     context: ExprContext,
     projection_item: bool,
+    enclosing: &[Expr],
 ) -> Result<Transformed<Expr>> {
     // A mark can take a scalar probe. Bind it where its input and guard
     // are still available, before the mark becomes a join condition.
@@ -96,11 +122,11 @@ fn lower(
     let lowered = expr.map_children(|child| {
         let child_context = child_contexts(ordinal);
         ordinal += 1;
-        lower(child, input, child_context, aliased_item)
+        lower(child, input, child_context, aliased_item, enclosing)
     })?;
     let expr = &lowered.data;
     if let Expr::Exists(exists) = expr
-        && let Some(result) = lower_exists(expr, exists, input, context)?
+        && let Some(result) = lower_exists(expr, exists, input, context, enclosing)?
     {
         return Ok(Transformed::yes(result));
     }
@@ -118,10 +144,11 @@ fn lower(
         && !probe.contains_outer()
         && (probe.exists(|e| Ok(is_dependent_call(e)))?
             || !subquery.outer_ref_columns.is_empty()
-                && (requires_bound_predicate(&subquery.subquery)?
+                && (forwards_capture(subquery, input, enclosing)
+                    || requires_bound_predicate(&subquery.subquery)?
                     || context == ExprContext::Guarded
                         && !frontier::can_join_local_predicate(expr, input.schema())?))
-        && let Some(result) = dependent(expr, subquery, input)?
+        && let Some(result) = dependent(expr, subquery, input, enclosing)?
     {
         return Ok(Transformed::yes(result));
     }
@@ -131,16 +158,24 @@ fn lower(
     {
         if !context.guarded()
             && !above_aggregate
+            && !forwards_capture(subquery, input, enclosing)
             && let Some(scalar) =
                 frontier::equality::scalar_for_join(subquery, projection_item)?
         {
             return Ok(scalar);
         }
-        if let Some(result) = dependent(expr, subquery, input)? {
+        if let Some(result) = dependent(expr, subquery, input, enclosing)? {
             return Ok(Transformed::yes(result));
         }
     }
     Ok(lowered)
+}
+
+fn forwards_capture(query: &Subquery, input: &LogicalPlan, enclosing: &[Expr]) -> bool {
+    query.outer_ref_columns.iter().any(|capture| {
+        matches!(capture, Expr::OuterReferenceColumn(field, column)
+            if enclosing.contains(capture) && unique_capture(input.schema(), field, column).is_none())
+    })
 }
 
 fn presence_input(input: LogicalPlan) -> Result<LogicalPlan> {
@@ -155,6 +190,7 @@ fn lower_exists(
     exists: &Exists,
     input: &LogicalPlan,
     context: ExprContext,
+    enclosing: &[Expr],
 ) -> Result<Option<Expr>> {
     let query = &exists.subquery;
     // An eager selector still needs an outer row. A mark join could open an
@@ -164,7 +200,8 @@ fn lower_exists(
             || context == ExprContext::FilterDisjunct
                 && frontier::ordered::has_ordered(&query.subquery)?;
     let needs_binding = !query.outer_ref_columns.is_empty()
-        && (requires_bound_predicate(&query.subquery)?
+        && (forwards_capture(query, input, enclosing)
+            || requires_bound_predicate(&query.subquery)?
             || at_most_one(input) && has_declared_unbounded_stream(&query.subquery)?);
     if !conditional && !needs_binding {
         return Ok(None);
@@ -180,7 +217,7 @@ fn lower_exists(
             }
             .with_scalar_occurrence()?,
         )
-    } else if let Some(scalar) = dependent(expr, query, input)? {
+    } else if let Some(scalar) = dependent(expr, query, input, enclosing)? {
         scalar
     } else if conditional {
         return datafusion_common::not_impl_err!(
@@ -239,30 +276,27 @@ fn bound_mark(
     Ok((right.build(result)?.into(), argument))
 }
 
-fn dependent(expr: &Expr, query: &Subquery, input: &LogicalPlan) -> Result<Option<Expr>> {
+fn dependent(
+    expr: &Expr,
+    query: &Subquery,
+    input: &LogicalPlan,
+    enclosing: &[Expr],
+) -> Result<Option<Expr>> {
     let predicate = !matches!(expr, Expr::ScalarSubquery(_));
-    if predicate {
-        query.subquery.apply_with_subqueries(|node| {
-            if let LogicalPlan::Projection(projection) = node
-                && projection.sql_bindings().is_some_and(|bindings|
-                    bindings.references.iter().any(|reference| reference.levels_out > 1))
-            {
-                return datafusion_common::not_impl_err!(
-                    "Conditional predicate cannot bind a reference across multiple query scopes"
-                );
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-    }
     let mut slots = Vec::with_capacity(query.outer_ref_columns.len());
     for capture in &query.outer_ref_columns {
         let Expr::OuterReferenceColumn(field, column) = capture else {
             return Ok(None);
         };
-        let Some(slot) = unique_capture(input.schema(), field, column) else {
+        let argument = if let Some(slot) = unique_capture(input.schema(), field, column) {
+            frontier::column_at(input.schema(), slot)
+        } else if enclosing.contains(capture) {
+            // The parent substitutes its own slot when it binds this call.
+            capture.clone()
+        } else {
             return Ok(None);
         };
-        slots.push((capture, frontier::column_at(input.schema(), slot)));
+        slots.push((capture, argument));
     }
 
     const MAX_CACHED_BINDINGS: usize = 4096;
@@ -331,7 +365,7 @@ fn dependent(expr: &Expr, query: &Subquery, input: &LogicalPlan) -> Result<Optio
             .map_or_else(|| node.schema(), |input| input.schema());
         for expr in node.expressions() {
             if expr.apply(|child| {
-                if matches!(node, LogicalPlan::Filter(_))
+                if matches!(node, LogicalPlan::Projection(_) | LogicalPlan::Filter(_))
                     && (is_dependent_call(child)
                         || frontier::can_join_local_predicate(child, input)?)
                 {
@@ -505,24 +539,33 @@ fn contains_subquery(expr: &Expr) -> bool {
         .expect("infallible")
 }
 
-pub(super) struct InputDemands {
+pub(super) struct InputDemands<'a> {
     pub(super) input: Arc<LogicalPlan>,
+    enclosing: &'a [Expr],
     original_width: usize,
     next: usize,
 }
 
-impl InputDemands {
-    pub(super) fn new(input: Arc<LogicalPlan>) -> Self {
+impl<'a> InputDemands<'a> {
+    pub(super) fn new(input: Arc<LogicalPlan>, enclosing: &'a [Expr]) -> Self {
         let original_width = input.schema().fields().len();
         Self {
             input,
+            enclosing,
             original_width,
             next: 0,
         }
     }
 
     pub(super) fn add(&mut self, expression: Expr) -> Result<Expr> {
-        let expression = lower(expression, &self.input, ExprContext::Direct, false)?.data;
+        let expression = lower(
+            expression,
+            &self.input,
+            ExprContext::Direct,
+            false,
+            self.enclosing,
+        )?
+        .data;
         let mut columns: Vec<_> = self
             .input
             .schema()
@@ -580,8 +623,9 @@ impl InputDemands {
 
 fn localize_aggregate_demands(
     mut aggregate: datafusion_expr::Aggregate,
+    enclosing: &[Expr],
 ) -> Result<Transformed<LogicalPlan>> {
-    let mut demands = InputDemands::new(Arc::clone(&aggregate.input));
+    let mut demands = InputDemands::new(Arc::clone(&aggregate.input), enclosing);
     for expr in &mut aggregate.aggr_expr {
         let name = expr.schema_name().to_string();
         let function = if let Expr::Alias(alias) = expr {
@@ -627,8 +671,9 @@ fn localize_aggregate_demands(
 
 fn localize_window_demands(
     window: datafusion_expr::Window,
+    enclosing: &[Expr],
 ) -> Result<Transformed<LogicalPlan>> {
-    let mut demands = InputDemands::new(Arc::clone(&window.input));
+    let mut demands = InputDemands::new(Arc::clone(&window.input), enclosing);
     let mut exprs = window.window_expr.clone();
     for expr in &mut exprs {
         let name = expr.schema_name().to_string();
@@ -663,8 +708,9 @@ fn localize_window_demands(
 
 fn localize_sort_demands(
     mut sort: datafusion_expr::Sort,
+    enclosing: &[Expr],
 ) -> Result<Transformed<LogicalPlan>> {
-    let mut demands = InputDemands::new(Arc::clone(&sort.input));
+    let mut demands = InputDemands::new(Arc::clone(&sort.input), enclosing);
     for sort in &mut sort.expr {
         sort.expr = demands.localize(sort.expr.clone(), None)?;
     }
@@ -790,8 +836,12 @@ fn lateral_values_demands(
                     subquery: source,
                     spans: Spans::new(),
                 };
-                let Some(expression) =
-                    dependent(&Expr::ScalarSubquery(scalar.clone()), &scalar, &left)?
+                let Some(expression) = dependent(
+                    &Expr::ScalarSubquery(scalar.clone()),
+                    &scalar,
+                    &left,
+                    &[],
+                )?
                 else {
                     return Ok(original());
                 };

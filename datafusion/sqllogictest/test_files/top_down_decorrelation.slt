@@ -68,8 +68,13 @@ SELECT (SELECT ARRAY_AGG(1 ORDER BY o.k)) FROM (VALUES (1), (NULL), (2)) o(k);
 ----
 [1, 1, 1]
 
-statement error An outer-owned aggregate with a correlated subquery operand
+query I
 SELECT (SELECT COUNT((SELECT 1 WHERE o.k IS NOT NULL))) FROM (VALUES (1), (NULL), (2)) o(k);
+----
+2
+
+statement error Column in SELECT must be in GROUP BY or an aggregate function
+SELECT o.k, (SELECT COUNT((SELECT o.k))) FROM (VALUES (1), (2)) o(k);
 
 query II rowsort
 SELECT o.k, (SELECT COUNT(i.x) FROM (VALUES (1)) i(x) WHERE o.k IS NOT NULL)

@@ -3040,6 +3040,9 @@ statement count 0
 drop table set_cmp_self;
 
 # correlated_recursive_scalar_subquery_with_level_3_exists_subquery_referencing_level1_relation
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain select c_custkey from customer
 where c_acctbal < (
@@ -3065,7 +3068,64 @@ logical_plan
 11)----------------SubqueryAlias: __correlated_sq_1
 12)------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+explain select c_custkey from customer
+where c_acctbal < (
+    select sum(o_totalprice) from orders
+    where o_custkey = c_custkey
+    and exists (
+        select * from lineitem where l_orderkey = o_orderkey
+        and l_extendedprice < c_acctbal
+    )
+) order by c_custkey;
+----
+logical_plan
+01)Sort: customer.c_custkey ASC NULLS LAST
+02)--Projection: customer.c_custkey
+03)----Filter: CAST(customer.c_acctbal AS Decimal128(25, 2)) < __datafusion_dependent_scalar((<subquery>), customer.c_custkey, customer.c_acctbal)
+04)------Subquery:
+05)--------Aggregate: groupBy=[[]], aggr=[[sum(orders.o_totalprice)]]
+06)----------Projection: orders.o_totalprice
+07)------------Filter: orders.o_custkey = (<subquery>) AND __datafusion_dependent_scalar((<subquery>), orders.o_orderkey, (<subquery>)) IS NOT NULL
+08)--------------Subquery:
+09)----------------ScalarCapture: slot=0
+10)--------------Subquery:
+11)----------------Projection: Boolean(true)
+12)------------------Projection:
+13)--------------------Limit: skip=0, fetch=1
+14)----------------------Filter: lineitem.l_orderkey = (<subquery>) AND lineitem.l_extendedprice < (<subquery>)
+15)------------------------Subquery:
+16)--------------------------ScalarCapture: slot=0
+17)------------------------Subquery:
+18)--------------------------ScalarCapture: slot=1
+19)------------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
+20)--------------Subquery:
+21)----------------ScalarCapture: slot=1
+22)--------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
+23)------TableScan: customer projection=[c_custkey, c_acctbal]
+
+query I
+select c_custkey from customer
+where c_acctbal < (
+    select sum(o_totalprice) from orders
+    where o_custkey = c_custkey
+    and exists (
+        select * from lineitem where l_orderkey = o_orderkey
+        and l_extendedprice < c_acctbal
+    )
+) order by c_custkey;
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # correlated_recursive_scalar_subquery_with_level_3_in_subquery_referencing_level1_relation
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain select c_custkey from customer
 where c_acctbal < (
@@ -3092,6 +3152,65 @@ logical_plan
 12)------------------Projection: lineitem.l_extendedprice AS price, lineitem.l_extendedprice, lineitem.l_orderkey
 13)--------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+explain select c_custkey from customer
+where c_acctbal < (
+    select sum(o_totalprice) from orders
+    where o_custkey = c_custkey
+    and o_totalprice in (
+        select l_extendedprice as price from lineitem where l_orderkey = o_orderkey
+        and l_extendedprice < c_acctbal
+    )
+) order by c_custkey;
+----
+logical_plan
+01)Sort: customer.c_custkey ASC NULLS LAST
+02)--Projection: customer.c_custkey
+03)----Filter: CAST(customer.c_acctbal AS Decimal128(25, 2)) < __datafusion_dependent_scalar((<subquery>), customer.c_custkey, customer.c_acctbal)
+04)------Subquery:
+05)--------Aggregate: groupBy=[[]], aggr=[[sum(orders.o_totalprice)]]
+06)----------Projection: orders.o_totalprice
+07)------------Filter: orders.o_custkey = (<subquery>) AND __datafusion_dependent_scalar((<subquery>), orders.o_orderkey, (<subquery>), orders.o_totalprice)
+08)--------------Subquery:
+09)----------------ScalarCapture: slot=0
+10)--------------Subquery:
+11)----------------MaterializedCte: name=__datafusion_mark_input
+12)------------------Projection: lineitem.l_extendedprice AS price
+13)--------------------Filter: lineitem.l_orderkey = (<subquery>) AND lineitem.l_extendedprice < (<subquery>)
+14)----------------------Subquery:
+15)------------------------ScalarCapture: slot=0
+16)----------------------Subquery:
+17)------------------------ScalarCapture: slot=1
+18)----------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
+19)------------------Projection: __correlated_sq_1.mark AS IN
+20)--------------------LeftMark Join: __datafusion_mark_probe = __correlated_sq_1.__datafusion_mark_value null_aware
+21)----------------------ScalarCapture: slot=2
+22)----------------------SubqueryAlias: __correlated_sq_1
+23)------------------------Projection: price AS __datafusion_mark_value
+24)--------------------------MaterializedCteScan: name=__datafusion_mark_input
+25)--------------Subquery:
+26)----------------ScalarCapture: slot=1
+27)--------------TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
+28)------TableScan: customer projection=[c_custkey, c_acctbal]
+
+query I
+select c_custkey from customer
+where c_acctbal < (
+    select sum(o_totalprice) from orders
+    where o_custkey = c_custkey
+    and o_totalprice in (
+        select l_extendedprice as price from lineitem where l_orderkey = o_orderkey
+        and l_extendedprice < c_acctbal
+    )
+) order by c_custkey;
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # Setup tables for recursive correlation tests
 statement ok
 CREATE TABLE employees (
@@ -3109,6 +3228,9 @@ CREATE TABLE project_assignments (
 );
 
 # Provided recursive scalar subquery explain case
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT e1.employee_name, e1.salary
 FROM employees e1
@@ -3140,6 +3262,50 @@ logical_plan
 14)------------------Aggregate: groupBy=[[e3.dept_id]], aggr=[[avg(e3.salary)]]
 15)--------------------SubqueryAlias: e3
 16)----------------------TableScan: employees projection=[dept_id, salary]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+EXPLAIN SELECT e1.employee_name, e1.salary
+FROM employees e1
+WHERE e1.salary > (
+    SELECT AVG(e2.salary)
+    FROM employees e2
+    WHERE e2.dept_id = e1.dept_id
+    AND e2.salary > (
+        SELECT AVG(e3.salary)
+        FROM employees e3
+        WHERE e3.dept_id = e1.dept_id
+    )
+);
+----
+logical_plan
+01)SubqueryAlias: e1
+02)--Projection: employees.employee_name, employees.salary
+03)----Filter: CAST(employees.salary AS Decimal256(42, 14)) > __datafusion_dependent_scalar((<subquery>), employees.dept_id)
+04)------Subquery:
+05)--------Aggregate: groupBy=[[]], aggr=[[avg(e2.salary)]]
+06)----------SubqueryAlias: e2
+07)------------Projection: employees.salary
+08)--------------Filter: employees.dept_id = (<subquery>) AND CAST(employees.salary AS Decimal256(42, 14)) > __datafusion_dependent_scalar((<subquery>), (<subquery>))
+09)----------------Subquery:
+10)------------------ScalarCapture: slot=0
+11)----------------Subquery:
+12)------------------Aggregate: groupBy=[[]], aggr=[[avg(e3.salary)]]
+13)--------------------SubqueryAlias: e3
+14)----------------------Projection: employees.salary
+15)------------------------Filter: employees.dept_id = (<subquery>)
+16)--------------------------Subquery:
+17)----------------------------ScalarCapture: slot=0
+18)--------------------------TableScan: employees projection=[dept_id, salary]
+19)----------------Subquery:
+20)------------------ScalarCapture: slot=0
+21)----------------TableScan: employees projection=[dept_id, salary]
+22)------TableScan: employees projection=[employee_name, dept_id, salary]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Check shadowing: `dept_id` should resolve to the nearest outer relation (`e2`)
 # in the innermost subquery rather than the outermost

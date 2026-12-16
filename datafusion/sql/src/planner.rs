@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -24,12 +25,13 @@ use datafusion_common::{
     plan_datafusion_err,
 };
 use datafusion_expr::expr::{
-    SqlAggregateBinding, SqlBindingAnnotations, SqlOuterReference, WildcardOptions,
+    Exists, InSubquery, SetComparison, SqlAggregateBinding, SqlBindingAnnotations,
+    SqlOuterReference, WildcardOptions,
 };
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
-use datafusion_expr::{Case, Expr, ExprSchemable, JoinType};
+use datafusion_expr::{Case, Expr, ExprSchemable, JoinType, Projection};
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
@@ -274,11 +276,15 @@ pub struct PlannerContext {
     outer_scopes: Vec<QueryScope>,
 }
 
-type AggregateScope = Arc<Mutex<Vec<Expr>>>;
+#[derive(Debug, Default)]
+struct OwnedAggregates {
+    expressions: Vec<Expr>,
+    references: Vec<SqlOuterReference>,
+}
 
 #[derive(Debug, Clone, Default)]
 struct QueryScope {
-    aggregates: Option<AggregateScope>,
+    aggregates: Option<Arc<Mutex<OwnedAggregates>>>,
     using_keys: Vec<UsingKey>,
     // Subqueries capture FROM columns. A clause can also see SELECT aliases,
     // but those do not introduce slots in an enclosing row.
@@ -387,6 +393,58 @@ fn merge_using_wildcard(
         }
     }
     Ok(exprs)
+}
+
+// The operand keeps its own subqueries. Only bindings crossing its root
+// lose the intervening scopes between the call and the aggregate's owner.
+fn rebase_aggregate_subquery(
+    plan: LogicalPlan,
+    levels_out: usize,
+) -> Result<LogicalPlan> {
+    let depth = Cell::new(1);
+    plan.transform_down_up_with_subqueries(
+        |node| {
+            if matches!(node, LogicalPlan::Subquery(_)) {
+                depth.set(depth.get() + 1);
+            }
+            Ok(Transformed::no(node))
+        },
+        |node| {
+            if matches!(node, LogicalPlan::Subquery(_)) {
+                depth.set(depth.get() - 1);
+            }
+            let LogicalPlan::Projection(projection) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(bindings) = projection.sql_bindings() else {
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            };
+            let mut bindings = bindings.as_ref().clone();
+            for level in bindings
+                .references
+                .iter_mut()
+                .map(|r| &mut r.levels_out)
+                .chain(bindings.aggregates.iter_mut().map(|a| &mut a.levels_out))
+            {
+                if *level > depth.get() {
+                    if *level < depth.get() + levels_out {
+                        return not_impl_err!(
+                            "Aggregate operand depends on an intervening query"
+                        );
+                    }
+                    *level -= levels_out;
+                }
+            }
+            let mut projection = Projection::try_new_with_schema(
+                projection.expr,
+                projection.input,
+                projection.schema,
+            )?;
+            projection.set_sql_bindings(bindings);
+            Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+        },
+    )
+    .data()
 }
 
 impl Default for PlannerContext {
@@ -535,38 +593,79 @@ impl PlannerContext {
             );
         };
         let owner_schema = &self.outer_queries_schemas_stack[index];
+        let mut aggregates = owner.lock().expect("SQL aggregate scope");
         let local = expression
             .clone()
-            .transform_up(|expr| match &expr {
-                Expr::OuterReferenceColumn(field, column) => {
-                    let reference = self.sql_bindings.references.iter().find(|reference| Arc::ptr_eq(&reference.reference, field));
-                    if reference.is_some_and(|reference| reference.levels_out == levels_out) {
-                        Ok(Transformed::yes(Expr::Column(column.clone())))
-                    } else {
-                        not_impl_err!("An outer-owned aggregate with operands from multiple outer query levels is not supported")
+            .transform_up(|mut expr| {
+                match &mut expr {
+                    Expr::OuterReferenceColumn(field, _) => {
+                        let Some(reference) = self
+                            .sql_bindings
+                            .references
+                            .iter()
+                            .find(|r| Arc::ptr_eq(&r.reference, field))
+                        else {
+                            return not_impl_err!("Aggregate operand has no SQL binding");
+                        };
+                        if reference.levels_out == levels_out {
+                            return Ok(Transformed::yes(Expr::Column(Column::from(
+                                owner_schema.qualified_field(reference.slot),
+                            ))));
+                        }
+                        let mut reference = reference.clone();
+                        reference.levels_out -= levels_out;
+                        *field = Arc::new(field.as_ref().clone());
+                        reference.reference = Arc::clone(field);
+                        aggregates.references.push(reference);
                     }
+                    Expr::ScalarSubquery(query)
+                    | Expr::Exists(Exists {
+                        subquery: query, ..
+                    })
+                    | Expr::InSubquery(InSubquery {
+                        subquery: query, ..
+                    })
+                    | Expr::SetComparison(SetComparison {
+                        subquery: query, ..
+                    }) => {
+                        query.subquery = Arc::new(rebase_aggregate_subquery(
+                            query.subquery.as_ref().clone(),
+                            levels_out,
+                        )?);
+                    }
+                    _ => return Ok(Transformed::no(expr)),
                 }
-                _ => Ok(Transformed::no(expr)),
+                Ok(Transformed::yes(expr))
             })
             .data()?;
         let relation = TableReference::bare("__datafusion_outer_aggregate");
-        let mut aggregates = owner.lock().expect("SQL aggregate scope");
-        let start = aggregates.len();
-        let max_conflicts = owner_schema.fields().len() + start;
+        // Two owners can supply aggregates of the same type to a single
+        // scalar. No input between the owner and that scalar may hide one.
+        let inputs = self
+            .outer_queries_schemas()
+            .iter()
+            .chain(self.scope.input.iter());
+        let start = aggregates.expressions.len();
+        let max_conflicts =
+            start + inputs.clone().map(|s| s.fields().len()).sum::<usize>();
         let name = (start..=start + max_conflicts)
-            .map(|n| format!("aggregate_{n}"))
+            .map(|n| format!("aggregate_{index}_{n}"))
             .find(|name| {
-                owner_schema.field_with_name(Some(&relation), name).is_err()
-                    && aggregates
-                        .iter()
-                        .all(|expr| expr.qualified_name().1 != *name)
+                inputs.clone().all(|schema| {
+                    schema
+                        .index_of_column_by_name(Some(&relation), name)
+                        .is_none()
+                }) && aggregates
+                    .expressions
+                    .iter()
+                    .all(|expr| expr.qualified_name().1 != *name)
             })
             .expect("fresh SQL aggregate name");
         let named = local
             .unalias()
             .alias_qualified(Some(relation.clone()), &name);
         let (_, field) = named.to_field(owner_schema)?;
-        aggregates.push(named);
+        aggregates.expressions.push(named);
         Arc::make_mut(&mut self.sql_bindings)
             .aggregates
             .push(SqlAggregateBinding {
@@ -597,7 +696,12 @@ impl PlannerContext {
     pub(crate) fn take_owned_aggregates(&mut self) -> Vec<Expr> {
         match self.scope.aggregates.take() {
             Some(aggregates) => {
-                std::mem::take(&mut *aggregates.lock().expect("SQL aggregate scope"))
+                let owned =
+                    std::mem::take(&mut *aggregates.lock().expect("SQL aggregate scope"));
+                Arc::make_mut(&mut self.sql_bindings)
+                    .references
+                    .extend(owned.references);
+                owned.expressions
             }
             None => vec![],
         }

@@ -26,6 +26,146 @@ async fn run(ctx: &SessionContext, sql: &str) -> DFResult<Vec<RecordBatch>> {
 }
 
 #[tokio::test]
+async fn aggregate_owner_keeps_intervening_rows() -> DFResult<()> {
+    let ctx = enabled();
+    let query = |predicate| {
+        format!(
+            "SELECT (SELECT COUNT((SELECT o.x)) FROM (VALUES (1), (2)) m(x)
+                     WHERE {predicate}) AS n FROM (VALUES (7), (7), (NULL)) o(x)"
+        )
+    };
+    for (predicate, expected) in [("false", "|   |"), ("m.x = 2", "| 2 |")] {
+        datafusion::assert_batches_eq!(
+            ["+---+", "| n |", "+---+", expected, "+---+"],
+            &run(&ctx, &query(predicate)).await?
+        );
+    }
+    let error = run(&ctx, &query("true")).await.unwrap_err();
+    assert_eq!(
+        NativeOutcome::error(&error, "collection"),
+        NativeOutcome::SqlError(SqlError::ScalarCardinality)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_owner_is_the_nearest_referenced_query() -> DFResult<()> {
+    let ctx = enabled();
+    for argument in ["m.x + o.x", "(SELECT m.x + o.x)", "m.x + (SELECT o.x)"] {
+        let query = format!(
+            "SELECT o.x, (SELECT (SELECT SUM({argument}))
+                          FROM (VALUES (1), (2), (2), (NULL)) m(x)) AS n
+             FROM (VALUES (1), (4), (NULL)) o(x)"
+        );
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+----+",
+                "| x | n  |",
+                "+---+----+",
+                "|   |    |",
+                "| 1 | 8  |",
+                "| 4 | 17 |",
+                "+---+----+",
+            ],
+            &run(&ctx, &query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_owner_separates_equal_typed_results() -> DFResult<()> {
+    let ctx = enabled();
+    for expr in [
+        "(SELECT 10 * COUNT(o.x) + COUNT(m.x))",
+        "10 * (SELECT COUNT(o.x)) + (SELECT COUNT(m.x))",
+        "(SELECT 10 * COUNT(*) FILTER (WHERE EXISTS (SELECT 1 WHERE o.x IS NOT NULL))
+                   + COUNT(*) FILTER (WHERE EXISTS (SELECT 1 WHERE m.x IS NOT NULL)))",
+    ] {
+        let query = format!(
+            "SELECT o.g, (SELECT {expr} FROM (VALUES (7), (7), (7)) m(x)) AS n
+             FROM (VALUES (1, 1), (1, 1), (2, 2), (3, NULL)) o(g, x) GROUP BY o.g"
+        );
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+----+",
+                "| g | n  |",
+                "+---+----+",
+                "| 1 | 23 |",
+                "| 2 | 13 |",
+                "| 3 | 3  |",
+                "+---+----+",
+            ],
+            &run(&ctx, &query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_owner_avoids_an_intervening_alias() -> DFResult<()> {
+    let rows = run(
+        &enabled(),
+        "SELECT o.g, (SELECT (SELECT COUNT(o.x)) + __datafusion_outer_aggregate.aggregate_0
+                      FROM (VALUES (71, 72, 73))
+                        __datafusion_outer_aggregate(aggregate_0, aggregate_0_0, aggregate_0_1)) AS n
+         FROM (VALUES (1, 1), (2, NULL)) o(g, x) GROUP BY o.g",
+    )
+    .await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+----+",
+            "| g | n  |",
+            "+---+----+",
+            "| 1 | 72 |",
+            "| 2 | 71 |",
+            "+---+----+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_owner_preserves_shadowed_references() -> DFResult<()> {
+    let rows = run(
+        &enabled(),
+        "SELECT (SELECT COUNT((SELECT o.x FROM (VALUES (77)) j(x)
+             WHERE EXISTS (SELECT 1 FROM (VALUES (77)) o(x) WHERE o.x = j.x))))
+             AS n FROM (VALUES (1), (NULL), (2)) o(x)",
+    )
+    .await?;
+    datafusion::assert_batches_eq!(["+---+", "| n |", "+---+", "| 2 |", "+---+"], &rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_owner_forwards_a_grandparent_capture() -> DFResult<()> {
+    let ctx = enabled();
+    for predicate in ["d.x = o.x", "d.x = o.x AND d.x = r.x"] {
+        let query = format!(
+            "SELECT o.x, (SELECT SUM(CASE WHEN r.x IN (
+                SELECT d.x FROM (VALUES (1), (2), (NULL)) d(x) WHERE {predicate}
+             ) THEN 1 ELSE 0 END) FROM (VALUES (1), (1), (2)) r(x)) AS n
+             FROM (VALUES (1), (2), (NULL)) o(x)"
+        );
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+",
+                "| x | n |",
+                "+---+---+",
+                "|   | 0 |",
+                "| 1 | 2 |",
+                "| 2 | 1 |",
+                "+---+---+",
+            ],
+            &run(&ctx, &query).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn group_input_filters_before_computing_keys() -> DFResult<()> {
     let ctx = enabled();
     let source = "generate_series(1, 3) t(k)";

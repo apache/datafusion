@@ -387,11 +387,23 @@ statement ok
 INSERT INTO employees VALUES (1,'a',1,10),(2,'b',1,20),(3,'c',1,30),(4,'d',2,40);
 
 # correlated_scalar_subquery_depth_2
-# Expected result:
-# c
-# d
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Schema error: No field named e1\.dept_id
 SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query T
+SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
+----
+c
+d
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE employees;

@@ -81,7 +81,7 @@ pub(in crate::top_down_decorrelation) fn prepare_group_input(
     }
     // A deterministic expression of another group key can still fail. Keep it
     // in an input field so simplification preserves the requested calculation.
-    let mut demands = demand::InputDemands::new(Arc::clone(&aggregate.input));
+    let mut demands = demand::InputDemands::new(Arc::clone(&aggregate.input), &[]);
     let mut fields = HashMap::<Expr, Expr>::new();
     let mut project = |expr: Expr| -> Result<Transformed<Expr>> {
         if total(&expr, aggregate.input.schema(), true)?
@@ -199,7 +199,7 @@ fn move_group_filter(filter: &Filter) -> Result<Option<Arc<LogicalPlan>>> {
         .into_iter()
         .map(|i| (i, column_at(source.schema(), i)))
         .collect();
-    let mut demands = demand::InputDemands::new(Arc::clone(source));
+    let mut demands = demand::InputDemands::new(Arc::clone(source), &[]);
     for (projection, required) in keys.into_iter().rev() {
         let mut projected = BTreeMap::new();
         for slot in required {
