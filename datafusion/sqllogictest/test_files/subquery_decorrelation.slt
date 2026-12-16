@@ -675,11 +675,11 @@ statement ok
 CREATE TABLE s (b INT) AS VALUES (1);
 
 # any_in_join_on_over_aliased_table
-# Fails today. Expected (DuckDB):
-# 1 1
-# 1 2
-query error Schema error: No field named x\.a
+query II
 SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
+----
+1 1
+1 2
 
 statement ok
 DROP TABLE t;
