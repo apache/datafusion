@@ -22,12 +22,24 @@ pub(super) fn lower_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
 #[derive(Default)]
 struct LowerDependents {
     captures: Vec<Vec<Expr>>,
+    outputs: Vec<frontier::ForwardedColumns>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScalarPlacement {
+    whole_item: bool,
+    may_be_skipped: bool,
 }
 
 impl TreeNodeRewriter for LowerDependents {
     type Node = LogicalPlan;
 
     fn f_down(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let columns = self
+            .outputs
+            .last()
+            .unwrap_or(&frontier::ForwardedColumns::All);
+        self.outputs.push(columns.for_input(&node));
         if let LogicalPlan::Subquery(query) = &node {
             self.captures.push(query.outer_ref_columns.clone());
         }
@@ -35,6 +47,7 @@ impl TreeNodeRewriter for LowerDependents {
     }
 
     fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        self.outputs.pop();
         if matches!(node, LogicalPlan::Subquery(_)) {
             self.captures.pop();
             return Ok(Transformed::no(node));
@@ -59,11 +72,21 @@ impl TreeNodeRewriter for LowerDependents {
         };
         let input = Arc::clone(input);
         let projection_item = matches!(node, LogicalPlan::Projection(_));
+        let columns = self
+            .outputs
+            .last()
+            .unwrap_or(&frontier::ForwardedColumns::All);
+        let mut slot = 0;
         let context = ExprContext::root(&node);
         let names = NamePreserver::new(&node);
         node.map_expressions(|expr| {
+            let placement = ScalarPlacement {
+                whole_item: projection_item,
+                may_be_skipped: projection_item && !columns.contains(slot),
+            };
+            slot += 1;
             let name = names.save(&expr);
-            Ok(lower(expr, &input, context, projection_item, enclosing)?
+            Ok(lower(expr, &input, context, placement, enclosing)?
                 .update_data(|expr| name.restore(expr)))
         })
     }
@@ -111,18 +134,21 @@ fn lower(
     expr: Expr,
     input: &LogicalPlan,
     context: ExprContext,
-    projection_item: bool,
+    placement: ScalarPlacement,
     enclosing: &[Expr],
 ) -> Result<Transformed<Expr>> {
     // A mark can take a scalar probe. Bind it where its input and guard
     // are still available, before the mark becomes a join condition.
     let child_contexts = context.child_contexts(&expr);
-    let aliased_item = projection_item && matches!(expr, Expr::Alias(_));
+    let child_placement = ScalarPlacement {
+        whole_item: placement.whole_item && matches!(expr, Expr::Alias(_)),
+        ..placement
+    };
     let mut ordinal = 0;
     let lowered = expr.map_children(|child| {
         let child_context = child_contexts(ordinal);
         ordinal += 1;
-        lower(child, input, child_context, aliased_item, enclosing)
+        lower(child, input, child_context, child_placement, enclosing)
     })?;
     let expr = &lowered.data;
     if let Expr::Exists(exists) = expr
@@ -159,8 +185,10 @@ fn lower(
         if !context.guarded()
             && !above_aggregate
             && !forwards_capture(subquery, input, enclosing)
+            && (!placement.may_be_skipped
+                || !frontier::reads_provider(&subquery.subquery)?)
             && let Some(scalar) =
-                frontier::equality::scalar_for_join(subquery, projection_item)?
+                frontier::equality::scalar_for_join(subquery, placement.whole_item)?
         {
             return Ok(scalar);
         }
@@ -569,7 +597,7 @@ impl<'a> InputDemands<'a> {
             expression,
             &self.input,
             ExprContext::Direct,
-            false,
+            ScalarPlacement::default(),
             self.enclosing,
         )?
         .data;

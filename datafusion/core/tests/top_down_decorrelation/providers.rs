@@ -1159,16 +1159,160 @@ async fn ordinary_equality_keeps_the_grouped_join() -> DFResult<()> {
         "SELECT (SELECT count(*) FROM (
              SELECT abs(k) AS k FROM generate_series(-63, 63) t(k)
          ) i WHERE i.k = o.x) AS n FROM generate_series(0, 63) o(x)",
+        "SELECT (SELECT count(*) FROM generate_series(-63, 63) i(k)
+             WHERE i.k = o.x) AS n FROM generate_series(0, 63) o(x)",
         "SELECT x FROM generate_series(0, 63) o(x) WHERE x > 1 AND x > (
              SELECT 0.2 * sum(k) FROM generate_series(0, 63) i(k) WHERE k = o.x
          )",
     ] {
         let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let mut joins = 0;
+        plan.apply(|node| {
+            if let LogicalPlan::Join(join) = node
+                && !join.on.is_empty()
+            {
+                joins += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(joins, 1, "{}", plan.display_indent());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_join_on_nullable_provider_keys() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let ctx = enabled()?;
+    for (predicate, expected) in [
+        ("i.k = o.k", [0, 0, 2, 2, 0, 0]),
+        ("i.k IS NOT DISTINCT FROM o.k", [2, 2, 2, 2, 0, 2]),
+        ("o.k IS NOT DISTINCT FROM i.k", [2, 2, 2, 2, 0, 2]),
+        (
+            "o.k IS NOT DISTINCT FROM i.k AND i.b = o.b",
+            [1, 1, 0, 1, 0, 0],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM (
+                 SELECT NULLIF(v % 3, 0) AS k, CAST(NULLIF(v % 2, 0) AS INT) AS b
+                 FROM generate_series(1, 6) r(v)
+             ) i WHERE {predicate}) AS n
+             FROM (VALUES (1, NULL, 1), (2, NULL, 1), (3, 1, NULL),
+                          (4, 2, 1), (5, 4, 1), (6, NULL, NULL)) o(id, k, b)
+             ORDER BY o.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(
+            first_column(&frame.collect().await?)?,
+            expected,
+            "{predicate}"
+        );
         assert!(
-            plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?,
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?
+                && !plan
+                    .exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
             "{}",
             plan.display_indent()
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_count_preserves_non_nullable_output() -> DFResult<()> {
+    let ctx = enabled()?;
+    for source in ["generate_series(1, 2)", "(VALUES (1), (2))"] {
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM {source} i(k) WHERE i.k = o.k) AS c
+             FROM (VALUES (1), (1), (3)) o(k) ORDER BY c"
+        );
+        let rows = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(first_column(&rows)?, [0, 1, 1]);
+        assert!(!rows[0].schema().field(0).is_nullable(), "{source}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_scan_names() -> DFResult<()> {
+    let ctx = enabled()?;
+    for (value, op, expected) in [
+        ("count(*)", "IS NOT DISTINCT FROM", [2, 0, 2]),
+        ("count(*) + 1", "=", [1, 1, 3]),
+    ] {
+        let sql = format!(
+            "SELECT (SELECT {value} AS __always_true FROM (
+                 SELECT NULLIF(v % 3, 0) AS __always_true FROM generate_series(1, 6) r(v)
+             ) i WHERE i.__always_true {op} __scalar_sq_1.k) AS n
+             FROM (VALUES (1, NULL), (2, 3), (3, 1)) __scalar_sq_1(id, k)
+             ORDER BY id"
+        );
+        assert_eq!(
+            first_column(&ctx.sql(&sql).await?.collect().await?)?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallible_scan_predicates_stay_on_demand() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let ctx = enabled()?;
+    for predicate in ["10 / (i.v - 2) > 0", "i.d > 0"] {
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM (
+                 SELECT v, NULLIF(v % 3, 0) AS k, 10 / (v - 2) AS d
+                 FROM generate_series(3, 6) r(v)
+             ) i WHERE i.k IS NOT DISTINCT FROM o.k AND {predicate}) AS n
+             FROM (VALUES (1), (NULL)) o(k) ORDER BY n"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(first_column(&frame.collect().await?)?, [1, 2]);
+        assert!(
+            !plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?,
+            "{}",
+            plan.display_indent()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discarded_scalar_does_not_open_the_provider() -> DFResult<()> {
+    use datafusion::execution::SessionStateBuilder;
+
+    // The analyzer cannot rely on a later rule proving the join redundant.
+    let state = enabled()?.state();
+    let mut rules = state.optimizer().rules.clone();
+    rules.retain(|rule| rule.name() != "eliminate_join");
+    let ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(state)
+            .with_optimizer_rules(rules)
+            .build(),
+    );
+    let calls = register_observations(&ctx)?;
+    let computed = "(SELECT NULLIF(v % 3, 0) AS v FROM obs)";
+    for (source, operator, prefix) in [
+        (computed, "IS NOT DISTINCT FROM", ""),
+        ("obs", "IS NOT DISTINCT FROM", ""),
+        ("obs", "<", ""),
+        ("obs", "=", "2 + "),
+        (computed, "=", "2 + "),
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM (
+                 SELECT {prefix}(SELECT count(*) FROM {source} i WHERE i.v {operator} o.k) AS n
+                 FROM (VALUES (NULL), (1), (1)) o(k)
+             ) t"
+        );
+        assert_eq!(first_column(&ctx.sql(&sql).await?.collect().await?)?, [3]);
+        assert!(calls.lock().unwrap().is_empty(), "{sql}");
     }
     Ok(())
 }
@@ -1290,7 +1434,7 @@ async fn dependent_count_filters_before_grouping() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn binding_domain_reads_the_provider_only_when_needed() -> DFResult<()> {
+async fn grouped_scalar_reads_the_provider_only_when_needed() -> DFResult<()> {
     use datafusion::logical_expr::LogicalPlan;
 
     let mut config = SessionConfig::new()
@@ -1308,31 +1452,41 @@ async fn binding_domain_reads_the_provider_only_when_needed() -> DFResult<()> {
     )])?;
     ctx.register_batch("requests", ids.clone())?;
     ctx.register_batch("idle", RecordBatch::new_empty(ids.schema()))?;
-    for table in ["idle", "requests"] {
-        let frame = ctx
-            .sql(&format!(
-                "SELECT (SELECT count(*) FROM obs i WHERE i.v < o.k) AS n
+    for (source, predicate, expected) in [
+        ("obs", "i.v < o.k", [0, 1, 1, 2]),
+        ("obs", "i.v IS NOT DISTINCT FROM o.k", [0, 0, 0, 0]),
+        (
+            "(SELECT NULLIF(v % 3, 0) AS v FROM obs)",
+            "i.v IS NOT DISTINCT FROM o.k",
+            [0, 0, 0, 1],
+        ),
+    ] {
+        for table in ["idle", "requests"] {
+            let frame = ctx
+                .sql(&format!(
+                    "SELECT (SELECT count(*) FROM {source} i WHERE {predicate}) AS n
              FROM {table} o ORDER BY n"
-            ))
-            .await?;
-        let plan = frame.clone().into_optimized_plan()?;
-        assert!(
-            plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
-            "{}",
-            plan.display_indent()
-        );
-        let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
-        for query in [frame, ctx.sql(&sql).await?] {
-            let batches = query.collect().await?;
-            let actual = first_column(&batches)?;
-            if table == "idle" {
-                assert!(actual.is_empty());
-                assert_eq!(*calls.lock().unwrap(), ["scan"]);
-            } else {
-                assert_eq!(actual, [0, 1, 1, 2]);
-                assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+                ))
+                .await?;
+            let plan = frame.clone().into_optimized_plan()?;
+            assert!(
+                plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+                "{}",
+                plan.display_indent()
+            );
+            let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+            for query in [frame, ctx.sql(&sql).await?] {
+                let batches = query.collect().await?;
+                let actual = first_column(&batches)?;
+                if table == "idle" {
+                    assert!(actual.is_empty());
+                    assert_eq!(*calls.lock().unwrap(), ["scan"]);
+                } else {
+                    assert_eq!(actual, expected);
+                    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+                }
+                calls.lock().unwrap().clear();
             }
-            calls.lock().unwrap().clear();
         }
     }
     Ok(())

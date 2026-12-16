@@ -234,6 +234,10 @@ impl Frontier<'_> {
         estimated_outer_rows: Option<usize>,
     ) -> Result<(RewrittenSubtree, Expr)> {
         let slots = self.binding_slots(&left, id)?;
+        let dependency = &self.index.dependencies[id];
+        if let Some(scan) = equality::grouped_scan(dependency)? {
+            return self.join_grouped_scan(left, &slots, scan);
+        }
         if !slots.is_empty()
             && left.output.representatives.is_empty()
             && let Some(estimated_outer_rows) = estimated_outer_rows
@@ -244,6 +248,11 @@ impl Frontier<'_> {
             let keys = binding_keys(&left.plan, &grouped, &slots)?;
             let width = left.plan.schema().fields().len();
             let payload = width + grouped.output.visible[0];
+            let nullable = grouped
+                .plan
+                .schema()
+                .field(grouped.output.visible[0])
+                .is_nullable();
             let joined = consumer_join(
                 left.plan,
                 grouped.plan,
@@ -252,15 +261,12 @@ impl Frontier<'_> {
                 None,
                 NullEquality::NullEqualsNothing,
             )?;
-            let value = Expr::Case(Case::new(
-                None,
-                vec![(
-                    // Regular equality can match only a non-NULL group key.
-                    Box::new(Expr::IsNull(Box::new(column_at(joined.schema(), width)))),
-                    Box::new(lit(empty)),
-                )],
-                Some(Box::new(column_at(joined.schema(), payload))),
-            ));
+            // Regular equality can match only a non-NULL group key.
+            let value = equality::grouped_value(
+                column_at(joined.schema(), payload),
+                empty,
+                nullable.then(|| column_at(joined.schema(), width)),
+            )?;
             return Ok((
                 RewrittenSubtree {
                     plan: Arc::new(joined),
@@ -270,7 +276,6 @@ impl Frontier<'_> {
             ));
         }
         let inputs = self.dependent_inputs(left.plan, id, slots)?;
-        let dependency = &self.index.dependencies[id];
         let (plan, value) = match &dependency.consumer {
             Consumer::Exists { negated } => {
                 let null_equality = inputs.null_equality();
@@ -531,7 +536,7 @@ fn alias_right(
     Ok(right)
 }
 
-fn consumer_join(
+pub(super) fn consumer_join(
     left: Arc<LogicalPlan>,
     right: Arc<LogicalPlan>,
     kind: JoinType,

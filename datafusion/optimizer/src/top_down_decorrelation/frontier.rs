@@ -11,7 +11,7 @@ use datafusion_common::{
     ExprSchema, JoinSide, JoinType, NullEquality, ScalarValue, internal_datafusion_err,
 };
 use datafusion_expr::expr::BinaryExpr;
-use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::utils::{conjunction, passthrough_field_index, split_conjunction};
 use datafusion_expr::{
     AsOfJoin, Distinct, ExprSchemable, Filter, Join, JoinConstraint,
     MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, lit,
@@ -103,7 +103,7 @@ pub(super) fn rewrite(
             && matches!(dep.consumer, Consumer::Single { at_most_one: true })
             && let Some(item) = &dep.usage.outer_projection
             && !item.whole_item
-            && let Some(output) = output_projection(&plan, index, dep.owner.operator)
+            && let Some(output) = output_projection(&plan, index, dep)
             && equality::estimated_input_rows(&output.input).is_some_and(|rows| rows > 1)
             && required_output_operand(output, &dep.usage, config)?
         {
@@ -142,13 +142,17 @@ pub(super) fn rewrite(
                     || shared
             }
             Consumer::Single { at_most_one } => {
+                let projection = dep.usage.outer_projection.as_ref();
                 // Ordered scalars can require per-binding slices. A guarded
                 // slice still needs the speculative evaluation proof below.
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
                         || has_domain
                             && (!dep.usage.context.guarded()
-                                || ordered && dep.usage.outer_projection.is_some()))
+                                || ordered && projection.is_some()))
+                    && (!projection.is_some_and(|item| item.whole_item)
+                        || output_projection(&plan, index, dep).is_some()
+                        || !reads_provider(&dep.right)?)
             }
             Consumer::Mark(_) => {
                 dep.owner.edge == EvaluationEdge::Pair
@@ -325,12 +329,12 @@ fn retained_consumers(
                 context.speculative()
             };
             if !admissible[id]
-                || !supports_projected_consumer(
+                || !(supports_projected_consumer(
                     &dep.consumer,
                     &dep.right,
                     &usage.input_schema,
                     context,
-                )?
+                )? || equality::grouped_scan(dep)?.is_some())
             {
                 retained.insert(id);
             }
@@ -341,24 +345,66 @@ fn retained_consumers(
     Ok((retained.len() < index.dependencies.len()).then_some(retained))
 }
 
-// A parent projection can discard the whole item. An alias or a sort without
-// a fetch limit preserves every output field and row.
+// A caller can discard an entire SELECT item. Only fields passed through to
+// the result justify opening a provider before evaluating the expression.
+#[derive(Clone)]
+pub(super) enum ForwardedColumns {
+    All,
+    Slots(BTreeSet<usize>),
+}
+
+impl ForwardedColumns {
+    pub(super) fn contains(&self, slot: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Slots(slots) => slots.contains(&slot),
+        }
+    }
+
+    pub(super) fn for_input(&self, plan: &LogicalPlan) -> Self {
+        match plan {
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => self.clone(),
+            LogicalPlan::SubqueryAlias(_) => self.clone(),
+            LogicalPlan::Projection(projection) => Self::Slots(
+                projection
+                    .expr
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, _)| self.contains(*slot))
+                    .filter_map(|(_, expr)| {
+                        passthrough_field_index(expr, projection.input.schema())
+                    })
+                    .collect(),
+            ),
+            _ => Self::Slots(BTreeSet::new()),
+        }
+    }
+}
+
 fn output_projection<'a>(
     mut plan: &'a LogicalPlan,
     index: &BindingIndex,
-    operator: OperatorId,
+    dep: &Dependency,
 ) -> Option<&'a Projection> {
-    let mut edge = index.operators[operator.0].input;
+    let mut edge = index.operators[dep.owner.operator.0].input;
+    let mut columns = ForwardedColumns::All;
     while let InputEdge::Child(parent, 0) = edge {
-        plan = match plan {
-            LogicalPlan::Sort(sort) if sort.fetch.is_none() => &sort.input,
-            LogicalPlan::SubqueryAlias(alias) => &alias.input,
-            _ => return None,
-        };
+        // The operand proof also needs to see every sibling in the result projection.
+        if matches!(plan, LogicalPlan::Projection(_))
+            && !dep.usage.outer_projection.as_ref()?.whole_item
+        {
+            return None;
+        }
+        columns = columns.for_input(plan);
+        plan = plan.inputs().into_iter().next()?;
         edge = index.operators[parent.0].input;
     }
     match (edge, plan) {
-        (InputEdge::Root, LogicalPlan::Projection(output)) => Some(output),
+        (InputEdge::Root, LogicalPlan::Projection(output))
+            if columns.contains(dep.usage.root) =>
+        {
+            Some(output)
+        }
         _ => None,
     }
 }
@@ -1240,37 +1286,46 @@ struct Domain {
     scan: RewrittenSubtree,
 }
 
+pub(super) fn reads_provider(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        Ok(matches!(node, LogicalPlan::TableScan(scan)
+            if !scan.source.is_bounded_memory_scan()
+                && scan.source.cte_work_table_name().is_none()))
+    })
+}
+
 impl Domain {
     fn join_input(&self, input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
-        // A cross join can start either child first. The unfiltered semi
-        // join asks for one binding before opening a fallible scan. Both
-        // uses of the domain read the same materialized rows.
-        let needs_request = input.exists(|node| {
-            Ok(matches!(node, LogicalPlan::TableScan(scan)
-                if !scan.source.is_bounded_memory_scan()
-                    && scan.source.cte_work_table_name().is_none()))
-        })?;
-        let input = if needs_request {
-            let request = LogicalPlan::Limit(datafusion_expr::Limit {
-                skip: None,
-                fetch: Some(Box::new(lit(1i64))),
-                input: Arc::clone(&self.scan.plan),
-            });
-            Arc::new(LogicalPlan::Join(Join::try_new(
-                Arc::new(request),
-                input,
-                vec![],
-                None,
-                JoinType::RightSemi,
-                JoinConstraint::On,
-                NullEquality::NullEqualsNothing,
-                false,
-            )?))
+        let input = if reads_provider(&input)? {
+            require_request(&self.scan.plan, input)?
         } else {
             input
         };
         cross_join(input, Arc::clone(&self.scan.plan))
     }
+}
+
+// An empty outer input must leave a fallible scan unopened. Both the semi
+// join and the result read the same materialized requests.
+fn require_request(
+    requests: &Arc<LogicalPlan>,
+    input: Arc<LogicalPlan>,
+) -> Result<Arc<LogicalPlan>> {
+    let request = LogicalPlan::Limit(datafusion_expr::Limit {
+        skip: None,
+        fetch: Some(Box::new(lit(1i64))),
+        input: Arc::clone(requests),
+    });
+    Ok(Arc::new(LogicalPlan::Join(Join::try_new(
+        Arc::new(request),
+        input,
+        vec![],
+        None,
+        JoinType::RightSemi,
+        JoinConstraint::On,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?)))
 }
 
 struct Frontier<'a> {

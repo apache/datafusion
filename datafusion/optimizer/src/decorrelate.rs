@@ -17,8 +17,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, assert_or_internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, HashMap, NullEquality, Result, ScalarValue,
+    assert_or_internal_err, plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
@@ -50,9 +50,7 @@ pub struct PullUpCorrelatedExpr {
     /// Indicates if we encounter any correlated expression that can not be pulled up
     /// above a aggregation without changing the meaning of the query.
     can_pull_over_aggregation: bool,
-    /// Whether every correlated conjunct seen so far passes
-    /// [`is_partitionable_equality`], so a Window above them can partition by their
-    /// columns.
+    /// The window rewrite requires ordinary equality on each partition key.
     can_extend_partition_by: bool,
     /// Do we need to handle [the count bug] during the pull up process.
     ///
@@ -467,7 +465,8 @@ impl PullUpCorrelatedExpr {
                 for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
                     self.can_pull_over_aggregation &= can_pullup_over_aggregation(expr);
                     self.can_extend_partition_by &=
-                        is_partitionable_equality(expr, plan_filter.input.schema());
+                        partitionable_equality(expr, plan_filter.input.schema())
+                            == Some(NullEquality::NullEqualsNothing);
                 }
                 for expr in &subquery_filter_exprs {
                     if expr.contains_outer() && !self.correlated_filters.contains(expr) {
@@ -1192,43 +1191,42 @@ fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
 }
 
 fn can_pullup_over_aggregation(expr: &Expr) -> bool {
-    split_column_equality(expr).is_some()
+    matches!(
+        split_column_equality(expr),
+        Some((NullEquality::NullEqualsNothing, ..))
+    )
 }
 
-/// Whether partitioning by the columns of `expr` keeps the rows `expr` matches
-/// for one outer row in one partition. That holds for `col = <expr>` or
-/// `<expr> = col`, where:
-/// - `<expr>` reads no subquery column and is not volatile.
-/// - `col` has no float leaf, because `-0.0 = 0.0` holds but a partition
-///   keeps the two apart.
-/// - `col` is cast only by a cast that keeps distinct values distinct. A lossy
-///   cast lets several `col` values match one outer row, see #26014.
-pub(crate) fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
-    let Some((col_side, other)) = split_column_equality(expr) else {
-        return false;
-    };
+/// Returns the equality's NULL behavior if one outer row can match only one
+/// partition of the inner column. The other operand must be nonvolatile and
+/// read no inner columns.
+///
+/// A partition can separate `-0.0` and `0.0` even though they compare equal.
+/// A lossy cast lets several inner values match one outer row. See #26014.
+pub(crate) fn partitionable_equality(
+    expr: &Expr,
+    schema: &DFSchema,
+) -> Option<NullEquality> {
+    let (equality, col_side, other) = split_column_equality(expr)?;
     let (col, cast_to) = match col_side {
         Expr::Cast(Cast { expr, field }) => (&**expr, Some(field.data_type())),
         _ => (col_side, None),
     };
-    let Ok(col_type) = col.get_type(schema) else {
-        return false;
-    };
-    !other.is_volatile()
+    let col_type = col.get_type(schema).ok()?;
+    (!other.is_volatile()
         && !has_float_leaf(&col_type)
-        && cast_to.is_none_or(|to| is_injective_cast(&col_type, to))
+        && cast_to.is_none_or(|to| is_injective_cast(&col_type, to)))
+    .then_some(equality)
 }
 
-/// Splits `col = <expr>` or `<expr> = col` into the subquery column side, a
-/// column or a cast of one, and the other side, which reads no subquery column.
-fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::BinaryExpr(BinaryExpr {
-        left,
-        op: Operator::Eq,
-        right,
-    }) = expr
-    else {
+fn split_column_equality(expr: &Expr) -> Option<(NullEquality, &Expr, &Expr)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
         return None;
+    };
+    let equality = match op {
+        Operator::Eq => NullEquality::NullEqualsNothing,
+        Operator::IsNotDistinctFrom => NullEquality::NullEqualsNull,
+        _ => return None,
     };
     [(&**left, &**right), (&**right, &**left)]
         .into_iter()
@@ -1240,6 +1238,7 @@ fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
             };
             is_col && !other.any_column_refs()
         })
+        .map(|(col, other)| (equality, col, other))
 }
 
 fn collect_local_correlated_cols(

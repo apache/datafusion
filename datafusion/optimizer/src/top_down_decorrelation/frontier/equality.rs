@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
+use crate::decorrelate::{find_join_exprs, partitionable_equality};
 use crate::utils::is_repeatable;
 use datafusion_expr::utils::at_most_one;
 use datafusion_expr::{Aggregate, FieldOrigin};
@@ -13,13 +14,13 @@ enum EqualitySlot {
     Captured(Binding),
 }
 
-// ScalarSubqueryToJoin can match a unique row or group a scan once.
-// A buffered scan would still cost a pass per binding.
-pub(in crate::top_down_decorrelation) fn scalar_for_join(
-    query: &Subquery,
-    projection_item: bool,
-) -> Result<Option<Transformed<Expr>>> {
-    let mut plan = &query.subquery;
+struct ScalarInput<'a> {
+    plan: &'a Arc<LogicalPlan>,
+    occurrence: Option<&'a SubqueryAlias>,
+    projections: Vec<&'a Expr>,
+}
+
+fn scalar_input(mut plan: &Arc<LogicalPlan>) -> Result<Option<ScalarInput<'_>>> {
     let mut projections = vec![];
     let mut occurrence = None;
     loop {
@@ -34,26 +35,62 @@ pub(in crate::top_down_decorrelation) fn scalar_for_join(
                 let [expr] = projection.expr.as_slice() else {
                     return Ok(None);
                 };
-                if expr.contains_outer() || !is_repeatable(expr) {
-                    return Ok(None);
+                let expr = unalias(expr);
+                if !matches!(expr, Expr::Column(_)) {
+                    let uses = expr.column_refs_counts().values().sum::<usize>();
+                    if uses != 1 || expr.contains_outer() || !is_repeatable(expr) {
+                        return Ok(None);
+                    }
+                    projections.push(expr);
                 }
-                projections.push(unalias(expr));
                 plan = &projection.input;
             }
             _ => break,
         }
     }
-    let passthrough = projections.iter().all(|e| matches!(e, Expr::Column(_)));
+    Ok(Some(ScalarInput {
+        plan,
+        occurrence,
+        projections,
+    }))
+}
+
+// A fallible projection belongs above the join, after the aggregate has
+// supplied its default for a missing group.
+fn project_scalar(mut value: Expr, projections: Vec<&Expr>) -> Result<Expr> {
+    for projection in projections.into_iter().rev() {
+        value = projection
+            .clone()
+            .transform_up(|expr| {
+                if matches!(expr, Expr::Column(_)) {
+                    Ok(Transformed::yes(value.clone()))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })
+            .data()?;
+    }
+    Ok(value)
+}
+
+// ScalarSubqueryToJoin can match a unique row or group a scan once.
+// A buffered scan would still cost a pass per binding.
+pub(in crate::top_down_decorrelation) fn scalar_for_join(
+    query: &Subquery,
+    projection_item: bool,
+) -> Result<Option<Transformed<Expr>>> {
+    let Some(input) = scalar_input(&query.subquery)? else {
+        return Ok(None);
+    };
+    let plan = input.plan;
     // A predicate rewrite can move an operand into a join condition
     // before ScalarSubqueryToJoin has a chance to bind it.
     if projection_item
         && let LogicalPlan::Filter(filter) = plan.as_ref()
-        && passthrough
+        && input.projections.is_empty()
         && at_most_one(plan)
-        && crate::decorrelate::is_partitionable_equality(
-            &filter.predicate,
-            filter.input.schema(),
-        )
+        && partitionable_equality(&filter.predicate, filter.input.schema())
+            == Some(NullEquality::NullEqualsNothing)
         && total(&filter.predicate, filter.input.schema(), true)?
         && can_use_frontier(
             &filter.input,
@@ -71,81 +108,273 @@ pub(in crate::top_down_decorrelation) fn scalar_for_join(
     let LogicalPlan::Aggregate(aggregate) = plan.as_ref() else {
         return Ok(None);
     };
-    if !aggregate.group_expr.is_empty() || !can_group_scan(aggregate)? {
+    if scan_filter(aggregate, ScanGrouping::PullUp)?.is_none() {
         return Ok(None);
     }
-    if passthrough {
+    if input.projections.is_empty() {
         return Ok(Some(Transformed::no(Expr::ScalarSubquery(query.clone()))));
     }
-    // Only the requested groups should evaluate a fallible projection.
-    // A global aggregate gives us exactly one row, even for a missing key.
     if aggregate.aggr_expr.len() != 1 {
         return Ok(None);
     }
     let mut scalar = query.clone();
-    scalar.subquery = match occurrence {
+    scalar.subquery = match input.occurrence {
         Some(alias) => Arc::new(LogicalPlan::SubqueryAlias(
             alias.with_input(Arc::clone(plan))?,
         )),
         None => Arc::clone(plan),
     };
-    let mut result = Expr::ScalarSubquery(scalar);
-    for projection in projections.into_iter().rev() {
-        let mut uses = 0;
-        result = projection
-            .clone()
-            .transform_up(|expr| {
-                if matches!(expr, Expr::Column(_)) {
-                    uses += 1;
-                    Ok(Transformed::yes(result.clone()))
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })?
-            .data;
-        if uses != 1 {
-            return Ok(None);
-        }
-    }
+    let result = project_scalar(Expr::ScalarSubquery(scalar), input.projections)?;
     Ok(Some(Transformed::yes(result)))
 }
 
-fn can_group_scan(aggregate: &Aggregate) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanGrouping {
+    PullUp,
+    TopDown,
+}
+
+fn scan_filter(
+    aggregate: &Aggregate,
+    grouping: ScanGrouping,
+) -> Result<Option<(&Filter, Vec<&Expr>)>> {
     let LogicalPlan::Filter(filter) = aggregate.input.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
+    if !aggregate.group_expr.is_empty() {
+        return Ok(None);
+    }
+    let supported = match grouping {
+        ScanGrouping::PullUp => aggregate::supports_aggregate(aggregate, false, false)?,
+        ScanGrouping::TopDown => supports_eager_grouping(aggregate)?,
+    };
+    if !supported {
+        return Ok(None);
+    }
     let schema = filter.input.schema();
-    for expr in split_conjunction(&filter.predicate) {
-        if expr.contains_outer() {
-            if !crate::decorrelate::is_partitionable_equality(expr, schema)
-                || !total(expr, schema, true)?
-            {
+    // A column can hide a computation that fails on rows excluded by the
+    // correlation. Check the origin of fields evaluated before the join.
+    let stored = |expr: &Expr| -> Result<bool> {
+        for column in expr.column_refs() {
+            let slot = schema.index_of_column(column)?;
+            if !matches!(filter.input.field_origin(slot), FieldOrigin::Stored { .. }) {
                 return Ok(false);
             }
-        } else if !is_repeatable(expr) {
-            return Ok(false);
+        }
+        Ok(true)
+    };
+    let predicates = split_conjunction(&filter.predicate);
+    for expr in &predicates {
+        let safe = if expr.contains_outer() {
+            let Some(equality) = partitionable_equality(expr, schema) else {
+                return Ok(None);
+            };
+            (grouping == ScanGrouping::TopDown
+                || equality == NullEquality::NullEqualsNothing)
+                && total(expr, schema, true)?
+        } else {
+            match grouping {
+                ScanGrouping::PullUp => is_repeatable(expr),
+                ScanGrouping::TopDown => total(expr, schema, false)? && stored(expr)?,
+            }
+        };
+        if !safe {
+            return Ok(None);
         }
     }
-    if !aggregate::supports_aggregate(aggregate, false, false)? {
-        return Ok(false);
-    }
-    // A column in an aggregate argument or FILTER can hide a computation
-    // that fails on rows the correlated predicate excludes.
-    for column in aggregate.aggr_expr.iter().flat_map(Expr::column_refs) {
-        let slot = schema.index_of_column(column)?;
-        if !matches!(filter.input.field_origin(slot), FieldOrigin::Stored { .. }) {
-            return Ok(false);
+    for expr in &aggregate.aggr_expr {
+        if !stored(expr)? {
+            return Ok(None);
         }
     }
     let mut reads_provider = false;
     let independent = !filter.input.exists(|node| {
-        reads_provider |= matches!(node, LogicalPlan::TableScan(scan) if !scan.source.is_bounded_memory_scan());
-        Ok(node.expressions().iter().any(|e| e.contains_outer() || !is_repeatable(e)))
+        match node {
+            LogicalPlan::MaterializedCte(_) | LogicalPlan::RecursiveQuery(_)
+                if grouping == ScanGrouping::TopDown =>
+            {
+                return Ok(true);
+            }
+            LogicalPlan::TableScan(scan) => {
+                if grouping == ScanGrouping::TopDown && !ScanMode::Single.admits(scan) {
+                    return Ok(true);
+                }
+                reads_provider |= !scan.source.is_bounded_memory_scan();
+            }
+            _ => {}
+        }
+        Ok(node
+            .expressions()
+            .iter()
+            .any(|e| e.contains_outer() || !is_repeatable(e)))
     })?;
-    Ok(independent && reads_provider)
+    Ok((independent && reads_provider).then_some((filter, predicates)))
+}
+
+pub(super) struct GroupedScan<'a> {
+    operator: OperatorId,
+    input: &'a Arc<LogicalPlan>,
+    condition: Expr,
+    local: Option<Expr>,
+    aggregate: &'a Aggregate,
+    projections: Vec<&'a Expr>,
+}
+
+pub(super) fn grouped_scan(dep: &Dependency) -> Result<Option<GroupedScan<'_>>> {
+    if !matches!(dep.consumer, Consumer::Single { at_most_one: true })
+        || !dep
+            .usage
+            .outer_projection
+            .as_ref()
+            .is_some_and(|usage| usage.whole_item)
+        || dep.nested_capture
+    {
+        return Ok(None);
+    }
+    if let Some(access) = dep.accesses.first()
+        && let Some(input) = scalar_input(&dep.right)?
+        && let LogicalPlan::Aggregate(aggregate) = input.plan.as_ref()
+        && aggregate.aggr_expr.len() == 1
+        && let Some((filter, predicates)) = scan_filter(aggregate, ScanGrouping::TopDown)?
+    {
+        let (keys, local) = find_join_exprs(predicates);
+        return Ok(conjunction(keys).map(|condition| GroupedScan {
+            // Only the filter can reference outer fields.
+            operator: access.at.operator,
+            input: &filter.input,
+            condition,
+            local: conjunction(local),
+            aggregate,
+            projections: input.projections,
+        }));
+    }
+    Ok(None)
+}
+
+fn supports_eager_grouping(aggregate: &Aggregate) -> Result<bool> {
+    if !aggregate::supports_aggregate(aggregate, false, false)? {
+        return Ok(false);
+    }
+    let schema = aggregate.input.schema();
+    for expr in &aggregate.aggr_expr {
+        let Expr::AggregateFunction(function) = unalias(expr) else {
+            return Ok(false);
+        };
+        if !function.func.inner().supports_eager_grouping()
+            || function.params.distinct
+            || !function.params.order_by.is_empty()
+            || function.params.null_treatment.is_some()
+        {
+            return Ok(false);
+        }
+        for arg in &function.params.args {
+            if !exact_type(&arg.get_type(schema)?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn aggregate_payload(aggregate: &Aggregate, slot: usize) -> Result<(&Expr, ScalarValue)> {
+    let expr = unalias(&aggregate.aggr_expr[slot]);
+    let Expr::AggregateFunction(function) = expr else {
+        return internal_err!("missing aggregate function for eager grouping");
+    };
+    let empty = function
+        .func
+        .default_value(aggregate.schema.field(slot).data_type())?;
+    Ok((expr, empty))
+}
+
+pub(super) fn grouped_value(
+    payload: Expr,
+    empty: ScalarValue,
+    marker: Option<Expr>,
+) -> Result<Expr> {
+    if empty.is_null() {
+        return Ok(payload);
+    }
+    // Testing the payload preserves the non-nullability of COUNT after a left join.
+    let matched = marker.unwrap_or_else(|| payload.clone()).is_not_null();
+    datafusion_expr::when(matched, payload).otherwise(lit(empty))
 }
 
 impl Frontier<'_> {
+    pub(super) fn join_grouped_scan(
+        &mut self,
+        left: RewrittenSubtree,
+        slots: &BTreeMap<Binding, usize>,
+        scan: GroupedScan<'_>,
+    ) -> Result<(RewrittenSubtree, Expr)> {
+        let mut input = Arc::clone(scan.input);
+        if let Some(predicate) = scan.local {
+            input = Arc::new(LogicalPlan::Filter(Filter::try_new(predicate, input)?));
+        }
+        let mut group_names = BTreeMap::new();
+        let condition = scan
+            .condition
+            .transform_up(|expr| {
+                Ok(Transformed::yes(match expr {
+                    Expr::Column(col) => {
+                        let slot = input.schema().index_of_column(&col)?;
+                        let name = group_names.entry(slot).or_insert_with(|| self.name());
+                        Expr::Column(Column::from_name(name.clone()))
+                    }
+                    Expr::OuterReferenceColumn(field, column) => {
+                        let binding = self.binding(scan.operator, &field, &column)?;
+                        column_at(left.plan.schema(), slots[binding])
+                    }
+                    _ => return Ok(Transformed::no(expr)),
+                }))
+            })
+            .data()?;
+        let mut groups = group_names
+            .into_iter()
+            .map(|(slot, name)| column_at(input.schema(), slot).alias(name))
+            .collect::<Vec<_>>();
+        let (expr, empty) = aggregate_payload(scan.aggregate, 0)?;
+        // A matching group can have NULL in every key and in its result.
+        let marker = (!empty.is_null() && scan.aggregate.schema.field(0).is_nullable())
+            .then(|| {
+                let name = self.name();
+                groups.push(lit(true).alias(&name));
+                Expr::Column(Column::from_name(name))
+            });
+        let payload = self.name();
+        let mut right = Arc::new(LogicalPlan::Aggregate(Aggregate::try_new(
+            input,
+            groups,
+            vec![expr.clone().alias(&payload)],
+        )?));
+        let mut materialized = Vec::new();
+        let mut outer = left.plan;
+        if outer.min_rows() == 0 {
+            let owner =
+                MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(outer));
+            outer = Arc::new(LogicalPlan::from(owner.scan()));
+            right = require_request(&outer, right)?;
+            materialized.push(owner);
+        }
+        let joined = consumers::consumer_join(
+            outer,
+            right,
+            JoinType::Left,
+            vec![],
+            Some(condition),
+            NullEquality::NullEqualsNothing,
+        )?;
+        let value =
+            grouped_value(Expr::Column(Column::from_name(payload)), empty, marker)?;
+        Ok((
+            RewrittenSubtree {
+                plan: Arc::new(consumers::with_materialized(joined, materialized)?),
+                output: left.output,
+            },
+            project_scalar(value, scan.projections)?,
+        ))
+    }
+
     pub(super) fn linear_equality_right(
         &mut self,
         id: usize,
@@ -212,28 +441,8 @@ impl Frontier<'_> {
             }
             edge = InputEdge::Child(operator, 0);
         };
-        let schema = aggregate.input.schema();
-        for expr in &aggregate.aggr_expr {
-            let Expr::AggregateFunction(function) = unalias(expr) else {
-                return Ok(None);
-            };
-            if !function.func.inner().supports_eager_grouping()
-                || function.params.distinct
-                || !function.params.order_by.is_empty()
-                || function.params.null_treatment.is_some()
-            {
-                return Ok(None);
-            }
-            for arg in &function.params.args {
-                if !(exact_type(&arg.get_type(schema)?) && total(arg, schema, false)?) {
-                    return Ok(None);
-                }
-            }
-            if let Some(filter) = &function.params.filter
-                && !total(filter, schema, false)?
-            {
-                return Ok(None);
-            }
+        if !supports_eager_grouping(aggregate)? {
+            return Ok(None);
         }
         // The binding-domain route groups only requested keys. Prefer it if
         // grouping the whole inner input could create far more groups.
@@ -243,13 +452,7 @@ impl Frontier<'_> {
         else {
             return Ok(None);
         };
-        let Expr::AggregateFunction(function) = unalias(&aggregate.aggr_expr[slot])
-        else {
-            unreachable!("aggregate functions checked above");
-        };
-        let empty = function
-            .func
-            .default_value(aggregate.schema.field(slot).data_type())?;
+        let (payload, empty) = aggregate_payload(aggregate, slot)?;
         let representatives = right
             .output
             .representatives
@@ -264,9 +467,7 @@ impl Frontier<'_> {
             .into_iter()
             .zip(0..)
             .collect::<BTreeMap<_, _>>();
-        let payload = unalias(&aggregate.aggr_expr[slot])
-            .clone()
-            .alias(self.name());
+        let payload = payload.clone().alias(self.name());
         let value_slot = groups.len();
         let grouped = LogicalPlan::Aggregate(Aggregate::try_new(
             right.plan,
