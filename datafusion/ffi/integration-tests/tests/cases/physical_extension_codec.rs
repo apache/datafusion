@@ -17,7 +17,7 @@ mod tests {
     use datafusion_ffi::execution::FFI_TaskContextProvider;
     use datafusion_ffi::execution_plan::ForeignExecutionPlan;
     use datafusion_ffi::proto::physical_extension_codec::ForeignPhysicalExtensionCodec;
-    use datafusion_ffi::proto::physical_extension_codec::fixtures::{
+    use datafusion_ffi::tests::physical_extension_codec::{
         ScalarSubqueryExprExec, ScalarSubqueryExprExecCodec,
     };
     use datafusion_ffi::tests::utils::get_scalar_subquery_expr_exec_codec;

@@ -49,6 +49,7 @@ use crate::util::FFI_Option;
 mod async_provider;
 pub mod catalog;
 pub mod config;
+pub mod physical_extension_codec;
 mod physical_optimizer;
 mod query_planner;
 mod sync_provider;
@@ -499,7 +500,7 @@ pub extern "C" fn datafusion_ffi_get_module() -> ForeignLibraryModule {
 pub extern "C" fn datafusion_ffi_test_create_scalar_subquery_expr_exec_codec(
     task_ctx_provider: crate::execution::FFI_TaskContextProvider,
 ) -> FFI_PhysicalExtensionCodec {
-    use crate::proto::physical_extension_codec::fixtures::ScalarSubqueryExprExecCodec;
+    use crate::tests::physical_extension_codec::ScalarSubqueryExprExecCodec;
 
     FFI_PhysicalExtensionCodec::new(
         Arc::new(ScalarSubqueryExprExecCodec),
