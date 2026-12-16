@@ -12,7 +12,7 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, Result, Spans, internal_err, not_impl_err,
+    Column, DFSchema, DFSchemaRef, Result, ScalarValue, Spans, internal_err, not_impl_err,
 };
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
@@ -20,7 +20,9 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::dependent_scalar::ScalarCapture;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
-use datafusion_expr::logical_plan::{Extension, UserDefinedLogicalNodeCore};
+use datafusion_expr::logical_plan::{
+    Extension, FetchType, SkipType, UserDefinedLogicalNodeCore,
+};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Operator, Subquery,
@@ -141,7 +143,23 @@ pub(super) fn plan_scalar_lookup(
     let [payload] = projection.expr.as_slice() else {
         return Ok(fallback);
     };
-    let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+    let mut rows = strip_aliases(&projection.input);
+    while let LogicalPlan::Projection(empty) = rows
+        && empty.expr.is_empty()
+    {
+        rows = strip_aliases(&empty.input);
+    }
+    let (input, presence) = match rows {
+        LogicalPlan::Limit(limit)
+            if matches!(payload.as_literal(), Some(ScalarValue::Boolean(Some(true))))
+                && matches!(limit.get_skip_type()?, SkipType::Literal(0))
+                && matches!(limit.get_fetch_type()?, FetchType::Literal(Some(1))) =>
+        {
+            (limit.input.as_ref(), true)
+        }
+        _ => (projection.input.as_ref(), false),
+    };
+    let LogicalPlan::Filter(filter) = input else {
         return Ok(fallback);
     };
     let Expr::BinaryExpr(BinaryExpr {
@@ -152,9 +170,9 @@ pub(super) fn plan_scalar_lookup(
     else {
         return Ok(fallback);
     };
-    let (key, probe, field) = if let Some((probe, field)) = lookup_probe(left) {
+    let (key, probe, field) = if let Some((probe, field)) = lookup_probe(left)? {
         (right, probe, field)
-    } else if let Some((probe, field)) = lookup_probe(right) {
+    } else if let Some((probe, field)) = lookup_probe(right)? {
         (left, probe, field)
     } else {
         return Ok(fallback);
@@ -215,15 +233,15 @@ pub(super) fn plan_scalar_lookup(
     {
         return Ok(fallback);
     }
-    let payload = create_physical_expr(payload, schema, props, &context)?;
-    let build = ProjectionExec::try_new(
-        [
-            ProjectionExpr::new(key, "__scalar_lookup_key"),
-            ProjectionExpr::new(payload, "__scalar_lookup_value"),
-        ],
-        Arc::clone(snapshot),
-    )?;
-    if build.schema().field(1).data_type() != fallback.schema().field(0).data_type() {
+    let mut columns = vec![ProjectionExpr::new(key, "__scalar_lookup_key")];
+    if !presence {
+        let payload = create_physical_expr(payload, schema, props, &context)?;
+        columns.push(ProjectionExpr::new(payload, "__scalar_lookup_value"));
+    }
+    let build = ProjectionExec::try_new(columns, Arc::clone(snapshot))?;
+    if !presence
+        && build.schema().field(1).data_type() != fallback.schema().field(0).data_type()
+    {
         return Ok(fallback);
     }
     Ok(Arc::new(ScalarLookupExec::new(
@@ -234,27 +252,37 @@ pub(super) fn plan_scalar_lookup(
     )))
 }
 
-fn lookup_probe(expr: &Expr) -> Option<(Expr, FieldRef)> {
-    match expr {
-        Expr::ScalarSubquery(scalar) => {
-            let LogicalPlan::Extension(capture) = strip_aliases(&scalar.subquery) else {
-                return None;
-            };
-            let capture = capture.node.as_any().downcast_ref::<ScalarCapture>()?;
-            if capture.slot() != 0 {
-                return None;
-            }
-            let field = Arc::clone(scalar.subquery.schema().field(0));
-            Some((Expr::Column(Column::from_name(field.name())), field))
-        }
-        Expr::Cast(cast) => {
-            let (probe, field) = lookup_probe(&cast.expr)?;
-            let mut cast = cast.clone();
-            cast.expr = Box::new(probe);
-            Some((Expr::Cast(cast), field))
-        }
-        _ => None,
+fn lookup_probe(expr: &Expr) -> Result<Option<(Expr, FieldRef)>> {
+    // An inner column can have the same name as the captured outer column.
+    if expr.any_column_refs() || !expr.contains_scalar_subquery() {
+        return Ok(None);
     }
+    let mut binding = None;
+    let probe = expr
+        .clone()
+        .transform_up(|expr| {
+            if let Expr::ScalarSubquery(scalar) = &expr
+                && let LogicalPlan::Extension(extension) = strip_aliases(&scalar.subquery)
+                && let Some(capture) =
+                    extension.node.as_any().downcast_ref::<ScalarCapture>()
+                && capture.slot() == 0
+            {
+                let field = scalar.subquery.schema().field(0);
+                if binding.as_ref().is_some_and(|other| other != field) {
+                    return Ok(Transformed::no(expr));
+                }
+                binding = Some(Arc::clone(field));
+                return Ok(Transformed::yes(Expr::Column(Column::from_name(
+                    field.name(),
+                ))));
+            }
+            Ok(Transformed::no(expr))
+        })?
+        .data;
+    if probe.contains_scalar_subquery() {
+        return Ok(None);
+    }
+    Ok(binding.map(|field| (probe, field)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]

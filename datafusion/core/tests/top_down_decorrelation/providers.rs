@@ -435,6 +435,120 @@ async fn list_expansion_omits_unused_outer_list() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn guarded_integer_keys_share_a_presence_lookup() -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled()?;
+    ctx.sql("CREATE TABLE snapshot AS VALUES (-1), (-1), (1), (1), (NULL)")
+        .await?
+        .collect()
+        .await?;
+    for (key, null_hit) in [
+        ("o.k % 3", false),
+        ("o.k / -3", false),
+        ("o.k % CAST(-3 AS BIGINT)", false),
+        ("CASE WHEN o.k IS NULL THEN 1 ELSE o.k % 3 END", true),
+    ] {
+        let lookup = format!("SELECT true FROM snapshot WHERE column1 = {key}");
+        let sql = format!(
+            "SELECT o.k, CASE WHEN o.active THEN EXISTS ({lookup}) END AS hit
+             FROM (VALUES (-4, true), (8, true), (4, false), (-4, true), (NULL, true)) o(k, active)"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let rows = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+----+-------+",
+                "| k  | hit   |",
+                "+----+-------+",
+                &format!("|    | {null_hit:<5} |"),
+                "| -4 | true  |",
+                "| -4 | true  |",
+                "| 4  |       |",
+                "| 8  | false |",
+                "+----+-------+",
+            ],
+            &rows
+        );
+        assert_eq!(
+            scalar_lookup_metrics(&plan)?,
+            (1, 4),
+            "{sql}\n{}",
+            displayable(plan.as_ref()).indent(false)
+        );
+        let scalar = sql.replace("EXISTS ", "");
+        let plan = ctx.sql(&scalar).await?.create_physical_plan().await?;
+        let error = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .unwrap_err();
+        datafusion::common::assert_contains!(error.to_string(), "more than one row");
+        assert_eq!(scalar_lookup_metrics(&plan)?.0, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_probe_cannot_read_an_inner_column() -> DFResult<()> {
+    let ctx = enabled()?;
+    let rows = ctx
+        .sql(
+            "SELECT o.k, CASE WHEN o.k > 0 THEN NOT EXISTS (
+                SELECT 1 FROM (VALUES (1), (2)) i(k) WHERE i.k = i.k + o.k % 3
+             ) END AS hit FROM (VALUES (1), (3)) o(k)",
+        )
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+-------+",
+            "| k | hit   |",
+            "+---+-------+",
+            "| 1 | true  |",
+            "| 3 | false |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_integer_keys_preserve_selected_errors() -> DFResult<()> {
+    let ctx = enabled()?;
+    for (key, message) in [
+        ("o.k / -1", "Arithmetic overflow"),
+        ("o.k % 0", "Divide by zero"),
+        ("(o.k / 0) % 3", "Divide by zero"),
+        ("1 % (o.k - o.k)", "Divide by zero"),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN o.active THEN EXISTS (
+                SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k = {key}
+             ) END AS hit
+             FROM (VALUES (CAST('-9223372036854775808' AS BIGINT), false),
+                          (NULL, true)) o(k, active)"
+        );
+        let rows = ctx.sql(&sql).await?.collect().await?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| hit   |",
+                "+-------+",
+                "|       |",
+                "| false |",
+                "+-------+"
+            ],
+            &rows
+        );
+        let selected = sql.replace("o.active", "NOT o.active");
+        let error = ctx.sql(&selected).await?.collect().await.unwrap_err();
+        datafusion::common::assert_contains!(error.to_string(), message);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_snapshot_checks_cardinality_at_the_probe() -> DFResult<()> {
     let ctx = enabled()?;
     ctx.sql("CREATE TABLE snapshot AS VALUES (1, 11), (2, 21), (2, 22)")
@@ -574,6 +688,35 @@ async fn guarded_scalar_lookup_releases_partial_build_on_memory_limit() -> DFRes
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, ["small", &payload]);
+    assert_eq!(scalar_lookup_metrics(&plan)?, (1, 0));
+    assert_eq!(pool.reserved(), 0);
+
+    ctx.sql("CREATE TABLE snapshot AS SELECT * FROM generate_series(1, 64)")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN EXISTS (
+                SELECT 1 FROM snapshot i WHERE i.value = o.k % 7
+             ) END AS hit FROM (VALUES (1, true), (7, true), (8, false)) o(k, active)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+-------+",
+            "| hit   |",
+            "+-------+",
+            "| false |",
+            "| true  |",
+            "|       |",
+            "+-------+"
+        ],
+        &rows
+    );
     assert_eq!(scalar_lookup_metrics(&plan)?, (1, 0));
     assert_eq!(pool.reserved(), 0);
     Ok(())

@@ -101,7 +101,9 @@ impl ScalarLookupExec {
                 hash_bytes = bytes;
             }
             let keys = batch.column(0);
-            let values = batch.column(1);
+            // A key-only build answers SELECT true LIMIT 1. Additional matches
+            // cannot change that result or raise a scalar cardinality error.
+            let values = batch.columns().get(1);
             for row in 0..batch.num_rows() {
                 if keys.is_null(row) {
                     continue;
@@ -109,13 +111,17 @@ impl ScalarLookupExec {
                 let key = ScalarValue::try_from_array(keys, row)?;
                 let key_bytes = key.size() - size_of::<ScalarValue>();
                 match entries.entry(key) {
+                    Entry::Occupied(_) if values.is_none() => {}
                     Entry::Occupied(mut entry) => {
                         if let Match::One(value) = entry.insert(Match::Many) {
                             reservation.shrink(value.size() - size_of::<ScalarValue>());
                         }
                     }
                     Entry::Vacant(entry) => {
-                        let value = ScalarValue::try_from_array(values, row)?;
+                        let value = match values {
+                            Some(values) => ScalarValue::try_from_array(values, row)?,
+                            None => ScalarValue::Boolean(Some(true)),
+                        };
                         let bytes = key_bytes + value.size() - size_of::<ScalarValue>();
                         if !reserve(&reservation, bytes) {
                             return Ok(None);

@@ -419,7 +419,7 @@ fn dependent(
                 return Ok(true);
             }
             if repeatable && !matches!(node, LogicalPlan::Aggregate(_)) {
-                repeatable = frontier::total(&expr, input, true)?;
+                repeatable = frontier::total_for_reuse(&expr, input)?;
             }
         }
         Ok(false)
@@ -433,7 +433,7 @@ fn dependent(
         return Ok(None);
     }
     let body = bind_body(query.subquery.as_ref().clone(), &slots)?;
-    let (body, probe) = match expr {
+    let (body, mark_probe) = match expr {
         Expr::ScalarSubquery(_) => (body, None),
         Expr::Exists(_) => (presence_input(body)?, None),
         _ => {
@@ -453,10 +453,11 @@ fn dependent(
             || input
                 .max_rows()
                 .is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
-    let allow_lookup = !predicate && repeatable && !has_aggregate && slots.len() == 1;
+    let allow_lookup =
+        mark_probe.is_none() && repeatable && !has_aggregate && slots.len() == 1;
     let args = std::iter::once(Expr::ScalarSubquery(scalar))
         .chain(slots.into_iter().map(|(_, argument)| argument))
-        .chain(probe)
+        .chain(mark_probe)
         .collect();
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),

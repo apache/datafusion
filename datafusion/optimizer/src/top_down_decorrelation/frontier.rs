@@ -16,6 +16,7 @@ use datafusion_expr::{
     AsOfJoin, Distinct, ExprSchemable, Filter, Join, JoinConstraint,
     MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, lit,
 };
+use datafusion_expr_common::casts::try_cast_literal_to_type;
 
 use super::*;
 use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
@@ -489,9 +490,16 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
     Totality::Domain { outer }.check(expr, schema)
 }
 
+pub(super) fn total_for_reuse(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    Totality::BoundScalar.check(expr, schema)
+}
+
 #[derive(Clone, Copy)]
 enum Totality {
     Domain { outer: bool },
+    // A lookup can fall back to the bound call under memory pressure.
+    // A domain join would still have to materialize its bindings.
+    BoundScalar,
     AsOfDomain,
     DirectAsOf,
 }
@@ -513,7 +521,7 @@ fn total_with_consumers(
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::OuterReferenceColumn(field, _) => match scope {
             Totality::Domain { outer } => outer && exact_type(field.data_type()),
-            Totality::AsOfDomain => exact_type(field.data_type()),
+            Totality::BoundScalar | Totality::AsOfDomain => exact_type(field.data_type()),
             Totality::DirectAsOf => {
                 AsOfJoin::supports_bound(field.data_type(), field.data_type())
             }
@@ -530,6 +538,32 @@ fn total_with_consumers(
                 && total(left)?
                 && total(right)?
         }
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(scope, Totality::BoundScalar)
+                && matches!(op, Operator::Divide | Operator::Modulo) =>
+        {
+            let data_type = left.get_type(schema)?;
+            if !data_type.is_integer() || right.get_type(schema)? != data_type {
+                return Ok(false);
+            }
+            let literal = match unalias(right) {
+                Expr::Cast(cast) => cast.expr.as_literal(),
+                expr => expr.as_literal(),
+            };
+            let Some(divisor) = literal
+                .filter(|value| value.data_type().is_integer())
+                .and_then(|value| try_cast_literal_to_type(value, &data_type))
+            else {
+                return Ok(false);
+            };
+            // Arrow checks MIN / -1 for overflow and wraps MIN % -1.
+            !divisor.is_null()
+                && divisor != ScalarValue::new_zero(&data_type)?
+                && (*op == Operator::Modulo
+                    || data_type.is_unsigned_integer()
+                    || divisor != ScalarValue::new_negative_one(&data_type)?)
+                && total(left)?
+        }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             matches!(
                 op,
@@ -545,10 +579,14 @@ fn total_with_consumers(
                     | Operator::IsNotDistinctFrom
             ) && total_comparison(left, [right.as_ref()], schema, total)?
         }
-        Expr::InList(list) if matches!(scope, Totality::Domain { .. }) => {
+        Expr::InList(list)
+            if matches!(scope, Totality::Domain { .. } | Totality::BoundScalar) =>
+        {
             total_comparison(&list.expr, &list.list, schema, total)?
         }
-        Expr::Between(range) if matches!(scope, Totality::Domain { .. }) => {
+        Expr::Between(range)
+            if matches!(scope, Totality::Domain { .. } | Totality::BoundScalar) =>
+        {
             total_comparison(
                 &range.expr,
                 [range.low.as_ref(), range.high.as_ref()],
