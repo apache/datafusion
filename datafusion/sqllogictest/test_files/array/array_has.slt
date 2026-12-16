@@ -1013,4 +1013,66 @@ where array_has(make_array(v % 7, NULL, (v + 2) % 7), v % 7 + 100);
 0
 
 
+# Nested elements with a needle per row. -0.0 equals 0.0, NULLs inside an element
+# match NULLs in the same place, and a NULL element matches nothing.
+statement ok
+create table nested_needles as values
+  ([[1.0, 2.0], [-0.0, 3.0]], [0.0, 3.0]),
+  ([[1.0, NULL], [2.0]], [1.0, NULL]),
+  ([NULL, [4.0]], [4.0]),
+  ([NULL, [4.0]], [5.0]),
+  ([[1.0], []], []),
+  ([[1.0]], [1.0, 1.0]),
+  (NULL, [1.0]),
+  ([[1.0]], NULL),
+  ([], [1.0]);
+
+query B
+select array_has(column1, column2) from nested_needles;
+----
+true
+true
+true
+false
+true
+false
+NULL
+NULL
+false
+
+query B
+select array_has(arrow_cast(column1, 'LargeList(List(Float64))'), column2) from nested_needles;
+----
+true
+true
+true
+false
+true
+false
+NULL
+NULL
+false
+
+query B
+select array_has(column1, column2) from (select * from nested_needles limit 4 offset 2);
+----
+true
+false
+true
+false
+
+statement ok
+drop table nested_needles;
+
+# Struct elements with a needle per row
+query B
+select array_has(column1, column2) from (values
+  ([{a: 1, b: 'x'}, {a: 2, b: 'y'}], {a: 2, b: 'y'}),
+  ([{a: 1, b: 'x'}], {a: 1, b: 'y'}),
+  ([{a: 1, b: NULL}], {a: 1, b: NULL}));
+----
+true
+false
+true
+
 include ./cleanup.slt.part

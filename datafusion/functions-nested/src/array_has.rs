@@ -6,13 +6,16 @@
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, BooleanBufferBuilder,
-    Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray,
+    Datum, MAX_INLINE_VIEW_LEN, Scalar, StringArrayType, StringViewArray, make_array,
+    make_comparator,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
 use arrow::downcast_primitive_array;
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::cast::{as_fixed_size_list_array, as_generic_list_array};
+use datafusion_common::float_semantics::{self, has_float_leaf};
 use datafusion_common::utils::string_utils::string_array_to_vec;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
@@ -415,7 +418,20 @@ fn array_has_dispatch_for_array(
         return Ok(Arc::new(BooleanArray::new(values, combined_nulls)));
     }
 
-    // Fallback: per-row `eq` kernel (nested element types, or a type mismatch).
+    if visible_values.data_type().is_nested()
+        && visible_values.data_type() == needle.data_type()
+    {
+        let values = array_has_array_nested(
+            visible_values,
+            needle,
+            &offsets,
+            combined_nulls.as_ref(),
+        )?;
+        return Ok(Arc::new(BooleanArray::new(values, combined_nulls)));
+    }
+
+    // Fallback: per-row `eq` kernel (a type mismatch, or element types without a
+    // fast path).
     let mut result = BooleanBufferBuilder::new(haystack.len());
     for (i, arr) in haystack.iter().enumerate() {
         if combined_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
@@ -430,6 +446,32 @@ fn array_has_dispatch_for_array(
     }
 
     Ok(Arc::new(BooleanArray::new(result.finish(), combined_nulls)))
+}
+
+/// Nested elements whose type matches the needle.
+///
+/// Normalizes once for the whole batch, because normalizing a one-row slice of
+/// a list rewrites its whole child array.
+fn array_has_array_nested(
+    values: &dyn Array,
+    needle: &dyn Array,
+    offsets: &[usize],
+    nulls: Option<&NullBuffer>,
+) -> Result<BooleanBuffer> {
+    let normalize = |array: &dyn Array| {
+        let array = make_array(array.to_data());
+        if has_float_leaf(array.data_type()) {
+            float_semantics::normalize(array)
+        } else {
+            array
+        }
+    };
+    let (values, needle) = (normalize(values), normalize(needle));
+    let cmp = make_comparator(&values, &needle, SortOptions::default())?;
+    Ok(BooleanBuffer::collect_bool(offsets.len() - 1, |row| {
+        !nulls.is_some_and(|n| n.is_null(row))
+            && (offsets[row]..offsets[row + 1]).any(|i| cmp(i, row).is_eq())
+    }))
 }
 
 /// Average list length past which the element-null path loses to the per-row
