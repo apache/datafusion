@@ -342,8 +342,8 @@ impl FilterExec {
     /// - distinct counts are capped at the estimated row count;
     /// - null counts for non-predicate columns are scaled by the selectivity
     ///   (assuming independence from the predicate) and capped at the estimated
-    ///   row count, preserving an exact zero; predicate columns that are not
-    ///   null-rejecting are only capped;
+    ///   row count; predicate columns that are not null-rejecting are only
+    ///   capped. An exact zero null count stays exact in both cases;
     /// - byte sizes (per column and total) are scaled by the selectivity, and
     ///   are an exact zero when the row count is an exact zero;
     /// - a column constrained to a single value (`col = literal`, or an
@@ -451,6 +451,23 @@ impl FilterExec {
                 );
             let filtered_num_rows =
                 input_num_rows.with_estimated_selectivity(selectivity);
+            let filtered_num_rows = match (match_limit, filtered_num_rows.get_value()) {
+                (Some(limit), Some(rows)) if *rows > limit => Precision::Inexact(limit),
+                _ => filtered_num_rows,
+            };
+            let filter_null_count = |idx: usize, input_null_count: Precision<usize>| {
+                if null_rejecting_columns.contains(&idx) {
+                    Precision::Exact(0)
+                } else {
+                    let selectivity =
+                        (!predicate_columns.contains(&idx)).then_some(selectivity);
+                    scale_null_count_at_rows(
+                        input_null_count,
+                        selectivity,
+                        filtered_num_rows,
+                    )
+                }
+            };
 
             if let Some(analysis_ctx) = analysis_ctx {
                 let cs = collect_new_statistics(
@@ -459,9 +476,8 @@ impl FilterExec {
                     analysis_ctx.boundaries,
                     selectivity,
                     &eq_columns,
-                    &null_rejecting_columns,
-                    &predicate_columns,
                     filtered_num_rows,
+                    filter_null_count,
                 );
                 (selectivity, filtered_num_rows, cs)
             } else {
@@ -476,17 +492,7 @@ impl FilterExec {
                         selectivity,
                         filtered_num_rows,
                     );
-                    col_stat.null_count = if null_rejecting_columns.contains(&idx) {
-                        Precision::Exact(0)
-                    } else if predicate_columns.contains(&idx) {
-                        cap_at_rows(col_stat.null_count, filtered_num_rows)
-                    } else {
-                        scale_null_count_at_rows(
-                            input_null_count,
-                            selectivity,
-                            filtered_num_rows,
-                        )
-                    };
+                    col_stat.null_count = filter_null_count(idx, input_null_count);
                     col_stat.distinct_count = if eq_columns.contains(&idx) {
                         distinct_count_for_singleton_domain(filtered_num_rows)
                     } else {
@@ -497,10 +503,6 @@ impl FilterExec {
             }
         };
 
-        let num_rows = match (match_limit, num_rows.get_value()) {
-            (Some(limit), Some(rows)) if *rows > limit => Precision::Inexact(limit),
-            _ => num_rows,
-        };
         let total_byte_size =
             scale_byte_size_at_rows(input_total_byte_size, selectivity, num_rows);
         if let Some((column, true)) = null_check
@@ -1769,13 +1771,8 @@ fn null_check_statistics(
         // null count stays exact.
         let input_null_count = column_stats.null_count;
         *column_stats = std::mem::take(column_stats).to_inexact();
-        column_stats.null_count = match selectivity {
-            Some(selectivity) => {
-                scale_null_count_at_rows(input_null_count, selectivity, num_rows)
-            }
-            None if input_null_count == Precision::Exact(0) => Precision::Exact(0),
-            None => cap_at_rows(input_null_count, num_rows),
-        };
+        column_stats.null_count =
+            scale_null_count_at_rows(input_null_count, selectivity, num_rows);
         column_stats.distinct_count = cap_at_rows(column_stats.distinct_count, num_rows);
         column_stats.byte_size = scale_bytes(column_stats.byte_size);
     }
@@ -1842,20 +1839,21 @@ fn cap_at_rows(
     }
 }
 
-/// Scales a null count by the filter selectivity and caps it at the filtered
-/// row count. An exact zero null count or an exact zero row count stays exact.
+/// Scales a null count by `selectivity` when provided and caps it at the
+/// filtered row count. An exact zero null count or an exact zero row count
+/// stays exact.
 fn scale_null_count_at_rows(
     null_count: Precision<usize>,
-    selectivity: f64,
+    selectivity: Option<f64>,
     filtered_num_rows: Precision<usize>,
 ) -> Precision<usize> {
     if null_count == Precision::Exact(0) {
         Precision::Exact(0)
     } else {
-        cap_at_rows(
-            null_count.with_estimated_selectivity(selectivity),
-            filtered_num_rows,
-        )
+        let scaled = selectivity.map_or(null_count, |selectivity| {
+            null_count.with_estimated_selectivity(selectivity)
+        });
+        cap_at_rows(scaled, filtered_num_rows)
     }
 }
 
@@ -1897,16 +1895,14 @@ fn distinct_count_for_singleton_domain(
 /// The interval bounds become min/max values, singleton intervals become
 /// singleton NDV, and row-bounded counts are kept consistent with the filtered
 /// row estimate.
-#[expect(clippy::too_many_arguments)]
 fn collect_new_statistics(
     schema: &SchemaRef,
     input_column_stats: &[ColumnStatistics],
     analysis_boundaries: Vec<ExprBoundaries>,
     selectivity: f64,
     eq_columns: &HashSet<usize>,
-    null_rejecting_columns: &HashSet<usize>,
-    predicate_columns: &HashSet<usize>,
     filtered_num_rows: Precision<usize>,
+    filter_null_count: impl Fn(usize, Precision<usize>) -> Precision<usize>,
 ) -> Vec<ColumnStatistics> {
     analysis_boundaries
         .into_iter()
@@ -1951,17 +1947,8 @@ fn collect_new_statistics(
                     } else {
                         cap_at_rows(distinct_count, filtered_num_rows)
                     };
-                let null_count = if null_rejecting_columns.contains(&idx) {
-                    Precision::Exact(0)
-                } else if predicate_columns.contains(&idx) {
-                    cap_at_rows(input_column_stats[idx].null_count, filtered_num_rows)
-                } else {
-                    scale_null_count_at_rows(
-                        input_column_stats[idx].null_count,
-                        selectivity,
-                        filtered_num_rows,
-                    )
-                };
+                let null_count =
+                    filter_null_count(idx, input_column_stats[idx].null_count);
                 let byte_size = scale_byte_size_at_rows(
                     input_column_stats[idx].byte_size,
                     selectivity,
@@ -5248,10 +5235,11 @@ mod tests {
                 StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
 
             // Without an exact input row count, the null count is an estimate.
-            let rows = if num_rows == Absent {
-                Inexact(30)
+            let (rows, other_nulls, total_bytes, column_bytes) = if num_rows == Absent {
+                // The null count determines rows, but not the fraction of input bytes.
+                (Inexact(30), Inexact(30), Absent, Absent)
             } else {
-                Exact(30)
+                (Exact(30), Inexact(9), Inexact(240), Inexact(120))
             };
             assert_eq!(stats.num_rows, rows);
             // The projection moves the checked column to index 1.
@@ -5261,19 +5249,8 @@ mod tests {
             assert_eq!(checked.min_value, Absent);
             assert_eq!(checked.max_value, Absent);
             assert_eq!(checked.sum_value, Absent);
-            let other_nulls = if num_rows == Absent {
-                Inexact(30)
-            } else {
-                Inexact(9)
-            };
             assert_eq!(stats.column_statistics[0].null_count, other_nulls);
             assert_eq!(stats.column_statistics[0].distinct_count, Inexact(30));
-            let (total_bytes, column_bytes) = if num_rows == Absent {
-                // The null count determines rows, but not the fraction of input bytes.
-                (Absent, Absent)
-            } else {
-                (Inexact(240), Inexact(120))
-            };
             assert_eq!(stats.total_byte_size, total_bytes);
             assert_eq!(checked.byte_size, column_bytes);
             assert_eq!(stats.column_statistics[0].byte_size, column_bytes);
@@ -5361,8 +5338,6 @@ mod tests {
                 },
                 ColumnStatistics {
                     null_count: Exact(0),
-                    min_value: Exact(ScalarValue::Int32(Some(1))),
-                    max_value: Exact(ScalarValue::Int32(Some(700))),
                     ..Default::default()
                 },
             ],
@@ -5370,51 +5345,57 @@ mod tests {
         (schema, stats)
     }
 
-    #[tokio::test]
-    async fn test_filter_statistics_scales_non_predicate_null_count() -> Result<()> {
+    #[test]
+    fn test_filter_statistics_scales_non_predicate_null_count() -> Result<()> {
         use Precision::{Absent, Exact, Inexact};
 
         let (schema, base_stats) = non_predicate_null_count_fixture();
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(StatisticsExec::new(base_stats.clone(), schema.clone()));
+        let filter_stats = |predicate: Arc<dyn PhysicalExpr>,
+                            plan: &Arc<dyn ExecutionPlan>| {
+            let filter = FilterExecBuilder::new(predicate, Arc::clone(plan)).build()?;
+            StatisticsContext::new().compute(&filter, &StatisticsArgs::new())
+        };
 
         // Default 20% selectivity on `tag = 'hit'` -> 200 rows; `k` nulls scale 300 * 0.2 = 60.
-        let tag_filter = FilterExecBuilder::new(
+        let tag_stats = filter_stats(
             binary(col("tag", &schema)?, Operator::Eq, lit("hit"), &schema)?,
-            Arc::clone(&input),
-        )
-        .build()?;
-        let tag_stats =
-            StatisticsContext::new().compute(&tag_filter, &StatisticsArgs::new())?;
+            &input,
+        )?;
         assert_eq!(tag_stats.num_rows, Inexact(200));
         assert_eq!(tag_stats.column_statistics[0].null_count, Inexact(60));
-        // Scaling a known zero null count must not turn it inexact.
         assert_eq!(tag_stats.column_statistics[3].null_count, Exact(0));
 
         // `flag > 10 OR flag IS NULL` references `flag` without rejecting its nulls:
         // `flag` is only capped at 200 rows, while non-predicate `k` scales to 60.
-        let or_null_filter = FilterExecBuilder::new(
+        let or_null_stats = filter_stats(
             binary(
                 binary(col("flag", &schema)?, Operator::Gt, lit(10), &schema)?,
                 Operator::Or,
                 is_null(col("flag", &schema)?)?,
                 &schema,
             )?,
-            Arc::clone(&input),
-        )
-        .build()?;
-        let or_null_stats =
-            StatisticsContext::new().compute(&or_null_filter, &StatisticsArgs::new())?;
+            &input,
+        )?;
         assert_eq!(or_null_stats.num_rows, Inexact(200));
         assert_eq!(or_null_stats.column_statistics[0].null_count, Inexact(60));
         assert_eq!(or_null_stats.column_statistics[2].null_count, Inexact(200));
 
+        // A non-null-rejecting predicate on a column with exact zero nulls keeps Exact(0).
+        let non_null_or_stats = filter_stats(
+            binary(
+                binary(col("non_null", &schema)?, Operator::Gt, lit(10), &schema)?,
+                Operator::Or,
+                is_null(col("non_null", &schema)?)?,
+                &schema,
+            )?,
+            &input,
+        )?;
+        assert_eq!(non_null_or_stats.column_statistics[3].null_count, Exact(0));
+
         // `flag IS NULL` -> 301 rows (selectivity 0.301); `k` nulls scale ceil(300 * 0.301) = 91.
-        let flag_filter =
-            FilterExecBuilder::new(is_null(col("flag", &schema)?)?, Arc::clone(&input))
-                .build()?;
-        let flag_stats =
-            StatisticsContext::new().compute(&flag_filter, &StatisticsArgs::new())?;
+        let flag_stats = filter_stats(is_null(col("flag", &schema)?)?, &input)?;
         assert_eq!(flag_stats.num_rows, Exact(301));
         assert_eq!(flag_stats.column_statistics[0].null_count, Inexact(91));
         assert_eq!(flag_stats.column_statistics[3].null_count, Exact(0));
@@ -5428,41 +5409,115 @@ mod tests {
             },
             schema.clone(),
         ));
-        let absent_filter =
-            FilterExecBuilder::new(is_null(col("flag", &schema)?)?, absent_input)
-                .build()?;
-        let absent_stats =
-            StatisticsContext::new().compute(&absent_filter, &StatisticsArgs::new())?;
+        let absent_stats = filter_stats(is_null(col("flag", &schema)?)?, &absent_input)?;
         assert_eq!(absent_stats.num_rows, Inexact(301));
         assert_eq!(absent_stats.column_statistics[0].null_count, Inexact(300));
         assert_eq!(absent_stats.column_statistics[3].null_count, Exact(0));
 
-        // Interval-analysis path (`collect_new_statistics`): `k > 300` rejects
-        // nulls in `k` and preserves `non_null`'s exact zero null count.
-        let range_filter = FilterExecBuilder::new(
+        // Interval-analysis path (`collect_new_statistics`): `k > 300` has
+        // selectivity 400 / 700, so `flag` scales 301 * 400 / 700 = 172.
+        let range_stats = filter_stats(
             binary(col("k", &schema)?, Operator::Gt, lit(300), &schema)?,
+            &input,
+        )?;
+        assert_eq!(range_stats.column_statistics[0].null_count, Exact(0));
+        assert_eq!(range_stats.column_statistics[2].null_count, Inexact(172));
+        assert_eq!(range_stats.column_statistics[3].null_count, Exact(0));
+
+        // Non-null-rejecting predicate column on the interval path (`k + 1 > 601`,
+        // selectivity 100 / 700 -> 143 rows): `k` is capped at 143 instead of scaled
+        // to 43, while non-predicate `flag` scales ceil(301 * 100 / 700) = 43.
+        let indirect_range_stats = filter_stats(
+            binary(
+                binary(col("k", &schema)?, Operator::Plus, lit(1), &schema)?,
+                Operator::Gt,
+                lit(601),
+                &schema,
+            )?,
+            &input,
+        )?;
+        assert_eq!(indirect_range_stats.num_rows, Inexact(143));
+        assert_eq!(
+            indirect_range_stats.column_statistics[0].null_count,
+            Inexact(143)
+        );
+        assert_eq!(
+            indirect_range_stats.column_statistics[2].null_count,
+            Inexact(43)
+        );
+        assert_eq!(
+            indirect_range_stats.column_statistics[3].null_count,
+            Exact(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_statistics_unique_match_limit_caps_null_count() -> Result<()> {
+        use Precision::{Exact, Inexact};
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("k", DataType::Int32, true),
+        ]);
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Exact(100),
+                total_byte_size: Exact(800),
+                column_statistics: vec![
+                    ColumnStatistics {
+                        null_count: Exact(90),
+                        distinct_count: Exact(10),
+                        min_value: Exact(ScalarValue::Int32(Some(1))),
+                        max_value: Exact(ScalarValue::Int32(Some(10))),
+                        ..Default::default()
+                    },
+                    ColumnStatistics {
+                        null_count: Exact(50),
+                        ..Default::default()
+                    },
+                ],
+            },
+            schema.clone(),
+        ));
+        let filter = FilterExecBuilder::new(
+            binary(col("id", &schema)?, Operator::Eq, lit(7), &schema)?,
             input,
         )
         .build()?;
-        let range_stats =
-            StatisticsContext::new().compute(&range_filter, &StatisticsArgs::new())?;
-        assert_eq!(range_stats.column_statistics[0].null_count, Exact(0));
-        assert_eq!(range_stats.column_statistics[3].null_count, Exact(0));
+        let stats = StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
+
+        // `id` holds each of its 10 non-null values once, so `unique_match_limit`
+        // lowers `num_rows` from 10 to 1; `k.null_count` must cap at 1, not 5.
+        assert_eq!(stats.num_rows, Inexact(1));
+        assert_eq!(stats.column_statistics[0].null_count, Exact(0));
+        assert_eq!(stats.column_statistics[1].null_count, Inexact(1));
         Ok(())
     }
 
     #[test]
     fn test_scale_null_count_at_rows() {
-        use Precision::{Exact, Inexact};
+        use Precision::{Absent, Exact, Inexact};
 
         for (null_count, selectivity, filtered_num_rows, expected) in [
             // Exact zero stays exact; an estimated zero stays inexact.
-            (Exact(0), 0.5, Inexact(200), Exact(0)),
-            (Inexact(0), 0.5, Inexact(200), Inexact(0)),
+            (Exact(0), Some(0.5), Inexact(200), Exact(0)),
+            (Inexact(0), Some(0.5), Inexact(200), Inexact(0)),
             // Positive counts scale by selectivity and cap at filtered rows.
-            (Exact(300), 0.5, Inexact(200), Inexact(150)),
-            (Exact(300), 0.5, Inexact(100), Inexact(100)),
-            (Exact(300), 0.5, Exact(0), Exact(0)),
+            (Exact(300), Some(0.5), Inexact(200), Inexact(150)),
+            (Exact(300), Some(0.5), Inexact(100), Inexact(100)),
+            (Exact(300), Some(0.5), Exact(0), Exact(0)),
+            // Without selectivity, counts are only capped while exact zero stays exact.
+            (Exact(0), None, Inexact(200), Exact(0)),
+            (Exact(300), None, Inexact(200), Inexact(200)),
+            // Absent counts or row counts preserve unknown bounds except at exact zero rows.
+            (Absent, Some(0.5), Inexact(200), Absent),
+            (Absent, Some(0.5), Exact(0), Exact(0)),
+            (Exact(300), Some(0.5), Absent, Inexact(150)),
+            // Boundary selectivities.
+            (Exact(300), Some(0.0), Inexact(200), Inexact(0)),
+            (Exact(300), Some(1.0), Inexact(200), Inexact(200)),
+            (Exact(300), Some(1.0), Inexact(500), Inexact(300)),
         ] {
             assert_eq!(
                 scale_null_count_at_rows(null_count, selectivity, filtered_num_rows),
@@ -5471,67 +5526,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_filter_scaled_null_count_prevents_join_cardinality_explosion()
-    -> Result<()> {
+    #[test]
+    fn test_filter_scaled_null_count_prevents_join_cardinality_explosion() -> Result<()> {
         use crate::joins::{HashJoinExec, PartitionMode};
         use Precision::Inexact;
         use datafusion_common::JoinType;
 
         let (schema, base_stats) = non_predicate_null_count_fixture();
-        let left_base: Arc<dyn ExecutionPlan> =
-            Arc::new(StatisticsExec::new(base_stats.clone(), schema.clone()));
-        let right_base: Arc<dyn ExecutionPlan> =
+        let base: Arc<dyn ExecutionPlan> =
             Arc::new(StatisticsExec::new(base_stats, schema.clone()));
-
-        let left_filtered: Arc<dyn ExecutionPlan> = Arc::new(
-            FilterExecBuilder::new(
-                binary(col("tag", &schema)?, Operator::Eq, lit("hit"), &schema)?,
-                left_base,
-            )
-            .build()?,
-        );
-        let right_filtered: Arc<dyn ExecutionPlan> = Arc::new(
-            FilterExecBuilder::new(
-                is_null(col("flag", &schema)?)?,
-                Arc::clone(&right_base),
-            )
-            .build()?,
-        );
+        let filtered =
+            |predicate: Arc<dyn PhysicalExpr>| -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(
+                    FilterExecBuilder::new(predicate, Arc::clone(&base)).build()?,
+                ))
+            };
+        let left_filtered = filtered(binary(
+            col("tag", &schema)?,
+            Operator::Eq,
+            lit("hit"),
+            &schema,
+        )?)?;
+        let right_filtered = filtered(is_null(col("flag", &schema)?)?)?;
 
         let on = vec![(col("k", &schema)?, col("k", &schema)?)];
-        let less_filtered_join = HashJoinExec::try_new(
-            Arc::clone(&left_filtered),
-            right_base,
-            on.clone(),
-            None,
-            &JoinType::Inner,
-            None,
-            PartitionMode::CollectLeft,
-            datafusion_common::NullEquality::NullEqualsNothing,
-            false,
-        )?;
-        let more_filtered_join = HashJoinExec::try_new(
-            left_filtered,
-            right_filtered,
-            on,
-            None,
-            &JoinType::Inner,
-            None,
-            PartitionMode::CollectLeft,
-            datafusion_common::NullEquality::NullEqualsNothing,
-            false,
-        )?;
-
-        let less_stats = StatisticsContext::new()
-            .compute(&less_filtered_join, &StatisticsArgs::new())?;
-        let more_stats = StatisticsContext::new()
-            .compute(&more_filtered_join, &StatisticsArgs::new())?;
+        let join_rows =
+            |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>| -> Result<_> {
+                let join = HashJoinExec::try_new(
+                    left,
+                    right,
+                    on.clone(),
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::CollectLeft,
+                    datafusion_common::NullEquality::NullEqualsNothing,
+                    false,
+                )?;
+                Ok(StatisticsContext::new()
+                    .compute(&join, &StatisticsArgs::new())?
+                    .num_rows)
+            };
 
         // With scaled null counts, non-null row bounds stay realistic instead of
         // collapsing to 0 and 1 and inflating the more-filtered join to 60_200 rows.
-        assert_eq!(less_stats.num_rows, Inexact(285));
-        assert_eq!(more_stats.num_rows, Inexact(286));
+        assert_eq!(
+            join_rows(Arc::clone(&left_filtered), Arc::clone(&base))?,
+            Inexact(285)
+        );
+        assert_eq!(join_rows(left_filtered, right_filtered)?, Inexact(286));
         Ok(())
     }
 
