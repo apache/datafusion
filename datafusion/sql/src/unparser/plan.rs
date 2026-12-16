@@ -928,28 +928,7 @@ impl Unparser<'_> {
         };
         match (agg, window) {
             (Some(agg), window) => {
-                let window_option = window.as_deref();
-                let unparser_agg_scope = UnparserAggScope::new(agg);
-                let items = exprs
-                    .into_iter()
-                    .map(|proj_expr| {
-                        let unproj =
-                            unparser_agg_scope.prepare(proj_expr, window_option)?;
-                        self.select_item_to_sql(&unproj)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                select.projection(items);
-                select.group_by(ast::GroupByExpr::Expressions(
-                    agg.explicit_group_exprs()?
-                        .iter()
-                        .cloned()
-                        .map(|expr| {
-                            self.expr_to_sql(&unparser_agg_scope.normalize(expr)?)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    vec![],
-                ));
+                self.project_aggregate(agg, exprs, window.as_deref(), select)?;
                 Ok(true)
             }
             (None, Some(window)) => {
@@ -984,6 +963,35 @@ impl Unparser<'_> {
                 Ok(false)
             }
         }
+    }
+
+    fn project_aggregate(
+        &self,
+        agg: &Aggregate,
+        exprs: impl IntoIterator<Item = Expr>,
+        windows: Option<&[&Window]>,
+        select: &mut SelectBuilder,
+    ) -> Result<()> {
+        let scope = UnparserAggScope::new(agg);
+        let items = exprs
+            .into_iter()
+            .map(|expr| {
+                let name = expr.qualified_name().1;
+                let value =
+                    Self::preserve_output_name(scope.prepare(expr, windows)?, &name);
+                self.select_item_to_sql(&value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        select.projection(items);
+        select.group_by(ast::GroupByExpr::Expressions(
+            agg.explicit_group_exprs()?
+                .iter()
+                .cloned()
+                .map(|expr| self.expr_to_sql(&scope.normalize(expr)?))
+                .collect::<Result<Vec<_>>>()?,
+            vec![],
+        ));
+        Ok(())
     }
 
     pub(super) fn contains_projection_before_relation(plan: &LogicalPlan) -> bool {
@@ -1820,30 +1828,8 @@ impl Unparser<'_> {
             LogicalPlan::Aggregate(agg) => {
                 // Aggregation can be already handled in the projection case
                 if !select.already_projected() {
-                    let unparser_agg_scope = UnparserAggScope::new(agg);
-                    // The query returns aggregate and group expressions. If that weren't the case,
-                    // the aggregate would have been placed inside a projection, making the check above^ false
-                    let exprs: Vec<_> = agg
-                        .aggr_expr
-                        .iter()
-                        .chain(agg.group_expr.iter())
-                        .cloned()
-                        .map(|expr| {
-                            self.select_item_to_sql(&unparser_agg_scope.normalize(expr)?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    select.projection(exprs);
-
-                    select.group_by(ast::GroupByExpr::Expressions(
-                        agg.explicit_group_exprs()?
-                            .iter()
-                            .cloned()
-                            .map(|expr| {
-                                self.expr_to_sql(&unparser_agg_scope.normalize(expr)?)
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        vec![],
-                    ));
+                    let fields = agg.schema.columns().into_iter().map(Expr::Column);
+                    self.project_aggregate(agg, fields, None, select)?;
                 } else if Self::contains_aggregate_before_relation(agg.input.as_ref()) {
                     return self.derive_with_dialect_alias(
                         "derived_aggregate",
@@ -3220,17 +3206,21 @@ impl Unparser<'_> {
                             } else {
                                 expr.rewrite(&mut rewriter).data()?
                             };
-                            Ok(if &expr.qualified_name().1 == field.name() {
-                                expr
-                            } else {
-                                expr.alias(field.name())
-                            })
+                            Ok(Self::preserve_output_name(expr, field.name()))
                         })
                         .collect::<Result<_>>()?;
                 }
                 Ok(Some(LogicalPlan::Projection(projection)))
             }
             _ => Ok(None),
+        }
+    }
+
+    fn preserve_output_name(expr: Expr, name: &str) -> Expr {
+        if expr.qualified_name().1 == name {
+            expr
+        } else {
+            expr.alias(name)
         }
     }
 

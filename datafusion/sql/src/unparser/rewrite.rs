@@ -393,16 +393,7 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
             }
             Ok(Transformed::yes(restore_lateral_join(expansion)?))
         }
-        LogicalPlan::Projection(_) | LogicalPlan::Window(_) => restore_set_keys(plan)?
-            .transform_data(|plan| {
-                if let LogicalPlan::Projection(p) = &plan
-                    && let Some(rewritten) =
-                        rewrite_plan_for_sort_on_non_projected_fields(p)
-                {
-                    return Ok(Transformed::yes(rewritten));
-                }
-                Ok(Transformed::no(plan))
-            }),
+        LogicalPlan::Projection(_) | LogicalPlan::Window(_) => restore_set_keys(plan),
         LogicalPlan::Union(mut union) => {
             let schema = Arc::unwrap_or_clone(union.schema);
             let schema = schema.strip_qualifiers();
@@ -410,21 +401,42 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
             union.schema = Arc::new(schema);
             Ok(Transformed::yes(LogicalPlan::Union(union)))
         }
-        LogicalPlan::Sort(sort) => {
-            // Only rewrite Sort expressions that have a UNION as their input
-            if !matches!(&*sort.input, LogicalPlan::Union(_)) {
-                return Ok(Transformed::no(LogicalPlan::Sort(sort)));
+        LogicalPlan::Sort(mut sort) => {
+            match sort.input.as_ref() {
+                LogicalPlan::Union(_) => {
+                    sort.expr = rewrite_sort_expr_for_union(sort.expr)?;
+                }
+                LogicalPlan::Projection(p) if sort_uses_nested_alias(&sort, p) => {
+                    // ORDER BY can use a SELECT alias only as a whole key.
+                    // Keep the calculation in FROM so a volatile one runs once.
+                    let schema = Arc::clone(&p.schema);
+                    sort.input = Arc::new(LogicalPlan::Projection(
+                        Projection::new_from_schema(sort.input, schema),
+                    ));
+                }
+                _ => return Ok(Transformed::no(LogicalPlan::Sort(sort))),
             }
-
-            Ok(Transformed::yes(LogicalPlan::Sort(Sort {
-                expr: rewrite_sort_expr_for_union(sort.expr)?,
-                input: sort.input,
-                fetch: sort.fetch,
-            })))
+            Ok(Transformed::yes(LogicalPlan::Sort(sort)))
         }
         _ => Ok(Transformed::no(plan)),
     });
-    transformed_plan.data()
+    // A derived SELECT is normalized again when it is rendered. Once a
+    // projection belongs to ORDER BY, moving it past an earlier sort can
+    // hide a column that the outer ORDER BY still needs.
+    transformed_plan
+        .data()?
+        .transform_down(|plan| match &plan {
+            LogicalPlan::Sort(_) => {
+                Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump))
+            }
+            LogicalPlan::Projection(p)
+                if let Some(sorted) = project_sorted_columns(p) =>
+            {
+                Ok(Transformed::new(sorted, true, TreeNodeRecursion::Jump))
+            }
+            _ => Ok(Transformed::no(plan)),
+        })
+        .data()
 }
 
 // DISTINCT ON partitions a window directly. INTERSECT ALL and EXCEPT ALL
@@ -541,6 +553,18 @@ fn restore_lateral_join(expansion: &TableFunctionExpansion) -> Result<LogicalPla
     Ok(LogicalPlan::Join(join))
 }
 
+pub(super) fn sort_uses_nested_alias(sort: &Sort, projection: &Projection) -> bool {
+    sort.expr.iter().any(|key| {
+        !matches!(key.expr, Expr::Column(_))
+            && key.expr.column_refs().iter().any(|column| {
+                projection
+                    .schema
+                    .maybe_index_of_column(column)
+                    .is_some_and(|slot| matches!(projection.expr[slot], Expr::Alias(_)))
+            })
+    })
+}
+
 /// Rewrite sort expressions that have a UNION plan as their input to remove the table reference.
 fn rewrite_sort_expr_for_union(exprs: Vec<SortExpr>) -> Result<Vec<SortExpr>> {
     let sort_exprs = exprs
@@ -588,26 +612,9 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
     .data()
 }
 
-/// Rewrite logic plan for query that order by columns are not in projections
-/// Plan before rewrite:
-///
-/// Projection: j1.j1_string, j2.j2_string
-///   Sort: j1.j1_id DESC NULLS FIRST, j2.j2_id DESC NULLS FIRST
-///     Projection: j1.j1_string, j2.j2_string, j1.j1_id, j2.j2_id
-///       Inner Join:  Filter: j1.j1_id = j2.j2_id
-///         TableScan: j1
-///         TableScan: j2
-///
-/// Plan after rewrite
-///
-/// Sort: j1.j1_id DESC NULLS FIRST, j2.j2_id DESC NULLS FIRST
-///   Projection: j1.j1_string, j2.j2_string
-///     Inner Join:  Filter: j1.j1_id = j2.j2_id
-///       TableScan: j1
-///       TableScan: j2
-///
-/// This prevents the original plan generate query with derived table but missing alias.
-fn rewrite_plan_for_sort_on_non_projected_fields(p: &Projection) -> Option<LogicalPlan> {
+// A projection that hides sort keys can separate ORDER BY from an outer
+// OFFSET. The SELECT that orders the rows must also take the slice.
+fn project_sorted_columns(p: &Projection) -> Option<LogicalPlan> {
     let mut input = p.input.as_ref();
     let mut limits = vec![];
     while let LogicalPlan::Limit(limit) = input {
@@ -617,58 +624,82 @@ fn rewrite_plan_for_sort_on_non_projected_fields(p: &Projection) -> Option<Logic
     let LogicalPlan::Sort(sort) = input else {
         return None;
     };
-    let LogicalPlan::Projection(inner_p) = sort.input.as_ref() else {
+    let (output, expr) = if let Some(merged) = merge_sort_projections(p, sort) {
+        merged
+    } else if p.expr.iter().all(|expr| matches!(expr, Expr::Column(_))) {
+        let mut output = p.clone();
+        output.input = Arc::clone(&sort.input);
+        (output, sort.expr.clone())
+    } else {
         return None;
     };
-
-    let mut projected = vec![false; inner_p.expr.len()];
-    let mut output = inner_p.clone();
-    output.expr = p
-        .expr
-        .iter()
-        .map(|expr| {
-            let Expr::Column(column) = expr else {
-                return None;
-            };
-            let slot = inner_p.schema.index_of_column(column).ok()?;
-            projected[slot] = true;
-            Some(inner_p.expr[slot].clone())
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if projected.iter().all(|&read| read) {
-        return None;
-    }
-    output.schema = Arc::clone(&p.schema);
-
-    // The planner can project an extra column for a term inside a sort
-    // key. Both the sort and its limit must see that column in this SELECT.
-    let mut used = projected.clone();
-    let mut sort = sort.clone();
-    for key in &mut sort.expr {
-        let expr = key.expr.clone().unalias_nested().data;
-        for column in expr.column_refs() {
-            let slot = inner_p.schema.index_of_column(column).ok()?;
-            used[slot] = true;
-            if projected[slot] || matches!(inner_p.expr[slot], Expr::Column(_)) {
-                continue;
-            }
-            if !matches!(expr, Expr::Column(_)) {
-                return None;
-            }
-            key.expr = inner_p.expr[slot].clone().unalias_nested().data;
-        }
-    }
-    if !used.into_iter().all(|read| read) {
-        return None;
-    }
-    sort.input = Arc::new(LogicalPlan::Projection(output));
-    let mut plan = LogicalPlan::Sort(sort);
+    let mut plan = LogicalPlan::Sort(Sort {
+        input: Arc::new(LogicalPlan::Projection(output)),
+        expr,
+        fetch: sort.fetch,
+    });
     for limit in limits.into_iter().rev() {
         let mut limit = limit.clone();
         limit.input = Arc::new(plan);
         plan = LogicalPlan::Limit(limit);
     }
     Some(plan)
+}
+
+fn merge_sort_projections(
+    outer: &Projection,
+    sort: &Sort,
+) -> Option<(Projection, Vec<SortExpr>)> {
+    let LogicalPlan::Projection(inner) = sort.input.as_ref() else {
+        return None;
+    };
+    let mut projected = vec![false; inner.expr.len()];
+    let mut output = inner.clone();
+    output.expr = outer
+        .expr
+        .iter()
+        .map(|expr| {
+            let Expr::Column(column) = expr else {
+                return None;
+            };
+            let slot = inner.schema.index_of_column(column).ok()?;
+            projected[slot] = true;
+            Some(inner.expr[slot].clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if projected.iter().all(|&read| read) {
+        return None;
+    }
+    output.schema = Arc::clone(&outer.schema);
+
+    // The planner can project an extra column for a term inside a sort
+    // key. Both the sort and its limit must see that column in this SELECT.
+    let mut used = projected.clone();
+    let mut keys = sort.expr.clone();
+    for key in &mut keys {
+        let expr = key.expr.clone().unalias_nested().data;
+        for column in expr.column_refs() {
+            let slot = inner.schema.index_of_column(column).ok()?;
+            used[slot] = true;
+            if projected[slot] || matches!(inner.expr[slot], Expr::Column(_)) {
+                continue;
+            }
+            if !matches!(expr, Expr::Column(_)) {
+                return None;
+            }
+            key.expr = inner.expr[slot].clone().unalias_nested().data;
+        }
+    }
+    // A wider input can have unused columns. Dropping a calculation,
+    // however, can change whether the input raises an error.
+    if used
+        .iter()
+        .zip(&inner.expr)
+        .any(|(read, expr)| !read && !matches!(expr, Expr::Column(_)))
+    {
+        return None;
+    }
+    Some((output, keys))
 }
 
 /// This logic is to work out the columns and inner query for SubqueryAlias plan for some types of

@@ -1396,7 +1396,7 @@ fn test_aggregation_without_projection() -> Result<()> {
     let statement = unparser.plan_to_sql(&plan)?;
     assert_snapshot!(
         statement,
-        @r#"SELECT sum(users.age), users."name" FROM users GROUP BY users."name""#
+        @r#"SELECT users."name", sum(users.age) FROM users GROUP BY users."name""#
     );
 
     Ok(())
@@ -1953,6 +1953,16 @@ fn derived_fields_typed_empty() -> Result<()> {
     assert_snapshot!(
         plan_to_sql(&empty)?,
         @"SELECT CAST(NULL AS BIGINT) AS ts, CAST(NULL AS DECIMAL(10,2)) AS price LIMIT 0"
+    );
+    let projected = LogicalPlanBuilder::from(empty)
+        .project([col("ts")])?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {})
+        .plan_to_sql(&projected)?
+        .to_string();
+    assert!(
+        sql.starts_with(r#"SELECT "ts" FROM ("#) && sql.contains("LIMIT 0) AS "),
+        "{sql}"
     );
     let empty = LogicalPlan::EmptyRelation(EmptyRelation {
         produce_one_row: false,
@@ -2829,7 +2839,7 @@ fn test_complex_order_by_with_grouping() -> Result<()> {
     }, {
         assert_snapshot!(
             sql,
-            @"SELECT j1.j1_id, j1.j1_string, (grouping(j1.j1_id) + grouping(j1.j1_string)) AS lochierarchy FROM j1 GROUP BY ROLLUP (j1.j1_id, j1.j1_string) ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN (lochierarchy = 0) THEN j1.j1_id END ASC NULLS LAST LIMIT 100"
+            @"SELECT __input_1.j1_id, __input_1.j1_string, __input_1.c0 AS lochierarchy FROM (SELECT j1.j1_id, j1.j1_string, (grouping(j1.j1_id) + grouping(j1.j1_string)) AS lochierarchy FROM j1 GROUP BY ROLLUP (j1.j1_id, j1.j1_string)) AS __input_1 (j1_id, j1_string, c0) ORDER BY __input_1.c0 DESC NULLS FIRST, CASE WHEN (__input_1.c0 = 0) THEN __input_1.j1_id END ASC NULLS LAST LIMIT 100"
         );
     });
 
@@ -3760,7 +3770,7 @@ fn test_unparse_window_over_aggregate_without_projection() -> Result<()> {
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time""#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time""#
     );
 
     Ok(())
@@ -3794,7 +3804,7 @@ fn test_unparse_filter_on_window_over_aggregate_without_projection() -> Result<(
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = 0)"#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = 0)"#
     );
 
     Ok(())
@@ -3829,7 +3839,7 @@ fn test_unparse_filter_on_aggregate_output_above_window_without_projection() -> 
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT sum(gas."value") AS sum_n, gas."time", row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (sum(gas."value") = 0.0)"#
+        @r#"SELECT gas."time", sum(gas."value") AS sum_n, row_number() OVER (ORDER BY gas."time" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM gas GROUP BY gas."time" QUALIFY (sum(gas."value") = 0.0)"#
     );
 
     Ok(())
@@ -4043,7 +4053,7 @@ fn test_unparse_window_over_derived_aggregate_without_projection() -> Result<()>
     let sql = Unparser::default().plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @r#"SELECT *, row_number() OVER (ORDER BY agg.sum_n ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM (SELECT sum(gas."value") AS sum_n, gas."time" FROM gas GROUP BY gas."time") AS agg"#
+        @r#"SELECT *, row_number() OVER (ORDER BY agg.sum_n ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS row_idx FROM (SELECT gas."time", sum(gas."value") AS sum_n FROM gas GROUP BY gas."time") AS agg"#
     );
 
     Ok(())

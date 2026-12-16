@@ -475,6 +475,29 @@ impl Unparser<'_> {
             {
                 return self.bind_derived_input(&empty.schema);
             }
+            LogicalPlan::EmptyRelation(empty)
+                if !empty.produce_one_row
+                    && self.dialect.requires_derived_table_alias()
+                    && empty.schema.iter().all(|(q, _)| q.is_none()) =>
+            {
+                let alias = self.next_input_name("__empty")?;
+                return Ok(SelectInputs::Derived(self.projection_fields(
+                    &empty.schema,
+                    None,
+                    &alias,
+                )?));
+            }
+            LogicalPlan::Sort(sort)
+                if !projected
+                    && let LogicalPlan::Projection(output) = sort.input.as_ref()
+                    && let LogicalPlan::Projection(input) = output.input.as_ref()
+                    && super::rewrite::sort_uses_nested_alias(sort, input) =>
+            {
+                let alias = self.next_input_name("__input")?;
+                return Ok(SelectInputs::ProjectionInput(
+                    self.derived_fields(&input.schema, alias)?,
+                ));
+            }
             LogicalPlan::Projection(projection) if projected => {
                 // A selection or permutation of qualified inputs does not
                 // need a SELECT of its own. Keeping the original relations in

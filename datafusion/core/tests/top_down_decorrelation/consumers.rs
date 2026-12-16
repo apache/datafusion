@@ -1759,6 +1759,159 @@ async fn check_reconstructed_rows(
 }
 
 #[tokio::test]
+async fn reconstructed_groups_preserve_field_order_and_names() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    for query in [
+        "SELECT o.g, max(o.id) FROM probes o
+         WHERE EXISTS (SELECT 1 FROM candidates i WHERE i.g = o.g) GROUP BY o.g",
+        "SELECT max(o.id), o.g FROM probes o
+         WHERE o.id < ALL (SELECT i.id FROM candidates i WHERE i.g = o.g) GROUP BY o.g",
+    ] {
+        check_reconstructed_rows(&ctx, ctx.sql(query).await?).await?;
+    }
+    Ok(())
+}
+
+async fn ranked_tables() -> DFResult<SessionContext> {
+    let ctx = membership_tables().await?;
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql(
+        "CREATE TABLE ranked (grp INT, sort_key INT, unused INT) AS VALUES
+         (1,3,0), (2,2,0), (3,1,0), (4,4,0)",
+    )
+    .await?;
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn reconstructed_slice_orders_before_offset() -> DFResult<()> {
+    use datafusion::prelude::lit;
+    use datafusion::sql::unparser::{Unparser, dialect::PostgreSqlDialect};
+
+    let ctx = ranked_tables().await?;
+    for key in ["grp", "grp AS x"] {
+        let query = format!(
+            "SELECT o.id, (SELECT count(*) FROM (
+                 SELECT {key} FROM ranked r ORDER BY r.sort_key OFFSET 1
+             ) q(k) WHERE q.k = o.id) AS n FROM probes o"
+        );
+        check_reconstructed_rows(&ctx, ctx.sql(&query).await?).await?;
+    }
+    let table = ctx.table("ranked").await?;
+    let projected = table.clone().select(vec![
+        col("grp").alias("x"),
+        col("sort_key"),
+        (lit(1_i32) + col("unused")).alias("extra"),
+    ])?;
+    for (input, name) in [(table, "grp"), (projected, "x")] {
+        let frame = input
+            .sort(vec![col("sort_key").sort(true, false)])?
+            .select_columns(&[name])?
+            .limit(1, None)?;
+        let sql = Unparser::new(&PostgreSqlDialect {})
+            .plan_to_sql(frame.logical_plan())?
+            .to_string();
+        ctx.sql(&sql).await?;
+        check_reconstructed_rows(&ctx, frame).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_slice_retains_the_next_sort_key() -> DFResult<()> {
+    let ctx = ranked_tables().await?;
+    let query = "SELECT o.id, (SELECT count(*) FROM (
+                     SELECT grp FROM (SELECT * FROM ranked r ORDER BY grp DESC LIMIT 3)
+                     ORDER BY sort_key DESC LIMIT 1 OFFSET 1
+                 ) q WHERE q.grp = o.id) AS n FROM probes o";
+    check_reconstructed_rows(&ctx, ctx.sql(query).await?).await
+}
+
+#[tokio::test]
+async fn reconstructed_sort_binds_the_inner_alias() -> DFResult<()> {
+    use datafusion::prelude::lit;
+    use datafusion::sql::unparser::{Unparser, dialect::PostgreSqlDialect};
+
+    let ctx = ranked_tables().await?;
+    for (value, group) in [
+        ("r.grp", ""),
+        ("5 - r.grp", ""),
+        ("r.grp", "GROUP BY r.grp, r.sort_key"),
+        ("max(r.grp)", "GROUP BY r.sort_key"),
+    ] {
+        let query = format!(
+            "SELECT o.id, (SELECT count(*) FROM (
+                 SELECT {value} AS id FROM ranked r {group}
+                 ORDER BY ({value}) % 2, r.sort_key OFFSET 1
+             ) q WHERE q.id = o.id) AS n FROM probes o"
+        );
+        let (state, original) = ctx.sql(&query).await?.into_parts();
+        for plan in [&original, &state.optimize(&original)?] {
+            let sql = Unparser::new(&PostgreSqlDialect {})
+                .plan_to_sql(plan)?
+                .to_string();
+            // PostgreSQL would bind an unqualified id inside the remainder to o.id.
+            let order = sql.split_once("ORDER BY ").unwrap().1;
+            let first = order.split_once(" ASC").unwrap().0;
+            assert!(
+                first.contains(r#"".""#) && !first.contains(r#""o"."id""#),
+                "{sql}"
+            );
+        }
+    }
+    let frame = ctx
+        .table("ranked")
+        .await?
+        .limit(0, Some(4))?
+        .select(vec![col("grp").alias("id"), col("sort_key"), col("unused")])?
+        .sort(vec![
+            (col("id") % lit(2_i32)).sort(true, false),
+            col("sort_key").sort(true, false),
+        ])?
+        .select_columns(&["id"])?
+        .limit(1, None)?;
+    check_reconstructed_rows(&ctx, frame).await
+}
+
+#[tokio::test]
+async fn reconstructed_sort_reuses_the_volatile_operand() -> DFResult<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+    use std::sync::atomic::Ordering;
+
+    let ctx = ranked_tables().await?;
+    let calls = ticket(&ctx);
+    let query =
+        "SELECT ticket() AS pin FROM ranked r ORDER BY pin % 3, r.sort_key OFFSET 1";
+    let (state, original) = ctx.sql(query).await?.into_parts();
+    run(&ctx, query).await?;
+    let expected = calls.swap(0, Ordering::Relaxed);
+    assert!(expected > 0);
+    for plan in [&original, &state.optimize(&original)?] {
+        let sql = plan_to_sql(plan)?.to_string();
+        run(&ctx, &sql).await?;
+        assert_eq!(calls.swap(0, Ordering::Relaxed), expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_count_names_the_empty_input() -> DFResult<()> {
+    use datafusion::sql::unparser::{Unparser, dialect::PostgreSqlDialect};
+
+    let ctx = ranked_tables().await?;
+    let query = "SELECT o.id, (SELECT count(*) FROM (
+                     SELECT r.grp FROM ranked r ORDER BY r.sort_key OFFSET 1
+                 ) q WHERE q.grp = o.id) AS n FROM probes o";
+    let plan = ctx.sql(query).await?.into_optimized_plan()?;
+    let sql = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert!(sql.contains("LIMIT 0) AS "), "{sql}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_scan_preserves_stacked_projection_names() -> DFResult<()> {
     use datafusion::logical_expr::{LogicalPlanBuilder, cast, lit};
 
