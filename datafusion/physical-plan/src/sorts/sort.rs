@@ -1066,11 +1066,9 @@ impl ExternalSorter {
     /// until sorting finishes; `reservation` covers this run's sorting and output.
     ///
     /// With `hand_off`, the consumer is a merge whose reservations are children
-    /// of [`Self::merge_pool`] and which holds its releases, and the stream
-    /// hands each batch's memory over to it with
-    /// [`MergeMemoryPool::hand_off`]
-    /// instead of releasing it, so the merge of runs needs no new memory for
-    /// them, also when it spills them.
+    /// of [`Self::merge_pool`], and the stream holds the pool's releases and
+    /// hands each batch's memory over to it instead of releasing it, so the
+    /// merge of runs needs no new memory for them, also when it spills them.
     fn sort_run(
         &self,
         batch: RecordBatch,
@@ -1091,6 +1089,7 @@ impl ExternalSorter {
 
         let expressions = self.expr.clone();
         let merge_pool = Arc::clone(&self.merge_pool);
+        let hold = hand_off.then(|| self.merge_pool.hold_releases());
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
         // Set when `merge_run_batch_size` split this run
         let split = batch_size < self.batch_size;
@@ -1144,10 +1143,9 @@ impl ExternalSorter {
                     + std::mem::take(&mut cursor_allowance);
                 let borrowed = size.min(workspace.size());
                 workspace.shrink(borrowed);
-                if hand_off {
-                    merge_pool.hand_off(&reservation, size - borrowed)?;
-                } else {
-                    reservation.shrink(size - borrowed);
+                match &hold {
+                    Some(hold) => hold.hand_off(&reservation, size - borrowed)?,
+                    None => reservation.shrink(size - borrowed),
                 }
                 Ok(batch)
             });

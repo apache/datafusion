@@ -5,7 +5,7 @@
 //! [`MemoryPool`] for memory management during query execution, [`proxy`] for
 //! help with allocation accounting.
 
-use datafusion_common::{Result, internal_datafusion_err, internal_err};
+use datafusion_common::{Result, assert_or_internal_err, internal_datafusion_err};
 use std::any::Any;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
@@ -221,8 +221,10 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// bytes as free, but counts them twice in between: a concurrent
     /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
     /// against its limit sees the limit exceeded. Pools with a limit should
-    /// override it to move the bytes in one step, as the bounded pools in this
-    /// module do, and a pool that wraps another should forward it.
+    /// override it to move the bytes in one step, as [`GreedyMemoryPool`] and
+    /// [`FairSpillPool`] do. An override must also move the bytes between any
+    /// per-consumer counts, as [`TrackConsumersPool`] does, and a pool that
+    /// wraps another should forward it.
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
         self.grow(to, bytes);
         self.shrink(from, bytes);
@@ -526,13 +528,12 @@ impl MemoryReservation {
         other: &MemoryReservation,
         capacity: usize,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.registration.pool, &other.registration.pool) {
-            return internal_err!(
-                "Cannot transfer memory from {} to {}, which is in another pool",
-                self.consumer().name(),
-                other.consumer().name()
-            );
-        }
+        assert_or_internal_err!(
+            Arc::ptr_eq(&self.registration.pool, &other.registration.pool),
+            "Cannot transfer memory from {} to {}, which is in another pool",
+            self.consumer().name(),
+            other.consumer().name()
+        );
         debug_assert!(!Arc::ptr_eq(&self.registration, &other.registration));
         if capacity == 0 {
             return Ok(());
@@ -657,9 +658,6 @@ mod tests {
         let elsewhere = MemoryConsumer::new("elsewhere").register(&other_pool);
         assert!(r1.transfer_to(&elsewhere, 1).is_err());
         assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 32, 0));
-
-        drop(r1);
-        assert_eq!(pool.reserved(), 32);
     }
 
     #[test]

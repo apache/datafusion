@@ -773,20 +773,13 @@ mod tests {
         assert!(a.try_grow(1).is_err());
 
         assert_eq!(pool.reserved(), 85);
-        let mut reserved = tracked
-            .metrics()
-            .into_iter()
-            .map(|m| (m.name, m.reserved))
-            .collect::<Vec<_>>();
-        reserved.sort_unstable();
-        assert_eq!(
-            reserved,
-            [
-                ("a".to_string(), 25),
-                ("b".to_string(), 10),
-                ("unspillable".to_string(), 50)
-            ]
-        );
+        let setting = make_settings();
+        let _bound = setting.bind_to_scope();
+        assert_snapshot!(tracked.report_top(3), @r"
+        unspillable#[ID](can spill: false) consumed 50.0 B, peak 50.0 B,
+        a#[ID](can spill: true) consumed 25.0 B, peak 40.0 B,
+        b#[ID](can spill: true) consumed 10.0 B, peak 40.0 B.
+        ");
     }
 
     #[test]

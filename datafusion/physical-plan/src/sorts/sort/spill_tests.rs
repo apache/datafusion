@@ -615,8 +615,6 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     sorter.insert_batch(batch.clone()).await?;
     sorter.insert_batch(batch.clone()).await?;
     sorter.merge_reservation.free();
-    // The runs hand their batches over, so hold releases as a spill does
-    let hold = sorter.merge_pool.hold_releases();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
     // Verify every sort task exits before merging. Tokio can update its task
     // count shortly after the join completes.
@@ -645,7 +643,6 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     } else {
         drop(stream);
     }
-    drop(hold);
     drop(sorter);
     assert_eq!(runtime.memory_pool.reserved(), 0);
     Ok(())
@@ -700,8 +697,6 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         sorter.insert_batch(batch.clone()).await?;
     }
     sorter.merge_reservation.free();
-    // The runs hand their batches over, so hold releases as a spill does
-    let hold = sorter.merge_pool.hold_releases();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
     assert_eq!(
         runtime.memory_pool.reserved(),
@@ -719,7 +714,6 @@ async fn test_sort_preparation_keeps_output_reserved() -> Result<()> {
         None,
     )?;
     assert_eq!(concat_batches(&batches[0].schema(), &output)?, expected);
-    drop(hold);
     drop(sorter);
     drop(other);
     assert_eq!(runtime.memory_pool.reserved(), 0);
