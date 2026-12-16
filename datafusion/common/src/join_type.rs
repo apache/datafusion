@@ -34,8 +34,8 @@ pub enum JoinType {
     ///
     /// Note a cross join is an inner join with no condition, so every pair matches.
     ///
-    /// Output schema: all left fields followed by all right fields,
-    /// with their original nullability.
+    /// Output schema: all left fields followed by all right fields, with their
+    /// original nullability.
     Inner,
     /// Left Join - Returns all rows from the left table and matching rows from the right table.
     /// If no match, NULL values are returned for columns from the right table.
@@ -54,8 +54,8 @@ pub enum JoinType {
     /// For example, if table A has row X with no match in table B, the result will contain row X with NULL values for all of table B's columns.
     /// This join type preserves all records from both tables, making it useful when you need to see all data regardless of matches.
     ///
-    /// Output schema: all left fields followed by all right fields,
-    /// all nullable.
+    /// Output schema: all left fields followed by all right fields, all
+    /// nullable.
     Full,
     /// Left Semi Join - Returns rows from the left table that have matching rows in the right table.
     /// Only columns from the left table are returned.
@@ -88,8 +88,8 @@ pub enum JoinType {
     /// otherwise. Row-valued multi-column `NOT IN` and non-hash residual predicate
     /// null-aware mark semantics are not implemented.
     ///
-    /// Output schema: all left fields unchanged, followed by a
-    /// nullable Boolean field named `mark`.
+    /// Output schema: all left fields unchanged, followed by a nullable Boolean
+    /// field named `mark`.
     ///
     /// [1]: http://btw2017.informatik.uni-stuttgart.de/slidesandpapers/F1-10-37/paper_web.pdf
     LeftMark,
