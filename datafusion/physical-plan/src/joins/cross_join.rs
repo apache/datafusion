@@ -89,7 +89,12 @@ pub struct CrossJoinExec {
 }
 
 impl CrossJoinExec {
-    /// Create a new [CrossJoinExec].
+    /// Create a new [`CrossJoinExec`].
+    ///
+    /// # Output Schema
+    ///
+    /// A cross join follows the [output schema](datafusion_expr::Join#output-schema)
+    /// rules for inner joins.
     pub fn new(left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>) -> Self {
         // Use the shared helper (inner join) so metadata merges the same way as
         // the logical plan; merging it here independently let schemas diverge.

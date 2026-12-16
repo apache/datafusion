@@ -84,6 +84,9 @@ use crate::spill::spill_manager::SpillManager;
 /// NestedLoopJoinExec is a build-probe join operator designed for joins that
 /// do not have equijoin keys in their `ON` clause.
 ///
+/// See the logical [join output schema](datafusion_expr::Join#output-schema)
+/// for the schema before projection.
+///
 /// # Execution Flow
 ///
 /// ```text

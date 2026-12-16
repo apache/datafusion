@@ -226,8 +226,8 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
     }
 }
 
-/// Creates a schema for a join operation.
-/// The fields from the left side are first
+/// Builds the [join output schema](datafusion_expr::Join#output-schema)
+/// and maps each output column to its input side and index.
 pub fn build_join_schema(
     left: &Schema,
     right: &Schema,
@@ -2333,12 +2333,8 @@ impl BatchTransformer for BatchSplitter {
     }
 }
 
-/// When the order of the join inputs are changed, the output order of columns
-/// must remain the same.
-///
-/// Joins output columns from their left input followed by their right input.
-/// Thus if the inputs are reordered, the output columns must be reordered to
-/// match the original order.
+/// After swapping inputs, restores the column order defined by the original
+/// [join output schema](datafusion_expr::Join#output-schema).
 pub fn reorder_output_after_swap(
     plan: Arc<dyn ExecutionPlan>,
     left_schema: &Schema,
