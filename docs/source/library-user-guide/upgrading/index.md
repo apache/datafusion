@@ -29,6 +29,13 @@ SET datafusion.execution.enable_migration_aggregate = false;
 
 [#27743]: https://github.com/apache/datafusion/pull/27743
 
+### New field `distinct_count_upper_bound` added to `ColumnStatistics`
+
+Set `distinct_count_upper_bound` to `None` in exhaustive Rust
+`ColumnStatistics` and generated protobuf `ColumnStats` literals, or use
+`..Default::default()`. Populate this field only if you can prove an upper
+bound on the number of distinct non-null values. The wire format is compatible.
+
 ### `ParquetSink`s created by `ParquetFormat` no longer retain written file metadata
 
 `COPY` and `INSERT` no longer keep the `ParquetMetaData` of the files they
