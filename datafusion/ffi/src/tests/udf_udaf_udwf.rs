@@ -177,6 +177,19 @@ impl ScalarUDFImpl for PlacementUDF {
         }
     }
 
+    fn strictly_order_preserving(
+        &self,
+        inputs: &[ExprProperties],
+    ) -> datafusion_common::Result<bool> {
+        // Follow the input, which differs from the default of `false`.
+        match inputs {
+            [input] => Ok(input.strictly_order_preserving),
+            _ => datafusion_common::internal_err!(
+                "strictly_order_preserving requires exactly one input"
+            ),
+        }
+    }
+
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
         // Unlike the default which always folds, fold only a single small
         // non-null literal or an ascending pair, so the test catches
