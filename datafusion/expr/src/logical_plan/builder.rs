@@ -11,7 +11,9 @@ use std::iter::once;
 use std::sync::Arc;
 
 use crate::dml::CopyTo;
-use crate::expr::{Alias, PlannedReplaceSelectItem, Sort as SortExpr};
+use crate::expr::{
+    Alias, Exists, InSubquery, PlannedReplaceSelectItem, SetComparison, Sort as SortExpr,
+};
 use crate::expr_rewriter::{
     ColumnNormalizer, coerce_plan_expr_for_schema, normalize_col,
     normalize_col_with_schemas_and_ambiguity_check, normalize_cols, normalize_sorts,
@@ -974,7 +976,11 @@ impl LogicalPlanBuilder {
             );
 
             sort.expr.apply(|expr| {
-                if let Expr::ScalarSubquery(subquery) = expr {
+                if let Expr::ScalarSubquery(subquery)
+                | Expr::Exists(Exists { subquery, .. })
+                | Expr::InSubquery(InSubquery { subquery, .. })
+                | Expr::SetComparison(SetComparison { subquery, .. }) = expr
+                {
                     // A sort can demand a capture its SELECT list did not project.
                     missing_cols.extend(subquery.outer_ref_columns.iter().filter_map(
                         |capture| match capture {

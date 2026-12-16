@@ -442,8 +442,10 @@ logical_plan
 statement error DataFusion error: Error during planning: Too many columns! The subquery should only return one column: t2.t2_id, t2.t2_name
 SELECT t1_id, t1_name, t1_int, (select t2_id, t2_name FROM t2 WHERE t2.t2_id = t1.t1_int) FROM t1
 
-#subquery_not_allowed
-#In/Exist Subquery is not allowed in ORDER BY clause.
+# The legacy optimizer cannot place a correlated IN below the sort.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error
 SELECT t1_id, t1_name, t1_int FROM t1 order by t1_int in (SELECT t2_int FROM t2 WHERE t1.t1_id > t1.t1_int)
 ----
@@ -452,8 +454,35 @@ caused by
 Error during planning: In/Exist/SetComparison subquery can only be used in Projection, Filter, TableScan, Window functions, Aggregate and Join plan nodes, but was used in [Sort: t1.t1_int IN (<subquery>) ASC NULLS LAST]
 
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IIT
+SELECT t1_id, t1_int, t1_name FROM t1
+ORDER BY t1_int IN (SELECT t2_int FROM t2 WHERE t1.t1_id > t1.t1_int), t1_id
+----
+22 2 b
+44 4 d
+11 1 a
+33 3 c
+
+# The sort still needs t1_int after the projection.
+query I
+SELECT t1_id FROM t1
+ORDER BY EXISTS (SELECT 1 FROM t2 WHERE t2_int = t1_int LIMIT 1), t1_id
+----
+22
+44
+11
+33
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #non_aggregated_correlated_scalar_subquery
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error
 SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int) as t2_int from t1
 ----
@@ -462,6 +491,14 @@ caused by
 Error during planning: Correlated scalar subquery must be aggregated to return at most one row
 
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query error Scalar subquery returned more than one row
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int) as t2_int from t1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #non_aggregated_correlated_scalar_subquery_unique
 query II rowsort
@@ -502,6 +539,9 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 
 #non_aggregated_correlated_scalar_subquery_with_limit
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error
 SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 2) as t2_int from t1
 ----
@@ -510,6 +550,11 @@ caused by
 Error during planning: Correlated scalar subquery must be aggregated to return at most one row
 
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query error Scalar subquery returned more than one row
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 2) as t2_int from t1
 
 #non_aggregated_correlated_scalar_subquery_with_single_row
 # Snapshot of the legacy optimizer plan.
@@ -528,9 +573,6 @@ logical_plan
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_int]
 
-statement ok
-RESET datafusion.optimizer.enable_top_down_decorrelation;
-
 query TT
 explain SELECT t1_id from t1 where t1_int = (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1)
 ----
@@ -543,6 +585,26 @@ logical_plan
 06)----------Filter: t2.t2_int = outer_ref(t1.t1_int)
 07)------------TableScan: t2
 08)----TableScan: t1 projection=[t1_id, t1_int]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1) as t2_int from t1
+----
+11 1
+22 NULL
+33 3
+44 NULL
+
+query I rowsort
+SELECT t1_id from t1 where t1_int = (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1)
+----
+11
+33
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query TT
 explain SELECT t1_id, (SELECT a FROM (select 1 as a) WHERE a = t1.t1_int) as t2_int from t1
@@ -1158,7 +1220,10 @@ logical_plan
 10)--TableScan: t1 projection=[t1_id, t1_name]
 
 #exists_subquery_with_limit_over_union
-#not de-correlated, the union below the removed limit still holds outer references
+# The legacy plan keeps both correlations below the union.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id UNION ALL SELECT * FROM t2 WHERE upper(t2_name) = upper(t1.t1_name) LIMIT 1)
 ----
@@ -1176,6 +1241,19 @@ logical_plan
 11)------------Filter: upper(t2.t2_name) = upper(outer_ref(t1.t1_name))
 12)--------------TableScan: t2
 13)--TableScan: t1 projection=[t1_id, t1_name]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id UNION ALL SELECT * FROM t2 WHERE upper(t2_name) = upper(t1.t1_name) LIMIT 1)
+----
+11 a
+22 b
+44 d
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #simple_uncorrelated_scalar_subquery
 query TT
@@ -5134,7 +5212,10 @@ SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY w
 5 NULL
 
 # `-0.0 = 0.0` holds but a window partition keeps the two apart, so a float
-# `y` keeps the subquery correlated. The right answer is `(1, 2), (2, NULL), (5, NULL)`.
+# `y` keeps the subquery correlated.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 0.0), (2, -0.0)) AS v(id, f) WHERE v.f = CAST(win_outer.k - 1 AS DOUBLE)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
@@ -5144,9 +5225,36 @@ statement error DataFusion error: This feature is not implemented: Physical plan
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner WHERE win_inner.y = win_outer.k + CAST(random() * 0 AS INT)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
 # A lossy `CAST(f AS INT) = k` matches several `f` values for one outer row, so
-# the subquery stays correlated. The right answer is `(1, 2), (2, NULL), (5, NULL)`.
+# the subquery stays correlated.
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 0.0), (2, -0.0)) AS v(id, f) WHERE v.f = CAST(win_outer.k - 1 AS DOUBLE)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 2
+2 NULL
+5 NULL
+
+query II
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner WHERE win_inner.y = win_outer.k + CAST(random() * 0 AS INT)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 NULL
+
+query II
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 2
+2 NULL
+5 NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # A window over an aggregate with count bug handling stays correlated.
 statement ok
@@ -5219,8 +5327,24 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # A Filter that cannot be evaluated on an empty input.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a WHERE random() >= 0) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a WHERE random() >= 0) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # The same for EXISTS, NOT EXISTS and IN, which do not track count bug handling.
 # The right answers are `1, 2, 5`, no rows, and `1, 2, 5`.

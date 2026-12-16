@@ -99,9 +99,8 @@ impl AnalyzerRule for TopDownDecorrelation {
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
-        let result = demand::lower_guarded_dependents(frontier::rewrite(
-            pruned, &analysis, time_zone,
-        )?)?;
+        let result =
+            demand::lower_dependents(frontier::rewrite(pruned, &analysis, time_zone)?)?;
         OutputMap::checked(
             plan.schema(),
             result.schema(),

@@ -2306,13 +2306,15 @@ SET datafusion.execution.target_partitions = 4;
 # With the fix, the generator starts at 2, so the alias made inside the subquery
 # is `__datafusion_extracted_2` and the two names stay distinct.
 #
-# Keep this as `EXPLAIN` under `logical_plan_only`: an `InSubquery` expression
-# that survives decorrelation has no physical plan, so only the logical plan can
-# show the collision-free extracted aliases.
+# The legacy plan keeps IN as a subquery. Top-down decorrelation binds
+# the probe and the filter separately. Both plans need distinct aliases.
 #####################
 
 statement ok
 set datafusion.explain.logical_plan_only = true;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 query TT
 EXPLAIN
@@ -2343,6 +2345,67 @@ logical_plan
 10)------------------TableScan: simple_struct, partial_filters=[simple_struct.id = outer_ref(outer_t.id), get_field(simple_struct.s, Utf8("value")) > Int64(120)]
 11)--SubqueryAlias: outer_t
 12)----TableScan: simple_struct projection=[id]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+EXPLAIN
+SELECT
+    id,
+    id IN (
+        SELECT id
+        FROM (
+            SELECT id, s['label'] AS __datafusion_extracted_1
+            FROM simple_struct inner_t
+            WHERE s['value'] > 120 AND inner_t.id = outer_t.id
+        )
+        WHERE __datafusion_extracted_1 <> 'delta'
+        LIMIT 1
+    ) AS has_matching_label
+FROM simple_struct outer_t;
+----
+logical_plan
+01)Projection: outer_t.id, __datafusion_dependent_scalar((<subquery>), outer_t.id, outer_t.id) AS has_matching_label
+02)--Subquery:
+03)----MaterializedCte: name=__datafusion_mark_input
+04)------SubqueryAlias: inner_t
+05)--------Projection: simple_struct.id
+06)----------Limit: skip=0, fetch=1
+07)------------Filter: __datafusion_extracted_1 != Utf8("delta") AND __datafusion_extracted_2 > Int64(120) AND simple_struct.id = (<subquery>)
+08)--------------Subquery:
+09)----------------ScalarCapture: slot=0
+10)--------------Projection: get_field(simple_struct.s, Utf8("value")) AS __datafusion_extracted_2, simple_struct.id, get_field(simple_struct.s, Utf8("label")) AS __datafusion_extracted_1
+11)----------------TableScan: simple_struct projection=[id, s], partial_filters=[get_field(simple_struct.s, Utf8("value")) > Int64(120)]
+12)------Projection: __correlated_sq_1.mark AS IN
+13)--------LeftMark Join: __datafusion_mark_probe = __correlated_sq_1.__datafusion_mark_value
+14)----------ScalarCapture: slot=1
+15)----------SubqueryAlias: __correlated_sq_1
+16)------------Projection: inner_t.id AS __datafusion_mark_value
+17)--------------MaterializedCteScan: name=__datafusion_mark_input
+18)--SubqueryAlias: outer_t
+19)----TableScan: simple_struct projection=[id]
+
+query IB rowsort
+SELECT id, id IN (
+    SELECT id FROM (
+        SELECT id, s['label'] AS __datafusion_extracted_1
+        FROM simple_struct inner_t
+        WHERE s['value'] > 120 AND inner_t.id = outer_t.id
+    )
+    WHERE __datafusion_extracted_1 <> 'delta'
+    LIMIT 1
+) AS has_matching_label
+FROM simple_struct outer_t;
+----
+1 false
+2 true
+3 true
+4 false
+5 true
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 set datafusion.explain.logical_plan_only = false;

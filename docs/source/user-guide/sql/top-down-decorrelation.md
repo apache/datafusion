@@ -426,6 +426,10 @@ original values. Using the same key for sorting would let `v = 1` win.
   Parquet, Arrow IPC, CSV, JSON and Avro file listings. A file written in
   Arrow's streaming format still has an end. A live feed may never finish.
   Some equality-correlated `EXISTS` queries can use a streaming semi join.
+- For a single outer row, a correlated `EXISTS` can finish as soon as it
+  finds a match in a live feed. A scalar lookup can raise a cardinality
+  error on the second match. With just one match, the lookup may have to
+  wait for the feed to end.
 - A `StreamingTable` can supply a finite input. Use `with_infinite_table(true)`
   to tell the optimizer that a feed may never finish. A custom provider
   may first report an unbounded stream in its physical scan. Before

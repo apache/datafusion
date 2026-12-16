@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::utils::is_repeatable;
+use datafusion_expr::utils::at_most_one;
 use datafusion_expr::{Aggregate, FieldOrigin};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,10 +13,11 @@ enum EqualitySlot {
     Captured(Binding),
 }
 
-// ScalarSubqueryToJoin can group a scan once when each binding selects
-// at most one group. A buffered scan would still cost a pass per binding.
-pub(in crate::top_down_decorrelation) fn grouped_scalar(
+// ScalarSubqueryToJoin can match a unique row or group a scan once.
+// A buffered scan would still cost a pass per binding.
+pub(in crate::top_down_decorrelation) fn scalar_for_join(
     query: &Subquery,
+    projection_item: bool,
 ) -> Result<Option<Transformed<Expr>>> {
     let mut plan = &query.subquery;
     let mut projections = vec![];
@@ -41,13 +43,38 @@ pub(in crate::top_down_decorrelation) fn grouped_scalar(
             _ => break,
         }
     }
+    let passthrough = projections.iter().all(|e| matches!(e, Expr::Column(_)));
+    // A predicate rewrite can move an operand into a join condition
+    // before ScalarSubqueryToJoin has a chance to bind it.
+    if projection_item
+        && let LogicalPlan::Filter(filter) = plan.as_ref()
+        && passthrough
+        && at_most_one(plan)
+        && crate::decorrelate::is_partitionable_equality(
+            &filter.predicate,
+            filter.input.schema(),
+        )
+        && total(&filter.predicate, filter.input.schema(), true)?
+        && can_use_frontier(
+            &filter.input,
+            DependencyMode::None,
+            false,
+            RewriteContext {
+                scans: ScanMode::Snapshot,
+                ..Default::default()
+            }
+            .speculative(),
+        )?
+    {
+        return Ok(Some(Transformed::no(Expr::ScalarSubquery(query.clone()))));
+    }
     let LogicalPlan::Aggregate(aggregate) = plan.as_ref() else {
         return Ok(None);
     };
     if !aggregate.group_expr.is_empty() || !can_group_scan(aggregate)? {
         return Ok(None);
     }
-    if projections.iter().all(|e| matches!(e, Expr::Column(_))) {
+    if passthrough {
         return Ok(Some(Transformed::no(Expr::ScalarSubquery(query.clone()))));
     }
     // Only the requested groups should evaluate a fallible projection.

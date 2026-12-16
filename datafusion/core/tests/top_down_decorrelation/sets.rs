@@ -398,10 +398,12 @@ async fn series_keys_do_not_change_scalar_cardinality() -> DFResult<()> {
                  FROM (VALUES (5)) o(x)"
             );
             let error = ctx.sql(&sql).await?.collect().await.unwrap_err();
-            datafusion::common::assert_contains!(
-                error.to_string(),
+            let expected = if enabled {
+                "Scalar subquery returned more than one row"
+            } else {
                 "Correlated scalar subquery must be aggregated to return at most one row"
-            );
+            };
+            datafusion::common::assert_contains!(error.to_string(), expected);
         }
     }
     Ok(())

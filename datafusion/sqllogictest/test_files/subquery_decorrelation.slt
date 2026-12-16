@@ -290,12 +290,24 @@ statement ok
 INSERT INTO src VALUES (1, NULL, 'Europe'), (2, 1, 'Warsaw'), (3, 1, 'Paris');
 
 # non_aggregated_correlated_scalar_subquery_over_same_table
-# Expected result:
-# 1 Europe NULL
-# 2 Warsaw Europe
-# 3 Paris Europe
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Correlated scalar subquery must be aggregated to return at most one row
 SELECT id, name, (SELECT p.name FROM src p WHERE p.id = s.parent_id) AS parent_name FROM src s ORDER BY id;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query ITT
+SELECT id, name, (SELECT p.name FROM src p WHERE p.id = s.parent_id) AS parent_name FROM src s ORDER BY id;
+----
+1 Europe NULL
+2 Warsaw Europe
+3 Paris Europe
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE src;
@@ -568,17 +580,39 @@ statement ok
 INSERT INTO t2 VALUES (2, 7), (2, 9), (3, 5), (NULL, 1);
 
 # exists_in_aggregate_filter
-# Expected result:
-# 3
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)) AS n FROM t1;
 
 # correlated_scalar_subquery_in_aggregate_argument
-# Expected result:
-# p 9
-# q 14
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT t1.b, sum((SELECT max(t2.y) FROM t2 WHERE t2.a = t1.a)) AS s FROM t1 GROUP BY t1.b ORDER BY t1.b;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I
+SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)) AS n FROM t1;
+----
+3
+
+query II
+SELECT count(t1.a IN (SELECT y FROM t2 WHERE t2.a = t1.a)),
+       first_value(x ORDER BY EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a), x)
+FROM t1;
+----
+5 10
+
+query TI
+SELECT t1.b, sum((SELECT max(t2.y) FROM t2 WHERE t2.a = t1.a)) AS s FROM t1 GROUP BY t1.b ORDER BY t1.b;
+----
+p 9
+q 14
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE t1;
@@ -1282,11 +1316,23 @@ statement ok
 CREATE TABLE t2(a INT, y INT) AS VALUES (1, 5), (2, 3);
 
 # correlated_scalar_subquery_in_order_by
-# Expected result:
-# 2
-# 1
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes
 SELECT a FROM t1 ORDER BY (SELECT max(y) FROM t2 WHERE t2.a = t1.a);
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I
+SELECT a FROM t1 ORDER BY (SELECT max(y) FROM t2 WHERE t2.a = t1.a);
+----
+2
+1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE t1;
@@ -1387,11 +1433,46 @@ statement ok
 CREATE TABLE t2(a INT, y INT) AS VALUES (1, 5), (2, 7);
 
 # non_aggregated_correlated_scalar_subquery_over_another_table
-# Expected result:
-# 1 5
-# 2 7
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Correlated scalar subquery must be aggregated to return at most one row
 SELECT a, (SELECT y FROM t2 WHERE t2.a = t1.a) AS y FROM t1 ORDER BY a;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT a, (SELECT y FROM t2 WHERE t2.a = t1.a) AS y FROM t1 ORDER BY a;
+----
+1 5
+2 7
+
+# The independent slice excludes key 4 before each lookup.
+query II
+SELECT o.x, (SELECT v FROM (
+    SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) i(k,v)
+    ORDER BY k LIMIT 3
+) s WHERE s.k = o.x) AS answer
+FROM (VALUES (3), (4)) o(x) ORDER BY o.x;
+----
+3 30
+4 NULL
+
+# The outer sort ranks only the rows in the independent slice.
+query II
+SELECT o.x, (SELECT v FROM (
+    SELECT k, id, v FROM (
+        SELECT value AS k, value AS id, value * 11 AS v FROM generate_series(1, 6)
+    ) b ORDER BY id LIMIT 3 OFFSET 1
+) s WHERE s.k = o.x ORDER BY s.id DESC LIMIT 1) AS answer
+FROM (VALUES (2), (6)) o(x) ORDER BY o.x;
+----
+2 22
+6 NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE t1;

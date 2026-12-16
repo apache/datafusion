@@ -719,9 +719,10 @@ SELECT (SELECT id FROM items WHERE id = id % o.x)
 FROM (VALUES (5)) AS o(x);
 ```
 
-DataFusion previously returned all three rows for this scalar expression.
-It rejects the query during planning when it cannot guarantee at most one
-row or check the row count at execution.
+With top-down decorrelation disabled, DataFusion rejects this query during
+planning. With the option enabled, the second match raises a cardinality
+error at execution. If the subquery uses `ORDER BY`, `OFFSET` or `LIMIT`,
+DataFusion checks the rows that remain after those operations.
 
 With top-down decorrelation enabled, a scalar subquery in a `CASE` arm in a
 projection runs when an input row selects that arm. In this example both

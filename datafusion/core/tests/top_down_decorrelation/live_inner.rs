@@ -412,6 +412,12 @@ async fn repeated_calls_keep_the_limit_on_its_input() -> DFResult<()> {
     )
     .await?;
     check_input_reuse(
+        "(SELECT k FROM (SELECT k FROM live LIMIT 3) i WHERE k = o.x LIMIT 1)",
+        ["1", "1", "2", "NULL"],
+        3,
+    )
+    .await?;
+    check_input_reuse(
         "(SELECT count(*) FROM (SELECT k FROM live LIMIT 1) i WHERE k = o.x)",
         ["1", "1", "0", "0"],
         1,
@@ -520,6 +526,67 @@ async fn repeated_calls_release_a_pending_finite_input_on_cancellation() -> DFRe
     );
     drop(stream);
     assert_cancelled(&source.counts).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_live_request_can_stop_at_the_first_match() -> DFResult<()> {
+    for sql in [
+        "SELECT EXISTS (SELECT 1 FROM live WHERE k = o.x) FROM (VALUES (1)) o(x)",
+        "SELECT x FROM (VALUES (1)) o(x) WHERE NOT EXISTS (SELECT 1 FROM live WHERE k = o.x)",
+    ] {
+        let (ctx, feed, counts) = live_fixture(true)?;
+        feed.send(Ok(Some(1))).unwrap();
+        let batches = tokio::time::timeout(DEADLINE, ctx.sql(sql).await?.collect())
+            .await
+            .expect(sql)?;
+        if sql.contains("NOT EXISTS") {
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        } else {
+            assert_eq!(
+                ScalarValue::try_from_array(batches[0].column(0), 0)?,
+                ScalarValue::Boolean(Some(true))
+            );
+        }
+        assert_cancelled(&counts).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_filters_return_the_second_match_before_eof() -> DFResult<()> {
+    for (expr, cardinality_error) in [
+        ("EXISTS (SELECT k FROM live WHERE k <= o.x OFFSET 1)", false),
+        ("(SELECT k FROM live WHERE k <= o.x)", true),
+    ] {
+        let (ctx, source) = stream_fixture(true, true, 3)?;
+        let (feed, receive) = mpsc::unbounded_channel();
+        *source.feed.lock().unwrap() = Some(receive);
+        let sql = format!("SELECT {expr} FROM (VALUES (2)) o(x)");
+        let mut stream = ctx.sql(&sql).await?.execute_stream().await?;
+        feed.send(Ok(Some(1))).unwrap();
+        assert!(
+            tokio::time::timeout(MUST_WAIT, stream.next())
+                .await
+                .is_err()
+        );
+        feed.send(Ok(Some(2))).unwrap();
+        let result = tokio::time::timeout(DEADLINE, stream.next())
+            .await
+            .expect(&sql)
+            .unwrap();
+        if cardinality_error {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("more than one row"), "{err}");
+        } else {
+            assert_eq!(
+                ScalarValue::try_from_array(result?.column(0), 0)?,
+                ScalarValue::Boolean(Some(true))
+            );
+        }
+        drop(stream);
+        assert_cancelled(&source.counts).await;
+    }
     Ok(())
 }
 

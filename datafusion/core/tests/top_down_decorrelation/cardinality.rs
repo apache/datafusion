@@ -34,7 +34,12 @@ async fn scalar_lookup_fixes_the_entire_key_per_binding() -> DFResult<()> {
             .collect()
             .await
             .unwrap_err();
-        datafusion::common::assert_contains!(error.to_string(), "return at most one row");
+        let expected = if enabled {
+            "Scalar subquery returned more than one row"
+        } else {
+            "return at most one row"
+        };
+        datafusion::common::assert_contains!(error.to_string(), expected);
         for predicate in ["value = o.x - 3", "o.x - 3 = value", "value = abs(o.x - 3)"] {
             let result = ctx.sql(&query(predicate)).await?.collect().await?;
             datafusion::assert_batches_eq!(

@@ -10,7 +10,7 @@ use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, new_null_
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, and_kleene, filter_record_batch, is_not_null, not, or_kleene};
 use arrow::datatypes::Schema;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::get_row_at_idx;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{
@@ -37,6 +37,7 @@ use crate::execution_plan::{
     CardinalityEffect, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SchedulingType, reset_plan_states,
 };
+use crate::filter::FilterExec;
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{DisplayAs, DisplayFormatType, SendableRecordBatchStream};
 
@@ -346,7 +347,24 @@ impl DemandCache {
             ),
         );
         let execute = || async {
-            let plan = reset_plan_states(Arc::clone(template))?;
+            let mut plan = reset_plan_states(Arc::clone(template))?;
+            if *has_unbounded_input == Some(true) {
+                // The first two matches can land in different partitions.
+                // Waiting for either filter to fill a batch can hide a
+                // decisive row indefinitely on an open stream.
+                plan = plan
+                    .transform_up(|node| {
+                        if let Some(filter) = node.downcast_ref::<FilterExec>()
+                            && filter.input().boundedness().is_unbounded()
+                        {
+                            return Ok(Transformed::yes(Arc::new(
+                                filter.with_batch_size(1)?,
+                            )));
+                        }
+                        Ok(Transformed::no(node))
+                    })?
+                    .data;
+            }
             execute_scalar_subquery(plan, Arc::clone(&bound_context))
                 .await
                 .map_err(|error| DataFusionError::Shared(Arc::new(error)))

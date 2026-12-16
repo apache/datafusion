@@ -115,6 +115,165 @@ async fn independent_projection_keeps_the_filter_input() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn scalar_bodies_use_only_selected_bindings() -> DFResult<()> {
+    let ctx = enabled();
+    let source = "(VALUES (1, 9), (2, 7), (2, 8), (NULL, 4)) i(k, v)";
+    let scalar = format!("(SELECT v FROM {source} WHERE i.k IS NOT DISTINCT FROM o.x)");
+    let sql = format!(
+        "SELECT o.x, {scalar} AS v,
+            CASE WHEN o.y > 0 THEN
+                (SELECT v FROM {source} WHERE i.k = o.y ORDER BY v + o.y OFFSET 1)
+            END AS second
+         FROM (VALUES (1,2), (1,2), (2,1), (3,1), (NULL,2)) o(x,y)
+         WHERE o.x IS DISTINCT FROM 2 ORDER BY o.x"
+    );
+    assert_eq!(
+        rows(&ctx, &sql).await?,
+        [
+            ["1", "9", "8"],
+            ["1", "9", "8"],
+            ["3", "NULL", "NULL"],
+            ["NULL", "4", "8"]
+        ]
+    );
+    let err = rows(&ctx, &sql.replace("DISTINCT FROM 2", "DISTINCT FROM 3"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("more than one row"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_bodies_run_before_aggregation() -> DFResult<()> {
+    let ctx = enabled();
+    let scalar = "(SELECT v FROM (VALUES (1, 10), (1, 20), (2, 4)) i(k,v)
+                   WHERE i.k = o.x QUALIFY row_number() OVER (ORDER BY v DESC) = 1)";
+    let sql = format!(
+        "SELECT sum({scalar}) AS s, count(*) FILTER (WHERE {scalar} > 5) AS n
+         FROM (VALUES (1), (1), (2), (NULL)) o(x)"
+    );
+    assert_eq!(rows(&ctx, &sql).await?, [["44", "2"]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordered_bodies_after_an_independent_filter() -> DFResult<()> {
+    let ctx = enabled();
+    let values = "(VALUES (1, 10), (1, 11), (2, 20)) i(k,v)";
+    let sql = format!(
+        "SELECT o.x,
+               (SELECT v FROM {values} WHERE i.k = o.x ORDER BY v DESC LIMIT 1) AS v,
+               EXISTS (SELECT v FROM {values} WHERE i.k = o.x OFFSET 1) AS more,
+               11 IN (SELECT v FROM {values} WHERE i.k = o.x ORDER BY v LIMIT 1) AS first
+         FROM (VALUES (1), (2), (3)) o(x) WHERE o.x IN (1, 3) ORDER BY o.x"
+    );
+    assert_eq!(
+        rows(&ctx, &sql).await?,
+        [
+            ["1", "11", "true", "false"],
+            ["3", "NULL", "false", "false"]
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_join_binds_its_condition_before_null_extension() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT o.x, (
+                  SELECT coalesce(j.v, -1) FROM (VALUES (1)) i(id)
+                  LEFT JOIN (VALUES (1,1,7), (1,2,8), (1,2,9)) j(id,k,v)
+                    ON i.id = j.id AND j.k = o.x
+               ) AS matched
+               FROM (VALUES (1), (3), (NULL)) o(x) ORDER BY o.x";
+    assert_eq!(
+        rows(&ctx, sql).await?,
+        [["1", "7"], ["3", "-1"], ["NULL", "-1"]]
+    );
+    assert_eq!(
+        rows(&ctx, &sql.replace("LEFT JOIN", "JOIN")).await?,
+        [["1", "7"], ["3", "NULL"], ["NULL", "NULL"]]
+    );
+    let error = rows(&ctx, &sql.replace("(3)", "(2)")).await.unwrap_err();
+    assert!(error.to_string().contains("more than one row"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_scalar_stays_with_the_exists_filter() -> DFResult<()> {
+    let ctx = enabled();
+    let lookup = "(SELECT j.k FROM (VALUES (1)) j(k) WHERE j.k = i.k) IS NOT NULL";
+    for filter in [
+        format!("i.k = o.x AND {lookup}"),
+        format!("CASE WHEN {lookup} THEN i.k = o.x ELSE false END"),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN ask THEN EXISTS (
+                 SELECT 1 FROM (VALUES (1), (2)) i(k) WHERE {filter}
+             ) ELSE false END AS answer
+             FROM (VALUES (1, true), (2, true), (3, false)) o(x,ask) ORDER BY o.x"
+        );
+        assert_eq!(rows(&ctx, &sql).await?, [["true"], ["false"], ["false"]]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordered_bodies_with_nested_subqueries() -> DFResult<()> {
+    let ctx = enabled();
+    let inner = "SELECT i.k FROM generate_series(1, 3) i(k) WHERE i.k <= o.x
+                 AND EXISTS (SELECT 1 FROM (VALUES (1), (3)) j(k) WHERE j.k=i.k)
+                 ORDER BY i.k DESC LIMIT 1";
+    let sql = format!(
+        "SELECT o.x, CASE WHEN o.x > 0 THEN ({inner}) END AS v
+         FROM (VALUES (1), (2), (3)) o(x) ORDER BY o.x"
+    );
+    assert_eq!(
+        rows(&ctx, &sql).await?,
+        [["1", "1"], ["2", "1"], ["3", "3"]]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_scalar_probe_over_an_ordered_body() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT o.x, (SELECT 11) IN (
+                  SELECT v FROM (VALUES (1, 10), (1, 11), (2, NULL)) i(k,v)
+                  WHERE i.k = o.x ORDER BY v DESC LIMIT 1
+               ) AS flag FROM (VALUES (1), (2), (3)) o(x) ORDER BY o.x";
+    assert_eq!(
+        rows(&ctx, sql).await?,
+        [["1", "true"], ["2", "NULL"], ["3", "false"]]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_bodies_in_membership_probes_keep_their_guards() -> DFResult<()> {
+    let ctx = enabled();
+    let query = "(SELECT v FROM (VALUES (1, 10), (1, 11), (2, 20), (3, NULL)) d(k,v)
+                  WHERE k = o.y)";
+    let probe = "(SELECT v FROM (VALUES (1, 11), (2, 20), (2, 21)) p(k,v)
+                  WHERE k = o.x ORDER BY v)";
+    for op in ["IN", "= ANY"] {
+        let sql = format!(
+            "SELECT CASE WHEN o.x = 2 THEN false ELSE {probe} {op} {query} END AS flag
+             FROM (VALUES (1,1), (2,2), (1,3), (NULL,4)) o(x,y) ORDER BY o.y"
+        );
+        assert_eq!(
+            rows(&ctx, &sql).await?,
+            [["true"], ["false"], ["NULL"], ["false"]]
+        );
+        let err = rows(&ctx, &sql.replace("o.x = 2", "o.x = 1"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one row"), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn window_membership_stays_in_its_binding() -> DFResult<()> {
     let ctx = enabled();
     for sql in [
