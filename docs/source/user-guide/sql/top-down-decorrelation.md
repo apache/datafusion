@@ -104,8 +104,8 @@ Changing the guard to `o.x = 1` makes that lookup run and raises
 `Scalar subquery returned more than one row`.
 
 The third list contains only a `NULL`, so the comparison is unknown.
-On the fourth row the scalar returns `NULL` because it finds no match.
-The list is empty, so `IN` is false even for this value.
+The fourth list is empty, so `IN` is false. If evaluated, the scalar
+would return `NULL` because no key matches `o.x`.
 
 ### Computing grouping keys
 

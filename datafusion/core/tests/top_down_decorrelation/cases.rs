@@ -18,6 +18,8 @@ pub(super) enum Shape {
     GuardedScalar,
     NotInLeftJoin,
     ScalarSlice,
+    CountElseExists,
+    ScalarElseExists,
 }
 
 #[derive(Debug, Clone)]
@@ -98,62 +100,60 @@ impl Inputs {
 
     pub(super) fn query(&self, shape: Shape) -> Query {
         let [outer, inner, right] = &self.tables;
-        let on_key = || {
-            Expr::Compare(
-                Comparison::Equal,
-                Box::new(Expr::int_col(0, 0)),
-                Box::new(Expr::int_col(1, 0)),
-            )
+        let on_key = |op| compare(op, (0, 0), (1, 0));
+        let matching =
+            |input, op| select(input, Some(on_key(op)), vec![Expr::int_col(0, 0)]);
+        let count_rows = |input, filter| Relation::Select {
+            input: Box::new(input),
+            filter,
+            projection: Projection::Aggregate {
+                by: vec![],
+                values: vec![Aggregate::CountRows],
+            },
         };
         let outer = values(2, outer.clone());
         let inner = values(1, inner.clone());
         let outer_columns = vec![Expr::int_col(0, 0), Expr::int_col(0, 1)];
         let relation = match shape {
             Shape::Exists => {
-                let exists = select(inner, Some(on_key()), vec![Expr::int_col(0, 0)]);
+                let exists = matching(inner, Comparison::Equal);
                 select(outer, Some(Expr::Exists(Box::new(exists))), outer_columns)
             }
             Shape::Count => {
-                let count = Relation::Select {
-                    input: Box::new(inner),
-                    filter: Some(on_key()),
-                    projection: Projection::Aggregate {
-                        by: vec![],
-                        values: vec![Aggregate::CountRows],
-                    },
-                };
-                let mut projection = outer_columns;
-                projection.push(Expr::Scalar(Box::new(count)));
-                select(outer, None, projection)
+                let count = count_rows(inner, Some(on_key(Comparison::Equal)));
+                project_result(outer, outer_columns, Expr::Scalar(Box::new(count)))
             }
             Shape::IntersectAll => Relation::IntersectAll(
                 Box::new(inner),
                 Box::new(values(1, right.clone())),
             ),
             Shape::GuardedSetCount => {
-                let matching = |input| {
-                    select(
-                        input,
-                        Some(compare(Comparison::NullSafeEqual, (0, 0), (1, 0))),
-                        vec![Expr::int_col(0, 0)],
-                    )
-                };
-                let count = Relation::Select {
-                    input: Box::new(Relation::IntersectAll(
-                        Box::new(matching(inner)),
-                        Box::new(matching(values(1, right.clone()))),
+                let matches = Relation::IntersectAll(
+                    Box::new(matching(inner, Comparison::NullSafeEqual)),
+                    Box::new(matching(
+                        values(1, right.clone()),
+                        Comparison::NullSafeEqual,
                     )),
-                    filter: None,
-                    projection: Projection::Aggregate {
-                        by: vec![],
-                        values: vec![Aggregate::CountRows],
-                    },
-                };
+                );
+                let count = count_rows(matches, None);
                 project_result(outer, outer_columns, guarded_scalar(count))
             }
             Shape::GuardedScalar => {
-                let inner = select(inner, Some(on_key()), vec![Expr::int_col(0, 0)]);
+                let inner = matching(inner, Comparison::Equal);
                 project_result(outer, outer_columns, guarded_scalar(inner))
+            }
+            Shape::CountElseExists | Shape::ScalarElseExists => {
+                let scalar = if matches!(shape, Shape::CountElseExists) {
+                    count_rows(inner, Some(on_key(Comparison::NullSafeEqual)))
+                } else {
+                    matching(inner, Comparison::NullSafeEqual)
+                };
+                let exists = matching(values(1, right.clone()), Comparison::Equal);
+                let result = guarded(
+                    equals_one(Expr::Scalar(Box::new(scalar))),
+                    Expr::Exists(Box::new(exists)),
+                );
+                project_result(outer, outer_columns, result)
             }
             Shape::NotInLeftJoin => {
                 let join = Relation::Join {
@@ -178,13 +178,8 @@ impl Inputs {
                 )
             }
             Shape::ScalarSlice => {
-                let matching = select(
-                    inner,
-                    Some(compare(Comparison::NotEqual, (0, 0), (1, 0))),
-                    vec![Expr::int_col(0, 0)],
-                );
                 let slice = Relation::Slice {
-                    input: Box::new(matching),
+                    input: Box::new(matching(inner, Comparison::NotEqual)),
                     order_by: vec![0],
                     offset: 1,
                     fetch: 1,
@@ -227,16 +222,27 @@ fn compare(op: Comparison, left: (usize, usize), right: (usize, usize)) -> Expr 
     )
 }
 
-fn guarded_scalar(input: Relation) -> Expr {
+fn equals_one(expr: Expr) -> Expr {
+    Expr::Compare(
+        Comparison::Equal,
+        Box::new(expr),
+        Box::new(Expr::Literal(Value::Int(Some(1)))),
+    )
+}
+
+fn guarded(then: Expr, otherwise: Expr) -> Expr {
     Expr::Case {
-        when: Box::new(Expr::Compare(
-            Comparison::Equal,
-            Box::new(Expr::int_col(0, 1)),
-            Box::new(Expr::Literal(Value::Int(Some(1)))),
-        )),
-        then: Box::new(Expr::Scalar(Box::new(input))),
-        otherwise: Box::new(Expr::Literal(Value::Int(Some(-1)))),
+        when: Box::new(equals_one(Expr::int_col(0, 1))),
+        then: Box::new(then),
+        otherwise: Box::new(otherwise),
     }
+}
+
+fn guarded_scalar(input: Relation) -> Expr {
+    guarded(
+        Expr::Scalar(Box::new(input)),
+        Expr::Literal(Value::Int(Some(-1))),
+    )
 }
 
 fn project_result(input: Relation, mut columns: Vec<Expr>, result: Expr) -> Relation {

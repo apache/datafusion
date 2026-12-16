@@ -154,6 +154,8 @@ async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<
         Shape::GuardedScalar,
         Shape::NotInLeftJoin,
         Shape::ScalarSlice,
+        Shape::CountElseExists,
+        Shape::ScalarElseExists,
     ] {
         let mut rewritten = 0;
         let mut cardinality_errors = 0;
@@ -181,7 +183,7 @@ async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<
             )?;
         }
         assert!(rewritten > 0, "{shape:?} never exercised the rewrite");
-        if matches!(shape, Shape::GuardedScalar) {
+        if matches!(shape, Shape::GuardedScalar | Shape::ScalarElseExists) {
             assert!(
                 cardinality_errors > 0,
                 "the seeds never demanded a multi-row scalar"
