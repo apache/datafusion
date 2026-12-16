@@ -365,13 +365,18 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
                 table_alias = Some(alias.alias.clone());
                 plan_stack.push(alias.input.as_ref());
             }
-            LogicalPlan::Filter(filter) => {
+            // A predicate below an alias still names the inner relation.
+            LogicalPlan::Filter(filter) if table_alias.is_none() => {
                 if !filters.contains(&filter.predicate) {
                     filters.insert(filter.predicate.clone());
                 }
                 plan_stack.push(filter.input.as_ref());
             }
-            LogicalPlan::TableScan(table_scan) => {
+            // Moving a scan predicate into JOIN would also discard the
+            // slice that follows it.
+            LogicalPlan::TableScan(table_scan)
+                if table_scan.skip.is_none() && table_scan.fetch.is_none() =>
+            {
                 let table_schema = table_scan.source.schema();
                 let filter_schema = DFSchema::try_from_qualified_schema(
                     table_scan.table_name.clone(),
@@ -591,6 +596,27 @@ pub(crate) fn sqlite_date_trunc_to_sql(
     }
 
     Ok(None)
+}
+
+pub(super) fn has_slice_in_select(mut input: &LogicalPlan) -> bool {
+    loop {
+        input = match input {
+            LogicalPlan::Limit(_) => return true,
+            LogicalPlan::TableScan(scan) => {
+                return scan.fetch.is_some() || scan.skip.is_some();
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_some() => return true,
+            LogicalPlan::Sort(sort) => &sort.input,
+            LogicalPlan::Repartition(repartition) => &repartition.input,
+            LogicalPlan::SubqueryAlias(alias)
+                if matches!(alias.input.as_ref(), LogicalPlan::TableScan(_)) =>
+            {
+                &alias.input
+            }
+            LogicalPlan::Projection(projection) => &projection.input,
+            _ => return false,
+        }
+    }
 }
 
 /// A relation alias changes qualifiers but preserves field order. WHERE

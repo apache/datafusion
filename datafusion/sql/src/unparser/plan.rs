@@ -47,9 +47,9 @@ use datafusion_expr::table_function_expansion::{
 };
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, Join,
-    JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan,
-    Operator, Projection, SkipType, Sort, SortExpr, TableScan, Unnest,
-    UserDefinedLogicalNode, Window, expr::Alias,
+    JoinConstraint, JoinType, Limit, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCtePlan, Operator, Projection, SkipType, Sort, SortExpr, TableScan,
+    Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{
@@ -104,6 +104,172 @@ use std::{
 pub fn plan_to_sql(plan: &LogicalPlan) -> Result<ast::Statement> {
     let unparser = Unparser::default();
     unparser.plan_to_sql(plan)
+}
+
+enum RowLimit<'a> {
+    Expressions(&'a Limit),
+    Literal(usize, Option<usize>),
+}
+
+impl RowLimit<'_> {
+    fn literal(&self) -> Result<Option<(usize, Option<usize>)>> {
+        match self {
+            Self::Literal(skip, fetch) => Ok(Some((*skip, *fetch))),
+            Self::Expressions(limit) => {
+                match (limit.get_skip_type()?, limit.get_fetch_type()?) {
+                    (SkipType::Literal(skip), FetchType::Literal(fetch)) => {
+                        Ok(Some((skip, fetch)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
+    }
+
+    fn apply(&self, unparser: &Unparser, query: &mut QueryBuilder) -> Result<()> {
+        let number =
+            |n: usize| ast::Expr::value(ast::Value::Number(n.to_string(), false));
+        let (skip, fetch) = match self {
+            RowLimit::Expressions(limit) => (
+                limit
+                    .skip
+                    .as_ref()
+                    .map(|expr| unparser.expr_to_sql(expr))
+                    .transpose()?,
+                limit
+                    .fetch
+                    .as_ref()
+                    .map(|expr| unparser.expr_to_sql(expr))
+                    .transpose()?,
+            ),
+            RowLimit::Literal(skip, fetch) => {
+                ((*skip > 0).then(|| number(*skip)), fetch.map(number))
+            }
+        };
+        if let Some(fetch) = fetch {
+            query.limit(Some(fetch));
+        }
+        if let Some(value) = skip {
+            query.offset(Some(ast::Offset {
+                rows: ast::OffsetRows::None,
+                value,
+            }));
+        }
+        Ok(())
+    }
+}
+
+struct SelectModifiers<'a> {
+    input: &'a LogicalPlan,
+    sort: Option<&'a Sort>,
+    limit: Option<RowLimit<'a>>,
+}
+
+impl<'a> SelectModifiers<'a> {
+    // SQL sorts before taking a slice. A sort above a slice or two
+    // limits we cannot combine need separate SELECT blocks.
+    fn collect(mut input: &'a LogicalPlan) -> Result<Self> {
+        let mut sort = None;
+        let mut limit: Option<RowLimit<'a>> = None;
+        loop {
+            let (child, order, inner) = match input {
+                LogicalPlan::Limit(node) => {
+                    (&node.input, None, Some(RowLimit::Expressions(node)))
+                }
+                LogicalPlan::Sort(node) => (
+                    &node.input,
+                    Some(node),
+                    node.fetch.map(|n| RowLimit::Literal(0, Some(n))),
+                ),
+                _ => break,
+            };
+            // A later sort supersedes a simple ordering, but a computed
+            // key can fail or have observable effects.
+            if sort.is_some()
+                && (inner.is_some()
+                    || order.is_some_and(|s| {
+                        s.expr
+                            .iter()
+                            .any(|key| !matches!(key.expr, Expr::Column(_)))
+                    }))
+            {
+                break;
+            }
+            if let Some(inner) = inner {
+                limit = Some(if let Some(outer) = &limit {
+                    let (Some((skip, fetch)), Some((inner_skip, inner_fetch))) =
+                        (outer.literal()?, inner.literal()?)
+                    else {
+                        break;
+                    };
+                    let (skip, fetch) =
+                        combine_limit(skip, fetch, inner_skip, inner_fetch);
+                    // The SQL planner accepts each OFFSET as an Int64.
+                    if i64::try_from(skip).is_err() {
+                        break;
+                    }
+                    RowLimit::Literal(skip, fetch)
+                } else {
+                    inner
+                });
+            }
+            sort = sort.or(order);
+            input = child;
+        }
+        Ok(Self { input, sort, limit })
+    }
+
+    fn needs_subquery(&self, inputs: &SelectInputs) -> bool {
+        if self.sort.is_none() && self.limit.is_none() {
+            return false;
+        }
+        match self.input {
+            LogicalPlan::Sort(_) => true,
+            // This projection already wraps its input. The sort may read
+            // columns that the projection omits from the output.
+            LogicalPlan::Projection(_)
+                if matches!(inputs, SelectInputs::ProjectionInput(_)) =>
+            {
+                false
+            }
+            // A qualified ORDER BY key needs the projected column in FROM.
+            LogicalPlan::SubqueryAlias(alias)
+                if self.sort.is_some()
+                    && matches!(alias.input.as_ref(), LogicalPlan::Projection(_)) =>
+            {
+                true
+            }
+            input => super::utils::has_slice_in_select(input),
+        }
+    }
+
+    fn apply(
+        &self,
+        unparser: &Unparser,
+        query: &mut Option<QueryBuilder>,
+        agg: Option<&Aggregate>,
+    ) -> Result<()> {
+        if self.sort.is_none() && self.limit.is_none() {
+            return Ok(());
+        }
+        let Some(query) = query else {
+            return internal_err!("ORDER BY and LIMIT require a statement context.");
+        };
+        if let Some(sort) = self.sort {
+            let keys = sort
+                .expr
+                .iter()
+                .map(|key| {
+                    Unparser::unproject_sort_expr_in_scope(key.clone(), agg, &sort.input)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            query.order_by(unparser.sorts_to_sql(&keys, Some(&sort.input))?);
+        }
+        if let Some(limit) = &self.limit {
+            limit.apply(unparser, query)?;
+        }
+        Ok(())
+    }
 }
 
 /// Aggregate-expression scope for one rendered SELECT block.
@@ -1558,243 +1724,34 @@ impl Unparser<'_> {
                 if self.dialect.unnest_as_lateral_flatten() {
                     Self::collect_flatten_aliases(p.input.as_ref(), select);
                 }
-                // Walk down through consecutive Sort/Limit nodes, greedily
-                // absorbing what can be folded into the SELECT we're
-                // building around the Aggregate. A single SQL SELECT can
-                // carry at most one `ORDER BY` (applied before `LIMIT`),
-                // so the safe shape between us and the Aggregate is
-                // `Limit* Sort?` (outer→inner). We stop at the first node
-                // that would violate this; that node becomes the
-                // subquery boundary, and recursion (seeing
-                // `already_projected = true`) wraps it in a derived
-                // relation. If we walk all the way to a non-Sort/non-Limit
-                // terminator, the entire chain folds into one SELECT.
-                //
-                // Stacked Sorts with nothing between them collapse to the
-                // outermost — the same simplification `EnforceSorting`
-                // applies on the physical side — but only when no Limit
-                // has been absorbed since the previous Sort, since the
-                // inner Sort would otherwise be determining which rows
-                // the Limit keeps.
-                //
-                // The fold is collected here without touching `query`
-                // (apart from non-literal direct Limits, which don't
-                // depend on projection form). Once we know whether every
-                // Sort/Limit was absorbed we can pick the right
-                // projection form and emit `ORDER BY` with or without
-                // unprojection.
-                let mut cur = p.input.as_ref();
-                let mut absorbed_sort: Option<&Sort> = None;
-                let mut combined_skip: usize = 0;
-                let mut combined_fetch: Option<usize> = None;
-                let mut have_combined_limit = false;
-                let mut have_direct_limit = false;
-                let mut have_order_by = false;
-                loop {
-                    match cur {
-                        LogicalPlan::Limit(limit) => {
-                            if have_order_by {
-                                // Limit-below-Sort: `ORDER BY … LIMIT N`
-                                // would apply the sort first, but the
-                                // logical plan applies the Limit first.
-                                break;
-                            }
-                            let skip_lit = limit.get_skip_type()?;
-                            let fetch_lit = limit.get_fetch_type()?;
-                            match (skip_lit, fetch_lit) {
-                                (SkipType::Literal(s), FetchType::Literal(f)) => {
-                                    if have_direct_limit {
-                                        break;
-                                    }
-                                    if have_combined_limit {
-                                        // outer = already-accumulated;
-                                        // inner = this Limit. Same merge
-                                        // rule as the optimizer.
-                                        let (cs, cf) = combine_limit(
-                                            combined_skip,
-                                            combined_fetch,
-                                            s,
-                                            f,
-                                        );
-                                        combined_skip = cs;
-                                        combined_fetch = cf;
-                                    } else {
-                                        combined_skip = s;
-                                        combined_fetch = f;
-                                        have_combined_limit = true;
-                                    }
-                                }
-                                _ => {
-                                    if have_combined_limit || have_direct_limit {
-                                        // Cannot safely merge a
-                                        // non-literal Limit with a prior
-                                        // one; let recursion handle it.
-                                        break;
-                                    }
-                                    let Some(query_ref) = query.as_mut() else {
-                                        return internal_err!(
-                                            "Limit operator only valid in a statement context."
-                                        );
-                                    };
-                                    if let Some(fetch) = &limit.fetch {
-                                        query_ref.limit(Some(self.expr_to_sql(fetch)?));
-                                    }
-                                    if let Some(skip) = &limit.skip {
-                                        query_ref.offset(Some(ast::Offset {
-                                            rows: ast::OffsetRows::None,
-                                            value: self.expr_to_sql(skip)?,
-                                        }));
-                                    }
-                                    have_direct_limit = true;
-                                }
-                            }
-                            cur = limit.input.as_ref();
-                        }
-                        LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
-                            // `Sort { fetch }` is logically
-                            // `Limit(fetch) -> Sort`. Try to absorb the
-                            // virtual Limit first; only if that succeeds
-                            // do we absorb the Sort. Otherwise we'd
-                            // silently drop the fetch.
-                            let fetch = sort.fetch.expect("guarded above");
-                            if have_order_by {
-                                // The virtual Limit would sit below an
-                                // already-absorbed outer Sort.
-                                break;
-                            }
-                            if have_direct_limit {
-                                // Cannot combine a literal fetch with a
-                                // non-literal direct Limit; let the
-                                // derived subquery preserve both.
-                                break;
-                            }
-                            if have_combined_limit {
-                                let (cs, cf) = combine_limit(
-                                    combined_skip,
-                                    combined_fetch,
-                                    0,
-                                    Some(fetch),
-                                );
-                                combined_skip = cs;
-                                combined_fetch = cf;
-                            } else {
-                                combined_skip = 0;
-                                combined_fetch = Some(fetch);
-                                have_combined_limit = true;
-                            }
-                            // Now the Sort itself. We know
-                            // `!have_order_by` from the check above.
-                            absorbed_sort = Some(sort);
-                            have_order_by = true;
-                            cur = sort.input.as_ref();
-                        }
-                        LogicalPlan::Sort(sort) => {
-                            // Sort without `fetch`.
-                            if have_order_by {
-                                // Outer Sort already absorbed; the inner
-                                // Sort is reordered by it and is
-                                // conventionally dropped, matching
-                                // `EnforceSorting` on the physical side.
-                                cur = sort.input.as_ref();
-                                continue;
-                            }
-                            absorbed_sort = Some(sort);
-                            have_order_by = true;
-                            cur = sort.input.as_ref();
-                        }
-                        _ => break,
-                    }
-                }
-
-                // `fully_absorbed` is the bottom-up algorithm's "walked
-                // all the way to the terminator without stopping": the
-                // Aggregate/Window will live in the same SELECT as this
-                // Projection, so we can unproject sort exprs and let
-                // `reconstruct_select_statement` claim it.
-                let fully_absorbed =
-                    !matches!(cur, LogicalPlan::Limit(_) | LogicalPlan::Sort(_));
+                let modifiers = SelectModifiers::collect(&p.input)?;
+                let fully_absorbed = !modifiers.needs_subquery(&self.inputs);
                 let found_agg =
                     self.reconstruct_select_statement(plan, p, select, fully_absorbed)?;
-
-                // Whether to bother emitting the absorbed clauses: only
-                // if there's an Aggregate either claimed in this SELECT
-                // or about to live in a derived subquery below us. If
-                // there's nothing aggregate-like to fold over, fall
-                // through and let the normal recursion handle the
-                // Projection's input.
                 let agg_below =
                     !fully_absorbed && find_agg_node_within_select(plan, true).is_some();
                 if !(found_agg || agg_below) {
-                    return self.select_to_sql_recursively(
-                        p.input.as_ref(),
-                        query,
-                        select,
-                        relation,
-                    );
+                    return self
+                        .select_to_sql_recursively(&p.input, query, select, relation);
                 }
 
-                if let Some(sort) = absorbed_sort {
-                    let Some(query_ref) = query.as_mut() else {
-                        return internal_err!(
-                            "Sort operator only valid in a statement context."
-                        );
-                    };
-                    let sort_exprs: Vec<SortExpr> = if fully_absorbed {
-                        let agg =
-                            find_agg_node_within_select(plan, select.already_projected());
-                        sort.expr
-                            .iter()
-                            .map(|sort_expr| {
-                                Self::unproject_sort_expr_in_scope(
-                                    sort_expr.clone(),
-                                    agg,
-                                    sort.input.as_ref(),
-                                )
-                            })
-                            .collect::<Result<Vec<_>>>()?
-                    } else {
-                        sort.expr.clone()
-                    };
-                    query_ref.order_by(self.sorts_to_sql(&sort_exprs, None)?);
-                }
-                if have_combined_limit {
-                    let Some(query_ref) = query.as_mut() else {
-                        return internal_err!(
-                            "Limit operator only valid in a statement context."
-                        );
-                    };
-                    if let Some(fetch) = combined_fetch {
-                        query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
-                            fetch.to_string(),
-                            false,
-                        ))));
-                    }
-                    if combined_skip > 0 {
-                        query_ref.offset(Some(ast::Offset {
-                            rows: ast::OffsetRows::None,
-                            value: ast::Expr::value(ast::Value::Number(
-                                combined_skip.to_string(),
-                                false,
-                            )),
-                        }));
-                    }
-                }
-
-                self.select_to_sql_recursively(cur, query, select, relation)
+                let agg = if found_agg {
+                    find_agg_node_within_select(plan, true)
+                } else {
+                    None
+                };
+                modifiers.apply(self, query, agg)?;
+                self.select_to_sql_recursively(modifiers.input, query, select, relation)
             }
             LogicalPlan::Filter(filter) => {
-                if let SelectInputs::FilterInput(fields) = &self.inputs {
-                    let source = match filter.input.as_ref() {
-                        LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
-                        input => input,
-                    };
-                    if matches!(source, LogicalPlan::Projection(_)) {
-                        if !select.already_projected() {
-                            select.project_source(source.schema().fields().len());
-                        }
-                        select.selection(Some(self.expr_to_sql(&filter.predicate)?));
-                        return self.derive_bound_input(&filter.input, relation, fields);
+                if let SelectInputs::FilterInput { input, fields } = &self.inputs
+                    && Arc::ptr_eq(input, &filter.input)
+                {
+                    if !select.already_projected() {
+                        select.project_source(filter.input.schema().fields().len());
                     }
+                    select.selection(Some(self.expr_to_sql(&filter.predicate)?));
+                    return self.derive_bound_input(&filter.input, relation, fields);
                 }
                 let window = find_window_nodes_within_select(
                     plan,
@@ -1831,93 +1788,34 @@ impl Unparser<'_> {
                     relation,
                 )
             }
-            LogicalPlan::Limit(limit) => {
-                // Limit can be top-level plan for derived table
+            LogicalPlan::Limit(_) | LogicalPlan::Sort(_) => {
                 if select.already_projected() {
+                    let alias = match plan {
+                        LogicalPlan::Limit(_) => "derived_limit",
+                        _ => "derived_sort",
+                    };
                     return self.derive_with_dialect_alias(
-                        "derived_limit",
+                        alias,
                         plan,
                         relation,
                         false,
                         vec![],
                     );
                 }
-                if let Some(fetch) = &limit.fetch {
-                    let Some(query) = query.as_mut() else {
-                        return internal_err!(
-                            "Limit operator only valid in a statement context."
-                        );
-                    };
-                    query.limit(Some(self.expr_to_sql(fetch)?));
-                }
-
-                if let Some(skip) = &limit.skip {
-                    let Some(query) = query.as_mut() else {
-                        return internal_err!(
-                            "Offset operator only valid in a statement context."
-                        );
-                    };
-
-                    query.offset(Some(ast::Offset {
-                        rows: ast::OffsetRows::None,
-                        value: self.expr_to_sql(skip)?,
-                    }));
-                }
-
-                self.select_to_sql_recursively(
-                    limit.input.as_ref(),
-                    query,
-                    select,
-                    relation,
-                )
-            }
-            LogicalPlan::Sort(sort) => {
-                // Sort can be top-level plan for derived table
-                if select.already_projected() {
-                    return self.derive_with_dialect_alias(
-                        "derived_sort",
-                        plan,
-                        relation,
-                        false,
-                        vec![],
-                    );
-                }
-
-                let Some(query_ref) = query else {
-                    return internal_err!(
-                        "Sort operator only valid in a statement context."
-                    );
+                let modifiers = SelectModifiers::collect(plan)?;
+                let nested = modifiers.needs_subquery(&self.inputs);
+                let agg = if nested {
+                    None
+                } else {
+                    find_agg_node_within_select(plan, false)
                 };
-
-                if let Some(fetch) = sort.fetch {
-                    query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
-                        fetch.to_string(),
-                        false,
-                    ))));
+                modifiers.apply(self, query, agg)?;
+                let input = modifiers.input;
+                if nested {
+                    select.project_source(input.schema().fields().len());
+                    return self.derive_relation_input(input, relation);
                 }
-
-                let agg = find_agg_node_within_select(plan, select.already_projected());
-                // unproject sort expressions
-                let sort_exprs: Vec<SortExpr> = sort
-                    .expr
-                    .iter()
-                    .map(|sort_expr| {
-                        Self::unproject_sort_expr_in_scope(
-                            sort_expr.clone(),
-                            agg,
-                            sort.input.as_ref(),
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                query_ref.order_by(self.sorts_to_sql(&sort_exprs, Some(&sort.input))?);
-
-                self.select_to_sql_recursively(
-                    sort.input.as_ref(),
-                    query,
-                    select,
-                    relation,
-                )
+                self.select_to_sql_recursively(input, query, select, relation)
             }
             LogicalPlan::Aggregate(agg) => {
                 // Aggregation can be already handled in the projection case
@@ -2518,6 +2416,9 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
+        if select.already_projected() && (scan.skip.is_some() || scan.fetch.is_some()) {
+            return self.derive_relation_input(plan, relation);
+        }
         if let Some(unparsed_table_scan) =
             self.unparse_table_scan_pushdown(plan, None, select.already_projected())?
         {
@@ -2727,92 +2628,38 @@ impl Unparser<'_> {
         }
     }
 
-    /// Walk through transparent nodes (Limit, Sort) between the outer
-    /// Projection and the Unnest, applying their SQL modifiers (LIMIT,
-    /// OFFSET, ORDER BY) to the query builder. Returns the `Unnest` node
-    /// and a reference to the enclosing `LogicalPlan` for recursion, or
-    /// `Ok(None)` if no Unnest is found.
-    ///
-    /// By processing Limit/Sort inline and then recursing into the Unnest
-    /// plan directly, we bypass the normal Limit/Sort handlers which would
-    /// create unwanted derived subqueries (since `already_projected` is
-    /// set at the point this is called).
+    // UNNEST can share the outer SELECT only when its modifiers fit there too.
     fn peel_to_unnest_with_modifiers<'a>(
         &self,
         plan: &'a LogicalPlan,
         query: &mut Option<QueryBuilder>,
         flatten_alias: Option<&str>,
     ) -> Result<Option<(&'a Unnest, &'a LogicalPlan)>> {
-        match plan {
-            LogicalPlan::Unnest(unnest) => Ok(Some((unnest, plan))),
-            LogicalPlan::Limit(limit) => {
-                if let Some(fetch) = &limit.fetch
-                    && let Some(q) = query.as_mut()
-                {
-                    q.limit(Some(self.expr_to_sql(fetch)?));
-                }
-                if let Some(skip) = &limit.skip
-                    && let Some(q) = query.as_mut()
-                {
-                    q.offset(Some(ast::Offset {
-                        rows: ast::OffsetRows::None,
-                        value: self.expr_to_sql(skip)?,
-                    }));
-                }
-                self.peel_to_unnest_with_modifiers(
-                    limit.input.as_ref(),
-                    query,
-                    flatten_alias,
-                )
+        let modifiers = SelectModifiers::collect(plan)?;
+        let LogicalPlan::Unnest(unnest) = modifiers.input else {
+            return Ok(None);
+        };
+        if let Some(query) = query {
+            if let Some(limit) = modifiers.limit {
+                limit.apply(self, query)?;
             }
-            LogicalPlan::Sort(sort) => {
-                let Some(query_ref) = query.as_mut() else {
-                    return internal_err!(
-                        "Sort between Projection and Unnest requires a statement context."
-                    );
-                };
-                if let Some(fetch) = sort.fetch {
-                    query_ref.limit(Some(ast::Expr::value(ast::Value::Number(
-                        fetch.to_string(),
-                        false,
-                    ))));
+            if let Some(sort) = modifiers.sort {
+                let mut keys = sort.expr.clone();
+                if let Some(alias) = flatten_alias {
+                    for key in &mut keys {
+                        key.expr = unproject_unnest_expr_as_flatten_value(
+                            key.expr.clone(),
+                            unnest,
+                            alias,
+                        )?;
+                    }
                 }
-                // When a flatten_alias is provided, rewrite
-                // __unnest_placeholder(...) columns in sort expressions to
-                // alias.VALUE so ORDER BY references the FLATTEN output.
-                let unnest_node = match sort.input.as_ref() {
-                    LogicalPlan::Unnest(u) => Some(u),
-                    _ => find_unnest_node_within_select(sort.input.as_ref()),
-                };
-                let sort_exprs = if let Some(alias) = flatten_alias
-                    && let Some(unnest) = unnest_node
-                {
-                    sort.expr
-                        .iter()
-                        .map(|s| {
-                            let rewritten = unproject_unnest_expr_as_flatten_value(
-                                s.expr.clone(),
-                                unnest,
-                                alias,
-                            )?;
-                            Ok(SortExpr {
-                                expr: rewritten,
-                                ..s.clone()
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    sort.expr.clone()
-                };
-                query_ref.order_by(self.sorts_to_sql(&sort_exprs, None)?);
-                self.peel_to_unnest_with_modifiers(
-                    sort.input.as_ref(),
-                    query,
-                    flatten_alias,
-                )
+                query.order_by(self.sorts_to_sql(&keys, None)?);
             }
-            _ => Ok(None),
+        } else if modifiers.sort.is_some() || modifiers.limit.is_some() {
+            return internal_err!("ORDER BY and LIMIT require a statement context.");
         }
+        Ok(Some((unnest, modifiers.input)))
     }
 
     /// Search an expression tree for an unnest placeholder column reference.

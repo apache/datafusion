@@ -39,6 +39,84 @@ async fn run_with_postgres_dialect(sql: &str) -> DFResult<Vec<RecordBatch>> {
 }
 
 #[tokio::test]
+async fn reconstructed_slice_filters_the_projected_key() -> DFResult<()> {
+    for key in ["k", "key_value"] {
+        let query = format!(
+            "SELECT o.k, (SELECT SUM(i.v) FROM (
+                 SELECT NULLIF(v % 4, 0) AS {key}, v FROM generate_series(0, 9) r(v)
+                 ORDER BY v DESC LIMIT 5 OFFSET 1
+             ) i WHERE i.{key} IS NOT DISTINCT FROM o.k) AS n
+             FROM (VALUES (NULL::BIGINT), (1), (3), (4)) o(k)"
+        );
+        for sql in original_and_optimized_sql(&query).await? {
+            datafusion::assert_batches_sorted_eq!(
+                [
+                    "+---+----+",
+                    "| k | n  |",
+                    "+---+----+",
+                    "|   | 12 |",
+                    "| 1 | 5  |",
+                    "| 3 | 7  |",
+                    "| 4 |    |",
+                    "+---+----+",
+                ],
+                &run_with_postgres_dialect(&sql).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_slice_orders_by_a_hidden_expression() -> DFResult<()> {
+    for (value, rows) in [
+        ("a.k", ["| 2 |", "| 7 |", "| 4 |"]),
+        ("8 - a.k", ["| 6 |", "| 1 |", "| 4 |"]),
+    ] {
+        let query = format!(
+            "SELECT {value} AS p FROM (
+                 SELECT value AS k, value FROM generate_series(1, 7)
+             ) a INNER JOIN (VALUES (1, 6), (2, 3), (3, 5), (4, 1),
+                                    (5, 7), (6, 4), (7, 2)) b(value, k)
+             ON a.value = b.value
+             ORDER BY (a.k + b.k) % 4, b.k DESC LIMIT 3 OFFSET 2"
+        );
+        let frame = enabled().sql(&query).await?;
+        let plan = frame.logical_plan().clone();
+        let optimized = frame.into_optimized_plan()?;
+        for plan in [&plan, &optimized] {
+            let sql = datafusion::sql::unparser::plan_to_sql(plan)?.to_string();
+            datafusion::assert_batches_eq!(
+                [
+                    "+---+", "| p |", "+---+", rows[0], rows[1], rows[2], "+---+"
+                ],
+                &run_with_postgres_dialect(&sql).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconstructed_slice_limits_the_sorted_input() -> DFResult<()> {
+    for query in [
+        "SELECT v FROM generate_series(0, 9) r(v) ORDER BY v LIMIT 2 OFFSET 2",
+        "SELECT k + 1 AS v FROM (
+             SELECT a AS k, b AS j FROM (VALUES (1, 5), (2, 4), (3, 3), (4, 6), (5, 8)) t(a, b)
+             ORDER BY k LIMIT 4
+         ) ORDER BY j DESC LIMIT 2 OFFSET 1",
+    ] {
+        for sql in original_and_optimized_sql(query).await? {
+            datafusion::assert_batches_eq!(
+                ["+---+", "| v |", "+---+", "| 2 |", "| 3 |", "+---+"],
+                &run_with_postgres_dialect(&sql).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconstructed_aggregate_keeps_intervening_rows() -> DFResult<()> {
     let values = "(VALUES (1, 1), (1, 1), (1, NULL), (2, 3), (2, 2), (3, NULL)) o(g, x)";
     let query = format!(

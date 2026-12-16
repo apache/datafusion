@@ -113,7 +113,12 @@ pub(super) enum SelectInputs {
     Mark(Arc<MarkInput>),
     Passthrough(Arc<Self>),
     Derived(Arc<InputFields>),
-    FilterInput(Arc<InputFields>),
+    // A HAVING filter and a WHERE filter can share a SELECT. Only the
+    // filter that owns this input should create its derived table.
+    FilterInput {
+        input: Arc<LogicalPlan>,
+        fields: Arc<InputFields>,
+    },
     ProjectionInput(Arc<InputFields>),
     Reader(Arc<InputFields>),
 }
@@ -280,7 +285,7 @@ impl SelectInputs {
                 }
             }
             Self::Derived(input)
-            | Self::FilterInput(input)
+            | Self::FilterInput { fields: input, .. }
             | Self::ProjectionInput(input)
             | Self::Reader(input) => {
                 let Some(slot) = input.schema.maybe_index_of_column(column) else {
@@ -288,7 +293,7 @@ impl SelectInputs {
                 };
                 if column.relation.is_none() {
                     input.schema.field_with_unqualified_name(&column.name)?;
-                    if matches!(self, Self::FilterInput(_) | Self::ProjectionInput(_))
+                    if matches!(self, Self::FilterInput { .. } | Self::ProjectionInput(_))
                         && input.slots[slot].name == column.name
                     {
                         return Ok(None);
@@ -351,7 +356,8 @@ impl Unparser<'_> {
             LogicalPlan::Sort(_) => Some("derived_sort"),
             LogicalPlan::Distinct(_) => Some("derived_distinct"),
             LogicalPlan::Filter(filter)
-                if self.requires_window_subquery(&filter.input) =>
+                if self.requires_window_subquery(&filter.input)
+                    || super::utils::has_slice_in_select(&filter.input) =>
             {
                 None
             }
@@ -428,6 +434,7 @@ impl Unparser<'_> {
                 // passes through its result under the same name.
                 let window = self.requires_window_subquery(input);
                 if window
+                    || super::utils::has_slice_in_select(input)
                     || super::utils::filter_uses_projection(filter, input)
                     || (projected
                         && qualifier.is_none()
@@ -445,11 +452,14 @@ impl Unparser<'_> {
                     } else {
                         qualifier
                     };
-                    return Ok(SelectInputs::FilterInput(self.projection_fields(
-                        schema,
-                        qualifier,
-                        "derived_projection",
-                    )?));
+                    return Ok(SelectInputs::FilterInput {
+                        input: Arc::clone(&filter.input),
+                        fields: self.projection_fields(
+                            schema,
+                            qualifier,
+                            "derived_projection",
+                        )?,
+                    });
                 }
                 let marks = match marks {
                     MarkUse::Output => MarkUse::Filter(&filter.predicate),
@@ -499,9 +509,11 @@ impl Unparser<'_> {
             LogicalPlan::Projection(projection) => {
                 if let Some(alias) = self.derived_input_alias(&projection.input)
                     && super::utils::find_unnest_node_within_select(plan).is_none()
-                    && projection.expr.iter().any(|expr| {
+                    && (projection.expr.iter().any(|expr| {
                         expr.column_refs().iter().any(|col| col.relation.is_some())
-                    })
+                    }) || (super::utils::has_slice_in_select(&projection.input)
+                        && super::utils::find_agg_node_within_select(plan, true)
+                            .is_none()))
                 {
                     let schema = projection.input.schema();
                     let mut fields = HashSet::new();

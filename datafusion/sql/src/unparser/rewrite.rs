@@ -2,13 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, HashMap, JoinType, NullEquality, Result, TableReference,
-    not_impl_err,
+    Column, DFSchema, JoinType, NullEquality, Result, TableReference, not_impl_err,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
@@ -537,123 +536,67 @@ pub(super) fn rewrite_qualify(plan: LogicalPlan) -> Result<LogicalPlan> {
 ///
 /// This prevents the original plan generate query with derived table but missing alias.
 fn rewrite_plan_for_sort_on_non_projected_fields(p: &Projection) -> Option<LogicalPlan> {
-    let LogicalPlan::Sort(sort) = p.input.as_ref() else {
+    let mut input = p.input.as_ref();
+    let mut limits = vec![];
+    while let LogicalPlan::Limit(limit) = input {
+        limits.push(limit);
+        input = &limit.input;
+    }
+    let LogicalPlan::Sort(sort) = input else {
         return None;
     };
-
     let LogicalPlan::Projection(inner_p) = sort.input.as_ref() else {
         return None;
     };
 
-    let mut map = HashMap::with_capacity(inner_p.expr.len());
-    let inner_exprs = inner_p
+    let mut projected = vec![false; inner_p.expr.len()];
+    let mut output = inner_p.clone();
+    output.expr = p
         .expr
         .iter()
-        .enumerate()
-        .map(|(i, f)| match f {
-            Expr::Alias(alias) => {
-                let a = Expr::Column(alias.name.clone().into());
-                map.insert(a.clone(), f.clone());
-                a
-            }
-            Expr::Column(_) => {
-                map.insert(
-                    Expr::Column(inner_p.schema.field(i).name().into()),
-                    f.clone(),
-                );
-                f.clone()
-            }
-            _ => {
-                let a = Expr::Column(inner_p.schema.field(i).name().into());
-                map.insert(a.clone(), f.clone());
-                a
-            }
+        .map(|expr| {
+            let Expr::Column(column) = expr else {
+                return None;
+            };
+            let slot = inner_p.schema.index_of_column(column).ok()?;
+            projected[slot] = true;
+            Some(inner_p.expr[slot].clone())
         })
-        .collect::<Vec<_>>();
-
-    let mut collects = p.expr.clone();
-    for sort in &sort.expr {
-        // Strip aliases from sort expressions so the comparison matches
-        // the inner Projection's raw expressions. The optimizer may add
-        // sort expressions to the inner Projection without aliases, while
-        // the Sort node's expressions carry aliases from the original plan.
-        let mut expr = sort.expr.clone();
-        while let Expr::Alias(alias) = expr {
-            expr = *alias.expr;
-        }
-        collects.push(expr);
+        .collect::<Option<Vec<_>>>()?;
+    if projected.iter().all(|&read| read) {
+        return None;
     }
+    output.schema = Arc::clone(&p.schema);
 
-    // Compare outer collects Expr::to_string with inner collected transformed values
-    // alias -> alias column
-    // column -> remain
-    // others, extract schema field name
-    let outer_collects = collects.iter().map(Expr::to_string).collect::<HashSet<_>>();
-    let inner_collects = inner_exprs
-        .iter()
-        .map(Expr::to_string)
-        .collect::<HashSet<_>>();
-
-    if outer_collects == inner_collects {
-        let mut sort = sort.clone();
-        let mut inner_p = inner_p.clone();
-
-        let new_exprs = p
-            .expr
-            .iter()
-            .map(|e| map.get(e).unwrap_or(e).clone())
-            .collect::<Vec<_>>();
-
-        // The inner Projection may define aliases that the Sort references
-        // but the outer Projection does not include.  Since we are about to
-        // replace the inner Projection's expressions with `new_exprs` (which
-        // only contains the outer Projection's columns), those alias
-        // definitions will be lost.  To keep the Sort valid, rewrite any
-        // sort expression that references a dropped alias so that it uses
-        // the alias's underlying expression instead.
-        let projected_aliases: HashSet<&str> = new_exprs
-            .iter()
-            .filter_map(|e| match e {
-                Expr::Alias(alias) => Some(alias.name.as_str()),
-                _ => None,
-            })
-            .collect();
-
-        let dropped_aliases: HashMap<String, Expr> = inner_p
-            .expr
-            .iter()
-            .filter_map(|e| match e {
-                Expr::Alias(alias)
-                    if !projected_aliases.contains(alias.name.as_str()) =>
-                {
-                    Some((alias.name.clone(), (*alias.expr).clone()))
-                }
-                _ => None,
-            })
-            .collect();
-
-        if !dropped_aliases.is_empty() {
-            for sort_expr in &mut sort.expr {
-                let mut expr = sort_expr.expr.clone();
-                while let Expr::Alias(alias) = expr {
-                    expr = *alias.expr;
-                }
-                if let Expr::Column(ref col) = expr
-                    && let Some(underlying) = dropped_aliases.get(col.name())
-                {
-                    sort_expr.expr = underlying.clone();
-                }
+    // The planner can project an extra column for a term inside a sort
+    // key. Both the sort and its limit must see that column in this SELECT.
+    let mut used = projected.clone();
+    let mut sort = sort.clone();
+    for key in &mut sort.expr {
+        let expr = key.expr.clone().unalias_nested().data;
+        for column in expr.column_refs() {
+            let slot = inner_p.schema.index_of_column(column).ok()?;
+            used[slot] = true;
+            if projected[slot] || matches!(inner_p.expr[slot], Expr::Column(_)) {
+                continue;
             }
+            if !matches!(expr, Expr::Column(_)) {
+                return None;
+            }
+            key.expr = inner_p.expr[slot].clone().unalias_nested().data;
         }
-
-        inner_p.expr = new_exprs;
-        inner_p.schema = Arc::clone(&p.schema);
-        sort.input = Arc::new(LogicalPlan::Projection(inner_p));
-
-        Some(LogicalPlan::Sort(sort))
-    } else {
-        None
     }
+    if !used.into_iter().all(|read| read) {
+        return None;
+    }
+    sort.input = Arc::new(LogicalPlan::Projection(output));
+    let mut plan = LogicalPlan::Sort(sort);
+    for limit in limits.into_iter().rev() {
+        let mut limit = limit.clone();
+        limit.input = Arc::new(plan);
+        plan = LogicalPlan::Limit(limit);
+    }
+    Some(plan)
 }
 
 /// This logic is to work out the columns and inner query for SubqueryAlias plan for some types of

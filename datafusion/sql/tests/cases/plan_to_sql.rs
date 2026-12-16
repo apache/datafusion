@@ -2280,6 +2280,110 @@ fn test_table_scan_pushdown() -> Result<()> {
 }
 
 #[test]
+fn filter_reads_the_sliced_scan() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = datafusion_expr::builder::table_scan_with_filter_and_fetch_and_skip(
+        Some("t"),
+        &schema,
+        None,
+        vec![col("id").gt(lit(1))],
+        Some(5),
+        Some(2),
+    )?
+    .alias("s")?
+    .filter(col("s.id").lt(lit(4)))?
+    .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        "SELECT * FROM (SELECT * FROM t WHERE (t.id > 1) LIMIT 5 OFFSET 2) AS s WHERE (s.id < 4)"
+    );
+    Ok(())
+}
+
+#[test]
+fn joined_scan_keeps_its_slice_and_predicate_scope() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let right = table_scan_with_filter_and_fetch(
+        Some("t"),
+        &schema,
+        None,
+        vec![col("id").gt(lit(1))],
+        Some(5),
+    )?
+    .build()?;
+    let plan = table_scan(Some("o"), &schema, None)?
+        .join(
+            right,
+            datafusion_expr::JoinType::Left,
+            (vec!["o.id"], vec!["t.id"]),
+            None,
+        )?
+        .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_contains!(
+        sql,
+        "LEFT OUTER JOIN (SELECT * FROM t WHERE (t.id > 1) LIMIT 5) AS t ON"
+    );
+    let right = table_scan(Some("t"), &schema, None)?
+        .filter(col("t.id").gt(lit(1)))?
+        .alias("r")?
+        .build()?;
+    let plan = table_scan(Some("o"), &schema, None)?
+        .join(
+            right,
+            datafusion_expr::JoinType::Left,
+            (vec!["o.id"], vec!["r.id"]),
+            None,
+        )?
+        .build()?;
+    assert_contains!(
+        plan_to_sql(&plan)?.to_string(),
+        "LEFT OUTER JOIN (SELECT * FROM t WHERE (t.id > 1)) AS r ON o.id = r.id"
+    );
+    Ok(())
+}
+
+#[test]
+fn overlapping_limits_on_a_sorted_input() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .sort_with_limit([col("id").sort(true, true)], Some(7))?
+        .limit(2, Some(8))?
+        .limit(3, None)?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        "SELECT * FROM t ORDER BY t.id ASC NULLS FIRST LIMIT 2 OFFSET 5"
+    );
+    if let Ok(max) = usize::try_from(i64::MAX) {
+        let plan = table_scan(Some("t"), &schema, None)?
+            .limit(max, None)?
+            .limit(1, None)?
+            .build()?;
+        assert_eq!(
+            plan_to_sql(&plan)?.to_string(),
+            format!("SELECT * FROM (SELECT * FROM t OFFSET {max}) AS t OFFSET 1")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parameterized_limit_preserves_inner_ordering() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .sort([(lit(1_i64) / col("id")).sort(true, false)])?
+        .sort_with_limit([col("id").sort(false, true)], Some(3))?
+        .limit_by_expr(None, Some(datafusion_expr::placeholder("$1")))?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&plan)?.to_string(),
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM t ORDER BY (1 / t.id) ASC NULLS LAST) AS t ORDER BY t.id DESC NULLS FIRST LIMIT 3) AS t LIMIT $1"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_sort_with_push_down_fetch() -> Result<()> {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -2308,11 +2412,6 @@ fn test_sort_with_scalar_fn_and_push_down_fetch() -> Result<()> {
 
     let substr_udf = unicode::substr();
 
-    // Build a plan that mimics the DF52 optimizer output:
-    // Projection(search_phrase) → Sort(substr(event_time), fetch=10)
-    //   → Projection(search_phrase, event_time) → Filter → TableScan
-    // This triggers a subquery because the outer projection differs from the inner one.
-    // The ORDER BY scalar function must not reference the inner table qualifier.
     let plan = table_scan(Some("t1"), &schema, None)?
         .filter(col("search_phrase").not_eq(lit("")))?
         .project(vec![col("search_phrase"), col("event_time")])?
@@ -2330,7 +2429,7 @@ fn test_sort_with_scalar_fn_and_push_down_fetch() -> Result<()> {
     let sql = plan_to_sql(&plan)?;
     assert_snapshot!(
         sql,
-        @"SELECT search_phrase FROM (SELECT t1.search_phrase, t1.event_time FROM t1 WHERE (t1.search_phrase <> '') ORDER BY substr(t1.event_time, 1, 5) ASC NULLS FIRST LIMIT 10)"
+        @"SELECT t1.search_phrase FROM t1 WHERE (t1.search_phrase <> '') ORDER BY substr(t1.event_time, 1, 5) ASC NULLS FIRST LIMIT 10"
     );
     Ok(())
 }
@@ -4819,9 +4918,11 @@ fn snowflake_flatten_sort_between_projection_and_unnest() -> Result<(), DataFusi
         true,
     )]);
 
-    let plan = table_scan(Some("source"), &schema, None)?
+    let input = table_scan(Some("source"), &schema, None)?
         .project(vec![col("items").alias("__unnest_placeholder(items)")])?
-        .unnest_column("__unnest_placeholder(items)")?
+        .unnest_column("__unnest_placeholder(items)")?;
+    let plan = input
+        .clone()
         .sort(vec![col("__unnest_placeholder(items)").sort(true, true)])?
         .project(vec![col("__unnest_placeholder(items)").alias("item")])?
         .build()?;
@@ -4833,6 +4934,18 @@ fn snowflake_flatten_sort_between_projection_and_unnest() -> Result<(), DataFusi
 
     // Must contain LATERAL FLATTEN — the Sort must not prevent FLATTEN detection
     insta::assert_snapshot!(actual, @r#"SELECT "_unnest_1"."VALUE" AS "item" FROM "source" CROSS JOIN LATERAL FLATTEN(INPUT => "source"."items", OUTER => true) AS "_unnest_1" ORDER BY "_unnest_1"."VALUE" ASC NULLS FIRST"#);
+    let page = input
+        .sort_with_limit(
+            [col("__unnest_placeholder(items)").sort(true, true)],
+            Some(5),
+        )?
+        .limit(2, Some(3))?
+        .project([col("__unnest_placeholder(items)").alias("item")])?
+        .build()?;
+    assert_eq!(
+        unparser.plan_to_sql(&page)?.to_string(),
+        format!("{actual} LIMIT 3 OFFSET 2")
+    );
     Ok(())
 }
 
