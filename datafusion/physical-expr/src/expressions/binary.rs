@@ -17,7 +17,7 @@ use arrow::array::*;
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::boolean::{and_kleene, or_kleene};
 use arrow::compute::kernels::concat_elements::concat_elements_dyn;
-use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
+use arrow::compute::{FilterBuilder, SlicesIterator, cast, filter, filter_record_batch};
 use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
@@ -54,6 +54,9 @@ pub struct BinaryExpr {
     /// for `AND` / `OR` so it is not walked for every batch. `None` for other
     /// operators.
     children_volatility: Option<ChildrenVolatility>,
+    /// Computed like `children_volatility`, and shared so that cloning the
+    /// expression does not copy it
+    children_columns: Option<Arc<ChildrenColumns>>,
 }
 
 /// Whether each child of a [`BinaryExpr`] (or anything under it) is volatile.
@@ -63,7 +66,23 @@ struct ChildrenVolatility {
     right: bool,
 }
 
-// `children_volatility` is derived from the children, so it is left out
+/// The sorted input columns the children of an `AND` / `OR` (or anything under
+/// them) read. An expression that cannot filter by them keeps none: they are
+/// more than [`MAX_CHILD_COLUMNS`], or a child may read columns it does not
+/// expose.
+#[derive(Debug, PartialEq, Eq)]
+enum ChildrenColumns {
+    /// `AND` filters for all its conjuncts at once
+    Either(Vec<usize>),
+    /// `OR` filters for its right child. `left` is for an enclosing `AND` / `OR`.
+    Each {
+        left: Option<Vec<usize>>,
+        right: Vec<usize>,
+    },
+}
+
+// `children_volatility` and `children_columns` are derived from the children,
+// so they are left out
 impl std::fmt::Debug for BinaryExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BinaryExpr")
@@ -100,17 +119,36 @@ impl BinaryExpr {
         op: Operator,
         right: Arc<dyn PhysicalExpr>,
     ) -> Self {
-        let children_volatility =
-            matches!(op, Operator::And | Operator::Or).then(|| ChildrenVolatility {
-                left: subtree_is_volatile(&left),
-                right: subtree_is_volatile(&right),
-            });
+        let mut children_volatility = None;
+        let mut children_columns = None;
+        if matches!(op, Operator::And | Operator::Or) {
+            let mut volatility = ChildrenVolatility {
+                left: false,
+                right: false,
+            };
+            let mut columns = Some(vec![]);
+            scan_subtree(&left, &mut volatility.left, &mut columns);
+            let columns = if op == Operator::And {
+                scan_subtree(&right, &mut volatility.right, &mut columns);
+                columns.map(ChildrenColumns::Either)
+            } else {
+                let mut right_columns = Some(vec![]);
+                scan_subtree(&right, &mut volatility.right, &mut right_columns);
+                right_columns.map(|right| ChildrenColumns::Each {
+                    left: columns,
+                    right,
+                })
+            };
+            children_volatility = Some(volatility);
+            children_columns = columns.map(Arc::new);
+        }
         Self {
             left,
             op,
             right,
             fail_on_overflow: false,
             children_volatility,
+            children_columns,
         }
     }
 
@@ -121,8 +159,9 @@ impl BinaryExpr {
             op: self.op,
             right: self.right,
             fail_on_overflow,
-            // Same children, so the volatility is unchanged
+            // Same children, so what is derived from them is unchanged
             children_volatility: self.children_volatility,
+            children_columns: self.children_columns,
         }
     }
 
@@ -1001,6 +1040,7 @@ impl PhysicalExpr for BinaryExpr {
             fail_on_overflow,
             // Derived from the children, not serialized
             children_volatility: _,
+            children_columns: _,
         } = self;
 
         // Linearize a nested binary expression tree with the same operator and
@@ -1222,9 +1262,13 @@ impl BinaryExpr {
         mask: &BooleanArray,
         fill_value: bool,
     ) -> Result<ColumnarValue> {
-        // Use `filter_record_batch` directly because `evaluate_selection`
-        // scatters the RHS back to the original batch length.
-        let selection_batch = filter_record_batch(batch, mask)?;
+        // Filter here because `evaluate_selection` scatters the RHS back to
+        // the original batch length.
+        let read = match self.children_columns.as_deref() {
+            Some(ChildrenColumns::Each { right, .. }) => Some(right.as_slice()),
+            _ => None,
+        };
+        let selection_batch = filter_read_columns(batch, mask, read)?;
         let right_ret = self.right.evaluate(&selection_batch)?;
 
         match &right_ret {
@@ -1289,6 +1333,11 @@ impl BinaryExpr {
         let mut selections = vec![];
         let mut input = Cow::Borrowed(batch);
         let mut result = ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)));
+        // The columns the conjuncts read
+        let read = match self.children_columns.as_deref() {
+            Some(ChildrenColumns::Either(read)) => Some(read.as_slice()),
+            _ => None,
+        };
 
         // Returns whether to go on to the next conjunct.
         let mut evaluate = |conjunct: &Arc<dyn PhysicalExpr>,
@@ -1301,7 +1350,7 @@ impl BinaryExpr {
                 batch.schema_ref(),
                 batch.num_rows(),
             ) {
-                select_rows(undecided, &mut result, &mut input, &mut selections)?;
+                select_rows(undecided, read, &mut result, &mut input, &mut selections)?;
             }
 
             let value = match conjunct.evaluate(&input) {
@@ -1311,7 +1360,13 @@ impl BinaryExpr {
                 // undecided rows only.
                 Err(e) => match undecided_rows(&result) {
                     Some(undecided) => {
-                        select_rows(undecided, &mut result, &mut input, &mut selections)?;
+                        select_rows(
+                            undecided,
+                            read,
+                            &mut result,
+                            &mut input,
+                            &mut selections,
+                        )?;
                         conjunct.evaluate(&input)?
                     }
                     None => return Err(e),
@@ -1349,22 +1404,134 @@ const PRE_SELECTION_THRESHOLD: f32 = 0.2;
 
 /// Whether `expr` or anything under it is volatile, like
 /// [`is_volatile`](datafusion_physical_expr_common::physical_expr::is_volatile),
-/// but reuses the volatility already computed for `AND` / `OR` nodes (at any
-/// depth) instead of walking their children again, so building a long
-/// `AND` / `OR` chain stays linear.
-#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+/// but reusing what `AND` / `OR` nodes already computed (see [`scan_subtree`]).
 fn subtree_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    match expr.downcast_ref::<BinaryExpr>() {
-        // `BinaryExpr` itself is never volatile, only its children can be
-        Some(BinaryExpr {
-            children_volatility: Some(v),
-            ..
-        }) => v.left || v.right,
-        _ => {
-            expr.is_volatile_node()
-                || expr.children().into_iter().any(subtree_is_volatile)
-        }
+    let mut is_volatile = false;
+    scan_subtree(expr, &mut is_volatile, &mut None);
+    is_volatile
+}
+
+/// Bounds [`ChildrenColumns`], so that what a chain of `AND` / `OR` keeps is
+/// linear in its length whatever the number of columns it reads.
+const MAX_CHILD_COLUMNS: usize = 64;
+
+/// Walks `expr` once for what `AND` / `OR` keep about a child. Sets
+/// `is_volatile` if `expr` or anything under it is volatile, and adds the input
+/// columns it reads to the sorted `columns`. They become `None` if they are
+/// more than [`MAX_CHILD_COLUMNS`], or if `expr` may read columns it does not
+/// expose: as in `CaseBody::project`, an unknown leaf may.
+///
+/// Reuses what is already computed for `AND` / `OR` nodes (at any depth)
+/// instead of walking their children again, so building a long `AND` / `OR`
+/// chain stays linear.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn scan_subtree(
+    expr: &Arc<dyn PhysicalExpr>,
+    is_volatile: &mut bool,
+    columns: &mut Option<Vec<usize>>,
+) {
+    use crate::ScalarFunctionExpr;
+    use crate::expressions::{Column, LambdaVariable, Literal};
+
+    // Nothing left to find, or nothing to find: a long `IN` list is all literals
+    if (*is_volatile && columns.is_none()) || expr.is::<Literal>() {
+        return;
     }
+    // `read` is sorted and no longer than `MAX_CHILD_COLUMNS`
+    let mut add = |read: &[usize]| {
+        let Some(sorted) = columns else { return };
+        // Inserts the shorter list into the longer one
+        let shorter = if read.len() > sorted.len() {
+            let shorter = std::mem::take(sorted);
+            sorted.extend_from_slice(read);
+            Cow::Owned(shorter)
+        } else {
+            Cow::Borrowed(read)
+        };
+        for column in shorter.iter() {
+            if let Err(at) = sorted.binary_search(column) {
+                if sorted.len() == MAX_CHILD_COLUMNS {
+                    *columns = None;
+                    return;
+                }
+                sorted.insert(at, *column);
+            }
+        }
+    };
+    if let Some(BinaryExpr {
+        children_volatility: Some(v),
+        children_columns,
+        ..
+    }) = expr.downcast_ref::<BinaryExpr>()
+    {
+        // `BinaryExpr` itself is never volatile, only its children can be
+        *is_volatile |= v.left || v.right;
+        match children_columns.as_deref() {
+            Some(ChildrenColumns::Either(read)) => add(read),
+            Some(ChildrenColumns::Each {
+                left: Some(left),
+                right,
+            }) => {
+                add(left);
+                add(right);
+            }
+            _ => *columns = None,
+        }
+        return;
+    }
+    *is_volatile |= expr.is_volatile_node();
+    let children = expr.children();
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        add(&[column.index()]);
+    } else if let Some(variable) = expr.downcast_ref::<LambdaVariable>() {
+        add(&[variable.index()]);
+    } else if children.is_empty() && !expr.is::<ScalarFunctionExpr>() {
+        *columns = None;
+    }
+    for child in children {
+        scan_subtree(child, is_volatile, columns);
+    }
+}
+
+/// Like [`filter_record_batch`], but copies only the columns in the sorted
+/// `read`, or every column if `read` is `None`. The caller must not read the
+/// other columns: they stand in as their first rows.
+fn filter_read_columns(
+    batch: &RecordBatch,
+    mask: &BooleanArray,
+    read: Option<&[usize]>,
+) -> Result<RecordBatch> {
+    // `filter_record_batch` reports a mask that is longer than the batch
+    let Some(read) = read.filter(|_| mask.len() <= batch.num_rows()) else {
+        return Ok(filter_record_batch(batch, mask)?);
+    };
+    let mut filter = FilterBuilder::new(mask);
+    // As in `filter_record_batch`
+    if batch.num_columns() > 1
+        || batch
+            .columns()
+            .first()
+            .is_some_and(|c| FilterBuilder::is_optimize_beneficial(c.data_type()))
+    {
+        filter = filter.optimize();
+    }
+    let filter = filter.build();
+    let len = filter.count();
+    let columns = batch
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(i, column)| {
+            if read.binary_search(&i).is_ok() {
+                filter.filter(column)
+            } else {
+                Ok(column.slice(0, len))
+            }
+        })
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+    // SAFETY: as in `filter_record_batch`, each column keeps the type it has in
+    // `batch` and has `len` rows
+    Ok(unsafe { RecordBatch::new_unchecked(batch.schema(), columns, len) })
 }
 
 /// Returns the short-circuit strategy for `OR` with a Boolean LHS.
@@ -1563,9 +1730,10 @@ fn undecided_rows(result: &ColumnarValue) -> Option<BooleanArray> {
 }
 
 /// Keeps only the `undecided` rows of `input` and `result`, and records the
-/// selection for the final scatter.
+/// selection for the final scatter. `read` is as in [`filter_read_columns`].
 fn select_rows(
     undecided: BooleanArray,
+    read: Option<&[usize]>,
     result: &mut ColumnarValue,
     input: &mut Cow<'_, RecordBatch>,
     selections: &mut Vec<BooleanArray>,
@@ -1577,7 +1745,7 @@ fn select_rows(
     } else {
         ColumnarValue::Array(filter(&array, &undecided)?)
     };
-    *input = Cow::Owned(filter_record_batch(input, &undecided)?);
+    *input = Cow::Owned(filter_read_columns(input, &undecided, read)?);
     selections.push(undecided);
     Ok(())
 }
@@ -7530,10 +7698,12 @@ mod tests {
     /// The right side is a [`Probe`] that knows which rows it is allowed to see.
     mod short_circuit {
         use super::*;
-        use datafusion_common::exec_err;
+        use crate::expressions::LambdaVariable;
+        use datafusion_common::{DataFusionError, exec_err};
         use std::fmt::{Display, Formatter};
         use std::hash::Hasher;
         use std::ops::Range;
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
         const N: usize = 1000;
@@ -8223,6 +8393,363 @@ mod tests {
         }
 
         // -------------------------------------------------------------------
+        // 5. only the columns the operands read are filtered to the needed rows
+        // -------------------------------------------------------------------
+
+        #[test]
+        fn and_filters_only_the_columns_its_operands_read() {
+            let batch = batch_with_probe_column();
+            // Filtered before the first probe, and after the second one fails
+            for mode in [Mode::Volatile, Mode::FailOnUnneeded] {
+                let probe = Probe::on_col_2(mode, 0.0..0.5);
+                let expr = and(col_1_lt(0.5), Arc::clone(&probe) as _);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                assert_eq!(result, col_1_lt_half_and_probe(&batch), "{mode:?}");
+                let batches = probe.batches.lock().unwrap();
+                let [selection] = batches.as_slice() else {
+                    panic!("expected one evaluation, got {}", batches.len());
+                };
+                assert_eq!(selection.num_rows(), needed_rows(&batch, 0.0..0.5));
+                assert!(shares_buffer(selection, &batch, 2), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn or_filters_only_the_columns_rhs_reads() {
+            let batch = batch_with_probe_column();
+            // Filtered before the first probe, and after the second one fails
+            for mode in [Mode::Volatile, Mode::FailOnUnneeded] {
+                let probe = Probe::on_col_2(mode, 0.0..0.5);
+                let expr = or(col_1_gt_eq(0.5), Arc::clone(&probe) as _);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                assert_eq!(result, col_1_gt_eq_half_or_probe(&batch), "{mode:?}");
+                let batches = probe.batches.lock().unwrap();
+                let [selection] = batches.as_slice() else {
+                    panic!("expected one evaluation, got {}", batches.len());
+                };
+                assert_eq!(selection.num_rows(), needed_rows(&batch, 0.0..0.5));
+                assert!(shares_buffer(selection, &batch, 0), "{mode:?}");
+                assert!(shares_buffer(selection, &batch, 2), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn and_filters_the_column_a_lambda_variable_reads() {
+            let batch = batch_with_probe_column();
+            let col_2 = Arc::new(batch.schema().field(1).clone());
+            let variable = Arc::new(LambdaVariable::new(1, col_2));
+            let probe = Probe::on(variable, Mode::Volatile, 0.0..0.5);
+            let expr = and(col_1_lt(0.5), Arc::clone(&probe) as _);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_lt_half_and_probe(&batch));
+            let batches = probe.batches.lock().unwrap();
+            assert!(shares_buffer(&batches[0], &batch, 2));
+        }
+
+        #[test]
+        fn evaluation_does_not_walk_the_operands() {
+            let batch = batch_with_probe_column();
+            for op in [Operator::And, Operator::Or] {
+                let probe = Probe::on_col_2(Mode::Volatile, 0.0..1.0);
+                let expr: Arc<dyn PhysicalExpr> =
+                    Arc::new(BinaryExpr::new(col_1_lt(0.5), op, Arc::clone(&probe) as _));
+                let children_calls = probe.children_calls.load(Relaxed);
+
+                evaluate(&expr, &batch).unwrap();
+
+                assert_eq!(probe.calls.load(Relaxed), 1, "{op}");
+                assert_eq!(probe.children_calls.load(Relaxed), children_calls, "{op}");
+            }
+        }
+
+        #[test]
+        fn building_over_a_nested_and_does_not_walk_its_operands() {
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..0.5);
+            let nested = and(col_1_lt(0.5), Arc::clone(&probe) as _);
+            let children_calls = probe.children_calls.load(Relaxed);
+
+            or(col_1_lt(0.5), nested);
+
+            assert_eq!(probe.children_calls.load(Relaxed), children_calls);
+        }
+
+        #[test]
+        fn and_filters_every_column_when_an_operand_hides_its_input() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::hiding_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = and(col_1_lt(0.5), probe);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_lt_half_and_probe(&batch));
+        }
+
+        #[test]
+        fn or_filters_every_column_when_rhs_hides_its_input() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::hiding_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = or(col_1_gt_eq(0.5), probe);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_gt_eq_half_or_probe(&batch));
+        }
+
+        #[test]
+        fn or_filters_the_columns_both_operands_of_a_nested_and_read() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = or(col_1_gt_eq(0.5), and(probe, col_1_gt_eq(0.25)));
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_gt_eq_half_or_quarter_and_probe(&batch));
+        }
+
+        #[test]
+        fn and_filters_the_columns_both_operands_of_a_nested_and_read() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = and(and(col_1_lt(0.5), probe), col_1_gt_eq(0.25));
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            let expected: BooleanArray = col_1(&batch)
+                .iter()
+                .map(|v| {
+                    v.and_then(|v| {
+                        if (0.25..0.5).contains(&v) {
+                            probe_value(v)
+                        } else {
+                            Some(false)
+                        }
+                    })
+                })
+                .collect();
+            assert_eq!(result, expected);
+        }
+
+        #[test]
+        fn and_filters_the_columns_both_operands_of_a_nested_or_read() {
+            let batch = batch_with_probe_column();
+            // As RHS the probe gets only the rows that LHS leaves undecided
+            for (probe_is_lhs, needed) in [(true, 0.0..0.5), (false, 0.0..0.25)] {
+                let probe = Probe::on_col_2(Mode::Volatile, needed);
+                let nested = if probe_is_lhs {
+                    or(Arc::clone(&probe) as _, col_1_gt_eq(0.25))
+                } else {
+                    or(col_1_gt_eq(0.25), Arc::clone(&probe) as _)
+                };
+                let expr = and(col_1_lt(0.5), nested);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                assert_eq!(
+                    result,
+                    col_1_lt_half_and_probe_or_gt_eq_quarter(&batch),
+                    "{probe_is_lhs}"
+                );
+                let batches = probe.batches.lock().unwrap();
+                assert!(shares_buffer(&batches[0], &batch, 2), "{probe_is_lhs}");
+            }
+        }
+
+        #[test]
+        fn and_filters_every_column_when_lhs_of_a_nested_or_hides_its_input() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::hiding_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = and(col_1_lt(0.5), or(probe, col_1_gt_eq(0.25)));
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_lt_half_and_probe_or_gt_eq_quarter(&batch));
+        }
+
+        #[test]
+        fn or_filters_only_the_columns_rhs_reads_when_lhs_hides_its_input() {
+            let batch = batch_with_probe_column();
+            let lhs = Probe::hiding_col_2(Mode::Infallible, 0.0..1.0);
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..1.0);
+            let expr = or(lhs, Arc::clone(&probe) as _);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            let expected: BooleanArray = col_1(&batch)
+                .iter()
+                .map(|v| v.and_then(probe_value))
+                .collect();
+            assert_eq!(result, expected);
+            let batches = probe.batches.lock().unwrap();
+            assert_eq!(batches[0].num_rows(), N - expected.true_count());
+            assert!(shares_buffer(&batches[0], &batch, 2));
+        }
+
+        #[test]
+        fn or_filters_the_columns_every_operand_of_a_right_deep_and_reads() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..0.5);
+            // True for the second half of the rows
+            let unread_gt_eq_half = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("unread", 2)),
+                Operator::GtEq,
+                lit((N / 2) as f32),
+            ));
+            let nested = and(col_1_gt_eq(0.25), unread_gt_eq_half);
+            let expr = or(col_1_gt_eq(0.5), and(probe, nested));
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            let expected: BooleanArray = col_1(&batch)
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.and_then(|v| match v {
+                        v if v >= 0.5 => Some(true),
+                        v if v < 0.25 || i < N / 2 => Some(false),
+                        v => probe_value(v),
+                    })
+                })
+                .collect();
+            assert_eq!(result, expected);
+        }
+
+        #[test]
+        fn or_filters_every_column_when_a_nested_and_hides_its_input() {
+            let batch = batch_with_probe_column();
+            let probe = Probe::hiding_col_2(Mode::Volatile, 0.25..0.5);
+            let expr = or(col_1_gt_eq(0.5), and(col_1_gt_eq(0.25), probe));
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_gt_eq_half_or_quarter_and_probe(&batch));
+        }
+
+        #[test]
+        fn filters_every_column_when_an_operand_reads_too_many() {
+            for (zeros, narrowed) in
+                [(MAX_CHILD_COLUMNS - 1, true), (MAX_CHILD_COLUMNS, false)]
+            {
+                let batch = batch_with_probe_column();
+                let zero: ArrayRef = Arc::new(Float32Array::from(vec![0.0; N]));
+                let names = ["col_1", "col_2", "unread"].map(String::from);
+                let batch = RecordBatch::try_from_iter(
+                    names
+                        .into_iter()
+                        .zip(batch.columns().iter().cloned())
+                        .chain(
+                            (0..zeros).map(|i| (format!("zero_{i}"), Arc::clone(&zero))),
+                        ),
+                )
+                .unwrap();
+                let col_2: Arc<dyn PhysicalExpr> = Arc::new(Column::new("col_2", 1));
+                let col_2_plus_zeros = (0..zeros).fold(col_2, |sum, i| {
+                    let zero = Arc::new(Column::new(&format!("zero_{i}"), 3 + i));
+                    Arc::new(BinaryExpr::new(sum, Operator::Plus, zero))
+                });
+                let probe = Probe::on(col_2_plus_zeros, Mode::Volatile, 0.0..0.5);
+                let expr = or(col_1_gt_eq(0.5), Arc::clone(&probe) as _);
+
+                let result = evaluate(&expr, &batch).unwrap();
+
+                assert_eq!(result, col_1_gt_eq_half_or_probe(&batch), "{zeros}");
+                let batches = probe.batches.lock().unwrap();
+                assert_eq!(shares_buffer(&batches[0], &batch, 2), narrowed, "{zeros}");
+            }
+        }
+
+        #[test]
+        fn filters_only_the_column_an_operand_reads_many_times() {
+            let batch = batch_with_probe_column();
+            let col_2 = || Arc::new(Column::new("col_2", 1)) as Arc<dyn PhysicalExpr>;
+            let col_2_plus_zeros = (0..MAX_CHILD_COLUMNS).fold(col_2(), |sum, _| {
+                let zero = Arc::new(BinaryExpr::new(col_2(), Operator::Minus, col_2()));
+                Arc::new(BinaryExpr::new(sum, Operator::Plus, zero))
+            });
+            let probe = Probe::on(col_2_plus_zeros, Mode::Volatile, 0.0..0.5);
+            let expr = or(col_1_gt_eq(0.5), Arc::clone(&probe) as _);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_gt_eq_half_or_probe(&batch));
+            let batches = probe.batches.lock().unwrap();
+            assert!(shares_buffer(&batches[0], &batch, 2));
+        }
+
+        #[test]
+        fn scanning_an_operand_keeps_each_column_it_reads_once() {
+            let col_2 = || Arc::new(Column::new("col_2", 1)) as Arc<dyn PhysicalExpr>;
+            let sum = (0..MAX_CHILD_COLUMNS).fold(col_2(), |sum, _| {
+                Arc::new(BinaryExpr::new(sum, Operator::Plus, col_2()))
+            });
+            let mut columns = Some(vec![]);
+
+            scan_subtree(&sum, &mut false, &mut columns);
+
+            let columns = columns.unwrap();
+            assert_eq!(columns, [1]);
+            assert!(columns.capacity() < MAX_CHILD_COLUMNS);
+        }
+
+        #[test]
+        fn filters_a_batch_whose_nested_field_names_differ_from_the_schema() {
+            let batch = batch_with_probe_column();
+            let list: ArrayRef =
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+                    (0..N).map(|i| Some([Some(i as i32)])),
+                ));
+            let element = Arc::new(Field::new("element", DataType::Int32, true));
+            let mut fields = batch.schema().fields().to_vec();
+            fields.push(Arc::new(Field::new("list", DataType::List(element), true)));
+            let batch = RecordBatch::try_new_with_options(
+                Arc::new(Schema::new(fields)),
+                batch.columns().iter().cloned().chain([list]).collect(),
+                &RecordBatchOptions::new().with_match_field_names(false),
+            )
+            .unwrap();
+            let probe = Probe::on_col_2(Mode::Volatile, 0.0..0.5);
+            let expr = or(col_1_gt_eq(0.5), probe);
+
+            let result = evaluate(&expr, &batch).unwrap();
+
+            assert_eq!(result, col_1_gt_eq_half_or_probe(&batch));
+        }
+
+        #[test]
+        fn reports_a_mask_longer_than_the_batch() {
+            let batch = batch();
+            let mask = BooleanArray::from(vec![true; N + 1]);
+
+            assert_eq!(
+                filter_read_columns(&batch, &mask, Some(&[]))
+                    .unwrap_err()
+                    .strip_backtrace(),
+                DataFusionError::from(filter_record_batch(&batch, &mask).unwrap_err())
+                    .strip_backtrace()
+            );
+        }
+
+        #[test]
+        fn reports_a_column_missing_from_the_batch() {
+            let batch = batch();
+            let missing: Arc<dyn PhysicalExpr> = Arc::new(Column::new("missing", 1));
+            for expr in [
+                and(col_1_lt(0.5), Arc::clone(&missing)),
+                or(col_1_lt(0.5), Arc::clone(&missing)),
+            ] {
+                assert_eq!(
+                    evaluate(&expr, &batch).unwrap_err().strip_backtrace(),
+                    missing.evaluate(&batch).unwrap_err().strip_backtrace()
+                );
+            }
+        }
+
+        // -------------------------------------------------------------------
         // Helpers
         // -------------------------------------------------------------------
 
@@ -8239,6 +8766,76 @@ mod tests {
         /// Same as [`batch`], but every 7th row of `col_1` is NULL.
         fn batch_with_nulls() -> RecordBatch {
             make_batch((0..N).map(|i| (i % 7 != 0).then(|| col_1_value(i))))
+        }
+
+        /// [`batch`] with `col_2`, a copy of `col_1` for [`Probe::on_col_2`], and
+        /// `unread`, the row number, which no probe reads.
+        fn batch_with_probe_column() -> RecordBatch {
+            let unread: ArrayRef =
+                Arc::new(Float32Array::from_iter_values((0..N).map(|i| i as f32)));
+            RecordBatch::try_from_iter([
+                ("col_1", Arc::clone(batch().column(0))),
+                ("col_2", Arc::clone(batch().column(0))),
+                ("unread", unread),
+            ])
+            .unwrap()
+        }
+
+        /// Whether column `i` of `selection` was sliced from `batch`, not copied
+        fn shares_buffer(selection: &RecordBatch, batch: &RecordBatch, i: usize) -> bool {
+            let buffer =
+                |batch: &RecordBatch| batch.column(i).to_data().buffers()[0].as_ptr();
+            buffer(selection) == buffer(batch)
+        }
+
+        /// `col_1 < 0.5 AND probe`, for a probe on a copy of `col_1`
+        fn col_1_lt_half_and_probe(batch: &RecordBatch) -> BooleanArray {
+            col_1(batch)
+                .iter()
+                .map(|v| {
+                    v.and_then(|v| if v < 0.5 { probe_value(v) } else { Some(false) })
+                })
+                .collect()
+        }
+
+        /// `col_1 >= 0.5 OR probe`, for a probe on a copy of `col_1`
+        fn col_1_gt_eq_half_or_probe(batch: &RecordBatch) -> BooleanArray {
+            col_1(batch)
+                .iter()
+                .map(|v| {
+                    v.and_then(|v| if v < 0.5 { probe_value(v) } else { Some(true) })
+                })
+                .collect()
+        }
+
+        /// `col_1 >= 0.5 OR (col_1 >= 0.25 AND probe)`, for a probe on a copy of
+        /// `col_1`
+        fn col_1_gt_eq_half_or_quarter_and_probe(batch: &RecordBatch) -> BooleanArray {
+            col_1(batch)
+                .iter()
+                .map(|v| {
+                    v.and_then(|v| match v {
+                        v if v >= 0.5 => Some(true),
+                        v if v < 0.25 => Some(false),
+                        v => probe_value(v),
+                    })
+                })
+                .collect()
+        }
+
+        /// `col_1 < 0.5 AND (probe OR col_1 >= 0.25)`, for a probe on a copy of
+        /// `col_1`
+        fn col_1_lt_half_and_probe_or_gt_eq_quarter(batch: &RecordBatch) -> BooleanArray {
+            col_1(batch)
+                .iter()
+                .map(|v| {
+                    v.and_then(|v| match v {
+                        v if v >= 0.5 => Some(false),
+                        v if v >= 0.25 => Some(true),
+                        v => probe_value(v),
+                    })
+                })
+                .collect()
         }
 
         fn col_1_value(i: usize) -> f32 {
@@ -8342,6 +8939,12 @@ mod tests {
             calls: AtomicUsize,
             /// total rows across successful `evaluate` calls
             rows: AtomicUsize,
+            /// the batches of the successful `evaluate` calls
+            batches: Mutex<Vec<RecordBatch>>,
+            /// whether `input` is among the children
+            exposes_input: bool,
+            /// number of `children` calls
+            children_calls: AtomicUsize,
         }
 
         impl Probe {
@@ -8361,6 +8964,33 @@ mod tests {
                     null_output,
                     calls: AtomicUsize::new(0),
                     rows: AtomicUsize::new(0),
+                    batches: Mutex::new(vec![]),
+                    exposes_input: true,
+                    children_calls: AtomicUsize::new(0),
+                })
+            }
+
+            /// A probe that reads `input` instead of `col_1`
+            fn on(
+                input: Arc<dyn PhysicalExpr>,
+                mode: Mode,
+                needed: Range<f32>,
+            ) -> Arc<Self> {
+                let probe = Arc::into_inner(Self::new(mode, needed)).unwrap();
+                Arc::new(Self { input, ..probe })
+            }
+
+            /// A probe that reads `col_2` of [`batch_with_probe_column`]
+            fn on_col_2(mode: Mode, needed: Range<f32>) -> Arc<Self> {
+                Self::on(Arc::new(Column::new("col_2", 1)), mode, needed)
+            }
+
+            /// [`Self::on_col_2`] without `col_2` among its children
+            fn hiding_col_2(mode: Mode, needed: Range<f32>) -> Arc<Self> {
+                let probe = Arc::into_inner(Self::on_col_2(mode, needed)).unwrap();
+                Arc::new(Self {
+                    exposes_input: false,
+                    ..probe
                 })
             }
         }
@@ -8397,6 +9027,7 @@ mod tests {
                 }
                 self.calls.fetch_add(1, Relaxed);
                 self.rows.fetch_add(batch.num_rows(), Relaxed);
+                self.batches.lock().unwrap().push(batch.clone());
                 let output: BooleanArray = input
                     .iter()
                     .map(|v| v.map_or(self.null_output, probe_value))
@@ -8409,7 +9040,12 @@ mod tests {
             }
 
             fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-                vec![&self.input]
+                self.children_calls.fetch_add(1, Relaxed);
+                if self.exposes_input {
+                    vec![&self.input]
+                } else {
+                    vec![]
+                }
             }
 
             fn with_new_children(
