@@ -58,9 +58,12 @@ pub fn join_equivalence_properties(
 /// In the context of a join, update the right side `OrderingEquivalenceClass`
 /// so that they point to valid indices in the join output schema.
 ///
-/// When the [join output schema](datafusion_expr::Join#output-schema) includes
-/// fields from both inputs, offset right column indices by the number of left
-/// fields. Otherwise, the indices do not change.
+/// To do so, we increment column indices by the size of the left table when
+/// join schema consists of a combination of the left and right schemas. This
+/// is the case for `Inner`, `Left`, `Full` and `Right` joins. For other cases,
+/// indices do not change.
+/// 
+/// See [join output schema](datafusion_expr::Join#output-schema) for more details.
 pub fn updated_right_ordering_equivalence_class(
     right_oeq_class: &mut OrderingEquivalenceClass,
     join_type: &JoinType,

@@ -294,7 +294,7 @@ pub enum LogicalPlan {
     Sort(Sort),
     /// Joins two logical plans to implement SQL `JOIN`.
     ///
-    /// See [`Join`] for details about the [output schema](Join#output-schema).
+    /// See [`Join`] for more details. 
     Join(Join),
     /// Repartitions the input based on a partitioning scheme. This is
     /// used to add parallelism and is sometimes referred to as an
@@ -4690,27 +4690,17 @@ pub struct Sort {
 ///
 /// # Output Schema
 ///
-/// The [`JoinType`] determines which fields appear in the output. Fields
-/// from each input retain their original order and field-level metadata.
-///
-/// - Inner joins, including cross joins, return all left fields followed by
-///   all right fields.
-/// - Outer joins use the same order. A left join makes the right fields
-///   nullable, a right join makes the left fields nullable, and a full
-///   join makes all fields nullable.
-/// - Semi and anti joins return only the fields of the named side. For
-///   example, a left semi join returns only the left fields.
-/// - Mark joins return the fields of the named side followed by a nullable
-///   Boolean field called `mark`.
-///
+/// The output schema of a Join is determined by the output schema of each input
+/// and the type of join (see [`JoinType`] for type specific rules). 
+/// 
 /// When a join returns fields from both inputs, it retains both copies of
-/// each `USING` key. An unqualified `SELECT *` includes each key only once.
-///
-/// The output includes schema-level metadata from both inputs, even when
-/// only one input contributes fields. If a key appears in both schemas,
-/// the right input's value takes precedence for right outer, right semi,
-/// right anti, and right mark joins. The left input's value takes precedence
-/// for all other joins, including cross joins.
+/// columns referenced in the  `USING` clause.
+/// 
+/// The output schema includes schema-level metadata from both inputs, even when
+/// only one input contributes output fields. If a metadata key appears in both
+/// schemas, the right input's value takes precedence for right outer, right
+/// semi, right anti, and right mark joins. The left input's value takes
+/// precedence for all other joins, including inner joins.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
     /// Left input
@@ -4942,8 +4932,10 @@ impl PartialOrd for AsOfJoin {
 }
 
 impl Join {
-    /// Creates a [`Join`] and computes its [output schema](Join#output-schema)
-    /// from the join type and inputs.
+    /// Creates a new Join operator with automatically computed schema.
+    ///
+    /// This constructor computes the schema based on the join type and inputs,
+    /// removing the need to manually specify the schema or call `recompute_schema`.
     ///
     /// # Arguments
     ///

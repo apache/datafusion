@@ -388,8 +388,12 @@ fn get_exprs_except_skipped(
     }
 }
 
-/// Returns duplicate `USING` columns to exclude when expanding an unqualified
-/// wildcard over a [join output schema](crate::Join#output-schema).
+/// When a JOIN has a USING clause, the join columns appear in the output
+/// schema once per side (for inner/outer joins) or once total (for semi/anti
+/// joins). An unqualified wildcard should include each USING column only once.
+/// This function returns the duplicate columns that should be excluded.
+///
+/// See  [join output schema](crate::Join#output-schema) for details
 fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
     let output_columns: HashSet<_> = plan.schema().columns().into_iter().collect();
     let mut excluded = HashSet::new();
