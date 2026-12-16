@@ -12,15 +12,23 @@ align to that vision.
 
 ## Planning `EPIC`s
 
-DataFusion uses [GitHub issues] to track planned work. We collect related
-tickets using tracking issues marked with the `EPIC` label, containing
-discussion and links to more detailed items:
+DataFusion uses [GitHub issues] to track planned work. An epic is a tracking
+issue that collects the discussion and links to related issues. Use the `EPIC`
+label for all such tracking issues, including proposals that no one has yet
+volunteered to help move forward. Browse [all open epics] to find them.
 
 [github issues]: https://github.com/apache/datafusion/issues
+[all open epics]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC
 
-- [The current list of `EPIC`s can be found here.](https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3AEPIC)
+To find epics underway in a particular release, filter open epics by the
+release label, for example [`v57-EPIC` for DataFusion 57]. If you are a
+committer or maintainer, add that label to the tracking issue **when you are
+volunteering to help move its related issues forward during that release**.
+For example, you might help contributors settle a design question or review
+their PRs. The label signals who is available to help, not a promise that the
+epic will ship in that release.
 
-- [The current list of `PROPOSAL EPIC` (that are not yet underway) can be found here.](https://github.com/apache/datafusion/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22PROPOSAL%20EPIC%22)
+[`v57-EPIC` for DataFusion 57]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC
 
 Epics offer a high level roadmap of what the DataFusion community is thinking
 about. The epics are not meant to restrict possibilities, but rather help
@@ -60,8 +68,8 @@ effort by determining if the feature is a good fit for DataFusion before too
 much time is invested. Discussion on a ticket can help gather feedback from the
 community and is likely easier to discuss than a 1000 line PR.
 
-Maintainers will mark major proposals as `PROPOSED EPIC` to make them more
-visible, but we are very limited on review bandwidth. If you open a ticket and it
+For major proposals that span several issues, use an [epic](#planning-epics)
+to keep the discussion and related work together. If you open a ticket and it
 doesn't get any response, try `@`-mentioning recently active community members
 in the ticket, or [posting to the mailing list or Discord](communication.md).
 
@@ -75,8 +83,8 @@ recommend finding such maintainer upfront; otherwise, your PRs may
 remain unreviewed for a very long time.
 
 Supervising maintainers have no additional formal authority and there is
-currently no formal process for appointing, approving or tracking who has that
-role for a given epic. Instead, we rely on discussion on the ticket or PR.
+no formal appointment process. When you add a release label to an epic, leave
+a comment saying how you plan to help so contributors know whom to contact.
 Helping complete an epic is a significant time commitment, so maintainers are
 more likely to help features they are particularly interested in or align with
 their own project's use of DataFusion.
