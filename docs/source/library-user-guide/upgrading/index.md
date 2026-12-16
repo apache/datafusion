@@ -23,8 +23,9 @@ the reservations of two consumers without making them free in between
 the source, so the bytes are counted twice in between, and a pool backed by
 another allocator acquires them there and releases them again. Override
 `transfer` to move the bytes in one step. A pool that tracks only a total can
-leave it empty, as `GreedyMemoryPool` does. A pool that wraps another should
-forward it:
+leave it empty, as `GreedyMemoryPool` does. A pool that keeps a count per
+consumer, or per `can_spill`, must move the bytes between those counts, also
+when it wraps another pool. A pool that wraps another should forward it:
 
 ```rust,ignore
 fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
