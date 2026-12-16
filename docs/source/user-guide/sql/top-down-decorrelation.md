@@ -6,22 +6,20 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 # Top-down decorrelation
 
-DataFusion can rewrite supported correlated subqueries using the distinct
-tuples of outer values that the inner query references. Each tuple is a
-**binding**. The rewritten query matches inner results to every occurrence
-of the original outer row, including duplicate rows. A `NULL` in the binding
-can match the same binding during that join. SQL predicates inside the query
-keep their own comparison and `NULL` semantics.
+A correlated subquery uses values from an outer row. For example, a
+lookup might ask for the largest reading for each requested key.
+**Decorrelation** lets DataFusion answer several requests with a join.
+This can save work when many rows request the same key.
 
-The experimental option `datafusion.optimizer.enable_top_down_decorrelation`
-defaults to `false`. Use `SET` and `RESET` to change it for the current session.
+The experimental [configuration option](../configs.md)
+`datafusion.optimizer.enable_top_down_decorrelation` defaults to `false`.
+Use `SET` to enable it for the session and `RESET` to restore the default.
 
 ## Independent subqueries in a SELECT list
 
-DataFusion can rewrite a correlated subquery while another expression in
-the same projection keeps its own scalar subquery. Here the ordered lookup
-returns `11` for both occurrences of key `1`, `20` for key `2` and `NULL` for
-the other two rows. The independent subquery returns `7` for every row.
+The tuple of outer values a subquery reads is its **binding**. Here the
+lookup uses just `o.x`. The other subquery reads no outer values and returns
+`7` for every row.
 
 ```sql
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
@@ -30,10 +28,113 @@ SELECT o.x,
        (SELECT v FROM (VALUES (1, 10), (1, 11), (2, 20), (NULL, 30)) AS i(k, v)
         WHERE i.k = o.x ORDER BY v DESC LIMIT 1) AS answer,
        (SELECT 7) AS other
-FROM (VALUES (1), (1), (2), (3), (NULL)) AS o(x);
+FROM (VALUES (1), (1), (2), (3), (NULL)) AS o(x)
+ORDER BY o.x NULLS LAST;
 
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
+
+The lookup orders the matches for each key and takes the first one.
+Both requests for `1` get `11`, and the request for `2` gets `20`.
+The lookup returns `NULL` for the missing key `3` and for the `NULL` key.
+The predicate `i.k = o.x` cannot match two nulls.
+
+The top-down rewrite can collect distinct bindings from the outer
+query and use them to restrict the inner query. It joins each result
+back to **every** row with that binding. Two nulls identify the same
+binding in this join. The lookup itself still uses ordinary equality.
+
+DataFusion can choose a different plan for each independent subquery.
+It tries a top-down rewrite first. It can also use the existing join
+rules when they preserve the result and the evaluation order the query
+requires. Otherwise, a supported scalar or predicate can run on demand
+with the values of the row that requests it.
+
+## Which rows need a result?
+
+A `CASE` arm needs a value only on rows that select it. `COALESCE`
+stops at the first non-null argument. Here `false` already answers the
+second request, so the division never runs for `o.x = 2`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x, COALESCE(o.answer, EXISTS (
+  SELECT 1 FROM generate_series(1, 2) AS i(k)
+  WHERE i.k = o.x AND 10 / (o.x - 2) <> 0
+)) AS hit
+FROM (VALUES (1, NULL), (2, false), (3, NULL)) AS o(x, answer)
+ORDER BY o.x;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The results are `true`, `false` and `false`. Change `(2, false)` to
+`(2, NULL)` and the second request reaches the division by zero.
+An aggregate's `FILTER` can also skip a row before its argument runs.
+
+Use an explicit `CASE` to guard a calculation in a filter. DataFusion can
+reorder the terms of a `WHERE` conjunction. A `WHERE` disjunction can
+use a join that reads both inputs even when one term suffices.
+
+### A scalar inside a comparison
+
+The scalar on the left of `IN` reads `o.x`. The list on the right depends
+on `o.y`. The two rows with `x = 1` look up the same value, `11`, and
+compare it with different lists.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x, o.y, CASE WHEN o.x = 2 THEN false ELSE
+  (SELECT p.v FROM (VALUES (1, 11), (2, 20), (2, 21)) AS p(k, v)
+   WHERE p.k = o.x)
+  IN (SELECT i.v FROM (VALUES (1, 10), (1, 11), (2, 20), (3, NULL)) AS i(k, v)
+      WHERE i.k = o.y)
+END AS found
+FROM (VALUES (1, 1), (2, 2), (1, 3), (NULL, 4)) AS o(x, y)
+ORDER BY o.y;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+In order of `y`, the answers are `true`, `false`, `NULL` and `false`.
+The second row skips a lookup that would return both `20` and `21`.
+Changing the guard to `o.x = 1` makes that lookup run and raises
+`Scalar subquery returned more than one row`.
+
+The third list contains only a `NULL`, so the comparison is unknown.
+On the fourth row the scalar returns `NULL` because it finds no match.
+The list is empty, so `IN` is false even for this value.
+
+### Computing grouping keys
+
+The correlated filter selects rows before `GROUP BY` computes the keys.
+The surrounding `IN` tests the output of that grouping.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x, 1 IN (
+  SELECT k FROM generate_series(1, 3) AS i(k)
+  WHERE k < o.x
+  GROUP BY k, 10 / (k - 2)
+) AS found
+FROM (VALUES (1), (2)) AS o(x)
+ORDER BY o.x;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+For `x = 1` no row passes the filter, so the answer is `false`. For
+`x = 2` only `k = 1` passes and the answer is `true`. Adding a request
+for `3` admits `k = 2` and raises a division error. Even though `1`
+matches, the subquery still has to group the other row.
+
+A calculation that supplies neither a grouping key nor a value the
+query reads can be omitted. For example, a derived table can compute
+`p` from `k`. Grouping by `k` alone can skip an unused `p`. Listing `p`
+in `GROUP BY` requires it even if the query returns only `k`.
 
 ## Membership uses the comparison type
 
@@ -127,8 +228,11 @@ ORDER BY o.x;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
-For `o.x IS NULL`, every term is `NULL`, so `SUM` returns `NULL`. The scalar
-subquery containing the call still has its own row count. Adding
+For `o.x IS NULL`, every term is `NULL`, so `SUM` returns `NULL`. Adding
+`WHERE m.x <= o.x` to the query over `m` changes the first sum to `2`.
+Only `m.x = 1` qualifies for that request.
+
+The scalar subquery containing the call still has its own row count. Adding
 `FROM (VALUES (7), (8)) AS s(x)` to that subquery gives two rows and
 raises a scalar cardinality error.
 
@@ -168,6 +272,29 @@ ORDER BY o.id;
 
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
+
+### Counting duplicate keys
+
+A set operation can also supply the keys that a correlated subquery
+counts. Here the series produces the keys `1, NULL, 1`. The intersection
+keeps one copy of each distinct key because the right input has one of each.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.x, (SELECT count(*) FROM (
+  SELECT NULLIF(abs(v), 0) AS k FROM generate_series(-1, 1) AS t(v)
+  INTERSECT ALL VALUES (NULL), (1)
+) AS i WHERE i.k IS NOT DISTINCT FROM o.x) AS n
+FROM (VALUES (NULL), (1), (1), (2)) AS o(x)
+ORDER BY o.x NULLS FIRST;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The counts are `1, 1, 1, 0`. Removing the `INTERSECT ALL` line gives
+`1, 2, 2, 0`. Replacing `INTERSECT ALL` with `EXCEPT ALL` gives
+`0, 1, 1, 0`.
 
 ## Equality keys in an ASOF join
 
@@ -251,6 +378,106 @@ DataFusion checks that evaluating the extra groups is safe. It uses row
 estimates to decide whether to group all keys or only the requested ones.
 An in-memory table can grow after planning, so the scan can return more
 rows than the optimizer estimated.
+
+A scan can also supply nullable keys. DataFusion can group the scan
+once when it can safely read the whole input and each request can match
+at most one group.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, (SELECT count(*) FROM (
+  SELECT NULLIF(v % 3, 0) AS k FROM generate_series(1, 6) AS r(v)
+) AS i WHERE i.k IS NOT DISTINCT FROM o.k) AS n
+FROM (VALUES (1), (1), (4), (NULL)) AS o(k)
+ORDER BY o.k NULLS LAST;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Both requests for `1` have two matches. Key `4` is absent and gets zero.
+The `NULL` key identifies a real group because `3` and `6` both produce
+`NULL`. With `IS NOT DISTINCT FROM` the count is two. Replacing the
+predicate with `i.k = o.k` gives zero for that request.
+
+Grouping can save repeated scans even when the count appears in an
+addition or as the first argument of `COALESCE`. The extra planning
+and grouping can cost more than they save for a few requests. A filter,
+an unused output column or a conditional expression can leave few rows
+that need the calculation. Use `EXPLAIN` to inspect the plan and
+`EXPLAIN ANALYZE` to run it.
+
+## Sharing an ordered input
+
+The placement of `LIMIT` and `OFFSET` determines what each request can
+see. In the [per-key lookup](#independent-subqueries-in-a-select-list),
+`LIMIT 1` applies after matching the key. Here every request reads the
+same five rows. The comparison happens **after** the inner query sorts
+the values, skips `9` and keeps `8` through `4`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, (SELECT sum(i.v) FROM (
+  SELECT NULLIF(v % 4, 0) AS k, v FROM generate_series(0, 9) AS r(v)
+  ORDER BY v DESC LIMIT 5 OFFSET 1
+) AS i WHERE i.k IS NOT DISTINCT FROM o.k) AS total
+FROM (VALUES (NULL), (1), (3), (4)) AS o(k)
+ORDER BY o.k NULLS FIRST;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The `NULL` request gets `8 + 4 = 12`. Keys `1` and `3` get `5` and `7`.
+No row matches `4`, so its sum is `NULL`. Moving the comparison inside
+the ordered query would select a different set of rows. The sort key
+matters even when the query omits it from the output. See the
+[per-key `OFFSET` example](subqueries.md#correlated-subqueries).
+
+### How long the saved rows last
+
+A finite source may supply its rows only once. When a subquery needs
+several passes over an independent input that can safely run to completion,
+DataFusion can save the rows in a **materialized common table expression
+(CTE)**. This read is lazy. It starts on the first request and finishes
+before that request gets any rows. With no requests the CTE can stay idle.
+
+Here DataFusion can save the five rows once and scan them again for
+each requested key. A new execution starts with no saved rows. A CTE
+that itself depends on outer values belongs to
+[the query that declares it](subqueries.md#correlated-subqueries).
+
+Completing a read can expose an error in a later batch even if the
+first batch already contained a match. The saved rows can spill to disk.
+If DataFusion cannot retain required rows in memory or on disk, it
+reports a resource error.
+
+DataFusion can also cache a repeatable scalar result or build a lookup
+for equality tests on an in-memory snapshot. It can skip either
+optimization under memory pressure. A lookup still distinguishes
+`EXISTS` from a scalar. Given two matching rows, `EXISTS` returns true
+and a scalar that selects `true` twice raises a cardinality error.
+
+### Live inputs
+
+For a single request, `EXISTS` can finish on its first match. A scalar
+can report an error on its second match. With only one match it may
+need to wait for the stream to end. A comparison can also finish early.
+For example, `1 > ALL` is false as soon as it sees `1`, even if an earlier
+row was `NULL`. A lone `NULL` leaves the answer unknown at end of input.
+
+Suppose a feed sends `1`, then `2` and stays open. A `LIMIT 2` on the
+feed lets a following sort finish. Sorting those two rows in descending
+order and applying `OFFSET 1` leaves `1`. Two requests for `1` can each
+count one match, and a request for `2` counts zero. A shared `LIMIT 3`
+can leave all three requests waiting for the next row.
+
+A limit on **each key's matches** cannot make a stream restartable.
+If a later call would need to read the same live input from the start,
+DataFusion can report
+`A repeated dependent subquery cannot reopen an unbounded input`.
+`OFFSET` alone leaves a stream unbounded. A blocking `COUNT` over that
+stream can fail physical planning even in a `CASE` arm that no row selects.
 
 ## Reconstructing a lateral comparison
 
@@ -445,34 +672,45 @@ original values. Using the same key for sorting would let `v = 1` win.
 
 ## Supported plans and limits
 
-- To collect all distinct bindings, DataFusion must know that the input
-  will finish. It can use `VALUES`, in-memory snapshots and ordinary
-  Parquet, Arrow IPC, CSV, JSON and Avro file listings. A file written in
-  Arrow's streaming format still has an end. A live feed may never finish.
-  Some equality-correlated `EXISTS` queries can use a streaming semi join.
-- For a single outer row, a correlated `EXISTS` can finish as soon as it
-  finds a match in a live feed. A scalar lookup can raise a cardinality
-  error on the second match. With just one match, the lookup may have to
-  wait for the feed to end.
+- To collect all distinct bindings, DataFusion needs an input that will
+  finish. It can use `VALUES`, in-memory snapshots and ordinary Parquet,
+  Arrow IPC, CSV, JSON and Avro file listings. An Arrow file in streaming
+  format still has an end. Some equality-correlated `EXISTS` queries can
+  use a streaming semi join.
 - A `StreamingTable` can supply a finite input. Use `with_infinite_table(true)`
-  to tell the optimizer that a feed may never finish. A custom provider
-  may first report an unbounded stream in its physical scan. Before
-  execution, DataFusion checks the physical input's `Boundedness` and
-  rejects an unbounded input to a materialized binding relation or ASOF
-  join. An unrelated stream in another branch of `UNION ALL` can still run.
-- A finite scan can fail or consume its input. DataFusion can reuse the
-  rows it saves without assuming it can open that scan speculatively
-  or repeat it at each step of a recursive query.
-- In supported correlated grouping, an empty binding still contributes an empty
-  grouping set. An ordered slice applies independently to each binding. See
-  the examples in [correlated subqueries](subqueries.md#correlated-subqueries).
-- A supported scalar subquery can run when its `CASE` arm is selected. A scalar
-  subquery that returns more than one row raises an error when evaluated. For
-  a conditional `EXISTS`, the optimizer can also request up to one inner row
-  when `CASE` reaches that expression. This keeps a potentially failing
-  predicate inside the selected branch. See the example in
-  [scalar subqueries](subqueries.md#scalar-subqueries).
-- Queries outside the pass's supported forms may use the existing optimizer or
-  receive a planning error. `EXPLAIN` shows the resulting plan after the option
-  is enabled. `EXPLAIN ANALYZE` runs the same rewrite on the query it measures.
-  Plan representations and node names can change.
+  for a live feed. A custom provider can first report an unbounded input
+  in its physical scan. DataFusion rejects an unbounded input to a
+  materialized binding relation or an ASOF join before execution.
+  A separate branch of `UNION ALL` can still stream.
+- A guarded scalar can work in `WHERE` and fail planning in a parent
+  join's `ON` clause. Moving the condition from `ON` to `WHERE` in a
+  left join can remove unmatched rows. An outer reference in a join
+  **inside** the scalar can still work.
+- DataFusion can reject a plan that would require finishing an input
+  the caller could stop reading early. For example, replacing `sum(i.v)`
+  with `i.v` in the [ordered example](#sharing-an-ordered-input) fails
+  planning. DataFusion cannot establish that a scalar needs all five
+  rows. A second match is enough to report a cardinality error.
+- `EXPLAIN` can show a logical plan even if the physical planner cannot
+  execute it, for example with a dynamic `LIMIT` in a correlated subquery.
+
+### SQL and Protobuf
+
+Running a query, generating SQL with `plan_to_sql` and serializing the
+plan have different requirements. If you need the SQL, keep the original
+logical plan. An optimized plan can contain a per-row scalar with no
+outer column to express that dependency in SQL. A `GROUPING` expression
+can also become operations on an internal grouping ID that the SQL
+writer cannot render.
+
+A reconstructed `SELECT` carries no session settings. Enable top-down
+decorrelation in the receiving session for queries that rely on it.
+A disabled session can reject an outer reference or evaluate a division
+in a skipped branch.
+Use the PostgreSQL parser for `AS MATERIALIZED`. Other engines can differ
+in how often they evaluate volatile expressions.
+
+DataFusion's native logical and physical Protobuf formats support many
+rewrites to joins. They cannot encode a dependent scalar that still needs
+its caller's values at execution. The same restriction applies to their
+JSON representations.

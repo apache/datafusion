@@ -44,13 +44,15 @@ SELECT * FROM y;
 
 - [[ NOT ] EXISTS](#-not--exists)
 - [[ NOT ] IN](#-not--in)
+- [ANY and ALL](#any-and-all)
 
 ### [ NOT ] EXISTS
 
-The `EXISTS` operator returns all rows where a
-_[correlated subquery](#correlated-subqueries)_ produces one or more matches for
-that row. `NOT EXISTS` returns all rows where a _correlated subquery_ produces
-zero matches for that row.
+`EXISTS` is true if the subquery returns at least one row, even a row
+containing only `NULL`. `NOT EXISTS` is true if the subquery returns no
+rows. Neither test returns `NULL`. For a
+[correlated subquery](#correlated-subqueries), the answer can differ for
+each outer row.
 
 ```sql
 [NOT] EXISTS (subquery)
@@ -97,10 +99,10 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 ### [ NOT ] IN
 
-The `IN` operator returns all rows where a given expression’s value can be found
-in the results of a _[correlated subquery](#correlated-subqueries)_.
-`NOT IN` returns all rows where a given expression’s value cannot be found in
-the results of a subquery or list of values.
+`IN` is true if any comparison finds a match. It is false if every
+comparison is false. If there is no match and at least one comparison
+is unknown, the result is `NULL`. `NOT IN` reverses true and false and
+leaves `NULL` unchanged.
 
 ```sql
 expression [NOT] IN (subquery|list-literal)
@@ -110,11 +112,25 @@ expression [NOT] IN (subquery|list-literal)
 The tuple form compares each tuple element with the subquery column at the
 same position, so the subquery must return one column per element.
 
-The experimental top-down optimizer also handles supported bounded scalar,
-lateral and quantified subqueries. A scalar with no matching row returns NULL.
-A projected `IN`, `ANY` or `ALL` can return NULL when a comparison is UNKNOWN
-and no comparison decides the result. In this example `matched` is NULL for
-`k = 1` and false for `k = 2`, whose subquery is empty.
+An empty subquery gives `IN` no values to compare, so `IN` is false and
+`NOT IN` is true even for a `NULL` input. The following query returns
+`NULL`, `true`, `true` and `false`, in that order.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT NULL NOT IN (SELECT 1) AS unknown_result,
+       NULL NOT IN (SELECT 1 WHERE false) AS empty_result,
+       EXISTS (SELECT NULL) AS one_row,
+       EXISTS (SELECT NULL WHERE false) AS no_rows;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+#### ANY and ALL
+
+For a scalar value, `= ANY` has the same meaning as `IN`. In this example
+`matched` is `NULL` for `k = 1` and false for `k = 2`, whose subquery is empty.
 
 ```sql
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
@@ -125,6 +141,26 @@ SELECT o.k, o.k = ANY (
     WHERE i.k = o.k
 ) AS matched
 FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+One true comparison makes `ANY` true. One false comparison makes `ALL`
+false. If no comparison decides the result and at least one is unknown,
+the result is `NULL`.
+Here the first group contains `NULL` and `1`. The comparison `1 > 1`
+makes `ALL` false. The second group contains only a `NULL`, so the
+answer is unknown. The third group is empty, so `ALL` is true.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, 1 > ALL (
+  SELECT i.v FROM (VALUES (1, NULL), (1, 1), (2, NULL)) AS i(k, v)
+  WHERE i.k = o.k
+) AS larger
+FROM (VALUES (1), (2), (3)) AS o(k)
 ORDER BY o.k;
 
 RESET datafusion.optimizer.enable_top_down_decorrelation;
@@ -180,11 +216,9 @@ SELECT (NULL, 1) NOT IN (SELECT 2, 3);
 
 ## SELECT clause subqueries
 
-`SELECT` clause subqueries use values returned from the inner query as part
-of the outer query's `SELECT` list.
-The `SELECT` clause only supports [scalar subqueries](#scalar-subqueries) that
-return a single value per execution of the inner query.
-The returned value can be unique per row.
+Use a [scalar subquery](#scalar-subqueries) to return one value in the
+`SELECT` list. To project a Boolean result, use a predicate such as
+`EXISTS` or `IN`. The subquery inside that predicate can return many rows.
 
 ```sql
 SELECT [expression1[, expression2, ..., expressionN],] (<subquery>)
@@ -257,9 +291,8 @@ FROM
 
 ## WHERE clause subqueries
 
-`WHERE` clause subqueries compare an expression to the result of the subquery
-and return _true_ or _false_.
-Rows that evaluate to _false_ or NULL are filtered from results.
+`WHERE` keeps rows whose predicate is true. A false or unknown result
+removes the row.
 The `WHERE` clause supports correlated and non-correlated subqueries
 as well as scalar and non-scalar subqueries (depending on the operator used
 in the predicate expression).
@@ -305,10 +338,10 @@ WHERE
 
 #### `WHERE` clause with non-scalar subquery
 
-Non-scalar subqueries must use the `[NOT] IN` or `[NOT] EXISTS` operators and
-can only return a single column, or one column per element of a tuple
-`(expression[, ...]) [NOT] IN (subquery)`.
-The values in the returned column are evaluated as a list.
+Use `EXISTS` or `NOT EXISTS` to test whether a subquery returns rows,
+regardless of how many columns it returns. Use `IN`, `NOT IN`, `ANY` or
+`ALL` to compare values. The subquery must return one column for each
+value being compared.
 
 The following query returns all rows with `column_2` values in table `x` that
 are in the list of numbers with string lengths greater than three from table
@@ -367,10 +400,8 @@ WHERE
 
 ## HAVING clause subqueries
 
-`HAVING` clause subqueries compare an expression that uses aggregate values
-returned by aggregate functions in the `SELECT` clause to the result of the
-subquery and return _true_ or _false_.
-Rows that evaluate to _false_ are filtered from results.
+`HAVING` keeps groups whose predicate is true. The predicate can compare
+an aggregate with the result of a subquery.
 The `HAVING` clause supports correlated and non-correlated subqueries
 as well as scalar and non-scalar subqueries (depending on the operator used
 in the predicate expression).
@@ -421,10 +452,8 @@ HAVING
 
 #### `HAVING` clause with a non-scalar subquery
 
-Non-scalar subqueries must use the `[NOT] IN` or `[NOT] EXISTS` operators and
-can only return a single column, or one column per element of a tuple
-`(expression[, ...]) [NOT] IN (subquery)`.
-The values in the returned column are evaluated as a list.
+Use [subquery operators](#subquery-operators) in `HAVING` to test a group
+against the rows returned by another query.
 
 The following query calculates the averages of even and odd numbers in table `y`
 and returns the averages that are in `column_1` of table `x`.
@@ -463,18 +492,16 @@ behavior of the subquery:
 
 ### Correlated subqueries
 
-In a **correlated** subquery, the inner query depends on the values of the
-current row being processed.
+A **correlated** subquery reads one or more columns from an enclosing
+query. The outer values it reads form a **binding**. Several outer rows
+can have the same binding. DataFusion can use a join to compute a shared
+result or evaluate a subquery for the rows that need it.
 
-**Note:** DataFusion internally rewrites correlated subqueries into JOINs to
-improve performance. In general correlated subqueries are **less performant**
-than non-correlated subqueries.
-
-The [top-down decorrelation guide](top-down-decorrelation.md) explains the
-experimental option and its limits. A subquery can read columns from
-several enclosing queries. See
-[outer references inside LATERAL](top-down-decorrelation.md#outer-references-inside-lateral)
-for an aggregate that counts rows two levels out.
+The experimental [top-down decorrelation option](top-down-decorrelation.md)
+is off by default. The guide shows how DataFusion handles
+[conditional expressions](top-down-decorrelation.md#which-rows-need-a-result),
+[repeated reads](top-down-decorrelation.md#sharing-an-ordered-input) and
+[outer references inside LATERAL](top-down-decorrelation.md#outer-references-inside-lateral).
 
 With top-down decorrelation enabled, the grouping sets in a correlated
 subquery operate on the rows for the current outer binding. In this example
@@ -701,8 +728,25 @@ query. An independent scalar subquery can share its result across outer rows.
 
 ### Scalar subqueries
 
-A **scalar** subquery returns a single value (one column of one row).
-If no rows are returned, the subquery returns NULL.
+A **scalar** subquery has one output column. It returns `NULL` for zero
+rows and the value for one row. More than one row raises an error when
+the subquery runs.
+
+An ungrouped `COUNT(*)` returns one row even on empty input. With
+`GROUP BY i.k` there is no group for a missing key. Here the row for
+key `2` has `n = 0` and `grouped_n = NULL`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k,
+       (SELECT count(*) FROM (VALUES (1)) AS i(k) WHERE i.k = o.k) AS n,
+       (SELECT count(*) FROM (VALUES (1)) AS i(k) WHERE i.k = o.k GROUP BY i.k) AS grouped_n
+FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
 
 A correlated scalar subquery must return at most one row **for each outer
 row**. Suppose both tables use `BIGINT` identifiers and `items.id` is unique.
@@ -740,16 +784,15 @@ FROM (VALUES (false), (NULL)) AS o(active);
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
-For a repeatable correlated scalar subquery, DataFusion may cache a result
-for the next row with the same binding. It can discard those results under
-memory pressure. For a supported equality comparison, DataFusion can also
-build a lookup on the inner key even when it skips caching individual results.
+For a repeatable subquery, DataFusion can reuse a result for another row
+with the same binding. [Saving input rows](top-down-decorrelation.md#how-long-the-saved-rows-last)
+lets different bindings read the same data even when their results differ.
 
-When `plan_to_sql` reconstructs a scalar subquery from an optimized projection
-or filter, it keeps the subquery in the branch that needs its value. In this
-example, the first request returns `7` without casting `'bad'`. The second
-executes the subquery and gets NULL because no row matches. The third gets
-`42`. Changing the first flag to `true` raises a cast error.
+When `plan_to_sql` reconstructs a scalar subquery from an optimized
+projection or filter, it keeps the subquery in the branch that needs its
+value. Here the first request returns `7` without casting `'bad'`. The
+second gets `NULL` because no row matches. The third gets `42`. Changing
+the first flag to `true` raises a cast error.
 
 ```sql
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
@@ -780,7 +823,7 @@ such plans when it cannot preserve the calculation's evaluation.
 
 ### Non-scalar subqueries
 
-A **non-scalar** subquery returns 0, 1, or multiple rows, each of which may
-contain 1 or multiple columns. For each column, if there is no value to return,
-the subquery returns NULL. If no rows qualify to be returned, the subquery
-returns 0 rows.
+A **non-scalar** subquery can return any number of rows. The surrounding
+operator determines how many columns it accepts and how it handles an
+empty result. For example, `EXISTS` returns false and `NOT IN` returns true
+when the subquery returns no rows.
