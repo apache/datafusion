@@ -1128,13 +1128,12 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
     value: &ScalarValue,
     size: usize,
 ) -> Result<ArrayRef> {
-    // A union with no fields has no array longer than 0. The keys of a null
-    // scalar are all null, so they can sit over an empty values array.
-    let values_array = match value {
-        ScalarValue::Union(None, fields, _) if fields.is_empty() => {
-            value.to_array_of_size(0)?
-        }
-        _ => value.to_array_of_size(1)?,
+    // A null scalar's keys are all null, so its values array can be empty.
+    // Some types, such as a union with no fields, have no array of length 1.
+    let values_array = if value.is_null() {
+        new_empty_array(&value.data_type())
+    } else {
+        value.to_array_of_size(1)?
     };
 
     // Create a key array with `size` elements, each of 0
@@ -4073,20 +4072,17 @@ impl ScalarValue {
                 }
                 None => new_null_array(&DataType::Union(fields.clone(), *mode), size),
             },
-            ScalarValue::Dictionary(key_type, v) => {
-                // values array is one element long (the value)
-                match key_type.as_ref() {
-                    DataType::Int8 => dict_from_scalar::<Int8Type>(v, size)?,
-                    DataType::Int16 => dict_from_scalar::<Int16Type>(v, size)?,
-                    DataType::Int32 => dict_from_scalar::<Int32Type>(v, size)?,
-                    DataType::Int64 => dict_from_scalar::<Int64Type>(v, size)?,
-                    DataType::UInt8 => dict_from_scalar::<UInt8Type>(v, size)?,
-                    DataType::UInt16 => dict_from_scalar::<UInt16Type>(v, size)?,
-                    DataType::UInt32 => dict_from_scalar::<UInt32Type>(v, size)?,
-                    DataType::UInt64 => dict_from_scalar::<UInt64Type>(v, size)?,
-                    _ => unreachable!("Invalid dictionary keys type: {}", key_type),
-                }
-            }
+            ScalarValue::Dictionary(key_type, v) => match key_type.as_ref() {
+                DataType::Int8 => dict_from_scalar::<Int8Type>(v, size)?,
+                DataType::Int16 => dict_from_scalar::<Int16Type>(v, size)?,
+                DataType::Int32 => dict_from_scalar::<Int32Type>(v, size)?,
+                DataType::Int64 => dict_from_scalar::<Int64Type>(v, size)?,
+                DataType::UInt8 => dict_from_scalar::<UInt8Type>(v, size)?,
+                DataType::UInt16 => dict_from_scalar::<UInt16Type>(v, size)?,
+                DataType::UInt32 => dict_from_scalar::<UInt32Type>(v, size)?,
+                DataType::UInt64 => dict_from_scalar::<UInt64Type>(v, size)?,
+                _ => unreachable!("Invalid dictionary keys type: {}", key_type),
+            },
             ScalarValue::RunEndEncoded(run_ends_field, values_field, value) => {
                 fn make_run_array<R: RunEndIndexType>(
                     run_ends_field: &Arc<Field>,
@@ -10707,6 +10703,9 @@ mod tests {
         assert!(dictionary_scalar.is_null());
         let dictionary_array = dictionary_scalar.to_array().unwrap();
         assert!(dictionary_array.is_null(0));
+        let dict_array =
+            as_dictionary_array::<Int32Type>(dictionary_array.as_ref()).unwrap();
+        assert_eq!(dict_array.values().len(), 0);
     }
 
     #[test]
