@@ -5418,7 +5418,7 @@ select struct(a as field_a, b) from t;
 
 ### `to_json`
 
-Returns the JSON text of a value: a struct becomes an object keyed by its field names, a list an array, a map an object, and a scalar its JSON form. The text is what DataFusion's JSON writer (`COPY ... TO 'file.json'`) produces: NULL struct fields and NULL map entries are omitted, non-finite floats are `null`, binary is hexadecimal, and timestamps are written in RFC 3339 form. A NULL input returns NULL.
+Converts a value to JSON text, using the same logic as DataFusion's JSON writer (`COPY ... TO 'file.json'`). Returns NULL if the input is NULL.
 
 ```sql
 to_json(expression)
@@ -5426,7 +5426,7 @@ to_json(expression)
 
 #### Arguments
 
-- **expression**: Value to serialize: a struct, list, map or scalar expression. Types without a JSON form, such as unions or maps with non-string keys, are rejected when the query is planned.
+- **expression**: Expression to convert. Can be a constant, column, or function, and any combination of operators. Unions and maps with non-string keys are not supported.
 
 #### Example
 
