@@ -12,7 +12,7 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, BooleanBufferBuilder,
     PrimitiveArray, UInt64Array, downcast_dictionary_array, downcast_primitive,
-    new_null_array,
+    new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::{self, LexicographicalComparator, SortColumn, SortOptions};
@@ -31,8 +31,8 @@ use datafusion_common::utils::{
     extract_row_at_idx_to_buf, get_row_at_idx,
 };
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_datafusion_err,
-    internal_err,
+    DataFusionError, HashMap, Result, ScalarValue, arrow_datafusion_err,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{
@@ -1040,7 +1040,10 @@ impl GroupOrderings {
                 .enumerate()
                 .map(|(col, default)| {
                     if selection.is_empty() {
-                        return default.to_array_of_size(0);
+                        return Ok(new_empty_array(&default.data_type()));
+                    }
+                    if matches!(default, ScalarValue::Dictionary(..)) {
+                        return s.select_dictionary(col, selection);
                     }
                     ScalarValue::iter_to_array(
                         selection
@@ -1108,6 +1111,36 @@ impl ScalarOrderings {
         row.clear();
         row.extend_from_slice(ordering);
         self.heap = self.heap - old + ScalarValue::size_of_vec(row);
+    }
+
+    fn select_dictionary(
+        &self,
+        col: usize,
+        selection: GroupSelection<'_>,
+    ) -> Result<ArrayRef> {
+        // iter_to_array assigns one key per row. Only distinct non-null values
+        // need to fit in the key type, not the number of selected rows.
+        let mut keys = HashMap::new();
+        let mut distinct = Vec::new();
+        let indices = UInt64Array::from_iter(selection.iter().map(|i| {
+            let value = &self.rows[i][col];
+            if value.is_null() {
+                return None;
+            }
+            Some(*keys.entry(value).or_insert_with(|| {
+                let key = distinct.len() as u64;
+                distinct.push(value.clone());
+                key
+            }))
+        }));
+        if distinct.is_empty() {
+            return Ok(new_null_array(
+                &self.default[col].data_type(),
+                indices.len(),
+            ));
+        }
+        let dictionary = ScalarValue::iter_to_array(distinct)?;
+        Ok(compute::take(&dictionary, &indices, None)?)
     }
 
     fn take(&mut self, emit_to: EmitTo, decode: bool) -> Result<Vec<ArrayRef>> {
@@ -2812,22 +2845,34 @@ mod tests {
 
     #[test]
     fn preserving_reads_with_different_orderings() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int8Array, Int32Array, RunArray};
+
         let keys = Int64Array::from(vec![Some(5), Some(1), Some(3), None, Some(2)]);
         let list_keys = ListArray::from_iter_primitive::<Int32Type, _, _>(
             keys.iter().map(|k| k.map(|k| vec![Some(k as i32)])),
         );
         let dict_type =
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        let cases: [ArrayRef; 4] = [
+        let cases: [ArrayRef; 6] = [
             Arc::new(keys.clone()),
             compute::cast(&keys, &DataType::Utf8)?,
             compute::cast(&keys, &dict_type)?,
+            Arc::new(DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(0), Some(0), None, None, Some(1)]),
+                Arc::new(BooleanArray::from(vec![true, false])),
+            )?),
             Arc::new(list_keys),
+            Arc::new(RunArray::<Int32Type>::try_new(
+                &Int32Array::from(vec![2, 4, 5]),
+                &Int32Array::from(vec![Some(5), None, Some(2)]),
+            )?),
         ];
 
         // Group 1 has a winner with a null key; group 3 has no winner.
         let groups = [0, 0, 1, 1, 2];
-        let indices = [2, 0, 2, 3, 1];
+        // Repeating a group must not exhaust the Int8 dictionary key space.
+        let mut indices = vec![2; 129];
+        indices.extend([0, 2, 3, 1]);
         for key_col in cases {
             let key_type = key_col.data_type().clone();
             let schema = Schema::new(vec![Field::new("k", key_type.clone(), true)]);
@@ -2841,6 +2886,9 @@ mod tests {
             )?;
             let vals = StringArray::from(vec!["a", "b", "c", "d", "e"]);
             acc.update_batch(&[Arc::new(vals), key_col], &groups, None, 4)?;
+            let nulls =
+                acc.state_preserving(GroupSelection::try_from_indices(&[1, 3], 4)?)?;
+            assert_eq!(nulls[1].logical_null_count(), 2);
             check_preserving_then_drain(&mut acc, 4, &indices)?;
         }
 
