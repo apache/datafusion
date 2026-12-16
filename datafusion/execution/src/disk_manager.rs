@@ -376,7 +376,7 @@ impl DiskManager {
                     .map_err(DataFusionError::IoError)?
                     .into_temp_path(),
             ),
-            current_file_disk_usage: Arc::new(AtomicU64::new(0)),
+            reservation: Arc::new(DiskReservation::new(Arc::clone(self))),
             disk_manager: Arc::clone(self),
         }))
     }
@@ -405,11 +405,9 @@ pub struct RefCountedTempFile {
     /// The path of the underlying temporary file, wrapped in Arc to allow
     /// cloning. Dropping the last reference deletes the file.
     tempfile: Arc<TempPath>,
-    /// Tracks the current disk usage of this temporary file.
-    ///
-    /// This is wrapped in `Arc<AtomicU64>` so that all clones share the same
-    /// disk usage tracking, preventing incorrect accounting when clones are dropped.
-    current_file_disk_usage: Arc<AtomicU64>,
+    /// The quota this file holds. All clones and writers share it, and the
+    /// last one to drop returns the quota to the disk manager.
+    reservation: Arc<DiskReservation>,
     /// The disk manager that created and manages this temporary file
     disk_manager: Arc<DiskManager>,
 }
@@ -419,7 +417,7 @@ impl Clone for RefCountedTempFile {
         Self {
             parent_temp_dir: Arc::clone(&self.parent_temp_dir),
             tempfile: Arc::clone(&self.tempfile),
-            current_file_disk_usage: Arc::clone(&self.current_file_disk_usage),
+            reservation: Arc::clone(&self.reservation),
             disk_manager: Arc::clone(&self.disk_manager),
         }
     }
@@ -429,23 +427,16 @@ impl RefCountedTempFile {
     pub fn path(&self) -> &Path {
         &self.tempfile
     }
-
-    fn current_disk_usage(&self) -> u64 {
-        self.current_file_disk_usage.load(Ordering::Relaxed)
-    }
 }
 
-/// When the temporary file is dropped, subtract its disk usage from the disk manager's total
 impl Drop for RefCountedTempFile {
     fn drop(&mut self) {
         // Only subtract disk usage when this is the last reference to the file
         // Check if we're the last one by seeing if there's only one strong reference
         // left to the underlying tempfile (the one we're holding)
         if Arc::strong_count(&self.tempfile) == 1 {
-            let current_usage = self.current_file_disk_usage.load(Ordering::Relaxed);
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(current_usage, Ordering::Relaxed);
+            // A writer may outlive the file and still hold the reservation.
+            self.reservation.free();
             self.disk_manager
                 .active_files_count
                 .fetch_sub(1, Ordering::Relaxed);
@@ -470,10 +461,73 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
         .collect()
 }
 
+/// Disk quota held against a [`DiskManager`], in the style of
+/// `MemoryReservation`.
+///
+/// The reservation returns its whole size to the disk manager on drop.
+#[derive(Debug)]
+struct DiskReservation {
+    disk_manager: Arc<DiskManager>,
+    size: AtomicU64,
+}
+
+impl DiskReservation {
+    fn new(disk_manager: Arc<DiskManager>) -> Self {
+        Self {
+            disk_manager,
+            size: AtomicU64::new(0),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Grows the reservation by `n` bytes, or changes nothing and returns
+    /// an error if that exceeds `max_temp_directory_size`.
+    fn try_grow(&self, n: u64) -> std::io::Result<()> {
+        let used = &self.disk_manager.used_disk_space;
+        let limit = self.disk_manager.max_temp_directory_size();
+        if used.fetch_add(n, Ordering::Relaxed) + n > limit {
+            used.fetch_sub(n, Ordering::Relaxed);
+            return Err(std::io::Error::other(format!(
+                "The used disk space during the spilling process has exceeded the allowable limit of {}. \
+                        Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
+                human_readable_size(limit as usize)
+            )));
+        }
+        self.size.fetch_add(n, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Returns the whole reservation to the disk manager.
+    fn free(&self) {
+        let size = self.size.swap(0, Ordering::Relaxed);
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(size, Ordering::Relaxed);
+    }
+
+    /// Returns `n` bytes of the reservation to the disk manager.
+    fn shrink(&self, n: u64) {
+        self.size.fetch_sub(n, Ordering::Relaxed);
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(*self.size.get_mut(), Ordering::Relaxed);
+    }
+}
+
 pub struct FileSpillWriter {
     file: std::fs::File,
-    disk_manager: Arc<DiskManager>,
-    current_file_disk_usage: Arc<AtomicU64>,
+    reservation: Arc<DiskReservation>,
 }
 
 impl std::io::Write for FileSpillWriter {
@@ -482,33 +536,20 @@ impl std::io::Write for FileSpillWriter {
         if len == 0 {
             return Ok(0);
         }
-
-        let new_global = self
-            .disk_manager
-            .used_disk_space
-            .fetch_add(len, Ordering::Relaxed)
-            + len;
-
-        let limit = self.disk_manager.max_temp_directory_size();
-
-        if new_global > limit {
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(len, Ordering::Relaxed);
-
-            return Err(std::io::Error::other(format!(
-                "The used disk space during the spilling process has exceeded the allowable limit of {}. \
-                        Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
-                human_readable_size(limit as usize)
-            )));
+        self.reservation.try_grow(len)?;
+        // A single `write` reports how many bytes reached the file, so the
+        // rest can be returned. With `write_all`, a failure after a partial
+        // write hides that count.
+        match self.file.write(buf) {
+            Ok(written) => {
+                self.reservation.shrink(len - written as u64);
+                Ok(written)
+            }
+            Err(e) => {
+                self.reservation.shrink(len);
+                Err(e)
+            }
         }
-
-        self.file.write_all(buf).map_err(DataFusionError::IoError)?;
-
-        self.current_file_disk_usage
-            .fetch_add(len, Ordering::Relaxed);
-
-        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -529,7 +570,7 @@ impl SpillFile for RefCountedTempFile {
     }
 
     fn size(&self) -> Option<u64> {
-        Some(self.current_disk_usage())
+        Some(self.reservation.size())
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn read_stream(
@@ -582,8 +623,7 @@ impl SpillFile for RefCountedTempFile {
             .map_err(DataFusionError::IoError)?;
         Ok(Box::new(FileSpillWriter {
             file,
-            disk_manager: Arc::clone(&self.disk_manager),
-            current_file_disk_usage: Arc::clone(&self.current_file_disk_usage),
+            reservation: Arc::clone(&self.reservation),
         }))
     }
 }
@@ -1249,6 +1289,52 @@ mod tests {
         // After drop: used_disk_space must be zero (no leak)
         assert_eq!(dm.used_disk_space(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_over_limit_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(
+            DiskManagerBuilder::default()
+                .with_max_temp_directory_size(4)
+                .build()?,
+        );
+        let file = dm.create_tmp_file("test_over_limit_write")?;
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        assert!(std::io::Write::write(&mut writer, b"too long").is_err());
+        assert_eq!(dm.used_disk_space(), 2);
+        writer.write_all(b"ok")?;
+        assert_eq!(dm.used_disk_space(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_file_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let file = dm.create_tmp_file("test_failed_write")?;
+
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        drop(writer);
+        let usage_before = dm.used_disk_space();
+        assert_eq!(usage_before, 2);
+
+        // A read-only handle makes every write fail at the OS level.
+        let read_only = std::fs::File::open(file.path().unwrap())?;
+        let reservation = Arc::new(DiskReservation::new(Arc::clone(&dm)));
+        let mut writer = FileSpillWriter {
+            file: read_only,
+            reservation: Arc::clone(&reservation),
+        };
+        assert!(std::io::Write::write(&mut writer, b"this write fails").is_err());
+
+        assert_eq!(dm.used_disk_space(), usage_before);
+        assert_eq!(reservation.size(), 0);
+
+        drop(writer);
+        drop(file);
+        assert_eq!(dm.used_disk_space(), 0);
         Ok(())
     }
 

@@ -70,10 +70,10 @@ env:
   # Use ASF 4 CPU runner if USE_RUNS_ON is 'true' and this is a merge queue run;
   # otherwise 'ubuntu-latest'.
   ASF_RUNNER_4_CPU: &ASF_RUNNER_4_CPU ${{ github.event_name == 'merge_group' && vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a,cpu=4,image=ubuntu24-full-x64,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
-  # Use ASF 8 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
-  ASF_RUNNER_8_CPU: &ASF_RUNNER_8_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=8,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
   # Use ASF 16 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
   ASF_RUNNER_16_CPU: &ASF_RUNNER_16_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
+  # Use ASF 32 CPU runner if USE_RUNS_ON is 'true'; otherwise 'ubuntu-latest'.
+  ASF_RUNNER_32_CPU: &ASF_RUNNER_32_CPU ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=32,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
 
   # Skip fork PRs to main; CI runs on the fork and again in the merge queue.
   RUN_UNLESS_FORK_PR_TO_MAIN: &RUN_UNLESS_FORK_PR_TO_MAIN ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
@@ -109,61 +109,12 @@ permissions:
   contents: read
 
 jobs:
-  # Check crate compiles and base cargo check passes
-  linux-build-lib:
-    name: linux build test
-    if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: *ASF_RUNNER_8_CPU
-    timeout-minutes: 45
-    container:
-      image: amd64/rust
-    steps:
-      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup-builder
-        with:
-          rust-version: stable
-      - name: Rust Dependency Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          shared-key: "amd-ci-check" # Keep cargo check artifacts separate from test builds.
-          save-if: ${{ github.ref_name == 'main' }}
-      - name: Prepare cargo build
-        # `--locked` asserts that Cargo.lock is up to date with the manifest.
-        run: cargo xtask ci step check workspace
-      - name: Archive Cargo check artifacts
-        id: archive-check
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/cargo-check"
-          # Preserve source timestamps so Cargo can reuse workspace crates.
-          git ls-files -z | tar --null -T - -cf "$RUNNER_TEMP/cargo-check/check-workspace.tar" target
-          # -C incremental=false creates per-crate caches named "false".
-          tar --anchored --no-wildcards-match-slash \
-            --exclude='registry/src/*/*/false' \
-            -cf "$RUNNER_TEMP/cargo-check/check-registry.tar" -C "$CARGO_HOME" registry
-      - name: Upload Cargo check artifacts
-        if: ${{ steps.archive-check.outcome == 'success' && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'apache/datafusion') }}
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: cargo-check
-          path: ${{ runner.temp }}/cargo-check/
-          compression-level: 1
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
-
   # Check datafusion-common features
   #
   # Ensure via `cargo check` that the crate can be built with a
   # subset of the features packages enabled.
   linux-datafusion-common-features:
     name: cargo check datafusion-common features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 15
@@ -178,8 +129,8 @@ jobs:
       - name: Rust Dependency Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          save-if: false # The workspace and functions checks save this cache on main.
-          shared-key: "amd-ci-check"
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check" # Keep cargo check artifacts separate from test builds.
       - name: Check datafusion-common (default features)
         run: cargo xtask ci step check datafusion-common default
       #
@@ -195,10 +146,7 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-substrait-features:
     name: cargo check datafusion-substrait features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    env:
-      CARGO_INCREMENTAL: "0"
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -210,18 +158,11 @@ jobs:
         uses: ./.github/actions/setup-builder
         with:
           rust-version: stable
-      - name: Download Cargo check artifacts
-        id: download-check
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          name: cargo-check
-          path: ${{ runner.temp }}/cargo-check
-      - name: Restore Cargo check artifacts
-        if: steps.download-check.outcome == 'success'
-        run: |
-          tar -xf "$RUNNER_TEMP/cargo-check/check-workspace.tar"
-          tar -xf "$RUNNER_TEMP/cargo-check/check-registry.tar" -C "$CARGO_HOME"
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check"
       - name: Check datafusion-substrait (default features)
         run: cargo xtask ci step check datafusion-substrait default
         #
@@ -244,7 +185,6 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-proto-features:
     name: cargo check datafusion-proto features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -260,7 +200,7 @@ jobs:
       - name: Rust Dependency Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          save-if: false # The workspace and functions checks save this cache on main.
+          save-if: false # The FFI and functions checks save this cache on main.
           shared-key: "amd-ci-check"
       - name: Check datafusion-proto (default features)
         run: cargo xtask ci step check datafusion-proto default
@@ -282,7 +222,6 @@ jobs:
   # subset of the features packages enabled.
   linux-datafusion-ffi-features:
     name: cargo check datafusion-ffi features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -298,7 +237,8 @@ jobs:
       - name: Rust Dependency Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          save-if: false # The workspace and functions checks save this cache on main.
+          # Saves the Runs-On cache; the functions check saves GitHub's.
+          save-if: ${{ github.ref_name == 'main' }}
           shared-key: "amd-ci-check"
       - name: Check datafusion-ffi (no-default-features)
         run: cargo xtask ci step check datafusion-ffi no-default
@@ -310,10 +250,7 @@ jobs:
   # subset of the features packages enabled.
   linux-cargo-check-datafusion:
     name: cargo check datafusion features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
-    env:
-      CARGO_INCREMENTAL: "0"
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
@@ -325,18 +262,11 @@ jobs:
         uses: ./.github/actions/setup-builder
         with:
           rust-version: stable
-      - name: Download Cargo check artifacts
-        id: download-check
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      - name: Rust Dependency Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          name: cargo-check
-          path: ${{ runner.temp }}/cargo-check
-      - name: Restore Cargo check artifacts
-        if: steps.download-check.outcome == 'success'
-        run: |
-          tar -xf "$RUNNER_TEMP/cargo-check/check-workspace.tar"
-          tar -xf "$RUNNER_TEMP/cargo-check/check-registry.tar" -C "$CARGO_HOME"
+          save-if: false # The FFI and functions checks save this cache on main.
+          shared-key: "amd-ci-check"
       - name: Check datafusion (default features)
         run: cargo xtask ci step check datafusion default
       #
@@ -387,7 +317,6 @@ jobs:
   # subset of the features packages enabled.
   linux-cargo-check-datafusion-functions:
     name: cargo check datafusion-functions features
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
@@ -402,7 +331,7 @@ jobs:
       - name: Rust Dependency Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          # Warm GitHub's cache when linux-build-lib saves to Runs-On.
+          # Saves GitHub's cache; the FFI check saves the Runs-On one.
           save-if: ${{ github.ref_name == 'main' }}
           shared-key: "amd-ci-check"
       - name: Check datafusion-functions (default features)
@@ -430,9 +359,11 @@ jobs:
   # Library and integration tests
   linux-test:
     name: cargo test (amd64)
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
-    runs-on: *ASF_RUNNER_16_CPU
+    # This job is often on the merge queue's critical path. A larger runner
+    # lets more tests run in parallel so PRs can merge sooner.
+    # https://github.com/apache/datafusion/actions/workflows/rust.yml?query=event%3Amerge_group
+    runs-on: *ASF_RUNNER_32_CPU
     timeout-minutes: 90
     container:
       image: amd64/rust
@@ -497,7 +428,6 @@ jobs:
   # datafusion-cli tests
   linux-test-datafusion-cli:
     name: cargo test datafusion-cli (amd64)
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -537,7 +467,6 @@ jobs:
 
   linux-test-example:
     name: cargo examples (amd64)
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
@@ -570,7 +499,6 @@ jobs:
   # Run `cargo test doc` (test documentation examples)
   linux-test-doc:
     name: cargo test doc (amd64)
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -594,7 +522,6 @@ jobs:
   # Run `cargo doc` to ensure the rustdoc is clean
   linux-rustdoc:
     name: cargo doc
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -644,7 +571,6 @@ jobs:
   # verify that the benchmark queries return the correct results
   verify-benchmark-results:
     name: verify benchmark results (amd64)
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 45
@@ -678,7 +604,6 @@ jobs:
 
   sqllogictest-postgres:
     name: "Run sqllogictest with Postgres runner"
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -717,7 +642,6 @@ jobs:
 
   sqllogictest-substrait:
     name: "Run sqllogictest in Substrait round-trip mode"
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -809,7 +733,6 @@ jobs:
 
   clippy:
     name: clippy
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
@@ -841,7 +764,6 @@ jobs:
 
   cargo-toml-formatting-checks:
     name: check Cargo.toml formatting
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_2_CPU
     timeout-minutes: 10
@@ -860,7 +782,6 @@ jobs:
 
   config-docs-check:
     name: check configs.md and ***_functions.md is up-to-date
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
@@ -891,7 +812,6 @@ jobs:
 # 3. Compares the result against the committed README.md and fails if out-of-date
   examples-docs-check:
     name: check example README is up-to-date
-    needs: linux-build-lib
     if: *RUN_UNLESS_FORK_PR_TO_MAIN_OR_POST_MERGE_PUSH
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
