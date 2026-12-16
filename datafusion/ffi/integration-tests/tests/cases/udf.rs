@@ -80,7 +80,7 @@ mod tests {
 
     /// Checks planning-property overrides across the FFI boundary.
     #[tokio::test]
-    async fn test_scalar_udf_placement() -> Result<()> {
+    async fn test_scalar_udf_planning_hooks() -> Result<()> {
         let module = get_module()?;
 
         let ffi_placement_func = (module.create_placement_udf)();
@@ -122,6 +122,17 @@ mod tests {
         assert_contains!(
             err.to_string(),
             "output_ordering requires exactly one input"
+        );
+
+        let strict = ExprProperties::new_unknown().with_strictly_order_preserving(true);
+        assert!(foreign_func.strictly_order_preserving(&[strict])?);
+        assert!(
+            !foreign_func.strictly_order_preserving(&[ExprProperties::new_unknown()])?
+        );
+        let err = foreign_func.strictly_order_preserving(&[]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "strictly_order_preserving requires exactly one input"
         );
 
         Ok(())
