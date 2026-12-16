@@ -18,6 +18,7 @@ use datafusion_expr::{
 };
 
 use super::*;
+use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
 pub(super) mod aggregate;
 mod asof;
@@ -52,6 +53,8 @@ pub(super) fn rewrite(
     let plan = Arc::new(plan);
     let mut domain_scans = false;
     let mut admissible = Vec::with_capacity(index.dependencies.len());
+    // Every sibling must be total, which rules out a second scalar.
+    let mut grouped_operand = None;
     let mut ordered_dependency = false;
     let mut shared_dependency = false;
     let mut join_applies = BTreeSet::new();
@@ -94,6 +97,18 @@ pub(super) fn rewrite(
             || has_domain && joins::has_join(&dep.right)?;
         let ordered = has_domain && ordered::has_ordered(&dep.right)?;
         let shared = sharing::has_shared_input(&dep.right)?;
+        if aggregate
+            && !ordered
+            && !shared
+            && matches!(dep.consumer, Consumer::Single { at_most_one: true })
+            && let Some(item) = &dep.usage.outer_projection
+            && !item.whole_item
+            && let Some(output) = output_projection(&plan, index, dep.owner.operator)
+            && equality::estimated_input_rows(&output.input).is_some_and(|rows| rows > 1)
+            && required_output_operand(output, &dep.usage, config)?
+        {
+            grouped_operand = Some(id);
+        }
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
             && dep.usage.context == ExprContext::Guarded;
         // Simple lateral filters can use a direct join without collecting
@@ -183,7 +198,7 @@ pub(super) fn rewrite(
         DependencyMode::IndependentProjections
     };
     let admission = if let Some(retained) =
-        retained_consumers(index, admissible, mode, context)?
+        retained_consumers(index, admissible, mode, context, grouped_operand)?
         && can_use_frontier(&plan, mode, true, context)?
     {
         Admission::Frontier(retained)
@@ -281,6 +296,7 @@ fn retained_consumers(
     mut admissible: Vec<bool>,
     mode: DependencyMode,
     context: RewriteContext,
+    grouped_operand: Option<usize>,
 ) -> Result<Option<BTreeSet<usize>>> {
     // Moving a nested consumer can change which binding its parent supplies.
     // Decide each subtree as a unit, then propagate the choice to its children.
@@ -300,6 +316,11 @@ fn retained_consumers(
         {
             let context = if usage.whole_item {
                 context.total()
+            } else if grouped_operand == Some(id) {
+                RewriteContext {
+                    scans: context.scans.snapshot_only(),
+                    ..context.total()
+                }
             } else {
                 context.speculative()
             };
@@ -318,6 +339,82 @@ fn retained_consumers(
         }
     }
     Ok((retained.len() < index.dependencies.len()).then_some(retained))
+}
+
+// A parent projection can discard the whole item. An alias or a sort without
+// a fetch limit preserves every output field and row.
+fn output_projection<'a>(
+    mut plan: &'a LogicalPlan,
+    index: &BindingIndex,
+    operator: OperatorId,
+) -> Option<&'a Projection> {
+    let mut edge = index.operators[operator.0].input;
+    while let InputEdge::Child(parent, 0) = edge {
+        plan = match plan {
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => &sort.input,
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            _ => return None,
+        };
+        edge = index.operators[parent.0].input;
+    }
+    match (edge, plan) {
+        (InputEdge::Root, LogicalPlan::Projection(output)) => Some(output),
+        _ => None,
+    }
+}
+
+fn required_output_operand(
+    projection: &Projection,
+    usage: &ExpressionUse,
+    config: &ConfigOptions,
+) -> Result<bool> {
+    if usage.context.guarded() {
+        return Ok(false);
+    }
+    let schema = projection.input.schema();
+    for (slot, expr) in projection.expr.iter().enumerate() {
+        if slot != usage.root && !total(expr, schema, false)? {
+            return Ok(false);
+        }
+    }
+    let Some(item) = projection.expr.get(usage.root) else {
+        return Ok(false);
+    };
+    let mut operand = item;
+    for &ordinal in &usage.path {
+        // A mark can evaluate its probe separately. A sibling can fail or
+        // have effects before evaluation reaches this operand.
+        if subquery(operand).is_some() || operand.is_volatile_node() {
+            return Ok(false);
+        }
+        let mut next = None;
+        let mut index = 0;
+        let siblings = operand.apply_children(|child| {
+            if index == ordinal {
+                next = Some(child);
+            } else if !total(child, schema, false)? {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            index += 1;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let (TreeNodeRecursion::Continue, Some(child)) = (siblings, next) else {
+            return Ok(false);
+        };
+        operand = child;
+    }
+    // Simplification can discard an eager operand, as in COUNT(*) * 0. Stop
+    // after one cycle because a second fold could invoke a parent UDF.
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(schema))
+            .with_config_options(Arc::new(config.clone()))
+            .build(),
+    );
+    Ok(simplifier
+        .with_max_cycles(1)
+        .simplify_with_cycle_count_transformed(item.clone())
+        .is_ok_and(|(simplified, _)| !simplified.transformed && &simplified.data == item))
 }
 
 fn exact_type(data_type: &DataType) -> bool {

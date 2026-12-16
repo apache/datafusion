@@ -135,6 +135,90 @@ async fn independent_output_expressions_keep_the_grouped_rewrite() -> DFResult<(
 }
 
 #[tokio::test]
+async fn grouped_scalar_in_eager_projection_operands() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    ctx.sql(
+        "CREATE TABLE facts AS SELECT * FROM (VALUES (1, 2), (1, 5), (2, 0)) i(k, d)",
+    )
+    .await?
+    .collect()
+    .await?;
+    let count = "(SELECT COUNT(*) FROM (
+        SELECT k FROM facts i
+        WHERE i.k = o.k GROUP BY k, 10 / d
+    ) g)";
+    for (expr, order) in [
+        (count.to_string(), ""),
+        (format!("COALESCE(ABS(2 + {count}), 99) - 2"), ""),
+        (format!("2 + {count} - 2"), "ORDER BY o.k"),
+    ] {
+        let sql = format!(
+            "SELECT o.k, {expr} AS n FROM (VALUES (1), (1), (3), (NULL)) o(k) {order}"
+        );
+        let (plan, route) = analyzed(&ctx, &sql).await?;
+        assert_eq!(route, Some(EXACT_DOMAIN), "{plan}");
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---+",
+                "| k | n |",
+                "+---+---+",
+                "|   | 0 |",
+                "| 1 | 2 |",
+                "| 1 | 2 |",
+                "| 3 | 0 |",
+                "+---+---+",
+            ],
+            &ctx.sql(&sql).await?.collect().await?
+        );
+    }
+    let sql = format!(
+        "SELECT COALESCE(CASE WHEN o.k = 2 THEN -1 END, ABS(2 + {count})) AS n
+         FROM (VALUES (1), (2)) o(k)"
+    );
+    let rows = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        ["+----+", "| n  |", "+----+", "| -1 |", "| 4  |", "+----+"],
+        &rows
+    );
+    let sql = format!("SELECT 2 + {count} AS n FROM (VALUES (1)) o(k)");
+    let (_, route) = analyzed(&ctx, &sql).await?;
+    assert_eq!(route, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_operand_admission_does_not_invoke_a_function() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    ctx.register_udf(create_udf(
+        "observe_count",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Immutable,
+        Arc::new({
+            let calls = Arc::clone(&calls);
+            move |args| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(args[0].clone())
+            }
+        }),
+    ));
+    let sql = "SELECT observe_count(0 * (SELECT COUNT(*) FROM (
+                   SELECT k FROM (VALUES (2, 0)) i(k, d)
+                   WHERE i.k = o.k GROUP BY k, 10 / d
+               ) g)) AS n FROM (VALUES (1), (2)) o(k)";
+    let (_, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(route, None);
+    let rows = ctx.sql(sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        ["+---+", "| n |", "+---+", "| 0 |", "| 0 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn scalar_equality_groups_before_joining_outer_rows() -> DFResult<()> {
     let ctx = enabled_context()?;
     let sql = "WITH i(k, g, v) AS (VALUES (1, 8, 10), (1, 8, 20), (1, 8, NULL),
