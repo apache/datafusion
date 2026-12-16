@@ -144,8 +144,10 @@ impl<T: DecimalType> DecimalAverager<T> {
     #[inline(always)]
     pub fn avg(&self, sum: T::Native, count: T::Native) -> Result<T::Native> {
         if let Ok(value) = sum.mul_checked(self.target_mul.div_wrapping(self.sum_mul)) {
-            // The remainder is smaller in magnitude than `count`, so none of this
-            // can overflow.
+            // `count` is positive and the remainder is smaller in magnitude, so
+            // negating the remainder and subtracting it from `count` cannot
+            // overflow. The quotient only moves when `count >= 2`, so it is at
+            // most half of `value` in magnitude and has room for one more unit.
             debug_assert!(count.is_gt(T::Native::ZERO));
             let (quotient, remainder) = value.div_rem_wrapping(count);
             let remainder = if remainder.is_lt(T::Native::ZERO) {
