@@ -163,3 +163,4 @@ window_ignore_nulls_matrix.slt
 window_limits.slt
 window_ordering.slt
 window_topn.slt
+window_view_small_batches.slt
