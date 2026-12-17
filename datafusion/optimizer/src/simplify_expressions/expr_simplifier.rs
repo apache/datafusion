@@ -10,7 +10,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Not;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -488,6 +488,12 @@ struct ConstEvaluator {
     /// means there were no non evaluatable siblings (or their
     /// descendants) so this `Expr` can be evaluated
     can_evaluate: Vec<bool>,
+    /// One entry per level of traversal, tracking whether the `Expr`
+    /// at that level is only evaluated conditionally (for example, it
+    /// is inside a `CASE` branch). Errors from folding a conditional
+    /// subtree are deferred to execution, as the branch may never be
+    /// taken for any row.
+    conditional: Vec<ConditionalFrame>,
     /// Execution properties needed to call [`create_physical_expr`].
     /// `ConstEvaluator` only evaluates expressions without column references
     /// (i.e. constant expressions) and doesn't use the variable binding features
@@ -495,6 +501,45 @@ struct ConstEvaluator {
     /// The `config_options` are passed from the session to allow scalar functions
     /// to access configuration like timezone.
     execution_props: ExecutionProps,
+}
+
+/// Traversal state for one level of the `Expr` tree: whether this
+/// `Expr` is conditionally evaluated, and the conditionality of each
+/// of its children in traversal order, consumed as children are visited.
+struct ConditionalFrame {
+    conditional: bool,
+    /// Conditionality of each child in traversal order, consumed as
+    /// children are visited. Only `CASE` children differ from the
+    /// parent, so this is `None` for every other expression.
+    child_conditional: Option<VecDeque<bool>>,
+}
+
+impl ConditionalFrame {
+    fn new(expr: &Expr, conditional: bool) -> Self {
+        let child_conditional = match expr {
+            Expr::Case(case) => {
+                let mut roles = VecDeque::new();
+                if case.expr.is_some() {
+                    roles.push_back(conditional);
+                }
+                for (i, _) in case.when_then_expr.iter().enumerate() {
+                    // The first WHEN is evaluated whenever the CASE is;
+                    // later WHENs and every THEN are conditional.
+                    roles.push_back(conditional || i > 0);
+                    roles.push_back(true);
+                }
+                if case.else_expr.is_some() {
+                    roles.push_back(true);
+                }
+                Some(roles)
+            }
+            _ => None,
+        };
+        Self {
+            conditional,
+            child_conditional,
+        }
+    }
 }
 
 /// The simplify result of ConstEvaluator
@@ -515,6 +560,17 @@ impl TreeNodeRewriter for ConstEvaluator {
     fn f_down(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         // Default to being able to evaluate this node
         self.can_evaluate.push(true);
+
+        let conditional = match self.conditional.last_mut() {
+            Some(parent) => parent
+                .child_conditional
+                .as_mut()
+                .and_then(|roles| roles.pop_front())
+                .unwrap_or(parent.conditional),
+            None => false,
+        };
+        self.conditional
+            .push(ConditionalFrame::new(&expr, conditional));
 
         // if this expr is not ok to evaluate, mark entire parent
         // stack as not ok (as all parents have at least one child or
@@ -540,6 +596,11 @@ impl TreeNodeRewriter for ConstEvaluator {
     }
 
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        let conditional = self
+            .conditional
+            .pop()
+            .map(|frame| frame.conditional)
+            .unwrap_or(false);
         match self.can_evaluate.pop() {
             // Certain expressions such as `CASE` and `COALESCE` are short-circuiting
             // and may not evaluate all their sub expressions. Thus, if
@@ -555,10 +616,15 @@ impl TreeNodeRewriter for ConstEvaluator {
                 ConstSimplifyResult::SimplifyRuntimeError(err, expr) => {
                     // For CAST expressions with literal inputs, propagate the error at plan time rather than deferring to execution time.
                     // This provides clearer error messages and fails fast.
-                    if let Expr::Cast(Cast { ref expr, .. })
-                    | Expr::TryCast(TryCast { ref expr, .. }) = expr
-                        && matches!(expr.as_ref(), Expr::Literal(_, _))
+                    if let Expr::Cast(Cast { expr: inner, .. })
+                    | Expr::TryCast(TryCast { expr: inner, .. }) = &expr
+                        && matches!(inner.as_ref(), Expr::Literal(_, _))
                     {
+                        if conditional {
+                            // The branch may never be taken, so defer
+                            // the error to execution.
+                            return Ok(Transformed::no(expr));
+                        }
                         return Err(err);
                     }
                     // For other expressions (like CASE, COALESCE), preserve the original
@@ -611,6 +677,7 @@ impl ConstEvaluator {
 
         Ok(Self {
             can_evaluate: vec![],
+            conditional: vec![],
             execution_props,
         })
     }
@@ -4361,6 +4428,100 @@ mod tests {
         ] {
             assert_eq!(simplify(expr.clone()), expr);
         }
+    }
+
+    #[test]
+    fn simplify_case_defers_failing_literal_cast_in_branch() {
+        // A failing CAST of a literal in a CASE branch that may not be
+        // evaluated must not fail simplification; the error is deferred
+        // to execution, where it is raised only if the branch is taken.
+        let failing_cast = Expr::Cast(Cast::new(Box::new(lit("a")), DataType::Int32));
+
+        // ELSE branch ruled out by a constant condition folds to 1.
+        assert_eq!(
+            simplify(Expr::Case(Case::new(
+                None,
+                vec![(Box::new(lit(true)), Box::new(lit(1_i32)))],
+                Some(Box::new(failing_cast.clone())),
+            ))),
+            lit(1_i32)
+        );
+
+        // ELSE branch behind a column condition is left for execution.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c2")), Box::new(lit(1_i32)))],
+            Some(Box::new(failing_cast.clone())),
+        ));
+        assert_eq!(simplify(expr.clone()), expr);
+
+        // The cast does not need to be the whole branch.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c2")), Box::new(lit(1_i32)))],
+            Some(Box::new(failing_cast.clone() + lit(1_i32))),
+        ));
+        assert_eq!(simplify(expr.clone()), expr);
+
+        // THEN branch and nested CASE branches are conditional too.
+        for expr in [
+            Expr::Case(Case::new(
+                None,
+                vec![(Box::new(col("c2")), Box::new(failing_cast.clone()))],
+                Some(Box::new(lit(1_i32))),
+            )),
+            Expr::Case(Case::new(
+                None,
+                vec![(
+                    Box::new(col("c2")),
+                    Box::new(Expr::Case(Case::new(
+                        None,
+                        vec![(Box::new(col("c2")), Box::new(failing_cast.clone()))],
+                        Some(Box::new(lit(1_i32))),
+                    ))),
+                )],
+                Some(Box::new(lit(2_i32))),
+            )),
+            // A later WHEN is only evaluated if earlier WHENs do not match.
+            Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(col("c2")), Box::new(lit(1_i32))),
+                    (
+                        Box::new(failing_cast.clone().eq(lit(1_i32))),
+                        Box::new(lit(2_i32)),
+                    ),
+                ],
+                Some(Box::new(lit(3_i32))),
+            )),
+        ] {
+            assert_eq!(simplify(expr.clone()), expr);
+        }
+
+        // The base expression and the first WHEN are evaluated whenever
+        // the CASE is, so their errors still fail fast.
+        assert!(
+            try_simplify(Expr::Case(Case::new(
+                Some(Box::new(failing_cast.clone())),
+                vec![(Box::new(lit(1_i32)), Box::new(lit(1_i32)))],
+                Some(Box::new(lit(2_i32))),
+            )))
+            .is_err()
+        );
+        assert!(
+            try_simplify(Expr::Case(Case::new(
+                None,
+                vec![(
+                    Box::new(failing_cast.clone().eq(lit(1_i32))),
+                    Box::new(lit(1_i32)),
+                )],
+                Some(Box::new(lit(2_i32))),
+            )))
+            .is_err()
+        );
+
+        // Outside a conditional branch the error still fails fast.
+        assert!(try_simplify(failing_cast).is_err());
     }
 
     #[test]
