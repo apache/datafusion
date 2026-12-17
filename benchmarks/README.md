@@ -202,6 +202,23 @@ git pull
 Note: if `gh` is installed, you can run `gh pr checkout $PR_NUMBER` instead of
 the `git fetch` command.
 
+## Interleave a baseline and a branch
+
+`interleave.py` runs two `benchmark_runner` processes in lockstep. It
+alternates single iterations between them, so both sides see the same machine
+noise. Each process writes its own results file, and `compare.py` reads them as
+usual.
+
+```shell
+cd benchmarks
+./interleave.py --iterations 3 --max-time 30 \
+    --baseline "../../base/target/release/benchmark_runner tpch -o base.json" \
+    --branch "../target/release/benchmark_runner tpch -o branch.json"
+uv run ./compare.py base.json branch.json
+```
+
+Run `./interleave.py --help` for the stopping rules.
+
 ## Running `benchmark_runner` directly
 
 You can also run a suite from [sql_benchmarks](sql_benchmarks) without
