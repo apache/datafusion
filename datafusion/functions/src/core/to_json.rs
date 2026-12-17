@@ -9,9 +9,8 @@ use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::json::writer::{EncoderOptions, make_encoder};
-use datafusion_common::utils::take_function_args;
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, plan_datafusion_err, plan_err,
+    Result, ScalarValue, exec_datafusion_err, internal_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
@@ -111,15 +110,17 @@ impl ScalarUDFImpl for ToJsonFunc {
         let ScalarFunctionArgs {
             args, arg_fields, ..
         } = args;
-        let [input] = take_function_args(self.name(), args)?;
-        let [field] = take_function_args(self.name(), arg_fields)?;
+        let (Some(input), Some(field)) = (args.first(), arg_fields.first()) else {
+            return internal_err!("to_json expects one or two arguments");
+        };
+        let options = ToJsonOptions::try_new(args.get(1))?;
 
         match input {
             ColumnarValue::Array(array) => {
-                Ok(ColumnarValue::Array(to_json(&field, &array)?))
+                Ok(ColumnarValue::Array(to_json(field, array, &options)?))
             }
             ColumnarValue::Scalar(scalar) => {
-                let result = to_json(&field, &scalar.to_array()?)?;
+                let result = to_json(field, &scalar.to_array()?, &options)?;
                 Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
                     &result, 0,
                 )?))
@@ -265,8 +266,12 @@ fn is_json_encodable(data_type: &DataType) -> bool {
 
 /// Encodes every row of `array` as JSON text; a NULL row produces NULL.
 /// `field` describes `array` and supplies the key names of nested fields.
-fn to_json(field: &FieldRef, array: &ArrayRef) -> Result<ArrayRef> {
-    let options = EncoderOptions::default();
+fn to_json(
+    field: &FieldRef,
+    array: &ArrayRef,
+    options: &ToJsonOptions,
+) -> Result<ArrayRef> {
+    let options = options.encoder_options();
     let mut encoder = make_encoder(field, array.as_ref(), &options)?;
     let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 32);
     let mut buf = Vec::with_capacity(128);
