@@ -605,6 +605,9 @@ node.
 `FFI_ColumnarValue` instead of `WrappedArray`. A scalar argument reaches the
 producer as `ColumnarValue::Scalar` instead of an array repeated to
 `number_rows`. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+See [#28408] for details.
+
+[#28408]: https://github.com/apache/datafusion/pull/28408
 
 ## Past Upgrade Guides
 

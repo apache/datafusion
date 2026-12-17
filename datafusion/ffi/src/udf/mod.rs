@@ -455,9 +455,7 @@ impl ScalarUDFImpl for ForeignScalarUDF {
         let args = args
             .into_iter()
             .map(FFI_ColumnarValue::try_from)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .collect();
+            .collect::<Result<SVec<_>>>()?;
 
         let arg_fields_wrapped = arg_fields
             .iter()
@@ -695,8 +693,10 @@ mod tests {
 
     #[test]
     fn test_ffi_udf_preserves_scalar_args() -> Result<()> {
+        use datafusion_expr::Volatility;
+
         let udf = ScalarUDF::from(ArgKindsUDF {
-            signature: Signature::any(2, datafusion_expr::Volatility::Immutable),
+            signature: Signature::any(2, Volatility::Immutable),
         });
         let mut ffi_udf = FFI_ScalarUDF::from(Arc::new(udf));
         ffi_udf.library_marker_id = crate::mock_foreign_marker_id;
