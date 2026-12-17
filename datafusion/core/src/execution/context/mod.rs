@@ -71,7 +71,7 @@ use datafusion_execution::cache::cache_manager::{
 };
 pub use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{
-    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerBuilder,
+    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
 };
 use datafusion_execution::memory_pool::{
     FairSpillPool, MemoryLimit, MemoryPool, TrackConsumersPool,
@@ -1343,7 +1343,7 @@ impl SessionContext {
                     builder.with_max_temp_directory_size(DEFAULT_MAX_TEMP_DIRECTORY_SIZE);
             }
             "temp_directory" => {
-                builder.disk_manager_builder = Some(DiskManagerBuilder::default());
+                builder = builder.with_os_temp_directory();
             }
             "metadata_cache_limit" => {
                 builder = builder.with_metadata_cache_limit(DEFAULT_METADATA_CACHE_LIMIT);

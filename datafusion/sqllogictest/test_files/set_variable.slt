@@ -683,6 +683,19 @@ SHOW datafusion.runtime.max_spill_merge_fan_in
 ----
 datafusion.runtime.max_spill_merge_fan_in 16
 
+# SET and RESET of one disk setting keep the others
+statement ok
+SET datafusion.runtime.temp_directory = './'
+
+statement ok
+RESET datafusion.runtime.temp_directory
+
+query TT
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.runtime.max_spill_merge_fan_in', 'datafusion.runtime.max_temp_directory_size') ORDER BY name
+----
+datafusion.runtime.max_spill_merge_fan_in 16
+datafusion.runtime.max_temp_directory_size 10G
+
 statement ok
 RESET datafusion.runtime.max_spill_merge_fan_in
 
