@@ -599,6 +599,13 @@ node.
 
 [#28114]: https://github.com/apache/datafusion/pull/28114
 
+### `FFI_ScalarUDF` passes scalar arguments as scalars
+
+`FFI_ScalarUDF::invoke_with_args` now takes its arguments as
+`FFI_ColumnarValue` instead of `WrappedArray`. A scalar argument reaches the
+producer as `ColumnarValue::Scalar` instead of an array repeated to
+`number_rows`. Both sides of the FFI boundary must be rebuilt against 57.0.0.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
