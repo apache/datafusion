@@ -16,8 +16,8 @@ use crate::execution::session_state::SessionStateBuilder;
 use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
-        CatalogProvider, CatalogProviderFactory, CatalogProviderList, TableProvider,
-        TableProviderFactory,
+        CatalogProvider, CatalogProviderFactory, CatalogProviderList,
+        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -315,8 +315,13 @@ impl SessionContext {
                 let schema = cat
                     .schema(schema_name.as_str())?
                     .ok_or_else(|| internal_datafusion_err!("Schema not found!"))?;
-                let lister = schema.downcast_ref::<ListingSchemaProvider>();
-                if let Some(lister) = lister {
+                let mut schema = schema.as_ref();
+                while let Some(wrapper) =
+                    schema.downcast_ref::<DynamicFileSchemaProvider>()
+                {
+                    schema = wrapper.inner();
+                }
+                if let Some(lister) = schema.downcast_ref::<ListingSchemaProvider>() {
                     lister.refresh(&self.state()).await?;
                 }
             }

@@ -227,8 +227,8 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
 }
 
 /// Builds the [join output schema](JoinType#output-schema)
-/// and returns a [`ColumnIndex`] for each output field. 
-/// 
+/// and returns a [`ColumnIndex`] for each output field.
+///
 /// The generated `mark` field has [`JoinSide::None`].
 pub fn build_join_schema(
     left: &Schema,
@@ -1592,8 +1592,11 @@ pub(crate) fn build_batch_from_indices(
 
     // build the columns of the new [RecordBatch]:
     // 1. pick whether the column is from the left or right
-    // 2. based on the pick, `take` items from the different RecordBatches
+    // 2. based on the pick, `take` items from the different RecordBatches, or slice
+    //    the probe batch where `contiguous_probe_run` finds a run to slice
     let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(schema.fields().len());
+    // Looked for at the first probe column, so an output without one never scans.
+    let mut probe_run = None;
 
     for column_index in column_indices {
         let array = if column_index.side == JoinSide::None {
@@ -1619,6 +1622,10 @@ pub(crate) fn build_batch_from_indices(
             if array.is_empty() || probe_indices.null_count() == probe_indices.len() {
                 assert_eq!(probe_indices.null_count(), probe_indices.len());
                 new_null_array(array.data_type(), probe_indices.len())
+            } else if let Some(run) = probe_run
+                .get_or_insert_with(|| contiguous_probe_run(probe_batch, probe_indices))
+            {
+                array.slice(run.start, run.len())
             } else {
                 take(array.as_ref(), probe_indices, None)?
             }
@@ -1627,6 +1634,62 @@ pub(crate) fn build_batch_from_indices(
         columns.push(array);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+}
+
+/// The rows of `probe_batch` to slice rather than copy with `take`: those that
+/// `probe_indices` select, when they are a contiguous run covering at least half of
+/// the batch, as when every probe row of a fact-to-dimension join matches once.
+///
+/// A slice shares the probe batch's buffers, so it keeps them alive and reports their
+/// whole size. Requiring half of the batch bounds that at twice what the output uses
+/// for the fixed-width columns of a probe batch that is not itself a slice. A shorter
+/// run is copied.
+fn contiguous_probe_run(
+    probe_batch: &RecordBatch,
+    probe_indices: &UInt32Array,
+) -> Option<Range<usize>> {
+    // A run is as long as `probe_indices`, so a short one needs no scan.
+    if probe_indices.len() * 2 < probe_batch.num_rows() {
+        return None;
+    }
+    is_contiguous_range(probe_indices)
+}
+
+/// Checks if `indices` contains a contiguous ascending range (e.g. \[3,4,5,6\]).
+/// Returns `Some(start..start+len)` if so, `None` otherwise.
+/// This allows replacing an O(n) `take` with an O(1) `slice`.
+#[inline]
+pub(crate) fn is_contiguous_range<T: ArrowPrimitiveType>(
+    indices: &PrimitiveArray<T>,
+) -> Option<Range<usize>> {
+    if !spans_range(indices) {
+        return None;
+    }
+    let values = indices.values();
+    let start = values[0].as_usize();
+    // Verify every element is sequential (handles duplicates and gaps). The ends
+    // already span a range, so most indices that get here are one: check them all,
+    // without an early exit, which lets the loop vectorize.
+    let sequential =
+        values
+            .iter()
+            .zip(start..)
+            .fold(true, |sequential, (&value, expected)| {
+                sequential & (value == T::Native::usize_as(expected))
+            });
+    sequential.then(|| start..start + values.len())
+}
+
+/// Whether `indices` may form a range, judging by their ends only. A sort-merge join
+/// freeze uses it to choose its path, and the path checks the range before it slices.
+pub(crate) fn spans_range<T: ArrowPrimitiveType>(indices: &PrimitiveArray<T>) -> bool {
+    let values = indices.values();
+    !values.is_empty()
+        && indices.null_count() == 0
+        && values[values.len() - 1]
+            .as_usize()
+            .checked_sub(values[0].as_usize())
+            == Some(values.len() - 1)
 }
 
 /// Returns a new [RecordBatch] for a probe batch when no probe row can find a
@@ -3209,6 +3272,32 @@ mod tests {
         let result = get_semi_indices(2..6, &input);
 
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn is_contiguous_range_detects_runs() {
+        let range = |values: Vec<u32>| is_contiguous_range(&UInt32Array::from(values));
+        assert_eq!(range(vec![]), None);
+        assert_eq!(range(vec![5]), Some(5..6));
+        assert_eq!(range(vec![2, 3, 4]), Some(2..5));
+        // A repeat, and repeats that the first and last values do not give away.
+        assert_eq!(range(vec![2, 2, 3]), None);
+        assert_eq!(range(vec![0, 2, 2, 3]), None);
+        assert_eq!(range(vec![3, 2, 1]), None);
+        // A null whose slot holds the next value of the run.
+        assert_eq!(
+            is_contiguous_range(&UInt32Array::new(
+                vec![0, 1].into(),
+                Some(NullBuffer::from(vec![true, false])),
+            )),
+            None
+        );
+        // The sort-merge join's index type.
+        assert_eq!(
+            is_contiguous_range(&UInt64Array::from(vec![7, 8, 9])),
+            Some(7..10)
+        );
+        assert!(!spans_range(&UInt64Array::from(vec![7, 9])));
     }
 
     fn check(
@@ -5632,6 +5721,51 @@ mod tests {
             &HashMap::from([("key".to_string(), "right".to_string())])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_batch_slices_only_runs_of_half_the_probe_batch() -> Result<()> {
+        use arrow::array::AsArray;
+        let build_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
+        )?;
+        let probe_column = Int32Array::from(vec![1, 2, 3, 4, 5, 6]);
+        let probe_values = probe_column.values().inner().data_ptr();
+        let probe_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, true)])),
+            vec![Arc::new(probe_column)],
+        )?;
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, true)]));
+        let column_indices = vec![ColumnIndex {
+            index: 0,
+            side: JoinSide::Right,
+        }];
+        // A run of exactly half of the 6 rows is sliced (it shares the probe's buffer), and a
+        // shorter one is copied.
+        for (probe, shared) in [(vec![1u32, 2, 3], true), (vec![1, 2], false)] {
+            let build = UInt64Array::from(vec![0u64; probe.len()]);
+            let batch = build_batch_from_indices(
+                &schema,
+                &build_batch,
+                &probe_batch,
+                &build,
+                &UInt32Array::from(probe.clone()),
+                &column_indices,
+                JoinSide::Left,
+                JoinType::Inner,
+                None,
+            )?;
+            let column = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            assert_eq!(
+                column.values().to_vec(),
+                probe.iter().map(|&row| row as i32 + 1).collect::<Vec<_>>()
+            );
+            assert_eq!(column.values().inner().data_ptr() == probe_values, shared);
+        }
         Ok(())
     }
 
