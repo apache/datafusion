@@ -20,7 +20,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, assert_batches_eq};
 use datafusion_physical_expr::expressions;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::pushdown_sort::PushdownSort;
@@ -978,6 +978,31 @@ fn test_sort_pushdown_through_cast_projection(
     } else {
         assert!(matches!(result, SortOrderPushdownResult::Unsupported));
     }
+    Ok(())
+}
+
+#[test]
+fn test_sort_pushdown_rejects_cast_inside_sort_expression() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let cast =
+        expressions::cast(expressions::col("b", &schema)?, &schema, DataType::Int64)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // Dropping the widening cast inside x + 1 can change the arithmetic.
+    let x_plus_one = expressions::binary(
+        expressions::col("x", &projection.schema())?,
+        datafusion_expr::Operator::Plus,
+        expressions::lit(1i64),
+        &projection.schema(),
+    )?;
+    let order = [PhysicalSortExpr::new_default(x_plus_one)];
+    assert!(matches!(
+        projection.try_pushdown_sort(&order)?,
+        SortOrderPushdownResult::Unsupported
+    ));
     Ok(())
 }
 
