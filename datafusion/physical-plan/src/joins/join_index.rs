@@ -175,6 +175,7 @@ mod tests {
     use arrow::array::Int32Array;
     use arrow::compute::cast;
     use arrow::datatypes::DataType;
+    use datafusion_common::assert_contains;
     use datafusion_execution::memory_pool::{
         MemoryConsumer, MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
     };
@@ -307,6 +308,25 @@ mod tests {
         let result = index.lookup(case.probe_keys)?;
         case.check(result, null_equality);
         Ok(())
+    }
+
+    /// Providing `dense_range` is invalid when the build keys contain
+    /// matchable NULLs. See [`JoinIndexMap::try_new`] for details.
+    #[test]
+    fn dense_rejects_matchable_null_keys() {
+        let keys: [ArrayRef; 1] = [Arc::new(Int32Array::from(vec![Some(0), None]))];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("join index test").register(&pool);
+        let error = JoinIndexMap::try_new(
+            &keys,
+            &RandomState::default(),
+            NullEquality::NullEqualsNull,
+            Some((0, 0)),
+            keys[0].len(),
+            &reservation,
+        )
+        .unwrap_err();
+        assert_contains!(error.to_string(), "Dense join index cannot store NULL keys");
     }
 
     /// Targets [`GeneralDirectory`](super::directory::general::GeneralDirectory).
