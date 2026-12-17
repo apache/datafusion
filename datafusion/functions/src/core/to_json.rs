@@ -24,7 +24,7 @@ use strum_macros::{EnumString, VariantNames};
     doc_section(label = "Struct Functions"),
     description = "Converts a value to JSON text, using the same logic as DataFusion's JSON writer \
         (`COPY ... TO 'file.json'`). Returns NULL if the input is NULL.",
-    syntax_example = "to_json(expression)",
+    syntax_example = "to_json(expression[, options])",
     sql_example = r#"```sql
 > select to_json(named_struct('a', 1, 'b', 'x', 'c', NULL)) as s, to_json([1, 2]) as l, to_json('text') as t;
 +-----------------+-------+--------+
@@ -32,11 +32,22 @@ use strum_macros::{EnumString, VariantNames};
 +-----------------+-------+--------+
 | {"a":1,"b":"x"} | [1,2] | "text" |
 +-----------------+-------+--------+
+> select to_json(named_struct('a', 1, 'b', NULL), map(['explicit_nulls'], ['true'])) as s;
++------------------+
+| s                |
++------------------+
+| {"a":1,"b":null} |
++------------------+
 ```"#,
     argument(
         name = "expression",
         description = "Expression to convert. Can be a constant, column, or function, and any combination \
             of operators. Unions and maps with non-string keys are not supported."
+    ),
+    argument(
+        name = "options",
+        description = "Optional constant map of strings. Supported option: `explicit_nulls` (`true` or `false`, \
+            default `false`) writes NULL struct fields and map entries as `null` instead of omitting them."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
