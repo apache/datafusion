@@ -583,6 +583,33 @@ fn split_projections(
 ///   RepartitionExec
 ///     DataSourceExec: projection=[id, s@1['value'] as __datafusion_leaf_0]
 /// ```
+///
+/// # Example 2: Sorted Properties
+///
+/// Table `t` has columns `(c, a, b, s)` and is sorted by `c`.
+///
+/// In the input plan, the projection reads `a` and `b` outside the leaf
+/// `s['v']`, and nothing reads `c`. However, the scan is sorted on `c` and the
+/// predicate `c = a + b` tells Datafusion that it is also sorted on `a + b`,
+/// and thus also sorted by `k`. The merge relies on that order
+///
+/// ```text
+/// SortPreservingMergeExec: [k@1 ASC]                         <-- needs the input sorted on k
+///   ProjectionExec: expr=[s@3['v'] + 1 as l, a@1 + b@2 as k] <-- k comes from a and b
+///     RepartitionExec
+///       DataSourceExec: projection=[c, a, b, s], output_ordering=[c@0 ASC], predicate=c@0 = a@1 + b@2    <-- sorted on c
+/// ```
+///
+/// The split must therefore pass `c` through as well as `a` and `b`. Without
+/// `c` in its output, the scan no longer reports that it is sorted, `k` is no
+/// longer known to be sorted, and the merge is invalid:
+///
+/// ```text
+/// SortPreservingMergeExec: [k@1 ASC]
+///   ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
+///     RepartitionExec
+///       DataSourceExec: projection=[c, a, b, s@3['v'] as __datafusion_leaf_0], output_ordering=[c@0 ASC], predicate=c@0 = a@1 + b@2    <-- retains c, still sorted on c
+/// ```
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
     order_matters: bool,
@@ -629,32 +656,8 @@ fn try_split_leaf_projection(
 ///
 /// These are the columns that the upper projection (see
 /// [`try_split_leaf_projection`]) reads outside of a leaf, plus any column that
-/// an output property relies on.
-///
-/// # Example
-///
-/// Table `t` has columns `(c, a, b, s)` and is sorted by `c`.
-///
-/// This initial plan reads `a` and `b`  `s['v']`, so the
-/// split passes those two through:
-///
-/// ```text
-/// ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]
-///   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-///     DataSourceExec: projection=[a, b, s@3['v'] as __datafusion_leaf_0], predicate=c@0 = a@1 + b@2
-/// ```
-///
-/// No expression reads `c`, but `c = a + b` and the order of `c` make `k`
-/// sorted. With `ORDER BY k` added, the merge above relies on that order, so
-/// the split also passes `c` through to keep it:
-///
-/// ```text
-/// SortPreservingMergeExec: [k@1 ASC NULLS LAST]
-///   ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
-///     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-///       DataSourceExec: projection=[c, a, b, s@3['v'] as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], predicate=c@0 = a@1 + b@2
-/// ```
-fn choose_passthrough(
+/// an output property (like sortedness) relies on.
+/fn choose_passthrough(
     plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
     child: &Arc<dyn ExecutionPlan>,
