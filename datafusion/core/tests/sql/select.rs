@@ -585,6 +585,239 @@ async fn test_recursive_cte_batch_schema_stable_with_order_by_limit() -> Result<
     Ok(())
 }
 
+async fn assert_list_query(
+    ctx: &SessionContext,
+    sql: &str,
+    expected_type: &DataType,
+    expected_values: &dyn Array,
+    expected_offsets: &[i32],
+) -> Result<()> {
+    let df = ctx.sql(sql).await?;
+    assert_eq!(df.schema().field(0).data_type(), expected_type, "{sql}");
+    let batches = df.collect().await?;
+    let array = batches[0].column(0).as_list::<i32>();
+    assert_eq!(array.data_type(), expected_type, "{sql}");
+    assert_eq!(array.values().as_ref(), expected_values, "{sql}");
+    assert_eq!(array.value_offsets(), expected_offsets, "{sql}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_scalar_constructor_field_metadata() -> Result<()> {
+    use arrow::array::{Int64Array, StructArray};
+
+    let ctx = SessionContext::new();
+    let metadata = Metadata::new()
+        .with("ARROW:extension:name", "example.id")
+        .with("ARROW:extension:metadata", "{}")
+        .with("origin", "input");
+    let int32 = ScalarValue::Int32(Some(7));
+    let promoted = DataType::List(Arc::new(
+        Field::new_list_field(DataType::Int64, true)
+            .with_metadata(Metadata::new().with("origin", "input")),
+    ));
+    let promote = "SELECT make_array($1, CAST(8 AS BIGINT))";
+    for (sql, value, expected) in [
+        (
+            "SELECT make_array($1)",
+            int32.clone(),
+            DataType::List(Arc::new(
+                Field::new_list_field(DataType::Int32, true)
+                    .with_metadata(metadata.clone()),
+            )),
+        ),
+        (
+            "SELECT named_struct('value', $1)",
+            int32.clone(),
+            DataType::Struct(
+                vec![
+                    Field::new("value", DataType::Int32, true)
+                        .with_metadata(metadata.clone()),
+                ]
+                .into(),
+            ),
+        ),
+        (promote, int32, promoted.clone()),
+        (promote, ScalarValue::Int32(None), promoted),
+        (
+            promote,
+            ScalarValue::Null,
+            DataType::new_list(DataType::Int64, true),
+        ),
+    ] {
+        let param = ScalarAndMetadata::new(value, Some(metadata.clone().into()));
+        let df = ctx
+            .sql(sql)
+            .await?
+            .with_param_values(ParamValues::List(vec![param]))?;
+        assert_eq!(df.schema().field(0).data_type(), &expected, "{sql}");
+        let batches = df.collect().await?;
+        assert_eq!(batches[0].column(0).data_type(), &expected, "{sql}");
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    // Bound parameters become `Expr::Literal` before `TypeCoercion` runs, so
+    // Struct literals whose child metadata differs exercise `coerce_scalar_function_argument`.
+    let struct_param = |val: i32, child_key: &str, meta: Metadata| {
+        let array = StructArray::new(
+            vec![
+                Field::new("v", DataType::Int32, true)
+                    .with_metadata(Metadata::new().with(child_key, "1")),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![Some(val)]))],
+            None,
+        );
+        ScalarAndMetadata::new(ScalarValue::Struct(Arc::new(array)), Some(meta.into()))
+    };
+    let first_struct = struct_param(7, "a", metadata.clone());
+    let second_struct = struct_param(
+        8,
+        "b",
+        Metadata::new()
+            .with("ARROW:extension:name", "example.id")
+            .with("only_second", "2"),
+    );
+
+    let reconciled_df = ctx
+        .sql("SELECT make_array($1, $2) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![
+            first_struct.clone(),
+            second_struct,
+        ]))?;
+    let reconciled_values = StructArray::new(
+        vec![
+            Field::new("v", DataType::Int32, true)
+                .with_metadata(Metadata::new().with("a", "1").with("b", "1")),
+        ]
+        .into(),
+        vec![Arc::new(Int32Array::from(vec![Some(7), Some(8)]))],
+        None,
+    );
+    let expected_reconciled = DataType::List(Arc::new(
+        Field::new_list_field(reconciled_values.data_type().clone(), true)
+            .with_metadata(metadata.with("only_second", "2")),
+    ));
+    assert_eq!(
+        reconciled_df.schema().field(0).data_type(),
+        &expected_reconciled
+    );
+    let batches = reconciled_df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.data_type(), &expected_reconciled);
+    assert_eq!(list.values().as_ref(), &reconciled_values);
+    assert_eq!(list.value_offsets(), &[0, 2]);
+
+    let promoted_df = ctx
+        .sql("SELECT make_array($1, named_struct('v', CAST(8 AS BIGINT))) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![first_struct]))?;
+    let promoted_values = StructArray::new(
+        vec![
+            Field::new("v", DataType::Int64, true)
+                .with_metadata(Metadata::new().with("a", "1")),
+        ]
+        .into(),
+        vec![Arc::new(Int64Array::from(vec![Some(7), Some(8)]))],
+        None,
+    );
+    let expected_promoted = DataType::List(Arc::new(
+        Field::new_list_field(promoted_values.data_type().clone(), true)
+            .with_metadata(Metadata::new().with("origin", "input")),
+    ));
+    assert_eq!(
+        promoted_df.schema().field(0).data_type(),
+        &expected_promoted
+    );
+    let batches = promoted_df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.data_type(), &expected_promoted);
+    assert_eq!(list.values().as_ref(), &promoted_values);
+    assert_eq!(list.value_offsets(), &[0, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_make_array_nested_field_metadata() -> Result<()> {
+    use arrow::array::StructArray;
+    use arrow::buffer::NullBuffer;
+    let ctx = SessionContext::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    for (origin, nullable, values) in [
+        ("a", false, vec![Some(1), Some(2)]),
+        ("b", true, vec![Some(3), None]),
+    ] {
+        let field = Field::new("v", DataType::Int32, nullable)
+            .with_metadata(HashMap::from([("origin".to_string(), origin.to_string())]));
+        columns.push(Arc::new(StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            None,
+        )));
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", columns[0].data_type().clone(), false),
+        Field::new("b", columns[1].data_type().clone(), false),
+    ]));
+    ctx.register_batch("t", RecordBatch::try_new(schema, columns)?)?;
+    for (args, origin, values, validity, offsets) in [
+        (
+            "a, b",
+            "a",
+            vec![Some(1), Some(3), Some(2), None],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "b, a",
+            "b",
+            vec![Some(3), Some(1), None, Some(2)],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "named_struct('v', a['v']), named_struct('v', b['v'])",
+            "a",
+            vec![Some(1), Some(3), Some(2), None],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "a, b, NULL",
+            "a",
+            vec![Some(1), Some(3), None, Some(2), None, None],
+            Some(vec![true, true, false, true, true, false]),
+            [0, 3, 6],
+        ),
+        (
+            "NULL, a, b",
+            "a",
+            vec![None, Some(1), Some(3), None, Some(2), None],
+            Some(vec![false, true, true, false, true, true]),
+            [0, 3, 6],
+        ),
+    ] {
+        let field = Field::new("v", DataType::Int32, true)
+            .with_metadata(HashMap::from([("origin".to_string(), origin.to_string())]));
+        let values = StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            validity.map(NullBuffer::from),
+        );
+        let expected = DataType::new_list(values.data_type().clone(), true);
+        assert_list_query(
+            &ctx,
+            &format!("SELECT make_array({args}) FROM t"),
+            &expected,
+            &values,
+            &offsets,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_coalesce_struct_field_metadata() -> Result<()> {
     use arrow::array::{Int64Array, NullArray, StructArray};

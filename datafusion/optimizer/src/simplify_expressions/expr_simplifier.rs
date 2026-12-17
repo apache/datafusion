@@ -188,6 +188,10 @@ impl ExprSimplifier {
         &self,
         mut expr: Expr,
     ) -> Result<(Transformed<Expr>, u32)> {
+        if self.guarantees.is_empty() && is_trivially_simplified(&expr) {
+            return Ok((Transformed::no(expr), 1));
+        }
+
         let mut simplifier = Simplifier::new(&self.info);
         let config_options = Some(Arc::clone(self.info.config_options()));
         let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
@@ -212,7 +216,11 @@ impl ExprSimplifier {
                 .rewrite(&mut const_evaluator)?
                 .transform_data(|expr| expr.rewrite(&mut simplifier))?
                 .transform_data(|expr| {
-                    rewrite_with_guarantees_map(expr, &guarantees_map)
+                    if guarantees_map.is_empty() {
+                        Ok(Transformed::no(expr))
+                    } else {
+                        rewrite_with_guarantees_map(expr, &guarantees_map)
+                    }
                 })?;
             expr = data;
             num_cycles += 1;
@@ -236,7 +244,7 @@ impl ExprSimplifier {
     /// See the [type coercion module](datafusion_expr::type_coercion)
     /// documentation for more details on type coercion
     pub fn coerce(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        let mut expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
+        let expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
             self.info
                 .config_options()
                 .execution
@@ -244,7 +252,7 @@ impl ExprSimplifier {
                 .as_ref()
                 .map(|tz| tz.as_str()),
         );
-        expr.rewrite(&mut expr_rewrite).data()
+        expr_rewrite.coerce_expr(expr)
     }
 
     /// Input guarantees about the values of columns.
@@ -1863,7 +1871,6 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }) if are_inlist_and_eq(left.as_ref(), right.as_ref()) => {
                 let lhs = to_inlist(*left).unwrap();
                 let rhs = to_inlist(*right).unwrap();
-                #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                 // Expr contains Arc with interior mutability but is intentionally used as hash key
                 let mut seen: HashSet<Expr> =
                     HashSet::with_capacity(lhs.list.len() + rhs.list.len());
@@ -2259,7 +2266,6 @@ impl<'a> StringScalar<'a> {
     }
 }
 
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
     let lhs_set: HashSet<&Expr> = iter_conjunction(lhs).collect();
     iter_conjunction(rhs).any(|e| lhs_set.contains(&e) && !e.is_volatile())
@@ -2364,7 +2370,6 @@ fn to_inlist(expr: Expr) -> Option<InList> {
 
 /// Return the union of two inlist expressions
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_union(mut l1: InList, l2: InList, negated: bool) -> Result<Expr> {
     // extend the list in l1 with the elements in l2 that are not already in l1
     let l1_items: HashSet<_> = l1.list.iter().collect();
@@ -2383,7 +2388,6 @@ fn inlist_union(mut l1: InList, l2: InList, negated: bool) -> Result<Expr> {
 
 /// Return the intersection of two inlist expressions
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_intersection(mut l1: InList, l2: &InList, negated: bool) -> Result<Expr> {
     let l2_items = l2.list.iter().collect::<HashSet<_>>();
 
@@ -2400,7 +2404,6 @@ fn inlist_intersection(mut l1: InList, l2: &InList, negated: bool) -> Result<Exp
 
 /// Return the all items in l1 that are not in l2
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_except(mut l1: InList, l2: &InList) -> Result<Expr> {
     let l2_items = l2.list.iter().collect::<HashSet<_>>();
 
@@ -4384,18 +4387,15 @@ mod tests {
         // CASE WHEN c2 THEN true ELSE c2
         // -->
         // c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(
                     Box::new(col("c2_non_null").not_eq(lit(false))),
                     Box::new(lit("ok").eq(lit("ok"))),
                 )],
                 Some(Box::new(col("c2_non_null").eq(lit(true)))),
-            )))),
+            ))),
             col("c2_non_null")
         );
 
@@ -4409,11 +4409,11 @@ mod tests {
             Some(Box::new(col("c2"))),
         ));
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c2").is_null()), Box::new(lit(true)),)],
                 Some(Box::new(col("c2"))),
-            )))),
+            ))),
             expected
         );
 
@@ -4421,18 +4421,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND FALSE) OR (NOT(c1 OR c2) AND TRUE)
         // --> c1 OR (NOT(c1) AND NOT(c2))
         // --> c1 OR NOT(c2)
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4440,18 +4437,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND TRUE) OR (NOT(c1 OR c2) AND FALSE)
         // --> c1 OR (NOT(c1) AND c2)
         // --> c1 OR c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4468,7 +4462,7 @@ mod tests {
                 Some(Box::new(lit(false))),
             )),
         ] {
-            assert_eq!(simplify(simplify(expr.clone())), expr);
+            assert_eq!(simplify(expr.clone()), expr);
         }
     }
 
@@ -5077,10 +5071,10 @@ mod tests {
         assert_eq!(simplify(expr.clone()), expr);
     }
 
-    fn assert_inlist_simplification_result(
+    fn assert_simplification_preserves_results(
         expr: Expr,
         batch: &RecordBatch,
-        expected: Vec<bool>,
+        expected: impl Into<BooleanArray>,
     ) -> Result<()> {
         let schema = batch.schema().to_dfschema_ref()?;
         let simplifier = ExprSimplifier::new(
@@ -5103,8 +5097,21 @@ mod tests {
         };
         let original_result = evaluate(&original)?;
         let actual = evaluate(&simplified)?;
-        assert_eq!(original_result.as_ref(), actual.as_ref());
-        assert_eq!(actual.as_boolean(), &BooleanArray::from(expected));
+
+        assert_eq!(
+            original_result.as_ref(),
+            actual.as_ref(),
+            "Original expression: {original:?}\n\\
+             Simplified expression: {simplified:?}\n\\
+             Input schema: {schema:?}"
+        );
+
+        assert_eq!(
+            actual.as_boolean(),
+            &expected.into(),
+            "Original expression: {original:?}\n\\
+             Input schema: {schema:?}"
+        );
         Ok(())
     }
 
@@ -5140,7 +5147,7 @@ mod tests {
             (left(false).or(right(false)), vec![true, true, true]),
             (left(true).and(right(true)), vec![false, false, false]),
         ] {
-            assert_inlist_simplification_result(expr, &batch, expected)?;
+            assert_simplification_preserves_results(expr, &batch, expected)?;
         }
 
         // Coercion must precede structural comparison of mixed integer literals.
@@ -5150,7 +5157,76 @@ mod tests {
                 vec![lit(1i64), lit(3i64), lit(12i64), lit(13i64)],
                 false,
             ));
-        assert_inlist_simplification_result(expr, &batch, vec![true, false, false])
+        assert_simplification_preserves_results(expr, &batch, vec![true, false, false])
+    }
+
+    #[test]
+    fn simplify_signed_zero_conjunctions_preserve_results() -> Result<()> {
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let values = arrow::compute::cast(
+                &Float64Array::from(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(1.5),
+                    Some(-1.5),
+                    None,
+                    Some(f64::NAN),
+                ]),
+                &data_type,
+            )?;
+            let schema = Arc::new(Schema::new(vec![Field::new("f", data_type, true)]));
+            let batch = RecordBatch::try_new(schema, vec![values])?;
+            let zero = |value: f64| {
+                ScalarValue::Float64(Some(value))
+                    .cast_to(batch.schema().field(0).data_type())
+                    .map(lit)
+            };
+            let (pos, neg) = (zero(0.0)?, zero(-0.0)?);
+            let f = col("f");
+            // NULL input gives NULL, NaN is not equal to zero
+            let true_for_zeros = vec![
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            let false_unless_null = vec![
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            for (a, b) in [(pos.clone(), neg.clone()), (neg, pos)] {
+                let eq = |lit: &Expr| f.clone().eq(lit.clone());
+                let ne = |lit: &Expr| f.clone().not_eq(lit.clone());
+                let in_list =
+                    |lit: &Expr, negated| f.clone().in_list(vec![lit.clone()], negated);
+                for (expr, expected) in [
+                    (eq(&a).and(eq(&b)), &true_for_zeros),
+                    (eq(&a).and(ne(&b)), &false_unless_null),
+                    (ne(&b).and(eq(&a)), &false_unless_null),
+                    (
+                        in_list(&a, false).and(in_list(&b, true)),
+                        &false_unless_null,
+                    ),
+                    (
+                        in_list(&b, true).and(in_list(&a, false)),
+                        &false_unless_null,
+                    ),
+                ] {
+                    assert_simplification_preserves_results(
+                        expr,
+                        &batch,
+                        expected.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
