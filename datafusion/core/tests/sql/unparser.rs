@@ -768,6 +768,87 @@ async fn optimized_filter_with_subquery_alias() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_scalar_joins_without_from() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false",
+    )
+    .await?;
+    let query = "SELECT (SELECT count(*) FROM generate_series(1, 2)) AS deux,
+                        (SELECT count(*) FROM generate_series(1, 4)) AS quatre";
+    let expected = [
+        "+------+--------+",
+        "| deux | quatre |",
+        "+------+--------+",
+        "| 2    | 4      |",
+        "+------+--------+",
+    ];
+    for limit in ["", " LIMIT 1"] {
+        let plan = ctx
+            .sql(&format!("{query}{limit}"))
+            .await?
+            .into_optimized_plan()?;
+        for unparser in [Unparser::default(), Unparser::new(&PostgreSqlDialect {})] {
+            let sql = unparser.plan_to_sql(&plan)?.to_string();
+            let frame = ctx.sql(&sql).await?;
+            assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+            datafusion::assert_batches_eq!(expected, &frame.collect().await?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_scalar_join_field_names() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql(
+        "SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery = false",
+    )
+    .await?;
+    let plan = ctx
+        .sql("SELECT (SELECT sum(1) FROM (VALUES (2), (3), (3)) x(k) WHERE k > 2) AS a,
+                     (SELECT count(*) FROM generate_series(1, 4) AS v(k) WHERE k > 0) AS b")
+        .await?
+        .into_optimized_plan()?;
+    for unparser in [
+        Unparser::new(&DuckDBDialect::new()),
+        Unparser::new(&PostgreSqlDialect {}),
+    ] {
+        let sql = unparser.plan_to_sql(&plan)?.to_string();
+        // DataFusion would accept its implicit names even if another engine
+        // inferred different names for the same SQL.
+        for columns in [r#"("sum(Int64(1))")"#, r#"("column1")"#, r#"("value")"#] {
+            assert!(sql.contains(columns), "missing {columns} in {sql}");
+        }
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+",
+                "| a | b |",
+                "+---+---+",
+                "| 2 | 4 |",
+                "+---+---+"
+            ],
+            &ctx.sql(&sql).await?.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_function_column_under_a_table_alias() -> Result<()> {
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql("SELECT t.value FROM generate_series(1, 2) AS t")
+        .await?
+        .into_optimized_plan()?;
+    let sql = Unparser::new(&PostgreSqlDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    datafusion_common::assert_contains!(sql, r#"AS "t" ("value")"#);
+    Ok(())
+}
+
+#[tokio::test]
 async fn optimized_count_over_filter_empty_projection() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.sql("create table t (id int)").await?.collect().await?;
@@ -2857,6 +2938,57 @@ async fn roundtrip_recursive_preserved_input() -> Result<()> {
     )
     .await
     .expect("a finished binding must stay inactive")
+}
+
+#[tokio::test]
+async fn roundtrip_outer_join_with_a_zero_column_row() -> Result<()> {
+    use datafusion_expr::{JoinType, col};
+
+    let ctx = SessionContext::new();
+    let row = ctx.read_empty()?;
+    let values = ctx
+        .sql("SELECT * FROM (VALUES (7), (8)) __input_1(v)")
+        .await?;
+    for (left, join_type, right) in [
+        (row.clone(), JoinType::Left, values.clone()),
+        (values, JoinType::Right, row),
+    ] {
+        let plan = left
+            .join_on(right, join_type, [col("__input_1.v").lt(lit(7_i64))])?
+            .into_unoptimized_plan();
+        let sql = plan_to_sql(&plan)?.to_string();
+        let frame = ctx.sql(&sql).await?;
+        assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+        datafusion::assert_batches_eq!(
+            ["+---+", "| v |", "+---+", "|   |", "+---+"],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_filtered_zero_column_input() -> Result<()> {
+    use datafusion_expr::JoinType;
+
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql("SELECT * FROM (VALUES (7), (8)) t(v)")
+        .await?
+        .join_on(
+            ctx.read_empty()?.filter(lit(false))?,
+            JoinType::Left,
+            [lit(true)],
+        )?
+        .into_unoptimized_plan();
+    let sql = plan_to_sql(&plan)?.to_string();
+    let frame = ctx.sql(&sql).await?;
+    assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| v |", "+---+", "| 7 |", "| 8 |", "+---+"],
+        &frame.collect().await?
+    );
+    Ok(())
 }
 
 #[tokio::test]

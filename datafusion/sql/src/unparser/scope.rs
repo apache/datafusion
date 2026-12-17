@@ -113,6 +113,7 @@ pub(super) enum SelectInputs {
     Mark(Arc<MarkInput>),
     Passthrough(Arc<Self>),
     Derived(Arc<InputFields>),
+    DerivedJoinInput(Arc<InputFields>),
     // A HAVING filter and a WHERE filter can share a SELECT. Only the
     // filter that owns this input should create its derived table.
     FilterInput {
@@ -285,6 +286,7 @@ impl SelectInputs {
                 }
             }
             Self::Derived(input)
+            | Self::DerivedJoinInput(input)
             | Self::FilterInput { fields: input, .. }
             | Self::ProjectionInput(input)
             | Self::Reader(input) => {
@@ -545,6 +547,17 @@ impl Unparser<'_> {
                             self.projection_fields(schema, None, alias)?,
                         ));
                     }
+                    // A derived table hides the qualifiers that distinguish repeated
+                    // names. Give its outputs distinct names by position.
+                    if matches!(
+                        projection.input.as_ref(),
+                        LogicalPlan::Limit(_) | LogicalPlan::Sort(_)
+                    ) {
+                        let alias = self.next_input_name("__input")?;
+                        return Ok(SelectInputs::ProjectionInput(
+                            self.derived_fields(schema, alias)?,
+                        ));
+                    }
                 }
                 let predicate = match marks {
                     MarkUse::Filter(expr) => Some(expr),
@@ -652,6 +665,20 @@ impl Unparser<'_> {
                     let input = Self::unwrap_qualified_passthrough_join_projection(
                         Arc::clone(input),
                     );
+                    // Even a zero-column row needs a FROM item in a join.
+                    // A sort or limit also starts a SELECT and hides the
+                    // qualifiers of the relations inside it.
+                    if input.schema().fields().is_empty()
+                        || matches!(
+                            input.as_ref(),
+                            LogicalPlan::Limit(_) | LogicalPlan::Sort(_)
+                        )
+                    {
+                        let alias = self.next_input_name("__input")?;
+                        return Ok(SelectInputs::DerivedJoinInput(
+                            self.derived_fields(input.schema(), alias)?,
+                        ));
+                    }
                     if let LogicalPlan::Projection(p) = input.as_ref()
                         && p.schema.iter().any(|(q, _)| q.is_some())
                     {

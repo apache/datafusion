@@ -1523,9 +1523,14 @@ impl Unparser<'_> {
     }
 
     fn extract_join_input_table_scan_filters(
+        &self,
         plan: &Arc<LogicalPlan>,
         table_scan_filters: &mut Vec<Expr>,
     ) -> Result<Arc<LogicalPlan>> {
+        // A join predicate cannot read fields omitted by a derived table.
+        if matches!(self.inputs, SelectInputs::DerivedJoinInput(_)) {
+            return Ok(Arc::clone(plan));
+        }
         match try_transform_to_simple_table_scan_with_filters(plan)? {
             Some((plan, filters)) => {
                 table_scan_filters.extend(filters);
@@ -1586,6 +1591,11 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
+        if select.already_projected()
+            && let SelectInputs::DerivedJoinInput(fields) = &self.inputs
+        {
+            return self.derive_bound_input(plan, relation, fields);
+        }
         match plan {
             LogicalPlan::TableScan(scan) => {
                 self.table_scan_to_sql(scan, plan, query, select, relation)
@@ -1939,11 +1949,11 @@ impl Unparser<'_> {
                     }
                 }
                 let mut table_scan_filters = vec![];
-                let left_plan = Self::extract_join_input_table_scan_filters(
+                let left_plan = left.extract_join_input_table_scan_filters(
                     left_plan,
                     &mut table_scan_filters,
                 )?;
-                let right_plan = Self::extract_join_input_table_scan_filters(
+                let right_plan = right.extract_join_input_table_scan_filters(
                     right_plan,
                     &mut table_scan_filters,
                 )?;
@@ -2018,6 +2028,9 @@ impl Unparser<'_> {
                 }
                 let (plan, mut columns) =
                     subquery_alias_inner_query_and_columns(plan_alias);
+                if columns.is_empty() {
+                    columns = self.relation_column_aliases(plan)?;
+                }
                 if let LogicalPlan::Subquery(subquery) = plan {
                     return self.derive(
                         &subquery.subquery,
@@ -2256,9 +2269,13 @@ impl Unparser<'_> {
                 }
                 Ok(())
             }
-            LogicalPlan::Values(_) => {
-                self.derive_with_dialect_alias("values", plan, relation, false, vec![])
-            }
+            LogicalPlan::Values(_) => self.derive_with_dialect_alias(
+                "values",
+                plan,
+                relation,
+                false,
+                self.relation_column_aliases(plan)?,
+            ),
             LogicalPlan::Extension(extension) => {
                 if let Some(expansion) = extension
                     .node
@@ -2453,9 +2470,10 @@ impl Unparser<'_> {
                     self.new_ident_quoted_if_needs(name.to_owned()),
                 ]))
                 .args(Some(args))
-                .alias(Some(
-                    self.new_table_alias(scan.table_name.table().to_owned(), vec![]),
-                ));
+                .alias(Some(self.new_table_alias(
+                    scan.table_name.table().to_owned(),
+                    self.relation_column_aliases(plan)?,
+                )));
             relation.table(builder);
             return Ok(());
         }
@@ -3288,6 +3306,14 @@ impl Unparser<'_> {
         join_type: JoinType,
         constraint: ast::JoinConstraint,
     ) -> Result<ast::JoinOperator> {
+        // SQL requires an outer join condition even when optimization
+        // has removed a true predicate.
+        let constraint = match constraint {
+            ast::JoinConstraint::None if join_type.is_outer() => {
+                ast::JoinConstraint::On(ast::Expr::value(ast::Value::Boolean(true)))
+            }
+            constraint => constraint,
+        };
         Ok(match join_type {
             JoinType::Inner => match &constraint {
                 ast::JoinConstraint::On(_)
@@ -3400,6 +3426,36 @@ impl Unparser<'_> {
 
     fn and_op_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> ast::Expr {
         self.binary_op_to_sql(lhs, rhs, ast::BinaryOperator::And)
+    }
+
+    // Other engines can infer different column names for the same SQL.
+    fn relation_column_aliases(&self, plan: &LogicalPlan) -> Result<Vec<Ident>> {
+        if !self.dialect.supports_column_alias_in_table_alias() {
+            return Ok(vec![]);
+        }
+        let schema = match plan {
+            LogicalPlan::Values(_) => Arc::clone(plan.schema().inner()),
+            LogicalPlan::Aggregate(agg)
+                if agg
+                    .aggr_expr
+                    .iter()
+                    .any(|expr| !matches!(expr, Expr::Alias(_))) =>
+            {
+                Arc::clone(agg.schema.inner())
+            }
+            // The alias list applies to the whole function before projection.
+            LogicalPlan::TableScan(scan)
+                if scan.source.table_function_call().is_some() =>
+            {
+                scan.source.schema()
+            }
+            _ => return Ok(vec![]),
+        };
+        schema
+            .fields()
+            .iter()
+            .map(|field| self.column_alias_to_sql(field.name()))
+            .collect()
     }
 
     pub(super) fn new_table_alias(
