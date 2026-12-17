@@ -458,6 +458,23 @@ impl RuntimeEnvBuilder {
 
     /// Spill to a temporary directory chosen by the OS, keeping the maximum
     /// temporary directory size and spill merge fan-in of the disk manager
+    ///
+    /// ```
+    /// # use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    /// let runtime = RuntimeEnvBuilder::new()
+    ///     .with_temp_file_path("/tmp/spill")
+    ///     .with_max_temp_directory_size(1024)
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let runtime = RuntimeEnvBuilder::from_runtime_env(&runtime)
+    ///     .with_max_spill_merge_fan_in(16)
+    ///     .with_os_temp_directory()
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(runtime.disk_manager.max_temp_directory_size(), 1024);
+    /// assert_eq!(runtime.disk_manager.max_spill_merge_fan_in(), 16);
+    /// ```
     pub fn with_os_temp_directory(mut self) -> Self {
         let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_mode(DiskManagerMode::OsTmpDirectory))
