@@ -2,18 +2,23 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, StringBuilder};
+use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use arrow::compute::cast;
 use arrow::datatypes::{DataType, FieldRef};
 use arrow::json::writer::{EncoderOptions, make_encoder};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, plan_datafusion_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
     Volatility,
 };
 use datafusion_macros::user_doc;
+use strum::VariantNames;
 use strum_macros::{EnumString, VariantNames};
 
 #[user_doc(
@@ -102,6 +107,103 @@ impl ScalarUDFImpl for ToJsonFunc {
 enum ToJsonOption {
     /// [`EncoderOptions::with_explicit_nulls`]
     ExplicitNulls,
+}
+
+/// Values of the [`ToJsonOption`]s, with arrow-json's defaults.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ToJsonOptions {
+    explicit_nulls: bool,
+}
+
+impl ToJsonOptions {
+    /// Reads the options argument, if there is one. It must be a constant.
+    fn try_new(options: Option<&ColumnarValue>) -> Result<Self> {
+        match options {
+            None => Ok(Self::default()),
+            Some(ColumnarValue::Scalar(scalar)) => Self::try_from_scalar(scalar),
+            Some(ColumnarValue::Array(_)) => plan_err!(
+                "to_json: the options argument must be a constant map of strings"
+            ),
+        }
+    }
+
+    /// Reads a constant map of option names to values.
+    fn try_from_scalar(options: &ScalarValue) -> Result<Self> {
+        let ScalarValue::Map(map) = options else {
+            return plan_err!(
+                "to_json: the options argument must be a constant map of strings"
+            );
+        };
+        check_options_type(map.data_type())?;
+        if map.len() != 1 || map.is_null(0) {
+            return plan_err!("to_json: the options argument must not be NULL");
+        }
+
+        let mut parsed = Self::default();
+        let entries = map.value(0);
+        let keys = cast(entries.column(0), &DataType::Utf8)?;
+        let values = cast(entries.column(1), &DataType::Utf8)?;
+        let (keys, values) = (keys.as_string::<i32>(), values.as_string::<i32>());
+        for i in 0..keys.len() {
+            if values.is_null(i) {
+                return plan_err!(
+                    "to_json: the {} option must not be NULL",
+                    keys.value(i)
+                );
+            }
+            parsed.set(keys.value(i), values.value(i))?;
+        }
+        Ok(parsed)
+    }
+
+    /// Applies one entry of the options map.
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let option = ToJsonOption::from_str(key).map_err(|_| {
+            plan_datafusion_err!(
+                "to_json: unsupported option '{key}', supported options: {}",
+                ToJsonOption::VARIANTS.join(", ")
+            )
+        })?;
+        match option {
+            ToJsonOption::ExplicitNulls => {
+                self.explicit_nulls = parse_bool(key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The arrow-json options for these values.
+    fn encoder_options(&self) -> EncoderOptions {
+        EncoderOptions::default().with_explicit_nulls(self.explicit_nulls)
+    }
+}
+
+/// Parses the value of a boolean option.
+fn parse_bool(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => plan_err!("to_json: the {key} option must be true or false, got '{value}'"),
+    }
+}
+
+/// The options argument must be a map with string keys and values.
+fn check_options_type(data_type: &DataType) -> Result<()> {
+    use DataType::*;
+    let is_string = |t: &DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    let is_map_of_strings = match data_type {
+        Map(entries, _) => match entries.data_type() {
+            Struct(kv) => kv.iter().all(|f| is_string(f.data_type())),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !is_map_of_strings {
+        return plan_err!(
+            "to_json: the options argument must be a map of strings, got {data_type}"
+        );
+    }
+    Ok(())
 }
 
 /// Whether arrow-json can encode `data_type`: every type except unions and
