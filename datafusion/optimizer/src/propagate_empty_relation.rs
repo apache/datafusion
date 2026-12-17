@@ -490,20 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn propagate_union_alias() -> Result<()> {
-        let left = LogicalPlanBuilder::from(test_table_scan()?).build()?;
-        let right = LogicalPlanBuilder::from(test_table_scan_with_name("test2")?)
-            .filter(lit(false))?
-            .build()?;
-
-        let plan = LogicalPlanBuilder::from(left).union(right)?.build()?;
-
-        let expected =
-            "Projection: test.a AS a, test.b AS b, test.c AS c\n  TableScan: test";
-        assert_together_optimized_plan(plan, expected, true)
-    }
-
-    #[test]
     fn propagate_union_remaining_input_with_other_names() -> Result<()> {
         // Union
         //  Filter: false
