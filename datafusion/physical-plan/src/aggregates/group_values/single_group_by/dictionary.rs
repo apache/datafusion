@@ -54,7 +54,6 @@ fn restore_data_type(data: ArrayData, data_type: &DataType) -> Result<ArrayData>
         DataType::Union(fields, _) => {
             fields.iter().map(|(_, field)| field.data_type()).collect()
         }
-        DataType::Dictionary(_, value_type) => vec![value_type.as_ref()],
         DataType::RunEndEncoded(run_ends, values) => {
             vec![run_ends.data_type(), values.data_type()]
         }
@@ -226,6 +225,8 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValuesDictionary<K> {
     where
         I: IntoIterator<Item = Option<usize>>,
     {
+        // Arrow row decoding can leave nested children flattened while the outer
+        // array still reports the declared type, so nested values must recurse.
         if values.data_type() != &self.value_type || self.value_type.is_nested() {
             values = make_array(restore_data_type(values.to_data(), &self.value_type)?);
         }
