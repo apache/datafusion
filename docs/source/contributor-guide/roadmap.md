@@ -25,7 +25,7 @@ maintainer attention during that release, but it does not imply a deadline for
 completion. Epics may span multiple releases, and we add a label for each
 release we have committers helping drive the work.
 
-Only commiters can add the release EPIC label. When adding the label, they
+Only committers can add the release EPIC label. When adding the label, they
 ensure the names and roles of the committer(s) who have volunteered to help with
 design and PR reviews are listed at the top of the epic, so others know whom to
 contact.
