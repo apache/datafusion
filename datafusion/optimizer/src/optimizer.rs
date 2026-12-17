@@ -15,9 +15,7 @@ use log::{debug, warn};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::instant::Instant;
-use datafusion_common::tree_node::{
-    Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
-};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DataFusionError, HashSet, Result, internal_err};
 use datafusion_expr::dml::CopyTo;
 use datafusion_expr::logical_plan::LogicalPlan;
@@ -350,45 +348,50 @@ impl Optimizer {
     }
 }
 
-/// Recursively rewrites LogicalPlans
-struct Rewriter<'a> {
+/// Recursively rewrites a plan tree including subquery plans, recomputing
+/// parent schemas whenever a rewritten child or subquery changes its schema.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn rewrite_plan_with_subqueries(
+    plan: LogicalPlan,
     apply_order: ApplyOrder,
-    rule: &'a dyn OptimizerRule,
-    config: &'a dyn OptimizerConfig,
-}
+    rule: &dyn OptimizerRule,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let f_down = if apply_order == ApplyOrder::TopDown {
+        rule.rewrite(plan, config)
+    } else {
+        Ok(Transformed::no(plan))
+    };
 
-impl<'a> Rewriter<'a> {
-    fn new(
-        apply_order: ApplyOrder,
-        rule: &'a dyn OptimizerRule,
-        config: &'a dyn OptimizerConfig,
-    ) -> Self {
-        Self {
-            apply_order,
-            rule,
-            config,
-        }
-    }
-}
+    f_down?
+        .transform_children(|node| {
+            let mut child_schema_changed = false;
+            let mut rewrite_child = |child: LogicalPlan| {
+                let old_schema = Arc::clone(child.schema());
+                let tnr = rewrite_plan_with_subqueries(child, apply_order, rule, config)?;
+                if tnr.transformed && old_schema.as_ref() != tnr.data.schema().as_ref() {
+                    child_schema_changed = true;
+                }
+                Ok(tnr)
+            };
 
-impl TreeNodeRewriter for Rewriter<'_> {
-    type Node = LogicalPlan;
+            let mapped = node
+                .map_subqueries(&mut rewrite_child)?
+                .transform_sibling(|n| n.map_children(&mut rewrite_child))?;
 
-    fn f_down(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        if self.apply_order == ApplyOrder::TopDown {
-            self.rule.rewrite(node, self.config)
-        } else {
-            Ok(Transformed::no(node))
-        }
-    }
-
-    fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        if self.apply_order == ApplyOrder::BottomUp {
-            self.rule.rewrite(node, self.config)
-        } else {
-            Ok(Transformed::no(node))
-        }
-    }
+            if child_schema_changed {
+                mapped.map_data(|n| n.recompute_schema())
+            } else {
+                Ok(mapped)
+            }
+        })?
+        .transform_parent(|node| {
+            if apply_order == ApplyOrder::BottomUp {
+                rule.rewrite(node, config)
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })
 }
 
 /// Applies `f` to each child (input) of `plan` in place, using
@@ -582,10 +585,10 @@ fn rewrite_plan_in_place(
 /// Returns true if the plan contains any subquery expressions
 /// (EXISTS, IN subquery, scalar subquery, set comparison).
 ///
-/// Used to determine whether the more expensive `rewrite_with_subqueries`
+/// Used to determine whether the more expensive `rewrite_plan_with_subqueries`
 /// traversal is needed. When the plan has no subqueries, the cheaper
-/// `rewrite` traversal is sufficient since all plan nodes are reachable
-/// via direct children.
+/// `rewrite_plan_in_place` traversal is sufficient since all plan nodes are
+/// reachable via direct children.
 fn plan_has_subqueries(plan: &LogicalPlan) -> bool {
     let mut found = false;
     let _ = plan.apply(|node| {
@@ -650,9 +653,8 @@ impl Optimizer {
             log_plan(&format!("Optimizer input (pass {i})"), &new_plan);
 
             // Track subquery presence across the pass. Refresh after changed
-            // rules so decorrelation can move later rules onto the in-place
-            // path; that path refreshes parent schemas after child schemas
-            // change.
+            // rules so decorrelation can move later rules onto the cheaper
+            // in-place path.
             let mut has_subqueries = plan_has_subqueries(&new_plan);
 
             for rule in &self.rules {
@@ -669,15 +671,13 @@ impl Optimizer {
                     // optimizer handles recursion
                     Some(apply_order) => {
                         if has_subqueries {
-                            // Plans with subqueries need the full
-                            // rewrite_with_subqueries traversal to
-                            // recurse into subquery plans.
-                            new_plan.rewrite_with_subqueries(
-                                &mut Rewriter::new(
-                                    apply_order,
-                                    rule.as_ref(),
-                                    config,
-                                ),
+                            // Plans with subqueries need the full subquery
+                            // traversal to recurse into subquery plans.
+                            rewrite_plan_with_subqueries(
+                                new_plan,
+                                apply_order,
+                                rule.as_ref(),
+                                config,
                             )
                         } else {
                             // No subqueries: use in-place rewriting
@@ -1096,6 +1096,44 @@ mod tests {
         assert!(changed);
         assert_eq!(plan.schema().fields().len(), 2);
         assert!(plan.schema().has_column_with_unqualified_name("a"));
+        Ok(())
+    }
+
+    #[test]
+    fn subquery_rewrite_recomputes_union_and_parent_schema_when_child_nullability_changes()
+    -> Result<()> {
+        let subquery = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan()?)
+                .project([lit(1)])?
+                .build()?,
+        );
+        let left = LogicalPlanBuilder::empty(true)
+            .project([exists(subquery).alias("yes")])?
+            .build()?;
+        let right = LogicalPlanBuilder::empty(true)
+            .project([lit(true).alias("yes")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .union(right)?
+            .aggregate([col("yes")], Vec::<Expr>::new())?
+            .build()?;
+
+        assert!(!plan.schema().field(0).is_nullable());
+
+        let opt = Optimizer::with_rules(vec![Arc::new(
+            crate::decorrelate_predicate_subquery::DecorrelatePredicateSubquery::new(),
+        )]);
+        let optimized = opt.optimize(plan, &OptimizerContext::new(), &observe)?;
+
+        // Decorrelating EXISTS introduces a LeftMark join with a nullable `mark`
+        // column; both the Union and its parent Aggregate must refresh their
+        // schemas to match.
+        assert!(optimized.schema().field(0).is_nullable());
+        let LogicalPlan::Aggregate(agg) = &optimized else {
+            panic!("expected Aggregate at root, got {optimized:?}");
+        };
+        assert!(matches!(agg.input.as_ref(), LogicalPlan::Union(_)));
+        assert!(agg.input.schema().field(0).is_nullable());
         Ok(())
     }
 

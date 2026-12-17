@@ -820,22 +820,7 @@ impl LogicalPlan {
                     node: node.with_exprs_and_inputs(expr, inputs)?,
                 }))
             }
-            LogicalPlan::Union(Union { inputs, schema }) => {
-                let first_input_schema = inputs[0].schema();
-                if schema.fields().len() == first_input_schema.fields().len() {
-                    // If inputs are not pruned do not change schema
-                    Ok(LogicalPlan::Union(Union { inputs, schema }))
-                } else {
-                    // A note on `Union`s constructed via `try_new_by_name`:
-                    //
-                    // At this point, the schema for each input should have
-                    // the same width. Thus, we do not need to save whether a
-                    // `Union` was created `BY NAME`, and can safely rely on the
-                    // `try_new` initializer to derive the new schema based on
-                    // column positions.
-                    Ok(LogicalPlan::Union(Union::try_new(inputs)?))
-                }
-            }
+            LogicalPlan::Union(union) => union.recompute_schema().map(LogicalPlan::Union),
             LogicalPlan::Distinct(distinct) => {
                 let distinct = match distinct {
                     Distinct::All(input) => Distinct::All(input),
@@ -1244,17 +1229,12 @@ impl LogicalPlan {
             }
             LogicalPlan::Union(Union { schema, .. }) => {
                 self.assert_no_expressions(expr)?;
-                let input_schema = inputs[0].schema();
-                // If inputs are not pruned do not change schema.
-                let schema = if schema.fields().len() == input_schema.fields().len() {
-                    Arc::clone(schema)
-                } else {
-                    Arc::clone(input_schema)
-                };
-                Ok(LogicalPlan::Union(Union {
+                Union {
                     inputs: inputs.into_iter().map(Arc::new).collect(),
-                    schema,
-                }))
+                    schema: Arc::clone(schema),
+                }
+                .recompute_schema()
+                .map(LogicalPlan::Union)
             }
             LogicalPlan::Distinct(distinct) => {
                 let distinct = match distinct {
@@ -3621,6 +3601,82 @@ impl Union {
         let schema = Self::derive_schema_from_inputs(&inputs, true, true)?;
         let inputs = Self::rewrite_inputs_from_schema(&schema, inputs)?;
 
+        Ok(Union { inputs, schema })
+    }
+
+    /// Recomputes this union's schema from its current inputs.
+    ///
+    /// When the inputs still have the same column count as the existing schema,
+    /// preserves the existing field names (and qualifiers) while refreshing
+    /// nullability, data types (when all inputs agree), and metadata from the
+    /// inputs. Otherwise, derives a new schema by position via [`Self::try_new`].
+    fn recompute_schema(self) -> Result<Self> {
+        let Union { inputs, schema } = self;
+        if inputs.is_empty() {
+            return Ok(Union { inputs, schema });
+        }
+        if inputs
+            .iter()
+            .any(|input| input.schema().fields().len() != schema.fields().len())
+        {
+            // A note on `Union`s constructed via `try_new_by_name`:
+            //
+            // At this point, the schema for each input should have
+            // the same width. Thus, we do not need to save whether a
+            // `Union` was created `BY NAME`, and can safely rely on the
+            // `try_new` initializer to derive the new schema based on
+            // column positions.
+            return Self::try_new(inputs);
+        }
+
+        let mut changed = false;
+        let mut union_fields = Vec::with_capacity(schema.fields().len());
+        for (i, (qualifier, existing_field)) in schema.iter().enumerate() {
+            let first_type = inputs[0].schema().field(i).data_type();
+            let data_type = if inputs
+                .iter()
+                .skip(1)
+                .all(|input| input.schema().field(i).data_type() == first_type)
+            {
+                first_type
+            } else {
+                existing_field.data_type()
+            };
+            let nullable = inputs
+                .iter()
+                .any(|input| input.schema().field(i).is_nullable());
+            let field_metadata = merge_metadata_for_union(
+                inputs
+                    .iter()
+                    .map(|input| input.schema().field(i).metadata()),
+            );
+
+            if data_type == existing_field.data_type()
+                && nullable == existing_field.is_nullable()
+                && &field_metadata == existing_field.metadata()
+            {
+                union_fields.push((qualifier.cloned(), Arc::clone(existing_field)));
+            } else {
+                changed = true;
+                let field =
+                    Field::new(existing_field.name(), data_type.clone(), nullable)
+                        .with_metadata(field_metadata);
+                union_fields.push((qualifier.cloned(), Arc::new(field)));
+            }
+        }
+
+        let union_schema_metadata = merge_metadata_for_union(
+            inputs.iter().map(|input| input.schema().metadata()),
+        );
+        if !changed && &union_schema_metadata == schema.metadata() {
+            return Ok(Union { inputs, schema });
+        }
+
+        // Functional Dependencies are not preserved after UNION operation
+        let schema = Arc::new(DFSchema::new_with_metadata(
+            union_fields,
+            union_schema_metadata,
+        )?);
         Ok(Union { inputs, schema })
     }
 
@@ -7851,6 +7907,124 @@ mod tests {
         ] {
             assert_eq!(union.schema.field(0).data_type(), &DataType::Int16);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn union_recompute_schema_refreshes_nullability_and_metadata() -> Result<()> {
+        let make_input = |name: &str, col_name: &str, nullable: bool, meta: &str| {
+            table_scan(
+                Some(name),
+                &Schema::new(vec![
+                    Field::new(col_name, DataType::Boolean, nullable)
+                        .with_metadata(Metadata::new().with("src", meta)),
+                ]),
+                None,
+            )?
+            .build()
+            .map(Arc::new)
+        };
+
+        let left_non_null = make_input("l", "yes", false, "l")?;
+        let right_non_null = make_input("r", "yes", false, "r")?;
+        let union = Union::try_new(vec![
+            Arc::clone(&left_non_null),
+            Arc::clone(&right_non_null),
+        ])?;
+        assert!(!union.schema.field(0).is_nullable());
+
+        // Left branch becomes nullable with a different input column name and metadata;
+        // recompute_schema must refresh nullability/metadata while preserving the
+        // existing output field name.
+        let left_nullable = make_input("l", "renamed", true, "l2")?;
+        let plan = LogicalPlan::Union(Union {
+            inputs: vec![Arc::clone(&left_nullable), Arc::clone(&right_non_null)],
+            schema: Arc::clone(&union.schema),
+        })
+        .recompute_schema()?;
+        assert_eq!(plan.schema().field(0).name(), "yes");
+        assert!(plan.schema().field(0).is_nullable());
+        assert_eq!(
+            plan.schema()
+                .field(0)
+                .metadata()
+                .get("src")
+                .map(String::as_str),
+            Some("r")
+        );
+
+        // Right branch becomes nullable while left stays non-nullable.
+        let right_nullable = make_input("r", "yes", true, "r2")?;
+        let plan = LogicalPlan::Union(Union {
+            inputs: vec![Arc::clone(&left_non_null), Arc::clone(&right_nullable)],
+            schema: Arc::clone(&union.schema),
+        })
+        .recompute_schema()?;
+        assert_eq!(plan.schema().field(0).name(), "yes");
+        assert!(plan.schema().field(0).is_nullable());
+        assert_eq!(
+            plan.schema()
+                .field(0)
+                .metadata()
+                .get("src")
+                .map(String::as_str),
+            Some("r2")
+        );
+
+        // Nullability tightens back to non-nullable when all inputs are non-nullable.
+        let plan = LogicalPlan::Union(Union {
+            inputs: vec![left_non_null, right_non_null],
+            schema: Arc::clone(plan.schema()),
+        })
+        .recompute_schema()?;
+        assert!(!plan.schema().field(0).is_nullable());
+
+        Ok(())
+    }
+
+    #[test]
+    fn union_with_new_exprs_recomputes_schema() -> Result<()> {
+        let two_col = |name: &str, a_null: bool, b_null: bool| {
+            table_scan(
+                Some(name),
+                &Schema::new(vec![
+                    Field::new("a", DataType::Int32, a_null),
+                    Field::new("b", DataType::Boolean, b_null),
+                ]),
+                None,
+            )?
+            .build()
+        };
+        let one_col = |name: &str, b_null: bool| {
+            table_scan(
+                Some(name),
+                &Schema::new(vec![Field::new("b", DataType::Boolean, b_null)]),
+                None,
+            )?
+            .build()
+        };
+
+        let union = LogicalPlan::Union(Union::try_new(vec![
+            Arc::new(two_col("l", false, false)?),
+            Arc::new(two_col("r", false, false)?),
+        ])?);
+        assert!(!union.schema().field(1).is_nullable());
+
+        // Same width: second input makes field 1 nullable.
+        let updated = union.with_new_exprs(
+            vec![],
+            vec![two_col("l", false, false)?, two_col("r", false, true)?],
+        )?;
+        assert!(!updated.schema().field(0).is_nullable());
+        assert!(updated.schema().field(1).is_nullable());
+
+        // Pruned width: second input makes the remaining column nullable.
+        let pruned = union
+            .with_new_exprs(vec![], vec![one_col("l", false)?, one_col("r", true)?])?;
+        assert_eq!(pruned.schema().fields().len(), 1);
+        assert_eq!(pruned.schema().field(0).name(), "b");
+        assert!(pruned.schema().field(0).is_nullable());
+
         Ok(())
     }
 
