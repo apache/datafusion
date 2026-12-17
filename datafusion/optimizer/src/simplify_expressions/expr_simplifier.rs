@@ -114,6 +114,18 @@ pub struct ExprSimplifier {
 pub const THRESHOLD_INLINE_INLIST: usize = 3;
 pub const DEFAULT_MAX_SIMPLIFIER_CYCLES: u32 = 3;
 
+/// Maximum number of conjuncts on the smaller side of an `OR` for which common-factor
+/// detection and elimination uses a linear scan with [`expr_eq_fast`] instead of
+/// allocating a hash set.
+///
+/// Building a `HashSet`/`IndexSet` allocates a hash table and recursively hashes every
+/// `Expr` subtree, whereas [`expr_eq_fast`] rejects mismatched expressions in O(1) on
+/// discriminant/operator. Most SQL `OR` branches have only a handful of conjuncts; up to
+/// 8 conjuncts on the smaller side keeps the scan bounded to at most 8 fast comparisons
+/// per conjunct on the other side (avoiding hashing and allocation) while switching to a
+/// hash set above that to prevent O(M * N) blowup on large conjunctions.
+const CONJUNCTION_LINEAR_SCAN_THRESHOLD: usize = 8;
+
 impl ExprSimplifier {
     /// Create a new `ExprSimplifier` with the given [`SimplifyContext`].
     /// See [`simplify`](Self::simplify) for an example.
@@ -1115,29 +1127,31 @@ impl Simplifier<'_> {
             }) if has_common_conjunction(&left, &right) => {
                 let lhs_conjuncts: Vec<Expr> = iter_conjunction_owned(*left).collect();
                 let rhs_conjuncts: Vec<Expr> = iter_conjunction_owned(*right).collect();
-                let (common, new_lhs, new_rhs) =
-                    if lhs_conjuncts.len() <= 8 || rhs_conjuncts.len() <= 8 {
-                        let (common, rhs): (Vec<_>, Vec<_>) =
-                            rhs_conjuncts.into_iter().partition(|e| {
-                                !e.is_volatile()
-                                    && lhs_conjuncts.iter().any(|l| expr_eq_fast(l, e))
-                            });
-                        let new_rhs = rhs.into_iter().reduce(and);
-                        let new_lhs = lhs_conjuncts
-                            .into_iter()
-                            .filter(|l| !common.iter().any(|c| expr_eq_fast(l, c)))
-                            .reduce(and);
-                        (common, new_lhs, new_rhs)
-                    } else {
-                        let lhs: IndexSet<Expr> = lhs_conjuncts.into_iter().collect();
-                        let (common, rhs): (Vec<_>, Vec<_>) = rhs_conjuncts
-                            .into_iter()
-                            .partition(|e| lhs.contains(e) && !e.is_volatile());
-                        let new_rhs = rhs.into_iter().reduce(and);
-                        let new_lhs =
-                            lhs.into_iter().filter(|e| !common.contains(e)).reduce(and);
-                        (common, new_lhs, new_rhs)
-                    };
+                let (common, new_lhs, new_rhs) = if lhs_conjuncts.len()
+                    <= CONJUNCTION_LINEAR_SCAN_THRESHOLD
+                    || rhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD
+                {
+                    let (common, rhs): (Vec<_>, Vec<_>) =
+                        rhs_conjuncts.into_iter().partition(|e| {
+                            !e.is_volatile()
+                                && lhs_conjuncts.iter().any(|l| expr_eq_fast(l, e))
+                        });
+                    let new_rhs = rhs.into_iter().reduce(and);
+                    let new_lhs = lhs_conjuncts
+                        .into_iter()
+                        .filter(|l| !common.iter().any(|c| expr_eq_fast(l, c)))
+                        .reduce(and);
+                    (common, new_lhs, new_rhs)
+                } else {
+                    let lhs: IndexSet<Expr> = lhs_conjuncts.into_iter().collect();
+                    let (common, rhs): (Vec<_>, Vec<_>) = rhs_conjuncts
+                        .into_iter()
+                        .partition(|e| lhs.contains(e) && !e.is_volatile());
+                    let new_rhs = rhs.into_iter().reduce(and);
+                    let new_lhs =
+                        lhs.into_iter().filter(|e| !common.contains(e)).reduce(and);
+                    (common, new_lhs, new_rhs)
+                };
                 let common_conjunction = common.into_iter().reduce(and).unwrap();
 
                 let new_expr = match (new_lhs, new_rhs) {
@@ -2329,7 +2343,7 @@ fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
         }
         (true, true) => {
             let rhs_conjuncts: Vec<&Expr> = iter_conjunction(rhs).collect();
-            if rhs_conjuncts.len() <= 8 {
+            if rhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD {
                 iter_conjunction(lhs).any(|l| {
                     rhs_conjuncts
                         .iter()
@@ -2337,7 +2351,7 @@ fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
                 })
             } else {
                 let lhs_conjuncts: Vec<&Expr> = iter_conjunction(lhs).collect();
-                if lhs_conjuncts.len() <= 8 {
+                if lhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD {
                     rhs_conjuncts.iter().any(|r| {
                         lhs_conjuncts
                             .iter()
