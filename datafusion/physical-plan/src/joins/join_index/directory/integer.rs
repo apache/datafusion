@@ -96,10 +96,7 @@ pub(super) fn integer_hasher(
 impl<T: RowId> IntegerKeyEntry<T> {
     #[inline]
     fn matches(&self) -> MatchHandle<T> {
-        match self.group_plus_one.as_index() {
-            0 => MatchHandle::One(self.representative_row),
-            group => MatchHandle::Group(T::from_index(group - 1)),
-        }
+        MatchHandle::from_entry(self.representative_row, self.group_plus_one)
     }
 }
 
@@ -125,6 +122,8 @@ impl<T: RowId> IntegerDirectory<T> {
             hash_key,
             build_unique: true,
         };
+        let mut null_first = None;
+        let mut null_group_plus_one = T::default();
         macro_rules! build_integer {
             ($type:ty) => {{
                 let array = key_array.as_primitive::<$type>();
@@ -137,13 +136,15 @@ impl<T: RowId> IntegerDirectory<T> {
                             let row = start + offset;
                             if array.is_null(row) {
                                 if null_equality == NullEquality::NullEqualsNull {
-                                    match &mut directory.null {
-                                        Some(handle) => groups
-                                            .add_duplicate(handle, T::from_index(row))?,
-                                        slot @ None => {
-                                            *slot =
-                                                Some(MatchHandle::One(T::from_index(row)))
-                                        }
+                                    let row = T::from_index(row);
+                                    if let Some(first) = null_first {
+                                        groups.add_duplicate(
+                                            &mut null_group_plus_one,
+                                            first,
+                                            row,
+                                        )?;
+                                    } else {
+                                        null_first = Some(row);
                                     }
                                 }
                                 continue;
@@ -156,14 +157,11 @@ impl<T: RowId> IntegerDirectory<T> {
                             ) {
                                 Entry::Occupied(mut entry) => {
                                     let entry = entry.get_mut();
-                                    let mut handle = entry.matches();
-                                    groups
-                                        .add_duplicate(&mut handle, T::from_index(row))?;
-                                    let MatchHandle::Group(group) = handle else {
-                                        unreachable!()
-                                    };
-                                    entry.group_plus_one =
-                                        T::from_index(group.as_index() + 1);
+                                    groups.add_duplicate(
+                                        &mut entry.group_plus_one,
+                                        entry.representative_row,
+                                        T::from_index(row),
+                                    )?;
                                 }
                                 Entry::Vacant(entry) => {
                                     entry.insert(IntegerKeyEntry {
@@ -190,6 +188,8 @@ impl<T: RowId> IntegerDirectory<T> {
             DataType::UInt64 => build_integer!(arrow::datatypes::UInt64Type),
             _ => unreachable!("integer_hasher checked the key type"),
         }
+        directory.null =
+            null_first.map(|first| MatchHandle::from_entry(first, null_group_plus_one));
         directory.build_unique = !groups.has_groups();
         Ok(directory)
     }

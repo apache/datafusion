@@ -62,10 +62,7 @@ struct KeyEntry<T> {
 impl<T: RowId> KeyEntry<T> {
     #[inline]
     fn matches(&self) -> MatchHandle<T> {
-        match self.group_plus_one.as_index() {
-            0 => MatchHandle::One(self.representative_row),
-            group => MatchHandle::Group(T::from_index(group - 1)),
-        }
+        MatchHandle::from_entry(self.representative_row, self.group_plus_one)
     }
 }
 
@@ -120,12 +117,11 @@ impl<T: RowId> GeneralDirectory<T> {
                 ) {
                     Entry::Occupied(mut entry) => {
                         let entry = entry.get_mut();
-                        let mut handle = entry.matches();
-                        groups.add_duplicate(&mut handle, T::from_index(row))?;
-                        let MatchHandle::Group(group) = handle else {
-                            unreachable!()
-                        };
-                        entry.group_plus_one = T::from_index(group.as_index() + 1);
+                        groups.add_duplicate(
+                            &mut entry.group_plus_one,
+                            entry.representative_row,
+                            T::from_index(row),
+                        )?;
                     }
                     Entry::Vacant(entry) => {
                         let row = T::from_index(row);

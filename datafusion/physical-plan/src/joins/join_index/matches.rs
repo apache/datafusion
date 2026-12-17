@@ -59,6 +59,16 @@ pub(crate) enum MatchHandle<T> {
     Group(T),
 }
 
+impl<T: RowId> MatchHandle<T> {
+    #[inline]
+    pub(super) fn from_entry(representative_row: T, group_plus_one: T) -> Self {
+        match group_plus_one.as_index() {
+            0 => Self::One(representative_row),
+            group => Self::Group(T::from_index(group - 1)),
+        }
+    }
+}
+
 /// Build-row IDs grouped by exact join key. Only keys with multiple build rows
 /// have groups; singleton rows are represented directly by directory handles.
 ///
@@ -76,32 +86,28 @@ pub(super) struct MatchedGroups<T> {
 /// # Building process
 ///
 /// Each group needs a contiguous slice, but its size is unknown until all build
-/// rows have been seen. The builder therefore uses two passes:
+/// rows have been seen.
 ///
-/// 1. While scanning build rows, [`Self::add_duplicate`] counts each group's
-///    rows and buffers their IDs. A group is created only when its key repeats.
-/// 2. [`Self::finish`] uses the counts to lay out one slice per group and writes
-///    each group's first row. It then walks the buffered IDs to fill the rest
-///    of each slice in input order.
-///
-/// This algorithm is amenable to vectorization.
+/// 1. [`Self::add_duplicate`] creates a group when a key first repeats and
+///    buffers subsequent rows with the entry's one-based group ID.
+/// 2. [`Self::finish`] counts duplicates in `offsets[1..]`, then reuses those
+///    slots as write positions. Once all rows are written in input order,
+///    each slot holds its group's exclusive end.
 ///
 /// ## Example
 ///
 /// For build keys `[A, B, A, B, A, C]`:
 ///
-/// Pass 1: Assign groups 0 and 1 to `A` and `B`, count their rows, and
-/// buffer later `(group, row)` pairs:
+/// Groups 0 and 1 for `A` and `B` are encoded as 1 and 2 in `pending`:
 ///
 /// ```text
 /// first_rows: [0, 1]
-/// counts: [3, 2]
-/// pending: [(0, 2), (1, 3), (0, 4)]
+/// pending: [(1, 2), (2, 3), (1, 4)]
 /// ```
 ///
 /// `C` stays `One(5)` in the directory.
 ///
-/// Pass 2: [`Self::finish`] computes offsets and packs each group's rows:
+/// [`Self::finish`] packs each group's rows:
 ///
 /// ```text
 /// offsets: [0, 3, 5]
@@ -110,10 +116,7 @@ pub(super) struct MatchedGroups<T> {
 pub(super) struct MatchedGroupsBuilder<T> {
     /// First build-row ID per group, indexed by group ID.
     first_rows: Vec<T>,
-    /// Total rows per group; reused as write cursors in `finish`.
-    /// Both are bounded by the build row count, which fits T.
-    counts: Vec<T>,
-    /// Subsequent `(group_id, build_row_id)` pairs in input order.
+    /// Subsequent `(group_plus_one, build_row_id)` pairs in input order.
     pending: Vec<(T, T)>,
     /// Memory charge for the temporary buffers.
     reservation: MemoryReservation,
@@ -125,7 +128,6 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
     pub(super) fn new(num_rows: usize, reservation: &MemoryReservation) -> Self {
         Self {
             first_rows: Vec::new(),
-            counts: Vec::new(),
             pending: Vec::new(),
             reservation: reservation.new_empty(),
             num_rows,
@@ -161,13 +163,20 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
 
     /// Whether any key has been promoted from a single row to a group.
     pub(super) fn has_groups(&self) -> bool {
-        !self.counts.is_empty()
+        !self.first_rows.is_empty()
     }
 
     /// Add a duplicate row; each build row must be added at most once.
+    ///
+    /// - `group_plus_one`: group ID in [`MatchedGroups`] plus one, or zero until
+    ///   the first duplicate. [`MatchHandles`] caches the group's row range.
+    /// - `first`: row ID of this key's first occurrence in the build batch.
+    /// - `row`: row ID of the current duplicate in the build batch.
+    #[inline]
     pub(super) fn add_duplicate(
         &mut self,
-        handle: &mut MatchHandle<T>,
+        group_plus_one: &mut T,
+        first: T,
         row: T,
     ) -> Result<()> {
         Self::reserve_for_push(
@@ -175,61 +184,52 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
             self.num_rows.saturating_sub(1),
             &self.reservation,
         )?;
-        let group = match *handle {
-            MatchHandle::One(first) => {
-                Self::reserve_for_push(
-                    &mut self.first_rows,
-                    self.num_rows / 2,
-                    &self.reservation,
-                )?;
-                Self::reserve_for_push(
-                    &mut self.counts,
-                    self.num_rows / 2,
-                    &self.reservation,
-                )?;
-                let group = T::from_index(self.counts.len());
-                self.first_rows.push(first);
-                self.counts.push(T::from_index(1));
-                *handle = MatchHandle::Group(group);
-                group
-            }
-            MatchHandle::Group(group) => group,
-        };
-        let count = &mut self.counts[group.as_index()];
-        *count = T::from_index(count.as_index() + 1);
-        self.pending.push((group, row));
+        if group_plus_one.as_index() == 0 {
+            Self::reserve_for_push(
+                &mut self.first_rows,
+                self.num_rows / 2,
+                &self.reservation,
+            )?;
+            self.first_rows.push(first);
+            *group_plus_one = T::from_index(self.first_rows.len());
+        }
+        self.pending.push((*group_plus_one, row));
         Ok(())
     }
 
     /// Pack the collected rows into contiguous [`MatchedGroups`].
     pub(super) fn finish(
-        mut self,
+        self,
         reservation: &MemoryReservation,
     ) -> Result<MatchedGroups<T>> {
-        if self.counts.is_empty() {
+        let num_groups = self.first_rows.len();
+        if num_groups == 0 {
             return Ok(MatchedGroups {
                 offsets: vec![],
                 rows: vec![],
             });
         }
-        let num_rows = self.pending.len() + self.counts.len();
-        reservation.try_grow(
-            (self.counts.len() + 1) * size_of::<T>() + num_rows * size_of::<T>(),
-        )?;
-        let mut offsets = Vec::with_capacity(self.counts.len() + 1);
+        let num_rows = self.pending.len() + num_groups;
+        reservation.try_grow((num_groups + 1 + num_rows) * size_of::<T>())?;
+        let mut offsets = vec![T::default(); num_groups + 1];
         let mut rows = vec![T::default(); num_rows];
-        offsets.push(T::default());
-        for (first, count) in self.first_rows.iter().zip(&mut self.counts) {
-            let start = offsets.last().unwrap().as_index();
-            offsets.push(T::from_index(start + count.as_index()));
-            rows[start] = *first;
-            // Counts become the next write position; no extra scatter cursor.
-            *count = T::from_index(start + 1);
+        for (group_plus_one, _) in &self.pending {
+            let count = &mut offsets[group_plus_one.as_index()];
+            *count = T::usize_as(count.as_index() + 1);
         }
-        for (group, row) in self.pending {
-            let position = &mut self.counts[group.as_index()];
+        // Turn each count into the group's write position, after its first row.
+        let mut start = 0;
+        for (slot, &first) in offsets[1..].iter_mut().zip(&self.first_rows) {
+            let group_rows = slot.as_index() + 1;
+            rows[start] = first;
+            *slot = T::usize_as(start + 1);
+            start += group_rows;
+        }
+        // The last write leaves each position at its group's exclusive end.
+        for &(group_plus_one, row) in &self.pending {
+            let position = &mut offsets[group_plus_one.as_index()];
             rows[position.as_index()] = row;
-            *position = T::from_index(position.as_index() + 1);
+            *position = T::usize_as(position.as_index() + 1);
         }
         Ok(MatchedGroups { offsets, rows })
     }
