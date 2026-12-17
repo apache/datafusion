@@ -4896,8 +4896,21 @@ mod tests {
         };
         let original_result = evaluate(&original)?;
         let actual = evaluate(&simplified)?;
-        assert_eq!(original_result.as_ref(), actual.as_ref());
-        assert_eq!(actual.as_boolean(), &expected.into());
+
+        assert_eq!(
+            original_result.as_ref(),
+            actual.as_ref(),
+            "Original expression: {original:?}\n\\
+             Simplified expression: {simplified:?}\n\\
+             Input schema: {schema:?}"
+        );
+
+        assert_eq!(
+            actual.as_boolean(),
+            &expected.into(),
+            "Original expression: {original:?}\n\\
+             Input schema: {schema:?}"
+        );
         Ok(())
     }
 
