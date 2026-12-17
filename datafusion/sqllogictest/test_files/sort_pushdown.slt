@@ -140,6 +140,43 @@ physical_plan
 statement ok
 DROP TABLE sort_pushdown_sales;
 
+# The filter keeps the nullability cast introduced by UNION ALL above the scan.
+# The scan should still receive the descending order for row group reordering.
+statement ok
+SET datafusion.execution.parquet.max_row_group_size = 10;
+
+query I
+COPY (SELECT CAST(value AS INT) AS id, CAST(value % 7 AS INT) AS v
+      FROM generate_series(1, 100) ORDER BY id)
+TO 'test_files/scratch/sort_pushdown/cast_union.parquet';
+----
+100
+
+statement ok
+RESET datafusion.execution.parquet.max_row_group_size;
+
+statement ok
+CREATE EXTERNAL TABLE cast_union STORED AS PARQUET
+LOCATION 'test_files/scratch/sort_pushdown/cast_union.parquet'
+WITH ORDER (id ASC);
+
+query TT
+EXPLAIN SELECT id FROM cast_union WHERE v > 2
+UNION ALL SELECT CASE WHEN v > 100 THEN NULL ELSE id END FROM cast_union
+ORDER BY id DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [id@0 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[id@0 DESC], preserve_partitioning=[true]
+03)----UnionExec
+04)------ProjectionExec: expr=[CAST(id@0 AS Int32;N) as id]
+05)--------FilterExec: v@1 > 2, projection=[id@0]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[id, v], file_type=parquet, predicate=v@1 > 2 AND DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_max@0 > 2, required_guarantees=[]
+07)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/cast_union.parquet]]}, projection=[CASE WHEN v@1 > 100 THEN NULL ELSE id@0 END as id], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[id@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible
+
+statement ok
+DROP TABLE cast_union;
+
 statement ok
 SET datafusion.explain.physical_plan_only = false;
 
