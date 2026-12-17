@@ -740,34 +740,21 @@ impl PhysicalExpr for BinaryExpr {
         let left_interval = children[0];
         let right_interval = children[1];
 
+        // Wrapping arithmetic is not invertible over mathematical intervals.
+        // Keep the input domains rather than exclude valid rows.
         if left_interval.data_type().is_integer()
             && right_interval.data_type().is_integer()
             && matches!(
                 self.op,
-                Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide
+                Operator::Plus | Operator::Minus | Operator::Multiply
+            )
+            && self.integer_arithmetic_may_wrap(
+                left_interval,
+                right_interval,
+                &apply_operator(&self.op, left_interval, right_interval)?,
             )
         {
-            // Integer division truncates: a / 2 = 1 permits both 2 and 3.
-            // Wrapping arithmetic is likewise not invertible over mathematical
-            // intervals. Keep the input domains rather than exclude valid rows.
-            let contains_zero = |range: &Interval| -> Result<bool> {
-                range.contains_value(ScalarValue::new_zero(&range.data_type())?)
-            };
-            // If an operand can be zero, a zero product does not constrain
-            // the other operand. Dividing the parent interval loses that case.
-            let zero_product = self.op == Operator::Multiply
-                && contains_zero(interval)?
-                && (contains_zero(left_interval)? || contains_zero(right_interval)?);
-            if self.op == Operator::Divide
-                || zero_product
-                || self.integer_arithmetic_may_wrap(
-                    left_interval,
-                    right_interval,
-                    &apply_operator(&self.op, left_interval, right_interval)?,
-                )
-            {
-                return Ok(Some(vec![]));
-            }
+            return Ok(Some(vec![]));
         }
 
         if self.op.eq(&Operator::And) {

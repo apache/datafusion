@@ -237,6 +237,23 @@ impl ExprIntervalGraphNode {
 /// - For division operation, specifically, we would first do
 ///     - `[xL, xU]` <- (`[yL, yU]` * `[pL, pU]`) ∩ `[xL, xU]`, and then
 ///     - `[yL, yU]` <- (`[xL, xU]` / `[pL, pU]`) ∩ `[yL, yU]`.
+///
+/// # Integer operands
+///
+/// The inverses above hold over real numbers but not over integers, so for
+/// integer children this function returns them unchanged instead of dropping
+/// values that can satisfy `parent`:
+/// - Division truncates (`3 / 2 = 1`), and a zero dividend gives a zero
+///   quotient for any divisor, so integer division never refines its children.
+/// - When `parent` and a child both contain zero, a zero factor satisfies the
+///   product for any value of the other child, so integer multiplication does
+///   not refine either child.
+///
+/// Returning the children unchanged is always sound, but it also means
+/// infeasibility is not detected in these cases. Integer results assume
+/// checked arithmetic, where overflow is an error. Callers that evaluate with
+/// wrapping arithmetic, such as [`BinaryExpr`], must guard against overflow
+/// themselves.
 pub fn propagate_arithmetic(
     op: &Operator,
     parent: &Interval,
@@ -244,6 +261,23 @@ pub fn propagate_arithmetic(
     right_child: &Interval,
 ) -> Result<Option<(Interval, Interval)>> {
     let inverse_op = get_inverse_op(*op)?;
+    if left_child.data_type().is_integer()
+        && right_child.data_type().is_integer()
+        && matches!(op, Operator::Multiply | Operator::Divide)
+    {
+        let contains_zero = |range: &Interval| -> Result<bool> {
+            range.contains_value(ScalarValue::new_zero(&range.data_type())?)
+        };
+        // Check the parent first so that an unsupported parent type still
+        // reports an error for both operators.
+        let parent_contains_zero = contains_zero(parent)?;
+        if *op == Operator::Divide
+            || (parent_contains_zero
+                && (contains_zero(left_child)? || contains_zero(right_child)?))
+        {
+            return Ok(Some((left_child.clone(), right_child.clone())));
+        }
+    }
     match (left_child.data_type(), right_child.data_type()) {
         // If we have a child whose type is a time interval (i.e. DataType::Interval),
         // we need special handling since timestamp differencing results in a
@@ -808,7 +842,7 @@ mod tests {
 
     use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
     use arrow::datatypes::{Field, TimeUnit};
-    use datafusion_common::ScalarValue;
+    use datafusion_common::{DataFusionError, ScalarValue};
 
     use itertools::Itertools;
     use rand::rngs::StdRng;
@@ -2056,6 +2090,279 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    fn make_interval<T>(lower: Option<T>, upper: Option<T>) -> Interval
+    where
+        ScalarValue: From<Option<T>>,
+    {
+        Interval::make(lower, upper).unwrap()
+    }
+
+    #[rstest]
+    #[case::mul_zero_factor(
+        Operator::Multiply,
+        make_interval(Some(-3_i64), Some(0)),
+        make_interval(Some(-3_i64), Some(-3)),
+        make_interval(Some(-3_i64), Some(0)),
+        ScalarValue::Int64(Some(-3)),
+        ScalarValue::Int64(Some(0))
+    )]
+    #[case::div_truncation_infeasible(
+        Operator::Divide,
+        make_interval(Some(0_i64), Some(0)),
+        make_interval(Some(2_i64), Some(2)),
+        make_interval(Some(3_i64), Some(10)),
+        ScalarValue::Int64(Some(2)),
+        ScalarValue::Int64(Some(3))
+    )]
+    #[case::div_truncation_drops_left(
+        Operator::Divide,
+        make_interval(Some(1_i64), Some(1)),
+        make_interval(Some(2_i64), Some(3)),
+        make_interval(Some(2_i64), Some(2)),
+        ScalarValue::Int64(Some(3)),
+        ScalarValue::Int64(Some(2))
+    )]
+    #[case::div_zero_dividend_infeasible(
+        Operator::Divide,
+        make_interval(Some(-3_i64), Some(0)),
+        make_interval(Some(-3_i64), Some(0)),
+        make_interval(Some(-1_i64), Some(-1)),
+        ScalarValue::Int64(Some(0)),
+        ScalarValue::Int64(Some(-1))
+    )]
+    #[case::mul_unsigned(
+        Operator::Multiply,
+        make_interval(Some(0_u8), Some(0)),
+        make_interval(Some(1_u8), Some(1)),
+        make_interval(Some(0_u8), Some(1)),
+        ScalarValue::UInt8(Some(1)),
+        ScalarValue::UInt8(Some(0))
+    )]
+    #[case::div_unsigned(
+        Operator::Divide,
+        make_interval(Some(0_u8), Some(0)),
+        make_interval(Some(2_u8), Some(2)),
+        make_interval(Some(3_u8), Some(3)),
+        ScalarValue::UInt8(Some(2)),
+        ScalarValue::UInt8(Some(3))
+    )]
+    #[case::mul_mixed_width(
+        Operator::Multiply,
+        make_interval(Some(-3_i64), Some(0)),
+        make_interval(Some(-3_i32), Some(-3)),
+        make_interval(Some(-3_i64), Some(0)),
+        ScalarValue::Int32(Some(-3)),
+        ScalarValue::Int64(Some(0))
+    )]
+    fn test_propagate_arithmetic_integer_witnesses(
+        #[case] op: Operator,
+        #[case] parent: Interval,
+        #[case] left: Interval,
+        #[case] right: Interval,
+        #[case] x: ScalarValue,
+        #[case] y: ScalarValue,
+    ) -> Result<()> {
+        let Some((new_left, new_right)) =
+            propagate_arithmetic(&op, &parent, &left, &right)?
+        else {
+            panic!("{x} {op} {y} lies in {parent} but propagation reported infeasible");
+        };
+        assert!(new_left.contains_value(&x)?, "{new_left} dropped {x}");
+        assert!(new_right.contains_value(&y)?, "{new_right} dropped {y}");
+        Ok(())
+    }
+
+    fn int64_bounds(interval: &Interval) -> Result<(Option<i64>, Option<i64>)> {
+        let bound = |s: &ScalarValue| -> Result<Option<i64>> {
+            match s.cast_to(&DataType::Int64)? {
+                ScalarValue::Int64(v) => Ok(v),
+                other => internal_err!("unexpected bound {other:?}"),
+            }
+        };
+        Ok((bound(interval.lower())?, bound(interval.upper())?))
+    }
+
+    fn bounds_contain((lower, upper): (Option<i64>, Option<i64>), v: i64) -> bool {
+        lower.is_none_or(|l| l <= v) && upper.is_none_or(|u| v <= u)
+    }
+
+    /// Checks every combination of intervals built from `ends` (`None` means
+    /// unbounded) and, for each, every `x op y` with `x`, `y` drawn from
+    /// `sample`. `eval` must use checked semantics: overflow and division by
+    /// zero are infeasible.
+    fn assert_integer_propagation_sound(
+        ends: &[Option<i64>],
+        sample: &[i64],
+        make: impl Fn(Option<i64>, Option<i64>) -> Interval,
+        eval: impl Fn(&Operator, i64, i64) -> Option<i64>,
+    ) -> Result<()> {
+        let intervals = ends
+            .iter()
+            .cartesian_product(ends)
+            .filter(|(lo, hi)| !matches!((lo, hi), (Some(lo), Some(hi)) if lo > hi))
+            .map(|(&lo, &hi)| {
+                let values = sample
+                    .iter()
+                    .copied()
+                    .filter(|&v| bounds_contain((lo, hi), v))
+                    .collect::<Vec<_>>();
+                ((lo, hi), make(lo, hi), values)
+            })
+            .collect::<Vec<_>>();
+        for op in [Operator::Multiply, Operator::Divide] {
+            for (p, parent, _) in &intervals {
+                for (l, left, left_values) in &intervals {
+                    for (r, right, right_values) in &intervals {
+                        let refined = propagate_arithmetic(&op, parent, left, right)?
+                            .map(|(a, b)| {
+                                Ok::<_, DataFusionError>((
+                                    int64_bounds(&a)?,
+                                    int64_bounds(&b)?,
+                                ))
+                            })
+                            .transpose()?;
+                        for &x in left_values {
+                            for &y in right_values {
+                                let Some(v) = eval(&op, x, y) else { continue };
+                                if !bounds_contain(*p, v) {
+                                    continue;
+                                }
+                                assert!(
+                                    refined.is_some_and(|(a, b)| {
+                                        bounds_contain(a, x) && bounds_contain(b, y)
+                                    }),
+                                    "{op}: parent={p:?} left={l:?} right={r:?} -> {refined:?} \
+                                     drops witness {x} {op} {y} = {v}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_arithmetic_integer_soundness() -> Result<()> {
+        let ends = (-3..=3).map(Some).chain([None]).collect::<Vec<_>>();
+        let sample = (-12..=12).collect::<Vec<i64>>();
+        assert_integer_propagation_sound(&ends, &sample, make_interval, |op, x, y| {
+            match op {
+                Operator::Multiply => x.checked_mul(y),
+                _ => x.checked_div(y),
+            }
+        })?;
+
+        let (min, max) = (i64::from(i8::MIN), i64::from(i8::MAX));
+        let ends = [min, min + 1, -1, 0, 1, max - 1, max]
+            .map(Some)
+            .into_iter()
+            .chain([None])
+            .collect::<Vec<_>>();
+        // Includes MIN / -1 and products that overflow `i8`.
+        let sample = [
+            min,
+            min + 1,
+            -64,
+            -42,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            42,
+            64,
+            max - 1,
+            max,
+        ];
+        assert_integer_propagation_sound(
+            &ends,
+            &sample,
+            |lo, hi| make_interval(lo.map(|v| v as i8), hi.map(|v| v as i8)),
+            |op, x, y| {
+                let (x, y) = (x as i8, y as i8);
+                match op {
+                    Operator::Multiply => x.checked_mul(y),
+                    _ => x.checked_div(y),
+                }
+                .map(i64::from)
+            },
+        )
+    }
+
+    #[rstest]
+    #[case::plus(
+        Operator::Plus,
+        make_interval(Some(5_i64), Some(5)),
+        make_interval(Some(0_i64), Some(10)),
+        make_interval(Some(2_i64), Some(2)),
+        Some((make_interval(Some(3_i64), Some(3)), make_interval(Some(2_i64), Some(2))))
+    )]
+    // The parent excludes zero, so neither factor can be zero.
+    #[case::mul_parent_excludes_zero(
+        Operator::Multiply,
+        make_interval(Some(4_i64), Some(4)),
+        make_interval(Some(0_i64), Some(10)),
+        make_interval(Some(2_i64), Some(2)),
+        Some((make_interval(Some(2_i64), Some(2)), make_interval(Some(2_i64), Some(2))))
+    )]
+    #[case::mul_infeasible(
+        Operator::Multiply,
+        make_interval(Some(10_i64), Some(10)),
+        make_interval(Some(1_i64), Some(2)),
+        make_interval(Some(1_i64), Some(2)),
+        None
+    )]
+    // The parent contains zero, but neither factor can be zero.
+    #[case::mul_factors_exclude_zero(
+        Operator::Multiply,
+        make_interval(Some(-3_i64), Some(0)),
+        make_interval(Some(1_i64), Some(2)),
+        make_interval(Some(1_i64), Some(2)),
+        None
+    )]
+    // Floats have no truncation, so the integer guard must not apply.
+    #[case::float_mul_zero_factor(
+        Operator::Multiply,
+        make_interval(Some(0.0_f64), Some(4.0)),
+        make_interval(Some(0.0_f64), Some(10.0)),
+        make_interval(Some(2.0_f64), Some(2.0)),
+        Some((
+            make_interval(Some(0.0_f64), Some(2.0)),
+            make_interval(Some(2.0_f64), Some(2.0))
+        ))
+    )]
+    fn test_propagate_arithmetic_integer_still_refines(
+        #[case] op: Operator,
+        #[case] parent: Interval,
+        #[case] left: Interval,
+        #[case] right: Interval,
+        #[case] expected: Option<(Interval, Interval)>,
+    ) -> Result<()> {
+        assert_eq!(propagate_arithmetic(&op, &parent, &left, &right)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_arithmetic_integer_non_numeric_parent() -> Result<()> {
+        // Integer division never refines, but a parent of an unsupported type
+        // is still reported instead of silently ignored.
+        let parent = Interval::make_unbounded(&DataType::Utf8)?;
+        let child = make_interval(Some(1_i32), Some(2));
+        let err =
+            propagate_arithmetic(&Operator::Divide, &parent, &child, &child).unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            ScalarValue::new_zero(&DataType::Utf8)
+                .unwrap_err()
+                .strip_backtrace()
+        );
         Ok(())
     }
 }
