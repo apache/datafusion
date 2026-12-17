@@ -14,6 +14,25 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Removed `CoalesceBatchesExec` and the `coalesce_batches` option
+
+Remove any explicit setting of `datafusion.execution.coalesce_batches`
+([#28058]). The option has had no effect since 53.0.0.
+
+```sql
+-- Delete statements like this from your session setup.
+SET datafusion.execution.coalesce_batches = false;
+```
+
+In Rust, remove uses of `ExecutionOptions::coalesce_batches`,
+`SessionConfig::with_coalesce_batches`, and `SessionConfig::coalesce_batches`.
+If your plan used `CoalesceBatchesExec`, coalesce batches inside your operators
+using [`BatchCoalescer`] or [`LimitedBatchCoalescer`].
+
+[#28058]: https://github.com/apache/datafusion/pull/28058
+[`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
+[`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old

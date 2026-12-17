@@ -3176,7 +3176,7 @@ EXPLAIN SELECT a, b, LAST_VALUE(c ORDER BY a ASC) OVER (order by a ASC) as last_
        FROM annotated_data_infinite2
 
 # ordering equivalence information
-# should propagate through FilterExec, LimitExec, CoalesceBatchesExec, etc.
+# should propagate through FilterExec, LimitExec, etc.
 # Below query should work without breaking pipeline
 query TT
 EXPLAIN SELECT * FROM (SELECT *, ROW_NUMBER() OVER(ORDER BY a ASC) as rn1
