@@ -3042,6 +3042,103 @@ mod tests {
         }
     }
 
+    /// Every tracked value keeps `count - error <= true count <= count`
+    /// through sequential and tree-shaped merges of full summaries.
+    #[test]
+    fn test_merges_keep_frequency_intervals_for_every_counter() {
+        use std::collections::HashMap;
+
+        let k = 2;
+        let capacity = k * CAPACITY_MULTIPLIER;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            rng >> 33
+        };
+        // Each partition is skewed toward a range of values that overlaps the
+        // next partition's, so a value can be tracked in some partitions and
+        // filtered in others.
+        let mut truth = HashMap::<Vec<u8>, u64>::new();
+        let mut states = Vec::new();
+        for partition in 0..8 {
+            let mut summary = SpaceSavingSummary::new(capacity);
+            for _ in 0..500 {
+                let r = next() % 1_000;
+                let item = format!("v{}", (r * r / 20_000 + partition * 2) % 60);
+                *truth.entry(item.clone().into_bytes()).or_default() += 1;
+                summary.add(item.as_bytes());
+            }
+            assert!(!summary.is_exact());
+            states.push(state_of(&summary));
+        }
+        let load = |index: usize| summary_from_state(&states[index], k).unwrap();
+        let check = |summary: &SpaceSavingSummary| {
+            for counter in &summary.counters {
+                let name = String::from_utf8_lossy(&counter.item);
+                let true_count = truth[&counter.item];
+                assert!(
+                    counter.count >= true_count,
+                    "{name}: count {} < {true_count}",
+                    counter.count
+                );
+                assert!(
+                    counter.count - counter.error <= true_count,
+                    "{name}: lower bound {} > {true_count}",
+                    counter.count - counter.error
+                );
+            }
+        };
+
+        let mut sequential = SpaceSavingSummary::new(capacity);
+        for index in 0..states.len() {
+            sequential.merge(load(index)).unwrap();
+        }
+        check(&sequential);
+
+        let mut level: Vec<_> = (0..states.len()).map(load).collect();
+        while level.len() > 1 {
+            let mut pairs = level.into_iter();
+            level = Vec::new();
+            while let Some(mut left) = pairs.next() {
+                if let Some(right) = pairs.next() {
+                    left.merge(right).unwrap();
+                }
+                level.push(left);
+            }
+        }
+        check(&level[0]);
+    }
+
+    /// A value that a merge drops stays bounded by its filter bucket, so a
+    /// later merge that tracks it again still reports an upper bound.
+    #[test]
+    fn test_merge_bounds_values_dropped_by_an_earlier_merge() {
+        let full = |items: [(&str, usize); 3]| {
+            let mut summary = SpaceSavingSummary::new(3);
+            for (item, occurrences) in items {
+                for _ in 0..occurrences {
+                    summary.add(item.as_bytes());
+                }
+            }
+            assert!(!summary.is_exact());
+            summary
+        };
+        // "x" is tracked in both summaries but ranks last once they are combined.
+        let mut merged = full([("x", 4), ("a", 10), ("b", 10)]);
+        merged
+            .merge(full([("x", 4), ("c", 10), ("d", 10)]))
+            .unwrap();
+        assert!(merged.get(b"x").is_none());
+
+        merged
+            .merge(full([("x", 50), ("e", 10), ("f", 10)]))
+            .unwrap();
+        let (count, error) = merged.get(b"x").unwrap();
+        // "x" occurred 4 + 4 + 50 times.
+        assert!(count >= 58, "count {count} is below the true count 58");
+        assert!(count - error <= 58);
+    }
+
     #[test]
     fn test_accumulator_multiple_update_batches() {
         let mut acc = ApproxTopKAccumulator::new_with_data_type(2, DataType::Utf8);
