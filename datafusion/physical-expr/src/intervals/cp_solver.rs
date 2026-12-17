@@ -244,7 +244,8 @@ impl ExprIntervalGraphNode {
 /// integer children this function returns them unchanged instead of dropping
 /// values that can satisfy `parent`:
 /// - Division truncates (`3 / 2 = 1`), and a zero dividend gives a zero
-///   quotient for any divisor, so integer division never refines its children.
+///   quotient for any non-zero divisor, so integer division never refines
+///   its children.
 /// - When `parent` and a child both contain zero, a zero factor satisfies the
 ///   product for any value of the other child, so integer multiplication does
 ///   not refine either child.
