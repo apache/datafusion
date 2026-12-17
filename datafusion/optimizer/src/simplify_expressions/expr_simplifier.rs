@@ -524,7 +524,7 @@ impl ConditionalFrame {
                 }
                 for (i, _) in case.when_then_expr.iter().enumerate() {
                     // The first WHEN is evaluated whenever the CASE is;
-                    // later WHENs and every THEN are conditional.
+                    // later WHEN clauses and every THEN are conditional.
                     roles.push_back(conditional || i > 0);
                     roles.push_back(true);
                 }
@@ -4482,7 +4482,7 @@ mod tests {
                 )],
                 Some(Box::new(lit(2_i32))),
             )),
-            // A later WHEN is only evaluated if earlier WHENs do not match.
+            // A later WHEN runs only if earlier ones do not match.
             Expr::Case(Case::new(
                 None,
                 vec![
