@@ -1625,21 +1625,7 @@ mod tests {
 
     #[test]
     fn test_no_tz() {
-        let udfs: Vec<Box<dyn ScalarUDFImpl>> = vec![
-            Box::new(ToTimestampFunc::new_with_config(&ConfigOptions::default())),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampMillisFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampNanosFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-        ];
+        let udfs = udfs_and_timeunit();
 
         let mut nanos_builder = TimestampNanosecondArray::builder(2);
         let mut millis_builder = TimestampMillisecondArray::builder(2);
@@ -1667,11 +1653,12 @@ mod tests {
             ColumnarValue::Array(Arc::clone(&sec_timestamps)),
         ];
 
-        for udf in &udfs {
+        for (udf, time_unit) in &udfs {
+            let expected = Timestamp(*time_unit, None);
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
+                assert_eq!(rt, expected);
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
-                assert!(matches!(rt, Timestamp(_, None)));
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
@@ -1685,8 +1672,7 @@ mod tests {
                 let ColumnarValue::Array(array) = res else {
                     panic!("Expected a columnar array")
                 };
-                let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert_eq!(array.data_type(), &expected);
             }
         }
 
@@ -1716,10 +1702,11 @@ mod tests {
             ColumnarValue::Array(Arc::clone(&i64_timestamps)),
         ];
 
-        for udf in &udfs {
+        for (udf, time_unit) in &udfs {
+            let expected = Timestamp(*time_unit, None);
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
-                assert!(matches!(rt, Timestamp(_, None)));
+                assert_eq!(rt, expected);
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
@@ -1734,8 +1721,7 @@ mod tests {
                 let ColumnarValue::Array(array) = res else {
                     panic!("Expected a columnar array")
                 };
-                let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert_eq!(array.data_type(), &expected);
             }
         }
     }
