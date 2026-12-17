@@ -1353,6 +1353,13 @@ impl SessionContext {
                     .with_object_list_cache_limit(DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT);
             }
             "list_files_cache_ttl" => {
+                // `CacheManager::try_new` keeps the cache's TTL when the config
+                // has none, so clear it on the cache
+                if let Some(cache) =
+                    state.runtime_env().cache_manager.get_list_files_cache()
+                {
+                    cache.update_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
+                }
                 builder =
                     builder.with_object_list_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
             }
