@@ -46,6 +46,27 @@ without these fields as one entry per column. A reader from an older version
 reads a sparse message as one entry per column, which assigns statistics to the
 wrong columns. Upgrade readers before writers.
 
+### Custom `MemoryPool`s should override `MemoryPool::transfer`
+
+`MemoryPool` has a new provided method, `transfer`, that moves bytes between
+the reservations of two consumers without making them free in between
+([#28316]). DataFusion calls it when a producer hands memory over to a
+`MergeMemoryPool`. The default grows the target reservation and then shrinks
+the source, so the bytes are counted twice in between, and a pool backed by
+another allocator acquires them there and releases them again. Override
+`transfer` to move the bytes in one step. A pool that tracks only a total can
+leave it empty, as `GreedyMemoryPool` does. A pool that keeps a count per
+consumer, or per `can_spill`, must move the bytes between those counts, also
+when it wraps another pool. A pool that wraps another should forward it:
+
+```rust,ignore
+fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+    self.inner.transfer(from, to, bytes);
+}
+```
+
+[#28316]: https://github.com/apache/datafusion/pull/28316
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
