@@ -5421,12 +5421,13 @@ select struct(a as field_a, b) from t;
 Converts a value to JSON text, using the same logic as DataFusion's JSON writer (`COPY ... TO 'file.json'`). Returns NULL if the input is NULL.
 
 ```sql
-to_json(expression)
+to_json(expression[, options])
 ```
 
 #### Arguments
 
 - **expression**: Expression to convert. Can be a constant, column, or function, and any combination of operators. Unions and maps with non-string keys are not supported.
+- **options**: Optional constant map of strings. Supported option: `explicit_nulls` (`true` or `false`, default `false`) writes NULL struct fields and map entries as `null` instead of omitting them.
 
 #### Example
 
@@ -5437,6 +5438,12 @@ to_json(expression)
 +-----------------+-------+--------+
 | {"a":1,"b":"x"} | [1,2] | "text" |
 +-----------------+-------+--------+
+> select to_json(named_struct('a', 1, 'b', NULL), map(['explicit_nulls'], ['true'])) as s;
++------------------+
+| s                |
++------------------+
+| {"a":1,"b":null} |
++------------------+
 ```
 
 ## Map Functions
