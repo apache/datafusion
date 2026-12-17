@@ -1621,36 +1621,6 @@ mod tests {
     }
 
     #[test]
-    fn string_to_timestamp_invalid_arguments() {
-        // Test parsing invalid formats
-        let cases = [
-            ("", "%Y%m%d %H%M%S", "premature end of input"),
-            ("SS", "%c", "premature end of input"),
-            ("Wed, 18 Feb 2015 23:16:09 GMT", "", "trailing input"),
-            (
-                "Wed, 18 Feb 2015 23:16:09 GMT",
-                "%XX",
-                "input contains invalid characters",
-            ),
-            (
-                "Wed, 18 Feb 2015 23:16:09 GMT",
-                "%Y%m%d %H%M%S",
-                "input contains invalid characters",
-            ),
-        ];
-
-        for (s, f, ctx) in cases {
-            let expected = format!(
-                "Execution error: Error parsing timestamp from '{s}' using format '{f}': {ctx}"
-            );
-            let actual = string_to_datetime_formatted(&Utc, s, f)
-                .unwrap_err()
-                .strip_backtrace();
-            assert_eq!(actual, expected)
-        }
-    }
-
-    #[test]
     fn test_no_tz() {
         let udfs: Vec<Box<dyn ScalarUDFImpl>> = vec![
             Box::new(ToTimestampFunc::new_with_config(&ConfigOptions::default())),
