@@ -19,12 +19,16 @@ discussion and links to more detailed items:
 [github issues]: https://github.com/apache/datafusion/issues
 [all open epics]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC
 
-We mark active epics with a release specific label, for example the
-[`v57-EPIC` for DataFusion 57]. Committers, add that label to the tracking issue **when they
-volunteering to help review and move related issues forward during that release**.
-For example, they help contributors come to design consensus and review (or find other reviewers)
-for relevant PRs. Note these labels do not mean the epic will ship in that release,
-only that we intend to work on it.
+We try to mark active epics with a release-specific label, such as [`v57-EPIC`
+for DataFusion 57]. The label tells contributors which epics are likely to get
+maintainer attention during that release, but it does not imply a deadline for
+completion. Epics may span multiple releases, and we add a label for each
+release we have committers helping drive the work.
+
+Only commiters can add the release EPIC label. When adding the label, they
+ensure the names and roles of the committer(s) who have volunteered to help with
+design and PR reviews are listed at the top of the epic, so others know whom to
+contact.
 
 [`v57-EPIC` for DataFusion 57]: https://github.com/apache/datafusion/issues?q=is%3Aissue%20is%3Aopen%20label%3AEPIC%20label%3Av57-EPIC
 
@@ -80,8 +84,8 @@ recommend finding such maintainer upfront; otherwise, your PRs may
 remain unreviewed for a very long time.
 
 Supervising maintainers have no additional formal authority and there is
-no formal appointment process. When you add a release label to an epic, leave
-a comment saying how you plan to help so contributors know whom to contact.
+no formal appointment process. For example, a committer and a contributor can
+agree on their roles while reviewing a proof-of-concept PR.
 Helping complete an epic is a significant time commitment, so maintainers are
 more likely to help features they are particularly interested in or align with
 their own project's use of DataFusion.
