@@ -14,6 +14,7 @@ use datafusion_expr::{
     Volatility,
 };
 use datafusion_macros::user_doc;
+use strum_macros::{EnumString, VariantNames};
 
 #[user_doc(
     doc_section(label = "Struct Functions"),
@@ -93,6 +94,14 @@ impl ScalarUDFImpl for ToJsonFunc {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+}
+
+/// Options of `to_json`, named after the [`EncoderOptions`] setting they control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, VariantNames)]
+#[strum(serialize_all = "snake_case")]
+enum ToJsonOption {
+    /// [`EncoderOptions::with_explicit_nulls`]
+    ExplicitNulls,
 }
 
 /// Whether arrow-json can encode `data_type`: every type except unions and
