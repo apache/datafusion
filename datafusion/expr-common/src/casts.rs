@@ -20,7 +20,7 @@ use arrow::datatypes::{
     MIN_DECIMAL64_FOR_EACH_PRECISION, MIN_DECIMAL128_FOR_EACH_PRECISION, TimeUnit,
 };
 use arrow::temporal_conversions::{
-    MICROSECONDS, MILLISECONDS, MILLISECONDS_IN_DAY, NANOSECONDS,
+    MICROSECONDS, MILLISECONDS, MILLISECONDS_IN_DAY, NANOSECONDS, SECONDS_IN_DAY,
 };
 use datafusion_common::scalar::date_to_timestamp_multiplier;
 use datafusion_common::{Result, ScalarValue};
@@ -198,6 +198,9 @@ fn temporal_preimage(
         ) => {
             // Scaling the full date domain to these units can overflow i64.
             return PreimageOutcome::NoRewrite;
+        }
+        (DataType::Timestamp(_, _), DataType::Date32) => {
+            timestamp_to_date32_preimage(source_type, source, target_type, lit_value)
         }
         (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => {
             timestamp_preimage(source_type, source, target, op, lit_value)
@@ -523,6 +526,53 @@ fn date64_to_timestamp_preimage(
         }
         _ => None,
     }
+}
+
+/// Computes the source-domain preimage of a timezone-naive timestamp to
+/// `Date32` cast. Arrow rounds a timestamp down to the start of its day, so a
+/// `Date32` literal `day` matches
+/// `[day * units_per_day, (day + 1) * units_per_day)`.
+///
+/// Only microsecond and nanosecond sources are supported: every value in those
+/// units fits in the `Date32` range, while seconds and milliseconds can
+/// overflow it. Timezone-aware sources convert in the timestamp timezone, which
+/// this day arithmetic does not model, so they keep the cast. Dictionary
+/// targets are rejected because re-encoding their keys can fail independently
+/// of the day bucket.
+fn timestamp_to_date32_preimage(
+    source_type: &DataType,
+    source: &DataType,
+    target_type: &DataType,
+    lit_value: &ScalarValue,
+) -> Option<CastPredicatePreimage> {
+    let (
+        DataType::Timestamp(unit @ (TimeUnit::Microsecond | TimeUnit::Nanosecond), None),
+        DataType::Date32,
+    ) = (source, target_type)
+    else {
+        return None;
+    };
+
+    let lit_value = match lit_value {
+        ScalarValue::Dictionary(_, inner) => inner.as_ref(),
+        literal => literal,
+    };
+    let ScalarValue::Date32(value) = lit_value else {
+        return None;
+    };
+
+    let bound =
+        |value| wrap_dictionary_scalar(source_type, timestamp_scalar(unit, None, value));
+    let Some(day) = *value else {
+        return Some(CastPredicatePreimage::Exact(bound(None)));
+    };
+
+    let units_per_day = timestamp_unit_scale(unit).checked_mul(SECONDS_IN_DAY)?;
+    let lower = i64::from(day).checked_mul(units_per_day)?;
+    let upper = i64::from(day).checked_add(1)?.checked_mul(units_per_day)?;
+    Interval::try_new(bound(Some(lower)), bound(Some(upper)))
+        .ok()
+        .map(CastPredicatePreimage::Range)
 }
 
 /// Computes the source-domain preimage of `CAST(source AS target) OP literal`
@@ -2197,6 +2247,120 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn test_cast_predicate_preimage_timestamp_to_date32() {
+        let date32 = DataType::Date32;
+        let date = |day: i64| ScalarValue::Date32(Some(day as i32));
+        let range = |lower, upper| {
+            Some(CastPredicatePreimage::Range(
+                Interval::try_new(lower, upper).unwrap(),
+            ))
+        };
+        let preimage = |s: &DataType, t: &DataType, l: &ScalarValue| {
+            cast_predicate_preimage(s, t, Operator::Eq, l).unwrap()
+        };
+        let none = |s: &DataType, t: &DataType, l: &ScalarValue| {
+            assert_preimage_none(s, t, Operator::Eq, l)
+        };
+
+        for (unit, day, lower, upper) in [
+            (TimeUnit::Microsecond, -1, -86_400_000_000_i64, 0),
+            (TimeUnit::Nanosecond, 0, 0, 86_400_000_000_000_i64),
+        ] {
+            let source_type = DataType::Timestamp(unit, None);
+            let lit = date(day);
+            let result = preimage(&source_type, &date32, &lit);
+            assert_preimage_data_type(result.as_ref(), &source_type);
+            assert_eq!(
+                result,
+                range(
+                    timestamp_scalar(&unit, None, Some(lower)),
+                    timestamp_scalar(&unit, None, Some(upper)),
+                )
+            );
+            assert!(exact_preimage_cast(&source_type, &date32, &lit).is_none());
+        }
+
+        for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+            let source_type = DataType::Timestamp(unit, None);
+            assert_preimage_exact(
+                &source_type,
+                &date32,
+                Operator::Eq,
+                &ScalarValue::Date32(None),
+                timestamp_scalar(&unit, None, None),
+            );
+        }
+
+        for source in [
+            DataType::Timestamp(TimeUnit::Second, None),
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        ] {
+            none(&source, &date32, &date(0));
+        }
+        let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        none(&ns, &DataType::Date64, &ScalarValue::Date64(Some(0)));
+        none(&ns, &date32, &ScalarValue::Date64(Some(0)));
+
+        for (unit, units_per_day) in [
+            (TimeUnit::Microsecond, 86_400_000_000_i64),
+            (TimeUnit::Nanosecond, 86_400_000_000_000_i64),
+        ] {
+            let source_type = DataType::Timestamp(unit, None);
+            let last_lower_fit = i64::MAX / units_per_day;
+            let first_lower_overflow = i64::MIN.div_euclid(units_per_day);
+            for (overflow_day, valid_day) in [
+                (last_lower_fit, last_lower_fit - 1),
+                (first_lower_overflow, first_lower_overflow + 1),
+            ] {
+                none(&source_type, &date32, &date(overflow_day));
+                let result = preimage(&source_type, &date32, &date(valid_day));
+                assert_preimage_data_type(result.as_ref(), &source_type);
+                assert_eq!(
+                    result,
+                    range(
+                        timestamp_scalar(&unit, None, Some(valid_day * units_per_day)),
+                        timestamp_scalar(
+                            &unit,
+                            None,
+                            Some((valid_day + 1) * units_per_day),
+                        ),
+                    )
+                );
+            }
+        }
+
+        let key = Box::new(DataType::Int32);
+        let dict = |key: Box<DataType>, inner: DataType| {
+            DataType::Dictionary(key, Box::new(inner))
+        };
+        let wrap =
+            |value: ScalarValue| ScalarValue::Dictionary(key.clone(), Box::new(value));
+        let source_type =
+            dict(key.clone(), DataType::Timestamp(TimeUnit::Nanosecond, None));
+        let result = preimage(&source_type, &date32, &wrap(date(0)));
+        assert_preimage_data_type(result.as_ref(), &source_type);
+        assert_eq!(
+            result,
+            range(
+                wrap(ScalarValue::TimestampNanosecond(Some(0), None)),
+                wrap(ScalarValue::TimestampNanosecond(
+                    Some(86_400_000_000_000),
+                    None
+                )),
+            )
+        );
+        none(
+            &dict(
+                Box::new(DataType::Int16),
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+            ),
+            &dict(Box::new(DataType::Int8), DataType::Date32),
+            &date(0),
+        );
     }
 
     #[test]

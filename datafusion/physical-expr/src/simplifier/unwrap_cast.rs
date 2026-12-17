@@ -343,6 +343,29 @@ mod tests {
         assert!(!result.transformed);
     }
 
+    #[test]
+    fn test_timestamp_to_date32_typed_null_preimage() {
+        let schema = timestamp_schema(TimeUnit::Nanosecond);
+        let binary_expr = Arc::new(BinaryExpr::new(
+            Arc::new(CastExpr::new(
+                col("ts", &schema).unwrap(),
+                DataType::Date32,
+                None,
+            )),
+            Operator::Eq,
+            lit(ScalarValue::Date32(None)),
+        ));
+
+        let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+        assert!(result.transformed);
+        let optimized = result.data.downcast_ref::<BinaryExpr>().unwrap();
+        assert_eq!(*optimized.op(), Operator::Eq);
+        assert_eq!(
+            optimized.right().downcast_ref::<Literal>().unwrap().value(),
+            &ScalarValue::TimestampNanosecond(None, None)
+        );
+    }
+
     /// Unit-specific timestamp literal, e.g. `0` in milliseconds or nanoseconds.
     fn timestamp_literal(
         unit: &TimeUnit,
