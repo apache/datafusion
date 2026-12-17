@@ -1036,3 +1036,87 @@ DROP TABLE t2;
 
 statement ok
 DROP TABLE t3;
+
+# A derived table in a lateral subquery hides the qualifier of its input, so
+# the pulled up correlation filter must use the derived table's name. A plain
+# scan of the same table next to it must not pick up the derived table's
+# correlated columns.
+# See https://github.com/apache/datafusion/issues/27566
+statement ok
+CREATE TABLE t27566 (a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL);
+
+statement ok
+CREATE TABLE t27566_2 (a INT, b INT) AS VALUES (1, 1), (3, 30), (2, NULL);
+
+statement ok
+CREATE TABLE t27566_3 (a INT) AS VALUES (10), (20);
+
+query II
+SELECT t.a, l.c FROM t27566 t CROSS JOIN LATERAL (
+  SELECT count(*) c FROM (SELECT * FROM t27566_2 WHERE t27566_2.a = t.a) x
+  CROSS JOIN t27566_2
+) l ORDER BY t.a;
+----
+1 3
+2 3
+3 3
+
+query II
+SELECT t.a, l.c FROM t27566 t LEFT JOIN LATERAL (
+  SELECT count(*) c FROM (SELECT * FROM t27566_2 WHERE t27566_2.a = t.a + 1) x
+  CROSS JOIN t27566_2
+) l ON true ORDER BY t.a;
+----
+1 3
+2 3
+3 0
+
+# The derived table renames the correlated column
+query II
+SELECT t.a, l.c FROM t27566 t CROSS JOIN LATERAL (
+  SELECT count(*) c FROM (SELECT a AS a2, b FROM t27566_2 WHERE t27566_2.a = t.a) x
+  CROSS JOIN t27566_2
+) l ORDER BY t.a;
+----
+1 3
+2 3
+3 3
+
+query II
+SELECT t.a, l.c FROM t27566 t CROSS JOIN LATERAL (
+  SELECT count(*) c FROM (SELECT * FROM t27566_2 WHERE t27566_2.a = t.a) x
+) l ORDER BY t.a;
+----
+1 1
+2 1
+3 1
+
+query IIIII
+SELECT * FROM t27566 t CROSS JOIN LATERAL (
+  SELECT * FROM (SELECT * FROM t27566_2 WHERE t27566_2.a = t.a) x
+  CROSS JOIN t27566_3
+) l ORDER BY t.a, l.a;
+----
+1 1 1 1 10
+1 1 1 1 20
+2 2 2 NULL 10
+2 2 2 NULL 20
+3 NULL 3 30 10
+3 NULL 3 30 20
+
+# Without an aggregate, the subquery stays correlated instead of returning
+# wrong rows
+statement error OuterReferenceColumn
+SELECT * FROM t27566 t CROSS JOIN LATERAL (
+  SELECT * FROM (SELECT * FROM t27566_2 WHERE t27566_2.a = t.a) x
+  CROSS JOIN t27566_2
+) l;
+
+statement ok
+DROP TABLE t27566;
+
+statement ok
+DROP TABLE t27566_2;
+
+statement ok
+DROP TABLE t27566_3;
