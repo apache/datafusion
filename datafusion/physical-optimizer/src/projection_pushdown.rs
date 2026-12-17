@@ -541,11 +541,48 @@ fn split_projections(
 /// Splits a `ProjectionExec` that mixes leaf expressions with ones that must
 /// stay in place, moving the leaves into a projection the source absorbs.
 ///
+/// Only applies to a `ProjectionExec` directly above a round robin
+/// `RepartitionExec` (see example below).
+///
 /// `benefits_from_input_partitioning` is true as soon as any expression is
 /// `KeepInPlace`, which both inserts a `RepartitionExec` below the projection
 /// and stops that projection descending past it, so a `MoveTowardsLeafNodes`
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
+///
+/// # Example
+///
+/// The following plan's `ProjectionExec` mixes a leaf expression (`s['value']`)
+/// that should be pushed to the scan with one that should not be pushed (`id +
+/// 1`). Moving `s['value']` into the scan avoids reading other unecessary
+/// values.
+///
+/// ```text
+/// ProjectionExec: expr=[s@1['value'] as v, id@0 + 1 as w]
+///   RepartitionExec
+///     DataSourceExec: projection=[id, s]
+/// ```
+///
+/// Splitting first divides the projection in two:
+/// 1. The lower projection computes the leaf expression.
+/// 2. The upper projection is rewritten to refer to the output expression in
+///    the lower project (`__datafusion_leaf_0` in this example)
+///
+/// ```text
+/// ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]    <-- upper projection
+///   RepartitionExec
+///     ProjectionExec: expr=[id@0 as id, s@1['value'] as __datafusion_leaf_0]    <-- lower projection
+///       DataSourceExec: projection=[id, s]
+/// ```
+///
+/// The scan then absorbs the lower projection, and so reads only `s['value']`.
+/// If it cannot, the plan is left unsplit:
+///
+/// ```text
+/// ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
+///   RepartitionExec
+///     DataSourceExec: projection=[id, s@1['value'] as __datafusion_leaf_0]
+/// ```
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
     order_matters: bool,
@@ -589,6 +626,34 @@ fn try_split_leaf_projection(
 }
 
 /// Returns the sorted indices of the `child` columns that a split passes through.
+///
+/// These are the columns that the upper projection (see
+/// [`try_split_leaf_projection`]) reads outside of a leaf, plus any column that
+/// an output property relies on.
+///
+/// # Example
+///
+/// Table `t` has columns `(c, a, b, s)` and is sorted by `c`.
+///
+/// This initial plan reads `a` and `b`  `s['v']`, so the
+/// split passes those two through:
+///
+/// ```text
+/// ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]
+///   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+///     DataSourceExec: projection=[a, b, s@3['v'] as __datafusion_leaf_0], predicate=c@0 = a@1 + b@2
+/// ```
+///
+/// No expression reads `c`, but `c = a + b` and the order of `c` make `k`
+/// sorted. With `ORDER BY k` added, the merge above relies on that order, so
+/// the split also passes `c` through to keep it:
+///
+/// ```text
+/// SortPreservingMergeExec: [k@1 ASC NULLS LAST]
+///   ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
+///     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+///       DataSourceExec: projection=[c, a, b, s@3['v'] as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], predicate=c@0 = a@1 + b@2
+/// ```
 fn choose_passthrough(
     plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
