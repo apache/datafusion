@@ -271,42 +271,13 @@ impl<T: RowId> DenseIntegerDirectory<T> {
                 },
             ));
         }
-        let group_flags = self
-            .is_group
-            .as_ref()
-            .expect("non-unique dense directory has group flags");
-        let mut row_or_start = Vec::with_capacity(array.len());
-        let mut probe_indices = Vec::with_capacity(array.len());
-        let mut ends: Option<Vec<T>> = None;
-        for (row, &value) in array.values().iter().enumerate() {
+        T::into_lookup_result(MatchHandles::from_lookup(array.len(), groups, |row| {
             if has_nulls && array.is_null(row) {
-                continue;
-            }
-            let key: u64 = value.as_();
-            let position = key.wrapping_sub(self.offset);
-            if position >= self.slots.len() as u64 {
-                continue;
-            }
-            let position = position as usize;
-            let slot = self.slots[position].as_index();
-            if slot == 0 {
-                continue;
-            }
-            let id = slot - 1;
-            if group_flags.value(position) {
-                // Zero ends mark singletons; only group hits need positive ends.
-                let ends = ends.get_or_insert_with(|| vec![T::default(); array.len()]);
-                ends[row_or_start.len()] = groups.offsets[id + 1];
-                row_or_start.push(groups.offsets[id]);
+                None
             } else {
-                row_or_start.push(T::from_index(id));
+                self.get(array.value(row).as_())
             }
-            probe_indices.push(row as u32);
-        }
-        if let Some(ends) = &mut ends {
-            ends.truncate(row_or_start.len());
-        }
-        T::into_lookup_result(MatchHandles::from_parts(row_or_start, probe_indices, ends))
+        }))
     }
 
     /// Dynamic filters need membership only. Read the typed keys directly, so

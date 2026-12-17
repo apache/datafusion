@@ -162,11 +162,11 @@ fn subtree_max_len(data: &ArrayData) -> usize {
         .fold(data.len(), usize::max)
 }
 
-/// Decides whether the build side should be joined with an [`ArrayMap`]
-/// (perfect hash join), returning the `(min, max)` key range to build it over.
-/// See [`JoinIndexMap::try_new`] for shared argument documentation.
-///
-/// The caller reserves the selected directory's storage before constructing it.
+/// Decides whether the build side should use direct indexing (perfect hash
+/// join), returning the `(min, max)` key range to index over. The legacy path
+/// builds an [`ArrayMap`] over it and reserves the map first.
+/// [`JoinIndexMap::try_new`] builds a dense directory over it and reserves
+/// that directory itself.
 fn array_map_key_range(
     bounds: Option<&PartitionBounds>,
     keys: &[ArrayRef],
@@ -3897,9 +3897,7 @@ mod tests {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_limit(limit, 1.0)
             .build_arc()?;
-        // Probe only three rows; keep the separately charged pair buffers
-        // small so this test isolates the optional build-side bitmap.
-        let mut config = SessionConfig::new().with_batch_size(8);
+        let mut config = SessionConfig::new();
         config
             .options_mut()
             .optimizer

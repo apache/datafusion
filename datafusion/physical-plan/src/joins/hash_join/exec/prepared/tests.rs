@@ -156,7 +156,7 @@ fn payload_filter(op: Operator) -> JoinFilter {
 // Temporary test for the refactor; see the comments on
 // `enable_migration_hash_join` for details.
 #[tokio::test]
-async fn prepared_build_uses_consumer_executor_setting() -> Result<()> {
+async fn prepared_build_keeps_prepared_executor() -> Result<()> {
     let build = batch(vec![Some(1), Some(1)]);
     let base = join(build.schema(), batch(vec![Some(1)]))?;
     for prepare_regular in [false, true] {
