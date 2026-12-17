@@ -564,6 +564,48 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
             Some(Distinct::Distinct) => {
                 let plan = self.try_process_unnest(plan, select_exprs_post_aggr)?;
+                if !order_by_rex.is_empty()
+                    && let LogicalPlan::Projection(projection) = &plan
+                {
+                    // DISTINCT exposes only the projection's output columns.
+                    //
+                    // SELECT DISTINCT a + 1 AS v FROM t ORDER BY a + 1;
+                    //
+                    // The sort input has v, so trying to resolve t.a would fail.
+                    // Match a + 1 against the aliased projection expression and
+                    // use v as the sort key, as in ORDER BY v.
+                    //
+                    // ORDER BY resolves names against the output first. A name
+                    // shared by an unqualified input and a computed output can
+                    // mean different things on either side of the projection.
+                    let renamed_outputs: Vec<Column> = projection
+                        .expr
+                        .iter()
+                        .zip(projection.schema.columns())
+                        .filter(|(expr, output)| {
+                            !matches!(expr, Expr::Column(input) if input == output)
+                        })
+                        .map(|(_, output)| output)
+                        .collect();
+                    for sort in &mut order_by_rex {
+                        if sort
+                            .expr
+                            .column_refs()
+                            .iter()
+                            .any(|col| renamed_outputs.contains(col))
+                        {
+                            continue;
+                        }
+                        let index = projection.expr.iter().position(|expr| match expr {
+                            Expr::Alias(alias) => alias.expr.as_ref() == &sort.expr,
+                            expr => expr == &sort.expr,
+                        });
+                        if let Some(index) = index {
+                            let field = projection.schema.qualified_field(index);
+                            sort.expr = Expr::Column(Column::from(field));
+                        }
+                    }
+                }
                 // HAVING and QUALIFY are evaluated before DISTINCT
                 let plan =
                     self.filter_post_projection(plan, having_post_projection, "HAVING")?;
