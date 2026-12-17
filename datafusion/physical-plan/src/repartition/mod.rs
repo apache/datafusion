@@ -147,12 +147,45 @@ use distributor_channels::{
 #[derive(Debug)]
 enum RepartitionBatch {
     /// Batch held in memory (counts against memory reservation)
-    Memory(RecordBatch),
+    Memory(ReservedBatch),
     /// Marker indicating a batch was spilled to the partition's SpillPool.
     /// The actual batch can be retrieved by reading from the SpillPoolStream.
     /// This variant contains no data itself - it's just a signal to the reader
     /// to fetch the next batch from the spill stream.
     Spilled,
+}
+
+/// Releases the memory reservation when the queued batch is consumed or
+/// discarded with a closed output channel.
+#[derive(Debug)]
+struct ReservedBatch {
+    batch: Option<RecordBatch>,
+    reservation: SharedMemoryReservation,
+    size: usize,
+}
+
+impl ReservedBatch {
+    fn new(
+        batch: RecordBatch,
+        reservation: SharedMemoryReservation,
+        size: usize,
+    ) -> Self {
+        Self {
+            batch: Some(batch),
+            reservation,
+            size,
+        }
+    }
+
+    fn into_inner(mut self) -> RecordBatch {
+        self.batch.take().expect("reserved batch exists")
+    }
+}
+
+impl Drop for ReservedBatch {
+    fn drop(&mut self) {
+        self.reservation.shrink(self.size);
+    }
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
@@ -164,18 +197,6 @@ struct OutputChannel {
     sender: DistributionSender<MaybeBatch>,
     reservation: SharedMemoryReservation,
     spill_writer: SpillPoolSink,
-}
-
-/// Releases a channel reservation if sending the associated batch is cancelled
-/// or fails before ownership reaches the receiver.
-struct PendingSendReservation<'a>(&'a SharedMemoryReservation, usize);
-
-impl Drop for PendingSendReservation<'_> {
-    fn drop(&mut self) {
-        if self.1 != 0 {
-            self.0.shrink(self.1);
-        }
-    }
 }
 
 /// The set of spill-pool writers for a single output partition, before they are handed to the
@@ -216,26 +237,21 @@ impl OutputChannel {
 
         // Decide the payload outside of any await: never hold a MutexGuard
         // across an await point.
-        let (payload, pending_reservation) = {
+        let payload = {
             match self.reservation.try_grow(size) {
-                Ok(_) => (
-                    Ok(RepartitionBatch::Memory(batch)),
-                    Some(PendingSendReservation(&self.reservation, size)),
-                ),
+                Ok(_) => Ok(RepartitionBatch::Memory(ReservedBatch::new(
+                    batch,
+                    Arc::clone(&self.reservation),
+                    size,
+                ))),
                 Err(_) => match self.spill_writer.push_batch(&batch) {
-                    Ok(()) => (Ok(RepartitionBatch::Spilled), None),
-                    Err(err) => (Err(err), None),
+                    Ok(()) => Ok(RepartitionBatch::Spilled),
+                    Err(err) => Err(err),
                 },
             }
         };
 
-        let result = self.sender.send(Some(payload)).await;
-        if result.is_ok()
-            && let Some(mut pending_reservation) = pending_reservation
-        {
-            pending_reservation.1 = 0;
-        }
-        result
+        self.sender.send(Some(payload)).await
     }
 }
 
@@ -1874,7 +1890,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, reservation, spill_readers, producer_tasks) = {
+            let (rx, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -1891,10 +1907,7 @@ impl ExecutionPlan for RepartitionExec {
                 // now return stream for the specified *output* partition which will
                 // read from the channel
                 let PartitionChannels {
-                    rx,
-                    reservation,
-                    spill_readers,
-                    ..
+                    rx, spill_readers, ..
                 } = state
                     .channels
                     .remove(&partition)
@@ -1908,7 +1921,7 @@ impl ExecutionPlan for RepartitionExec {
                     Arc::clone(&state.producer_tasks)
                 };
 
-                (rx, reservation, spill_readers, producer_tasks)
+                (rx, spill_readers, producer_tasks)
             };
 
             trace!(
@@ -1933,7 +1946,6 @@ impl ExecutionPlan for RepartitionExec {
                             Arc::clone(&schema_captured),
                             receiver,
                             Arc::clone(&producer_tasks),
-                            Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
                             None,
@@ -1971,7 +1983,6 @@ impl ExecutionPlan for RepartitionExec {
                         .next()
                         .expect("at least one receiver should exist"),
                     producer_tasks,
-                    reservation,
                     spill_stream,
                     num_input_partitions,
                     Some(BaselineMetrics::new(&metrics, partition)),
@@ -2667,9 +2678,6 @@ struct PerPartitionStream {
     /// Handle to ensure background tasks are killed when no longer needed.
     _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
-    /// Memory reservation.
-    reservation: SharedMemoryReservation,
-
     /// Infinite stream for reading from the spill pool
     spill_stream: SendableRecordBatchStream,
 
@@ -2690,7 +2698,6 @@ impl PerPartitionStream {
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
         producer_tasks: Arc<Vec<SpawnedTask<()>>>,
-        reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
         baseline_metrics: Option<BaselineMetrics>,
@@ -2699,7 +2706,6 @@ impl PerPartitionStream {
             schema,
             receiver,
             _producer_tasks: producer_tasks,
-            reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
             remaining_partitions: num_input_partitions,
@@ -2733,9 +2739,7 @@ impl PerPartitionStream {
                     match value {
                         Some(Some(v)) => match v {
                             Ok(RepartitionBatch::Memory(batch)) => {
-                                // Release memory and return batch
-                                self.reservation.shrink(batch.get_array_memory_size());
-                                return Poll::Ready(Some(Ok(batch)));
+                                return Poll::Ready(Some(Ok(batch.into_inner())));
                             }
                             Ok(RepartitionBatch::Spilled) => {
                                 // Batch was spilled, transition to reading from spill stream
@@ -4625,6 +4629,63 @@ mod tests {
         assert!(task_ctx.memory_pool().reserved() > 0);
 
         drop(send);
+        assert_eq!(task_ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_polled_output_releases_queued_batch_reservation() -> Result<()> {
+        use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+
+        let batch = RecordBatch::try_from_iter(vec![(
+            "a",
+            Arc::new(StringArray::from(vec!["value"])) as ArrayRef,
+        )])?;
+        let batch_size = batch.get_array_memory_size();
+        let schema = batch.schema();
+        let input = Arc::new(
+            BarrierExec::new(vec![vec![batch.clone(), batch]], schema)
+                .with_batch_barrier(),
+        );
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(batch_size, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let exec = RepartitionExec::try_new(
+            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
+            Partitioning::RoundRobinBatch(2),
+        )?
+        .with_batch_size(1)?;
+
+        let mut output0 = exec.execute(0, Arc::clone(&task_ctx))?;
+        let output1 = exec.execute(1, Arc::clone(&task_ctx))?;
+
+        assert!(futures::poll!(output0.next()).is_pending());
+        input.wait().await;
+        input.wait_batch().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while task_ctx.memory_pool().reserved() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first batch should be queued");
+
+        drop(output0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while task_ctx.memory_pool().reserved() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the output should release its queued batch");
+
+        input.wait_batch().await;
+        let batches = crate::common::collect(output1).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         assert_eq!(task_ctx.memory_pool().reserved(), 0);
         Ok(())
     }
