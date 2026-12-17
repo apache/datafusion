@@ -370,7 +370,7 @@ requires-dist = [
     { name = "setuptools", specifier = ">=84.2.1,<85" },
     { name = "sphinx", specifier = ">=9,<10" },
     { name = "sphinx-reredirects", specifier = ">=1.1,<2" },
-    { name = "sphinx-sitemap", specifier = ">=2.9.0,<3" },
+    { name = "sphinx-sitemap", specifier = ">=2.9.1,<3" },
 ]
 
 [[package]]
@@ -795,18 +795,18 @@ wheels = [
 
 [[package]]
 name = "pygithub"
-version = "2.10.0"
+version = "2.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pynacl" },
     { name = "requests" },
-    { name = "typing-extensions" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e1/9b/195603d5371861005a3467c5e4afd02fd0698795a2aa36dc41498b9d879d/pygithub-2.10.0.tar.gz", hash = "sha256:90ff24ef1cd1bd57124c2a3869cafee9d7b066909129ecdaba2c2d1903bc118d", size = 2750952, upload-time = "2026-08-20T10:05:08.327Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0c/05/8a1fdca6d82153ef578f615248d31fb0d723af9a1a35c0ec9c5a93e26a8d/pygithub-2.11.0.tar.gz", hash = "sha256:84b8c0d7adcf3097d314f6bd1859621c24f1950199574840705fdb957ad9ca10", size = 2819428, upload-time = "2026-12-04T17:51:27.448Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/71/f314841697a1d52af3e1ea7c5e1c3f09685b64ae4c58ff16b605a866255d/pygithub-2.10.0-py3-none-any.whl", hash = "sha256:192ada2a76e4afc7d6b37e500c9bfeba1731e6506697445a5ba1c4af8bf0b924", size = 455554, upload-time = "2026-08-20T10:05:06.991Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/ce/6b9b9ccd7ddb0a8c541118296a8a433ac7a400ddbfaebbf6cbc89704e301/pygithub-2.11.0-py3-none-any.whl", hash = "sha256:0e6889aacd0eafc1dae4bf704bd6fa00710ff3070bf554ba69b6c4ff2c964a89", size = 473463, upload-time = "2026-12-04T17:51:25.702Z" },
 ]
 
 [[package]]
@@ -1086,14 +1086,14 @@ wheels = [
 
 [[package]]
 name = "sphinx-sitemap"
-version = "2.9.0"
+version = "2.9.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "sphinx-last-updated-by-git" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/17/56fe0f65e3567f829b2b4153a622be1d4b222b781e0d90d7db5a7738f30f/sphinx_sitemap-2.9.0.tar.gz", hash = "sha256:70f97bcdf444e3d68e118355cf82a1f54c4d3c03d651cd17fe87398b26e25e21", size = 6978, upload-time = "2025-10-06T00:24:00.036Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/2e/f7092ffe90f5be8276cd5779f1186f866ff6847267d8dd05cb6e8ef1acd5/sphinx_sitemap-2.9.1.tar.gz", hash = "sha256:7a9c8aedab6a9c28dad981459f7a6b3dae14e803b6e04c9a9c288a62d13d1563", size = 7042, upload-time = "2026-11-29T19:18:15.252Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/94/3c57e8b1985e755c48972e2ecd59526d4bf0b52a1fe805bc52a8e98cb92d/sphinx_sitemap-2.9.0-py3-none-any.whl", hash = "sha256:f1f1d3a9ad012ba17a7ef0b560d303bff2d0db26647567d6e810bcc754466664", size = 6218, upload-time = "2025-10-06T00:23:58.778Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/2d/b301f4b1b693440ec765014d8c683419e77e98d54043e1edc14090c0df41/sphinx_sitemap-2.9.1-py3-none-any.whl", hash = "sha256:07d8ea0f465be5fac0ad4f03a196e8df2dfa16ffe687b280555167a8c2240f92", size = 6227, upload-time = "2026-11-29T19:18:14.328Z" },
 ]
 
 [[package]]

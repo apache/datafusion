@@ -533,9 +533,10 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        let remapped_children = (children != self.children).then_some(children);
         Ok(Arc::new(Self {
             children: self.children.clone(),
-            remapped_children: Some(children),
+            remapped_children,
             // Note: expression_id is preserved
             inner: Arc::clone(&self.inner),
             // Fresh cache per derived filter — remap depends on this
@@ -1642,8 +1643,10 @@ mod test {
             vec![Arc::clone(&col_a)],
             expr as Arc<dyn PhysicalExpr>,
         ));
-        let remapped_schema =
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let remapped_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
         let derived = reassign_expr_columns(
             Arc::clone(&filter) as Arc<dyn PhysicalExpr>,
             &remapped_schema,
@@ -1652,6 +1655,10 @@ mod test {
         let derived = derived
             .downcast_ref::<DynamicFilterPhysicalExpr>()
             .expect("derived filter must be a DynamicFilterPhysicalExpr");
+        assert!(
+            derived.remapped_children.is_some(),
+            "fixture must remap `a@0` to `a@1`",
+        );
 
         // First call populates the cache. Second and third must return the
         // *same* Arc — proving `remap_children` did not run again.
@@ -1677,14 +1684,22 @@ mod test {
             lit(10) as Arc<dyn PhysicalExpr>,
         ));
         // Remap to force the cache path.
+        let remapped_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
         let derived = reassign_expr_columns(
             Arc::clone(&filter) as Arc<dyn PhysicalExpr>,
-            &table_schema,
+            &remapped_schema,
         )
         .unwrap();
         let derived = derived
             .downcast_ref::<DynamicFilterPhysicalExpr>()
             .expect("derived filter must be a DynamicFilterPhysicalExpr");
+        assert!(
+            derived.remapped_children.is_some(),
+            "fixture must remap `a@0` to `a@1`",
+        );
 
         let before = derived.current().unwrap();
         // Bump the generation with a distinct expression.
@@ -1773,15 +1788,26 @@ mod test {
         // Force the remap path: give the derived filter distinct
         // remapped_children so `current()` actually runs `remap_children`
         // instead of the short-circuit `Arc::clone(&expr)`.
-        let derived =
-            reassign_expr_columns(Arc::clone(&filter) as Arc<dyn PhysicalExpr>, &schema)
-                .unwrap();
+        let remapped_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
+        let derived = reassign_expr_columns(
+            Arc::clone(&filter) as Arc<dyn PhysicalExpr>,
+            &remapped_schema,
+        )
+        .unwrap();
         // Re-wrap in Arc for cross-thread sharing.
         let derived: Arc<DynamicFilterPhysicalExpr> = Arc::new(
             derived
                 .downcast_ref::<DynamicFilterPhysicalExpr>()
                 .expect("derived is DynamicFilterPhysicalExpr")
                 .clone_with_remapped_children_for_test(),
+        );
+
+        assert!(
+            derived.remapped_children.is_some(),
+            "fixture must remap `a@0` to `a@1`",
         );
 
         let stop = Arc::new(AtomicBool::new(false));
