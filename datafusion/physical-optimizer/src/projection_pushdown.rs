@@ -550,11 +550,11 @@ fn split_projections(
 /// expression sharing it never reaches the source. Splitting leaves the
 /// computation above the repartition, still parallelised.
 ///
-/// # Example
+/// # Example 1: Basic Split
 ///
 /// The following plan's `ProjectionExec` mixes a leaf expression (`s['value']`)
 /// that should be pushed to the scan with one that should not be pushed (`id +
-/// 1`). Moving `s['value']` into the scan avoids reading other unecessary
+/// 1`). Moving `s['value']` into the scan avoids reading other unnecessary
 /// values.
 ///
 /// ```text
@@ -566,7 +566,7 @@ fn split_projections(
 /// Splitting first divides the projection in two:
 /// 1. The lower projection computes the leaf expression.
 /// 2. The upper projection is rewritten to refer to the output expression in
-///    the lower project (`__datafusion_leaf_0` in this example)
+///    the lower projection (`__datafusion_leaf_0` in this example).
 ///
 /// ```text
 /// ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]    <-- upper projection
@@ -576,7 +576,7 @@ fn split_projections(
 /// ```
 ///
 /// The scan then absorbs the lower projection, and so reads only `s['value']`.
-/// If it cannot, the plan is left unsplit:
+/// If it cannot, the plan is left unsplit.
 ///
 /// ```text
 /// ProjectionExec: expr=[__datafusion_leaf_0@1 as v, id@0 + 1 as w]
@@ -590,8 +590,8 @@ fn split_projections(
 ///
 /// In the input plan, the projection reads `a` and `b` outside the leaf
 /// `s['v']`, and nothing reads `c`. However, the scan is sorted on `c` and the
-/// predicate `c = a + b` tells Datafusion that it is also sorted on `a + b`,
-/// and thus also sorted by `k`. The merge relies on that order
+/// predicate `c = a + b` tells DataFusion that it is also sorted on `a + b`,
+/// and thus also sorted by `k`. The merge relies on that order.
 ///
 /// ```text
 /// SortPreservingMergeExec: [k@1 ASC]                         <-- needs the input sorted on k
@@ -657,7 +657,7 @@ fn try_split_leaf_projection(
 /// These are the columns that the upper projection (see
 /// [`try_split_leaf_projection`]) reads outside of a leaf, plus any column that
 /// an output property (like sortedness) relies on.
-/fn choose_passthrough(
+fn choose_passthrough(
     plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
     child: &Arc<dyn ExecutionPlan>,
