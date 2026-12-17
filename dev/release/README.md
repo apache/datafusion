@@ -479,6 +479,9 @@ git fetch apache && git checkout -b sync_change_log apache/main
   python3 dev/update_datafusion_versions.py --user-facing-docs-only 56.0.0
   ```
 
+  The download page also lists the latest release of each subproject without
+  its own download page. Each subproject's release guide updates its entry.
+
 - Commit changes, `git commit -a -m 'Sync changelog and docs for 56.0.0 to main'`
 - Push to `origin/sync_change_log`
 - Create a PR against `main`.
