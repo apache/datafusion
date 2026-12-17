@@ -1659,7 +1659,7 @@ mod tests {
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
-                    number_rows: 4,
+                    number_rows: 1,
                     return_field: Field::new("f", rt, true).into(),
                     config_options: Arc::new(ConfigOptions::default()),
                 };
@@ -1708,7 +1708,7 @@ mod tests {
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
-                    number_rows: 5,
+                    number_rows: 1,
                     return_field: Field::new("f", rt, true).into(),
                     config_options: Arc::new(ConfigOptions::default()),
                 };
