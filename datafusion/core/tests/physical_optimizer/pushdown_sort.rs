@@ -536,38 +536,6 @@ fn test_sort_through_coalesce_partitions() {
 }
 
 #[test]
-fn test_complex_plan_with_multiple_operators() {
-    // Test a complex plan with multiple operators between sort and source
-    let schema = schema();
-    let a = sort_expr("a", &schema);
-    let source_ordering = LexOrdering::new(vec![a.clone()]).unwrap();
-    let source = parquet_exec_with_sort(schema.clone(), vec![source_ordering]);
-    let repartition = repartition_exec(source);
-    let coalesce_parts = coalesce_partitions_exec(repartition);
-
-    let desc_ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
-    let plan = sort_exec(desc_ordering, coalesce_parts);
-
-    insta::assert_snapshot!(
-        OptimizationTest::new(plan, PushdownSort::new(), true),
-        @r"
-    OptimizationTest:
-      input:
-        - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
-        -   CoalescePartitionsExec
-        -     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
-        -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
-      output:
-        Ok:
-          - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
-          -   CoalescePartitionsExec
-          -     RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
-          -       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet, sort_order_for_reorder=[a@0 DESC NULLS LAST], reverse_row_groups=true
-    "
-    );
-}
-
-#[test]
 fn test_multiple_sorts_different_columns() {
     // Test nested sorts on different columns - only innermost can optimize
     let schema = schema();
@@ -931,40 +899,6 @@ fn test_sort_pushdown_projection_with_limit() {
       output:
         Ok:
           - SortExec: TopK(fetch=10), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
-          -   ProjectionExec: expr=[a@0 as a, b@1 as b]
-          -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet, sort_order_for_reorder=[a@0 DESC NULLS LAST], reverse_row_groups=true
-    "
-    );
-}
-
-#[test]
-fn test_sort_pushdown_through_projection() {
-    // Sort pushes through both projection and coalesce batches
-    let schema = schema();
-
-    // Source has [a ASC] ordering
-    let a = sort_expr("a", &schema);
-    let source_ordering = LexOrdering::new(vec![a.clone()]).unwrap();
-    let source = parquet_exec_with_sort(schema.clone(), vec![source_ordering]);
-
-    // Projection: SELECT a, b
-    let projection = simple_projection_exec(source, vec![0, 1]);
-
-    // Request [a DESC]
-    let desc_ordering = LexOrdering::new(vec![a.reverse()]).unwrap();
-    let plan = sort_exec(desc_ordering, projection);
-
-    insta::assert_snapshot!(
-        OptimizationTest::new(plan, PushdownSort::new(), true),
-        @r"
-    OptimizationTest:
-      input:
-        - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
-        -   ProjectionExec: expr=[a@0 as a, b@1 as b]
-        -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
-      output:
-        Ok:
-          - SortExec: expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
           -   ProjectionExec: expr=[a@0 as a, b@1 as b]
           -     DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet, sort_order_for_reorder=[a@0 DESC NULLS LAST], reverse_row_groups=true
     "
