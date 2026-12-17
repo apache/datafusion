@@ -7,7 +7,7 @@
 //! of a projection on table `t1` where the expressions `a`, `b`, and `a+b` are the
 //! projection expressions. `SELECT` without `FROM` will only evaluate expressions.
 
-use super::expressions::Column;
+use super::expressions::{CastExpr, Column};
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, RecordBatchStream,
@@ -577,16 +577,20 @@ impl ExecutionPlan for ProjectionExec {
                         return Ok(Transformed::no(expr));
                     }
 
-                    let proj_expr = &self.expr()[col.index()];
+                    let projected = &self.expr()[col.index()].expr;
+                    if projected.is::<Column>() {
+                        return Ok(Transformed::yes(Arc::clone(projected)));
+                    }
 
-                    // Check if projection expression is a simple column
-                    // We cannot push down order by clauses that depend on
-                    // projected computations as they would have nothing to reference.
-                    if let Some(child_col) = proj_expr.expr.downcast_ref::<Column>() {
-                        // Replace with the child column
-                        Ok(Transformed::yes(Arc::new(child_col.clone()) as _))
+                    // A lossless cast preserves the column's order, but removing
+                    // it inside a larger sort expression can change its arithmetic.
+                    if sort_expr.expr.is::<Column>()
+                        && let Some(cast) = projected.downcast_ref::<CastExpr>()
+                        && cast.expr().is::<Column>()
+                        && cast.is_bigger_cast(&cast.expr().data_type(&child.schema())?)
+                    {
+                        Ok(Transformed::yes(Arc::clone(cast.expr())))
                     } else {
-                        // Projection involves computation, cannot push down
                         can_pushdown = false;
                         Ok(Transformed::no(expr))
                     }
