@@ -621,7 +621,6 @@ enum ExprMask {
     /// - [`Columns`](Expr::Column)
     /// - [`ScalarVariable`](Expr::ScalarVariable)
     /// - [`Alias`](Expr::Alias)
-    /// - [`Wildcard`](Expr::Wildcard)
     /// - [`AggregateFunction`](Expr::AggregateFunction)
     Normal,
 
@@ -661,6 +660,11 @@ impl CSEController for ExprCSEController<'_> {
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 func.conditional_arguments(args)
             }
+
+            // A lambda body runs once per element of its input, and not at all for
+            // an empty input. Extracting a body subexpression would run it for
+            // every row.
+            Expr::Lambda(lambda) => Some((vec![], vec![lambda.body.as_ref()])),
 
             // In case of `And` and `Or` the first child is surely executed, but we
             // account subexpressions as conditional in the second.
@@ -773,8 +777,6 @@ impl CSEController for ExprCSEController<'_> {
             return true;
         }
 
-        // TODO: remove the next line after `Expr::Wildcard` is removed
-        #[expect(deprecated)]
         let is_normal_minus_aggregates = matches!(
             node,
             // TODO: there's an argument for removing `Literal` from here,
@@ -786,7 +788,6 @@ impl CSEController for ExprCSEController<'_> {
                 | Expr::Column(..)
                 | Expr::ScalarVariable(..)
                 | Expr::Alias(..)
-                | Expr::Wildcard { .. }
                 | Expr::Lambda(_)
                 | Expr::LambdaVariable(_)
                 | Expr::WindowFunction(..)
@@ -2030,7 +2031,7 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @ "
-        Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)), COUNT(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS COUNT(test.a + test.b) FILTER (WHERE test.c > Int32(0))]]
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS count(test.a + test.b) FILTER (WHERE test.c > Int32(0))]]
           Projection: test.c > Int32(0) AS __common_expr_1, test.a, test.b, test.c
             TableScan: test
         "
@@ -2051,7 +2052,7 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @ "
-        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE test.c > Int32(0)), COUNT(__common_expr_1 AS test.a + test.b)]]
+        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(__common_expr_1 AS test.a + test.b)]]
           Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
             TableScan: test
         "
@@ -2194,5 +2195,94 @@ mod test {
         let derived = projection_schema(&projection.input, &projection.expr)?;
         assert_eq!(projection.schema.as_ref(), derived.as_ref());
         Ok(())
+    }
+    /// A higher-order function stub that takes a value and a lambda.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct HigherOrderStub {
+        signature: datafusion_expr::HigherOrderSignature,
+    }
+
+    impl datafusion_expr::HigherOrderUDFImpl for HigherOrderStub {
+        fn name(&self) -> &str {
+            "hof"
+        }
+
+        fn signature(&self) -> &datafusion_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion_expr::ValueOrLambda<
+                arrow::datatypes::FieldRef,
+                Option<arrow::datatypes::FieldRef>,
+            >],
+        ) -> Result<datafusion_expr::LambdaParametersProgress> {
+            Ok(datafusion_expr::LambdaParametersProgress::Complete(vec![
+                vec![Arc::new(Field::new("", DataType::UInt32, true))],
+            ]))
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion_expr::HigherOrderReturnFieldArgs,
+        ) -> Result<arrow::datatypes::FieldRef> {
+            Ok(Arc::new(Field::new("", DataType::UInt32, true)))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::HigherOrderFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            unimplemented!()
+        }
+    }
+
+    fn hof(volatility: Volatility, value: Expr, lambda: Expr) -> Expr {
+        let func = datafusion_expr::HigherOrderUDF::new_from_impl(HigherOrderStub {
+            signature: datafusion_expr::HigherOrderSignature::any(2, volatility),
+        });
+        Expr::HigherOrderFunction(HigherOrderFunction::new(
+            Arc::new(func),
+            vec![value, lambda],
+        ))
+    }
+
+    fn lambda_var(name: &str) -> Expr {
+        Expr::LambdaVariable(datafusion_expr::expr::LambdaVariable::new(
+            name.to_string(),
+            Some(Arc::new(Field::new(name, DataType::UInt32, true))),
+        ))
+    }
+
+    #[test]
+    fn test_lambda_body_subexpression_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The lambda body runs once per element, and not at all for an empty
+        // list. Extracting `test.b + test.c` would run it for every row.
+        let common = col("b") + col("c");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                hof(
+                    Volatility::Immutable,
+                    col("a"),
+                    datafusion_expr::lambda(
+                        ["x"],
+                        lambda_var("x") + common.clone() + common,
+                    ),
+                )
+                .alias("c1"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> x + test.b + test.c + test.b + test.c) AS c1
+          TableScan: test
+        "
+        )
     }
 }

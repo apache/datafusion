@@ -31,7 +31,6 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility, create_udf,
 };
-use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
 use datafusion::{
@@ -143,19 +142,6 @@ impl TestContext {
             let registry =
                 StatisticsRegistry::with_providers(vec![Arc::new(join_provider)]);
             state_builder = state_builder.with_statistics_registry(registry);
-        }
-
-        if file_name == "sort_pushdown.slt" {
-            let mut rules = PhysicalOptimizer::new().rules;
-            let ensure_requirements = rules
-                .iter()
-                .position(|rule| rule.name() == "EnsureRequirements")
-                .expect("default optimizer includes EnsureRequirements");
-            rules.insert(
-                ensure_requirements,
-                Arc::new(custom_sort_pushdown::CustomLimitRule),
-            );
-            state_builder = state_builder.with_physical_optimizer_rules(rules);
         }
 
         let state = state_builder.build();
@@ -323,8 +309,8 @@ struct StrictOrdersSchema {
 
 #[async_trait]
 impl SchemaProvider for StrictOrdersSchema {
-    fn table_names(&self) -> Vec<String> {
-        vec!["orders".to_string()]
+    fn table_names(&self) -> Result<Vec<String>> {
+        Ok(vec!["orders".to_string()])
     }
 
     async fn table(
@@ -340,8 +326,8 @@ impl SchemaProvider for StrictOrdersSchema {
         }
     }
 
-    fn table_exist(&self, name: &str) -> bool {
-        name == "orders"
+    fn table_exist(&self, name: &str) -> Result<bool> {
+        Ok(name == "orders")
     }
 }
 

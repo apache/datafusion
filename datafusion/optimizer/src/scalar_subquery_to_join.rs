@@ -22,7 +22,7 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, Result, ScalarValue, assert_or_internal_err, plan_err};
 use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, not, when};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit, when};
 
 /// Optimizer rule that rewrites scalar subquery filters to joins and places an
 /// additional projection on top of the filter to preserve the original schema.
@@ -345,9 +345,12 @@ fn build_join(
         .collected_count_expr_map
         .get(&decorrelated_subquery)
         .cloned();
-    let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
-        .alias(subquery_alias.to_string())?
-        .build()?;
+    let join_filter_opt = build_join_filter(
+        pull_up.join_filters,
+        pull_up.correlated_subquery_cols_map.values().flatten(),
+        decorrelated_subquery.schema(),
+        subquery_alias,
+    )?;
 
     // A HAVING or outer-only filter recorded from above the aggregate cannot
     // be rewritten into the join when the output column gets a compensation
@@ -372,17 +375,22 @@ fn build_join(
         }
         None => false,
     };
+    // A pulled up `HAVING` is only applied through the count bug compensation
+    // below, which skips the expressions that are NULL on empty input. Keep
+    // the subquery correlated rather than drop the `HAVING` for its output.
+    // <https://github.com/apache/datafusion/issues/26505>
+    if pull_up.pull_up_having_expr.is_some() && !output_needs_compensation {
+        return Ok(None);
+    }
     if output_needs_compensation && !pull_up.having_like_join_filters.is_empty() {
         return plan_err!(
             "Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery"
         );
     }
 
-    let join_filter_opt = build_join_filter(
-        pull_up.join_filters,
-        pull_up.correlated_subquery_cols_map.values().flatten(),
-        subquery_alias,
-    )?;
+    let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
+        .alias(subquery_alias.to_string())?
+        .build()?;
 
     // When pull-up did not extract any usable join keys (a correlated subquery
     // whose predicate references only outer columns), fall back to `ON true`:
@@ -407,11 +415,11 @@ fn build_join(
         // `CASE expr WHEN` comparison rule never applies, and the only type
         // introduced is the untyped `Null` of the HAVING arm. The expressions
         // themselves come from a plan `TypeCoercion` has already coerced.
-        let mut expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
+        let expr_rewrite = TypeCoercionRewriter::new(new_plan.schema());
         let having_arm = pull_up
             .pull_up_having_expr
             .as_ref()
-            .map(|f| (not(f.clone()), lit(ScalarValue::Null)));
+            .map(|f| (f.clone().is_not_true(), lit(ScalarValue::Null)));
         for (name, result) in expr_map {
             if evaluates_to_null(result.clone(), result.column_refs())? {
                 // Aggregates whose empty-input value is NULL (max/min/sum/…)
@@ -431,10 +439,8 @@ fn build_join(
                 builder = builder.when(when_expr.clone(), then_expr.clone());
             }
             let compensation_expr = builder.otherwise(Expr::Column(value_col.clone()))?;
-            compensation_exprs.insert(
-                value_col,
-                compensation_expr.rewrite(&mut expr_rewrite).data()?,
-            );
+            compensation_exprs
+                .insert(value_col, expr_rewrite.coerce_expr(compensation_expr)?);
         }
     }
 

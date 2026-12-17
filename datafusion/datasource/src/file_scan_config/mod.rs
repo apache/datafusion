@@ -9,8 +9,8 @@ pub(crate) mod sort_pushdown;
 
 /// Shared `FileScanConfig` <-> proto conversion, gated on the `proto` feature.
 /// Attaches inherent `try_to_proto` / `try_from_proto` /
-/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`] used by every
-/// file source's `try_to_proto` hook.
+/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`], which every
+/// file scan uses.
 #[cfg(feature = "proto")]
 mod proto;
 
@@ -26,8 +26,8 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, SplitPoint, Statistics,
-    internal_datafusion_err, internal_err,
+    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
@@ -198,15 +198,16 @@ pub struct FileScanConfig {
     /// Expression adapter used to adapt filters and projections that are pushed down into the scan
     /// from the logical schema to the physical schema of the file.
     pub expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
-    /// Statistics for the entire table (file schema + partition columns).
+    /// Statistics for the entire table (file schema + partition columns), before
+    /// projection or filtering.
     /// See [`FileScanConfigBuilder::with_statistics`] for more details.
     ///
     /// The effective statistics are computed on-demand via
     /// [`ProjectionExprs::project_statistics`].
     ///
-    /// Note that this field is pub(crate) because accessing it directly from outside
-    /// would be incorrect if there are filters being applied, thus this should be accessed
-    /// via [`FileScanConfig::statistics`].
+    /// Retained for serialization and conservative bounds used by ordering inference.
+    /// Use [`FileScanConfig::statistics`] for filter-adjusted statistics; these raw
+    /// values may no longer be exact for the scan output.
     pub(crate) statistics: Statistics,
     /// Declared physical output partitioning for this scan.
     ///
@@ -343,24 +344,6 @@ impl FileScanConfigBuilder {
     /// Return the table schema
     pub fn table_schema(&self) -> &SchemaRef {
         self.file_source.table_schema().table_schema()
-    }
-
-    /// Set the columns on which to project the data. Indexes that are higher than the
-    /// number of columns of `file_schema` refer to `table_partition_cols`.
-    ///
-    /// # Deprecated
-    /// Use [`Self::with_projection_indices`] instead. This method will be removed in a future release.
-    #[deprecated(since = "51.0.0", note = "Use with_projection_indices instead")]
-    pub fn with_projection(self, indices: Option<Vec<usize>>) -> Self {
-        match self.clone().with_projection_indices(indices) {
-            Ok(builder) => builder,
-            Err(e) => {
-                warn!(
-                    "Failed to push down projection in FileScanConfigBuilder::with_projection: {e}"
-                );
-                self
-            }
-        }
     }
 
     /// Set the columns on which to project the data using column indices.
@@ -621,7 +604,7 @@ pub fn output_partitioning_from_partition_fields(
 /// [`FileGroup::group_by_partition_values_with_split_points`], each column sorted with
 /// `SortOptions::default()` to match how the groups were cut. Returns `None` when there
 /// are no partition columns or one is missing from `schema`, and errors when
-/// `split_points` are not strictly ordered. Split point values must have the partition
+/// `split_points` decrease in that ordering. Split point values must have the partition
 /// column types in `schema`.
 pub fn output_range_partitioning_from_split_points(
     schema: &Schema,
@@ -952,6 +935,34 @@ impl DataSource for FileScanConfig {
             self.validated_output_ordering(),
         )
         .with_constraints(self.constraints.clone());
+        // Filters only remove rows. A custom adapter can change their values.
+        if self
+            .expr_adapter_factory
+            .as_ref()
+            .is_none_or(|factory| factory.is_equivalent_to_default())
+        {
+            let col_stats = &self.statistics.column_statistics;
+            let projected_stats = self
+                .file_source
+                .exact_filter()
+                .is_none()
+                .then(|| self.file_source.projection())
+                .flatten()
+                .map(|p| p.column_indices())
+                .filter(|indices| indices.len() < col_stats.len())
+                .map(|indices| {
+                    let mut stats =
+                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
+                    for idx in indices {
+                        if let Some(stat) = col_stats.get(idx) {
+                            stats[idx] = stat.clone();
+                        }
+                    }
+                    stats
+                });
+            eq_properties = eq_properties
+                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
+        }
 
         // Only a filter that the source applies exactly gives valid equivalences.
         // A filter that is used only for pruning lets non-matching rows through.
@@ -1228,16 +1239,25 @@ impl DataSource for FileScanConfig {
         Some(Arc::new(SharedWorkSource::from_config(self)) as Arc<dyn Any + Send + Sync>)
     }
 
-    /// Serialize this file scan by delegating to the concrete
-    /// [`FileSource`]'s
-    /// [`try_to_proto`](crate::file::FileSource::try_to_proto) hook, passing
-    /// `self` as the shared spine it needs to emit the base config.
+    /// Encode the shared base config alongside the concrete [`FileSource`]'s
+    /// [`FileSourceNode`](datafusion_proto_models::protobuf::FileSourceNode).
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_source(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.file_source().try_to_proto(self, ctx)
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSourceNode>> {
+        use datafusion_proto_models::protobuf;
+        let Some(source) = self.file_source().try_to_proto_file_source(ctx)? else {
+            return Ok(None);
+        };
+        Ok(Some(protobuf::DataSourceNode {
+            source_type: Some(protobuf::data_source_node::SourceType::File(
+                protobuf::FileScanNode {
+                    base: Some(FileScanConfig::try_to_proto(self, ctx)?),
+                    source: Some(source),
+                },
+            )),
+        }))
     }
 }
 
@@ -1697,7 +1717,9 @@ mod tests {
     #[cfg(feature = "proto")]
     use datafusion_physical_plan::proto::{ExecutionPlanEncode, ExecutionPlanEncodeCtx};
     #[cfg(feature = "proto")]
-    use datafusion_proto_models::protobuf::{PhysicalExprNode, PhysicalPlanNode};
+    use datafusion_proto_models::protobuf::{
+        FileSourceNode, PhysicalExprNode, PhysicalPlanNode,
+    };
     use futures::FutureExt as _;
     use futures::StreamExt as _;
     use futures::stream;
@@ -1814,12 +1836,26 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         }
 
-        fn try_to_proto(
+        fn try_to_proto_file_source(
             &self,
-            _base: &FileScanConfig,
             _ctx: &ExecutionPlanEncodeCtx<'_>,
-        ) -> Result<Option<PhysicalPlanNode>> {
-            Ok(Some(PhysicalPlanNode::default()))
+        ) -> Result<Option<FileSourceNode>> {
+            Ok(Some(proto_hook_source_node()))
+        }
+    }
+
+    #[cfg(feature = "proto")]
+    fn proto_hook_source_node() -> FileSourceNode {
+        use datafusion_proto_models::protobuf;
+        FileSourceNode {
+            file_source_type: Some(
+                protobuf::file_source_node::FileSourceType::Extension(
+                    protobuf::ExtensionFileSourceNode {
+                        name: "proto_hook_source".to_string(),
+                        payload: vec![7],
+                    },
+                ),
+            ),
         }
     }
 
@@ -1868,7 +1904,19 @@ mod tests {
         let encoder = UnusedPlanEncoder;
         let ctx = ExecutionPlanEncodeCtx::new(&encoder);
 
-        assert_eq!(exec.try_to_proto(&ctx)?, Some(PhysicalPlanNode::default()));
+        use datafusion_proto_models::protobuf;
+        let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(node)) =
+            exec.try_to_proto(&ctx)?.unwrap().physical_plan_type
+        else {
+            panic!("expected a DataSource node");
+        };
+        let Some(protobuf::data_source_node::SourceType::File(scan)) =
+            node.source.unwrap().source_type
+        else {
+            panic!("expected a file scan");
+        };
+        assert_eq!(scan.source, Some(proto_hook_source_node()));
+        assert_eq!(scan.base.unwrap().schema, Some(schema.as_ref().try_into()?));
         Ok(())
     }
 
@@ -2420,6 +2468,74 @@ mod tests {
             FileCompressionType::UNCOMPRESSED
         );
         assert_eq!(config.output_ordering.len(), 1);
+    }
+
+    #[test]
+    fn ordering_inference_respects_expression_adapters() -> Result<()> {
+        use datafusion_physical_expr::expressions::lit;
+        use datafusion_physical_expr_adapter::{
+            DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        };
+
+        #[derive(Debug)]
+        struct CustomAdapterFactory;
+
+        impl PhysicalExprAdapterFactory for CustomAdapterFactory {
+            fn create(
+                &self,
+                logical_file_schema: SchemaRef,
+                physical_file_schema: SchemaRef,
+            ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+                DefaultPhysicalExprAdapterFactory
+                    .create(logical_file_schema, physical_file_schema)
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let a = col("a", &schema)?;
+        let ordering = [PhysicalSortExpr::new_default(Arc::clone(&a))];
+        let required = [PhysicalSortExpr::new_default(Arc::new(BinaryExpr::new(
+            a,
+            Operator::Plus,
+            lit(1_i64),
+        )))];
+        let statistics = Statistics {
+            column_statistics: vec![
+                ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
+                    .with_max_value(Precision::Exact(ScalarValue::from(3_i64))),
+            ],
+            ..Statistics::new_unknown(&schema)
+        };
+        let default_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(DefaultPhysicalExprAdapterFactory);
+        let custom_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(CustomAdapterFactory);
+        for (factory, expected) in [
+            (None, true),
+            (Some(default_factory), true),
+            (Some(custom_factory), false),
+        ] {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(MockSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "test.parquet".to_owned(),
+                1024,
+            )])])
+            .with_output_ordering(vec![ordering.clone().into()])
+            .with_statistics(statistics.clone())
+            .with_expr_adapter(factory)
+            .build();
+            assert_eq!(
+                config.eq_properties().ordering_satisfy(required.clone())?,
+                expected,
+                "adapter: {:?}",
+                config.expr_adapter_factory,
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -3230,7 +3346,10 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("strictly ordered"), "{err}");
+        assert!(
+            err.to_string().contains("split points must be ordered"),
+            "{err}"
+        );
 
         // Test multiple partition columns
         let multiple_partition_cols = vec![
