@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::json::writer::{EncoderOptions, make_encoder};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility,
 };
 use datafusion_macros::user_doc;
 use strum::VariantNames;
@@ -54,7 +54,10 @@ impl Default for ToJsonFunc {
 impl ToJsonFunc {
     pub fn new() -> Self {
         Self {
-            signature: Signature::any(1, Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -69,11 +72,39 @@ impl ScalarUDFImpl for ToJsonFunc {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [arg_type] = take_function_args(self.name(), arg_types)?;
-        if !is_json_encodable(arg_type) {
-            return plan_err!("to_json does not support {arg_type}");
+        let (value, options) = match arg_types {
+            [value] => (value, None),
+            [value, options] => (value, Some(options)),
+            _ => {
+                return plan_err!(
+                    "to_json expects one or two arguments, got {}",
+                    arg_types.len()
+                );
+            }
+        };
+        if !is_json_encodable(value) {
+            return plan_err!("to_json does not support {value}");
+        }
+        if let Some(options) = options {
+            check_options_type(options)?;
         }
         Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let arg_types: Vec<DataType> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let return_type = self.return_type(&arg_types)?;
+
+        // constant options are checked when the query is planned
+        if let Some(Some(options)) = args.scalar_arguments.get(1) {
+            ToJsonOptions::try_from_scalar(options)?;
+        }
+
+        Ok(Arc::new(Field::new(self.name(), return_type, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
