@@ -69,6 +69,23 @@ ORDER BY g;
 3 NULL 0
 4 NULL 0
 
+# Interleave two filters. Results must stay in SELECT order.
+query IIIIII
+SELECT g,
+       SUM(10 / v) FILTER (WHERE keep),
+       COUNT(*) FILTER (WHERE NOT keep),
+       COUNT(*) FILTER (WHERE keep),
+       MAX(v) FILTER (WHERE NOT keep),
+       MAX(v) FILTER (WHERE keep)
+FROM aggregate_filter_selection_nullable
+GROUP BY g
+ORDER BY g;
+----
+1 2 0 1 NULL 5
+2 5 1 1 0 2
+3 NULL 0 0 NULL NULL
+4 NULL 1 0 0 NULL
+
 statement ok
 DROP TABLE aggregate_filter_selection_nullable;
 

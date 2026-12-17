@@ -5,6 +5,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::aggregates::aggregate_argument::{AggregateFilter, AggregateSelection};
 use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
@@ -37,7 +38,7 @@ impl AggregateHashTable<PartialMarker> {
             Arc::clone(&output_schema),
             output_schema,
             batch_size,
-            agg.filter_expr().to_vec(),
+            agg.aggregate_filters(),
         )
     }
 
@@ -87,6 +88,7 @@ impl AggregateHashTable<PartialMarker> {
                 group_values,
                 batch_group_indices: Default::default(),
                 accumulators,
+                filters: state.filters.clone(),
             }),
             _mode: PhantomData,
         })
@@ -130,17 +132,40 @@ impl AggregateHashTable<PartialSkipMarker> {
         let mut output = grouping_set_args.into_iter().next().unwrap_or_default();
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
-        for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-            let values = self.group_by_metrics.time_aggregate_arguments(|| {
-                self.aggregate_argument_metrics
-                    .time(idx, || acc.evaluate_row_aligned_args(batch))
-            })?;
 
-            output.extend(accumulator_metrics.time(
-                idx,
-                AccumulatorPhase::ConvertToState,
-                || acc.convert_to_state(&values),
-            )?);
+        let convert = |idx: usize,
+                       acc: &mut HashAggregateAccumulator,
+                       selection: &AggregateSelection,
+                       selected: Option<&RecordBatch>| {
+            let values = self.group_by_metrics.time_aggregate_arguments(|| {
+                self.aggregate_argument_metrics.time(idx, || {
+                    acc.evaluate_row_aligned_args(batch, selection, selected)
+                })
+            })?;
+            accumulator_metrics.time(idx, AccumulatorPhase::ConvertToState, || {
+                acc.convert_to_state(&values)
+            })
+        };
+
+        if state.filters.is_empty() {
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                output.extend(convert(idx, acc, &AggregateSelection::All, Some(batch))?);
+            }
+        } else {
+            // One aggregate may produce several state columns. Append them in
+            // output order after visiting aggregates in filter order.
+            let mut states = vec![Vec::new(); state.accumulators.len()];
+            AggregateFilter::for_each(
+                &mut state.filters,
+                batch,
+                &self.aggregate_argument_metrics,
+                |idx, selection, selected| {
+                    states[idx] =
+                        convert(idx, &mut state.accumulators[idx], selection, selected)?;
+                    Ok(())
+                },
+            )?;
+            output.extend(states.into_iter().flatten());
         }
 
         Ok(RecordBatch::try_new(

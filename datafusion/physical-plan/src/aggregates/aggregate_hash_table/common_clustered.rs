@@ -13,8 +13,7 @@ use datafusion_common::Result;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
-use crate::PhysicalExpr;
-use crate::aggregates::aggregate_argument::AggregateArgument;
+use crate::aggregates::aggregate_argument::{AggregateArgument, AggregateFilter};
 use crate::aggregates::group_values::{
     AccumulatorPhase, AggregateAccumulatorMetrics, AggregateArgumentMetrics,
     GroupByMetrics, GroupValues, new_group_values,
@@ -28,7 +27,7 @@ use crate::aggregates::{
 use super::AggregateTableMetrics;
 use super::common::{
     AggregateAccumulator, AggregateBatchFn, AggregateHashTable, EvaluatedAggregateBatch,
-    MaterializeAccumulatorFn, create_group_accumulator,
+    MaterializeAccumulatorFn, create_group_accumulator, evaluate_accumulator_args,
 };
 
 #[derive(Clone)]
@@ -152,10 +151,12 @@ pub(super) struct ClusteredAggregateTableBuffer {
     /// Scratch group id vector for the current input batch.
     pub(super) group_indices: Vec<usize>,
 
+    pub(super) filters: Vec<AggregateFilter>,
+
     /// One item per aggregate expression.
     ///
     /// Example: `COUNT(x), SUM(y)` creates two items. Each item owns the input
-    /// expressions, optional filter, and accumulator state for all groups.
+    /// expressions and accumulator state for all groups.
     pub(super) accumulators: Vec<AggregateAccumulator>,
 }
 
@@ -172,7 +173,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         state_schema: SchemaRef,
         group_clustering_mode: &GroupClusteringMode,
         aggregate_mode: &AggregateMode,
-        filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+        filters: Vec<AggregateFilter>,
         metrics: ClusteredAggregateTableMetrics,
     ) -> Result<Self> {
         let group_clustering = GroupClustering::try_new(group_clustering_mode)?;
@@ -187,9 +188,8 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             .aggr_expr()
             .iter()
             .zip(aggregate_arguments)
-            .zip(filters)
             .zip(metrics.submetrics.iter())
-            .map(|(((agg_expr, arguments), filter), submetrics)| {
+            .map(|((agg_expr, arguments), submetrics)| {
                 let accumulator =
                     create_group_accumulator(agg_expr, Arc::clone(submetrics))?;
                 let arguments = arguments
@@ -199,7 +199,6 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                 Ok(AggregateAccumulator::new(
                     Arc::clone(agg_expr),
                     arguments,
-                    filter,
                     accumulator,
                     Arc::clone(submetrics),
                 ))
@@ -219,6 +218,7 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
                 group_values,
                 group_indices: vec![],
                 accumulators,
+                filters,
             },
             _mode: PhantomData,
         })
@@ -238,15 +238,12 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             })?;
 
         let accumulator_args = self.group_by_metrics.time_aggregate_arguments(|| {
-            self.buffer
-                .accumulators
-                .iter_mut()
-                .enumerate()
-                .map(|(idx, acc)| {
-                    self.aggregate_argument_metrics
-                        .time(idx, || acc.evaluate_compacted_args(batch))
-                })
-                .collect::<Result<Vec<_>>>()
+            evaluate_accumulator_args(
+                &mut self.buffer.accumulators,
+                &mut self.buffer.filters,
+                batch,
+                &self.aggregate_argument_metrics,
+            )
         })?;
 
         Ok(EvaluatedAggregateBatch {

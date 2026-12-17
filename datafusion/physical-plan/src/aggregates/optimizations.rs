@@ -346,7 +346,16 @@ impl AggregateExec {
         let aggr_expr = aggr_expr.into();
         let mut new = self.clone();
         match &mut new.kind {
-            AggregateKind::General { aggr_expr: old, .. } => *old = aggr_expr,
+            AggregateKind::General {
+                aggr_expr: old,
+                filter_expr,
+                planned_filters,
+                ..
+            } => {
+                *planned_filters =
+                    super::AggregateFilter::plan(self.mode, &aggr_expr, filter_expr);
+                *old = aggr_expr;
+            }
             AggregateKind::DistinctLimit { .. } | AggregateKind::TopKDistinct { .. }
                 if aggr_expr.is_empty() => {}
             // Ordering optimization can revisit an existing TopK with the
@@ -363,6 +372,7 @@ impl AggregateExec {
                 new.kind = AggregateKind::General {
                     group_by: Arc::clone(group_by),
                     filter_expr: vec![None; aggr_expr.len()].into(),
+                    planned_filters: Arc::default(),
                     aggr_expr,
                 };
             }
