@@ -11,12 +11,10 @@
 //! Unique builds reuse the candidate row buffers directly; groups expand later.
 
 use std::mem::size_of;
-use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::buffer::NullBuffer;
 use arrow::compute::SortOptions;
-use datafusion_common::float_semantics::normalize;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{NullEquality, Result, exec_datafusion_err};
@@ -265,9 +263,7 @@ fn prepare_probe_scratch(probe: &Probe<'_>, scratch: &mut LookupScratch) -> Resu
         .column_comparators
         .try_reserve(probe.build_keys.len())
         .map_err(|e| exec_datafusion_err!("Failed to reserve join comparators: {e}"))?;
-    for key in probe.probe_keys {
-        scratch.probe_keys.push(normalize(Arc::clone(key)));
-    }
+    scratch.probe_keys.extend_from_slice(probe.probe_keys);
     scratch.build_keys.extend_from_slice(probe.build_keys);
     scratch
         .column_comparators
