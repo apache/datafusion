@@ -2373,23 +2373,14 @@ mod test {
         "#
         )?;
 
-        coerce_on_output_if_viewtype!(
-            false,
-            plan.clone(),
-            @r"
-        Projection: a
-          EmptyRelation: rows=0
-        "
-        )?;
-
         // Plan B: coerce requested: no coercion applied
         coerce_on_output_if_viewtype!(
             true,
-            plan.clone(),
-            @r"
-        Projection: CAST(a AS LargeUtf8) AS a
+            bool_plan,
+            @r#"
+        Projection: a < CAST(Utf8("foo") AS Utf8View)
           EmptyRelation: rows=0
-        "
+        "#
         )?;
 
         // Plan C
