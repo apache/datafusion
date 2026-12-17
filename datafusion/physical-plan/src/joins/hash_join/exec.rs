@@ -64,7 +64,9 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
-use arrow::array::{Array, ArrayData, ArrayRef, BooleanBufferBuilder};
+use arrow::array::{
+    Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, OffsetSizeTrait,
+};
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -3126,17 +3128,69 @@ pub(super) fn new_join_hashmap(
 ///
 /// Concatenating view arrays copies only the views and keeps sharing the data
 /// buffers of the inputs, which are already accounted for.
+///
+/// A sliced list or map keeps its whole values array, but concatenating it
+/// copies only the values its offsets reference, so nested types are estimated
+/// recursively rather than with [`ArrayData::get_slice_memory_size`], which
+/// counts every child in full and would charge a build side made of many
+/// slices of one large list array for that array once per slice.
 fn estimate_concat_allocation(array: &dyn Array) -> Result<usize> {
+    let nulls = array
+        .nulls()
+        .map(|_| bit_util::ceil(array.len(), 8))
+        .unwrap_or_default();
     match array.data_type() {
         DataType::Utf8View | DataType::BinaryView => {
-            let nulls = array
-                .nulls()
-                .map(|_| bit_util::ceil(array.len(), 8))
-                .unwrap_or_default();
             Ok(array.len() * size_of::<u128>() + nulls)
         }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            estimate_offsets_concat_allocation(
+                list.value_offsets(),
+                list.values().as_ref(),
+                nulls,
+            )
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            estimate_offsets_concat_allocation(map.value_offsets(), map.entries(), nulls)
+        }
+        // Slicing these slices their children as well
+        DataType::FixedSizeList(_, _) => {
+            Ok(nulls + estimate_concat_allocation(array.as_fixed_size_list().values())?)
+        }
+        DataType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .try_fold(nulls, |size, column| {
+                Ok(size + estimate_concat_allocation(column.as_ref())?)
+            }),
         _ => Ok(array.to_data().get_slice_memory_size()?),
     }
+}
+
+/// Estimates the copy of an offsets-based nested array: its offsets, its
+/// nulls, and the range of `values` that `offsets` reference.
+fn estimate_offsets_concat_allocation<O: OffsetSizeTrait>(
+    offsets: &[O],
+    values: &dyn Array,
+    nulls: usize,
+) -> Result<usize> {
+    let (Some(first), Some(last)) = (offsets.first(), offsets.last()) else {
+        return Ok(nulls);
+    };
+    let start = first.as_usize();
+    let referenced = values.slice(start, last.as_usize() - start);
+    Ok(size_of_val(offsets) + nulls + estimate_concat_allocation(referenced.as_ref())?)
 }
 
 /// Concatenates the build side `batches` into a single batch, keeping
@@ -3379,6 +3433,17 @@ fn build_in_memory(
     };
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
+    // Join keys that are plain columns share the buffers of `batch`, any other
+    // expression evaluates to new arrays that are kept for the whole join.
+    let mut key_counter = RecordBatchMemoryCounter::new();
+    key_counter.count_batch(&batch);
+    let left_keys_size = left_values
+        .iter()
+        .map(|values| key_counter.count_array(values.as_ref()))
+        .sum::<usize>();
+    reservation.try_grow(left_keys_size)?;
+    metrics.build_mem_used.add(left_keys_size);
+
     let join_hash_map = if let Some((min_val, max_val)) = array_map_key_range(
         bounds.as_ref(),
         &left_values,
@@ -3458,18 +3523,13 @@ fn build_in_memory(
         .map(|values| float_semantics::normalize(Arc::clone(values)))
         .collect();
 
-    // Join keys that are plain columns share the buffers of `batch`, any other
-    // expression evaluates to new arrays that are kept for the whole join.
-    // The same goes for normalized keys: only a rewritten copy adds memory.
-    let mut key_counter = RecordBatchMemoryCounter::new();
-    key_counter.count_batch(&batch);
-    let keys_size = left_values
+    // Only a rewritten copy adds memory.
+    let normalized_keys_size = normalized_values
         .iter()
-        .chain(&normalized_values)
         .map(|values| key_counter.count_array(values.as_ref()))
         .sum::<usize>();
-    reservation.try_grow(keys_size)?;
-    metrics.build_mem_used.add(keys_size);
+    reservation.try_grow(normalized_keys_size)?;
+    metrics.build_mem_used.add(normalized_keys_size);
 
     let allocate_bitmap = || -> Result<BooleanBufferBuilder> {
         let bitmap_size = bit_util::ceil(batch.num_rows(), 8);
@@ -3665,8 +3725,8 @@ mod tests {
     use arrow::array::{
         Array, ArrayRef, AsArray, BinaryViewArray, Date32Array, DictionaryArray,
         FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
-        ListArray, ListViewArray, StringArray, StringViewArray, StructArray, UInt32Array,
-        UInt64Array,
+        LargeListArray, ListArray, ListViewArray, MapArray, StringArray, StringViewArray,
+        StructArray, UInt32Array, UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Int32Type};
@@ -6108,6 +6168,59 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn last_probe_partition_takes_the_visited_bitmap() -> Result<()> {
+        let ctx = prepare_task_ctx(2, false);
+        let (left, first, on) = final_build_rows_inputs(8, &[2]);
+        let (_, second, _) = final_build_rows_inputs(8, &[5]);
+        let right = crate::union::UnionExec::try_new(vec![first, second])?;
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::LeftAnti)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build()?;
+
+        let first = common::collect(join.execute(0, Arc::clone(&ctx))?).await?;
+        assert!(first.iter().all(|batch| batch.num_rows() == 0));
+        let mut shared = join
+            .left_fut
+            .try_once(|| Ok(async { internal_err!("expected the shared build") }))?;
+        let build = futures::future::poll_fn(|cx| shared.get_shared(cx)).await?;
+        assert_eq!(build.visited_indices_bitmap().lock().len(), 8);
+
+        let batches = common::collect(join.execute(1, ctx)?).await?;
+        assert_eq!(build.visited_indices_bitmap().lock().capacity(), 0);
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(JoinType::LeftAnti, 8, &[2, 5])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn last_regular_probe_partition_takes_the_visited_bitmap() -> Result<()> {
+        let ctx = prepare_task_ctx(2, false);
+        let (left, first, on) = final_build_rows_inputs(8, &[2]);
+        let (_, second, _) = final_build_rows_inputs(8, &[5]);
+        let right = crate::union::UnionExec::try_new(vec![first, second])?;
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::Left)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build()?;
+
+        let mut batches = common::collect(join.execute(0, Arc::clone(&ctx))?).await?;
+        let mut shared = join
+            .regular_left_fut
+            .try_once(|| Ok(async { internal_err!("expected the shared build") }))?;
+        let build = futures::future::poll_fn(|cx| shared.get_shared(cx)).await?;
+        assert_ne!(build.visited_capacity(), Some(0));
+
+        batches.extend(common::collect(join.execute(1, ctx)?).await?);
+        assert_eq!(build.visited_capacity(), Some(0));
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(JoinType::Left, 8, &[2, 5])
+        );
+        Ok(())
+    }
+
     /// `fetch` stops each output partition separately, so the overall
     /// statistics must allow for the rows of every partition.
     #[tokio::test]
@@ -8444,6 +8557,52 @@ mod tests {
         .await;
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn join_stops_consuming_probe_at_fetch_with_empty_build_map(
+        #[values(JoinType::RightAnti, JoinType::RightMark)] join_type: JoinType,
+        #[values(vec![], vec![None])] build_keys: Vec<Option<i32>>,
+    ) -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, true)]));
+        let probe_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )?;
+        let key = Arc::new(Column::new_with_schema("key", &schema)?);
+        let on: JoinOn = vec![(Arc::clone(&key) as _, key)];
+        let fetch = 2;
+
+        let build_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(build_keys))],
+        )?;
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![build_batch]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let right = Arc::new(
+            MockExec::new(
+                vec![Ok(probe_batch.clone()), exec_err!("unexpected probe poll")],
+                Arc::clone(&schema),
+            )
+            .with_use_task(false)
+            .with_unknown_statistics(),
+        );
+        let join = join(left, right, on, &join_type, NullEquality::NullEqualsNothing)?
+            .builder()
+            .with_fetch(Some(fetch))
+            .build()?;
+
+        let stream = join.execute(0, Arc::new(TaskContext::default()))?;
+        let batches = common::collect(stream).await?;
+        let batch = concat_batches(&join.schema(), &batches)?;
+        assert_eq!(batch.column(0), probe_batch.slice(0, fetch).column(0));
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn join_split_batch() {
         let left = build_table(
@@ -8905,6 +9064,95 @@ mod tests {
         Ok(())
     }
 
+    /// Slices of one list array share its whole values array, but each copies
+    /// only the values its offsets reference.
+    #[test]
+    fn concat_build_batches_sliced_list_reserves_copied_values() -> Result<()> {
+        let num_batches = 64;
+        let batch_rows = 128;
+        let rows = num_batches * batch_rows;
+        let item = Arc::new(Field::new_list_field(DataType::Int64, false));
+        let values = |len: usize| Arc::new(Int64Array::from_iter_values(0..len as i64));
+        let list_of = |len: usize| {
+            ListArray::new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(8, len)),
+                values(len * 8),
+                None,
+            )
+        };
+        let list = list_of(rows);
+        let large_list = LargeListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
+            values(rows * 8),
+            None,
+        );
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Int64, false)),
+                values(rows * 8) as ArrayRef,
+            ),
+        ]);
+        let map = MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(8, rows)),
+            entries,
+            None,
+            false,
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new_list_field(list.data_type().clone(), false)),
+            2,
+            Arc::new(list_of(rows * 2)),
+            None,
+        );
+        let structs = StructArray::from(vec![(
+            Arc::new(Field::new("l", list.data_type().clone(), false)),
+            Arc::new(list.clone()) as ArrayRef,
+        )]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(list),
+            Arc::new(large_list),
+            Arc::new(map),
+            Arc::new(fixed_size_list),
+            Arc::new(structs),
+        ];
+        let schema = Arc::new(Schema::new(
+            ["l", "ll", "m", "fl", "s"]
+                .into_iter()
+                .zip(&columns)
+                .map(|(name, column)| Field::new(name, column.data_type().clone(), false))
+                .collect::<Vec<_>>(),
+        ));
+        let whole = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let mut batches: Vec<_> = (0..num_batches)
+            .map(|i| whole.slice(i * batch_rows, batch_rows))
+            .collect();
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let inputs = get_record_batch_memory_size(&whole);
+
+        // Room for the inputs and a copy of each column, not for the whole
+        // values array once per slice
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(inputs * 4));
+        let (mut reservation, inputs_reserved) = reserve_inputs(&batches, &pool)?;
+        let expected = concat_batches(&schema, batches.iter())?;
+        let batch = concat_build_batches(
+            &schema,
+            &mut batches,
+            inputs_reserved,
+            &mut reservation,
+            &metrics,
+        )?;
+        assert_eq!(batch, expected);
+        assert_eq!(reservation.size(), get_record_batch_memory_size(&batch));
+        Ok(())
+    }
+
     /// Concatenating a single batch is zero-copy, so nothing more is reserved.
     #[test]
     fn concat_build_batches_single_batch_not_reserved_twice() -> Result<()> {
@@ -9137,6 +9385,74 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The evaluated key arrays are reserved before the map is allocated: with
+    /// room for the inputs only, the first failing request is the keys.
+    #[rstest]
+    #[tokio::test]
+    async fn join_build_key_arrays_are_reserved_before_map(
+        #[values(false, true)] use_perfect_hash_join_as_possible: bool,
+    ) -> Result<()> {
+        let values = (0..16000).collect::<Vec<i32>>();
+        let batch = build_table_i32(("a1", &values), ("b1", &values), ("c1", &values));
+        let left_schema = batch.schema();
+        let left_key: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new_with_schema("a1", &left_schema)?),
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let key_array = left_key.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let mut counter = RecordBatchMemoryCounter::new();
+        let inputs = counter.count_batch(&batch);
+        let key_bytes = counter.count_array(key_array.as_ref());
+        assert!(key_bytes > 0);
+
+        let right = build_table(
+            ("a2", &vec![10, 11]),
+            ("b2", &vec![12, 13]),
+            ("c2", &vec![14, 15]),
+        );
+        let on = vec![(
+            left_key,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+        let left =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&left_schema), None)?;
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(inputs + key_bytes - 1, 1.0)
+            .build_arc()?;
+        let task_ctx = prepare_task_ctx(8192, use_perfect_hash_join_as_possible);
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(task_ctx.session_config().clone())
+                .with_runtime(runtime),
+        );
+
+        let err = common::collect(join.execute(0, task_ctx)?)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_contains!(
+            err,
+            format!(
+                "Failed to allocate additional {} for HashJoinInput",
+                datafusion_common::human_readable_size(key_bytes)
+            )
+        );
         Ok(())
     }
 
