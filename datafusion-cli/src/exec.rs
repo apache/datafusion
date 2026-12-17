@@ -125,11 +125,11 @@ pub async fn exec_from_repl(
     rl.load_history(".history").ok();
 
     loop {
-        // Parser options can change through any input, including `\i` files,
-        // so sync the validator before every read.
+        // Parser options and the default schema can change through any input,
+        // including `\i` files.
         rl.helper_mut()
             .unwrap()
-            .set_parser_options(&ctx.task_ctx().session_config().options().sql_parser);
+            .set_session_state(ctx.session_state());
 
         match rl.readline("> ") {
             Ok(line) if line.starts_with('\\') => {
