@@ -27,8 +27,8 @@ use arrow::array::{
     },
 };
 use arrow::datatypes::{
-    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
-    FieldRef,
+    DECIMAL128_MAX_PRECISION, DataType, Decimal32Type, Decimal64Type, Decimal128Type,
+    Decimal256Type, DecimalType, Field, FieldRef, IntervalUnit, TimeUnit,
 };
 use arrow::util::display::array_value_to_string;
 use datafusion_common::{
@@ -286,23 +286,33 @@ impl Unparser<'_> {
                     end_token: AttachedToken::empty(),
                 })
             }
-            Expr::Cast(Cast { expr, field }) => Ok(self.cast_to_sql(expr, field)?),
-            // In a plan a folded list must still supply the element type
-            // of a later UNNEST, even when the list is empty or NULL.
-            Expr::Literal(value, _)
-                if self.names.is_some()
-                    && value.data_type().is_list()
-                    && !matches!(
-                        self.dialect.array_type_style(),
-                        ArrayTypeStyle::Unsupported
-                    ) =>
-            {
-                self.typed_literal_to_sql(
-                    value,
-                    &value.data_type().into_nullable_field_ref(),
-                )
+            Expr::Cast(Cast { expr, field }) => {
+                self.cast_to_sql(expr, field, ast::CastKind::Cast)
             }
-            Expr::Literal(value, _) => Ok(self.scalar_to_sql(value)?),
+            Expr::TryCast(TryCast { expr, field }) => {
+                self.cast_to_sql(expr, field, ast::CastKind::TryCast)
+            }
+            Expr::Literal(value, _) => {
+                // A bare NULL loses the field type after constant folding.
+                // A folded list must also supply the element type for UNNEST.
+                if self.names.is_some() && !matches!(value, ScalarValue::Null) {
+                    let ty = value.data_type();
+                    if value.is_null()
+                        || ty.is_list()
+                            && !matches!(
+                                self.dialect.array_type_style(),
+                                ArrayTypeStyle::Unsupported
+                            )
+                    {
+                        return self.typed_literal_to_sql(
+                            value,
+                            &ty.into_nullable_field_ref(),
+                            ast::CastKind::Cast,
+                        );
+                    }
+                }
+                self.scalar_to_sql(value)
+            }
             Expr::Alias(Alias { expr, .. }) => self.expr_to_sql_inner(expr),
             Expr::WindowFunction(window_fun) => {
                 let WindowFunction {
@@ -626,15 +636,6 @@ impl Unparser<'_> {
                             .map(|i| self.new_ident_without_quote_style(i.to_string()))
                             .collect(),
                     )
-                })
-            }
-            Expr::TryCast(TryCast { expr, field }) => {
-                let inner_expr = self.expr_to_sql_inner(expr)?;
-                Ok(ast::Expr::Cast {
-                    kind: ast::CastKind::TryCast,
-                    expr: Box::new(inner_expr),
-                    data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                    format: None,
                 })
             }
             Expr::GroupingSet(grouping_set) => match grouping_set {
@@ -1371,29 +1372,78 @@ impl Unparser<'_> {
         } else {
             ScalarValue::new_default(field.data_type())?
         };
-        self.typed_literal_to_sql(&value, field)
+        self.typed_literal_to_sql(&value, field, ast::CastKind::Cast)
     }
 
     fn typed_literal_to_sql(
         &self,
         value: &ScalarValue,
         field: &FieldRef,
+        kind: ast::CastKind,
     ) -> Result<ast::Expr> {
         let ty = field.data_type();
-        if ty == &DataType::Null || matches!(value, ScalarValue::Struct(_)) {
+        if ty == &DataType::Null {
             return self.scalar_to_sql(value);
         }
-        // A numeric token can round to Float64 before the decimal cast.
-        let literal = if ty.is_decimal() && !value.is_null() {
-            ast::Expr::value(SingleQuotedString(value.to_string()))
-        } else {
-            self.scalar_to_sql(value)?
+        let literal = match value {
+            // A NULL child can still carry a union tag, even inside an encoding.
+            ScalarValue::Union(..)
+            | ScalarValue::Dictionary(..)
+            | ScalarValue::RunEndEncoded(..) => self.scalar_to_sql(value)?,
+            _ if value.is_null() => ast::Expr::value(ast::Value::Null),
+            ScalarValue::Struct(_) => return self.scalar_to_sql(value),
+            // A numeric token can round to Float64 before the decimal cast.
+            _ if ty.is_decimal() => {
+                ast::Expr::value(SingleQuotedString(value.to_string()))
+            }
+            _ => self.scalar_to_sql(value)?,
         };
-        // SQL type names can erase timestamp units, view types and the
-        // nullability of nested fields. Keep those in the Arrow type.
-        if self.dialect.supports_datafusion_literals()
-            && !ty.is_integer()
-            && !matches!(
+        if let Some(data_type) = self.literal_sql_type(value, field)? {
+            return Ok(ast::Expr::Cast {
+                kind,
+                expr: Box::new(literal),
+                data_type,
+                format: None,
+            });
+        }
+        // Arrow can print nested field metadata that arrow_cast cannot read.
+        let type_name = ty.to_string();
+        if value.is_null() && type_name.parse::<DataType>().ok().as_ref() != Some(ty) {
+            return not_impl_err!("Cannot represent a NULL of type {ty} in SQL");
+        }
+        Ok(Self::arrow_cast_to_sql(literal, type_name, &kind))
+    }
+
+    fn arrow_cast_to_sql(
+        expr: ast::Expr,
+        type_name: String,
+        kind: &ast::CastKind,
+    ) -> ast::Expr {
+        let args = [expr, ast::Expr::value(SingleQuotedString(type_name))];
+        Self::function_call(
+            if matches!(kind, ast::CastKind::TryCast) {
+                "arrow_try_cast"
+            } else {
+                "arrow_cast"
+            },
+            args.into_iter()
+                .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
+                .collect(),
+        )
+    }
+
+    // In a correlated VALUES input, a function call can prevent decorrelation
+    // before constant folding. None requests the Arrow cast for a type that
+    // a SQL cast would lose.
+    fn literal_sql_type(
+        &self,
+        value: &ScalarValue,
+        field: &FieldRef,
+    ) -> Result<Option<ast::DataType>> {
+        let ty = field.data_type();
+        if !self.dialect.supports_datafusion_literals()
+            || ty.is_integer()
+            || matches!(
                 ty,
                 DataType::Boolean
                     | DataType::Float64
@@ -1401,57 +1451,142 @@ impl Unparser<'_> {
                     | DataType::Decimal128(_, 0..)
             )
         {
-            let args = [
-                literal,
-                ast::Expr::value(SingleQuotedString(ty.to_string())),
-            ];
-            return Ok(Self::function_call(
-                "arrow_cast",
-                args.into_iter()
-                    .map(|arg| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)))
-                    .collect(),
-            ));
+            return self.arrow_dtype_to_ast_dtype(field).map(Some);
+        }
+        if !value.is_null() {
+            return Ok(None);
+        }
+        let sql_type = match ty {
+            DataType::Float32 | DataType::Interval(IntervalUnit::MonthDayNano) => {
+                self.arrow_dtype_to_ast_dtype(field)?
+            }
+            DataType::Decimal256(precision, 0..)
+                if *precision > DECIMAL128_MAX_PRECISION =>
+            {
+                self.arrow_dtype_to_ast_dtype(field)?
+            }
+            // VARCHAR follows the parser setting. Preserve an explicit cast
+            // of NULL, but keep the exact Arrow type of a folded string.
+            DataType::Utf8 | DataType::Utf8View if matches!(value, ScalarValue::Null) => {
+                self.arrow_dtype_to_ast_dtype(field)?
+            }
+            DataType::Binary => ast::DataType::Bytea,
+            DataType::Timestamp(unit, None)
+            | DataType::Time32(unit)
+            | DataType::Time64(unit) => {
+                let precision = match unit {
+                    TimeUnit::Second => Some(0),
+                    TimeUnit::Millisecond => Some(3),
+                    TimeUnit::Microsecond => Some(6),
+                    TimeUnit::Nanosecond => None,
+                };
+                if matches!(ty, DataType::Timestamp(..)) {
+                    ast::DataType::Timestamp(precision, TimezoneInfo::None)
+                } else {
+                    ast::DataType::Time(precision, TimezoneInfo::None)
+                }
+            }
+            DataType::List(item) | DataType::FixedSizeList(item, _)
+                if item.is_nullable()
+                    && item.name() == Field::LIST_FIELD_DEFAULT_NAME
+                    && item.metadata().is_empty() =>
+            {
+                let Some(element) = self.literal_sql_type(value, item)? else {
+                    return Ok(None);
+                };
+                self.array_to_ast_dtype(ty, element)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(sql_type))
+    }
+
+    // VALUES can widen a whole string expression to LargeUtf8. SQL TEXT
+    // would turn it back into Utf8 or Utf8View.
+    fn large_utf8_needs_arrow_cast(&self, ty: &DataType) -> bool {
+        matches!(ty, DataType::LargeUtf8)
+            && self.names.is_some()
+            && self.dialect.supports_datafusion_literals()
+    }
+
+    pub(super) fn needs_cast_alias(&self, expr: &Expr) -> Result<bool> {
+        match expr {
+            Expr::Literal(value, _) => {
+                Ok(value.is_null() && !matches!(value, ScalarValue::Null))
+            }
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                if matches!(expr.as_literal(), Some(ScalarValue::Null)) {
+                    return Ok(self
+                        .literal_sql_type(&ScalarValue::Null, field)?
+                        .is_none());
+                }
+                Ok(self.large_utf8_needs_arrow_cast(field.data_type()))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) fn values_expr_to_sql(
+        &self,
+        expr: &Expr,
+        field: &FieldRef,
+        infer_string: bool,
+    ) -> Result<ast::Expr> {
+        let Expr::Literal(value, _) = expr else {
+            return self.expr_to_sql(expr);
+        };
+        let ty = field.data_type();
+        if self.dialect.supports_datafusion_literals() && ty.is_string() {
+            if infer_string && (value.is_null() || matches!(value, ScalarValue::Utf8(_)))
+            {
+                return self.scalar_to_sql(value);
+            }
+            return self.typed_literal_to_sql(value, field, ast::CastKind::Cast);
+        }
+        if matches!(ty, DataType::Null)
+            || matches!(value, ScalarValue::Struct(_))
+            || !value.is_null() && matches!(ty, DataType::Boolean | DataType::Int64)
+        {
+            return self.expr_to_sql(expr);
+        }
+        self.cast_to_sql(expr, field, ast::CastKind::Cast)
+    }
+
+    fn cast_to_sql(
+        &self,
+        expr: &Expr,
+        field: &FieldRef,
+        kind: ast::CastKind,
+    ) -> Result<ast::Expr> {
+        let ty = field.data_type();
+        if let Expr::Literal(value, _) = expr
+            && (self.names.is_some() && value.is_null()
+                || kind == ast::CastKind::Cast
+                    && ty.is_decimal()
+                    && value.data_type().is_decimal())
+        {
+            return self.typed_literal_to_sql(value, field, kind);
+        }
+        let inner_expr = self.expr_to_sql_inner(expr)?;
+        if self.large_utf8_needs_arrow_cast(ty) {
+            return Ok(Self::arrow_cast_to_sql(inner_expr, ty.to_string(), &kind));
+        }
+        if kind == ast::CastKind::Cast
+            && matches!(inner_expr, ast::Expr::Value(_))
+            && matches!(
+                ty,
+                DataType::Dictionary(_, _) | DataType::Binary | DataType::BinaryView
+            )
+            && field.metadata().is_empty()
+        {
+            return Ok(inner_expr);
         }
         Ok(ast::Expr::Cast {
-            kind: ast::CastKind::Cast,
-            expr: Box::new(literal),
+            kind,
+            expr: Box::new(inner_expr),
             data_type: self.arrow_dtype_to_ast_dtype(field)?,
             format: None,
         })
-    }
-
-    // Explicit type cast on ast::Expr::Value is not needed by underlying engine for certain types
-    // For example: CAST(Utf8("binary_value") AS Binary) and  CAST(Utf8("dictionary_value") AS Dictionary)
-    pub(super) fn cast_to_sql(&self, expr: &Expr, field: &FieldRef) -> Result<ast::Expr> {
-        if let Expr::Literal(value, _) = expr
-            && field.data_type().is_decimal()
-            && value.data_type().is_decimal()
-        {
-            return self.typed_literal_to_sql(value, field);
-        }
-        let inner_expr = self.expr_to_sql_inner(expr)?;
-        let data_type = field.data_type();
-        match inner_expr {
-            ast::Expr::Value(_) => match data_type {
-                DataType::Dictionary(_, _) | DataType::Binary | DataType::BinaryView
-                    if field.metadata().is_empty() =>
-                {
-                    Ok(inner_expr)
-                }
-                _ => Ok(ast::Expr::Cast {
-                    kind: ast::CastKind::Cast,
-                    expr: Box::new(inner_expr),
-                    data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                    format: None,
-                }),
-            },
-            _ => Ok(ast::Expr::Cast {
-                kind: ast::CastKind::Cast,
-                expr: Box::new(inner_expr),
-                data_type: self.arrow_dtype_to_ast_dtype(field)?,
-                format: None,
-            }),
-        }
     }
 
     /// Renders a non-finite float as `CAST('NaN' | 'Infinity' | '-Infinity' AS <type>)`.
@@ -1750,6 +1885,7 @@ impl Unparser<'_> {
                     return self.typed_literal_to_sql(
                         &ScalarValue::Null,
                         &v.data_type().into_nullable_field_ref(),
+                        ast::CastKind::Cast,
                     );
                 }
                 let mut args = Vec::with_capacity(array.num_columns() * 2);
@@ -1759,7 +1895,8 @@ impl Unparser<'_> {
                     }
                     let name = ast::Expr::value(SingleQuotedString(field.name().clone()));
                     let value = ScalarValue::try_from_array(column, 0)?;
-                    let value = self.typed_literal_to_sql(&value, field)?;
+                    let value =
+                        self.typed_literal_to_sql(&value, field, ast::CastKind::Cast)?;
                     for expr in [name, value] {
                         args.push(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(
                             expr,
@@ -2051,10 +2188,13 @@ impl Unparser<'_> {
     fn array_to_ast_dtype(
         &self,
         data_type: &DataType,
-        inner: &FieldRef,
-        size: Option<i32>,
+        inner: ast::DataType,
     ) -> Result<ast::DataType> {
-        let elem = Box::new(self.arrow_dtype_to_ast_dtype(inner)?);
+        let size = match data_type {
+            DataType::FixedSizeList(_, size) => Some(*size),
+            _ => None,
+        };
+        let elem = Box::new(inner);
         if !self.dialect.supports_nested_arrays()
             && matches!(*elem, ast::DataType::Array(_))
         {
@@ -2135,11 +2275,9 @@ impl Unparser<'_> {
             DataType::List(inner)
             | DataType::LargeList(inner)
             | DataType::ListView(inner)
-            | DataType::LargeListView(inner) => {
-                self.array_to_ast_dtype(data_type, inner, None)
-            }
-            DataType::FixedSizeList(inner, size) => {
-                self.array_to_ast_dtype(data_type, inner, Some(*size))
+            | DataType::LargeListView(inner)
+            | DataType::FixedSizeList(inner, _) => {
+                self.array_to_ast_dtype(data_type, self.arrow_dtype_to_ast_dtype(inner)?)
             }
             DataType::Struct(_) => {
                 not_impl_err!("Unsupported DataType: conversion: {data_type}")

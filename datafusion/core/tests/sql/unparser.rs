@@ -2968,6 +2968,185 @@ async fn roundtrip_outer_join_with_a_zero_column_row() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_folded_typed_nulls() -> Result<()> {
+    use datafusion_expr::JoinType;
+
+    let ctx = SessionContext::new();
+    let right = ctx
+        .sql(
+            "SELECT * FROM (VALUES (7, true, DATE '2024-01-01', 1::DECIMAL(9, 2), NULL))
+              t(v, b, d, amount, missing)",
+        )
+        .await?;
+    let plan = ctx
+        .read_empty()?
+        .join_on(right, JoinType::Left, [lit(false)])?
+        .into_optimized_plan()?;
+    for unparser in [
+        Unparser::default(),
+        Unparser::new(&DuckDBDialect::new()),
+        Unparser::new(&PostgreSqlDialect {}),
+    ] {
+        let sql = unparser.plan_to_sql(&plan)?.to_string();
+        let frame = ctx.sql(&sql).await?;
+        assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+        datafusion::assert_batches_eq!(
+            [
+                "+---+---+---+--------+---------+",
+                "| v | b | d | amount | missing |",
+                "+---+---+---+--------+---------+",
+                "|   |   |   |        |         |",
+                "+---+---+---+--------+---------+",
+            ],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_nulls_in_casts() -> Result<()> {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{cast, try_cast};
+
+    let ctx = SessionContext::new();
+    let null = lit(ScalarValue::Int16(None));
+    let plan = ctx
+        .read_empty()?
+        .select(vec![
+            null.clone(),
+            cast(null.clone(), DataType::Int64).alias("wide"),
+            try_cast(null, DataType::Int32).alias("attempt"),
+            cast(lit(ScalarValue::Null), DataType::BinaryView).is_null(),
+            try_cast(
+                cast(lit(ScalarValue::Null), DataType::Utf8View),
+                DataType::LargeUtf8,
+            ),
+        ])?
+        .into_unoptimized_plan();
+    let sql = plan_to_sql(&plan)?.to_string();
+    let frame = ctx.sql(&sql).await?;
+    assert_eq!(frame.schema().as_arrow(), plan.schema().as_arrow(), "{sql}");
+    assert!(sql.contains("CAST(NULL AS BIGINT) AS wide"), "{sql}");
+    assert!(
+        sql.contains("TRY_CAST(NULL AS INTEGER) AS attempt"),
+        "{sql}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_nulls_in_explicit_casts() -> Result<()> {
+    let ctx = SessionContext::new();
+    for cast in ["CAST", "TRY_CAST"] {
+        let query = format!(
+            "SELECT {cast}(NULL AS BYTEA), {cast}(NULL AS TIMESTAMP(3)) IS NULL,
+                    {cast}(NULL AS TIMESTAMP(3)[][]) AS stamps"
+        );
+        let frame = ctx.sql(&query).await?;
+        let expected = frame.clone().collect().await?;
+        let plan = frame.into_unoptimized_plan();
+        let sql = plan_to_sql(&plan)?.to_string();
+        let replay = ctx.sql(&sql).await?;
+        assert_eq!(
+            replay.schema().as_arrow(),
+            plan.schema().as_arrow(),
+            "{sql}"
+        );
+        assert_eq!(replay.collect().await?, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_varchar_nulls_in_correlated_values() -> Result<()> {
+    let ctx = join_context().await?;
+    let sql = "SELECT o.k, s.v, s.label, s.note FROM (VALUES (1), (2)) o(k)
+         LEFT JOIN LATERAL (
+            SELECT DISTINCT ON (i.p) i.v, i.label, i.note
+            FROM (VALUES (1, CAST(NULL AS VARCHAR), 3, NULL, NULL),
+                         (1, CAST(NULL AS VARCHAR), 4, 'later', CAST('after' AS VARCHAR)))
+                 i(k,p,v,label,note)
+            WHERE i.k = o.k ORDER BY i.p, i.v
+         ) s ON TRUE ORDER BY o.k";
+    for views in [true, false] {
+        ctx.sql(&format!(
+            "SET datafusion.sql_parser.map_string_types_to_utf8view = {views}"
+        ))
+        .await?;
+        join_roundtrip_rows(&ctx, sql).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_arrow_typed_nulls() -> Result<()> {
+    let ctx = SessionContext::new();
+    for query in [
+        "VALUES (arrow_cast(NULL, 'BinaryView'), arrow_cast(NULL, 'Timestamp(ms)'))",
+        "VALUES (NULL, arrow_cast(NULL, 'LargeUtf8'), arrow_cast(NULL, 'Utf8')),
+                ('later', arrow_cast('large', 'Utf8'), arrow_cast(NULL, 'Utf8'))",
+        r#"SELECT arrow_cast(NULL, 'BinaryView') AS bytes,
+                  arrow_cast(NULL, 'Timestamp(ms)') AS stamp,
+                  arrow_cast(NULL, 'Utf8') AS plain,
+                  arrow_cast(NULL, 'Utf8View') AS view_text,
+                  arrow_cast(NULL, 'Map("entries": non-null Struct("key": non-null Utf8, "value": Int32), unsorted)') AS attributes,
+                  arrow_cast(NULL, 'List(Int32)') AS missing,
+                  arrow_cast(NULL, 'List(non-null Int32, field: ''points'')') AS positions,
+                  arrow_cast([], 'List(Int32)') AS empty_list,
+                  arrow_cast([NULL], 'List(Int32)') AS singleton,
+                  arrow_cast(NULL, 'Struct("part": Int32)') AS missing_row,
+                  named_struct('part', CAST(NULL AS INT)) AS present_row"#,
+    ] {
+        let frame = ctx.sql(query).await?;
+        let expected = frame.clone().collect().await?;
+        let optimized = frame.clone().into_optimized_plan()?;
+        for plan in [frame.logical_plan(), &optimized] {
+            let sql = plan_to_sql(plan)?.to_string();
+            let replay = ctx.sql(&sql).await?;
+            assert_eq!(
+                replay.clone().into_optimized_plan()?.schema().as_arrow(),
+                optimized.schema().as_arrow(),
+                "{sql}"
+            );
+            assert_eq!(replay.collect().await?, expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reject_tagged_union_null() -> Result<()> {
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql(r#"SELECT arrow_cast(NULL, 'Union(Dense, 0: ("a": Int32), 1: ("b": Utf8))') AS v"#)
+        .await?
+        .into_optimized_plan()?;
+    let err = plan_to_sql(&plan).unwrap_err();
+    datafusion_common::assert_contains!(err.to_string(), "Unsupported scalar: Union");
+    Ok(())
+}
+
+#[test]
+fn reject_null_list_with_item_metadata() -> Result<()> {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::LogicalPlanBuilder;
+
+    let item =
+        Field::new_list_field(DataType::Int32, true).with_metadata([("unit", "items")]);
+    let ty = DataType::new_list(DataType::FixedSizeList(Arc::new(item), 2), true);
+    let plan = LogicalPlanBuilder::empty(true)
+        .project([lit(ScalarValue::try_from(&ty)?)])?
+        .build()?;
+    let err = plan_to_sql(&plan).unwrap_err();
+    datafusion_common::assert_contains!(
+        err.to_string(),
+        "Cannot represent a NULL of type"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_filtered_zero_column_input() -> Result<()> {
     use datafusion_expr::JoinType;
 

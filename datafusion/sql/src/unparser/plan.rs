@@ -28,7 +28,6 @@ use crate::unparser::{
     scope::{InputFields, SelectInputs, has_multiple_qualifiers},
 };
 use crate::utils::UNNEST_PLACEHOLDER;
-use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, NullEquality, Result, ScalarValue,
     TableReference, assert_or_internal_err, internal_datafusion_err, internal_err,
@@ -723,32 +722,41 @@ impl Unparser<'_> {
             return Ok(SetExpr::Select(Box::new(select.into_select()?)));
         }
         if let LogicalPlan::Values(values) = plan {
+            // Folding a cast can leave the literal under its original display
+            // name. VALUES assigns names by position.
+            fn unalias(mut expr: &Expr) -> &Expr {
+                while let Expr::Alias(alias) = expr {
+                    expr = &alias.expr;
+                }
+                expr
+            }
+
+            // A string literal or cast in any row can give NULL its type.
+            // VARCHAR alone cannot distinguish Utf8, Utf8View and LargeUtf8.
+            let columns = values
+                .schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let infer_string = self.dialect.supports_datafusion_literals()
+                        && field.data_type().is_string()
+                        && values.values.iter().any(|row| match unalias(&row[index]) {
+                            Expr::Literal(value, _) => !value.is_null(),
+                            Expr::Cast(_) | Expr::TryCast(_) => true,
+                            _ => false,
+                        });
+                    (field, infer_string)
+                })
+                .collect::<Vec<_>>();
             let rows = values
                 .values
                 .iter()
                 .map(|row| {
                     row.iter()
-                        .zip(values.schema.fields())
-                        .map(|(expr, field)| {
-                            // Folding a cast can leave the literal under its
-                            // original display name. VALUES assigns names by position.
-                            let mut expr = expr;
-                            while let Expr::Alias(alias) = expr {
-                                expr = &alias.expr;
-                            }
-                            if let Expr::Literal(value, _) = expr
-                                && !matches!(field.data_type(), DataType::Null)
-                                && !matches!(value, ScalarValue::Struct(_))
-                                && (value.is_null()
-                                    || !matches!(
-                                        field.data_type(),
-                                        DataType::Boolean | DataType::Int64
-                                    ))
-                            {
-                                self.cast_to_sql(expr, field)
-                            } else {
-                                self.expr_to_sql(expr)
-                            }
+                        .zip(&columns)
+                        .map(|(expr, &(field, infer_string))| {
+                            self.values_expr_to_sql(unalias(expr), field, infer_string)
                         })
                         .collect::<Result<Vec<_>>>()
                         .map(ast::Parens::with_empty_span)
@@ -3243,21 +3251,20 @@ impl Unparser<'_> {
     }
 
     pub(super) fn select_item_to_sql(&self, expr: &Expr) -> Result<ast::SelectItem> {
-        match expr {
-            Expr::Alias(Alias { expr, name, .. }) => {
-                let inner = self.expr_to_sql(expr)?;
-
-                Ok(ast::SelectItem::ExprWithAlias {
-                    expr: inner,
-                    alias: self.column_alias_to_sql(name)?,
-                })
+        let sql = self.expr_to_sql(expr)?;
+        let name = match expr {
+            Expr::Alias(alias) => &alias.name,
+            // CAST inherits the input name. Replacing a typed literal with
+            // NULL or a SQL cast with arrow_cast changes that name.
+            _ if expr.exists(|e| self.needs_cast_alias(e))? => {
+                &expr.schema_name().to_string()
             }
-            _ => {
-                let inner = self.expr_to_sql(expr)?;
-
-                Ok(ast::SelectItem::UnnamedExpr(inner))
-            }
-        }
+            _ => return Ok(ast::SelectItem::UnnamedExpr(sql)),
+        };
+        Ok(ast::SelectItem::ExprWithAlias {
+            expr: sql,
+            alias: self.column_alias_to_sql(name)?,
+        })
     }
 
     pub(super) fn column_alias_to_sql(&self, name: &str) -> Result<Ident> {
