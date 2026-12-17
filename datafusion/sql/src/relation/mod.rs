@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
@@ -10,6 +11,7 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
 };
+use datafusion_expr::arguments::ArgumentName;
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
@@ -354,13 +356,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         args: Vec<FunctionArg>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
-    ) -> Result<(Vec<Expr>, Vec<Option<String>>)> {
+    ) -> Result<(Vec<Expr>, HashMap<ArgumentName, usize>)> {
         let mut func_args = Vec::with_capacity(args.len());
-        let mut arg_names = Vec::with_capacity(args.len());
-        for arg in args {
+        let mut arg_names: HashMap<ArgumentName, usize> =
+            HashMap::with_capacity(args.len());
+        for (index, arg) in args.into_iter().enumerate() {
             match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
-                    arg_names.push(None);
                     func_args.push(self.sql_expr_to_logical_expr(
                         expr,
                         schema,
@@ -372,7 +374,20 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     arg: FunctionArgExpr::Expr(expr),
                     ..
                 } => {
-                    arg_names.push(Some(name.value));
+                    let arg_name = ArgumentName {
+                        value: name.value,
+                        is_quoted: name.quote_style.is_some(),
+                    };
+                    if arg_names
+                        .keys()
+                        .any(|existing| existing.matches_identifier(&arg_name))
+                    {
+                        return plan_err!(
+                            "Argument '{}' specified multiple times",
+                            arg_name.value
+                        );
+                    }
+                    arg_names.insert(arg_name, index);
                     func_args.push(self.sql_expr_to_logical_expr(
                         expr,
                         schema,

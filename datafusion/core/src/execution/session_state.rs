@@ -42,6 +42,8 @@ use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnv;
 #[cfg(feature = "sql")]
 use datafusion_expr::TableSource;
+#[cfg(feature = "sql")]
+use datafusion_expr::arguments::ArgumentName;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -2234,7 +2236,7 @@ impl SessionContextProvider<'_> {
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: Vec<Option<String>>,
+        arg_names: HashMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
         use datafusion_catalog::TableFunctionArgs;
 
@@ -2303,14 +2305,14 @@ impl ContextProvider for SessionContextProvider<'_> {
         name: &str,
         args: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        self.plan_table_function_source(name, args, Vec::new())
+        self.plan_table_function_source(name, args, HashMap::new())
     }
 
     fn get_table_function_source_with_names(
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: Vec<Option<String>>,
+        arg_names: HashMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
         self.plan_table_function_source(name, args, arg_names)
     }

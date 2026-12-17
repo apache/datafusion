@@ -233,9 +233,15 @@ async fn test_udtf_type_coercion() -> Result<()> {
 #[tokio::test]
 async fn test_udtf_named_arguments() -> Result<()> {
     use datafusion::datasource::MemTable;
+    use datafusion_expr::arguments::ArgumentName;
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
-    type RecordedCall = (Vec<Option<String>>, Vec<Expr>);
+    #[derive(Debug)]
+    struct RecordedCall {
+        arg_names: HashMap<ArgumentName, usize>,
+        exprs: Vec<Expr>,
+    }
 
     #[derive(Debug, Default)]
     struct NamedArgsTableFunc {
@@ -251,10 +257,10 @@ async fn test_udtf_named_arguments() -> Result<()> {
             &self,
             args: TableFunctionArgs,
         ) -> Result<Arc<dyn TableProvider>> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((args.arg_names().to_vec(), args.exprs().to_vec()));
+            self.calls.lock().unwrap().push(RecordedCall {
+                arg_names: args.arg_names().clone(),
+                exprs: args.exprs().to_vec(),
+            });
             let schema = Arc::new(arrow::datatypes::Schema::empty());
             Ok(Arc::new(MemTable::try_new(schema, vec![vec![]])?))
         }
@@ -266,7 +272,7 @@ async fn test_udtf_named_arguments() -> Result<()> {
 
     ctx.sql("SELECT * FROM named_args_udtf('a.csv', format => 'csv', header => true)")
         .await?;
-    ctx.sql("SELECT * FROM named_args_udtf(delimiter => ';', path => 'b.csv')")
+    ctx.sql("SELECT * FROM named_args_udtf(delimiter => ';', \"Path\" => 'b.csv')")
         .await?;
     ctx.sql("SELECT * FROM named_args_udtf('c.csv')").await?;
 
@@ -274,11 +280,26 @@ async fn test_udtf_named_arguments() -> Result<()> {
     assert_eq!(calls.len(), 3);
 
     assert_eq!(
-        calls[0].0,
-        vec![None, Some("format".to_string()), Some("header".to_string()),]
+        calls[0].arg_names,
+        HashMap::from([
+            (
+                ArgumentName {
+                    value: "format".to_string(),
+                    is_quoted: false,
+                },
+                1,
+            ),
+            (
+                ArgumentName {
+                    value: "header".to_string(),
+                    is_quoted: false,
+                },
+                2,
+            ),
+        ])
     );
     assert_eq!(
-        calls[0].1,
+        calls[0].exprs,
         vec![
             Expr::Literal(ScalarValue::Utf8(Some("a.csv".to_string())), None),
             Expr::Literal(ScalarValue::Utf8(Some("csv".to_string())), None),
@@ -287,20 +308,35 @@ async fn test_udtf_named_arguments() -> Result<()> {
     );
 
     assert_eq!(
-        calls[1].0,
-        vec![Some("delimiter".to_string()), Some("path".to_string())]
+        calls[1].arg_names,
+        HashMap::from([
+            (
+                ArgumentName {
+                    value: "delimiter".to_string(),
+                    is_quoted: false,
+                },
+                0,
+            ),
+            (
+                ArgumentName {
+                    value: "Path".to_string(),
+                    is_quoted: true,
+                },
+                1,
+            ),
+        ])
     );
     assert_eq!(
-        calls[1].1,
+        calls[1].exprs,
         vec![
             Expr::Literal(ScalarValue::Utf8(Some(";".to_string())), None),
             Expr::Literal(ScalarValue::Utf8(Some("b.csv".to_string())), None),
         ]
     );
 
-    assert_eq!(calls[2].0, vec![None]);
+    assert!(calls[2].arg_names.is_empty());
     assert_eq!(
-        calls[2].1,
+        calls[2].exprs,
         vec![Expr::Literal(
             ScalarValue::Utf8(Some("c.csv".to_string())),
             None

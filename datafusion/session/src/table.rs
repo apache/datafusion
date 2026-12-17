@@ -4,9 +4,10 @@
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::ready;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::session::Session;
 use arrow_schema::SchemaRef;
@@ -14,6 +15,7 @@ use async_trait::async_trait;
 use datafusion_common::{Constraints, Statistics, not_impl_err};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 use datafusion_expr::Expr;
+use datafusion_expr::arguments::ArgumentName;
 use datafusion_expr::statistics::StatisticsRequest;
 use futures::future::BoxFuture;
 
@@ -733,8 +735,8 @@ pub trait TableProviderFactory: Debug + Sync + Send {
 pub struct TableFunctionArgs<'e, 's> {
     /// Call arguments.
     exprs: &'e [Expr],
-    /// Optional argument names (`Some(name)` for named arguments, `None` for positional).
-    arg_names: &'e [Option<String>],
+    /// Index of each named argument in [`Self::exprs`].
+    arg_names: &'e HashMap<ArgumentName, usize>,
     /// Session within which the function is called.
     session: &'s dyn Session,
 }
@@ -742,15 +744,17 @@ pub struct TableFunctionArgs<'e, 's> {
 impl<'e, 's> TableFunctionArgs<'e, 's> {
     /// Make a new [`TableFunctionArgs`].
     pub fn new(exprs: &'e [Expr], session: &'s dyn Session) -> Self {
+        static EMPTY_ARG_NAMES: LazyLock<HashMap<ArgumentName, usize>> =
+            LazyLock::new(HashMap::new);
         Self {
             exprs,
-            arg_names: &[],
+            arg_names: &EMPTY_ARG_NAMES,
             session,
         }
     }
 
-    /// Attach argument names (`Some(name)` for named arguments, `None` for positional).
-    pub fn with_arg_names(mut self, arg_names: &'e [Option<String>]) -> Self {
+    /// Attach a map from named arguments to their expression indexes.
+    pub fn with_arg_names(mut self, arg_names: &'e HashMap<ArgumentName, usize>) -> Self {
         self.arg_names = arg_names;
         self
     }
@@ -760,14 +764,24 @@ impl<'e, 's> TableFunctionArgs<'e, 's> {
         self.exprs
     }
 
-    /// Get argument names passed as the called function arguments.
-    ///
-    /// Returns an empty slice when no argument names were supplied, or a slice
-    /// aligned with [`Self::exprs()`] where `Some(name)` indicates a named
-    /// argument (e.g., `name => value`) and `None` indicates a positional
-    /// argument.
-    pub fn arg_names(&self) -> &'e [Option<String>] {
+    /// Get named arguments and their indexes in [`Self::exprs()`].
+    pub fn arg_names(&self) -> &'e HashMap<ArgumentName, usize> {
         self.arg_names
+    }
+
+    /// Return the expression for `arg_name`, if that named argument was supplied.
+    ///
+    /// Quoted identifiers are matched exactly; unquoted identifiers follow SQL
+    /// case-folding rules. Returns `None` if no matching name exists or its index
+    /// is outside the expression slice.
+    pub fn expr_by_name(&self, arg_name: &ArgumentName) -> Option<&'e Expr> {
+        let index = self.arg_names.get(arg_name).copied().or_else(|| {
+            self.arg_names
+                .iter()
+                .find(|(name, _)| name.matches_identifier(arg_name))
+                .map(|(_, index)| *index)
+        })?;
+        self.exprs.get(index)
     }
 
     /// Get a session where the table function is called.
@@ -845,11 +859,12 @@ impl TableFunction {
         args: TableFunctionArgs,
     ) -> Result<Arc<dyn TableProvider>> {
         if !self.fun.supports_named_args()
-            && let Some(arg_name) = args.arg_names().iter().flatten().next()
+            && let Some(arg_name) = args.arg_names().keys().next()
         {
             return datafusion_common::plan_err!(
-                "{} does not support named arguments, got '{arg_name}'",
-                self.name
+                "{} does not support named arguments, got '{}'",
+                self.name,
+                arg_name.value
             );
         }
         self.fun.call_with_args(args)

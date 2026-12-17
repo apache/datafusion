@@ -4,9 +4,11 @@
 
 //! [`ContextProvider`] and [`ExprPlanner`] APIs to customize SQL query planning
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::arguments::ArgumentName;
 use crate::expr::NullTreatment;
 #[cfg(feature = "sql")]
 use crate::logical_plan::LogicalPlan;
@@ -52,17 +54,20 @@ pub trait ContextProvider {
         not_impl_err!("Table Functions are not supported")
     }
 
-    /// Getter for a table function with optional argument names.
+    /// Getter for a table function with optional named arguments.
     ///
-    /// When provided, `arg_names` is aligned with `args` where `Some(name)`
-    /// indicates a named argument (`name => value`) and `None` indicates a
-    /// positional argument.
+    /// `arg_names` maps each supplied name to its expression index in `args`.
     fn get_table_function_source_with_names(
         &self,
         name: &str,
         args: Vec<Expr>,
-        _arg_names: Vec<Option<String>>,
+        arg_names: HashMap<ArgumentName, usize>,
     ) -> Result<Arc<dyn TableSource>> {
+        if !arg_names.is_empty() {
+            return datafusion_common::plan_err!(
+                "Table functions with named arguments are not supported by this ContextProvider"
+            );
+        }
         #[expect(deprecated)]
         self.get_table_function_source(name, args)
     }
