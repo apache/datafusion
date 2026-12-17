@@ -4417,36 +4417,27 @@ mod tests {
             expected
         );
 
-        // CASE WHEN c1 then true WHEN c2 then false ELSE true
-        // --> c1 OR (NOT(c1) AND c2 AND FALSE) OR (NOT(c1 OR c2) AND TRUE)
-        // --> c1 OR (NOT(c1) AND NOT(c2))
-        // --> c1 OR NOT(c2)
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(boolean_test_schema())
+                .build(),
+        );
+        let expr = when(ident("A"), lit(true))
+            .when(ident("B"), lit(false))
+            .otherwise(lit(true))
+            .unwrap();
         assert_eq!(
-            simplify(Expr::Case(Case::new(
-                None,
-                vec![
-                    (Box::new(col("c1_non_null")), Box::new(lit(true)),),
-                    (Box::new(col("c2_non_null")), Box::new(lit(false)),),
-                ],
-                Some(Box::new(lit(true))),
-            ))),
-            col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
+            simplifier.simplify(expr).unwrap(),
+            ident("A").or(ident("A").not().and(ident("B").not()))
         );
 
-        // CASE WHEN c1 then true WHEN c2 then true ELSE false
-        // --> c1 OR (NOT(c1) AND c2 AND TRUE) OR (NOT(c1 OR c2) AND FALSE)
-        // --> c1 OR (NOT(c1) AND c2)
-        // --> c1 OR c2
+        let expr = when(ident("A"), lit(true))
+            .when(ident("B"), lit(true))
+            .otherwise(lit(false))
+            .unwrap();
         assert_eq!(
-            simplify(Expr::Case(Case::new(
-                None,
-                vec![
-                    (Box::new(col("c1_non_null")), Box::new(lit(true)),),
-                    (Box::new(col("c2_non_null")), Box::new(lit(false)),),
-                ],
-                Some(Box::new(lit(true))),
-            ))),
-            col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
+            simplifier.simplify(expr).unwrap(),
+            ident("A").or(ident("B").and(ident("A").not()))
         );
 
         // Preserve CASE with a non-leaf WHEN condition, with or without ELSE.
