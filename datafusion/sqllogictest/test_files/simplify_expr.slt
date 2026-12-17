@@ -1583,3 +1583,172 @@ WHERE CAST(d64 AS TIMESTAMP(9)) > TIMESTAMP '1970-01-01 00:00:00';
 
 statement ok
 DROP TABLE cast_preimage_date_overflow;
+
+# ------------------------------------------------------------------------
+# Decimal -> signed integer cast predicates as source-domain ranges.
+#
+# Casting DECIMAL(15, 2) to BIGINT truncates toward zero, so an integer
+# literal matches a bucket of source values. Rewrites are only applied when
+# the full decimal domain fits the target, keeping CAST errors and TRY_CAST
+# NULL semantics for overflowing values.
+# ------------------------------------------------------------------------
+statement ok
+create table decimal_cast_preimage (k int, price decimal(15, 2)) as values
+  (1, 173664.94),
+  (2, 173665.29),
+  (3, 173665.47),
+  (4, 173665.73),
+  (5, 173665.91),
+  (6, 173666.04),
+  (7, 205623.50),
+  (8, 193846.25);
+
+# Positive bucket [173665.00, 173666.00).
+query TT
+explain select k from decimal_cast_preimage where CAST(price AS BIGINT) = 173665;
+----
+logical_plan
+01)Projection: decimal_cast_preimage.k
+02)--Filter: decimal_cast_preimage.price >= Decimal128(173665.00,15,2) AND decimal_cast_preimage.price < Decimal128(173666.00,15,2)
+03)----TableScan: decimal_cast_preimage projection=[k, price]
+physical_plan
+01)FilterExec: price@1 >= 173665.00 AND price@1 < 173666.00, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_cast_preimage where CAST(price AS BIGINT) = 173665 order by k;
+----
+2
+3
+4
+5
+
+# Ordered literal on the left swaps to > and maps to the upper bound.
+query TT
+explain select k from decimal_cast_preimage where 173665 < CAST(price AS BIGINT);
+----
+logical_plan
+01)Projection: decimal_cast_preimage.k
+02)--Filter: decimal_cast_preimage.price >= Decimal128(173666.00,15,2)
+03)----TableScan: decimal_cast_preimage projection=[k, price]
+physical_plan
+01)FilterExec: price@1 >= 173666.00, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_cast_preimage where 173665 < CAST(price AS BIGINT) order by k;
+----
+6
+7
+8
+
+# A bucket outside the decimal domain keeps the CAST.
+query TT
+explain select k from decimal_cast_preimage where CAST(price AS BIGINT) = 99999999999999;
+----
+logical_plan
+01)Projection: decimal_cast_preimage.k
+02)--Filter: CAST(decimal_cast_preimage.price AS Int64) = Int64(99999999999999)
+03)----TableScan: decimal_cast_preimage projection=[k, price]
+physical_plan
+01)FilterExec: CAST(price@1 AS Int64) = 99999999999999, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+drop table decimal_cast_preimage;
+
+# Signed buckets, including the half-open boundary values.
+statement ok
+create table decimal_cast_preimage_signed (k int, price decimal(15, 2)) as values
+  (1, -1.99),
+  (2, -0.99),
+  (3, 0.00),
+  (4, 0.99),
+  (5, 1.00),
+  (6, NULL);
+
+# Zero bucket [-0.99, 1.00).
+query TT
+explain select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = 0;
+----
+logical_plan
+01)Projection: decimal_cast_preimage_signed.k
+02)--Filter: decimal_cast_preimage_signed.price >= Decimal128(-0.99,15,2) AND decimal_cast_preimage_signed.price < Decimal128(1.00,15,2)
+03)----TableScan: decimal_cast_preimage_signed projection=[k, price]
+physical_plan
+01)FilterExec: price@1 >= -0.99 AND price@1 < 1.00, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = 0 order by k;
+----
+2
+3
+4
+
+# Negative bucket [-1.99, -0.99).
+query TT
+explain select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = -1;
+----
+logical_plan
+01)Projection: decimal_cast_preimage_signed.k
+02)--Filter: decimal_cast_preimage_signed.price >= Decimal128(-1.99,15,2) AND decimal_cast_preimage_signed.price < Decimal128(-0.99,15,2)
+03)----TableScan: decimal_cast_preimage_signed projection=[k, price]
+physical_plan
+01)FilterExec: price@1 >= -1.99 AND price@1 < -0.99, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query I
+select k from decimal_cast_preimage_signed where CAST(price AS BIGINT) = -1 order by k;
+----
+1
+
+# NULL is distinct from 0 and is not part of the zero bucket.
+query IBB
+select k,
+  CAST(price AS BIGINT) IS DISTINCT FROM 0,
+  CAST(price AS BIGINT) IS NOT DISTINCT FROM 0
+from decimal_cast_preimage_signed order by k;
+----
+1 true false
+2 false true
+3 false true
+4 false true
+5 true false
+6 true false
+
+statement ok
+drop table decimal_cast_preimage_signed;
+
+# DECIMAL(15, 2) overflows INT32, so TRY_CAST keeps the cast and yields NULL
+# on the overflowing row while strict CAST errors.
+statement ok
+create table decimal_cast_preimage_overflow (k int, price decimal(15, 2)) as values
+  (1, 4.00),
+  (2, 9999999999.99),
+  (3, NULL);
+
+query TT
+explain select k from decimal_cast_preimage_overflow where TRY_CAST(price AS INT) != 5;
+----
+logical_plan
+01)Projection: decimal_cast_preimage_overflow.k
+02)--Filter: TRY_CAST(decimal_cast_preimage_overflow.price AS Int32) != Int32(5)
+03)----TableScan: decimal_cast_preimage_overflow projection=[k, price]
+physical_plan
+01)FilterExec: TRY_CAST(price@1 AS Int32) != 5, projection=[k@0]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query IB
+select k, TRY_CAST(price AS INT) != 5 as p
+from decimal_cast_preimage_overflow order by k;
+----
+1 true
+2 NULL
+3 NULL
+
+statement error
+select k from decimal_cast_preimage_overflow where CAST(price AS INT) = 5;
+
+statement ok
+drop table decimal_cast_preimage_overflow;
