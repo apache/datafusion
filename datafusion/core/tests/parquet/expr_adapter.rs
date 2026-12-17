@@ -1568,3 +1568,81 @@ async fn test_physical_expr_adapter_factory_reuse_across_tables() {
     ];
     assert_batches_eq!(expected, &batches);
 }
+
+#[tokio::test]
+async fn custom_default_for_missing_column_with_collected_statistics() {
+    // The file has only `c1`. The adapter fills the missing `c2` with 'b'.
+    let batch = record_batch!(("c1", Int64, [10, 20, 30])).unwrap();
+    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let store_url = ObjectStoreUrl::parse("memory://").unwrap();
+    write_parquet(batch, Arc::clone(&store), "t.parquet").await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("c1", DataType::Int64, false),
+        Field::new("c2", DataType::Utf8, true),
+    ]));
+
+    // File statistics describe the file, not the values the adapter produces.
+    // Enabling them must not change any of these query results.
+    for collect_statistics in [false, true] {
+        let cfg = SessionConfig::new()
+            .with_collect_statistics(collect_statistics)
+            .with_parquet_pruning(false);
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_object_store(store_url.as_ref(), Arc::clone(&store));
+        let config =
+            ListingTableConfig::new(ListingTableUrl::parse("memory:///").unwrap())
+                .infer_options(&ctx.state())
+                .await
+                .unwrap()
+                .with_schema(Arc::clone(&schema))
+                .with_expr_adapter_factory(Arc::new(CustomPhysicalExprAdapterFactory));
+        ctx.register_table("t", Arc::new(ListingTable::try_new(config).unwrap()))
+            .unwrap();
+
+        let batches = ctx
+            .sql("SELECT c1, c2 FROM t ORDER BY c1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let expected = [
+            "+----+----+",
+            "| c1 | c2 |",
+            "+----+----+",
+            "| 10 | b  |",
+            "| 20 | b  |",
+            "| 30 | b  |",
+            "+----+----+",
+        ];
+        assert_batches_eq!(expected, &batches);
+
+        let batches = ctx
+            .sql("SELECT c1 FROM t WHERE c2 = 'b' ORDER BY c1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let expected = [
+            "+----+", "| c1 |", "+----+", "| 10 |", "| 20 |", "| 30 |", "+----+",
+        ];
+        assert_batches_eq!(expected, &batches);
+
+        let batches = ctx
+            .sql("SELECT count(c2) FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let expected = [
+            "+-------------+",
+            "| count(t.c2) |",
+            "+-------------+",
+            "| 3           |",
+            "+-------------+",
+        ];
+        assert_batches_eq!(expected, &batches);
+    }
+}
