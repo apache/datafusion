@@ -608,6 +608,8 @@ mod tests {
     use crate::aggregates::PhysicalGroupBy;
     use crate::common::collect as collect_stream;
     use crate::metrics::{MetricValue, MetricsSet};
+    use crate::stream::RecordBatchStreamAdapter;
+    use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
     use crate::{ExecutionPlan, collect};
     use arrow::array::{
@@ -631,6 +633,7 @@ mod tests {
         AggregateExprBuilder, AggregateFunctionExpr,
     };
     use datafusion_physical_expr::expressions::col;
+    use std::sync::Mutex;
 
     fn sum_aggregate(
         schema: &SchemaRef,
@@ -1329,17 +1332,72 @@ mod tests {
     /// The reservation follows shrinking `max` state instead of ratcheting past 1 MB.
     #[tokio::test]
     async fn aggregate_reservation_shrinks_with_state() -> Result<()> {
+        #[derive(Debug)]
+        struct SamplingStream {
+            schema: SchemaRef,
+            batches: Vec<RecordBatch>,
+            reserved: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl PartitionStream for SamplingStream {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                let pool = Arc::clone(ctx.memory_pool());
+                let reserved = Arc::clone(&self.reserved);
+                let mut batches = self.batches.clone().into_iter();
+                let stream = futures::stream::poll_fn(move |_| {
+                    reserved.lock().unwrap().push(pool.reserved());
+                    Poll::Ready(batches.next().map(Ok))
+                });
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    stream,
+                ))
+            }
+        }
+
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
         let values = (0..8).map(|i| format!("{i}{}", "x".repeat(450_000 * (1 - i % 2))));
         let values = Arc::new(StringArray::from_iter_values(values));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
         let batches: Vec<_> = (0..8).map(|i| batch.slice(i, 1)).collect();
-        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let reserved = Arc::new(Mutex::new(Vec::new()));
+        let partition: Arc<dyn PartitionStream> = Arc::new(SamplingStream {
+            schema: Arc::clone(&schema),
+            batches,
+            reserved: Arc::clone(&reserved),
+        });
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&schema),
+            vec![partition],
+            None,
+            [],
+            false,
+            None,
+        )?);
         let plan = ungrouped(AggregateMode::Single, max_udaf(), &schema, input)?;
         let greedy: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
         for pool in [greedy, Arc::new(FairSpillPool::new(1024 * 1024))] {
+            reserved.lock().unwrap().clear();
             let out = run_in(Arc::clone(&plan), pool).await?;
             assert_eq!(out.column(0).as_string::<i32>().value(0), "7");
+            let samples = reserved.lock().unwrap();
+            assert_eq!(samples.len(), 9);
+            for pair in samples[1..].chunks_exact(2) {
+                assert!(
+                    pair[0] >= 450_000,
+                    "expected peak >= 450000, got {}",
+                    pair[0]
+                );
+                assert!(
+                    pair[1] < 64 * 1024,
+                    "expected shrink < 65536, got {}",
+                    pair[1]
+                );
+            }
         }
         Ok(())
     }
@@ -1382,14 +1440,14 @@ mod tests {
         .await?;
         assert_eq!(reduced.num_rows(), 1);
 
-        // Error paths: Final from state batch, Final from Partial input, and PartialReduce
+        // Error paths: Final and PartialReduce on state batch, plus child Partial error
         let state = run_in(partial(vec![batch.clone()])?, pool(1536)).await?;
         let state_exec: Arc<dyn ExecutionPlan> =
             TestMemoryExec::try_new_exec(&[vec![state.clone()]], state.schema(), None)?;
         for (mode, input) in [
-            (AggregateMode::Final, state_exec),
-            (AggregateMode::Final, partial(vec![batch.clone()])?),
-            (AggregateMode::PartialReduce, partial(vec![batch])?),
+            (AggregateMode::Final, Arc::clone(&state_exec)),
+            (AggregateMode::PartialReduce, state_exec),
+            (AggregateMode::Final, partial(vec![batch])?),
         ] {
             let err = run_in(array_agg(mode, input)?, pool(64)).await;
             assert_contains!(err.unwrap_err().to_string(), "Resources exhausted");
