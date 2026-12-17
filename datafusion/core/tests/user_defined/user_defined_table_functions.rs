@@ -276,72 +276,74 @@ async fn test_udtf_named_arguments() -> Result<()> {
         .await?;
     ctx.sql("SELECT * FROM named_args_udtf('c.csv')").await?;
 
-    let calls = func.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
+    {
+        let calls = func.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
 
-    assert_eq!(
-        calls[0].arg_names,
-        HashMap::from([
-            (
-                ArgumentName {
-                    value: "format".to_string(),
-                    is_quoted: false,
-                },
-                1,
-            ),
-            (
-                ArgumentName {
-                    value: "header".to_string(),
-                    is_quoted: false,
-                },
-                2,
-            ),
-        ])
-    );
-    assert_eq!(
-        calls[0].exprs,
-        vec![
-            Expr::Literal(ScalarValue::Utf8(Some("a.csv".to_string())), None),
-            Expr::Literal(ScalarValue::Utf8(Some("csv".to_string())), None),
-            Expr::Literal(ScalarValue::Boolean(Some(true)), None),
-        ]
-    );
+        assert_eq!(
+            calls[0].arg_names,
+            HashMap::from([
+                (
+                    ArgumentName {
+                        value: "format".to_string(),
+                        is_quoted: false,
+                    },
+                    1,
+                ),
+                (
+                    ArgumentName {
+                        value: "header".to_string(),
+                        is_quoted: false,
+                    },
+                    2,
+                ),
+            ])
+        );
+        assert_eq!(
+            calls[0].exprs,
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some("a.csv".to_string())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("csv".to_string())), None),
+                Expr::Literal(ScalarValue::Boolean(Some(true)), None),
+            ]
+        );
 
-    assert_eq!(
-        calls[1].arg_names,
-        HashMap::from([
-            (
-                ArgumentName {
-                    value: "delimiter".to_string(),
-                    is_quoted: false,
-                },
-                0,
-            ),
-            (
-                ArgumentName {
-                    value: "Path".to_string(),
-                    is_quoted: true,
-                },
-                1,
-            ),
-        ])
-    );
-    assert_eq!(
-        calls[1].exprs,
-        vec![
-            Expr::Literal(ScalarValue::Utf8(Some(";".to_string())), None),
-            Expr::Literal(ScalarValue::Utf8(Some("b.csv".to_string())), None),
-        ]
-    );
+        assert_eq!(
+            calls[1].arg_names,
+            HashMap::from([
+                (
+                    ArgumentName {
+                        value: "delimiter".to_string(),
+                        is_quoted: false,
+                    },
+                    0,
+                ),
+                (
+                    ArgumentName {
+                        value: "Path".to_string(),
+                        is_quoted: true,
+                    },
+                    1,
+                ),
+            ])
+        );
+        assert_eq!(
+            calls[1].exprs,
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some(";".to_string())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("b.csv".to_string())), None),
+            ]
+        );
 
-    assert!(calls[2].arg_names.is_empty());
-    assert_eq!(
-        calls[2].exprs,
-        vec![Expr::Literal(
-            ScalarValue::Utf8(Some("c.csv".to_string())),
-            None
-        )]
-    );
+        assert!(calls[2].arg_names.is_empty());
+        assert_eq!(
+            calls[2].exprs,
+            vec![Expr::Literal(
+                ScalarValue::Utf8(Some("c.csv".to_string())),
+                None
+            )]
+        );
+    }
 
     // Positional-only UDTFs (supports_named_args() == false) reject named arguments
     #[derive(Debug)]

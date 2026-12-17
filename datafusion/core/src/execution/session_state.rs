@@ -2236,7 +2236,7 @@ impl SessionContextProvider<'_> {
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: HashMap<ArgumentName, usize>,
+        arg_names: &HashMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
         use datafusion_catalog::TableFunctionArgs;
 
@@ -2264,7 +2264,7 @@ impl SessionContextProvider<'_> {
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         let table_args =
-            TableFunctionArgs::new(&args, self.state).with_arg_names(&arg_names);
+            TableFunctionArgs::new(&args, self.state).with_arg_names(arg_names);
         let provider = tbl_func.create_table_provider_with_args(table_args)?;
 
         Ok(provider_as_source(provider))
@@ -2305,7 +2305,7 @@ impl ContextProvider for SessionContextProvider<'_> {
         name: &str,
         args: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        self.plan_table_function_source(name, args, HashMap::new())
+        self.plan_table_function_source(name, args, &HashMap::new())
     }
 
     fn get_table_function_source_with_names(
@@ -2314,7 +2314,7 @@ impl ContextProvider for SessionContextProvider<'_> {
         args: Vec<Expr>,
         arg_names: HashMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        self.plan_table_function_source(name, args, arg_names)
+        self.plan_table_function_source(name, args, &arg_names)
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan
