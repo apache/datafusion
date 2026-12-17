@@ -1601,6 +1601,7 @@ This aggregation function can only mix DISTINCT and ORDER BY if the ordering exp
 <li><p><a class="reference internal" href="#approx-median">approx_median</a></p></li>
 <li><p><a class="reference internal" href="#approx-percentile-cont">approx_percentile_cont</a></p></li>
 <li><p><a class="reference internal" href="#approx-percentile-cont-with-weight">approx_percentile_cont_with_weight</a></p></li>
+<li><p><a class="reference internal" href="#approx-top-k">approx_top_k</a></p></li>
 </ul>
 <section id="approx-distinct">
 <span id="approx_distinct"></span><h3><code class="docutils literal notranslate"><span class="pre">approx_distinct</span></code><a class="headerlink" href="#approx-distinct" title="Link to this heading">#</a></h3>
@@ -1736,6 +1737,34 @@ This aggregation function can only mix DISTINCT and ORDER BY if the ordering exp
 <span class="o">+</span><span class="c1">----------------------------------------------------------------------+</span>
 <span class="o">|</span><span class="w"> </span><span class="mi">78</span><span class="p">.</span><span class="mi">5</span><span class="w">                                                                 </span><span class="o">|</span>
 <span class="o">+</span><span class="c1">----------------------------------------------------------------------+</span>
+</pre></div>
+</div>
+</section>
+</section>
+<section id="approx-top-k">
+<span id="approx_top_k"></span><h3><code class="docutils literal notranslate"><span class="pre">approx_top_k</span></code><a class="headerlink" href="#approx-top-k" title="Link to this heading">#</a></h3>
+<p>Returns the approximate most frequent (top-k) values with their estimated counts as a list of <code class="docutils literal notranslate"><span class="pre">{value,</span> <span class="pre">count}</span></code> structs. Values are ranked by estimated count, with lower-error estimates preferred when counts tie.</p>
+<p>Because the aggregate uses bounded memory, <code class="docutils literal notranslate"><span class="pre">count</span></code> is an upper-bound estimate. It is exact for a value that has been tracked since it was first seen. A value that starts being tracked later, because it was first seen after the summary filled up or because it was evicted and seen again, starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.</p>
+<p>NULL values are skipped; an empty or all-NULL input returns an empty list <code class="docutils literal notranslate"><span class="pre">[]</span></code>. For float columns, -0.0 and +0.0 are treated as the same value, while different NaN representations are tracked separately.</p>
+<p>Supported input types are strings, binary (including fixed-size binary), booleans, integers, 32- and 64-bit floats, decimals, dates, times, and timestamps. <code class="docutils literal notranslate"><span class="pre">value</span></code> has the same type as <code class="docutils literal notranslate"><span class="pre">expression</span></code>, except that dictionary-encoded inputs are returned as their value type.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="n">approx_top_k</span><span class="p">(</span><span class="n">expression</span><span class="p">,</span><span class="w"> </span><span class="n">k</span><span class="p">)</span>
+</pre></div>
+</div>
+<section id="id77">
+<h4>Arguments<a class="headerlink" href="#id77" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>expression</strong>: The expression to operate on. Can be a constant, column, or function, and any combination of operators.</p></li>
+<li><p><strong>k</strong>: The number of top elements to return. Must be a literal integer between 1 and 10,000.</p></li>
+</ul>
+</section>
+<section id="id78">
+<h4>Example<a class="headerlink" href="#id78" title="Link to this heading">#</a></h4>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="o">&gt;</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="n">approx_top_k</span><span class="p">(</span><span class="k">column_name</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="k">table_name</span><span class="p">;</span>
+<span class="o">+</span><span class="c1">-----------------------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="n">approx_top_k</span><span class="p">(</span><span class="k">column_name</span><span class="p">,</span><span class="n">Int64</span><span class="p">(</span><span class="mi">3</span><span class="p">))</span><span class="w">                                          </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">-----------------------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="p">[</span><span class="err">{</span><span class="n">value</span><span class="p">:</span><span class="w"> </span><span class="n">foo</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="err">}</span><span class="p">,</span><span class="w"> </span><span class="err">{</span><span class="n">value</span><span class="p">:</span><span class="w"> </span><span class="n">bar</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="err">}</span><span class="p">,</span><span class="w"> </span><span class="err">{</span><span class="n">value</span><span class="p">:</span><span class="w"> </span><span class="n">baz</span><span class="p">,</span><span class="w"> </span><span class="k">count</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="err">}</span><span class="p">]</span><span class="w">    </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">-----------------------------------------------------------------------------+</span>
 </pre></div>
 </div>
 </section>
@@ -2000,6 +2029,11 @@ This aggregation function can only mix DISTINCT and ORDER BY if the ordering exp
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#approx-percentile-cont-with-weight"><code class="docutils literal notranslate"><span class="pre">approx_percentile_cont_with_weight</span></code></a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#id75">Arguments</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#id76">Example</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#approx-top-k"><code class="docutils literal notranslate"><span class="pre">approx_top_k</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#id77">Arguments</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#id78">Example</a></li>
 </ul>
 </li>
 </ul>
