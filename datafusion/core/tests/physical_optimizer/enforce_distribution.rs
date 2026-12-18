@@ -7239,8 +7239,10 @@ fn offset_keeps_a_merge_below_a_repartition() -> Result<()> {
         ordered_by("c", true)?,
         parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
     );
-    let repartition =
-        Arc::new(RepartitionExec::try_new(merge, Partitioning::RoundRobinBatch(1))?);
+    let repartition = Arc::new(RepartitionExec::try_new(
+        merge,
+        Partitioning::RoundRobinBatch(1),
+    )?);
     let offset = Arc::new(GlobalLimitExec::new(repartition, 6, None));
     let plan = sort_exec(ordered_by("c", false)?, offset);
 
