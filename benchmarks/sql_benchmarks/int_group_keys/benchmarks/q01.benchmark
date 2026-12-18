@@ -1,0 +1,12 @@
+name Q01
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Two INT keys, 10,000 groups: the group table stays in the caches.
+SELECT a100, b100, count(*), sum(v) FROM int_group_keys GROUP BY a100, b100;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql
