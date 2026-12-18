@@ -13,15 +13,14 @@ use arrow::datatypes::{DataType, Int64Type};
 use arrow_buffer::NullBuffer;
 
 use crate::strings::{GenericStringArrayBuilder, MAX_INLINE_LEN, substr_view};
+use crate::unicode::common::{cast_unsigned_count, string_count_signature};
 use crate::utils::make_scalar_function;
 use datafusion_common::utils::offset_span_len;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, utils::take_function_args,
 };
-use datafusion_expr::TypeSignature::Exact;
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
 };
 use datafusion_macros::user_doc;
 use memchr::{memchr_iter, memmem, memrchr_iter};
@@ -70,16 +69,8 @@ impl Default for SubstrIndexFunc {
 
 impl SubstrIndexFunc {
     pub fn new() -> Self {
-        use DataType::*;
         Self {
-            signature: Signature::one_of(
-                vec![
-                    Exact(vec![Utf8View, Utf8View, Int64]),
-                    Exact(vec![Utf8, Utf8, Int64]),
-                    Exact(vec![LargeUtf8, LargeUtf8, Int64]),
-                ],
-                Volatility::Immutable,
-            ),
+            signature: string_count_signature(2),
             aliases: vec![String::from("substring_index")],
         }
     }
@@ -99,7 +90,8 @@ impl ScalarUDFImpl for SubstrIndexFunc {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs { mut args, .. } = args;
+        cast_unsigned_count(&mut args[2])?;
 
         if let (
             ColumnarValue::Array(string_array),
