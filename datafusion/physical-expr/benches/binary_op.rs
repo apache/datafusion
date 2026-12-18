@@ -405,6 +405,113 @@ fn benchmark_conjunction(c: &mut Criterion) {
     }
 }
 
+/// Benchmarks `c0 < x OR url ~ regex`, where the regex runs only on the rows
+/// `c0 < x` leaves undecided when they are few, with and without unused columns.
+///
+/// Run with `cargo bench --bench binary_op -- disjunction`.
+fn benchmark_disjunction(c: &mut Criterion) {
+    const NUM_ROWS: usize = 8192;
+    let mut rng = StdRng::seed_from_u64(0);
+    let urls = generate_test_strings(NUM_ROWS).0;
+
+    for pass_rate in [0.9, 0.5] {
+        let expr = BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c0", 0)),
+                Operator::Lt,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(
+                    (pass_rate * 1000.0) as i32,
+                )))),
+            )),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("url", 1)),
+                Operator::RegexMatch,
+                Arc::new(Literal::new(ScalarValue::from(
+                    r#"^https://(\w+\.)?example\.(com|org)/"#,
+                ))),
+            )),
+        );
+        let c0: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            (0..NUM_ROWS).map(|_| rng.random_range(0..1000)),
+        ));
+
+        for payload_columns in [0, 32] {
+            let mut fields = vec![
+                Field::new("c0", DataType::Int32, false),
+                Field::new("url", DataType::Utf8, false),
+            ];
+            let mut columns =
+                vec![Arc::clone(&c0), Arc::new(StringArray::from(urls.clone()))];
+            for i in 0..payload_columns {
+                fields.push(Field::new(format!("p{i}"), DataType::Int64, false));
+                columns.push(Arc::new(Int64Array::from_iter_values(
+                    (0..NUM_ROWS).map(|_| rng.random()),
+                )));
+            }
+            let batch =
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+            c.bench_function(
+                &format!("disjunction/p{pass_rate}_regex_w{payload_columns}"),
+                |b| b.iter(|| expr.evaluate(black_box(&batch)).unwrap()),
+            );
+        }
+    }
+}
+
+/// Benchmarks building an `AND` chain of `c{i} < 1` conjuncts, which also
+/// happens whenever a dynamic filter is updated. `c64` cycles through 64
+/// columns; the other cases read a different column in each conjunct.
+///
+/// Run with `cargo bench --bench binary_op -- build_conjunction`.
+fn benchmark_build_conjunction(c: &mut Criterion) {
+    let lt = |i: usize| -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new(&format!("c{i}"), i)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ))
+    };
+    let schema = Schema::new(vec![Field::new("c0", DataType::Int32, false)]);
+    let in_list = in_list(
+        Arc::new(Column::new("c0", 0)),
+        (0..10_000)
+            .map(|v| Arc::new(Literal::new(ScalarValue::Int32(Some(v)))) as _)
+            .collect(),
+        &false,
+        &schema,
+    )
+    .unwrap();
+
+    for (name, conjuncts) in [
+        ("k8", (0..8).map(lt).collect::<Vec<_>>()),
+        ("k8_inlist10000", (0..8).map(lt).chain([in_list]).collect()),
+        ("k1024", (0..1024).map(lt).collect()),
+        ("k1024_c64", (0..1024).map(|i| lt(i % 64)).collect()),
+    ] {
+        c.bench_function(&format!("build_conjunction/{name}/left_deep"), |b| {
+            b.iter(|| {
+                black_box(&conjuncts)
+                    .iter()
+                    .cloned()
+                    .reduce(|l, r| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+                    .unwrap()
+            })
+        });
+        c.bench_function(&format!("build_conjunction/{name}/right_deep"), |b| {
+            b.iter(|| {
+                black_box(&conjuncts)
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .reduce(|r, l| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+                    .unwrap()
+            })
+        });
+    }
+}
+
 /// Generate test data with computationally expensive patterns
 fn generate_test_strings(num_rows: usize) -> (Vec<String>, Vec<String>) {
     // Extended URL patterns with query parameters and paths
@@ -557,6 +664,8 @@ criterion_group!(
     benches,
     benchmark_binary_op_in_short_circuit,
     benchmark_conjunction,
+    benchmark_disjunction,
+    benchmark_build_conjunction,
     benchmark_date32_subtract,
     benchmark_date64_subtract
 );
