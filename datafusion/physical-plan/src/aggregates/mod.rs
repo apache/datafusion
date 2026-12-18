@@ -2628,6 +2628,13 @@ impl ExecutionPlan for AggregateExec {
                         has_grouping_set: group_by.has_grouping_set(),
                         dynamic_filter,
                         schema: Some(self.schema.as_ref().try_into()?),
+                        num_groups: u32::try_from(group_by.groups().len()).map_err(
+                            |_| {
+                                datafusion_common::internal_datafusion_err!(
+                                    "too many grouping sets"
+                                )
+                            },
+                        )?,
                     },
                 )),
             ),
@@ -2749,6 +2756,7 @@ impl AggregateExec {
             has_grouping_set,
             dynamic_filter,
             schema,
+            num_groups,
         } = hash_agg.as_ref();
 
         let input =
@@ -2793,9 +2801,27 @@ impl AggregateExec {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let groups = if groups.is_empty() {
-            vec![]
+        let num_groups = *num_groups as usize;
+        let groups = if num_expr == 0 {
+            // With no group expressions `groups` is empty on the wire, so the
+            // number of sets comes from `num_groups`. Plans from older versions
+            // send 0 and still lose the set of `GROUPING SETS (())`.
+            // The SQL planner allows at most 4096 grouping sets.
+            if num_groups > 4096 {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "AggregateNode has {num_groups} grouping sets, more than 4096"
+                ));
+            }
+            vec![vec![]; num_groups]
         } else {
+            if groups.len() % num_expr != 0
+                || (num_groups != 0 && groups.len() != num_expr * num_groups)
+            {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "AggregateNode has {} group flags for {num_expr} group expressions and {num_groups} grouping sets",
+                    groups.len()
+                ));
+            }
             groups
                 .chunks(num_expr)
                 .map(|group| group.to_vec())

@@ -160,6 +160,9 @@ impl serde::Serialize for AggregateExecNode {
         if self.schema.is_some() {
             len += 1;
         }
+        if self.num_groups != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.AggregateExecNode", len)?;
         if !self.group_expr.is_empty() {
             struct_ser.serialize_field("groupExpr", &self.group_expr)?;
@@ -205,6 +208,9 @@ impl serde::Serialize for AggregateExecNode {
         if let Some(v) = self.schema.as_ref() {
             struct_ser.serialize_field("schema", v)?;
         }
+        if self.num_groups != 0 {
+            struct_ser.serialize_field("numGroups", &self.num_groups)?;
+        }
         struct_ser.end()
     }
 }
@@ -238,6 +244,8 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
             "dynamic_filter",
             "dynamicFilter",
             "schema",
+            "num_groups",
+            "numGroups",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -256,6 +264,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
             HasGroupingSet,
             DynamicFilter,
             Schema,
+            NumGroups,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -291,6 +300,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                             "hasGroupingSet" | "has_grouping_set" => Ok(GeneratedField::HasGroupingSet),
                             "dynamicFilter" | "dynamic_filter" => Ok(GeneratedField::DynamicFilter),
                             "schema" => Ok(GeneratedField::Schema),
+                            "numGroups" | "num_groups" => Ok(GeneratedField::NumGroups),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -324,6 +334,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                 let mut has_grouping_set__ = None;
                 let mut dynamic_filter__ = None;
                 let mut schema__ = None;
+                let mut num_groups__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::GroupExpr => {
@@ -410,6 +421,14 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                             }
                             schema__ = map_.next_value()?;
                         }
+                        GeneratedField::NumGroups => {
+                            if num_groups__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("numGroups"));
+                            }
+                            num_groups__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(AggregateExecNode {
@@ -427,6 +446,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                     has_grouping_set: has_grouping_set__.unwrap_or_default(),
                     dynamic_filter: dynamic_filter__,
                     schema: schema__,
+                    num_groups: num_groups__.unwrap_or_default(),
                 })
             }
         }
