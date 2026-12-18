@@ -416,7 +416,8 @@ impl ExecutionPlan for AsOfJoinExec {
             "AsOfJoinExec requires one right partition, found {right_partitions}"
         );
         let left_stream = self.left.execute(partition, Arc::clone(&context))?;
-        let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
+        let metrics = AsOfJoinMetrics::new(partition, &self.metrics)
+            .with_cpu_time(context.session_config().cpu_time_metrics());
         let build_metrics = metrics.clone();
         let right_fut = self.right_fut.try_once(|| {
             let right_stream = self.right.execute(0, Arc::clone(&context))?;

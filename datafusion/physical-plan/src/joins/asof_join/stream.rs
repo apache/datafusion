@@ -184,6 +184,13 @@ pub(super) struct AsOfJoinMetrics {
 }
 
 impl AsOfJoinMetrics {
+    /// Sets whether `elapsed_compute` records thread CPU time, see
+    /// [`BaselineMetrics::with_cpu_time`]
+    pub(super) fn with_cpu_time(mut self, cpu_time: bool) -> Self {
+        self.baseline = self.baseline.with_cpu_time(cpu_time);
+        self
+    }
+
     pub(super) fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
             baseline: BaselineMetrics::new(metrics, partition),
