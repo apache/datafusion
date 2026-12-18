@@ -5,10 +5,10 @@
 //! [`ScalarUDFImpl`] definitions for map_entries function.
 
 use crate::utils::{get_map_entry_field, make_scalar_function};
-use arrow::array::{Array, ArrayRef, ListArray};
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::array::{Array, ArrayRef, ListArray, StructArray};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, cast::as_map_array, exec_err};
+use datafusion_common::{Result, cast::as_map_array, internal_err};
 use datafusion_expr::{
     ArrayFunctionSignature, ColumnarValue, Documentation, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
@@ -76,25 +76,28 @@ impl ScalarUDFImpl for MapEntriesFunc {
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         let [map_type] = take_function_args(self.name(), arg_types)?;
         let map_fields = get_map_entry_field(map_type)?;
+        let key = map_fields[0]
+            .as_ref()
+            .clone()
+            .with_name("key")
+            .with_nullable(false);
+        let value = map_fields[1]
+            .as_ref()
+            .clone()
+            .with_name("value")
+            .with_nullable(true);
+        let fields = Fields::from(vec![key, value]);
         Ok(DataType::List(Arc::new(Field::new_list_field(
-            DataType::Struct(Fields::from(vec![
-                Field::new(
-                    "key",
-                    map_fields.first().unwrap().data_type().clone(),
-                    false,
-                ),
-                Field::new(
-                    "value",
-                    map_fields.get(1).unwrap().data_type().clone(),
-                    true,
-                ),
-            ])),
+            DataType::Struct(fields),
             false,
         ))))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(map_entries_inner)(&args.args)
+        let DataType::List(item) = args.return_field.data_type() else {
+            return internal_err!("map_entries return field must be a List");
+        };
+        make_scalar_function(|args| map_entries_inner(args, item))(&args.args)
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -102,24 +105,18 @@ impl ScalarUDFImpl for MapEntriesFunc {
     }
 }
 
-fn map_entries_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
+fn map_entries_inner(args: &[ArrayRef], item: &FieldRef) -> Result<ArrayRef> {
     let [map_arg] = take_function_args("map_entries", args)?;
-
-    let map_array = match map_arg.data_type() {
-        DataType::Map(_, _) => as_map_array(&map_arg)?,
-        _ => return exec_err!("Argument for map_entries should be a map"),
+    let map = as_map_array(map_arg)?;
+    let DataType::Struct(fields) = item.data_type() else {
+        return internal_err!("map_entries list item must be a Struct");
     };
-
-    Ok(Arc::new(ListArray::new(
-        Arc::new(Field::new_list_field(
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", map_array.key_type().clone(), false),
-                Field::new("value", map_array.value_type().clone(), true),
-            ])),
-            false,
-        )),
-        map_array.offsets().clone(),
-        Arc::new(map_array.entries().clone()),
-        map_array.nulls().cloned(),
-    )))
+    let (_, columns, nulls) = map.entries().clone().into_parts();
+    let entries = StructArray::try_new(fields.clone(), columns, nulls)?;
+    Ok(Arc::new(ListArray::try_new(
+        Arc::clone(item),
+        map.offsets().clone(),
+        Arc::new(entries),
+        map.nulls().cloned(),
+    )?))
 }
