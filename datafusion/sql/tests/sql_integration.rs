@@ -49,7 +49,8 @@ use datafusion_functions_window::{
 use insta::{allow_duplicates, assert_snapshot};
 use rstest::rstest;
 use sqlparser::dialect::{
-    DatabricksDialect, Dialect, GenericDialect, HiveDialect, MySqlDialect,
+    ClickHouseDialect, DatabricksDialect, Dialect, GenericDialect, HiveDialect,
+    MySqlDialect, PostgreSqlDialect, SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 
@@ -543,6 +544,153 @@ fn plan_create_table_check_constraint() {
     CreateMemoryTable: Bare { table: "person" } constraints=[Unique([0])]
       EmptyRelation: rows=0
     "#
+    );
+}
+
+/// The plan's display, or the error without its backtrace
+fn plan_or_error(sql: &str, dialect: &dyn Dialect) -> String {
+    match logical_plan_with_dialect(sql, dialect) {
+        Ok(plan) => plan.to_string(),
+        Err(e) => e.strip_backtrace(),
+    }
+}
+
+#[test]
+fn plan_alter_table() {
+    let plan = |sql| plan_or_error(sql, &GenericDialect {});
+    assert_snapshot!(
+        plan("ALTER TABLE person ADD COLUMN email VARCHAR"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ADD COLUMN email Utf8View]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE IF EXISTS person ADD COLUMN IF NOT EXISTS Score INT NOT NULL DEFAULT 1 + 1"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=true changes:=[ADD COLUMN IF NOT EXISTS score Int32 NOT NULL DEFAULT Int64(1) + Int64(1)]"#
+    );
+    assert_snapshot!(
+        plan(r#"ALTER TABLE person ADD "Score" INT NULL"#),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ADD COLUMN Score Int32]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person DROP COLUMN IF EXISTS a, DROP B"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[DROP COLUMN IF EXISTS a, DROP COLUMN b]"#
+    );
+    assert_snapshot!(
+        plan(r#"ALTER TABLE person RENAME COLUMN First_Name TO "Given""#),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[RENAME COLUMN first_name TO Given]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ALTER COLUMN age SET DATA TYPE BIGINT, ALTER age TYPE DOUBLE"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET DATA TYPE Int64, ALTER COLUMN age SET DATA TYPE Float64]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ALTER COLUMN age SET NOT NULL, ALTER COLUMN age DROP NOT NULL"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET NOT NULL, ALTER COLUMN age DROP NOT NULL]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ALTER COLUMN age SET DEFAULT 0, ALTER COLUMN age DROP DEFAULT"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET DEFAULT Int64(0), ALTER COLUMN age DROP DEFAULT]"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = 4, Flag = true)"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = '4', 'Flag' = 'true')]"#
+    );
+}
+
+#[test]
+fn plan_alter_table_rename() {
+    let plan = |sql| plan_or_error(sql, &GenericDialect {});
+    assert_snapshot!(
+        plan("ALTER TABLE s.person RENAME TO People"),
+        @r#"RenameTable: Partial { schema: "s", table: "person" } to Bare { table: "people" } if exists:=false"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE IF EXISTS person RENAME TO c.s.people"),
+        @r#"RenameTable: Bare { table: "person" } to Full { catalog: "c", schema: "s", table: "people" } if exists:=true"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person RENAME TO people, ADD COLUMN x INT"),
+        @"This feature is not implemented: ALTER TABLE ... RENAME TO can't be combined with other operations"
+    );
+}
+
+#[test]
+fn plan_alter_table_unsupported() {
+    let plan = |sql| plan_or_error(sql, &GenericDialect {});
+    assert_snapshot!(
+        plan("ALTER TABLE person ADD COLUMN x INT PRIMARY KEY"),
+        @"This feature is not implemented: ADD COLUMN with column option PRIMARY KEY is not supported"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ADD COLUMN x INT DEFAULT y"),
+        @"Schema error: No field named y."
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ALTER COLUMN x SET DEFAULT y"),
+        @"Schema error: No field named y."
+    );
+    assert_snapshot!(
+        plan_or_error(
+            "ALTER TABLE person ALTER COLUMN age TYPE BIGINT USING age + 1",
+            &PostgreSqlDialect {}
+        ),
+        @"This feature is not implemented: ALTER COLUMN ... TYPE ... USING is not supported"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person DROP COLUMN age CASCADE"),
+        @"This feature is not implemented: DROP COLUMN with CASCADE or RESTRICT is not supported"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ADD CONSTRAINT c UNIQUE (id)"),
+        @"This feature is not implemented: Unsupported ALTER TABLE operation: ADD CONSTRAINT c UNIQUE (id)"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person SET (fillfactor = 70)"),
+        @"This feature is not implemented: Unsupported ALTER TABLE operation: SET (fillfactor = 70)"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person SET TBLPROPERTIES ('k' = 'a' || 'b')"),
+        @"Error during planning: TBLPROPERTIES value for 'k' must be a literal, got 'a' || 'b'"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person SET TBLPROPERTIES ('k' = 'a', 'k' = 'b')"),
+        @"Error during planning: TBLPROPERTIES sets 'k' more than once"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE ONLY person ADD COLUMN x INT"),
+        @"This feature is not implemented: ALTER TABLE ONLY is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error("ALTER TABLE person ADD COLUMN x INT FIRST", &MySqlDialect {}),
+        @"This feature is not implemented: ADD COLUMN with FIRST or AFTER is not supported"
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person ALTER COLUMN id TYPE UUID"),
+        @"This feature is not implemented: ALTER COLUMN ... TYPE UUID is not supported: the type has field metadata"
+    );
+    assert_snapshot!(
+        plan_or_error(
+            "ALTER TABLE person ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
+            &PostgreSqlDialect {}
+        ),
+        @"This feature is not implemented: ALTER COLUMN ... ADD GENERATED ALWAYS AS IDENTITY is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error(
+            "ALTER ICEBERG TABLE person ADD COLUMN x INT",
+            &SnowflakeDialect {}
+        ),
+        @"This feature is not implemented: ALTER ICEBERG TABLE is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error(
+            "ALTER TABLE person ON CLUSTER c ADD COLUMN x Int32",
+            &ClickHouseDialect {}
+        ),
+        @"This feature is not implemented: ALTER TABLE ... ON CLUSTER is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error("ALTER TABLE person DROP COLUMN x SET LOCATION loc", &HiveDialect {}),
+        @"This feature is not implemented: ALTER TABLE ... SET LOCATION is not supported"
     );
 }
 

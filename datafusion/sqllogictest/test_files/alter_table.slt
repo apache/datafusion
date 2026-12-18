@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+##########
+## ALTER TABLE tests
+##
+## The in-memory catalog supports `RENAME TO`, but not changes to columns or
+## properties. Those reach the catalog only after DataFusion checks them
+## against the table's columns, so these tests cover the checks.
+##########
+
+statement ok
+CREATE TABLE t (a INT, b VARCHAR) AS VALUES (1, 'x'), (2, 'y');
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t;
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.other (a INT);
+
+## RENAME TO
+
+statement ok
+ALTER TABLE t RENAME TO t2;
+
+query IT rowsort
+SELECT * FROM t2;
+----
+1 x
+2 y
+
+statement error DataFusion error: Error during planning: table 'datafusion.public.t' not found
+SELECT * FROM t;
+
+# A qualified new name in the same schema
+statement ok
+ALTER TABLE datafusion.public.t2 RENAME TO public.t;
+
+query IT rowsort
+SELECT * FROM t;
+----
+1 x
+2 y
+
+# An unqualified new name stays in the table's schema
+statement ok
+ALTER TABLE s.other RENAME TO renamed;
+
+query I
+SELECT count(*) FROM s.renamed;
+----
+0
+
+statement error DataFusion error: Error during planning: table 'datafusion.s.other' not found
+SELECT * FROM s.other;
+
+statement error DataFusion error: This feature is not implemented: Renaming table 't' to 's.t' in another schema is not supported
+ALTER TABLE t RENAME TO s.t;
+
+statement error DataFusion error: Execution error: The table v already exists
+ALTER TABLE t RENAME TO v;
+
+statement error DataFusion error: Execution error: Table 'missing' doesn't exist.
+ALTER TABLE missing RENAME TO other;
+
+statement ok
+ALTER TABLE IF EXISTS missing RENAME TO other;
+
+statement error DataFusion error: Execution error: ALTER TABLE can't change view 'v'
+ALTER TABLE v RENAME TO w;
+
+## Column and property changes
+
+statement error DataFusion error: This feature is not implemented: ALTER TABLE is not supported for table 't'
+ALTER TABLE t ADD COLUMN c INT;
+
+statement error DataFusion error: This feature is not implemented: ALTER TABLE is not supported for table 't'
+ALTER TABLE t SET TBLPROPERTIES ('k' = 'v');
+
+statement error DataFusion error: Execution error: Column 'a' already exists in table 't'
+ALTER TABLE t ADD COLUMN a INT;
+
+statement error DataFusion error: Execution error: Column 'c' already exists in table 't'
+ALTER TABLE t ADD COLUMN c INT, ADD COLUMN c BIGINT;
+
+statement error DataFusion error: Execution error: Column 'missing' doesn't exist in table 't'
+ALTER TABLE t DROP COLUMN missing;
+
+statement error DataFusion error: Execution error: Column 'a' doesn't exist in table 't'
+ALTER TABLE t DROP COLUMN a, ALTER COLUMN a SET NOT NULL;
+
+statement error DataFusion error: Execution error: Column 'b' already exists in table 't'
+ALTER TABLE t RENAME COLUMN a TO b;
+
+statement error DataFusion error: Execution error: Column 'missing' doesn't exist in table 't'
+ALTER TABLE t RENAME COLUMN missing TO c;
+
+statement error DataFusion error: Execution error: Column 'a' doesn't exist in table 't'
+ALTER TABLE t RENAME COLUMN a TO c, ALTER COLUMN a TYPE BIGINT;
+
+statement error DataFusion error: Execution error: Column 'missing' doesn't exist in table 't'
+ALTER TABLE t ALTER COLUMN missing DROP DEFAULT;
+
+# Changes that IF EXISTS and IF NOT EXISTS make no-ops don't reach the catalog
+statement ok
+ALTER TABLE t DROP COLUMN IF EXISTS missing, ADD COLUMN IF NOT EXISTS a BIGINT;
+
+statement ok
+ALTER TABLE IF EXISTS missing ADD COLUMN c INT;
+
+statement error DataFusion error: Execution error: Table 'missing' doesn't exist.
+ALTER TABLE missing ADD COLUMN c INT;
+
+statement error DataFusion error: Execution error: ALTER TABLE can't change view 'v'
+ALTER TABLE v ADD COLUMN c INT;
+
+statement ok
+DROP VIEW v;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+DROP TABLE s.renamed;
+
+statement ok
+DROP SCHEMA s;

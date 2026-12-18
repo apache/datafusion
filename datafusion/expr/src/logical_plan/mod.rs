@@ -21,10 +21,10 @@ pub use builder::{
     union, wrap_projection_for_join_if_necessary,
 };
 pub use ddl::{
-    CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,
-    CreateFunction, CreateFunctionBody, CreateIndex, CreateMemoryTable, CreateView,
-    DdlStatement, DropCatalog, DropCatalogSchema, DropFunction, DropTable, DropView,
-    OperateFunctionArg,
+    AlterTable, CreateCatalog, CreateCatalogSchema, CreateExternalCatalog,
+    CreateExternalTable, CreateFunction, CreateFunctionBody, CreateIndex,
+    CreateMemoryTable, CreateView, DdlStatement, DropCatalog, DropCatalogSchema,
+    DropFunction, DropTable, DropView, OperateFunctionArg, RenameTable, TableChange,
 };
 pub use dml::{
     DmlStatement, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp,
