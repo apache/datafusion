@@ -14,6 +14,24 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### New `fun_type_name` field on physical function proto nodes
+
+`PhysicalScalarUdfNode`, `PhysicalHigherOrderUdfNode`,
+`PhysicalAggregateExprNode`, and `PhysicalWindowExprNode` in
+`datafusion-proto-models` gained an `optional string fun_type_name` field for
+stateful functions that serialize their own state ([#28009]). Exhaustive struct
+literals must set `fun_type_name: None` to keep the previous behavior. Binary
+protobuf remains backward compatible, but older `pbjson` JSON deserializers
+reject `funTypeName` when a function opts in.
+
+On `ExecutionPlanEncodeCtx` and `ExecutionPlanDecodeCtx`, the bytes-only
+`encode_ud{f,af,wf}` and `decode_ud{f,af,wf}` methods are deprecated in favor of
+`encode_udaf_definition`, `encode_udwf_definition`, `decode_udaf_definition`,
+and `decode_udwf_definition` (and `encode_expr` / `decode_expr` for scalar
+functions).
+
+[#28009]: https://github.com/apache/datafusion/pull/28009
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between
