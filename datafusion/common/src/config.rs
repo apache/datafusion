@@ -1395,6 +1395,21 @@ config_namespace! {
         /// parquet reader setting. 0 means no caching.
         pub max_predicate_cache_size: Option<usize>, default = None
 
+        /// (reading) If set, fetch data of a Parquet file ahead of the
+        /// decoder. The value bounds the total bytes that the scan of one file
+        /// has fetched and not yet released, including the data being
+        /// decoded. If unset, the scan fetches data when the decoder needs it.
+        ///
+        /// The bound applies per partition. Each partition of a scan reads its
+        /// files one after another and has its own budget. The memory pool
+        /// bounds the total of all partitions.
+        ///
+        /// The scan can fetch the current row group whole even if it is larger
+        /// than this value. Byte ranges that the decoder asks for and that
+        /// read-ahead did not fetch are fetched even if they exceed this
+        /// value. Read-ahead takes only the memory that the memory pool grants.
+        pub read_ahead_bytes: Option<usize>, default = None
+
         /// Maximum number of input values in an `IN (...)` list eligible for
         /// min/max pruning. Lists above this cap, or a cap of 0, skip this
         /// rewrite; other predicates and Bloom-filter pruning remain available.

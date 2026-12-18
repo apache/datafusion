@@ -317,7 +317,8 @@ pub struct ParquetSource {
     ///
     /// [`ParquetOptions::enable_exact_reverse_scan`]: datafusion_common::config::ParquetOptions::enable_exact_reverse_scan
     reverse_rows: bool,
-    /// Pool charged for the row group a `reverse_rows` scan buffers. Set by
+    /// Pool charged for the row group a `reverse_rows` scan buffers and for
+    /// the bytes of `read_ahead_bytes`. Set by
     /// [`FileSource::with_memory_pool`] when the scan is opened.
     memory_pool: Option<Arc<dyn MemoryPool>>,
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
@@ -660,6 +661,11 @@ impl FileSource for ParquetSource {
                 .global
                 .row_group_range_assignment,
             reverse_row_groups: self.reverse_row_groups,
+            read_ahead_bytes: self
+                .table_parquet_options
+                .global
+                .read_ahead_bytes
+                .map(|bytes| bytes as u64),
             reverse_rows: self.reverse_rows,
             memory_pool: self.memory_pool.clone(),
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
@@ -710,13 +716,16 @@ impl FileSource for ParquetSource {
         Arc::new(conf)
     }
 
-    /// Only a `reverse_rows` scan buffers between batches: it holds one row
-    /// group, which is charged to the pool.
+    /// Two scans hold data between batches, and charge it to the pool: a
+    /// `reverse_rows` scan holds one row group, and a scan with
+    /// `read_ahead_bytes` holds the bytes that it fetched ahead.
     fn with_memory_pool(
         &self,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> Option<Arc<dyn FileSource>> {
-        if !self.reverse_rows {
+        if !self.reverse_rows
+            && self.table_parquet_options.global.read_ahead_bytes.is_none()
+        {
             return None;
         }
         let mut conf = self.clone();
