@@ -514,38 +514,38 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
             return Ok(());
         };
 
-        if narrowed.downcast_ref::<Literal>().is_some() {
-            // The path is missing from the file, so the access reads as null.
-            // A missing nullable parent fills its whole subtree with nulls.
-            // An empty source skips the overlap check.
-            let DataType::Struct(logical) = cast.target_field().data_type() else {
-                return Ok(());
+        // Check selected ancestors before another narrowing can discard their cast.
+        let DataType::Struct(logical) = cast.target_field().data_type() else {
+            return Ok(());
+        };
+        let (mut logical, mut physical_path) = (logical, physical);
+        for key in field_path {
+            let Some((_, logical_field)) = logical.find(key) else {
+                break;
             };
-            let (mut logical, mut physical) = (logical, physical);
-            for key in field_path {
-                let Some((_, logical_field)) = logical.find(key) else {
-                    return Ok(());
-                };
-                let Some((_, physical_field)) = physical.find(key) else {
-                    return parent.with_context(validate_struct_compatibility(
-                        &[],
-                        &[Arc::clone(logical_field)],
-                    ));
-                };
-                if physical_field.is_nullable() && !logical_field.is_nullable() {
-                    return parent.with_context(validate_struct_compatibility(
-                        std::slice::from_ref(physical_field),
-                        std::slice::from_ref(logical_field),
-                    ));
-                }
-                match (logical_field.data_type(), physical_field.data_type()) {
-                    (DataType::Struct(l), DataType::Struct(p)) => {
-                        logical = l;
-                        physical = p;
-                    }
-                    _ => return Ok(()),
-                }
+            let Some((_, physical_field)) = physical_path.find(key) else {
+                // A missing nullable parent fills its whole subtree with nulls.
+                // An empty source skips the overlap check.
+                return parent.with_context(validate_struct_compatibility(
+                    &[],
+                    &[Arc::clone(logical_field)],
+                ));
+            };
+            if physical_field.is_nullable() && !logical_field.is_nullable() {
+                return parent.with_context(validate_struct_compatibility(
+                    std::slice::from_ref(physical_field),
+                    std::slice::from_ref(logical_field),
+                ));
             }
+            match (logical_field.data_type(), physical_field.data_type()) {
+                (DataType::Struct(l), DataType::Struct(p)) => {
+                    logical = l;
+                    physical_path = p;
+                }
+                _ => break,
+            }
+        }
+        if narrowed.downcast_ref::<Literal>().is_some() {
             return Ok(());
         }
 
@@ -2807,73 +2807,119 @@ mod tests {
         );
     }
 
-    /// A key path whose leaf is missing from the file still resolves to a
-    /// typed null literal.
     #[test]
-    fn test_narrow_struct_cast_flattened_field_path_missing_leaf() {
+    fn test_narrow_struct_cast_preserves_ancestor_nullability() {
         for (physical_nullable, logical_nullable, rejects_ancestor) in [
             (true, false, true),
             (false, false, false),
             (false, true, false),
             (true, true, false),
         ] {
-            let (logical_schema, physical_schema) = struct_schemas(
-                vec![Field::new(
-                    "inner",
-                    DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
-                    physical_nullable,
-                )],
-                vec![Field::new(
-                    "inner",
-                    DataType::Struct(
+            for missing in [true, false] {
+                let (logical_schema, physical_schema) = struct_schemas(
+                    vec![Field::new(
+                        "inner",
+                        DataType::Struct(
+                            vec![Field::new(
+                                if missing { "x" } else { "y" },
+                                DataType::Int32,
+                                true,
+                            )]
+                            .into(),
+                        ),
+                        physical_nullable,
+                    )],
+                    vec![Field::new(
+                        "inner",
+                        DataType::Struct(
+                            vec![
+                                Field::new("x", DataType::Int32, true),
+                                Field::new("y", DataType::Utf8, true),
+                            ]
+                            .into(),
+                        ),
+                        logical_nullable,
+                    )],
+                );
+
+                let adapter = DefaultPhysicalExprAdapterFactory
+                    .create(Arc::clone(&logical_schema), Arc::clone(&physical_schema))
+                    .unwrap();
+                for chained in [false, true] {
+                    let args: Vec<Arc<dyn PhysicalExpr>> = if chained {
                         vec![
-                            Field::new("x", DataType::Int32, true),
-                            Field::new("y", DataType::Utf8, true),
+                            get_field_expr(&logical_schema, "s", "inner"),
+                            Arc::new(Literal::new(ScalarValue::from("y"))),
                         ]
-                        .into(),
-                    ),
-                    logical_nullable,
-                )],
-            );
-
-            let adapter = DefaultPhysicalExprAdapterFactory
-                .create(Arc::clone(&logical_schema), Arc::clone(&physical_schema))
-                .unwrap();
-            let expr = Arc::new(
-                ScalarFunctionExpr::try_new(
-                    Arc::new(datafusion_expr::ScalarUDF::from(GetFieldFunc::new())),
-                    vec![
-                        Arc::new(Column::new("s", 0)),
-                        Arc::new(Literal::new(ScalarValue::from("inner"))),
-                        Arc::new(Literal::new(ScalarValue::from("y"))),
-                    ],
-                    &logical_schema,
-                    Arc::new(datafusion_common::config::ConfigOptions::default()),
-                )
-                .unwrap(),
-            ) as Arc<dyn PhysicalExpr>;
-
-            if rejects_ancestor {
-                let whole_struct_error = adapter
-                    .rewrite(Arc::new(Column::new("s", 0)))
-                    .unwrap_err()
-                    .to_string();
-                assert_contains!(
-                    &whole_struct_error,
-                    "Cannot cast nullable struct field 'inner' to non-nullable field"
-                );
-                assert_eq!(
-                    adapter.rewrite(expr).unwrap_err().to_string(),
-                    whole_struct_error
-                );
-            } else {
-                let rewritten = adapter.rewrite(expr).unwrap();
-                assert!(matches!(
-                    rewritten
-                        .evaluate(&RecordBatch::new_empty(physical_schema))
+                    } else {
+                        vec![
+                            Arc::new(Column::new("s", 0)),
+                            Arc::new(Literal::new(ScalarValue::from("inner"))),
+                            Arc::new(Literal::new(ScalarValue::from("y"))),
+                        ]
+                    };
+                    let expr = Arc::new(
+                        ScalarFunctionExpr::try_new(
+                            Arc::new(datafusion_expr::ScalarUDF::from(
+                                GetFieldFunc::new(),
+                            )),
+                            args,
+                            &logical_schema,
+                            Arc::new(datafusion_common::config::ConfigOptions::default()),
+                        )
                         .unwrap(),
-                    datafusion_expr::ColumnarValue::Scalar(ScalarValue::Utf8(None))
-                ));
+                    ) as Arc<dyn PhysicalExpr>;
+
+                    if rejects_ancestor {
+                        let whole_struct_error = adapter
+                            .rewrite(Arc::new(Column::new("s", 0)))
+                            .unwrap_err()
+                            .to_string();
+                        assert_contains!(
+                            &whole_struct_error,
+                            "Cannot cast nullable struct field 'inner' to non-nullable field"
+                        );
+                        assert_eq!(
+                            adapter.rewrite(expr).unwrap_err().to_string(),
+                            whole_struct_error
+                        );
+                    } else {
+                        let rewritten = adapter.rewrite(expr).unwrap();
+                        let DataType::Struct(outer_fields) =
+                            physical_schema.field(0).data_type()
+                        else {
+                            unreachable!()
+                        };
+                        let DataType::Struct(inner_fields) = outer_fields[0].data_type()
+                        else {
+                            unreachable!()
+                        };
+                        let batch = RecordBatch::try_new(
+                            Arc::clone(&physical_schema),
+                            vec![Arc::new(StructArray::new(
+                                outer_fields.clone(),
+                                vec![Arc::new(StructArray::new(
+                                    inner_fields.clone(),
+                                    vec![Arc::new(Int32Array::from(vec![42]))],
+                                    None,
+                                ))],
+                                None,
+                            ))],
+                        )
+                        .unwrap();
+                        let actual =
+                            rewritten.evaluate(&batch).unwrap().into_array(1).unwrap();
+                        assert_eq!(
+                            actual.to_data(),
+                            StringArray::from(vec![if missing {
+                                None
+                            } else {
+                                Some("42")
+                            }])
+                            .to_data()
+                        );
+                    }
+                }
             }
         }
     }
