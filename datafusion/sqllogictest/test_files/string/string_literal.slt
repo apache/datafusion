@@ -85,6 +85,59 @@ phabet al NULL
 query error Can't cast value 18446744073709551615 to type Int64
 SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
 
+# The other string slicing functions also accept UInt64 counts from expressions.
+query TTT
+SELECT left('abcd', cardinality(arr)),
+       right('abcd', cardinality(arr)),
+       substr_index('a.b.c', '.', cardinality(arr))
+FROM (VALUES ([1, 2]), ([1])) AS t(arr)
+ORDER BY cardinality(arr)
+----
+a d a
+ab cd a.b
+
+# String representations are preserved for matching arguments.
+query TTT
+SELECT arrow_typeof(left(arrow_cast('abcd', 'Utf8'), arrow_cast(2, 'UInt64'))),
+       arrow_typeof(right(arrow_cast('abcd', 'LargeUtf8'), arrow_cast(2, 'UInt64'))),
+       arrow_typeof(substr_index(arrow_cast('a.b.c', 'Utf8View'),
+                                 arrow_cast('.', 'Utf8View'), arrow_cast(2, 'UInt64')))
+----
+Utf8 LargeUtf8 Utf8View
+
+# Negative and NULL counts continue to work.
+query TTTTTT
+SELECT left('abcd', arrow_cast(-1, 'Int8')), right('abcd', arrow_cast(-1, 'Int8')),
+       substr_index('a.b.c', '.', arrow_cast(-1, 'Int8')),
+       left('abcd', arrow_cast(NULL, 'UInt64')), right('abcd', arrow_cast(NULL, 'UInt64')),
+       substr_index('a.b.c', '.', arrow_cast(NULL, 'UInt64'))
+----
+abc bcd c NULL NULL NULL
+
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT left('abcd', arrow_cast(18446744073709551615, 'UInt64'))
+
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT right('abcd', arrow_cast(18446744073709551615, 'UInt64'))
+
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT substr_index('a.b.c', '.', arrow_cast(18446744073709551615, 'UInt64'))
+
+# A varying delimiter and count exercise the array path.
+query T
+SELECT substring_index(arrow_cast(txt, 'LargeUtf8'), arrow_cast(delim, 'Utf8'), n)
+FROM (VALUES ('a.b.c', '.', arrow_cast(2, 'UInt64')),
+             ('d-e-f', '-', arrow_cast(1, 'UInt64'))) AS t(txt, delim, n)
+ORDER BY txt
+----
+a.b
+d
+
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT left('abcd', n)
+FROM (VALUES (arrow_cast(2, 'UInt64')),
+             (arrow_cast(18446744073709551615, 'UInt64'))) AS t(n)
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),

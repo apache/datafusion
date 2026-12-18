@@ -16,10 +16,35 @@ use datafusion_common::cast::{
     as_generic_string_array, as_int64_array, as_string_view_array,
 };
 use datafusion_common::exec_err;
-use datafusion_expr::ColumnarValue;
+use datafusion_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
+
+pub(super) fn string_count_signature(string_args: usize) -> Signature {
+    Signature::one_of(
+        [DataType::Int64, DataType::UInt64]
+            .into_iter()
+            .flat_map(|count| {
+                [DataType::Utf8View, DataType::Utf8, DataType::LargeUtf8]
+                    .into_iter()
+                    .map(move |text| {
+                        let mut args = vec![text; string_args];
+                        args.push(count.clone());
+                        TypeSignature::Exact(args)
+                    })
+            })
+            .collect(),
+        Volatility::Immutable,
+    )
+}
+
+pub(super) fn cast_unsigned_count(count: &mut ColumnarValue) -> Result<()> {
+    if count.data_type() == DataType::UInt64 {
+        *count = count.cast_to(&DataType::Int64, None)?;
+    }
+    Ok(())
+}
 
 /// If `cv` is a non-null scalar string, return its value.
 pub(crate) fn try_as_scalar_str(cv: &ColumnarValue) -> Option<&str> {
