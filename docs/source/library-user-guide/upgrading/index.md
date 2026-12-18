@@ -152,6 +152,25 @@ SET spark.map_key_dedup_policy = 'LAST_WIN';
 [#27337]: https://github.com/apache/datafusion/pull/27337
 [#27371]: https://github.com/apache/datafusion/pull/27371
 
+### `ConfigOptions::entries` and `TableOptions::entries` prefix extension keys
+
+`ConfigOptions::entries` and `TableOptions::entries` now return the options of
+an extension with the extension's prefix, so that each entry can be passed back
+to `ConfigOptions::set` ([#28300]). Code that looks up an extension's entries by
+their unprefixed keys should use the prefixed keys:
+
+```rust,ignore
+// Before
+let entry = config.entries().into_iter().find(|e| e.key == "batch_limit");
+// After
+let entry = config.entries().into_iter().find(|e| e.key == "my_ext.batch_limit");
+```
+
+`SHOW` takes the prefixed key too, as `SET` already does: `SHOW my_ext.batch_limit`
+instead of `SHOW batch_limit`.
+
+[#28300]: https://github.com/apache/datafusion/issues/28300
+
 ### `PruningPredicate` has a statistics key type
 
 `PruningPredicate`, `RequiredColumns` and `PruningPredicateBuilder` have a new
