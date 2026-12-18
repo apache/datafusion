@@ -121,6 +121,15 @@ JOIN (SELECT * FROM dense_probe ORDER BY p) p
 103 12
 104 99
 
+query II rowsort
+SELECT p.k, b.k
+FROM (VALUES (0), (0)) AS b(k)
+RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k;
+----
+0 0
+0 0
+NULL NULL
+
 # Exercise both directories with a seven-row group and a four-row group at a
 # pair-buffer boundary. Misses share probe batches with hits; build rows for
 # the two groups are interleaved and must retain their order during expansion.
