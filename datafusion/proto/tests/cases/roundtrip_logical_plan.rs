@@ -20,7 +20,7 @@ use datafusion::execution::options::{ArrowReadOptions, JsonReadOptions};
 use datafusion::optimizer::Optimizer;
 use datafusion::optimizer::optimize_unions::OptimizeUnions;
 use datafusion_common::parquet_config::{
-    DFParquetWriterVersion, RowGroupRangeAssignment,
+    DFParquetEncoding, DFParquetWriterVersion, RowGroupRangeAssignment,
 };
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_expr::logical_plan::MaterializedCtePlan;
@@ -58,7 +58,7 @@ use datafusion::functions_window::rank::rank_udwf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::*;
 use datafusion::test_util::{TestTableFactory, TestTableProvider};
-use datafusion_common::config::TableOptions;
+use datafusion_common::config::{ParquetColumnOptions, TableOptions};
 use datafusion_common::format::{
     ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
 };
@@ -1229,6 +1229,13 @@ async fn roundtrip_logical_plan_copy_to_parquet() -> Result<()> {
     parquet_format.global.allow_single_file_parallelism = false;
     parquet_format.global.created_by = "test".to_string();
     parquet_format.global.row_group_range_assignment = RowGroupRangeAssignment::Midpoint;
+    parquet_format.column_specific_options.insert(
+        "col1".to_string(),
+        ParquetColumnOptions {
+            encoding: Some(DFParquetEncoding::ByteStreamSplit),
+            ..Default::default()
+        },
+    );
 
     let file_type = format_as_file_type(Arc::new(
         ParquetFormatFactory::new_with_options(parquet_format.clone()),
@@ -1274,6 +1281,10 @@ async fn roundtrip_logical_plan_copy_to_parquet() -> Result<()> {
             assert_eq!(
                 parquet_config.global.row_group_range_assignment,
                 RowGroupRangeAssignment::Midpoint
+            );
+            assert_eq!(
+                parquet_config.column_specific_options["col1"].encoding,
+                Some(DFParquetEncoding::ByteStreamSplit)
             );
         }
         _ => panic!(),
