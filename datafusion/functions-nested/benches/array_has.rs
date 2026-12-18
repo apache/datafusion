@@ -3,9 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
-    ArrayRef, Int64Array, LargeStringArray, ListArray, StringArray, StringViewArray,
+    ArrayRef, Float64Array, Int64Array, LargeStringArray, ListArray, StringArray,
+    StringViewArray,
 };
-use arrow::buffer::OffsetBuffer;
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field};
 use criterion::{
     criterion_group, criterion_main, {BenchmarkId, Criterion},
@@ -50,6 +51,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     bench_array_has_array_null_patterns(c);
     bench_array_has_array_by_size(c);
     bench_array_has_array_by_rows(c);
+    bench_array_has_array_nested(c);
 }
 
 /// Invoke `array_has` once with an array (column) needle -- exercises the
@@ -1146,6 +1148,57 @@ fn create_string_scalar_list(size: usize, prefix: &str) -> ScalarValue {
     )
     .unwrap();
     ScalarValue::List(Arc::new(list))
+}
+
+/// `List(List(Int64))` or `List(List(Float64))` haystacks with a `List` needle
+/// per row. Values come from `0..3` so that some rows match.
+fn bench_array_has_array_nested(c: &mut Criterion) {
+    let mut group = c.benchmark_group("array_has_array_nested");
+    let rows = 8192;
+    for float in [false, true] {
+        for array_size in [8, 50] {
+            for null_density in [0.0, NULL_DENSITY] {
+                let mut rng = StdRng::seed_from_u64(SEED);
+                let mut inner = |n: usize, null_density: f64| -> ArrayRef {
+                    let values: Vec<i64> = (0..n * NEEDLE_SIZE)
+                        .map(|_| rng.random_range(0..3))
+                        .collect();
+                    let values: ArrayRef = if float {
+                        Arc::new(Float64Array::from_iter_values(
+                            values.iter().map(|&v| v as f64),
+                        ))
+                    } else {
+                        Arc::new(Int64Array::from(values))
+                    };
+                    let nulls = (null_density > 0.0).then(|| {
+                        NullBuffer::from_iter(
+                            (0..n).map(|_| rng.random::<f64>() >= null_density),
+                        )
+                    });
+                    Arc::new(ListArray::new(
+                        Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+                        OffsetBuffer::from_lengths(vec![NEEDLE_SIZE; n]),
+                        values,
+                        nulls,
+                    ))
+                };
+                let elements = inner(rows * array_size, null_density);
+                let needle = inner(rows, 0.0);
+                let haystack: ArrayRef = Arc::new(ListArray::new(
+                    Arc::new(Field::new_list_field(elements.data_type().clone(), true)),
+                    OffsetBuffer::from_lengths(vec![array_size; rows]),
+                    elements,
+                    None,
+                ));
+                let id = format!(
+                    "{}/size={array_size}/nulls={null_density}",
+                    if float { "f64" } else { "i64" }
+                );
+                run_array_needle_case(&mut group, id, haystack, needle, rows);
+            }
+        }
+    }
+    group.finish();
 }
 
 criterion_group!(benches, criterion_benchmark);
