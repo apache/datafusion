@@ -2682,8 +2682,10 @@ fn encode_aggregate_expr(
             &ctx.expr_ctx(),
         )?;
     let name = aggr_expr.fun().name().to_string();
-    // The context already applies `(!buf.is_empty()).then_some(buf)`.
-    let fun_definition = ctx.encode_udaf(aggr_expr.fun())?;
+    let crate::proto::EncodedFunction {
+        payload: fun_definition,
+        type_name: fun_type_name,
+    } = ctx.encode_udaf_definition(aggr_expr.fun())?;
     let human_display = match (aggr_expr.human_display(), aggr_expr.human_display_alias())
     {
         (Some(display), Some(alias)) => encode_human_display_alias(display, alias),
@@ -2705,7 +2707,7 @@ fn encode_aggregate_expr(
                 fun_definition,
                 human_display,
                 is_reversed: aggr_expr.is_reversed(),
-                fun_type_name: None,
+                fun_type_name,
             },
         )),
     })
@@ -2853,8 +2855,11 @@ impl AggregateExec {
                 };
                 // The context owns the payload-to-codec and
                 // registry-to-codec fallback order.
-                let udaf =
-                    ctx.decode_udaf(udaf_name, aggregate.fun_definition.as_deref())?;
+                let udaf = ctx.decode_udaf_definition(
+                    udaf_name,
+                    aggregate.fun_definition.as_deref(),
+                    aggregate.fun_type_name.as_deref(),
+                )?;
                 let (human_display, human_display_alias) =
                     split_human_display_alias(&aggregate.human_display, name);
                 let builder = AggregateExprBuilder::new(udaf, args)
