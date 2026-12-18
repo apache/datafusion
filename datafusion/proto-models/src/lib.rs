@@ -51,12 +51,51 @@ pub mod protobuf {
 pub use generated::datafusion_common;
 pub use registry::ProtoDecoderRegistry;
 
-#[cfg(all(test, feature = "json"))]
+#[cfg(test)]
 mod tests {
-    use crate::protobuf::FileScanExecConf;
+    use prost::Message;
+
+    use crate::protobuf::{
+        PhysicalColumn, PhysicalExprNode, PhysicalWindowExprNode, physical_expr_node,
+    };
 
     #[test]
+    fn physical_expr_window_variant_is_unboxed() {
+        let filter = PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(physical_expr_node::ExprType::Column(PhysicalColumn {
+                name: "b".to_string(),
+                index: 1,
+            })),
+        };
+        let window = PhysicalWindowExprNode {
+            name: "count(a) FILTER (WHERE b)".to_string(),
+            filter: Some(Box::new(filter)),
+            is_reversed: true,
+            ..Default::default()
+        };
+        let expr = PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(physical_expr_node::ExprType::WindowExpr(window)),
+        };
+
+        let bytes = expr.encode_to_vec();
+        let decoded = PhysicalExprNode::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, expr);
+
+        #[cfg(feature = "json")]
+        {
+            let json = serde_json::to_string(&expr).unwrap();
+            let decoded_json: PhysicalExprNode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded_json, expr);
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
     fn file_scan_preserve_order_json_distinguishes_false_from_absent() {
+        use crate::protobuf::FileScanExecConf;
+
         for (json, preserve_order) in
             [(r#"{"preserveOrder":false}"#, Some(false)), ("{}", None)]
         {

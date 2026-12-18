@@ -39,7 +39,25 @@ fn main() -> Result<(), String> {
         prost.display(),
         proto_dir.join("src/generated/prost.rs").display()
     );
-    std::fs::copy(prost, proto_dir.join("src/generated/prost.rs")).unwrap();
+    // `prost-build` boxes every edge of the `PhysicalExprNode` <->
+    // `PhysicalWindowExprNode` cycle. `PhysicalWindowExprNode::filter` is
+    // already boxed, so keep `ExprType::WindowExpr` unboxed to preserve the
+    // 56.0 `PhysicalExprNode` API.
+    let prost_code = std::fs::read_to_string(&prost)
+        .unwrap_or_else(|e| panic!("Cannot read {}: {e}", prost.display()));
+    let boxed_window_expr =
+        "WindowExpr(::prost::alloc::boxed::Box<super::PhysicalWindowExprNode>),";
+    assert!(
+        prost_code.contains(boxed_window_expr),
+        "Expected {boxed_window_expr:?} in {}",
+        prost.display()
+    );
+    let prost_code = prost_code.replacen(
+        boxed_window_expr,
+        "WindowExpr(super::PhysicalWindowExprNode),",
+        1,
+    );
+    std::fs::write(proto_dir.join("src/generated/prost.rs"), prost_code).unwrap();
     std::fs::copy(pbjson, proto_dir.join("src/generated/pbjson.rs")).unwrap();
     std::fs::copy(
         common_path,
