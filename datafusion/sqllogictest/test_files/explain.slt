@@ -369,6 +369,36 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(1), Bytes=Exact(112), [(Col[0]: Null=Exact(0))]]
 05)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Null=Exact(2))]]
 
+# Without distinct counts or ranges, the join estimates that every row of
+# anti_probe has a match, so the estimated null count of the padded column is
+# zero, while no row matches. The null check must not turn that estimate into
+# zero rows.
+statement ok
+CREATE TABLE anti_probe(a INT) AS VALUES (1), (2), (3), (4), (5);
+
+statement ok
+CREATE TABLE anti_build(a INT) AS SELECT CAST(value AS INT) FROM generate_series(6, 15);
+
+query I
+SELECT COUNT(*) FROM anti_probe p LEFT JOIN anti_build b ON p.a = b.a WHERE b.a IS NULL;
+----
+5
+
+query TT
+EXPLAIN SELECT p.a FROM anti_probe p LEFT JOIN anti_build b ON p.a = b.a WHERE b.a IS NULL;
+----
+physical_plan
+01)FilterExec: a@1 IS NULL, projection=[a@0], statistics=[Rows=Inexact(1), Bytes=Absent, [(Col[0]: Null=Inexact(0))]]
+02)--HashJoinExec: mode=CollectLeft, join_type=Left, on=[(a@0, a@0)], statistics=[Rows=Inexact(5), Bytes=Absent, [(Col[0]: Null=Exact(0)),(Col[1]: Null=Inexact(0))]]
+03)----DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(128), [(Col[0]: Null=Exact(0))]]
+04)----DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0], statistics=[Rows=Exact(10), Bytes=Exact(136), [(Col[0]: Null=Exact(0))]]
+
+statement ok
+DROP TABLE anti_probe;
+
+statement ok
+DROP TABLE anti_build;
+
 # A TopK that preserves partitioning keeps up to `fetch` rows from each of its
 # partitions, so its estimate must count all of them, while the merge above it
 # keeps the global limit.
