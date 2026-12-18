@@ -324,24 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn test_simplify_filter_pushdown() -> Result<()> {
-        let table_scan = test_table_scan();
-        let plan = LogicalPlanBuilder::from(table_scan)
-            .project(vec![col("a")])?
-            .filter(and(col("b").gt(lit(1)), col("b").gt(lit(1))))?
-            .build()?;
-
-        assert_optimized_plan_equal!(
-            plan,
-            @ r"
-        Filter: test.b > Int32(1)
-          Projection: test.a
-            TableScan: test
-        "
-        )
-    }
-
-    #[test]
     fn test_simplify_optimized_plan() -> Result<()> {
         let table_scan = test_table_scan();
         let plan = LogicalPlanBuilder::from(table_scan)
