@@ -877,23 +877,23 @@ fn modulo_one_is_zero_type(data_type: &DataType) -> bool {
     }
 }
 
+fn is_chain_op(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Or
+            | Operator::And
+            | Operator::BitwiseAnd
+            | Operator::BitwiseOr
+            | Operator::BitwiseXor
+    )
+}
+
 impl TreeNodeRewriter for Simplifier<'_> {
     type Node = Expr;
 
     fn f_down(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         let chain_op = match &expr {
-            Expr::BinaryExpr(BinaryExpr { op, .. })
-                if matches!(
-                    op,
-                    Operator::Or
-                        | Operator::And
-                        | Operator::BitwiseAnd
-                        | Operator::BitwiseOr
-                        | Operator::BitwiseXor
-                ) =>
-            {
-                Some(*op)
-            }
+            Expr::BinaryExpr(BinaryExpr { op, .. }) if is_chain_op(*op) => Some(*op),
             _ => None,
         };
         self.parent_ops.push(chain_op);
@@ -905,29 +905,19 @@ impl TreeNodeRewriter for Simplifier<'_> {
         let parent_op = self.parent_ops.last().copied().flatten();
         let mut result = self.simplify_node(expr)?;
         if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &result.data
+            && is_chain_op(*op)
             && parent_op != Some(*op)
+            && (is_binary_op(left, *op) || is_binary_op(right, *op))
         {
             let op = *op;
-            match op {
-                Operator::Or
-                | Operator::And
-                | Operator::BitwiseAnd
-                | Operator::BitwiseOr
-                    if is_binary_op(left, op) || is_binary_op(right, op) =>
-                {
-                    let deduped =
-                        deduplicate_idempotent_chain(result.data, op, &self.random_state);
-                    result.transformed |= deduped.transformed;
-                    result.data = deduped.data;
-                }
+            let chain_result = match op {
                 Operator::BitwiseXor => {
-                    let cancelled =
-                        cancel_xor_chain(result.data, self.info, &self.random_state)?;
-                    result.transformed |= cancelled.transformed;
-                    result.data = cancelled.data;
+                    cancel_xor_chain(result.data, self.info, &self.random_state)?
                 }
-                _ => {}
-            }
+                _ => deduplicate_idempotent_chain(result.data, op, &self.random_state),
+            };
+            result.transformed |= chain_result.transformed;
+            result.data = chain_result.data;
         }
         Ok(result)
     }
@@ -1461,6 +1451,21 @@ impl Simplifier<'_> {
                 op: BitwiseXor,
                 right,
             }) if is_zero(&left) && !info.nullable(&right)? => Transformed::yes(*right),
+
+            // A ^ A --> 0 (if A not nullable; 3+ term BitwiseXor chains are cancelled once at chain root)
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: BitwiseXor,
+                right,
+            }) if !is_binary_op(&left, BitwiseXor)
+                && !is_binary_op(&right, BitwiseXor)
+                && left.normalize_eq(&right)
+                && !right.is_volatile()
+                && !info.nullable(&right)? =>
+            {
+                let zero = ScalarValue::new_zero(&info.get_data_type(&right)?)?;
+                Transformed::yes(Expr::Literal(zero, None))
+            }
 
             //
             // Rules for BitwiseShiftRight

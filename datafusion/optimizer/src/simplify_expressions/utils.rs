@@ -170,9 +170,15 @@ pub fn deduplicate_idempotent_chain(
     )
 }
 
+#[derive(Clone, Copy)]
+struct LeafOccurrence {
+    idx: usize,
+    depth: usize,
+}
+
 enum XorOccurrences {
-    One(usize, usize),
-    Many(Vec<(usize, usize)>),
+    One(LeafOccurrence),
+    Many(Vec<LeafOccurrence>),
 }
 
 /// Cancels pairs of identical non-nullable, non-volatile leaves across a maximal
@@ -197,18 +203,19 @@ pub fn cancel_xor_chain(
                 hash: normalized_expr_hash(node, random_state),
                 expr: node,
             };
+            let occurrence = LeafOccurrence {
+                idx: leaf_idx,
+                depth,
+            };
             groups
                 .entry(key)
                 .and_modify(|occ| match occ {
-                    XorOccurrences::One(prev_idx, prev_depth) => {
-                        *occ = XorOccurrences::Many(vec![
-                            (*prev_idx, *prev_depth),
-                            (leaf_idx, depth),
-                        ]);
+                    XorOccurrences::One(prev) => {
+                        *occ = XorOccurrences::Many(vec![*prev, occurrence]);
                     }
-                    XorOccurrences::Many(list) => list.push((leaf_idx, depth)),
+                    XorOccurrences::Many(list) => list.push(occurrence),
                 })
-                .or_insert(XorOccurrences::One(leaf_idx, depth));
+                .or_insert(XorOccurrences::One(occurrence));
             leaf_idx += 1;
         }
     }
@@ -222,17 +229,14 @@ pub fn cancel_xor_chain(
             continue;
         }
         if list.len() % 2 == 0 {
-            drop_indices.extend(list.iter().map(|&(idx, _)| idx));
+            drop_indices.extend(list.iter().map(|occ| occ.idx));
         } else {
             // Keep the shallowest occurrence so outer structure matches pairwise cancellation.
-            let &(keep_idx, _) = list
-                .iter()
-                .min_by_key(|&&(idx, depth)| (depth, idx))
-                .unwrap();
+            let keep = list.iter().min_by_key(|occ| (occ.depth, occ.idx)).unwrap();
             drop_indices.extend(
                 list.iter()
-                    .filter(|&&(idx, _)| idx != keep_idx)
-                    .map(|&(idx, _)| idx),
+                    .filter(|occ| occ.idx != keep.idx)
+                    .map(|occ| occ.idx),
             );
         }
     }
