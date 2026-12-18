@@ -1138,4 +1138,59 @@ mod tests {
         let right_binary = and_binary.right().downcast_ref::<BinaryExpr>().unwrap();
         assert!(is_cast_expr(right_binary.left()));
     }
+
+    fn decimal_cast_schema() -> Schema {
+        Schema::new(vec![Field::new("price", DataType::Decimal128(15, 2), true)])
+    }
+
+    #[test]
+    fn test_decimal_to_integer_try_cast_gate_and_orientation() {
+        let schema = decimal_cast_schema();
+        let column_expr = col("price", &schema).unwrap();
+
+        // Safe TRY_CAST with the literal on the left: Decimal128(15, 2) fits
+        // Int64, so 173665 < TRY_CAST(price AS BIGINT) rewrites to the bucket
+        // upper bound with the swapped operator.
+        let try_cast_expr: Arc<dyn PhysicalExpr> =
+            Arc::new(TryCastExpr::new(Arc::clone(&column_expr), DataType::Int64));
+        let binary_expr = Arc::new(BinaryExpr::new(
+            lit(ScalarValue::Int64(Some(173665))),
+            Operator::Lt,
+            try_cast_expr,
+        ));
+        let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+        assert!(result.transformed);
+        let rewritten = result.data.downcast_ref::<BinaryExpr>().unwrap();
+        assert_eq!(*rewritten.op(), Operator::GtEq);
+        assert!(!is_cast_expr(rewritten.left()));
+        let literal = rewritten.right().downcast_ref::<Literal>().unwrap();
+        assert_eq!(
+            literal.value(),
+            &ScalarValue::Decimal128(Some(17_366_600), 15, 2)
+        );
+
+        // Decimal128(15, 2) overflows Int32, so both CAST and TRY_CAST keep the
+        // cast instead of turning overflow into a Boolean or NULL comparison.
+        for try_cast in [false, true] {
+            let cast_expr: Arc<dyn PhysicalExpr> = if try_cast {
+                Arc::new(TryCastExpr::new(Arc::clone(&column_expr), DataType::Int32))
+            } else {
+                Arc::new(CastExpr::new(
+                    Arc::clone(&column_expr),
+                    DataType::Int32,
+                    None,
+                ))
+            };
+            let binary_expr = Arc::new(BinaryExpr::new(
+                cast_expr,
+                Operator::Eq,
+                lit(ScalarValue::Int32(Some(5))),
+            ));
+            let result = unwrap_cast_in_comparison(binary_expr, &schema).unwrap();
+            assert!(
+                !result.transformed,
+                "unsafe decimal cast must stay (try_cast={try_cast})"
+            );
+        }
+    }
 }
