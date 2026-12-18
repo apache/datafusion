@@ -4,6 +4,7 @@
 
 //! [`SessionState`]: information required to run queries in a session
 
+use indexmap::IndexMap;
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -2236,7 +2237,7 @@ impl SessionContextProvider<'_> {
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: &HashMap<ArgumentName, usize>,
+        arg_names: &IndexMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
         use datafusion_catalog::TableFunctionArgs;
 
@@ -2305,14 +2306,14 @@ impl ContextProvider for SessionContextProvider<'_> {
         name: &str,
         args: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
-        self.plan_table_function_source(name, args, &HashMap::new())
+        self.plan_table_function_source(name, args, &IndexMap::new())
     }
 
     fn get_table_function_source_with_names(
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: HashMap<ArgumentName, usize>,
+        arg_names: IndexMap<ArgumentName, usize>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
         self.plan_table_function_source(name, args, &arg_names)
     }

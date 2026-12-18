@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use indexmap::IndexMap;
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::ready;
 use std::sync::{Arc, LazyLock};
@@ -736,7 +736,7 @@ pub struct TableFunctionArgs<'e, 's> {
     /// Call arguments.
     exprs: &'e [Expr],
     /// Index of each named argument in [`Self::exprs`].
-    arg_names: &'e HashMap<ArgumentName, usize>,
+    arg_names: &'e IndexMap<ArgumentName, usize>,
     /// Session within which the function is called.
     session: &'s dyn Session,
 }
@@ -744,8 +744,8 @@ pub struct TableFunctionArgs<'e, 's> {
 impl<'e, 's> TableFunctionArgs<'e, 's> {
     /// Make a new [`TableFunctionArgs`].
     pub fn new(exprs: &'e [Expr], session: &'s dyn Session) -> Self {
-        static EMPTY_ARG_NAMES: LazyLock<HashMap<ArgumentName, usize>> =
-            LazyLock::new(HashMap::new);
+        static EMPTY_ARG_NAMES: LazyLock<IndexMap<ArgumentName, usize>> =
+            LazyLock::new(IndexMap::new);
         Self {
             exprs,
             arg_names: &EMPTY_ARG_NAMES,
@@ -754,7 +754,10 @@ impl<'e, 's> TableFunctionArgs<'e, 's> {
     }
 
     /// Attach a map from named arguments to their expression indexes.
-    pub fn with_arg_names(mut self, arg_names: &'e HashMap<ArgumentName, usize>) -> Self {
+    pub fn with_arg_names(
+        mut self,
+        arg_names: &'e IndexMap<ArgumentName, usize>,
+    ) -> Self {
         self.arg_names = arg_names;
         self
     }
@@ -765,7 +768,7 @@ impl<'e, 's> TableFunctionArgs<'e, 's> {
     }
 
     /// Get named arguments and their indexes in [`Self::exprs()`].
-    pub fn arg_names(&self) -> &'e HashMap<ArgumentName, usize> {
+    pub fn arg_names(&self) -> &'e IndexMap<ArgumentName, usize> {
         self.arg_names
     }
 

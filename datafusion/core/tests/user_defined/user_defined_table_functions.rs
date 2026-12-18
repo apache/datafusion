@@ -234,12 +234,12 @@ async fn test_udtf_type_coercion() -> Result<()> {
 async fn test_udtf_named_arguments() -> Result<()> {
     use datafusion::datasource::MemTable;
     use datafusion_expr::arguments::ArgumentName;
-    use std::collections::HashMap;
+    use indexmap::IndexMap;
     use std::sync::Mutex;
 
     #[derive(Debug)]
     struct RecordedCall {
-        arg_names: HashMap<ArgumentName, usize>,
+        arg_names: IndexMap<ArgumentName, usize>,
         exprs: Vec<Expr>,
     }
 
@@ -282,7 +282,7 @@ async fn test_udtf_named_arguments() -> Result<()> {
 
         assert_eq!(
             calls[0].arg_names,
-            HashMap::from([
+            IndexMap::from([
                 (
                     ArgumentName {
                         value: "format".to_string(),
@@ -310,7 +310,7 @@ async fn test_udtf_named_arguments() -> Result<()> {
 
         assert_eq!(
             calls[1].arg_names,
-            HashMap::from([
+            IndexMap::from([
                 (
                     ArgumentName {
                         value: "delimiter".to_string(),

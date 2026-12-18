@@ -4,7 +4,7 @@
 
 //! [`ContextProvider`] and [`ExprPlanner`] APIs to customize SQL query planning
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -61,7 +61,7 @@ pub trait ContextProvider {
         &self,
         name: &str,
         args: Vec<Expr>,
-        arg_names: HashMap<ArgumentName, usize>,
+        arg_names: IndexMap<ArgumentName, usize>,
     ) -> Result<Arc<dyn TableSource>> {
         if !arg_names.is_empty() {
             return datafusion_common::plan_err!(

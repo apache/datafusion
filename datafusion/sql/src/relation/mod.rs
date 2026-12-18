@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
@@ -356,10 +356,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         args: Vec<FunctionArg>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
-    ) -> Result<(Vec<Expr>, HashMap<ArgumentName, usize>)> {
+    ) -> Result<(Vec<Expr>, IndexMap<ArgumentName, usize>)> {
         let mut func_args = Vec::with_capacity(args.len());
-        let mut arg_names: HashMap<ArgumentName, usize> =
-            HashMap::with_capacity(args.len());
+        let mut arg_names: IndexMap<ArgumentName, usize> =
+            IndexMap::with_capacity(args.len());
         for (index, arg) in args.into_iter().enumerate() {
             match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
