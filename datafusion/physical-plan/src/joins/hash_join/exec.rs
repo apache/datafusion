@@ -9414,6 +9414,46 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies peak build memory reservations for the `Integer`, `General`, and
+    /// `Dense` specializations of `JoinHashIndex`. See [`JoinIndexMap::try_new`].
+    #[cfg(target_pointer_width = "64")]
+    #[rstest]
+    #[case::integer(DataType::Int32, 100_000, 502)]
+    #[case::general(DataType::Float64, 7, 534)]
+    #[case::dense(DataType::Int32, 7, 182)]
+    #[tokio::test]
+    async fn join_build_duplicate_keys_are_reserved(
+        #[case] data_type: DataType,
+        #[case] max_key: i32,
+        #[case] expected_peak: usize,
+    ) -> Result<()> {
+        use arrow::compute::cast;
+        use datafusion_execution::memory_pool::PeakRecordingPool;
+
+        let keys = Int32Array::from(vec![0, 1, 2, max_key, 0, 1, 2, max_key]);
+        let build = cast(&keys, &data_type)?;
+        let probe = build.slice(0, 1);
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        join_collect(
+            build_single_column_table("k", build),
+            build_single_column_table("k", probe),
+            vec![(Arc::clone(&key), key)],
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+            Arc::new(TaskContext::default().with_runtime(runtime)),
+        )
+        .await?;
+
+        assert_eq!(pool.peak_reserved(), expected_peak);
+        Ok(())
+    }
+
     /// Slices longer than a build batch need a hashes buffer that grows with
     /// the build side, which must be reserved.
     #[tokio::test]
