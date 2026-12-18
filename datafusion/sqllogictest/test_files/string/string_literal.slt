@@ -51,6 +51,40 @@ SELECT substr('alphabet', 3, 20)
 ----
 phabet
 
+# start_pos and length accept any integer type, e.g. UInt64 from cardinality
+# https://github.com/apache/datafusion/issues/28327
+query T
+SELECT substr(NULL, cardinality(NULL))
+----
+NULL
+
+query TTTTTTTT
+SELECT
+    substr('alphabet', arrow_cast(3, 'UInt64')),
+    substr('alphabet', 3, arrow_cast(2, 'UInt64')),
+    substr('alphabet', arrow_cast(3, 'UInt32')),
+    substr('alphabet', arrow_cast(3, 'UInt16')),
+    substr('alphabet', arrow_cast(3, 'UInt8')),
+    substr('alphabet', arrow_cast(3, 'Int16')),
+    substr('alphabet', arrow_cast(3, 'Int8')),
+    substr('alphabet', cardinality([1, 2, 3]))
+----
+phabet ph phabet phabet phabet phabet phabet phabet
+
+# non-constant UInt64, negative narrow signed start, typed unsigned NULL
+query TTT
+SELECT
+    substr('alphabet', cardinality(arr)),
+    substr('alphabet', arrow_cast(-1, 'Int8'), 4),
+    substr('alphabet', arrow_cast(NULL, 'UInt64'))
+FROM (VALUES ([1, 2, 3])) AS t(arr)
+----
+phabet al NULL
+
+# a UInt64 start beyond Int64 range is a cast error, not a silent wrap
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),
@@ -413,6 +447,36 @@ query I
 SELECT character_length(lpad('x', 16385, 'a'));
 ----
 16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT lpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT lpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT lpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT lpad(NULL, 2147483648), lpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error lpad requested length 2147483648 too large
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
 
 # invalid argument count/type and excessive target length
 query error 'lpad' does not support zero arguments
@@ -844,6 +908,36 @@ query I
 SELECT character_length(rpad('x', 16385, 'a'));
 ----
 16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT rpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT rpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT rpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT rpad(NULL, 2147483648), rpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error rpad requested length 2147483648 too large
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
 
 # invalid argument count/type and excessive target length
 query error 'rpad' does not support zero arguments
