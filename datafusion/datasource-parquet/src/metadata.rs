@@ -1404,8 +1404,7 @@ fn num_columns_ordered_across_row_groups(
     let mut mins = vec![];
     let mut maxes = vec![];
     for (num_ordered, sorting_column) in sorting_columns.iter().enumerate() {
-        let Some((min, max)) =
-            row_group_min_max(row_groups, parquet_schema, &resolver, sorting_column)
+        let Some((min, max)) = row_group_min_max(metadata, &resolver, sorting_column)
         else {
             return num_ordered;
         };
@@ -1444,15 +1443,25 @@ fn num_columns_ordered_across_row_groups(
 /// on the side where NULLs sort is NULL. Returns `None` if the statistics do
 /// not provide the values.
 fn row_group_min_max(
-    row_groups: &[RowGroupMetaData],
-    parquet_schema: &SchemaDescriptor,
+    metadata: &ParquetMetaData,
     resolver: &LeafResolver,
     sorting_column: &SortingColumn,
 ) -> Option<(ArrayRef, ArrayRef)> {
+    let row_groups = metadata.row_groups();
+    let file_metadata = metadata.file_metadata();
+    let parquet_schema = file_metadata.schema_descr();
+    let column_orders = file_metadata.column_orders().map(Vec::as_slice);
     let column_index = usize::try_from(sorting_column.column_idx).ok()?;
     let name = parquet_schema.columns().get(column_index)?.name();
     // The statistics must belong to the sorting column
     if resolver.leaf_index(name) != Some(column_index) {
+        return None;
+    }
+    // Bounds written in another order than Arrow's, such as the deprecated
+    // signed byte order, do not bound the rows
+    if has_untrusted_min_max_order(parquet_schema, column_orders, column_index)
+        || has_untrusted_byte_array_stats(parquet_schema, Some(column_index), row_groups)
+    {
         return None;
     }
     let converter = resolver
@@ -1851,6 +1860,65 @@ mod tests {
             for (name, row_groups, expected) in cases {
                 let metadata =
                     create_parquet_metadata(Arc::clone(&descriptor), row_groups);
+
+                let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
+
+                assert_eq!(ordering.is_some(), expected, "{name}");
+            }
+            Ok(())
+        }
+
+        /// String bounds prove the order of rows only when the footer
+        /// declares the unsigned byte order and the bounds use it.
+        #[test]
+        fn test_ordering_across_row_groups_needs_trusted_byte_order() -> Result<()> {
+            use parquet::file::metadata::FileMetaData;
+            use parquet::schema::parser::parse_message_type;
+
+            let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(
+                parse_message_type("message schema { optional binary s (STRING); }")?,
+            )));
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+            let row_group = |min: &str, max: &str, deprecated| {
+                let stats = ParquetStatistics::byte_array(
+                    Some(min.into()),
+                    Some(max.into()),
+                    None,
+                    Some(0),
+                    deprecated,
+                );
+                create_row_group_with_stats(&descriptor, vec![Some(stats)], 2)
+                    .into_builder()
+                    .set_sorting_columns(Some(vec![SortingColumn {
+                        column_idx: 0,
+                        descending: false,
+                        nulls_first: false,
+                    }]))
+                    .build()
+                    .unwrap()
+            };
+            let unsigned = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED);
+
+            for (name, column_order, deprecated, expected) in [
+                ("unsigned order", Some(unsigned), false, true),
+                ("deprecated signed bounds", Some(unsigned), true, false),
+                ("column order missing", None, false, false),
+            ] {
+                let metadata = ParquetMetaData::new(
+                    FileMetaData::new(
+                        1,
+                        4,
+                        None,
+                        None,
+                        Arc::clone(&descriptor),
+                        column_order.map(|order| vec![order]),
+                    ),
+                    vec![
+                        row_group("a", "b", deprecated),
+                        row_group("c", "d", deprecated),
+                    ],
+                );
 
                 let ordering = ordering_from_parquet_metadata(&metadata, &schema)?;
 
