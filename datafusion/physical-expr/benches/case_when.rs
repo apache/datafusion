@@ -166,6 +166,30 @@ fn run_benchmarks(c: &mut Criterion, batch: &RecordBatch) {
         },
     );
 
+    // No expression, when/then/else, NULL then and column reference else
+    c.bench_function(
+        format!(
+            "case_when {}x{}: CASE WHEN c1 <= 500 THEN NULL ELSE c2 END",
+            batch.num_rows(),
+            batch.num_columns()
+        )
+        .as_str(),
+        |b| {
+            let expr = Arc::new(
+                case(
+                    None,
+                    vec![(
+                        make_x_cmp_y(&c1, Operator::LtEq, 500),
+                        lit(ScalarValue::Int32(None)),
+                    )],
+                    Some(Arc::clone(&c2)),
+                )
+                .unwrap(),
+            );
+            b.iter(|| black_box(expr.evaluate(black_box(batch)).unwrap()))
+        },
+    );
+
     // With expression, two when/then branches
     c.bench_function(
         format!(
