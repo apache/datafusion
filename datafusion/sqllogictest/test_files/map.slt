@@ -256,6 +256,7 @@ SELECT MAP(arrow_cast(make_array('POST', 'HEAD', 'PATCH'), 'LargeList(Utf8)'), a
 ----
 {POST: 41, HEAD: 33, PATCH: 30}
 
+# Binary test: map with Binary keys
 query ?
 SELECT MAP(make_array(X'6162', X'6364'), make_array(1, 2));
 ----
