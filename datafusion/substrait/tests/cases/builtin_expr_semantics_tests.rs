@@ -108,4 +108,21 @@ mod tests {
 
         test_scalar_fn_semantics("scalar_fn_logb_expr.substrait.json", expected).await
     }
+
+    /// `100 * x / x` over a `decimal<38,9>` column, with both functions
+    /// declared as `decimal<38,6>`. DataFusion's own rules would give
+    /// `decimal<38,22>`, printed as `100.0000000000000000000000`.
+    #[tokio::test]
+    async fn test_decimal_output_type_semantics() -> Result<()> {
+        let expected = vec![
+            "+------------+",
+            "| result     |",
+            "+------------+",
+            "| 100.000000 |",
+            "+------------+",
+        ];
+
+        test_scalar_fn_semantics("scalar_fn_decimal_output_type.substrait.json", expected)
+            .await
+    }
 }
