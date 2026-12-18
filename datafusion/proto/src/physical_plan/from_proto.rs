@@ -26,6 +26,7 @@ use datafusion_physical_plan::expressions::{
     UnKnownColumn,
 };
 use datafusion_physical_plan::joins::HashExpr;
+use datafusion_physical_plan::joins::key_range_bitmap::KeyRangeBitmapExpr;
 use datafusion_physical_plan::proto::ExecutionPlanDecodeCtx;
 use datafusion_physical_plan::proto::{
     ProtoDecoderRegistry, decode_physical_expr, physical_expr_names,
@@ -299,6 +300,9 @@ pub fn parse_physical_expr_with_converter(
         }
         ExprType::LikeExpr(_) => LikeExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::HashExpr(_) => HashExpr::try_from_proto(proto, &decode_ctx)?,
+        ExprType::KeyRangeBitmap(_) => {
+            KeyRangeBitmapExpr::try_from_proto(proto, &decode_ctx)?
+        }
         ExprType::RangeExpr(_) => RangeExpr::try_from_proto(proto, &decode_ctx)?,
         ExprType::ScalarSubquery(_) => {
             let results = ctx.scalar_subquery_results().ok_or_else(|| {

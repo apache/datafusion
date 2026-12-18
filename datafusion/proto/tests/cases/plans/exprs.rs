@@ -7,15 +7,23 @@
 
 use super::{roundtrip_test, roundtrip_test_and_return};
 use arrow::datatypes::Fields;
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::expressions::{LambdaVariable, Literal, lambda};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, PhysicalSortExpr, SqlSimilarToPattern, binary, col, like, lit,
 };
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::join_hash_map::JoinHashMapU32;
+use datafusion::physical_plan::joins::key_range_bitmap::{
+    KeyRangeBitmap, KeyRangeBitmapExpr,
+};
+use datafusion::physical_plan::joins::{
+    HashExpr, HashTableLookupExpr, Map, SeededRandomState,
+};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RangeExpr;
 use datafusion::physical_plan::{
@@ -426,16 +434,14 @@ fn roundtrip_like() -> Result<()> {
     roundtrip_test(plan)
 }
 
-/// Test that HashTableLookupExpr serializes to lit(true)
+/// Test that HashTableLookupExpr without a pruning bitmap serializes to lit(true)
 ///
 /// HashTableLookupExpr contains a runtime hash table that cannot be serialized.
-/// The serialization code replaces it with lit(true) which is safe because
-/// it's a performance optimization filter, not a correctness requirement.
+/// Without a bitmap to send instead, the serialization code replaces it with
+/// lit(true) which is safe because it's a performance optimization filter, not
+/// a correctness requirement.
 #[test]
 fn roundtrip_hash_table_lookup_expr_to_lit() -> Result<()> {
-    use datafusion::physical_plan::joins::join_hash_map::JoinHashMapU32;
-    use datafusion::physical_plan::joins::{HashTableLookupExpr, Map};
-
     // Create a simple schema and input plan
     let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int64, false)]));
     let input = Arc::new(EmptyExec::new(schema.clone()));
@@ -445,7 +451,7 @@ fn roundtrip_hash_table_lookup_expr_to_lit() -> Result<()> {
     let on_columns = vec![col("col", &schema)?];
     let lookup_expr: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
         on_columns,
-        datafusion::physical_plan::joins::SeededRandomState::with_seed(0),
+        SeededRandomState::with_seed(0),
         None,
         vec![Some(hash_map)],
         "test_lookup".to_string(),
@@ -478,10 +484,56 @@ fn roundtrip_hash_table_lookup_expr_to_lit() -> Result<()> {
     Ok(())
 }
 
+/// A HashTableLookupExpr with a pruning bitmap keeps the bitmap across a
+/// roundtrip, as a KeyRangeBitmapExpr: a consumer in another process can still
+/// prune containers with it, while every row passes, as no hash table is sent.
+#[test]
+fn roundtrip_hash_table_lookup_expr_to_key_range_bitmap() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int64, false)]));
+    let input = Arc::new(EmptyExec::new(schema.clone()));
+
+    let build_keys: ArrayRef = Arc::new(Int64Array::from(vec![3, 12, 42, 97]));
+    let bitmap = KeyRangeBitmap::try_new(
+        &build_keys,
+        &ScalarValue::Int64(Some(3)),
+        &ScalarValue::Int64(Some(97)),
+        4,
+    )
+    .expect("sparse keys build a bitmap");
+    let hash_map = Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0))));
+    let lookup_expr: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
+        vec![col("col", &schema)?],
+        SeededRandomState::with_seed(0),
+        None,
+        vec![Some(hash_map)],
+        "test_lookup".to_string(),
+        Some(Arc::new(bitmap)),
+    )?);
+    let filter = Arc::new(FilterExec::try_new(lookup_expr, input)?);
+
+    let ctx = SessionContext::new();
+    let codec = DefaultPhysicalExtensionCodec {};
+    let proto = PhysicalPlanNode::try_from_physical_plan(filter, &codec)?;
+    let result = proto.try_into_physical_plan(&ctx.task_ctx(), &codec)?;
+
+    let predicate = result.downcast_ref::<FilterExec>().unwrap().predicate();
+    let bitmap = predicate
+        .downcast_ref::<KeyRangeBitmapExpr>()
+        .expect("the lookup becomes its key range bitmap")
+        .bitmap();
+    assert!(bitmap.may_contain_range(40, 45));
+    assert!(!bitmap.may_contain_range(50, 60));
+
+    let probe = RecordBatch::new_empty(schema);
+    assert!(matches!(
+        predicate.evaluate(&probe)?,
+        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+    ));
+    Ok(())
+}
+
 #[test]
 fn roundtrip_hash_expr() -> Result<()> {
-    use datafusion::physical_plan::joins::{HashExpr, SeededRandomState};
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Utf8, false),
