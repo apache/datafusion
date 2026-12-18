@@ -1562,12 +1562,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let all_valid_exprs: Vec<Expr> = column_exprs_post_aggr
             .iter()
             .cloned()
-            .chain(select_exprs_post_aggr.iter().filter_map(|e| {
-                if let Expr::Alias(alias) = e {
+            .chain(select_exprs_post_aggr.iter().filter_map(|e| match e {
+                Expr::Alias(alias) => {
                     Some(Expr::Column(Column::new_unqualified(alias.name.clone())))
-                } else {
-                    None
                 }
+                Expr::Column(_) => None,
+                // DISTINCT ON resolves sort names again against its input, where
+                // a same-named input column can win over the SELECT output.
+                _ if on_exprs.is_empty() => Some(Expr::Column(Column::new_unqualified(
+                    e.schema_name().to_string(),
+                ))),
+                _ => None,
             }))
             .collect();
 
