@@ -159,6 +159,8 @@ pub struct SelectBuilder {
     flatten_table_aliases: Vec<String>,
     /// Depth of explicitly named subqueries currently being rendered.
     subquery_alias_depth: usize,
+    /// Set once a `Join` is rendered into this SELECT.
+    pub(super) inside_join_input: bool,
 }
 
 /// Prefix used for auto-generated LATERAL FLATTEN table aliases.
@@ -425,6 +427,7 @@ impl SelectBuilder {
             flatten_alias_counter: 0,
             flatten_table_aliases: Vec::new(),
             subquery_alias_depth: 0,
+            inside_join_input: false,
         }
     }
 }

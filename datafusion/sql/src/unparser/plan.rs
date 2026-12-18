@@ -156,6 +156,9 @@ impl<'a> UnparserAggScope<'a> {
 struct DerivedInputScope<'a> {
     alias: &'static str,
     schema: &'a DFSchema,
+    /// Leave columns whose name appears more than once in `schema` as they
+    /// are: they cannot be told apart through the derived relation.
+    skip_duplicate_names: bool,
 }
 
 impl Unparser<'_> {
@@ -482,6 +485,7 @@ impl Unparser<'_> {
             return Some(DerivedInputScope {
                 alias,
                 schema: plan.schema().as_ref(),
+                skip_duplicate_names: false,
             });
         }
 
@@ -508,6 +512,7 @@ impl Unparser<'_> {
                 .then_some(DerivedInputScope {
                     alias,
                     schema: projection.input.schema().as_ref(),
+                    skip_duplicate_names: false,
                 })
             }
             // when a filter references aliases from its input, we add a subquery around it to
@@ -516,6 +521,7 @@ impl Unparser<'_> {
                 Some(DerivedInputScope {
                     alias: "derived_projection",
                     schema: filter.input.schema().as_ref(),
+                    skip_duplicate_names: false,
                 })
             }
             LogicalPlan::Filter(filter) => {
@@ -545,7 +551,10 @@ impl Unparser<'_> {
         query: &QueryBuilder,
         select: &SelectBuilder,
     ) -> Option<DerivedInputScope<'a>> {
-        if select.inside_subquery_alias() || select.already_projected() {
+        if select.inside_subquery_alias()
+            || select.inside_join_input
+            || select.already_projected()
+        {
             return None;
         }
         Self::find_stacked_limit_scope(input, query.has_limit_or_offset())
@@ -562,20 +571,11 @@ impl Unparser<'_> {
                     limit.skip.is_some() || limit.fetch.is_some(),
                 )
             }
-            LogicalPlan::Limit(_) => {
-                let schema = input.schema().as_ref();
-                let mut names = HashSet::with_capacity(schema.fields().len());
-                // Duplicate names (e.g. from a join) cannot be told apart
-                // through the derived relation.
-                schema
-                    .fields()
-                    .iter()
-                    .all(|field| names.insert(field.name()))
-                    .then_some(DerivedInputScope {
-                        alias: "derived_limit",
-                        schema,
-                    })
-            }
+            LogicalPlan::Limit(_) => Some(DerivedInputScope {
+                alias: "derived_limit",
+                schema: input.schema().as_ref(),
+                skip_duplicate_names: true,
+            }),
             LogicalPlan::Filter(filter) => {
                 Self::find_stacked_limit_scope(filter.input.as_ref(), has_limit_or_offset)
             }
@@ -587,6 +587,21 @@ impl Unparser<'_> {
                 repartition.input.as_ref(),
                 has_limit_or_offset,
             ),
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                Self::find_stacked_limit_scope(input.as_ref(), has_limit_or_offset)
+            }
+            // `unparse_table_scan_pushdown` turns a pushed-down fetch or skip
+            // into a Limit.
+            LogicalPlan::TableScan(scan)
+                if has_limit_or_offset
+                    && (scan.fetch.is_some() || scan.skip.is_some()) =>
+            {
+                Some(DerivedInputScope {
+                    alias: "derived_limit",
+                    schema: scan.projected_schema.as_ref(),
+                    skip_duplicate_names: true,
+                })
+            }
             _ => None,
         }
     }
@@ -599,6 +614,34 @@ impl Unparser<'_> {
         let Some(scope) = scope else {
             return Ok(expr);
         };
+        if scope.skip_duplicate_names {
+            let mut names = HashSet::with_capacity(scope.schema.fields().len());
+            let duplicates: HashSet<&String> = scope
+                .schema
+                .fields()
+                .iter()
+                .map(|field| field.name())
+                .filter(|name| !names.insert(*name))
+                .collect();
+            if !duplicates.is_empty() {
+                let scope = DerivedInputScope {
+                    skip_duplicate_names: false,
+                    ..scope
+                };
+                return expr
+                    .transform(|e| match e {
+                        Expr::Column(column) if !duplicates.contains(&column.name) => {
+                            self.rebase_derived_input_expr(
+                                Expr::Column(column),
+                                Some(scope),
+                            )
+                            .map(Transformed::yes)
+                        }
+                        other => Ok(Transformed::no(other)),
+                    })
+                    .data();
+            }
+        }
         if self.dialect.requires_derived_table_alias() {
             let mut alias_rewriter = TableAliasRewriter {
                 table_schema: scope.schema,
@@ -661,6 +704,22 @@ impl Unparser<'_> {
                     .map(|field| self.column_alias_to_sql(field.name()))
                     .collect::<Result<Vec<_>>>()?,
             );
+        } else if let LogicalPlan::Limit(limit) = plan {
+            let mut input = limit.input.as_ref();
+            while let LogicalPlan::Sort(_) | LogicalPlan::Filter(_) = input {
+                input = input.inputs()[0];
+            }
+            // Outer clauses refer to the aggregate's columns by name. The order
+            // is that of the SELECT list in the Aggregate arm.
+            if let LogicalPlan::Aggregate(agg) = input {
+                derived_builder.projection_names(
+                    agg.aggr_expr
+                        .iter()
+                        .chain(&agg.group_expr)
+                        .map(|expr| self.column_alias_to_sql(&expr.qualified_name().1))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
         }
         derived_builder.lateral(lateral).alias(alias).subquery({
             let inner_statement = self.plan_to_sql(plan)?;
@@ -1359,7 +1418,8 @@ impl Unparser<'_> {
                 // Limit may also have set LIMIT/OFFSET already; writing this
                 // Limit into the same query would overwrite it.
                 if select.already_projected()
-                    || query.as_ref().is_some_and(|q| q.has_limit_or_offset())
+                    || (!select.inside_join_input
+                        && query.as_ref().is_some_and(|q| q.has_limit_or_offset()))
                 {
                     return self.derive_with_dialect_alias(
                         "derived_limit",
@@ -1575,6 +1635,9 @@ impl Unparser<'_> {
                 // In that case, we don't need to worry about setting up the projection here.
                 // The outer projection plan will handle projecting the correct columns.
                 let already_projected = select.already_projected();
+                // Deriving an input's Limit as `derived_limit` would hide the
+                // table that `ON` and the SELECT list refer to.
+                select.inside_join_input = true;
 
                 let left_plan = Self::extract_join_input_table_scan_filters(
                     left_plan,

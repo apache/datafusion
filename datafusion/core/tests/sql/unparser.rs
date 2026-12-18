@@ -40,7 +40,8 @@ use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider}
 use datafusion_common::Column;
 use datafusion_expr::{Expr, LogicalPlanBuilder};
 use datafusion_sql::unparser::dialect::{
-    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
+    BigQueryDialect, DefaultDialect, Dialect, DuckDBDialect, MySqlDialect,
+    PostgreSqlDialect,
 };
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
@@ -1038,6 +1039,52 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             let sql_rows = ctx.sql(&sql).await?.count().await?;
             assert_eq!(plan_rows, expected, "plan rows on {table}: {sql}");
             assert_eq!(sql_rows, expected, "SQL rows on {table}: {sql}");
+        }
+    }
+    Ok(())
+}
+
+/// `PushDownLimit` copies one `LIMIT` into scans and join inputs. The unparsed
+/// SQL must still run and return the plan's columns and row count.
+#[tokio::test]
+async fn unparse_optimized_limits() -> Result<()> {
+    let ctx = SessionContext::new();
+    for table in [
+        "create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)",
+        "create table r (x int, c int) as values (1, 100), (5, 200), (5, 201)",
+        "create table s (y int, d int) as values (1, 7), (5, 8), (11, 9)",
+        "create table ra (a int, c int) as values (1, 100), (5, 200), (7, 300)",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+    let default: &dyn Dialect = &DefaultDialect {};
+    let postgres: &dyn Dialect = &PostgreSqlDialect {};
+
+    for sql in [
+        "select * from l limit 1 offset 1",
+        "select * from l left join r on l.a = r.x limit 2",
+        "select * from l right join r on l.a = r.x limit 2",
+        "select * from l cross join r limit 2",
+        "select * from l left join r on l.a = r.x left join s on l.a = s.y limit 2",
+        "select * from (select * from (select * from l limit 3) where a > 5) \
+         left join r on a = x limit 5",
+        "select * from (select a, sum(b) from l group by a limit 3) order by 2 limit 5",
+        "select * from (select * from l left join ra on l.a = ra.a limit 3) \
+         order by b limit 5",
+    ] {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let expected = (
+            plan.schema().fields().len(),
+            ctx.execute_logical_plan(plan.clone())
+                .await?
+                .count()
+                .await?,
+        );
+        for dialect in [default, postgres] {
+            let unparsed = Unparser::new(dialect).plan_to_sql(&plan)?.to_string();
+            let df = ctx.sql(&unparsed).await?;
+            let actual = (df.schema().fields().len(), df.count().await?);
+            assert_eq!(actual, expected, "{sql}: {unparsed}");
         }
     }
     Ok(())
