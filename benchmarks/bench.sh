@@ -165,6 +165,7 @@ smj:                    Benchmark for simple sort merge joins, testing various j
 dict:                   Benchmark for dictionary-encoded group-by scenarios
 array_agg_distinct:     1000K-group, two-row-per-group array_agg(DISTINCT) benchmark
 grouped_count_distinct: Grouped count(DISTINCT) by key type, group count and distinct cardinality
+first_last_orderings:   Grouped first_value / last_value and DISTINCT ON with multi-column orderings
 compile_profile:        Compile and execute TPC-H across selected Cargo profiles, reporting timing and binary size
 
 
@@ -285,6 +286,9 @@ main() {
                     ;;
                 grouped_count_distinct)
                     echo "grouped_count_distinct: no external data to generate"
+                    ;;
+                first_last_orderings)
+                    echo "first_last_orderings: no external data to generate"
                     ;;
                 asof_join)
                     data_asof_join
@@ -685,6 +689,9 @@ main() {
                     ;;
                 grouped_count_distinct)
                     run_grouped_count_distinct
+                    ;;
+                first_last_orderings)
+                    run_first_last_orderings
                     ;;
                 compile_profile)
                     run_compile_profile "${PROFILE_ARGS[@]}"
@@ -1706,6 +1713,16 @@ run_grouped_count_distinct() {
     echo "Running grouped_count_distinct benchmark..."
     run_benchmark_runner grouped_count_distinct grouped_count_distinct \
       --rows "${GROUPED_DISTINCT_ROWS:-4000000}"
+}
+
+# Runs grouped first_value / last_value and DISTINCT ON with multi-column
+# orderings over inline data.
+run_first_last_orderings() {
+    debug_run env BENCH_NAME=first_last_orderings \
+      BENCH_RESULTS_FILE="$(sql_results_file first_last_orderings)" \
+      FIRST_LAST_ROWS="${FIRST_LAST_ROWS:-2000000}" \
+      ${QUERY:+BENCH_QUERY="${QUERY}"} \
+      bash -c "$SQL_CARGO_COMMAND"
 }
 
 # Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.
