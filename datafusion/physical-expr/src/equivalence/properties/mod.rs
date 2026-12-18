@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod dependency; // Submodule containing DependencyMap and Dependencies
+mod functional_dependency; // Submodule containing FunctionalDependency
 mod joins; // Submodule containing join_equivalence_properties
 mod union; // Submodule containing calculate_union
 mod walk; // Submodule containing SortKeyWalk
@@ -19,6 +20,7 @@ use self::dependency::{
     Dependencies, DependencyMap, construct_prefix_orderings,
     generate_dependency_orderings, referred_dependencies,
 };
+use self::functional_dependency::FunctionalDependency;
 use self::walk::SortKeyWalk;
 use crate::equivalence::ordering::ExplicitNullsOrdering;
 use crate::equivalence::{
@@ -32,14 +34,20 @@ use crate::{
 };
 
 use arrow::compute::SortOptions;
-use arrow::datatypes::SchemaRef;
-use datafusion_common::{Constraint, Constraints, HashMap, HashSet, Result, plan_err};
+use arrow::datatypes::{DataType, SchemaRef};
+use datafusion_common::stats::Precision;
+use datafusion_common::{
+    ColumnStatistics, Constraint, Constraints, HashMap, HashSet, Result, plan_err,
+};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 
-use indexmap::IndexSet;
+use hashbrown::DefaultHashBuilder;
+use indexmap::{IndexMap, IndexSet};
 use itertools::{Either, Itertools};
+
+type ColumnRanges = IndexMap<usize, Interval, DefaultHashBuilder>;
 
 /// `EquivalenceProperties` stores information about how values are distributed
 /// across the output of a plan node that can be used to optimize the plan.
@@ -66,6 +74,7 @@ use itertools::{Either, Itertools};
 /// | Orderings              | `[a ASC, b DESC]` after a sort            | An [`OrderingEquivalenceClass`]                                     |
 /// | Groupings              | `[a, b]` declared by a custom data source | A [`GroupingEquivalenceClass`]                                      |
 /// | Constraints            | A primary key or unique constraint        | [`Constraints`]                                                     |
+/// | Functional dependencies | `i_id -> i_name` after joining on `s_item = i_id` | A list of `FunctionalDependency`s                    |
 ///
 /// [`EquivalenceClass`]: crate::equivalence::EquivalenceClass
 /// [Required orderings]: #required-orderings
@@ -395,8 +404,14 @@ pub struct EquivalenceProperties {
     /// across all output partitions, since operators that merge partitions
     /// keep them.
     constraints: Constraints,
+    /// Functional dependencies between columns that hold across all output
+    /// partitions. Constraints imply further dependencies that are not stored
+    /// here.
+    functional_dependencies: Vec<FunctionalDependency>,
     /// Schema associated with this object.
     schema: SchemaRef,
+    /// Trusted bounds for non-null integer values, independent of estimate precision.
+    column_ranges: Option<Arc<ColumnRanges>>,
 }
 
 /// This object serves as a cache for storing equivalent sort expressions
@@ -487,7 +502,7 @@ impl EquivalenceProperties {
         r_expr: Arc<dyn PhysicalExpr>,
         sort_expr: &PhysicalSortExpr,
         schema: &SchemaRef,
-        column_ranges: &ColumnRanges,
+        column_ranges: &ColumnRangeCache,
     ) -> Option<PhysicalSortExpr> {
         if r_expr.eq(&sort_expr.expr) {
             // No point in substituting an expression with itself.
@@ -510,7 +525,9 @@ impl EquivalenceProperties {
             oeq_cache: OrderingEquivalenceCache::default(),
             geq_cache: GroupingEquivalenceClass::default(),
             constraints: Constraints::default(),
+            functional_dependencies: vec![],
             schema,
+            column_ranges: None,
         }
     }
 
@@ -545,8 +562,28 @@ impl EquivalenceProperties {
             geq_cache: GroupingEquivalenceClass::default(),
             eq_group,
             constraints: Constraints::default(),
+            functional_dependencies: vec![],
             schema,
+            column_ranges: None,
         }
+    }
+
+    /// Sets exact integer extrema for this output's schema and all partitions.
+    /// These are bounds on non-null values, not evidence of ordering or constants.
+    pub fn with_column_statistics(
+        mut self,
+        column_statistics: &[ColumnStatistics],
+    ) -> Self {
+        let ranges = column_statistics
+            .iter()
+            .zip(self.schema.fields())
+            .enumerate()
+            .filter_map(|(index, (statistics, field))| {
+                integer_range(field.data_type(), statistics).map(|range| (index, range))
+            })
+            .collect::<ColumnRanges>();
+        self.column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
+        self
     }
 
     /// Returns the associated schema.
@@ -597,8 +634,16 @@ impl EquivalenceProperties {
     /// Extends this `EquivalenceProperties` with the `other` object.
     pub fn extend(mut self, other: Self) -> Result<Self> {
         self.constraints.extend(other.constraints);
+        self.add_functional_dependencies(other.functional_dependencies);
         self.add_equivalence_group(other.eq_group)?;
         self.add_orderings(other.oeq_class);
+        if let Some(ranges) = other.column_ranges {
+            match &mut self.column_ranges {
+                Some(current) => Arc::make_mut(current)
+                    .extend(ranges.iter().map(|(index, range)| (*index, range.clone()))),
+                None => self.column_ranges = Some(ranges),
+            }
+        }
         self.add_groupings(other.geq_class);
         Ok(self)
     }
@@ -947,10 +992,13 @@ impl EquivalenceProperties {
             for arg in args {
                 match sorted.next() {
                     Some(sort_expr) if sort_expr.expr.eq(arg) => {
-                        let data_type = arg.data_type(&self.schema)?;
                         arg_properties.push(ExprProperties {
                             sort_properties: SortProperties::Ordered(sort_expr.options),
-                            range: Interval::make_unbounded(&data_type)?,
+                            range: column_range(
+                                arg,
+                                &self.schema,
+                                self.column_ranges.as_deref(),
+                            )?,
                             preserves_lex_ordering: true,
                             strictly_order_preserving: true,
                         });
@@ -1250,7 +1298,7 @@ impl EquivalenceProperties {
         schema: &SchemaRef,
         mapping: &ProjectionMapping,
         oeq_class: OrderingEquivalenceClass,
-        column_ranges: &ColumnRanges,
+        column_ranges: &ColumnRangeCache,
     ) -> OrderingEquivalenceClass {
         let new_orderings = oeq_class.into_iter().flat_map(|order| {
             // Modify/expand existing orderings by substituting sort
@@ -1463,7 +1511,9 @@ impl EquivalenceProperties {
         &self,
         mapping: &ProjectionMapping,
         mut oeq_class: OrderingEquivalenceClass,
-    ) -> Vec<LexOrdering> {
+        output_schema: &SchemaRef,
+    ) -> (Vec<LexOrdering>, Option<Arc<ColumnRanges>>) {
+        let column_ranges = ColumnRangeCache::new(self.column_ranges.as_deref());
         // Normalize source expressions in the mapping:
         let mapping = self.normalize_mapping(mapping);
         let mapping = mapping.as_ref();
@@ -1471,54 +1521,61 @@ impl EquivalenceProperties {
         // orderings examines every source, even one that refers to no ordered column (it then
         // gets an empty set of dependencies). Sharing one cache across both steps builds the
         // unbounded range of a wide column referenced by many sources only once.
-        let column_ranges = ColumnRanges::default();
         oeq_class =
             Self::substitute_oeq_class(&self.schema, mapping, oeq_class, &column_ranges);
         // Get dependency map for existing orderings:
         let dependency_map = self.construct_dependency_map(oeq_class, mapping);
-        let orderings = mapping.iter().flat_map(|(source, targets)| {
-            referred_dependencies(&dependency_map, source)
-                .into_iter()
-                .filter_map(|deps| {
-                    let ep =
-                        get_expr_properties(source, &deps, &self.schema, &column_ranges);
-                    let sort_properties = ep.map(|prop| prop.sort_properties);
-                    if let Ok(SortProperties::Ordered(options)) = sort_properties {
-                        Some((options, deps))
-                    } else {
-                        // Do not consider unordered cases.
-                        None
+        let mut orderings = Vec::new();
+        let mut ranges = ColumnRanges::default();
+        let propagate_ranges = self.column_ranges.is_some();
+        for (source, targets) in mapping.iter() {
+            let mut recorded_range = !propagate_ranges;
+            for deps in referred_dependencies(&dependency_map, source) {
+                let Ok(ep) =
+                    get_expr_properties(source, &deps, &self.schema, &column_ranges)
+                else {
+                    continue;
+                };
+                if !recorded_range {
+                    recorded_range = true;
+                    if ep.range.data_type().is_integer() && !ep.range.is_unbounded() {
+                        for (target, _) in targets.iter() {
+                            if let Some(column) = target.downcast_ref::<Column>()
+                                && let Some(field) =
+                                    output_schema.fields().get(column.index())
+                                && field.data_type() == &ep.range.data_type()
+                            {
+                                ranges.insert(column.index(), ep.range.clone());
+                            }
+                        }
                     }
-                })
-                .flat_map(|(options, relevant_deps)| {
+                }
+                if let SortProperties::Ordered(options) = ep.sort_properties {
                     // Generate dependent orderings (i.e. prefixes for targets):
                     let dependency_orderings =
-                        generate_dependency_orderings(&relevant_deps, &dependency_map);
-                    let sort_exprs = targets.iter().map(|(target, _)| {
-                        PhysicalSortExpr::new(Arc::clone(target), options)
-                    });
-                    if dependency_orderings.is_empty() {
-                        sort_exprs.map(|sort_expr| [sort_expr].into()).collect()
-                    } else {
-                        sort_exprs
-                            .flat_map(|sort_expr| {
-                                let mut result = dependency_orderings.clone();
-                                for ordering in result.iter_mut() {
-                                    ordering.push(sort_expr.clone());
-                                }
-                                result
-                            })
-                            .collect::<Vec<_>>()
+                        generate_dependency_orderings(&deps, &dependency_map);
+                    for (target, _) in targets.iter() {
+                        let sort_expr =
+                            PhysicalSortExpr::new(Arc::clone(target), options);
+                        if dependency_orderings.is_empty() {
+                            orderings.push([sort_expr].into());
+                        } else {
+                            for mut ordering in dependency_orderings.iter().cloned() {
+                                ordering.push(sort_expr.clone());
+                                orderings.push(ordering);
+                            }
+                        }
                     }
-                })
-        });
+                }
+            }
+        }
 
         // Add valid projected orderings. For example, if existing ordering is
         // `a + b` and projection is `[a -> a_new, b -> b_new]`, we need to
         // preserve `a_new + b_new` as ordered. Please note that `a_new` and
         // `b_new` themselves need not be ordered. Such dependencies cannot be
         // deduced via the pass above.
-        let projected_orderings = dependency_map.iter().flat_map(|(sort_expr, node)| {
+        for (sort_expr, node) in dependency_map.iter() {
             let mut prefixes = construct_prefix_orderings(sort_expr, &dependency_map);
             if prefixes.is_empty() {
                 // If prefix is empty, there is no dependency. Insert
@@ -1534,11 +1591,11 @@ impl EquivalenceProperties {
                     }
                 }
             }
-            prefixes
-        });
+            orderings.extend(prefixes);
+        }
 
-        // Simplify each ordering by removing redundant sections:
-        orderings.chain(projected_orderings).collect()
+        let column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
+        (orderings, column_ranges)
     }
 
     /// Projects grouping tuples through `mapping`, dropping a tuple unless all
@@ -1676,8 +1733,11 @@ impl EquivalenceProperties {
         output_schema: SchemaRef,
         eq_group: EquivalenceGroup,
     ) -> Self {
-        let orderings =
-            self.projected_orderings(mapping, self.oeq_cache.normal_cls.clone());
+        let (orderings, column_ranges) = self.projected_orderings(
+            mapping,
+            self.oeq_cache.normal_cls.clone(),
+            &output_schema,
+        );
         let groupings = self.projected_groupings(mapping);
         let normal_orderings = orderings
             .iter()
@@ -1689,8 +1749,10 @@ impl EquivalenceProperties {
             geq_class: GroupingEquivalenceClass::default(),
             geq_cache: GroupingEquivalenceClass::default(),
             constraints: self.projected_constraints(mapping).unwrap_or_default(),
+            functional_dependencies: self.projected_functional_dependencies(mapping),
             schema: output_schema,
             eq_group,
+            column_ranges,
         };
         result.add_groupings(groupings);
         result
@@ -1830,7 +1892,7 @@ impl EquivalenceProperties {
                 transformed_expr,
                 &dependencies,
                 &self.schema,
-                &ColumnRanges::default(),
+                &ColumnRangeCache::new(self.column_ranges.as_deref()),
             )
                 .map(|properties| properties.sort_properties),
             Ok(SortProperties::Ordered(actual)) if actual == options
@@ -2033,18 +2095,27 @@ fn expr_refers(
             .any(|child| expr_refers(child, referred_expr))
 }
 
-/// Unbounded ranges of the columns of one schema, built on first use.
+/// Column ranges for one schema, using trusted bounds or built on first use.
 ///
 /// Building the unbounded range of a nested type materializes a null array of that type, so
 /// a wide struct referenced by many projection sources is costly to rebuild per reference.
 /// Only `Column`s are cached, by index: the schema is fixed for the cache's lifetime. Other
 /// expressions and failures are computed as before and never cached. Cloning a cached range
 /// clones its two endpoints, which for nested types share their arrays.
-#[derive(Default)]
-struct ColumnRanges(std::cell::RefCell<HashMap<usize, Interval>>);
+struct ColumnRangeCache<'a> {
+    bounds: Option<&'a ColumnRanges>,
+    ranges: std::cell::RefCell<HashMap<usize, Interval>>,
+}
 
-impl ColumnRanges {
-    fn unbounded(
+impl<'a> ColumnRangeCache<'a> {
+    fn new(bounds: Option<&'a ColumnRanges>) -> Self {
+        Self {
+            bounds,
+            ranges: std::cell::RefCell::default(),
+        }
+    }
+
+    fn range(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
         schema: &SchemaRef,
@@ -2052,18 +2123,19 @@ impl ColumnRanges {
         let Some(column) = expr.downcast_ref::<Column>() else {
             return Interval::make_unbounded(&expr.data_type(schema)?);
         };
-        if let Some(range) = self.0.borrow().get(&column.index()) {
+        if let Some(range) = self.ranges.borrow().get(&column.index()) {
             return Ok(range.clone());
         }
-        let range = Interval::make_unbounded(&expr.data_type(schema)?)?;
-        self.0.borrow_mut().insert(column.index(), range.clone());
+        let range = column_range(expr, schema, self.bounds)?;
+        self.ranges
+            .borrow_mut()
+            .insert(column.index(), range.clone());
         Ok(range)
     }
 }
 
 /// This function examines the given expression and its properties to determine
-/// the ordering properties of the expression. The range knowledge is not utilized
-/// yet in the scope of this function.
+/// the ordering properties of the expression, using trusted column ranges.
 ///
 /// # Parameters
 ///
@@ -2080,7 +2152,7 @@ fn get_expr_properties(
     expr: &Arc<dyn PhysicalExpr>,
     dependencies: &Dependencies,
     schema: &SchemaRef,
-    column_ranges: &ColumnRanges,
+    column_ranges: &ColumnRangeCache,
 ) -> Result<ExprProperties> {
     if let Some(column_order) = dependencies.iter().find(|&order| expr.eq(&order.expr)) {
         // If exact match is found, return its ordering. This is a base case
@@ -2091,16 +2163,34 @@ fn get_expr_properties(
         // one-to-one in its own inputs (e.g. `floor(x)` as a sort key), and
         // it does not need to: parent expressions are substituted for this
         // sort key, so their strictness only has to be relative to it.
+        let range = if expr.is::<Column>() || column_ranges.bounds.is_none() {
+            column_ranges.range(expr, schema)?
+        } else {
+            // Ordering is already known; infer bounds without matching dependencies.
+            let range = get_expr_properties(
+                expr,
+                &Dependencies::default(),
+                schema,
+                column_ranges,
+            )
+            .map(|properties| properties.range)
+            .ok();
+            let data_type = expr.data_type(schema)?;
+            match range {
+                Some(range) if range.data_type() == data_type => range,
+                _ => Interval::make_unbounded(&data_type)?,
+            }
+        };
         Ok(ExprProperties {
             sort_properties: SortProperties::Ordered(column_order.options),
-            range: column_ranges.unbounded(expr, schema)?,
+            range,
             preserves_lex_ordering: false,
             strictly_order_preserving: true,
         })
     } else if expr.downcast_ref::<Column>().is_some() {
         Ok(ExprProperties {
             sort_properties: SortProperties::Unordered,
-            range: column_ranges.unbounded(expr, schema)?,
+            range: column_ranges.range(expr, schema)?,
             preserves_lex_ordering: false,
             // A base case of the recursion: a column is the identity mapping
             // of itself, which is trivially one-to-one.
@@ -2126,14 +2216,102 @@ fn get_expr_properties(
     }
 }
 
+fn column_range(
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+    column_ranges: Option<&ColumnRanges>,
+) -> Result<Interval> {
+    let data_type = expr.data_type(schema)?;
+    if let Some(column) = expr.downcast_ref::<Column>()
+        && let Some(range) = column_ranges.and_then(|ranges| ranges.get(&column.index()))
+        && range.data_type() == data_type
+    {
+        return Ok(range.clone());
+    }
+    Interval::make_unbounded(&data_type)
+}
+
+fn integer_range(
+    data_type: &DataType,
+    statistics: &ColumnStatistics,
+) -> Option<Interval> {
+    if data_type.is_integer()
+        && let (Precision::Exact(min), Precision::Exact(max)) =
+            (&statistics.min_value, &statistics.max_value)
+        && !min.is_null()
+        && !max.is_null()
+        && &min.data_type() == data_type
+        && &max.data_type() == data_type
+        && min <= max
+    {
+        return Interval::try_new(min.clone(), max.clone()).ok();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::equivalence::tests::create_test_params;
-    use crate::expressions::{col, lit};
+    use crate::expressions::{BinaryExpr, col, lit};
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::Operator;
+
+    #[test]
+    fn test_ordering_satisfy_with_column_statistics() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let a = col("a", &schema)?;
+        let ordering = [PhysicalSortExpr::new_default(Arc::clone(&a))];
+        let properties = EquivalenceProperties::new_with_orderings(schema, [ordering]);
+        let required = [PhysicalSortExpr::new_default(Arc::new(BinaryExpr::new(
+            a,
+            Operator::Plus,
+            lit(1_i64),
+        )))];
+
+        let exact = |value: i64| Precision::Exact(ScalarValue::from(value));
+        let inexact = |value: i64| Precision::Inexact(ScalarValue::from(value));
+        let null = Precision::Exact(ScalarValue::Int64(None));
+        for (case, min_value, max_value, expected) in [
+            ("exact extrema", exact(1), exact(3), true),
+            ("inexact min", inexact(1), exact(3), false),
+            ("inexact max", exact(1), inexact(3), false),
+            ("missing min", Precision::Absent, exact(3), false),
+            ("missing max", exact(1), Precision::Absent, false),
+            ("null min", null.clone(), exact(3), false),
+            ("null max", exact(1), null, false),
+            ("reversed extrema", exact(3), exact(1), false),
+            (
+                "wrong min type",
+                Precision::Exact(ScalarValue::from(1_i32)),
+                exact(3),
+                false,
+            ),
+            (
+                "wrong max type",
+                exact(1),
+                Precision::Exact(ScalarValue::from(3_i32)),
+                false,
+            ),
+        ] {
+            let statistics = ColumnStatistics {
+                min_value,
+                max_value,
+                null_count: Precision::Exact(1),
+                ..ColumnStatistics::new_unknown()
+            };
+            let properties = properties.clone().with_column_statistics(&[statistics]);
+            assert_eq!(
+                properties.ordering_satisfy(required.clone())?,
+                expected,
+                "{case}"
+            );
+        }
+        Ok(())
+    }
 
     /// Renames `a`, `b`, `c` and `d` so the projection is non-trivial while
     /// still carrying every ordering and the `a = c` class across.
