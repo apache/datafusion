@@ -21,7 +21,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
-use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::expr_rewriter::{replace_col, strip_outer_reference};
 use datafusion_expr::logical_plan::builder::unique_field_aliases;
 use datafusion_expr::logical_plan::{Join, JoinType};
 use datafusion_expr::simplify::SimplifyContext;
@@ -120,6 +120,11 @@ pub struct PullUpCorrelatedExpr {
     /// held when `f_down` reached the node. Pushed and popped with
     /// [`Self::column_refs_above`].
     aliases_before: Vec<usize>,
+    /// For each node on that same path, how many entries [`Self::join_filters`]
+    /// held when `f_down` reached the node. Pushed and popped with
+    /// [`Self::column_refs_above`]. A `SubqueryAlias` uses it to find the join
+    /// filters its own subtree added.
+    join_filters_before: Vec<usize>,
     /// Each `SubqueryAlias` plan `f_up` has returned so far, in the order it
     /// first did, and whether it has had facts in
     /// `correlated_subquery_cols_map` or `collected_count_expr_map`.
@@ -159,6 +164,7 @@ impl PullUpCorrelatedExpr {
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
             aliases_before: Vec::new(),
+            join_filters_before: Vec::new(),
             alias_order: HashMap::new(),
         }
     }
@@ -225,6 +231,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.depends_only_on_input_having_rows_above
             .push(depends_only_on_input_having_rows(&plan));
         self.aliases_before.push(self.alias_order.len());
+        self.join_filters_before.push(self.join_filters.len());
 
         // This match is exhaustive on purpose. A correlated filter moves above
         // a node only when the node is known to keep the result the same. Add
@@ -341,6 +348,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         self.column_refs_above.pop();
                         self.depends_only_on_input_having_rows_above.pop();
                         self.aliases_before.pop();
+                        self.join_filters_before.pop();
                         let mut t = self.f_down((*limit.input).clone())?;
                         t.transformed = true;
                         Ok(t)
@@ -418,10 +426,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.column_refs_above.pop();
         self.depends_only_on_input_having_rows_above.pop();
         let aliases_before = self.aliases_before.pop().unwrap_or(0);
+        let join_filters_before = self.join_filters_before.pop().unwrap_or(0);
 
-        let transformed = self.pull_up(plan)?;
-        if matches!(transformed.data, LogicalPlan::SubqueryAlias(_)) {
-            let has_facts = self.has_facts(&transformed.data);
+        let transformed = self.pull_up(plan, join_filters_before)?;
+        let has_facts = self.has_facts(&transformed.data);
+        if has_facts || matches!(transformed.data, LogicalPlan::SubqueryAlias(_)) {
             let next_order = self.alias_order.len();
             match self.alias_order.get_mut(&transformed.data) {
                 Some((order, had_facts)) => {
@@ -453,7 +462,11 @@ impl PullUpCorrelatedExpr {
     }
 
     /// The `f_up` step for one node, after its children.
-    fn pull_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn pull_up(
+        &mut self,
+        plan: LogicalPlan,
+        join_filters_before: usize,
+    ) -> Result<Transformed<LogicalPlan>> {
         // A node that null-extends or regroups rows can put a NULL back into
         // a column that a correlated filter below it rejected, so the filters
         // recorded so far no longer bound what the subquery returns.
@@ -769,6 +782,23 @@ impl PullUpCorrelatedExpr {
                     check_alias_keeps_column_name(alias.input.schema(), col)?;
                     new_correlated_cols
                         .insert(Column::new(Some(alias.alias.clone()), col.name.clone()));
+                }
+                // The join filters this subtree pulled up still name its
+                // columns by their inner qualifier. Above the alias that
+                // qualifier is gone, or names another relation with the same
+                // name, so requalify them like the correlated columns.
+                // See https://github.com/apache/datafusion/issues/27566
+                let requalified = local_correlated_cols
+                    .iter()
+                    .map(|col| Column::new(Some(alias.alias.clone()), col.name.clone()))
+                    .collect::<Vec<_>>();
+                let replace_map = local_correlated_cols
+                    .iter()
+                    .zip(requalified.iter())
+                    .collect::<std::collections::HashMap<_, _>>();
+                let start = join_filters_before.min(self.join_filters.len());
+                for filter in &mut self.join_filters[start..] {
+                    *filter = replace_col(filter.clone(), &replace_map)?;
                 }
 
                 let new_plan = if alias.input.schema().fields().len()
