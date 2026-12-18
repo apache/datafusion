@@ -3,7 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Rewriting the data buffer list of `Utf8View` / `BinaryView` arrays without
-//! copying bytes, shared by spilling and by `BoundedWindowAggExec`.
+//! copying bytes, shared by spilling, `BoundedWindowAggExec`, and hash join
+//! `IN` list pushdown.
 
 use std::sync::Arc;
 
@@ -121,4 +122,47 @@ pub(crate) fn referenced_buffers<T: ByteViewType>(
 ) -> Option<GenericByteViewArray<T>> {
     let referenced = ReferencedBuffers::of(array);
     (!referenced.is_unchanged()).then(|| referenced.apply())
+}
+
+/// Determines whether `array` should be garbage-collected via `gc()`, given
+/// `data_size` (the bytes of the buffers its views reference) and
+/// `min_buffer_size`.
+///
+/// Arrow's `gc()` always allocates new compact buffers, so it is skipped when
+/// `data_size <= min_buffer_size`, or when `total_buffer_bytes_used() >= data_size`
+/// (views that share bytes would otherwise duplicate them once per row).
+pub(crate) fn should_gc_view_array<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+    data_size: usize,
+    min_buffer_size: usize,
+) -> bool {
+    data_size > min_buffer_size && array.total_buffer_bytes_used() < data_size
+}
+
+/// Compacts the data buffers of `array`, or returns `None` if no compaction is
+/// needed.
+///
+/// First reduces the buffer list to referenced buffers ([`ReferencedBuffers`]).
+/// Runs `gc()` when [`should_gc_view_array`] holds, or when multiple buffers
+/// remain and views do not share bytes (`total_buffer_bytes_used() <= kept_size`).
+pub(crate) fn compact_view_array<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+    min_gc_bytes: usize,
+) -> Option<GenericByteViewArray<T>> {
+    if array.data_buffers().is_empty() {
+        return None;
+    }
+
+    let referenced = ReferencedBuffers::of(array);
+    let kept = referenced.kept();
+    let kept_size: usize = kept.iter().map(|b| b.len()).sum();
+    if should_gc_view_array(array, kept_size, min_gc_bytes)
+        || (kept.len() > 1 && array.total_buffer_bytes_used() <= kept_size)
+    {
+        return Some(array.gc());
+    }
+    if referenced.is_unchanged() {
+        return None;
+    }
+    Some(referenced.apply())
 }

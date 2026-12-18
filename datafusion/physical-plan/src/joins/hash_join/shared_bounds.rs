@@ -15,7 +15,9 @@ use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::ReservedMap;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
-use crate::joins::hash_join::inlist_builder::build_struct_fields;
+use crate::joins::hash_join::inlist_builder::{
+    build_struct_fields, compact_struct_inlist_array,
+};
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
     HashTableLookupExpr, JoinMembership, PartitionRouter, SeededRandomState,
@@ -798,6 +800,7 @@ impl SharedBuildAccumulator {
         };
         let membership = if combined_in_list {
             let values = concat(&lists.iter().map(|l| l.as_ref()).collect::<Vec<_>>())?;
+            let values = compact_struct_inlist_array(&values)?;
             create_membership_predicate(
                 &self.on_right,
                 PushdownStrategy::InList(values),
@@ -1928,6 +1931,73 @@ mod tests {
                 escaped,
                 (0..value_keys).collect::<Vec<_>>(),
                 "escape must target every NOT IN value key and nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn partitioned_multi_column_utf8view_inlist_compacts_merged_buffers() {
+        use arrow::array::StructArray;
+        use arrow::datatypes::FieldRef;
+
+        let fields = build_struct_fields(&[DataType::Utf8View, DataType::Int32]).unwrap();
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, true),
+            Field::new("h", DataType::Int32, true),
+        ]));
+        let on_right: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("k", 0)), Arc::new(Column::new("h", 1))];
+        let acc = SharedBuildAccumulator {
+            inner: Mutex::new(AccumulatorState {
+                data: AccumulatedBuildData::Partitioned {
+                    partitions: vec![PartitionStatus::Pending; 2],
+                    completed_partitions: 0,
+                },
+                completion: CompletionState::Pending,
+            }),
+            completion_notify: Notify::new(),
+            dynamic_filter: test_dynamic_filter(&on_right),
+            on_right,
+            repartition_random_state: SeededRandomState::with_seed(1),
+            probe_schema,
+            probe_range_partitioning: None,
+            null_equality: NullEquality::NullEqualsNull,
+            not_in: None,
+            in_list_max_size: 128 * 1024,
+            in_list_max_values: 150,
+        };
+
+        let make_part = |s: &str, h: i32| -> PushdownStrategy {
+            let str_arr = Arc::new(arrow::array::StringArray::from(vec![s])) as ArrayRef;
+            let view_arr = arrow::compute::cast(&str_arr, &DataType::Utf8View).unwrap();
+            let int_arr = Arc::new(Int32Array::from(vec![h])) as ArrayRef;
+            let pairs: Vec<(FieldRef, ArrayRef)> =
+                fields.iter().cloned().zip([view_arr, int_arr]).collect();
+            PushdownStrategy::InList(Arc::new(StructArray::from(pairs)))
+        };
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(make_part("partition-zero-long-key", 1), no_bounds()),
+            reported(make_part("partition-one-long-key!", 2), no_bounds()),
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        let in_list_expr = expr
+            .downcast_ref::<InListExpr>()
+            .expect("expected combined InListExpr");
+        for entry in in_list_expr.list() {
+            let lit = entry
+                .downcast_ref::<Literal>()
+                .expect("expected Literal entry in InListExpr");
+            let ScalarValue::Struct(struct_arr) = lit.value() else {
+                panic!("expected ScalarValue::Struct entry, got {:?}", lit.value());
+            };
+            let view_col = struct_arr.column(0).as_string_view();
+            assert_eq!(
+                view_col.data_buffers().len(),
+                1,
+                "each Struct entry must not retain uncompacted per-partition buffers"
             );
         }
     }
