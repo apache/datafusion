@@ -800,7 +800,7 @@ struct PerAccumulatorDynFilter {
 }
 
 /// Aggregate types that are supported for dynamic filter in `AggregateExec`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DynamicFilterAggregateType {
     Min,
     Max,
@@ -3510,7 +3510,7 @@ mod tests {
     use datafusion_functions_aggregate::count::count_udaf;
     use datafusion_functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
     use datafusion_functions_aggregate::median::median_udaf;
-    use datafusion_functions_aggregate::min_max::min_udaf;
+    use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
     use datafusion_functions_aggregate::sum::sum_udaf;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::{Literal, NotExpr, binary};
@@ -10401,6 +10401,135 @@ mod tests {
 
         let current_expr = dyn_filter.filter.current()?;
         assert_eq!(format!("{current_expr}"), format!("{}", lit(true)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_new_aggr_exprs_recomputes_ordering_and_dyn_filter() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let child = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+
+        // 1. Replacing unordered array_agg(a) with ordered array_agg(a ORDER BY a)
+        //    must recompute required_input_ordering.
+        let unordered_array_agg = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("arr")
+                .build()?,
+        );
+        let ordered_array_agg = Arc::new(
+            AggregateExprBuilder::new(array_agg_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("arr")
+                .order_by(vec![PhysicalSortExpr::new_default(col("a", &schema)?)])
+                .build()?,
+        );
+        let exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("g", &schema)?, "g".to_string())]),
+            vec![unordered_array_agg],
+            vec![None],
+            Arc::clone(&child) as _,
+            Arc::clone(&schema),
+        )?;
+        assert!(exec.required_input_ordering().iter().all(Option::is_none));
+
+        let rewritten = exec.with_new_aggr_exprs(vec![ordered_array_agg]);
+        assert!(
+            rewritten
+                .required_input_ordering()
+                .iter()
+                .any(Option::is_some),
+            "expected ordering requirement after replacing with ordered array_agg"
+        );
+
+        // 2. Replacing min(a) with max(a) must rebuild dynamic filter (not keep Min).
+        let min_a = Arc::new(
+            AggregateExprBuilder::new(min_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let max_a = Arc::new(
+            AggregateExprBuilder::new(max_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("agg")
+                .build()?,
+        );
+        let agg = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![Arc::clone(&min_a)],
+            vec![None],
+            child,
+            Arc::clone(&schema),
+        )?;
+        let old_df = agg.dynamic_filter.as_ref().unwrap();
+        assert_eq!(
+            old_df.accumulator_dyn_filter_info[0].aggr_type,
+            DynamicFilterAggregateType::Min
+        );
+
+        // Reusing the exact same Arc preserves the dynamic filter handle.
+        let same = agg.with_new_aggr_exprs(vec![min_a]);
+        assert!(Arc::ptr_eq(same.dynamic_filter.as_ref().unwrap(), old_df));
+
+        // Swapping min(a) -> max(a) must rebuild it as Max with a new filter instance.
+        let swapped = agg.with_new_aggr_exprs(vec![max_a]);
+        let new_df = swapped.dynamic_filter.as_ref().unwrap();
+        assert_eq!(
+            new_df.accumulator_dyn_filter_info[0].aggr_type,
+            DynamicFilterAggregateType::Max
+        );
+        assert!(!Arc::ptr_eq(new_df, old_df));
+
+        // 3. No-op check must not treat PartialEq-equal expressions (e.g. count(a) vs
+        //    count(DISTINCT a) with the same alias) as unchanged.
+        let count_a = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        );
+        let count_distinct_a = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .distinct()
+                .build()?,
+        );
+        assert_eq!(count_a, count_distinct_a);
+        let cnt_exec = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![count_a],
+            vec![None],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&schema),
+        )?;
+        let cnt_distinct = cnt_exec.try_with_new_aggr_exprs(vec![count_distinct_a])?;
+        assert!(cnt_distinct.aggr_expr()[0].is_distinct());
+
+        // 4. Schema-incompatible replacement (type or nullability change) is rejected.
+        let wrong_type = Arc::new(
+            AggregateExprBuilder::new(avg_udaf(), vec![col("a", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("cnt")
+                .build()?,
+        );
+        assert!(cnt_exec.try_with_new_aggr_exprs(vec![wrong_type]).is_err());
+
+        let count_g = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("g", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("min_a")
+                .build()?,
+        );
+        assert!(agg.try_with_new_aggr_exprs(vec![count_g]).is_err());
 
         Ok(())
     }
