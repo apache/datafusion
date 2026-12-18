@@ -38,7 +38,7 @@ pub use crate::joins::{JoinOn, JoinOnRef};
 use arrow::array::{
     Array, ArrowPrimitiveType, BooleanBufferBuilder, NativeAdapter, PrimitiveArray,
     RecordBatch, RecordBatchOptions, UInt32Array, UInt32Builder, UInt64Array,
-    builder::UInt64Builder, downcast_array, new_null_array,
+    builder::UInt64Builder, downcast_array, make_array, new_null_array,
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -1694,7 +1694,19 @@ pub(crate) fn build_batch_from_indices_with_dedup(
             } else if let Some(run) = probe_run
                 .get_or_insert_with(|| contiguous_probe_run(probe_batch, probe_indices))
             {
-                array.slice(run.start, run.len())
+                let sliced = array.slice(run.start, run.len());
+                if sliced.nulls().is_some()
+                    && sliced.null_count() == 0
+                    && output_requires_non_null_buffer(
+                        schema,
+                        out_idx,
+                        duplicate_column_sources,
+                    )
+                {
+                    strip_empty_null_buffer(&sliced)?
+                } else {
+                    sliced
+                }
             } else {
                 take(array.as_ref(), probe_indices, None)?
             }
@@ -1703,6 +1715,34 @@ pub(crate) fn build_batch_from_indices_with_dedup(
         columns.push(array);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+}
+
+/// Returns `true` if `out_idx` or any later deduplicated output column reusing
+/// `out_idx` is declared non-nullable in `schema`.
+fn output_requires_non_null_buffer(
+    schema: &SchemaRef,
+    out_idx: usize,
+    duplicate_column_sources: Option<&[Option<usize>]>,
+) -> bool {
+    if !schema.field(out_idx).is_nullable() {
+        return true;
+    }
+    duplicate_column_sources.is_some_and(|sources| {
+        sources[out_idx + 1..]
+            .iter()
+            .enumerate()
+            .any(|(offset, src)| {
+                *src == Some(out_idx) && !schema.field(out_idx + 1 + offset).is_nullable()
+            })
+    })
+}
+
+/// Drops a retained all-valid `NullBuffer` from a sliced array without copying
+/// its value buffer.
+fn strip_empty_null_buffer(array: &ArrayRef) -> Result<ArrayRef> {
+    debug_assert_eq!(array.null_count(), 0);
+    let data = array.to_data().into_builder().nulls(None).build()?;
+    Ok(make_array(data))
 }
 
 /// The rows of `probe_batch` to slice rather than copy with `take`: those that
@@ -6592,6 +6632,72 @@ mod tests {
                 .downcast_ref::<Int32Array>(),
             Some(&Int32Array::from(vec![(HALF_WIDTH * 2 - 1) as i32]))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_batch_with_dedup_strips_all_valid_null_buffer_on_probe_slice()
+    -> Result<()> {
+        use arrow::array::AsArray;
+
+        let build_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("lk", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
+        )?;
+        let probe_col = Int32Array::from(vec![None, Some(10), Some(20), Some(30)]);
+        let probe_values_ptr = probe_col.values().inner().data_ptr();
+        let probe_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("rk", DataType::Int32, true)])),
+            vec![Arc::new(probe_col)],
+        )?;
+        let build_indices = UInt64Array::from(vec![0u64, 1, 2]);
+        let probe_indices = UInt32Array::from(vec![1u32, 2, 3]);
+        let column_indices = vec![
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+        ];
+        let dup_sources = compute_duplicate_column_sources(&column_indices);
+
+        // Test both output field orders: non-nullable first (SELECT lk, rk) and
+        // nullable first (SELECT rk, lk).
+        for fields in [
+            vec![
+                Field::new("lk", DataType::Int32, false),
+                Field::new("rk", DataType::Int32, true),
+            ],
+            vec![
+                Field::new("rk", DataType::Int32, true),
+                Field::new("lk", DataType::Int32, false),
+            ],
+        ] {
+            let out_schema = Arc::new(Schema::new(fields));
+            let batch = build_batch_from_indices_with_dedup(
+                &out_schema,
+                &build_batch,
+                &probe_batch,
+                &build_indices,
+                &probe_indices,
+                &column_indices,
+                dup_sources.as_deref(),
+                JoinSide::Left,
+                JoinType::Inner,
+                None,
+            )?;
+            assert!(Arc::ptr_eq(batch.column(0), batch.column(1)));
+            assert!(batch.column(0).nulls().is_none());
+            assert!(batch.column(1).nulls().is_none());
+            let values = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            assert_eq!(values.values().to_vec(), vec![10, 20, 30]);
+            assert_eq!(values.values().inner().data_ptr(), probe_values_ptr);
+        }
         Ok(())
     }
 }
