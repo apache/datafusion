@@ -11,11 +11,13 @@ use arrow::{
 };
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::RandomState;
 use std::ops::Not;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::cse::NormalizeEq;
 use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::nested_struct::has_one_of_more_common_fields;
 use datafusion_common::{
@@ -111,6 +113,18 @@ pub struct ExprSimplifier {
 /// benchmark evidence.
 pub const THRESHOLD_INLINE_INLIST: usize = 3;
 pub const DEFAULT_MAX_SIMPLIFIER_CYCLES: u32 = 3;
+
+/// Maximum number of conjuncts on the smaller side of an `OR` for which common-factor
+/// detection and elimination uses a linear scan with [`expr_eq_fast`] instead of
+/// allocating a hash set.
+///
+/// Building a `HashSet`/`IndexSet` allocates a hash table and recursively hashes every
+/// `Expr` subtree, whereas [`expr_eq_fast`] rejects mismatched expressions in O(1) on
+/// discriminant/operator. Most SQL `OR` branches have only a handful of conjuncts; up to
+/// 8 conjuncts on the smaller side keeps the scan bounded to at most 8 fast comparisons
+/// per conjunct on the other side (avoiding hashing and allocation) while switching to a
+/// hash set above that to prevent O(M * N) blowup on large conjunctions.
+const CONJUNCTION_LINEAR_SCAN_THRESHOLD: usize = 8;
 
 impl ExprSimplifier {
     /// Create a new `ExprSimplifier` with the given [`SimplifyContext`].
@@ -825,12 +839,22 @@ fn regex_is_within_planning_budget(op: &Operator, pattern: &Expr) -> bool {
 /// * `expr = null` and `expr != null` to `null`
 struct Simplifier<'a> {
     info: &'a SimplifyContext,
+    parent_ops: Vec<Option<Operator>>,
+    random_state: RandomState,
 }
 
 impl<'a> Simplifier<'a> {
     pub fn new(info: &'a SimplifyContext) -> Self {
-        Self { info }
+        Self {
+            info,
+            parent_ops: Vec::new(),
+            random_state: RandomState::new(),
+        }
     }
+}
+
+fn is_binary_op(expr: &Expr, target: Operator) -> bool {
+    matches!(expr, Expr::BinaryExpr(BinaryExpr { op, .. }) if *op == target)
 }
 
 /// Returns whether values of the given type are guaranteed to satisfy `value % 1 == 0`.
@@ -853,11 +877,55 @@ fn modulo_one_is_zero_type(data_type: &DataType) -> bool {
     }
 }
 
+fn is_chain_op(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Or
+            | Operator::And
+            | Operator::BitwiseAnd
+            | Operator::BitwiseOr
+            | Operator::BitwiseXor
+    )
+}
+
 impl TreeNodeRewriter for Simplifier<'_> {
     type Node = Expr;
 
-    /// rewrite the expression simplifying any constant expressions
+    fn f_down(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        let chain_op = match &expr {
+            Expr::BinaryExpr(BinaryExpr { op, .. }) if is_chain_op(*op) => Some(*op),
+            _ => None,
+        };
+        self.parent_ops.push(chain_op);
+        Ok(Transformed::no(expr))
+    }
+
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        self.parent_ops.pop();
+        let parent_op = self.parent_ops.last().copied().flatten();
+        let mut result = self.simplify_node(expr)?;
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &result.data
+            && is_chain_op(*op)
+            && parent_op != Some(*op)
+            && (is_binary_op(left, *op) || is_binary_op(right, *op))
+        {
+            let op = *op;
+            let chain_result = match op {
+                Operator::BitwiseXor => {
+                    cancel_xor_chain(result.data, self.info, &self.random_state)?
+                }
+                _ => deduplicate_idempotent_chain(result.data, op, &self.random_state),
+            };
+            result.transformed |= chain_result.transformed;
+            result.data = chain_result.data;
+        }
+        Ok(result)
+    }
+}
+
+impl Simplifier<'_> {
+    /// rewrite the expression simplifying any constant expressions
+    fn simplify_node(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         use datafusion_expr::Operator::{
             And, BitwiseAnd, BitwiseOr, BitwiseShiftLeft, BitwiseShiftRight, BitwiseXor,
             Divide, Eq, Modulo, Multiply, NotEq, Or, RegexIMatch, RegexMatch,
@@ -1016,18 +1084,18 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }) if is_not_of(&left, &right) && !info.nullable(&right)? => {
                 Transformed::yes(lit(true))
             }
-            // (..A..) OR A --> (..A..)
+            // A OR A --> A (3+ term OR chains are deduplicated once at chain root)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Or,
                 right,
-            }) if expr_contains(&left, &right, Or) => Transformed::yes(*left),
-            // A OR (..A..) --> (..A..)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: Or,
-                right,
-            }) if expr_contains(&right, &left, Or) => Transformed::yes(*right),
+            }) if !is_binary_op(&left, Or)
+                && !is_binary_op(&right, Or)
+                && left.normalize_eq(&right)
+                && !right.is_volatile() =>
+            {
+                Transformed::yes(*left)
+            }
             // A OR (A AND B) --> A
             Expr::BinaryExpr(BinaryExpr {
                 left,
@@ -1047,12 +1115,33 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 op: Or,
                 right,
             }) if has_common_conjunction(&left, &right) => {
-                let lhs: IndexSet<Expr> = iter_conjunction_owned(*left).collect();
-                let (common, rhs): (Vec<_>, Vec<_>) = iter_conjunction_owned(*right)
-                    .partition(|e| lhs.contains(e) && !e.is_volatile());
-
-                let new_rhs = rhs.into_iter().reduce(and);
-                let new_lhs = lhs.into_iter().filter(|e| !common.contains(e)).reduce(and);
+                let lhs_conjuncts: Vec<Expr> = iter_conjunction_owned(*left).collect();
+                let rhs_conjuncts: Vec<Expr> = iter_conjunction_owned(*right).collect();
+                let (common, new_lhs, new_rhs) = if lhs_conjuncts.len()
+                    <= CONJUNCTION_LINEAR_SCAN_THRESHOLD
+                    || rhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD
+                {
+                    let (common, rhs): (Vec<_>, Vec<_>) =
+                        rhs_conjuncts.into_iter().partition(|e| {
+                            !e.is_volatile()
+                                && lhs_conjuncts.iter().any(|l| expr_eq_fast(l, e))
+                        });
+                    let new_rhs = rhs.into_iter().reduce(and);
+                    let new_lhs = lhs_conjuncts
+                        .into_iter()
+                        .filter(|l| !common.iter().any(|c| expr_eq_fast(l, c)))
+                        .reduce(and);
+                    (common, new_lhs, new_rhs)
+                } else {
+                    let lhs: IndexSet<Expr> = lhs_conjuncts.into_iter().collect();
+                    let (common, rhs): (Vec<_>, Vec<_>) = rhs_conjuncts
+                        .into_iter()
+                        .partition(|e| lhs.contains(e) && !e.is_volatile());
+                    let new_rhs = rhs.into_iter().reduce(and);
+                    let new_lhs =
+                        lhs.into_iter().filter(|e| !common.contains(e)).reduce(and);
+                    (common, new_lhs, new_rhs)
+                };
                 let common_conjunction = common.into_iter().reduce(and).unwrap();
 
                 let new_expr = match (new_lhs, new_rhs) {
@@ -1106,18 +1195,18 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }) if is_not_of(&left, &right) && !info.nullable(&right)? => {
                 Transformed::yes(lit(false))
             }
-            // (..A..) AND A --> (..A..)
+            // A AND A --> A (3+ term AND chains are deduplicated once at chain root)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: And,
                 right,
-            }) if expr_contains(&left, &right, And) => Transformed::yes(*left),
-            // A AND (..A..) --> (..A..)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: And,
-                right,
-            }) if expr_contains(&right, &left, And) => Transformed::yes(*right),
+            }) if !is_binary_op(&left, And)
+                && !is_binary_op(&right, And)
+                && left.normalize_eq(&right)
+                && !right.is_volatile() =>
+            {
+                Transformed::yes(*left)
+            }
             // A AND (A OR B) --> A
             Expr::BinaryExpr(BinaryExpr {
                 left,
@@ -1197,9 +1286,9 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: Multiply,
                 right,
-            }) if !info.nullable(&left)?
-                && !info.get_data_type(&left)?.is_floating()
-                && is_zero(&right) =>
+            }) if is_zero(&right)
+                && !info.nullable(&left)?
+                && !info.get_data_type(&left)?.is_floating() =>
             {
                 Transformed::yes(*right)
             }
@@ -1208,9 +1297,9 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: Multiply,
                 right,
-            }) if !info.nullable(&right)?
-                && !info.get_data_type(&right)?.is_floating()
-                && is_zero(&left) =>
+            }) if is_zero(&left)
+                && !info.nullable(&right)?
+                && !info.get_data_type(&right)?.is_floating() =>
             {
                 Transformed::yes(*left)
             }
@@ -1237,9 +1326,9 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: Modulo,
                 right,
-            }) if !info.nullable(&left)?
-                && modulo_one_is_zero_type(&info.get_data_type(&left)?)
-                && is_one(&right) =>
+            }) if is_one(&right)
+                && !info.nullable(&left)?
+                && modulo_one_is_zero_type(&info.get_data_type(&left)?) =>
             {
                 Transformed::yes(Expr::Literal(
                     ScalarValue::new_zero(&info.get_data_type(&left)?)?,
@@ -1256,35 +1345,34 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&left)? && is_zero(&right) => Transformed::yes(*right),
+            }) if is_zero(&right) && !info.nullable(&left)? => Transformed::yes(*right),
 
             // 0 & A -> 0 (if A not nullable)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&right)? && is_zero(&left) => Transformed::yes(*left),
+            }) if is_zero(&left) && !info.nullable(&right)? => Transformed::yes(*left),
 
-            // (..A..) & A --> (..A..)
+            // A & A --> A (3+ term BitwiseAnd chains are deduplicated once at chain root)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if expr_contains(&left, &right, BitwiseAnd) => Transformed::yes(*left),
-
-            // A & (..A..) --> (..A..)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseAnd,
-                right,
-            }) if expr_contains(&right, &left, BitwiseAnd) => Transformed::yes(*right),
+            }) if !is_binary_op(&left, BitwiseAnd)
+                && !is_binary_op(&right, BitwiseAnd)
+                && left.normalize_eq(&right)
+                && !right.is_volatile() =>
+            {
+                Transformed::yes(*left)
+            }
 
             // A & (A | B) --> A (if B not null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&right)? && is_op_with(BitwiseOr, &right, &left) => {
+            }) if is_op_with(BitwiseOr, &right, &left) && !info.nullable(&right)? => {
                 Transformed::yes(*left)
             }
 
@@ -1293,7 +1381,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&left)? && is_op_with(BitwiseOr, &left, &right) => {
+            }) if is_op_with(BitwiseOr, &left, &right) && !info.nullable(&left)? => {
                 Transformed::yes(*right)
             }
 
@@ -1315,26 +1403,25 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 right,
             }) if is_zero(&left) => Transformed::yes(*right),
 
-            // (..A..) | A --> (..A..)
+            // A | A --> A (3+ term BitwiseOr chains are deduplicated once at chain root)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseOr,
                 right,
-            }) if expr_contains(&left, &right, BitwiseOr) => Transformed::yes(*left),
-
-            // A | (..A..) --> (..A..)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseOr,
-                right,
-            }) if expr_contains(&right, &left, BitwiseOr) => Transformed::yes(*right),
+            }) if !is_binary_op(&left, BitwiseOr)
+                && !is_binary_op(&right, BitwiseOr)
+                && left.normalize_eq(&right)
+                && !right.is_volatile() =>
+            {
+                Transformed::yes(*left)
+            }
 
             // A | (A & B) --> A (if B not null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseOr,
                 right,
-            }) if !info.nullable(&right)? && is_op_with(BitwiseAnd, &right, &left) => {
+            }) if is_op_with(BitwiseAnd, &right, &left) && !info.nullable(&right)? => {
                 Transformed::yes(*left)
             }
 
@@ -1343,7 +1430,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: BitwiseOr,
                 right,
-            }) if !info.nullable(&left)? && is_op_with(BitwiseAnd, &left, &right) => {
+            }) if is_op_with(BitwiseAnd, &left, &right) && !info.nullable(&left)? => {
                 Transformed::yes(*right)
             }
 
@@ -1356,47 +1443,28 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if !info.nullable(&left)? && is_zero(&right) => Transformed::yes(*left),
+            }) if is_zero(&right) && !info.nullable(&left)? => Transformed::yes(*left),
 
             // 0 ^ A -> A (if A not nullable)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if !info.nullable(&right)? && is_zero(&left) => Transformed::yes(*right),
+            }) if is_zero(&left) && !info.nullable(&right)? => Transformed::yes(*right),
 
-            // (..A..) ^ A --> (the expression without A, if number of A is odd, otherwise one A)
+            // A ^ A --> 0 (if A not nullable; 3+ term BitwiseXor chains are cancelled once at chain root)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if !info.nullable(&right)? && expr_contains(&left, &right, BitwiseXor) => {
-                let expr = delete_xor_in_complex_expr(&left, &right, false);
-                Transformed::yes(if expr == *right {
-                    Expr::Literal(
-                        ScalarValue::new_zero(&info.get_data_type(&right)?)?,
-                        None,
-                    )
-                } else {
-                    expr
-                })
-            }
-
-            // A ^ (..A..) --> (the expression without A, if number of A is odd, otherwise one A)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseXor,
-                right,
-            }) if !info.nullable(&left)? && expr_contains(&right, &left, BitwiseXor) => {
-                let expr = delete_xor_in_complex_expr(&right, &left, true);
-                Transformed::yes(if expr == *left {
-                    Expr::Literal(
-                        ScalarValue::new_zero(&info.get_data_type(&left)?)?,
-                        None,
-                    )
-                } else {
-                    expr
-                })
+            }) if !is_binary_op(&left, BitwiseXor)
+                && !is_binary_op(&right, BitwiseXor)
+                && left.normalize_eq(&right)
+                && !right.is_volatile()
+                && !info.nullable(&right)? =>
+            {
+                let zero = ScalarValue::new_zero(&info.get_data_type(&right)?)?;
+                Transformed::yes(Expr::Literal(zero, None))
             }
 
             //
@@ -2327,8 +2395,42 @@ impl<'a> StringScalar<'a> {
 }
 
 fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
-    let lhs_set: HashSet<&Expr> = iter_conjunction(lhs).collect();
-    iter_conjunction(rhs).any(|e| lhs_set.contains(&e) && !e.is_volatile())
+    let lhs_is_and = is_binary_op(lhs, Operator::And);
+    let rhs_is_and = is_binary_op(rhs, Operator::And);
+
+    match (lhs_is_and, rhs_is_and) {
+        (false, false) => expr_eq_fast(lhs, rhs) && !lhs.is_volatile(),
+        (false, true) => {
+            iter_conjunction(rhs).any(|e| expr_eq_fast(e, lhs) && !e.is_volatile())
+        }
+        (true, false) => {
+            iter_conjunction(lhs).any(|e| expr_eq_fast(e, rhs) && !e.is_volatile())
+        }
+        (true, true) => {
+            let rhs_conjuncts: Vec<&Expr> = iter_conjunction(rhs).collect();
+            if rhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD {
+                iter_conjunction(lhs).any(|l| {
+                    rhs_conjuncts
+                        .iter()
+                        .any(|r| expr_eq_fast(l, r) && !l.is_volatile())
+                })
+            } else {
+                let lhs_conjuncts: Vec<&Expr> = iter_conjunction(lhs).collect();
+                if lhs_conjuncts.len() <= CONJUNCTION_LINEAR_SCAN_THRESHOLD {
+                    rhs_conjuncts.iter().any(|r| {
+                        lhs_conjuncts
+                            .iter()
+                            .any(|l| expr_eq_fast(l, r) && !l.is_volatile())
+                    })
+                } else {
+                    let lhs_set: HashSet<&Expr> = lhs_conjuncts.into_iter().collect();
+                    rhs_conjuncts
+                        .into_iter()
+                        .any(|e| lhs_set.contains(&e) && !e.is_volatile())
+                }
+            }
+        }
+    }
 }
 
 // TODO: We might not need this after defer pattern for Box is stabilized. https://github.com/rust-lang/rust/issues/87121
@@ -6487,5 +6589,93 @@ mod tests {
             result, expr,
             "Struct cast with empty (0-row) array should remain unchanged"
         );
+    }
+
+    #[test]
+    fn test_chain_deduplication_and_xor_cancellation() {
+        // Balanced OR chain with duplicate across subtrees: (a OR b) OR (b OR c) -> (a OR b) OR c
+        let a = col("c1").eq(lit("a"));
+        let b = col("c2").eq(lit(1));
+        let c = col("c3").eq(lit(2));
+        let expr = a.clone().or(b.clone()).or(b.clone().or(c.clone()));
+        assert_eq!(simplify(expr), a.clone().or(b.clone()).or(c.clone()));
+
+        // Multi-term AND chain deduplication with swapped commutative operands (no canonicalize)
+        let eq_lr = col("c3_non_null").eq(lit(5_i64));
+        let eq_rl = lit(5_i64).eq(col("c3_non_null"));
+        let expr = eq_lr
+            .clone()
+            .and(b.clone())
+            .and(c.clone())
+            .and(eq_rl.clone());
+        assert_eq!(
+            simplify_no_canonicalize(expr),
+            eq_lr.clone().and(b.clone()).and(c.clone())
+        );
+
+        // Volatile duplicates are preserved while non-volatile duplicates in the same chain are removed
+        let fun = Arc::new(ScalarUDF::new_from_impl(VolatileUdf::new()));
+        let rand_eq =
+            Expr::ScalarFunction(ScalarFunction::new_udf(fun, vec![])).eq(lit(0));
+        let expr = rand_eq
+            .clone()
+            .or(a.clone())
+            .or(rand_eq.clone())
+            .or(a.clone());
+        assert_eq!(
+            simplify(expr),
+            rand_eq.clone().or(a.clone()).or(rand_eq.clone())
+        );
+
+        // false OR (a OR b OR a) simplifies and deduplicates in one simplification pass
+        let expr = lit(false).or(a.clone().or(b.clone()).or(a.clone()));
+        let (simplified, cycles) = simplify_with_cycle_count(expr);
+        assert_eq!(simplified, a.clone().or(b.clone()));
+        assert_eq!(cycles, 2);
+
+        // BitwiseXor chain where all non-nullable terms cancel to 0
+        let x = col("c4_non_null");
+        let y = col("c4_non_null") + lit(1_u32);
+        let y_swapped = lit(1_u32) + col("c4_non_null");
+        let expr = bitwise_xor(
+            bitwise_xor(x.clone(), y.clone()),
+            bitwise_xor(y_swapped, x.clone()),
+        );
+        assert_eq!(simplify_no_canonicalize(expr), lit(0_u32));
+
+        // BitwiseXor chain preserves volatile operands
+        let fun = Arc::new(ScalarUDF::new_from_impl(VolatileUdf::new()));
+        let rand_val = Expr::ScalarFunction(ScalarFunction::new_udf(fun, vec![]));
+        let expr = bitwise_xor(
+            bitwise_xor(rand_val.clone(), col("c3_non_null")),
+            rand_val.clone(),
+        );
+        assert_eq!(simplify(expr.clone()), expr);
+    }
+
+    #[test]
+    fn test_large_or_and_chains_preserve_semantics() {
+        // Large OR-of-ANDs chain with unique branches and one duplicate at the end
+        let n = 200usize;
+        let make_branch = |i: usize| {
+            col("c1")
+                .eq(lit(format!("t_{i}")))
+                .and(col("c2").eq(lit(i as i64)))
+        };
+        let unique = (0..n).map(make_branch).reduce(or).unwrap();
+        assert_eq!(simplify(unique.clone()), unique);
+
+        let with_dup = unique.clone().or(make_branch(42));
+        assert_eq!(simplify(with_dup), unique);
+
+        // Large OR-of-ANDs sharing a common conjunct factors out the shared factor
+        let shared = col("c1").eq(lit("shared"));
+        let factored_input = (0..n)
+            .map(|i| shared.clone().and(col("c3").eq(lit(i as i64))))
+            .reduce(or)
+            .unwrap();
+        let expected_list: Vec<Expr> = (0..n).map(|i| lit(i as i64)).collect();
+        let expected = shared.and(col("c3").in_list(expected_list, false));
+        assert_eq!(simplify(factored_input), expected);
     }
 }
