@@ -82,6 +82,8 @@ jobs:
       - run: python3 ci/scripts/check_asf_yaml_status_checks.py
       - run: python3 ci/scripts/check_rust_workflow_skips.py
       - run: python3 ci/scripts/test_rust_workflow_skips.py
+      - run: python3 ci/scripts/check_bench_sh_dispatch.py
+      - run: python3 ci/scripts/test_bench_sh_dispatch.py
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "24"
