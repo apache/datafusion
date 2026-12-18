@@ -1284,6 +1284,54 @@ DROP TABLE t_26625_r;
 statement ok
 DROP TABLE t_26625;
 
+# https://github.com/apache/datafusion/issues/28240
+statement ok
+CREATE TABLE t_28240(a INT, b INT) AS VALUES (2, 20), (1, 10);
+
+query III
+SELECT a AS x, b AS y, a AS o FROM t_28240
+UNION ALL
+SELECT a AS x, b AS y, b AS o FROM t_28240
+ORDER BY o;
+----
+1 10 1
+2 20 2
+1 10 10
+2 20 20
+
+statement ok
+DROP TABLE t_28240;
+
+# Each sort key has a different equivalent column in the two inputs.
+query IIIIII
+WITH t(a, b, c, d) AS (VALUES (1, 10, 3, 40), (1, 10, 6, 30), (2, 20, 7, 35))
+SELECT a AS x, b AS y, c AS u, d AS v, a AS o, c AS p FROM t
+UNION ALL
+SELECT a AS x, b AS y, c AS u, d AS v, b AS o, d AS p FROM t
+ORDER BY o, p DESC;
+----
+1 10 6 30 1 6
+1 10 3 40 1 3
+2 20 7 35 2 7
+1 10 3 40 10 40
+1 10 6 30 10 30
+2 20 7 35 20 35
+
+# The sort must also satisfy tie-breakers that disappear from different input orderings.
+query IIIIII
+WITH t(a, b, c, d) AS (VALUES (1, 10, 3, 40), (1, 10, 6, 30), (2, 20, 7, 35))
+SELECT a AS x, b AS y, c AS u, d AS v, a AS o, c AS p FROM t
+UNION ALL
+SELECT a AS x, b AS y, c AS u, d AS v, b AS o, d AS p FROM t
+ORDER BY o, p DESC, x, y, u, v;
+----
+1 10 6 30 1 6
+1 10 3 40 1 3
+2 20 7 35 2 7
+1 10 3 40 10 40
+1 10 6 30 10 30
+2 20 7 35 20 35
+
 # issue 27418
 query TT
 EXPLAIN SELECT x, y FROM (

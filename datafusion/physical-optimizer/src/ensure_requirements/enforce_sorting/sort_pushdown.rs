@@ -120,8 +120,36 @@ pub fn assign_initial_requirements(sort_push_down: &mut SortPushDown) {
 /// Tries to push down the sort requirements as far as possible, if decides a `SortExec` is unnecessary removes it.
 pub fn pushdown_sorts(sort_push_down: SortPushDown) -> Result<SortPushDown> {
     sort_push_down
-        .transform_down(pushdown_sorts_helper)
+        .transform_down_up(pushdown_sorts_helper, ensure_pushed_union_ordering)
         .map(|transformed| transformed.data)
+}
+
+fn ensure_pushed_union_ordering(
+    mut node: SortPushDown,
+) -> Result<Transformed<SortPushDown>> {
+    if !is_union(&node.plan) {
+        return Ok(Transformed::no(node));
+    }
+    let Some(requirement) = node.data.ordering_requirement.take() else {
+        return Ok(Transformed::no(node));
+    };
+    let requirement = requirement.into_single();
+    if node
+        .plan
+        .equivalence_properties()
+        .ordering_satisfy_requirement(requirement.clone())?
+    {
+        return Ok(Transformed::no(node));
+    }
+
+    let fetch = node.data.fetch;
+    let distribution = node.data.distribution_requirement.clone();
+    Ok(Transformed::yes(add_sort_above_with_distribution(
+        node,
+        requirement,
+        fetch,
+        &distribution,
+    )))
 }
 
 fn min_fetch(f1: Option<usize>, f2: Option<usize>) -> Option<usize> {
@@ -401,7 +429,12 @@ fn pushdown_sorts_helper(
                     .unwrap_or(&Distribution::UnspecifiedDistribution),
             );
         }
-        sort_push_down.data.ordering_requirement = None;
+        // The union must report the requested order after its inputs have been
+        // rewritten. Their individual orderings can have different equivalent
+        // keys, so check the rebuilt union before dropping the sort.
+        if !is_union(&sort_push_down.plan) {
+            sort_push_down.data.ordering_requirement = None;
+        }
     } else if satisfy_parent && let Some(fetch) = parent_fetch {
         // Use the plan's concrete ordering when the requirement leaves sort
         // options unspecified. If there is none, the requirement is satisfied
