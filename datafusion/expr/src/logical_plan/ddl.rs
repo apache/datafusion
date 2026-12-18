@@ -14,7 +14,7 @@ use std::{
 use crate::expr::{Exists, InSubquery, SetComparison, Sort};
 #[cfg(not(feature = "sql"))]
 use crate::sql::Ident;
-use arrow::datatypes::FieldRef;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -56,6 +56,10 @@ pub enum DdlStatement {
     CreateFunction(Box<CreateFunction>),
     /// Drop function statement
     DropFunction(DropFunction),
+    /// Changes a table's columns or properties.
+    AlterTable(AlterTable),
+    /// Renames a table.
+    RenameTable(RenameTable),
 }
 
 impl DdlStatement {
@@ -77,6 +81,8 @@ impl DdlStatement {
             DdlStatement::DropCatalog(DropCatalog { schema, .. }) => schema,
             DdlStatement::CreateFunction(cf) => &cf.schema,
             DdlStatement::DropFunction(DropFunction { schema, .. }) => schema,
+            DdlStatement::AlterTable(AlterTable { schema, .. }) => schema,
+            DdlStatement::RenameTable(RenameTable { schema, .. }) => schema,
         }
     }
 
@@ -97,6 +103,8 @@ impl DdlStatement {
             DdlStatement::DropCatalog(_) => "DropCatalog",
             DdlStatement::CreateFunction(_) => "CreateFunction",
             DdlStatement::DropFunction(_) => "DropFunction",
+            DdlStatement::AlterTable(_) => "AlterTable",
+            DdlStatement::RenameTable(_) => "RenameTable",
         }
     }
 
@@ -118,6 +126,8 @@ impl DdlStatement {
             DdlStatement::DropCatalog(_) => vec![],
             DdlStatement::CreateFunction(_) => vec![],
             DdlStatement::DropFunction(_) => vec![],
+            DdlStatement::AlterTable(_) => vec![],
+            DdlStatement::RenameTable(_) => vec![],
         }
     }
 
@@ -203,6 +213,35 @@ impl DdlStatement {
                     }
                     DdlStatement::DropFunction(DropFunction { name, .. }) => {
                         write!(f, "DropFunction: name {name:?}")
+                    }
+                    DdlStatement::AlterTable(AlterTable {
+                        name,
+                        if_exists,
+                        changes,
+                        ..
+                    }) => {
+                        write!(
+                            f,
+                            "AlterTable: {name:?} if exists:={if_exists} changes:=["
+                        )?;
+                        for (i, change) in changes.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{change}")?;
+                        }
+                        write!(f, "]")
+                    }
+                    DdlStatement::RenameTable(RenameTable {
+                        name,
+                        new_name,
+                        if_exists,
+                        ..
+                    }) => {
+                        write!(
+                            f,
+                            "RenameTable: {name:?} to {new_name:?} if exists:={if_exists}"
+                        )
                     }
                 }
             }
@@ -736,6 +775,233 @@ impl PartialOrd for DropTable {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.name.partial_cmp(&other.name) {
             Some(Ordering::Equal) => self.if_exists.partial_cmp(&other.if_exists),
+            cmp => cmp,
+        }
+        // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields
+        .filter(|cmp| *cmp != Ordering::Equal || self == other)
+    }
+}
+
+/// Changes a table's columns or properties: `ALTER TABLE`.
+///
+/// DataFusion executes it by calling `SchemaProvider::alter_table` on the
+/// schema that holds the table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AlterTable {
+    /// The table to change
+    pub name: TableReference,
+    /// `IF EXISTS`: do nothing if the table doesn't exist
+    pub if_exists: bool,
+    /// The changes, in the order the statement lists them
+    pub changes: Vec<TableChange>,
+    /// Dummy schema
+    pub schema: DFSchemaRef,
+}
+
+// Manual implementation needed because of `schema` field. Comparison excludes this field.
+impl PartialOrd for AlterTable {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match self.name.partial_cmp(&other.name) {
+            Some(Ordering::Equal) => match self.if_exists.partial_cmp(&other.if_exists) {
+                Some(Ordering::Equal) => self.changes.partial_cmp(&other.changes),
+                cmp => cmp,
+            },
+            cmp => cmp,
+        }
+        // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields
+        .filter(|cmp| *cmp != Ordering::Equal || self == other)
+    }
+}
+
+/// One change made by [`AlterTable`].
+///
+/// Column names are as the statement gives them, after identifier
+/// normalization.
+///
+/// # Example
+///
+/// A catalog that can add nullable columns without a default, and set
+/// properties. New variants can be added to this enum, so the catalog
+/// rejects the changes it doesn't know:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use arrow::datatypes::{DataType, Field};
+/// # use datafusion_common::{Result, not_impl_err};
+/// # use datafusion_expr::TableChange;
+/// fn apply(change: &TableChange) -> Result<()> {
+///     match change {
+///         TableChange::AddColumn {
+///             field,
+///             default: None,
+///             ..
+///         } if field.is_nullable() => {
+///             // Add `field` to the table's schema
+///             Ok(())
+///         }
+///         TableChange::SetProperties { properties } => {
+///             // Store `properties` in the table's metadata
+///             Ok(())
+///         }
+///         change => not_impl_err!("Unsupported change: {change}"),
+///     }
+/// }
+///
+/// let add = TableChange::AddColumn {
+///     field: Arc::new(Field::new("b", DataType::Int32, true)),
+///     default: None,
+///     if_not_exists: false,
+/// };
+/// assert!(apply(&add).is_ok());
+///
+/// let drop = TableChange::DropColumn {
+///     name: "b".to_string(),
+///     if_exists: false,
+/// };
+/// assert_eq!(
+///     apply(&drop).unwrap_err().strip_backtrace(),
+///     "This feature is not implemented: Unsupported change: DROP COLUMN b"
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+#[non_exhaustive]
+pub enum TableChange {
+    /// `ADD [COLUMN] [IF NOT EXISTS] <name> <type> [NOT NULL] [DEFAULT <expr>]`
+    AddColumn {
+        /// The new column. It is nullable unless the statement says `NOT NULL`.
+        field: FieldRef,
+        /// The `DEFAULT` expression, if any
+        default: Option<Expr>,
+        /// `IF NOT EXISTS`: do nothing if the table has a column of this name
+        if_not_exists: bool,
+    },
+    /// `DROP [COLUMN] [IF EXISTS] <name>`
+    DropColumn {
+        /// The column to drop
+        name: String,
+        /// `IF EXISTS`: do nothing if the table has no column of this name
+        if_exists: bool,
+    },
+    /// `RENAME COLUMN <name> TO <new_name>`
+    RenameColumn {
+        /// The column to rename
+        name: String,
+        /// Its new name
+        new_name: String,
+    },
+    /// `ALTER [COLUMN] <name> [SET DATA] TYPE <data_type>`
+    SetColumnType {
+        /// The column to change
+        name: String,
+        /// Its new type
+        data_type: DataType,
+    },
+    /// `ALTER [COLUMN] <name> SET NOT NULL` (`nullable: false`) or
+    /// `ALTER [COLUMN] <name> DROP NOT NULL` (`nullable: true`)
+    SetColumnNullable {
+        /// The column to change
+        name: String,
+        /// Whether the column may hold nulls
+        nullable: bool,
+    },
+    /// `ALTER [COLUMN] <name> SET DEFAULT <expr>`, or
+    /// `ALTER [COLUMN] <name> DROP DEFAULT` (`default: None`)
+    SetColumnDefault {
+        /// The column to change
+        name: String,
+        /// The new `DEFAULT` expression, or `None` to remove it
+        default: Option<Expr>,
+    },
+    /// `SET TBLPROPERTIES ('<key>' = '<value>', ...)`
+    SetProperties {
+        /// The properties to set, in statement order. Keys are unique.
+        properties: Vec<(String, String)>,
+    },
+}
+
+impl Display for TableChange {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TableChange::AddColumn {
+                field,
+                default,
+                if_not_exists,
+            } => {
+                write!(f, "ADD COLUMN ")?;
+                if *if_not_exists {
+                    write!(f, "IF NOT EXISTS ")?;
+                }
+                write!(f, "{} {}", field.name(), field.data_type())?;
+                if !field.is_nullable() {
+                    write!(f, " NOT NULL")?;
+                }
+                if let Some(default) = default {
+                    write!(f, " DEFAULT {default}")?;
+                }
+                Ok(())
+            }
+            TableChange::DropColumn { name, if_exists } => {
+                write!(f, "DROP COLUMN ")?;
+                if *if_exists {
+                    write!(f, "IF EXISTS ")?;
+                }
+                write!(f, "{name}")
+            }
+            TableChange::RenameColumn { name, new_name } => {
+                write!(f, "RENAME COLUMN {name} TO {new_name}")
+            }
+            TableChange::SetColumnType { name, data_type } => {
+                write!(f, "ALTER COLUMN {name} SET DATA TYPE {data_type}")
+            }
+            TableChange::SetColumnNullable { name, nullable } => {
+                if *nullable {
+                    write!(f, "ALTER COLUMN {name} DROP NOT NULL")
+                } else {
+                    write!(f, "ALTER COLUMN {name} SET NOT NULL")
+                }
+            }
+            TableChange::SetColumnDefault { name, default } => match default {
+                Some(default) => write!(f, "ALTER COLUMN {name} SET DEFAULT {default}"),
+                None => write!(f, "ALTER COLUMN {name} DROP DEFAULT"),
+            },
+            TableChange::SetProperties { properties } => {
+                write!(f, "SET TBLPROPERTIES (")?;
+                for (i, (key, value)) in properties.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "'{key}' = '{value}'")?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+/// Renames a table: `ALTER TABLE <name> RENAME TO <new_name>`.
+///
+/// DataFusion executes it by calling `SchemaProvider::rename_table` on the
+/// schema that holds the table. Both names must be in the same schema.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RenameTable {
+    /// The table to rename
+    pub name: TableReference,
+    /// Its new name
+    pub new_name: TableReference,
+    /// `IF EXISTS`: do nothing if the table doesn't exist
+    pub if_exists: bool,
+    /// Dummy schema
+    pub schema: DFSchemaRef,
+}
+
+// Manual implementation needed because of `schema` field. Comparison excludes this field.
+impl PartialOrd for RenameTable {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match self.name.partial_cmp(&other.name) {
+            Some(Ordering::Equal) => match self.new_name.partial_cmp(&other.new_name) {
+                Some(Ordering::Equal) => self.if_exists.partial_cmp(&other.if_exists),
+                cmp => cmp,
+            },
             cmp => cmp,
         }
         // TODO (https://github.com/apache/datafusion/issues/17477) avoid recomparing all fields

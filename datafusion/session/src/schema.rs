@@ -6,14 +6,15 @@
 //! representing collections of named tables.
 
 use async_trait::async_trait;
-use datafusion_common::{DataFusionError, exec_err};
+use datafusion_common::{DataFusionError, exec_err, not_impl_err};
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::Session;
 use crate::table::TableProvider;
 use datafusion_common::Result;
-use datafusion_expr::TableType;
+use datafusion_expr::{TableChange, TableType};
 
 /// Represents a schema, comprising a number of named tables.
 ///
@@ -80,6 +81,56 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// catalog that timed out), so callers do not mistake a failure for a
     /// missing table.
     fn table_exist(&self, name: &str) -> Result<bool>;
+
+    /// Applies `changes` to the table `name`, for `ALTER TABLE`.
+    ///
+    /// Before calling this, DataFusion loads the table with [`Self::table`]
+    /// and checks the changes against its schema, applying them in order:
+    ///
+    /// - The table exists and is not a view.
+    /// - Each column that a change drops, renames or alters exists, and each
+    ///   column that a change adds, or renames to, does not.
+    /// - Changes that `IF EXISTS` or `IF NOT EXISTS` make no-ops are removed.
+    ///   If none remain, this method is not called.
+    ///
+    /// DataFusion checks nothing else: return an error for a change the
+    /// table can't make, such as an unsupported type change or a `NOT NULL`
+    /// column added to a table that has rows. Apply all of the changes or
+    /// none of them. If the table can change between the lookup and this
+    /// call, check the changes again against the schema being changed.
+    ///
+    /// After this returns, [`Self::table`] should return the changed table.
+    ///
+    /// The default implementation returns a "not implemented" error.
+    async fn alter_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        changes: &[TableChange],
+    ) -> Result<()> {
+        let _ = (state, changes);
+        not_impl_err!("ALTER TABLE is not supported for table '{name}'")
+    }
+
+    /// Renames the table `name` to `new_name` in this schema, for
+    /// `ALTER TABLE ... RENAME TO`.
+    ///
+    /// Before calling this, DataFusion checks that `name` exists and is not
+    /// a view. Return an error if `new_name` already exists.
+    ///
+    /// The default implementation returns a "not implemented" error. It
+    /// does not move the table with [`Self::deregister_table`] and
+    /// [`Self::register_table`]: a provider whose `deregister_table` deletes
+    /// the table's data would lose it.
+    async fn rename_table(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let _ = state;
+        not_impl_err!("Renaming table '{name}' to '{new_name}' is not supported")
+    }
 }
 
 impl dyn SchemaProvider {

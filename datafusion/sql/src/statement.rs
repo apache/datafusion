@@ -34,15 +34,15 @@ use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::logical_plan::information_schema::ColumnsDetail;
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{
-    Analyze, Cast, CreateCatalog, CreateCatalogSchema,
+    AlterTable, Analyze, Cast, CreateCatalog, CreateCatalogSchema,
     CreateExternalCatalog as PlanCreateExternalCatalog,
     CreateExternalTable as PlanCreateExternalTable, CreateFunction, CreateFunctionBody,
     CreateIndex as PlanCreateIndex, CreateMemoryTable, CreateView, Deallocate,
     DmlStatement, DropCatalog, DropCatalogSchema, DropFunction, DropTable, DropView,
     EmptyRelation, Execute, Explain, ExplainFormat, Expr, ExprSchemable, Filter,
-    LogicalPlan, LogicalPlanBuilder, OperateFunctionArg, PlanType, Prepare,
-    ResetVariable, SetVariable, SortExpr, Statement as PlanStatement, ToStringifiedPlan,
-    TransactionAccessMode, TransactionConclusion, TransactionEnd,
+    LogicalPlan, LogicalPlanBuilder, OperateFunctionArg, PlanType, Prepare, RenameTable,
+    ResetVariable, SetVariable, SortExpr, Statement as PlanStatement, TableChange,
+    ToStringifiedPlan, TransactionAccessMode, TransactionConclusion, TransactionEnd,
     TransactionIsolationLevel, TransactionStart, Volatility, WriteOp, cast,
 };
 use sqlparser::ast::{
@@ -89,6 +89,36 @@ fn get_schema_name(schema_name: &SchemaName) -> String {
             ident_to_string(auth)
         ),
     }
+}
+
+/// Converts `SET TBLPROPERTIES` options to `(key, value)` strings. Keys are
+/// kept as written, like the values; a property can be set only once.
+fn table_properties_to_strings(
+    options: Vec<ast::SqlOption>,
+) -> Result<Vec<(String, String)>> {
+    let mut properties: Vec<(String, String)> = Vec::with_capacity(options.len());
+    for option in options {
+        let ast::SqlOption::KeyValue { key, value } = option else {
+            return not_impl_err!("Unsupported TBLPROPERTIES option: {option}");
+        };
+        let key = key.value;
+        let value = match &value {
+            SQLExpr::Value(ValueWithSpan { value, .. }) => {
+                crate::utils::value_to_string(value)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            plan_datafusion_err!(
+                "TBLPROPERTIES value for '{key}' must be a literal, got {value}"
+            )
+        })?;
+        if properties.iter().any(|(k, _)| *k == key) {
+            return plan_err!("TBLPROPERTIES sets '{key}' more than once");
+        }
+        properties.push((key, value));
+    }
+    Ok(properties)
 }
 
 /// Construct `TableConstraint`(s) for the given columns by iterating over
@@ -1626,10 +1656,207 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     },
                 )))
             }
+            Statement::AlterTable(alter_table) => {
+                self.alter_table_to_plan(alter_table, planner_context)
+            }
             stmt => {
                 not_impl_err!("Unsupported SQL statement: {stmt}")
             }
         }
+    }
+
+    fn alter_table_to_plan(
+        &self,
+        alter_table: ast::AlterTable,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let ast::AlterTable {
+            name,
+            if_exists,
+            only,
+            operations,
+            location,
+            on_cluster,
+            table_type,
+            end_token: _,
+        } = alter_table;
+        if let Some(table_type) = table_type {
+            let table_type = match table_type {
+                ast::AlterTableType::Iceberg => "ICEBERG",
+                ast::AlterTableType::Dynamic => "DYNAMIC",
+                ast::AlterTableType::External => "EXTERNAL",
+            };
+            return not_impl_err!("ALTER {table_type} TABLE is not supported");
+        }
+        if only {
+            return not_impl_err!("ALTER TABLE ONLY is not supported");
+        }
+        if location.is_some() {
+            return not_impl_err!("ALTER TABLE ... SET LOCATION is not supported");
+        }
+        if on_cluster.is_some() {
+            return not_impl_err!("ALTER TABLE ... ON CLUSTER is not supported");
+        }
+        let name = self.object_name_to_table_reference(name)?;
+        let schema = DFSchemaRef::new(DFSchema::empty());
+
+        if let [ast::AlterTableOperation::RenameTable { table_name }] =
+            operations.as_slice()
+        {
+            let (ast::RenameTableNameKind::To(new_name)
+            | ast::RenameTableNameKind::As(new_name)) = table_name;
+            let new_name = self.object_name_to_table_reference(new_name.clone())?;
+            return Ok(LogicalPlan::Ddl(DdlStatement::RenameTable(RenameTable {
+                name,
+                new_name,
+                if_exists,
+                schema,
+            })));
+        }
+
+        let mut changes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            match operation {
+                ast::AlterTableOperation::AddColumn {
+                    column_keyword: _,
+                    if_not_exists,
+                    column_def,
+                    column_position,
+                } => {
+                    if column_position.is_some() {
+                        return not_impl_err!(
+                            "ADD COLUMN with FIRST or AFTER is not supported"
+                        );
+                    }
+                    if let Some(option) = column_def.options.iter().find(|o| {
+                        !matches!(
+                            o.option,
+                            ast::ColumnOption::Null
+                                | ast::ColumnOption::NotNull
+                                | ast::ColumnOption::Default(_)
+                        )
+                    }) {
+                        return not_impl_err!(
+                            "ADD COLUMN with column option {option} is not supported"
+                        );
+                    }
+                    let column_def = vec![column_def];
+                    let default = self
+                        .build_column_defaults(&column_def, planner_context)?
+                        .pop()
+                        .map(|(_, default)| default);
+                    let field = Arc::clone(&self.build_schema(column_def)?.fields()[0]);
+                    changes.push(TableChange::AddColumn {
+                        field,
+                        default,
+                        if_not_exists,
+                    });
+                }
+                ast::AlterTableOperation::DropColumn {
+                    has_column_keyword: _,
+                    column_names,
+                    if_exists,
+                    drop_behavior,
+                } => {
+                    if drop_behavior.is_some() {
+                        return not_impl_err!(
+                            "DROP COLUMN with CASCADE or RESTRICT is not supported"
+                        );
+                    }
+                    changes.extend(column_names.into_iter().map(|name| {
+                        TableChange::DropColumn {
+                            name: self.ident_normalizer.normalize(name),
+                            if_exists,
+                        }
+                    }));
+                }
+                ast::AlterTableOperation::RenameColumn {
+                    old_column_name,
+                    new_column_name,
+                } => changes.push(TableChange::RenameColumn {
+                    name: self.ident_normalizer.normalize(old_column_name),
+                    new_name: self.ident_normalizer.normalize(new_column_name),
+                }),
+                ast::AlterTableOperation::AlterColumn { column_name, op } => {
+                    let name = self.ident_normalizer.normalize(column_name);
+                    changes.push(match op {
+                        ast::AlterColumnOperation::SetNotNull => {
+                            TableChange::SetColumnNullable {
+                                name,
+                                nullable: false,
+                            }
+                        }
+                        ast::AlterColumnOperation::DropNotNull => {
+                            TableChange::SetColumnNullable {
+                                name,
+                                nullable: true,
+                            }
+                        }
+                        ast::AlterColumnOperation::SetDefault { value } => {
+                            TableChange::SetColumnDefault {
+                                name,
+                                default: Some(
+                                    self.column_default_to_expr(value, planner_context)?,
+                                ),
+                            }
+                        }
+                        ast::AlterColumnOperation::DropDefault => {
+                            TableChange::SetColumnDefault {
+                                name,
+                                default: None,
+                            }
+                        }
+                        ast::AlterColumnOperation::SetDataType {
+                            data_type,
+                            using,
+                            had_set: _,
+                        } => {
+                            if using.is_some() {
+                                return not_impl_err!(
+                                    "ALTER COLUMN ... TYPE ... USING is not supported"
+                                );
+                            }
+                            let field = self.convert_data_type_to_field(&data_type)?;
+                            if !field.metadata().is_empty() {
+                                return not_impl_err!(
+                                    "ALTER COLUMN ... TYPE {data_type} is not supported: the type has field metadata"
+                                );
+                            }
+                            TableChange::SetColumnType {
+                                name,
+                                data_type: field.data_type().clone(),
+                            }
+                        }
+                        op @ ast::AlterColumnOperation::AddGenerated { .. } => {
+                            return not_impl_err!(
+                                "ALTER COLUMN ... {op} is not supported"
+                            );
+                        }
+                    });
+                }
+                ast::AlterTableOperation::SetTblProperties { table_properties } => {
+                    changes.push(TableChange::SetProperties {
+                        properties: table_properties_to_strings(table_properties)?,
+                    })
+                }
+                ast::AlterTableOperation::RenameTable { .. } => {
+                    return not_impl_err!(
+                        "ALTER TABLE ... RENAME TO can't be combined with other operations"
+                    );
+                }
+                operation => {
+                    return not_impl_err!(
+                        "Unsupported ALTER TABLE operation: {operation}"
+                    );
+                }
+            }
+        }
+        Ok(LogicalPlan::Ddl(DdlStatement::AlterTable(AlterTable {
+            name,
+            if_exists,
+            changes,
+            schema,
+        })))
     }
 
     fn get_delete_target(&self, from: FromTable) -> Result<ObjectName> {
