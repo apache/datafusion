@@ -306,6 +306,9 @@ SELECT
 FROM generate_series(1, 100000) AS t(v)
 
 statement ok
+SET datafusion.execution.spill_read_validation = true
+
+statement ok
 SET datafusion.execution.spill_compression = 'zstd'
 
 query IITTII
@@ -340,6 +343,9 @@ SELECT count(*) FROM (SELECT s, ls, b, lb FROM byte_keys GROUP BY s, ls, b, lb)
 
 statement ok
 RESET datafusion.execution.spill_compression
+
+statement ok
+RESET datafusion.execution.spill_read_validation
 
 statement ok
 DROP VIEW byte_keys

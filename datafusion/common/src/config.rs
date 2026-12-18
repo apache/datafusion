@@ -940,6 +940,10 @@ config_namespace! {
         /// higher compression ratios at the cost of slower (de)compression speed.
         pub spill_compression: SpillCompression, default = SpillCompression::Uncompressed
 
+        /// Enable Arrow IPC validation when reading spill files. When disabled,
+        /// DataFusion trusts the spill bytes and skips Arrow's array validation.
+        pub spill_read_validation: bool, default = false
+
         /// Specifies the reserved memory for each spillable sort operation to
         /// facilitate an in-memory merge.
         ///

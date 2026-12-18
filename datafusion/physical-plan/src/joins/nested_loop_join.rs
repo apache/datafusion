@@ -739,6 +739,9 @@ impl ExecutionPlan for NestedLoopJoinExec {
                     stream.schema(),
                 )
                 .with_compression_type(context.session_config().spill_compression())
+                .with_spill_read_validation(
+                    context.session_config().spill_read_validation(),
+                )
             });
 
             Ok(collect_left_input(
@@ -2605,7 +2608,8 @@ impl NestedLoopJoinStream {
             self.metrics.spill_metrics.clone(),
             Arc::clone(&right_schema),
         )
-        .with_compression_type(context.session_config().spill_compression());
+        .with_compression_type(context.session_config().spill_compression())
+        .with_spill_read_validation(context.session_config().spill_read_validation());
 
         self.spill_state = SpillState::Active(Box::new(SpillStateActive {
             left_spill,

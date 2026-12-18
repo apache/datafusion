@@ -1106,7 +1106,8 @@ pub(crate) fn sort_merge_join_stream(
         SpillMetrics::new(metrics, partition),
         buffered.schema(),
     )
-    .with_compression_type(context.session_config().spill_compression());
+    .with_compression_type(context.session_config().spill_compression())
+    .with_spill_read_validation(context.session_config().spill_read_validation());
 
     if matches!(
         join_type,

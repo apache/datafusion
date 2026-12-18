@@ -32,6 +32,8 @@ pub struct SpillManager {
     batch_read_buffer_capacity: usize,
     /// general-purpose compression options
     pub(crate) compression: SpillCompression,
+
+    spill_read_validation: bool,
 }
 
 impl SpillManager {
@@ -42,6 +44,7 @@ impl SpillManager {
             schema,
             batch_read_buffer_capacity: 2,
             compression: SpillCompression::default(),
+            spill_read_validation: false,
         }
     }
 
@@ -56,6 +59,16 @@ impl SpillManager {
     pub fn with_compression_type(mut self, spill_compression: SpillCompression) -> Self {
         self.compression = spill_compression;
         self
+    }
+
+    /// Enable or disable Arrow IPC validation when reading spill files.
+    pub fn with_spill_read_validation(mut self, enabled: bool) -> Self {
+        self.set_spill_read_validation(enabled);
+        self
+    }
+
+    pub(crate) fn set_spill_read_validation(&mut self, enabled: bool) {
+        self.spill_read_validation = enabled;
     }
 
     /// Returns the schema for batches managed by this SpillManager
@@ -190,6 +203,7 @@ impl SpillManager {
             Arc::clone(&self.schema),
             spill_file_path,
             max_record_batch_memory,
+            self.spill_read_validation,
         )?));
 
         Ok(spawn_buffered(stream, self.batch_read_buffer_capacity))
@@ -205,6 +219,7 @@ impl SpillManager {
             Arc::clone(&self.schema),
             spill_file_path,
             max_record_batch_memory,
+            self.spill_read_validation,
         )?)))
     }
 }
