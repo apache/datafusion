@@ -976,16 +976,16 @@ mod tests {
             col("ts", &schema).unwrap(),
             DataType::Timestamp(TimeUnit::Nanosecond, None),
         ));
-        assert_timestamp_widening_rewrite(
-            &schema,
+        let result = unwrap_cast_in_comparison(
             Arc::new(BinaryExpr::new(
                 try_cast_expr,
                 Operator::GtEq,
                 lit(ScalarValue::TimestampNanosecond(Some(123_456_789), None)),
             )),
-            Operator::GtEq,
-            124,
-        );
+            &schema,
+        )
+        .unwrap();
+        assert!(!result.transformed);
 
         let result = unwrap_cast_in_comparison(
             timestamp_cast_comparison(
@@ -1026,16 +1026,16 @@ mod tests {
             col("ts", &schema).unwrap(),
             DataType::Timestamp(TimeUnit::Nanosecond, None),
         ));
-        assert_timestamp_widening_rewrite(
-            &schema,
+        let result = unwrap_cast_in_comparison(
             Arc::new(BinaryExpr::new(
                 lit(ScalarValue::TimestampNanosecond(Some(-123_456_789), None)),
                 Operator::GtEq,
                 try_cast_expr,
             )),
-            Operator::Lt,
-            -123,
-        );
+            &schema,
+        )
+        .unwrap();
+        assert!(!result.transformed);
     }
 
     #[test]
