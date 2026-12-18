@@ -222,7 +222,7 @@ fn create_bounds_predicate(
 /// Combines a membership predicate and a bounds predicate with logical AND.
 ///
 /// Returns `None` when neither is available; callers decide the fallback (e.g.
-/// skip updating the filter or use `lit(true)`).
+/// `lit(false)` for an empty build vs. leaving the filter permissive).
 fn combine_membership_and_bounds(
     membership_expr: Option<Arc<dyn PhysicalExpr>>,
     bounds_expr: Option<Arc<dyn PhysicalExpr>>,
@@ -682,6 +682,7 @@ impl SharedBuildAccumulator {
                 pushdown,
                 keys_have_null,
             }) => {
+                let is_empty = matches!(pushdown, PushdownStrategy::Empty);
                 let membership_expr = create_membership_predicate(
                     &self.on_right,
                     pushdown,
@@ -690,13 +691,18 @@ impl SharedBuildAccumulator {
                 )?;
                 let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
 
-                if let Some(filter_expr) =
-                    combine_membership_and_bounds(membership_expr, bounds_expr)
-                {
-                    self.dynamic_filter.update(
-                        self.preserve_probe_nulls(filter_expr, keys_have_null)?,
-                    )?;
-                }
+                let filter_expr =
+                    match combine_membership_and_bounds(membership_expr, bounds_expr) {
+                        Some(expr) => expr,
+                        // An empty build side cannot match any probe row, so update the
+                        // filter to `false` (matching `build_partitioned_filter`). If a
+                        // non-empty build produced neither membership nor bounds, leave
+                        // the permissive initial filter unchanged.
+                        None if is_empty => lit(false),
+                        None => return Ok(()),
+                    };
+                self.dynamic_filter
+                    .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)?;
                 Ok(())
             }
             PartitionStatus::Pending => datafusion_common::internal_err!(
@@ -1217,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_left_empty_build_data_does_not_update_filter() {
+    fn collect_left_empty_build_data_updates_filter_to_false() {
         let acc = make_collect_left_accumulator_for_test();
         let initial_generation = acc.dynamic_filter.snapshot_generation();
 
@@ -1227,13 +1233,12 @@ mod tests {
         )))
         .unwrap();
 
-        assert_eq!(
-            acc.dynamic_filter.snapshot_generation(),
-            initial_generation,
-            "empty CollectLeft input must not update with a no-op filter"
+        assert!(
+            acc.dynamic_filter.snapshot_generation() > initial_generation,
+            "empty CollectLeft input must update the dynamic filter to false"
         );
         let expr = current_expr(&acc);
-        assert_literal_bool(&expr, true);
+        assert_literal_bool(&expr, false);
     }
 
     fn hash_map() -> PushdownStrategy {

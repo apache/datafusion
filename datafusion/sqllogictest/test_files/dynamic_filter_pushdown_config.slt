@@ -1298,3 +1298,279 @@ RESET datafusion.execution.parquet.pushdown_filters;
 
 statement ok
 RESET datafusion.explain.physical_plan_only;
+
+# RightMark disjunctive dynamic filter pushdown (`p OR EXISTS (...)` / `p OR k IN (...)`):
+# A filter above a `RightMark` hash join rewrites monotone-positive mark references
+# into a probe-side dynamic filter (`p OR DynamicFilter`), enabling Parquet row-group
+# and row-filter pruning without duplicating static conjuncts in Post phase.
+statement ok
+CREATE TABLE rm_probe_src(id INT, c_id INT, o_id INT) AS VALUES
+(1, NULL, NULL),
+(2, 10, 999),
+(3, 999, 20),
+(4, 999, 999),
+(5, 999, 999),
+(6, 10, 20),
+(7, NULL, 999),
+(8, 999, 999);
+
+statement ok
+CREATE TABLE rm_c_src(k INT) AS VALUES (10);
+
+statement ok
+CREATE TABLE rm_o_src(k INT) AS VALUES (20);
+
+statement ok
+CREATE TABLE rm_empty_src(k INT) AS SELECT CAST(1 AS INT) WHERE false;
+
+query I
+COPY rm_probe_src TO 'test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet'
+STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2');
+----
+8
+
+query I
+COPY rm_c_src TO 'test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet' STORED AS PARQUET;
+----
+1
+
+query I
+COPY rm_o_src TO 'test_files/scratch/dynamic_filter_pushdown_config/rm_o.parquet' STORED AS PARQUET;
+----
+1
+
+query I
+COPY rm_empty_src TO 'test_files/scratch/dynamic_filter_pushdown_config/rm_empty.parquet' STORED AS PARQUET;
+----
+0
+
+statement ok
+CREATE EXTERNAL TABLE rm_probe(id INT, c_id INT, o_id INT) STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE rm_c(k INT) STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE rm_o(k INT) STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_filter_pushdown_config/rm_o.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE rm_empty(k INT) STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_filter_pushdown_config/rm_empty.parquet';
+
+# Single `OR EXISTS` pushes `id >= 7 OR DynamicFilter` into the probe Parquet scan.
+# Static conjunct `id >= 2` (pushed in Pre phase) must not be duplicated in Post phase.
+query TT
+EXPLAIN SELECT id
+FROM rm_probe p
+WHERE p.id >= 2 AND (p.id >= 7 OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id));
+----
+logical_plan
+01)Projection: p.id
+02)--Filter: p.id >= Int32(7) OR __correlated_sq_1.mark
+03)----Projection: p.id, __correlated_sq_1.mark
+04)------LeftMark Join: p.c_id = __correlated_sq_1.k
+05)--------SubqueryAlias: p
+06)----------Filter: rm_probe.id >= Int32(2)
+07)------------TableScan: rm_probe projection=[id, c_id], partial_filters=[rm_probe.id >= Int32(2)]
+08)--------SubqueryAlias: __correlated_sq_1
+09)----------SubqueryAlias: c
+10)------------TableScan: rm_c projection=[k]
+physical_plan
+01)FilterExec: id@0 >= 7 OR mark@1, projection=[id@0]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, c_id@1)], projection=[id@0, mark@2]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet]]}, projection=[k], file_type=parquet
+04)----FilterExec: id@0 >= 2
+05)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet]]}, projection=[id, c_id], file_type=parquet, predicate=id@0 >= 2 AND (id@0 >= 7 OR DynamicFilter [ empty ]), dynamic_rg_pruning=eligible, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 >= 2, required_guarantees=[]
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 2 AND (p.id >= 7 OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id));
+----
+2
+6
+7
+8
+
+# Chained `OR EXISTS ... OR IN (...)` pushes BOTH dynamic filters into the probe scan.
+query TT
+EXPLAIN SELECT id
+FROM rm_probe p
+WHERE p.id >= 7
+   OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id)
+   OR p.o_id IN (SELECT k FROM rm_o);
+----
+logical_plan
+01)Projection: p.id
+02)--Filter: p.id >= Int32(7) OR __correlated_sq_1.mark OR __correlated_sq_2.mark
+03)----Projection: p.id, __correlated_sq_1.mark, __correlated_sq_2.mark
+04)------LeftMark Join: p.o_id = __correlated_sq_2.k
+05)--------Projection: p.id, p.o_id, __correlated_sq_1.mark
+06)----------LeftMark Join: p.c_id = __correlated_sq_1.k
+07)------------SubqueryAlias: p
+08)--------------TableScan: rm_probe projection=[id, c_id, o_id]
+09)------------SubqueryAlias: __correlated_sq_1
+10)--------------SubqueryAlias: c
+11)----------------TableScan: rm_c projection=[k]
+12)--------SubqueryAlias: __correlated_sq_2
+13)----------TableScan: rm_o projection=[k]
+physical_plan
+01)FilterExec: id@0 >= 7 OR mark@1 OR mark@2, projection=[id@0]
+02)--HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, o_id@1)], projection=[id@0, mark@2, mark@3]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_o.parquet]]}, projection=[k], file_type=parquet
+04)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)------HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, c_id@1)], projection=[id@0, o_id@2, mark@3]
+06)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet]]}, projection=[k], file_type=parquet
+07)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet]]}, projection=[id, c_id, o_id], file_type=parquet, predicate=id@0 >= 7 OR DynamicFilter [ empty ] OR DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7
+   OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id)
+   OR p.o_id IN (SELECT k FROM rm_o);
+----
+2
+3
+6
+7
+8
+
+# Empty build side updates the CollectLeft dynamic filter to `false`.
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR EXISTS (SELECT 1 FROM rm_empty e WHERE e.k = p.c_id);
+----
+7
+8
+
+# Non-monotone `OR NOT EXISTS` must NOT push a dynamic filter.
+query TT
+EXPLAIN SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR NOT EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id);
+----
+logical_plan
+01)Projection: p.id
+02)--Filter: p.id >= Int32(7) OR NOT __correlated_sq_1.mark
+03)----Projection: p.id, __correlated_sq_1.mark
+04)------LeftMark Join: p.c_id = __correlated_sq_1.k
+05)--------SubqueryAlias: p
+06)----------TableScan: rm_probe projection=[id, c_id]
+07)--------SubqueryAlias: __correlated_sq_1
+08)----------SubqueryAlias: c
+09)------------TableScan: rm_c projection=[k]
+physical_plan
+01)FilterExec: id@0 >= 7 OR NOT mark@1, projection=[id@0]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, c_id@1)], projection=[id@0, mark@2]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet]]}, projection=[k], file_type=parquet
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet]]}, projection=[id, c_id], file_type=parquet
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR NOT EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id);
+----
+1
+3
+4
+5
+7
+8
+
+# Exercise Parquet RowFilter pushdown as well.
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7
+   OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id)
+   OR p.o_id IN (SELECT k FROM rm_o);
+----
+2
+3
+6
+7
+8
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR EXISTS (SELECT 1 FROM rm_empty e WHERE e.k = p.c_id);
+----
+7
+8
+
+# Disabling join dynamic filter pushdown removes the DynamicFilter from the probe scan.
+statement ok
+SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = false;
+
+query TT
+EXPLAIN SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id);
+----
+logical_plan
+01)Projection: p.id
+02)--Filter: p.id >= Int32(7) OR __correlated_sq_1.mark
+03)----Projection: p.id, __correlated_sq_1.mark
+04)------LeftMark Join: p.c_id = __correlated_sq_1.k
+05)--------SubqueryAlias: p
+06)----------TableScan: rm_probe projection=[id, c_id]
+07)--------SubqueryAlias: __correlated_sq_1
+08)----------SubqueryAlias: c
+09)------------TableScan: rm_c projection=[k]
+physical_plan
+01)FilterExec: id@0 >= 7 OR mark@1, projection=[id@0]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(k@0, c_id@1)], projection=[id@0, mark@2]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_c.parquet]]}, projection=[k], file_type=parquet
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/rm_probe.parquet]]}, projection=[id, c_id], file_type=parquet
+
+query I rowsort
+SELECT id
+FROM rm_probe p
+WHERE p.id >= 7 OR EXISTS (SELECT 1 FROM rm_c c WHERE c.k = p.c_id);
+----
+2
+6
+7
+8
+
+statement ok
+RESET datafusion.optimizer.enable_join_dynamic_filter_pushdown;
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+statement ok
+DROP TABLE rm_probe;
+
+statement ok
+DROP TABLE rm_c;
+
+statement ok
+DROP TABLE rm_o;
+
+statement ok
+DROP TABLE rm_empty;
+
+statement ok
+DROP TABLE rm_probe_src;
+
+statement ok
+DROP TABLE rm_c_src;
+
+statement ok
+DROP TABLE rm_o_src;
+
+statement ok
+DROP TABLE rm_empty_src;
