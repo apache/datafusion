@@ -169,7 +169,7 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
     /// Add a duplicate row; each build row must be added at most once.
     ///
     /// - `group_plus_one`: group ID in [`MatchedGroups`] plus one, or zero until
-    ///   the first duplicate. [`MatchHandles`] caches the group's row range.
+    ///   the first duplicate.
     /// - `first`: row ID of this key's first occurrence in the build batch.
     /// - `row`: row ID of the current duplicate in the build batch.
     #[inline]
@@ -213,6 +213,8 @@ impl<T: RowId> MatchedGroupsBuilder<T> {
         reservation.try_grow((num_groups + 1 + num_rows) * size_of::<T>())?;
         let mut offsets = vec![T::default(); num_groups + 1];
         let mut rows = vec![T::default(); num_rows];
+        // Counts and write positions are at most the build row count, which
+        // fits `T` (see `IndexWidth`), so `usize_as` does not truncate.
         for (group_plus_one, _) in &self.pending {
             let count = &mut offsets[group_plus_one.as_index()];
             *count = T::usize_as(count.as_index() + 1);
