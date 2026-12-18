@@ -13,7 +13,7 @@ use datafusion_expr::{
 };
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_proto::physical_plan::{
-    DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+    DefaultPhysicalProtoConverter, PhysicalExtensionCodec, PhysicalPlanDecodeContext,
     PhysicalProtoConverterExtension,
 };
 
@@ -24,10 +24,11 @@ use tokio::runtime::Handle;
 
 use crate::execution::FFI_TaskContextProvider;
 use crate::execution_plan::FFI_ExecutionPlan;
+use crate::proto::scalar_subquery_results::FFI_ScalarSubqueryResults;
 use crate::udaf::FFI_AggregateUDF;
 use crate::udf::FFI_ScalarUDF;
 use crate::udwf::FFI_WindowUDF;
-use crate::util::FFI_Result;
+use crate::util::{FFI_Option, FFI_Result};
 use crate::{df_result, sresult_return};
 
 /// A stable struct for sharing [`PhysicalExtensionCodec`] across FFI boundaries.
@@ -98,6 +99,16 @@ pub struct FFI_PhysicalExtensionCodec {
     /// Utility to identify when FFI objects are accessed locally through
     /// the foreign interface.
     pub library_marker_id: extern "C" fn() -> usize,
+
+    /// Decode bytes into an execution plan, forwarding the caller's scalar
+    /// subquery results so a `ScalarSubqueryExpr` decoded on this side reads
+    /// the same values as the `ScalarSubqueryExec` that owns them.
+    try_decode_with_ctx: unsafe extern "C" fn(
+        &Self,
+        buf: SSlice<u8>,
+        inputs: SVec<FFI_ExecutionPlan>,
+        scalar_subquery_results: FFI_Option<FFI_ScalarSubqueryResults>,
+    ) -> FFI_Result<FFI_ExecutionPlan>,
 }
 
 unsafe impl Send for FFI_PhysicalExtensionCodec {}
@@ -135,10 +146,45 @@ unsafe extern "C" fn try_decode_fn_wrapper(
         .collect::<Result<Vec<_>>>();
     let inputs = sresult_return!(inputs);
 
-    let plan = sresult_return!(codec.try_decode(
+    // The caller's decode context cannot cross the FFI boundary, so decode
+    // with a root context for this side's codec.
+    let decode_ctx = PhysicalPlanDecodeContext::new(task_ctx.as_ref(), codec.as_ref());
+    let plan = sresult_return!(codec.try_decode_with_ctx(
         buf.as_ref(),
         &inputs,
-        task_ctx.as_ref(),
+        &decode_ctx,
+        &DefaultPhysicalProtoConverter {},
+    ));
+
+    FFI_Result::Ok(FFI_ExecutionPlan::new(plan, runtime))
+}
+
+unsafe extern "C" fn try_decode_with_ctx_fn_wrapper(
+    codec: &FFI_PhysicalExtensionCodec,
+    buf: SSlice<u8>,
+    inputs: SVec<FFI_ExecutionPlan>,
+    scalar_subquery_results: FFI_Option<FFI_ScalarSubqueryResults>,
+) -> FFI_Result<FFI_ExecutionPlan> {
+    let runtime = codec.runtime().cloned();
+    let task_ctx: Arc<TaskContext> =
+        sresult_return!((&codec.task_ctx_provider).try_into());
+    let codec = codec.inner();
+    let inputs = inputs
+        .into_iter()
+        .map(|plan| <Arc<dyn ExecutionPlan>>::try_from(&plan))
+        .collect::<Result<Vec<_>>>();
+    let inputs = sresult_return!(inputs);
+
+    let decode_ctx = PhysicalPlanDecodeContext::new(task_ctx.as_ref(), codec.as_ref());
+    let decode_ctx = match scalar_subquery_results.into_option() {
+        Some(results) => decode_ctx.with_scalar_subquery_results(results.into()),
+        None => decode_ctx,
+    };
+
+    let plan = sresult_return!(codec.try_decode_with_ctx(
+        buf.as_ref(),
+        &inputs,
+        &decode_ctx,
         &DefaultPhysicalProtoConverter {},
     ));
 
@@ -297,6 +343,7 @@ impl FFI_PhysicalExtensionCodec {
 
         Self {
             try_decode: try_decode_fn_wrapper,
+            try_decode_with_ctx: try_decode_with_ctx_fn_wrapper,
             try_encode: try_encode_fn_wrapper,
             try_decode_udf: try_decode_udf_fn_wrapper,
             try_encode_udf: try_encode_udf_fn_wrapper,
@@ -356,6 +403,37 @@ impl PhysicalExtensionCodec for ForeignPhysicalExtensionCodec {
 
         let plan =
             df_result!(unsafe { (self.0.try_decode)(&self.0, buf.into(), inputs) })?;
+        let plan: Arc<dyn ExecutionPlan> = (&plan).try_into()?;
+
+        Ok(plan)
+    }
+
+    fn try_decode_with_ctx(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &PhysicalPlanDecodeContext<'_>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let inputs = inputs
+            .iter()
+            .map(|plan| FFI_ExecutionPlan::new(Arc::clone(plan), None))
+            .collect();
+
+        let scalar_subquery_results = ctx
+            .scalar_subquery_results()
+            .cloned()
+            .map(FFI_ScalarSubqueryResults::new)
+            .into();
+
+        let plan = df_result!(unsafe {
+            (self.0.try_decode_with_ctx)(
+                &self.0,
+                buf.into(),
+                inputs,
+                scalar_subquery_results,
+            )
+        })?;
         let plan: Arc<dyn ExecutionPlan> = (&plan).try_into()?;
 
         Ok(plan)
@@ -445,7 +523,7 @@ pub(crate) mod tests {
     use datafusion_functions_window::rank::{Rank, RankType};
     use datafusion_physical_plan::ExecutionPlan;
     use datafusion_proto::physical_plan::{
-        DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+        DefaultPhysicalProtoConverter, PhysicalExtensionCodec, PhysicalPlanDecodeContext,
         PhysicalProtoConverterExtension,
     };
 
@@ -621,6 +699,70 @@ pub(crate) mod tests {
         let returned_exec = foreign_codec.try_decode(
             &bytes,
             &input_execs,
+            ctx.task_ctx().as_ref(),
+            &DefaultPhysicalProtoConverter {},
+        )?;
+
+        assert!(returned_exec.is::<EmptyExec>());
+
+        Ok(())
+    }
+
+    /// A codec whose `try_decode` fails and that only decodes through
+    /// `try_decode_with_ctx`.
+    #[derive(Debug)]
+    struct ContextOnlyCodec;
+
+    impl PhysicalExtensionCodec for ContextOnlyCodec {
+        fn try_decode(
+            &self,
+            _buf: &[u8],
+            _inputs: &[Arc<dyn ExecutionPlan>],
+            _ctx: &TaskContext,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            exec_err!("ContextOnlyCodec decodes through try_decode_with_ctx")
+        }
+
+        fn try_decode_with_ctx(
+            &self,
+            _buf: &[u8],
+            _inputs: &[Arc<dyn ExecutionPlan>],
+            _ctx: &PhysicalPlanDecodeContext<'_>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(create_test_exec())
+        }
+
+        fn try_encode(
+            &self,
+            _node: Arc<dyn ExecutionPlan>,
+            _buf: &mut Vec<u8>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Calls the foreign adapter's legacy `try_decode`, which has no decode
+    /// context to forward, but the far side's own codec still reaches its
+    /// `try_decode_with_ctx` override (with a root context) because
+    /// `try_decode_fn_wrapper` always calls that method rather than
+    /// `try_decode` directly.
+    #[test]
+    fn ffi_physical_extension_codec_legacy_decode_uses_context_aware_default()
+    -> Result<()> {
+        let codec = Arc::new(ContextOnlyCodec);
+        let (ctx, task_ctx_provider) = crate::util::tests::test_session_and_ctx();
+
+        let mut ffi_codec =
+            FFI_PhysicalExtensionCodec::new(codec, None, task_ctx_provider);
+        ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
+        let foreign_codec: Arc<dyn PhysicalExtensionCodec> = (&ffi_codec).into();
+
+        let returned_exec = foreign_codec.try_decode(
+            &[],
+            &[create_test_exec()],
             ctx.task_ctx().as_ref(),
             &DefaultPhysicalProtoConverter {},
         )?;

@@ -49,6 +49,7 @@ use crate::util::FFI_Option;
 mod async_provider;
 pub mod catalog;
 pub mod config;
+pub mod physical_extension_codec;
 mod physical_optimizer;
 mod query_planner;
 mod sync_provider;
@@ -486,4 +487,24 @@ pub extern "C" fn datafusion_ffi_get_module() -> ForeignLibraryModule {
         create_first_value_udaf: create_ffi_first_value_func,
         create_min_udaf: create_ffi_min_func,
     }
+}
+
+/// Builds an [`FFI_PhysicalExtensionCodec`] inside this library, so the
+/// cross-library test gets a codec that is genuinely foreign to the caller.
+///
+/// Exported as its own symbol rather than a [`ForeignLibraryModule`] field,
+/// for the same reason as [`datafusion_ffi_test_create_exec_with_byte_metrics`]:
+/// that struct is `#[repr(C)]` with no gated constructor, so adding a field
+/// changes its ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn datafusion_ffi_test_create_scalar_subquery_expr_exec_codec(
+    task_ctx_provider: crate::execution::FFI_TaskContextProvider,
+) -> FFI_PhysicalExtensionCodec {
+    use crate::tests::physical_extension_codec::ScalarSubqueryExprExecCodec;
+
+    FFI_PhysicalExtensionCodec::new(
+        Arc::new(ScalarSubqueryExprExecCodec),
+        None,
+        task_ctx_provider,
+    )
 }

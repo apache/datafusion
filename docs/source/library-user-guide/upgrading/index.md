@@ -642,6 +642,21 @@ SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM 
 
 [#27502]: https://github.com/apache/datafusion/pull/27502
 
+### `PhysicalExtensionCodec` can decode with the full decode context
+
+`PhysicalExtensionCodec::try_decode` takes a `TaskContext`, which does not carry
+the state that only exists while the surrounding plan is being decoded. The
+trait gains `try_decode_with_ctx`, which takes the `PhysicalPlanDecodeContext`
+that decode is running under. See [issue #25089] for details.
+
+**Who is affected:**
+
+- No changes are required.
+- If you need the additional context, implement `try_decode_with_ctx` and pass
+  `ctx` on to any nested decode.
+
+[issue #25089]: https://github.com/apache/datafusion/issues/25089
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
