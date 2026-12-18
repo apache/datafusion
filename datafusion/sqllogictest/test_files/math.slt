@@ -181,6 +181,49 @@ SELECT round('x');
 query error round decimal_places 2147483648 is out of supported i32 range
 SELECT round(1.25, 2147483648);
 
+# A constant decimal_places expression must produce the same result as its
+# folded value: return_field_from_args must see the folded literal.
+statement ok
+CREATE TABLE round_const AS VALUES (100.0::numeric), (2.25::numeric), (7::numeric);
+
+query BBB
+SELECT
+  ROUND(column1, 1 + 1) = ROUND(column1, 2),
+  ROUND(column1, 1 + 1) > 5.0::numeric,
+  ROUND(column1, CAST('2' AS INT)) > 5.0::numeric
+FROM round_const;
+----
+true true true
+true false false
+true true true
+
+query BB
+SELECT
+  ROUND(column1, 1 + 1) IN (100.0::numeric, 2.25::numeric, 3.0::numeric),
+  ROUND(column1, CAST(NULL AS INT)) IS NULL
+FROM round_const;
+----
+true true
+true true
+false true
+
+query T
+SELECT CASE ROUND(column1, CAST(NULL AS INT))
+  WHEN 100.0::numeric THEN 'a'
+  WHEN 2.25::numeric THEN 'b'
+  ELSE 'c'
+END
+FROM round_const;
+----
+c
+c
+c
+
+query B
+SELECT ROW(1, ROUND(100.0::numeric, 0 + 0)) <> ROW(2, 2.25::numeric);
+----
+true
+
 # atan2
 query RRRRRRR
 SELECT atan2(2.0, 1.0), atan2(-2.0, 1.0), atan2(2.0, -1.0), atan2(-2.0, -1.0), atan2(NULL, 1.0), atan2(2.0, NULL), atan2(NULL, NULL);
