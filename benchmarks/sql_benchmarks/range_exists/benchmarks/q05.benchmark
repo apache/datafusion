@@ -1,0 +1,12 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q05_semi_all
+DATASET=clustered
+
+run
+-- EXISTS, every non-NULL a matches. The piecewise merge join can stop reading r once
+-- every row of l is marked; a plan that aggregates r always reads all of it.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b_all);
