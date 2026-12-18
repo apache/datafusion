@@ -39,7 +39,7 @@ fn simplifier(schema: Arc<DFSchema>) -> ExprSimplifier {
 }
 
 /// `(a = 'x0' AND b = 'y0') OR (a = 'x1' AND b = 'y1') OR ...`
-fn or_of_ands_disjoint(n: usize) -> Expr {
+fn or_of_conjunctions_disjoint(n: usize) -> Expr {
     (0..n)
         .map(|i| {
             col("a")
@@ -51,18 +51,18 @@ fn or_of_ands_disjoint(n: usize) -> Expr {
 }
 
 /// `(a = 1 AND b = 0) OR (a = 1 AND b = 1) OR ...`
-fn or_of_ands_common_factor(n: usize) -> Expr {
+fn or_of_conjunctions_common_factor(n: usize) -> Expr {
     (0..n)
         .map(|i| col("a").eq(lit(1i64)).and(col("b").eq(lit(i as i64))))
         .reduce(Expr::or)
         .unwrap()
 }
 
-fn bench_or_of_ands_disjoint(c: &mut Criterion) {
-    let mut group = c.benchmark_group("simplify_expr_chains/or_of_ands_disjoint");
+fn bench_or_of_conjunctions_disjoint(c: &mut Criterion) {
+    let mut group = c.benchmark_group("simplify_expr_chains/or_of_conjunctions_disjoint");
     let simplifier = simplifier(utf8_schema());
     for n in [300usize, 600] {
-        let expr = or_of_ands_disjoint(n);
+        let expr = or_of_conjunctions_disjoint(n);
         group.bench_with_input(BenchmarkId::from_parameter(n), &expr, |b, expr| {
             b.iter_batched(
                 || expr.clone(),
@@ -74,11 +74,12 @@ fn bench_or_of_ands_disjoint(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_or_of_ands_common_factor(c: &mut Criterion) {
-    let mut group = c.benchmark_group("simplify_expr_chains/or_of_ands_common_factor");
+fn bench_or_of_conjunctions_common_factor(c: &mut Criterion) {
+    let mut group =
+        c.benchmark_group("simplify_expr_chains/or_of_conjunctions_common_factor");
     let simplifier = simplifier(int_schema());
     for n in [300usize, 600] {
-        let expr = or_of_ands_common_factor(n);
+        let expr = or_of_conjunctions_common_factor(n);
         group.bench_with_input(BenchmarkId::from_parameter(n), &expr, |b, expr| {
             b.iter_batched(
                 || expr.clone(),
@@ -106,8 +107,8 @@ fn bench_small_baseline(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_or_of_ands_disjoint,
-    bench_or_of_ands_common_factor,
+    bench_or_of_conjunctions_disjoint,
+    bench_or_of_conjunctions_common_factor,
     bench_small_baseline,
 );
 criterion_main!(benches);
