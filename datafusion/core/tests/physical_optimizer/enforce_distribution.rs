@@ -7202,3 +7202,75 @@ fn local_limit_keeps_the_order_of_its_input() -> Result<()> {
     ");
     Ok(())
 }
+
+/// The merge stays below a filter between it and a local limit, and the
+/// filter is not split into more partitions: the limit would then keep its
+/// rows from each of them.
+#[test]
+fn local_limit_keeps_a_merge_below_a_filter() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let predicate = Arc::new(BinaryExpr::new(
+        col("a", &schema())?,
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+    ));
+    let filter = Arc::new(FilterExec::try_new(predicate, merge)?);
+    let limit = Arc::new(LocalLimitExec::new(filter, 2));
+    let plan = sort_exec(ordered_by("c", false)?, limit);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      LocalLimitExec: fetch=2
+        FilterExec: a@0 > 0
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// A merge below a distribution operator that keeps its order stays when that
+/// operator is removed.
+#[test]
+fn offset_keeps_a_merge_below_a_repartition() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let repartition =
+        Arc::new(RepartitionExec::try_new(merge, Partitioning::RoundRobinBatch(1))?);
+    let offset = Arc::new(GlobalLimitExec::new(repartition, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// Below a limit, a merge the limit does not depend on is still replaced when
+/// no ancestor needs its order.
+#[test]
+fn limit_does_not_keep_a_merge_it_does_not_depend_on() -> Result<()> {
+    let inner = Arc::new(GlobalLimitExec::new(
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+        0,
+        Some(10),
+    ));
+    let outer = Arc::new(GlobalLimitExec::new(inner, 0, Some(5)));
+    let plan = sort_exec(ordered_by("a", false)?, outer);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=0, fetch=5
+        GlobalLimitExec: skip=0, fetch=10
+          CoalescePartitionsExec
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
