@@ -226,19 +226,21 @@ impl ScalarUDFImpl for RoundFunc {
         let input_field = &args.arg_fields[0];
         let input_type = input_field.data_type();
 
-        // If decimal_places is a scalar literal, we can incorporate it into the output type
+        // If decimal_places is a non-null literal, we can use it in the output type
         // (scale reduction). Otherwise, keep the input scale as we can't pick a per-row scale.
         let decimal_places: Option<i32> = match args.scalar_arguments.get(1) {
             None => Some(0),    // No dp argument means default to 0
             Some(None) => None, // dp is not a literal (e.g. column)
-            Some(Some(scalar)) if scalar.is_null() => Some(0), // null dp => default to 0
+            // Folding CAST(NULL AS INT) must preserve the precision and scale
+            // inferred for the non-literal expression.
+            Some(Some(scalar)) if scalar.is_null() => None,
             Some(Some(scalar)) => Some(decimal_places_from_scalar(scalar)?),
         };
 
         // Calculate return type based on input type
         // For decimals: reduce scale to decimal_places (reclaims precision for integer part)
         // This matches Spark/DuckDB behavior where ROUND adjusts the scale
-        // BUT only if dp is a scalar literal - otherwise keep original scale and add
+        // BUT only if dp is a non-null literal - otherwise keep original scale and add
         // extra precision to accommodate potential carry-over.
         let return_type =
             match input_type {
@@ -975,11 +977,37 @@ mod test {
     use std::sync::Arc;
 
     use arrow::array::{ArrayRef, Float32Array, Float64Array, Int64Array};
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, Field};
     use datafusion_common::DataFusionError;
     use datafusion_common::ScalarValue;
     use datafusion_common::cast::{as_float32_array, as_float64_array};
-    use datafusion_expr::ColumnarValue;
+    use datafusion_expr::{ColumnarValue, ReturnFieldArgs, ScalarUDFImpl};
+
+    #[test]
+    fn round_decimal_null_places_preserves_return_type() -> Result<(), DataFusionError> {
+        let round = super::RoundFunc::new();
+        for input in [
+            DataType::Decimal32(7, 2),
+            DataType::Decimal64(16, -2),
+            DataType::Decimal128(38, 10),
+            DataType::Decimal256(40, 5),
+        ] {
+            let fields = [
+                Arc::new(Field::new("value", input, false)),
+                Arc::new(Field::new("places", DataType::Int32, true)),
+            ];
+            let before = round.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &fields,
+                scalar_arguments: &[None, None],
+            })?;
+            let after = round.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &fields,
+                scalar_arguments: &[None, Some(&ScalarValue::Int32(None))],
+            })?;
+            assert_eq!(before, after);
+        }
+        Ok(())
+    }
 
     fn round_arrays(
         value: ArrayRef,
