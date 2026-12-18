@@ -4,19 +4,23 @@
 
 use crate::aggregates::group_values::{GroupValues, MISSING_GROUP};
 use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
-    ListViewArray, MapArray, PrimitiveArray, RunArray, StructArray,
-    downcast_run_end_index,
+    Array, ArrayRef, DictionaryArray, FixedSizeListArray, LargeListArray,
+    LargeListViewArray, ListArray, ListViewArray, MapArray, PrimitiveArray, RunArray,
+    StructArray, UInt64Array, downcast_run_end_index,
 };
-use arrow::compute::cast;
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::compute::{cast, take};
+use arrow::datatypes::{
+    ArrowDictionaryKeyType, ArrowNativeType, DataType, Int8Type, Int16Type, Int32Type,
+    Int64Type, SchemaRef, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow::row::{RowConverter, Rows, SortField};
-use datafusion_common::Result;
 use datafusion_common::float_semantics;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::{Result, exec_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
+use hashbrown::HashMap;
 use hashbrown::hash_table::HashTable;
 use log::debug;
 use std::sync::Arc;
@@ -448,7 +452,34 @@ pub(crate) fn encode_array_if_necessary(
                 *ordered,
             )?))
         }
-        (DataType::Dictionary(_, _), _) => Ok(cast(array.as_ref(), expected)?),
+        (DataType::Dictionary(key_type, value_type), _) => {
+            if array.data_type() == expected {
+                return Ok(Arc::clone(array));
+            }
+
+            match cast(array.as_ref(), expected) {
+                Ok(dictionary) => return Ok(dictionary),
+                Err(error) if array.data_type() != value_type.as_ref() => {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
+
+            // Arrow's dictionary packer does not support every value type.
+            // Deduplicate the fallback values so narrow key types depend on the
+            // number of distinct values rather than the decoded row count.
+            match key_type.as_ref() {
+                DataType::Int8 => deduplicate_dictionary::<Int8Type>(array),
+                DataType::Int16 => deduplicate_dictionary::<Int16Type>(array),
+                DataType::Int32 => deduplicate_dictionary::<Int32Type>(array),
+                DataType::Int64 => deduplicate_dictionary::<Int64Type>(array),
+                DataType::UInt8 => deduplicate_dictionary::<UInt8Type>(array),
+                DataType::UInt16 => deduplicate_dictionary::<UInt16Type>(array),
+                DataType::UInt32 => deduplicate_dictionary::<UInt32Type>(array),
+                DataType::UInt64 => deduplicate_dictionary::<UInt64Type>(array),
+                _ => unreachable!("invalid dictionary key type: {key_type}"),
+            }
+        }
         (
             DataType::RunEndEncoded(run_ends_field, expected_values_field),
             &DataType::RunEndEncoded(_, _),
@@ -480,10 +511,56 @@ pub(crate) fn encode_array_if_necessary(
     }
 }
 
+fn deduplicate_dictionary<K: ArrowDictionaryKeyType>(
+    values: &ArrayRef,
+) -> Result<ArrayRef> {
+    let converter = RowConverter::new(vec![SortField::new(values.data_type().clone())])?;
+    let rows = converter.convert_columns(&[Arc::clone(values)])?;
+    let mut unique_rows = HashMap::<Box<[u8]>, K::Native>::new();
+    let mut unique_indices = Vec::new();
+    let mut keys = Vec::with_capacity(values.len());
+
+    for index in 0..values.len() {
+        if values.is_null(index) {
+            keys.push(None);
+            continue;
+        }
+
+        let row = rows.row(index);
+        let key = if let Some(key) = unique_rows.get(row.as_ref()) {
+            *key
+        } else {
+            let value_index = unique_indices.len();
+            let Some(key) = K::Native::from_usize(value_index) else {
+                return exec_err!(
+                    "Can not create index of type {} from value {value_index}",
+                    K::DATA_TYPE
+                );
+            };
+            unique_rows.insert(Box::from(row.as_ref()), key);
+            unique_indices.push(index as u64);
+            key
+        };
+        keys.push(Some(key));
+    }
+
+    let keys = PrimitiveArray::<K>::from_iter(keys);
+    let values = take(
+        values.as_ref(),
+        &UInt64Array::from_iter_values(unique_indices),
+        None,
+    )?;
+    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{AsArray, Int32Array, ListArray, StringArray};
+    use arrow::array::{
+        AsArray, BooleanArray, Int8Array, Int32Array, ListArray, StringArray,
+    };
+    use arrow::buffer::NullBuffer;
+    use arrow::datatypes::Fields;
     use arrow::datatypes::{Field, Int32Type, Schema};
     use std::mem::size_of;
 
@@ -591,6 +668,77 @@ mod tests {
         ])) as ArrayRef;
         group_values.intern(&[input], &mut groups)?;
         assert_eq!(groups, vec![3]);
+        Ok(())
+    }
+
+    #[test]
+    fn emit_boolean_dictionary_from_rows() -> Result<()> {
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from(vec![Some(0), Some(1), None, Some(0)]),
+            Arc::new(BooleanArray::from(vec![false, true])),
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let mut group_values = GroupValuesRows::try_new(schema)?;
+        let mut groups = vec![];
+
+        group_values.intern(&[dictionary], &mut groups)?;
+
+        assert_eq!(groups, vec![0, 1, 2, 0]);
+        let emitted = group_values.emit(EmitTo::All)?;
+        let dictionary = emitted[0].as_dictionary::<Int8Type>();
+        assert_eq!(
+            dictionary.keys(),
+            &Int8Array::from(vec![Some(0), Some(1), None])
+        );
+        assert_eq!(
+            dictionary.values().as_boolean(),
+            &BooleanArray::from(vec![false, true])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_boolean_dictionary_deduplicates_before_narrow_keys() -> Result<()> {
+        let flag: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from_iter((0..200).map(|index| match index % 3 {
+                0 => Some(0),
+                1 => Some(1),
+                _ => None,
+            })),
+            Arc::new(BooleanArray::from(vec![false, true])),
+        ));
+        let fields = Fields::from(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("flag", flag.data_type().clone(), true),
+        ]);
+        let values: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..200)), flag],
+            None,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Struct(fields),
+            false,
+        )]));
+        let mut group_values = GroupValuesRows::try_new(schema)?;
+        let mut groups = vec![];
+
+        group_values.intern(&[values], &mut groups)?;
+
+        assert_eq!(groups, (0..200).collect::<Vec<_>>());
+        let emitted = group_values.emit(EmitTo::All)?;
+        emitted[0].to_data().validate_full()?;
+        let flags = emitted[0].as_struct().column(1).as_dictionary::<Int8Type>();
+        assert_eq!(flags.values().len(), 2);
+        assert_eq!(
+            flags.nulls(),
+            Some(&NullBuffer::from_iter((0..200).map(|index| index % 3 != 2)))
+        );
         Ok(())
     }
 
