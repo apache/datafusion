@@ -152,6 +152,69 @@ Guidelines for evaluating tests:
 
 [`cargo llvm-cov`]: https://github.com/taiki-e/cargo-llvm-cov
 
+### Reporting Gaps Found by Mutation Testing
+
+Mutation testing makes a small change to the implementation and reruns the
+tests. If they still pass, the _mutant_ survives, which may indicate a gap
+in test coverage.
+
+- Mutation testing in PR reviews is still experimental. If you choose to
+  report a gap, please use the template below to make your report easy to
+  understand and verify.
+- Suggest an end-to-end `.slt` test that makes sense on its own. Skip mutants
+  that require complex setup or direct tests of low-level helpers.
+- Extra coverage is optional and should not block the PR. If you think the
+  test is worth adding, please open a follow-up PR.
+
+#### Review Comment Template
+
+Attach one `.patch` file containing only the mutation. Include the exact
+command that shows the existing tests still pass.
+
+````markdown
+**Suggested test** — `<test-file>.slt`
+
+```text
+<Test case and expected output>
+```
+
+**Patch** — `mutant.patch` (attached)
+
+**Reproduction**
+
+```shell
+git apply mutant.patch
+# Paste the test command here
+```
+````
+
+#### Example Using the Template
+
+Suppose a PR introduces `generate_series` with a single test for
+`generate_series(1, 4, 2)`. Changing the stop condition from `val > end` to
+`val >= end` still yields `1, 3` because the step skips `4`. The suggested
+test uses an endpoint of `5`, which the mutant incorrectly omits.
+
+> **Suggested test**
+>
+> ```text
+> query I
+> SELECT * FROM generate_series(1, 5, 2)
+> ----
+> 1
+> 3
+> 5
+> ```
+>
+> **Patch** — `endpoint.patch` (attached)
+>
+> **Reproduction**
+>
+> ```shell
+> git apply endpoint.patch
+> cargo ci-step test workspace
+> ```
+
 ## Review the Code
 
 Check that:
