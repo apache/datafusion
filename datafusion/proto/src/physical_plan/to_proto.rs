@@ -9,6 +9,7 @@ use arrow::datatypes::Schema;
 use arrow::ipc::writer::StreamWriter;
 use datafusion_common::{Result, internal_err};
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_expr::proto::{EncodedFunction, FunctionEncodeCtx, UDFState};
 use datafusion_physical_expr::{HigherOrderFunctionExpr, ScalarFunctionExpr};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_physical_plan::proto::ExecutionPlanEncodeCtx;
@@ -37,8 +38,10 @@ pub fn serialize_physical_aggr_expr(
     )?;
 
     let name = aggr_expr.fun().name().to_string();
-    let mut buf = Vec::new();
-    codec.try_encode_udaf(aggr_expr.fun(), &mut buf)?;
+    let EncodedFunction {
+        payload: fun_definition,
+        type_name: fun_type_name,
+    } = encode_aggregate_udf(aggr_expr.fun(), codec)?;
     let human_display = match (aggr_expr.human_display(), aggr_expr.human_display_alias())
     {
         (Some(display), Some(alias)) => encode_human_display_alias(display, alias),
@@ -54,10 +57,10 @@ pub fn serialize_physical_aggr_expr(
                 ordering_req: order_bys,
                 distinct: aggr_expr.is_distinct(),
                 ignore_nulls: aggr_expr.ignore_nulls(),
-                fun_definition: (!buf.is_empty()).then_some(buf),
+                fun_definition,
                 human_display,
                 is_reversed: aggr_expr.is_reversed(),
-                fun_type_name: None,
+                fun_type_name,
             },
         )),
     })
@@ -193,8 +196,10 @@ pub fn serialize_physical_expr_with_converter(
     }
 
     if let Some(expr) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        let mut buf = Vec::new();
-        codec.try_encode_udf(expr.fun(), &mut buf)?;
+        let EncodedFunction {
+            payload: fun_definition,
+            type_name: fun_type_name,
+        } = encode_scalar_udf(expr.fun(), codec)?;
         let return_field = expr.return_field(&Schema::empty())?;
         Ok(protobuf::PhysicalExprNode {
             expr_id,
@@ -202,8 +207,8 @@ pub fn serialize_physical_expr_with_converter(
                 protobuf::PhysicalScalarUdfNode {
                     name: expr.name().to_string(),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
-                    fun_definition: (!buf.is_empty()).then_some(buf),
-                    fun_type_name: None,
+                    fun_definition,
+                    fun_type_name,
                     return_type: Some(return_field.data_type().try_into()?),
                     nullable: return_field.is_nullable(),
                     return_field_name: return_field.name().to_string(),
@@ -212,16 +217,18 @@ pub fn serialize_physical_expr_with_converter(
             )),
         })
     } else if let Some(expr) = expr.downcast_ref::<HigherOrderFunctionExpr>() {
-        let mut buf = Vec::new();
-        codec.try_encode_higher_order_function(expr.fun(), &mut buf)?;
+        let EncodedFunction {
+            payload: fun_definition,
+            type_name: fun_type_name,
+        } = encode_higher_order_udf(expr.fun(), codec)?;
         Ok(protobuf::PhysicalExprNode {
             expr_id,
             expr_type: Some(protobuf::physical_expr_node::ExprType::HigherOrderUdf(
                 protobuf::PhysicalHigherOrderUdfNode {
                     name: expr.name().to_string(),
                     args: serialize_physical_exprs(expr.args(), codec, proto_converter)?,
-                    fun_definition: (!buf.is_empty()).then_some(buf),
-                    fun_type_name: None,
+                    fun_definition,
+                    fun_type_name,
                 },
             )),
         })
@@ -311,4 +318,64 @@ pub fn serialize_record_batches(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     }
     writer.finish()?;
     Ok(buf)
+}
+
+/// Encode a function definition, preferring self-encoded state over the codec.
+///
+/// Self-encoded payloads are preserved even when empty because `type_name`
+/// marks the function as self-encoded. Codec payloads preserve the legacy wire
+/// convention where empty bytes mean "resolve by name".
+fn encode_function_definition(
+    state: Option<UDFState>,
+    codec_encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<EncodedFunction> {
+    if let Some(state) = state {
+        return Ok(state.into());
+    }
+    let mut buf = Vec::new();
+    codec_encode(&mut buf)?;
+    Ok(EncodedFunction {
+        payload: (!buf.is_empty()).then_some(buf),
+        type_name: None,
+    })
+}
+
+pub(crate) fn encode_scalar_udf(
+    fun: &datafusion_expr::ScalarUDF,
+    codec: &dyn PhysicalExtensionCodec,
+) -> Result<EncodedFunction> {
+    let ctx = FunctionEncodeCtx::new();
+    encode_function_definition(fun.try_encode_state(&ctx)?, |buf| {
+        codec.try_encode_udf(fun, buf)
+    })
+}
+
+pub(crate) fn encode_aggregate_udf(
+    fun: &datafusion_expr::AggregateUDF,
+    codec: &dyn PhysicalExtensionCodec,
+) -> Result<EncodedFunction> {
+    let ctx = FunctionEncodeCtx::new();
+    encode_function_definition(fun.try_encode_state(&ctx)?, |buf| {
+        codec.try_encode_udaf(fun, buf)
+    })
+}
+
+pub(crate) fn encode_window_udf(
+    fun: &datafusion_expr::WindowUDF,
+    codec: &dyn PhysicalExtensionCodec,
+) -> Result<EncodedFunction> {
+    let ctx = FunctionEncodeCtx::new();
+    encode_function_definition(fun.try_encode_state(&ctx)?, |buf| {
+        codec.try_encode_udwf(fun, buf)
+    })
+}
+
+pub(crate) fn encode_higher_order_udf(
+    fun: &datafusion_expr::HigherOrderUDF,
+    codec: &dyn PhysicalExtensionCodec,
+) -> Result<EncodedFunction> {
+    let ctx = FunctionEncodeCtx::new();
+    encode_function_definition(fun.try_encode_state(&ctx)?, |buf| {
+        codec.try_encode_higher_order_function(fun, buf)
+    })
 }
