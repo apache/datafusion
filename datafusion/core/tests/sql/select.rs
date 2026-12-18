@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::*;
 use arrow::array::AsArray;
 use arrow::datatypes::Metadata;
+use datafusion::datasource::MemTable;
 use datafusion_common::{
     DataFusionError, ParamValues, ScalarValue, metadata::ScalarAndMetadata,
 };
@@ -1078,6 +1079,58 @@ async fn materialized_cte_optimized_plan_plans_again() -> Result<()> {
     | 3 | 5 |
     | 3 | 5 |
     +---+---+
+    ");
+    Ok(())
+}
+
+/// Regression test for https://github.com/apache/datafusion/issues/28294.
+///
+/// Many consecutive empty batches fed into `BoundedWindowAggExec` must not
+/// overflow the stack.
+#[tokio::test]
+async fn bounded_window_agg_many_empty_batches() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let empty = RecordBatch::new_empty(Arc::clone(&schema));
+    let non_empty = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ],
+    )?;
+
+    let mut batches = vec![empty; 50_000];
+    batches.push(non_empty);
+
+    let table =
+        MemTable::try_new(Arc::clone(&schema), vec![batches])?.with_sort_order(vec![
+            vec![col("k").sort(true, true), col("v").sort(true, true)],
+        ]);
+
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let sql = "SELECT k, v, COUNT(v) OVER (PARTITION BY k ORDER BY v) AS cnt FROM t";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_contains!(
+        displayable(plan.as_ref()).indent(false).to_string(),
+        "BoundedWindowAggExec"
+    );
+
+    // Disable Tokio cooperative budget preemption so `MemoryStream` yields
+    // consecutive `Ready` empty batches synchronously without returning `Pending`.
+    let results = tokio::task::coop::unconstrained(ctx.sql(sql).await?.collect()).await?;
+    assert_snapshot!(batches_to_sort_string(&results), @r"
+    +---+----+-----+
+    | k | v  | cnt |
+    +---+----+-----+
+    | 1 | 10 | 1   |
+    | 1 | 20 | 2   |
+    +---+----+-----+
     ");
     Ok(())
 }

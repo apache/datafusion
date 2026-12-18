@@ -1451,42 +1451,43 @@ impl BoundedWindowAggStream {
         }
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-        match ready!(self.input.poll_next_unpin(cx)) {
-            Some(Ok(batch)) => {
-                // Start the timer for compute time within this operator. It will be
-                // stopped when dropped.
-                let _timer = elapsed_compute.timer();
+        loop {
+            match ready!(self.input.poll_next_unpin(cx)) {
+                Some(Ok(batch)) => {
+                    // Start the timer for compute time within this operator. It will be
+                    // stopped when dropped.
+                    let _timer = elapsed_compute.timer();
 
-                if self.search_mode.is_mode_linear() && batch.num_rows() > 0 {
-                    self.most_recent_row = Some(get_last_row_batch(&batch)?);
+                    if self.search_mode.is_mode_linear() && batch.num_rows() > 0 {
+                        self.most_recent_row = Some(get_last_row_batch(&batch)?);
+                    }
+                    self.search_mode.update_partition_batch(
+                        &mut self.input_buffer,
+                        batch,
+                        &self.window_expr,
+                        &mut self.partition_buffers,
+                    )?;
+                    if let Some(batch) = self.compute_aggregates()? {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
                 }
-                self.search_mode.update_partition_batch(
-                    &mut self.input_buffer,
-                    batch,
-                    &self.window_expr,
-                    &mut self.partition_buffers,
-                )?;
-                if let Some(batch) = self.compute_aggregates()? {
-                    return Poll::Ready(Some(Ok(batch)));
-                }
-                self.poll_next_inner(cx)
-            }
-            Some(Err(e)) => Poll::Ready(Some(Err(e))),
-            None => {
-                let _timer = elapsed_compute.timer();
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => {
+                    let _timer = elapsed_compute.timer();
 
-                self.finished = true;
-                // Release the input pipeline's resources before computing the
-                // final aggregates.
-                let input_schema = self.input.schema();
-                self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
-                for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
-                    partition_batch_state.is_end = true;
+                    self.finished = true;
+                    // Release the input pipeline's resources before computing the
+                    // final aggregates.
+                    let input_schema = self.input.schema();
+                    self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+                    for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
+                        partition_batch_state.is_end = true;
+                    }
+                    if let Some(batch) = self.compute_aggregates()? {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    return Poll::Ready(None);
                 }
-                if let Some(batch) = self.compute_aggregates()? {
-                    return Poll::Ready(Some(Ok(batch)));
-                }
-                Poll::Ready(None)
             }
         }
     }
