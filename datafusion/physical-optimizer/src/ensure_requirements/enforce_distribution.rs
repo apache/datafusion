@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::join_selection::below_collect_thresholds;
 use crate::output_requirements::OutputRequirementExec;
 use crate::utils::{
-    add_sort_above_with_check, is_coalesce_partitions, is_repartition,
+    add_sort_above_with_check, is_coalesce_partitions, is_limit, is_repartition,
     is_sort_preserving_merge,
 };
 
@@ -1066,6 +1066,31 @@ fn remove_dist_changing_operators(
     distribution_context
 }
 
+/// The top-down step before [`ensure_distribution_with_stats`]: marks, in
+/// [`DistributionContext::data`], the nodes whose order a limit depends on.
+/// The mark passes through nodes that maintain the order of their input, such
+/// as projections, and stops at a merge, which
+/// [`ensure_distribution_with_stats`] then keeps.
+///
+/// The bottom-up step reads a node's mark before it sets the flags of the
+/// node's children, so the two uses of `data` do not overlap.
+pub(crate) fn mark_limit_inputs(
+    mut dist_context: DistributionContext,
+) -> Result<Transformed<DistributionContext>> {
+    if is_limit(&dist_context.plan)
+        || (dist_context.data && !is_sort_preserving_merge(&dist_context.plan))
+    {
+        for (child, maintains) in dist_context
+            .children
+            .iter_mut()
+            .zip(dist_context.plan.maintains_input_order())
+        {
+            child.data = maintains;
+        }
+    }
+    Ok(Transformed::no(dist_context))
+}
+
 /// Updates the [`DistributionContext`] if preserving ordering while changing partitioning is not helpful or desirable.
 ///
 /// Assume that following plan is given:
@@ -1714,6 +1739,9 @@ pub fn ensure_distribution_with_stats(
     config: &ConfigOptions,
     stats_ctx: &StatisticsContext,
 ) -> Result<Transformed<DistributionContext>> {
+    // A merge marked by `mark_limit_inputs` decides which rows a limit above it
+    // keeps, so it stays, with the columns it merges by.
+    let keep_merge = dist_context.data && is_sort_preserving_merge(&dist_context.plan);
     let dist_context = update_children(dist_context)?;
 
     if dist_context.plan.children().is_empty() {
@@ -1747,7 +1775,11 @@ pub fn ensure_distribution_with_stats(
         mut plan,
         data,
         children,
-    } = remove_dist_changing_operators(dist_context);
+    } = if keep_merge {
+        dist_context
+    } else {
+        remove_dist_changing_operators(dist_context)
+    };
 
     if let Some(exec) = plan.downcast_ref::<WindowAggExec>() {
         if let Some(updated_window) = get_best_fitting_window(
@@ -2125,7 +2157,15 @@ pub fn ensure_distribution_with_stats(
 pub type DistributionContext = PlanContext<bool>;
 
 fn update_children(mut dist_context: DistributionContext) -> Result<DistributionContext> {
+    // Below a limit, the order of its input decides which rows it keeps: an
+    // ancestor must not replace the merges there. A merge added on top of the
+    // limit's input later is still tracked.
+    let below_limit = is_limit(&dist_context.plan);
     for child_context in dist_context.children.iter_mut() {
+        if below_limit {
+            child_context.data = false;
+            continue;
+        }
         child_context.data = if let Some(repartition) =
             child_context.plan.downcast_ref::<RepartitionExec>()
         {

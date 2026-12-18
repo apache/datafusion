@@ -7093,3 +7093,112 @@ fn ensure_distribution_uses_context_statistics_registry() -> Result<()> {
     );
     Ok(())
 }
+
+/// Orders on column `name` of [`schema`], descending when `descending`.
+fn ordered_by(name: &str, descending: bool) -> Result<LexOrdering> {
+    Ok([PhysicalSortExpr {
+        expr: col(name, &schema())?,
+        options: SortOptions::new(descending, true),
+    }]
+    .into())
+}
+
+/// Runs `EnsureRequirements` on `plan`, then again on its output, and returns
+/// the plan after the first run. A plan that selects rows by position must not
+/// change on the second run either.
+fn ensure_requirements_twice(plan: Arc<dyn ExecutionPlan>) -> Result<String> {
+    let config = test_suite_default_config_options();
+    let once = EnsureRequirements::new().optimize(plan, &config)?;
+    let twice = EnsureRequirements::new().optimize(Arc::clone(&once), &config)?;
+    let once = displayable(once.as_ref()).indent(true).to_string();
+    let twice = displayable(twice.as_ref()).indent(true).to_string();
+    assert_eq!(once, twice, "a second run changed the plan");
+    Ok(once)
+}
+
+/// An offset skips the first rows of its input in their order. A sort above it
+/// does not make that order unneeded, so the merge below the offset must stay.
+#[test]
+fn offset_keeps_the_order_of_its_input() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let offset = Arc::new(GlobalLimitExec::new(merge, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// The merge stays below a projection that drops the column it merges by.
+#[test]
+fn offset_keeps_a_merge_below_a_projection() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let projection = projection_exec_with_alias(merge, vec![("a".into(), "a".into())]);
+    let offset = Arc::new(GlobalLimitExec::new(projection, 6, None));
+    let a_asc: LexOrdering = [PhysicalSortExpr {
+        expr: col("a", &offset.schema())?,
+        options: SortOptions::default(),
+    }]
+    .into();
+    let plan = sort_exec(a_asc, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        ProjectionExec: expr=[a@0 as a]
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// The merge keeps the column it merges by when the input has other orderings.
+#[test]
+fn offset_keeps_the_columns_of_its_merge() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![
+            ordered_by("a", true)?,
+            ordered_by("c", true)?,
+        ]),
+    );
+    let offset = Arc::new(GlobalLimitExec::new(merge, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_orderings=[[a@0 DESC], [c@2 DESC]], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// A local limit keeps the first rows of its input too.
+#[test]
+fn local_limit_keeps_the_order_of_its_input() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let limit = Arc::new(LocalLimitExec::new(merge, 2));
+    let plan = sort_exec(ordered_by("c", false)?, limit);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      LocalLimitExec: fetch=2
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}

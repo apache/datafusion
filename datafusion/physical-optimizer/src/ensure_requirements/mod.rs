@@ -217,7 +217,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         // Phase 2: Combined distribution + sorting enforcement (single bottom-up pass)
         // For each node: distribution first, then sorting.
         use super::enforce_distribution::{
-            DistributionContext, ensure_distribution_with_stats,
+            DistributionContext, ensure_distribution_with_stats, mark_limit_inputs,
         };
         use super::enforce_sorting::{PlanWithCorrespondingSort, ensure_sorting};
 
@@ -225,7 +225,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         let dist_ctx = DistributionContext::new_default(plan);
         let dist_ctx = with_statistics_context(context, |stats_ctx| {
             dist_ctx
-                .transform_up(|ctx| {
+                .transform_down_up(mark_limit_inputs, |ctx| {
                     ensure_distribution_with_stats(ctx, config, stats_ctx)
                 })
                 .data()
