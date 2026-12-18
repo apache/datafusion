@@ -121,10 +121,15 @@ JOIN (SELECT * FROM dense_probe ORDER BY p) p
 103 12
 104 99
 
+statement ok
+CREATE TABLE zero_build(k BIGINT) AS VALUES (0), (0);
+
+statement ok
+CREATE TABLE zero_probe(k BIGINT) AS VALUES (0), (NULL);
+
 query II rowsort
 SELECT p.k, b.k
-FROM (VALUES (0), (0)) AS b(k)
-RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k;
+FROM zero_build b RIGHT JOIN zero_probe p ON b.k = p.k;
 ----
 0 0
 0 0
