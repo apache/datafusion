@@ -1916,6 +1916,9 @@ message ParquetSourceNode {
   // Reverse the rows within each row group too, making a reversed scan
   // exactly ordered. Only meaningful with `reverse_row_groups`.
   bool reverse_rows = 6;
+  // Whether dynamic filters join the row filter that `pushdown_filters`
+  // enables. Absent means true.
+  optional bool pushdown_dynamic_filters = 7;
 }
 
 message CsvSourceNode {
