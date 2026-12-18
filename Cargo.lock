@@ -2713,6 +2713,7 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-plan",
  "futures",
+ "indexmap 2.15.0",
  "parking_lot 0.13.0",
 ]
 

@@ -25,6 +25,7 @@ datafusion-execution = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-physical-plan = { workspace = true }
 futures = { workspace = true }
+indexmap = { workspace = true }
 parking_lot = { workspace = true }
 
 # Note: add additional linter rules in lib.rs.
