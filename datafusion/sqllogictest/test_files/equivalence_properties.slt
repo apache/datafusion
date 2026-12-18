@@ -262,6 +262,175 @@ statement ok
 set datafusion.execution.target_partitions = 4;
 
 ###
+### Functional dependencies through an inner join
+###
+
+# items.i_id is the primary key, so after the join on s_item = i_id each
+# s_item has one i_name: s_item determines i_name. The join keeps the order of
+# sales, its probe side, which is [s_item, s_day].
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query I
+COPY (SELECT * FROM (VALUES (1, 'apple', 'fruit'), (2, 'bread', 'bakery'), (3, 'cheese', 'dairy')) AS t(i_id, i_name, i_cat))
+TO 'test_files/scratch/equivalence_properties/items.csv'
+STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+3
+
+query I
+COPY (SELECT * FROM (VALUES (1, 1, 5), (1, 2, 3), (2, 1, 7), (2, 3, 1), (3, 2, 4)) AS t(s_item, s_day, s_qty))
+TO 'test_files/scratch/equivalence_properties/sales.csv'
+STORED AS CSV
+OPTIONS ('format.has_header' 'true');
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE items (i_id INT, i_name VARCHAR, i_cat VARCHAR, PRIMARY KEY (i_id))
+STORED AS CSV
+WITH ORDER (i_id ASC)
+LOCATION 'test_files/scratch/equivalence_properties/items.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE items_no_key (i_id INT, i_name VARCHAR, i_cat VARCHAR)
+STORED AS CSV
+WITH ORDER (i_id ASC)
+LOCATION 'test_files/scratch/equivalence_properties/items.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE EXTERNAL TABLE sales (s_item INT, s_day INT, s_qty INT)
+STORED AS CSV
+WITH ORDER (s_item ASC, s_day ASC)
+LOCATION 'test_files/scratch/equivalence_properties/sales.csv'
+OPTIONS ('format.has_header' 'true');
+
+# ORDER BY needs no sort: the input is sorted by [s_item, s_day], and i_name
+# has one value for each s_item.
+query TT
+EXPLAIN SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+ORDER BY s_item, i_name, s_day;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[s_item@2, i_name@1, s_day@3]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+03)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_day], output_ordering=[s_item@0 ASC NULLS LAST, s_day@1 ASC NULLS LAST], file_type=csv, has_header=true
+
+query ITI
+SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+ORDER BY s_item, i_name, s_day;
+----
+1 apple 1
+1 apple 2
+2 bread 1
+2 bread 3
+3 cheese 2
+
+# Without the primary key, i_name is not determined by s_item, and the sort stays.
+query TT
+EXPLAIN SELECT s_item, i_name, s_day FROM items_no_key JOIN sales ON s_item = i_id
+ORDER BY s_item, i_name, s_day;
+----
+physical_plan
+01)SortExec: expr=[s_item@0 ASC NULLS LAST, i_name@1 ASC NULLS LAST, s_day@2 ASC NULLS LAST], preserve_partitioning=[false]
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[s_item@2, i_name@1, s_day@3]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], file_type=csv, has_header=true
+04)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_day], output_ordering=[s_item@0 ASC NULLS LAST, s_day@1 ASC NULLS LAST], file_type=csv, has_header=true
+
+# A GROUP BY on s_item and i_name still sees its input clustered on s_item.
+query TT
+EXPLAIN SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+GROUP BY s_item, i_name;
+----
+physical_plan
+01)AggregateExec: mode=Single, gby=[s_item@1 as s_item, i_name@0 as i_name], aggr=[sum(sales.s_qty)], group_clustering_mode=Full
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[i_name@1, s_item@2, s_qty@3]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+04)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_qty], output_ordering=[s_item@0 ASC NULLS LAST], file_type=csv, has_header=true
+
+query ITI
+SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+GROUP BY s_item, i_name ORDER BY s_item;
+----
+1 apple 8
+2 bread 8
+3 cheese 4
+
+# PARTITION BY s_item, i_name needs no sort.
+query TT
+EXPLAIN SELECT s_item, i_name, s_day, sum(s_qty) OVER (PARTITION BY s_item, i_name ORDER BY s_day)
+FROM items JOIN sales ON s_item = i_id;
+----
+physical_plan
+01)ProjectionExec: expr=[s_item@1 as s_item, i_name@0 as i_name, s_day@2 as s_day, sum(sales.s_qty) PARTITION BY [sales.s_item, items.i_name] ORDER BY [sales.s_day ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 as sum(sales.s_qty) PARTITION BY [sales.s_item, items.i_name] ORDER BY [sales.s_day ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+02)--BoundedWindowAggExec: wdw=[sum(sales.s_qty) PARTITION BY [sales.s_item, items.i_name] ORDER BY [sales.s_day ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(sales.s_qty) PARTITION BY [sales.s_item, items.i_name] ORDER BY [sales.s_day ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[i_name@1, s_item@2, s_day@3, s_qty@4]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_day, s_qty], output_ordering=[s_item@0 ASC NULLS LAST, s_day@1 ASC NULLS LAST], file_type=csv, has_header=true
+
+query ITII
+SELECT s_item, i_name, s_day, sum(s_qty) OVER (PARTITION BY s_item, i_name ORDER BY s_day)
+FROM items JOIN sales ON s_item = i_id ORDER BY s_item, s_day;
+----
+1 apple 1 5
+1 apple 2 8
+2 bread 1 7
+2 bread 3 8
+3 cheese 2 4
+
+# A filter that makes the join key constant also fixes the columns it determines.
+query TT
+EXPLAIN SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 GROUP BY s_item, i_name;
+----
+physical_plan
+01)AggregateExec: mode=Single, gby=[s_item@1 as s_item, i_name@0 as i_name], aggr=[sum(sales.s_qty)], group_clustering_mode=Full
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[i_name@1, s_item@2, s_qty@3]
+03)----FilterExec: i_id@0 = 1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+05)----FilterExec: s_item@0 = 1
+06)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_qty], output_ordering=[s_item@0 ASC NULLS LAST], file_type=csv, has_header=true
+
+query TT
+EXPLAIN SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 ORDER BY s_item, i_name, s_day;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_id@0, s_item@0)], projection=[s_item@2, i_name@1, s_day@3]
+02)--FilterExec: i_id@0 = 1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/items.csv]]}, projection=[i_id, i_name], output_ordering=[i_id@0 ASC NULLS LAST], constraints=[PrimaryKey([0])], file_type=csv, has_header=true
+04)--FilterExec: s_item@0 = 1
+05)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/sales.csv]]}, projection=[s_item, s_day], output_ordering=[s_item@0 ASC NULLS LAST, s_day@1 ASC NULLS LAST], file_type=csv, has_header=true
+
+query ITI
+SELECT s_item, i_name, sum(s_qty) FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 GROUP BY s_item, i_name;
+----
+1 apple 8
+
+query ITI
+SELECT s_item, i_name, s_day FROM items JOIN sales ON s_item = i_id
+WHERE s_item = 1 ORDER BY s_item, i_name, s_day;
+----
+1 apple 1
+1 apple 2
+
+statement ok
+DROP TABLE sales;
+
+statement ok
+DROP TABLE items_no_key;
+
+statement ok
+DROP TABLE items;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+###
 ### Functions whose ordering cannot be derived from their input
 ###
 
@@ -432,6 +601,129 @@ physical_plan
 04)------ProjectionExec: expr=[to_unixtime(a@0) as x, a@0 as a, b@1 as b, c@2 as c]
 05)--------RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, maintains_sort_order=true
 06)----------StreamingTableExec: partition_sizes=1, projection=[a, b, c], infinite_source=true, output_ordering=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST]
+
+# A partitioned mark join on a struct field, under an aggregate grouped by the
+# same field. The join output is already hash partitioned on the field, so the
+# aggregate needs no repartition. Projection pushdown then moves the field
+# access into the scan and drops the join key from the join output. The join
+# must still know its partitioning through the equivalent field access, or the
+# plan fails the sanity check.
+statement ok
+set datafusion.execution.target_partitions = 2;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+COPY (SELECT named_struct('k', 'a') AS s)
+TO 'test_files/scratch/equivalence_properties/mark_join/1.parquet';
+
+statement ok
+COPY (SELECT named_struct('k', 'b') AS s)
+TO 'test_files/scratch/equivalence_properties/mark_join/2.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE mark_join STORED AS PARQUET
+LOCATION 'test_files/scratch/equivalence_properties/mark_join/';
+
+query T rowsort
+SELECT s['k'] FROM mark_join
+WHERE s['k'] = 'a' OR s['k'] IN (SELECT s['k'] FROM mark_join)
+GROUP BY 1;
+----
+a
+b
+
+query TT
+EXPLAIN SELECT s['k'] FROM mark_join
+WHERE s['k'] = 'a' OR s['k'] IN (SELECT s['k'] FROM mark_join)
+GROUP BY 1;
+----
+physical_plan
+01)ProjectionExec: expr=[__datafusion_extracted_2@0 as mark_join.s[k]]
+02)--AggregateExec: mode=SinglePartitioned, gby=[__datafusion_extracted_2@0 as __datafusion_extracted_2], aggr=[]
+03)----FilterExec: __datafusion_extracted_3@1 = a OR mark@0, projection=[__datafusion_extracted_2@2]
+04)------ProjectionExec: expr=[mark@0 as mark, get_field(s@1, k) as __datafusion_extracted_3, get_field(s@1, k) as __datafusion_extracted_2]
+05)--------HashJoinExec: mode=Partitioned, join_type=LeftMark, on=[(__datafusion_extracted_4@0, mark_join.s[k]@0)], projection=[mark@2, s@1]
+06)----------RepartitionExec: partitioning=Hash([__datafusion_extracted_4@0], 2), input_partitions=2
+07)------------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/mark_join/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/mark_join/2.parquet]]}, projection=[get_field(s@0, k) as __datafusion_extracted_4, s], file_type=parquet
+08)----------RepartitionExec: partitioning=Hash([mark_join.s[k]@0], 2), input_partitions=2
+09)------------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/mark_join/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/mark_join/2.parquet]]}, projection=[get_field(s@0, k) as mark_join.s[k]], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+# The same plan with a join key computed from the field. The join can only
+# project its partitioning if the dropped column inside the key also projects
+# through the equivalent field access.
+query T rowsort
+SELECT s['k'] || 'z' FROM mark_join
+WHERE s['k'] = 'a' OR s['k'] || 'z' IN (SELECT s['k'] || 'z' FROM mark_join)
+GROUP BY 1;
+----
+az
+bz
+
+# A join key that uses the dropped column twice.
+query T rowsort
+SELECT s['k'] || s['k'] FROM mark_join
+WHERE s['k'] = 'a' OR s['k'] || s['k'] IN (SELECT s['k'] || s['k'] FROM mark_join)
+GROUP BY 1;
+----
+aa
+bb
+
+# A union of two such joins, which InterleaveExec combines by partitioning.
+query T rowsort
+SELECT k FROM (
+  SELECT s['k'] AS k FROM mark_join
+  WHERE s['k'] = 'a' OR s['k'] IN (SELECT s['k'] FROM mark_join)
+  UNION ALL
+  SELECT s['k'] FROM mark_join
+  WHERE s['k'] = 'b' OR s['k'] IN (SELECT s['k'] FROM mark_join)
+) GROUP BY k;
+----
+a
+b
+
+statement ok
+DROP TABLE mark_join;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
+# x = s + 1 keeps the ordering on x through a projection that drops x, as
+# s + 1, so ORDER BY s + 1 needs no sort.
+query I
+COPY (VALUES (2, 1), (3, 2), (5, 4), (6, 0), (7, 6))
+TO 'test_files/scratch/equivalence_properties/shifted.csv'
+OPTIONS ('format.has_header' 'true');
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE shifted (x BIGINT, s BIGINT)
+STORED AS CSV
+WITH ORDER (x)
+LOCATION 'test_files/scratch/equivalence_properties/shifted.csv'
+OPTIONS ('format.has_header' 'true');
+
+query I
+SELECT s FROM (SELECT x, s FROM shifted WHERE x = s + 1) ORDER BY s + 1;
+----
+1
+2
+4
+6
+
+query TT
+EXPLAIN SELECT s FROM (SELECT x, s FROM shifted WHERE x = s + 1) ORDER BY s + 1;
+----
+physical_plan
+01)SortPreservingMergeExec: [s@0 + 1 ASC NULLS LAST]
+02)--FilterExec: x@0 = s@1 + 1, projection=[s@1]
+03)----RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/equivalence_properties/shifted.csv]]}, projection=[x, s], output_ordering=[x@0 ASC NULLS LAST], file_type=csv, has_header=true
+
+statement ok
+DROP TABLE shifted;
 
 statement ok
 set datafusion.execution.target_partitions = 4;
