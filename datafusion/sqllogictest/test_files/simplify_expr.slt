@@ -605,6 +605,55 @@ physical_plan
 statement ok
 drop table int_prices;
 
+# The same overflow policy reaches a dictionary-encoded integer column: the
+# comparison unwraps to the integer column, so an overflowing CAST becomes a
+# TRUE/FALSE comparison and a TRY_CAST no longer renders those rows NULL.
+statement ok
+create table int_prices_dict(v int) as values (1), (100), (NULL);
+
+statement ok
+create table int_prices_dict_enc as
+  select arrow_cast(v, 'Dictionary(Int32, Int32)') as v from int_prices_dict;
+
+# reviewer's example: the overflowing row (100) is no longer filtered out by a
+# TRY_CAST comparison, it is compared as the integer and returns a row
+query ?
+select v from int_prices_dict_enc
+where try_cast(v as decimal(2,1)) <> 1.0 order by v;
+----
+100
+
+# strict and try_cast comparisons side by side: the overflowing row is TRUE/FALSE
+# (not a cast error / NULL) because the rewrite compares the integer directly
+query ?BB
+select
+  v,
+  cast(v as decimal(2,1)) <> cast(1 as decimal(2,1)) as strict_ne,
+  try_cast(v as decimal(2,1)) <> cast(1 as decimal(2,1)) as try_ne
+from int_prices_dict_enc order by v nulls last;
+----
+1 false false
+100 true true
+NULL NULL NULL
+
+# the comparison stays on the dictionary column, no cast left behind
+query TT
+explain select v from int_prices_dict_enc
+where try_cast(v as decimal(2,1)) <> 1.0;
+----
+logical_plan
+01)Filter: int_prices_dict_enc.v != Dictionary(Int32, Int32(1))
+02)--TableScan: int_prices_dict_enc projection=[v]
+physical_plan
+01)FilterExec: v@0 != 1
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+drop table int_prices_dict_enc;
+
+statement ok
+drop table int_prices_dict;
+
 # A narrowing TRY_CAST yields NULL on overflow, so it must not be unwrapped.
 # (A TRY_CAST to an overflowing decimal still is, by design; see above.)
 # See https://github.com/apache/datafusion/issues/24702
