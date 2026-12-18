@@ -51,8 +51,13 @@ Practical tips:
 5. Anything that does not need to block the current PR can be noted as a
    potential follow-up (ideally by filing an issue), keeping the PR focused
    and quick to merge.
+6. For a large PR in code you don't know, the [`pr-walkthrough`] agent skill
+   builds an interactive walkthrough: the algorithm, how the code works on
+   `main`, then the change, with the PR discussion quoted verbatim. Use it to
+   understand the PR, then review it yourself.
 
 [github cli]: https://cli.github.com/
+[`pr-walkthrough`]: ../../../.ai/skills/pr-walkthrough/SKILL.md
 
 ## Review the PR Description
 
