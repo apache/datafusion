@@ -508,7 +508,7 @@ fn leaf_column_name(index: usize) -> String {
 
 /// Calls [`try_split_leaf_projection`] on each node of `plan`, from the root down.
 ///
-/// Since the split can drop a column that gives the output its ordering, if an ancestor relies on that, 
+/// Since the split can drop a column that gives the output its ordering, if an ancestor relies on that,
 /// the query would plan to fail, so this function tracks if the order matters
 ///
 /// `order_matters` is true if something above `plan` can rely on its ordering
