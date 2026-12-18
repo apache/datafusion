@@ -14,6 +14,18 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Object store registry keys include usernames
+
+The default object store registry now includes the URL username when selecting
+a store. This allows ABFS URLs such as `abfss://container-a@account.dfs.core.windows.net/`
+and `abfss://container-b@account.dfs.core.windows.net/` to identify different
+stores. The file metadata cache follows the same rule. Passwords are still
+excluded from keys.
+
+If your application uses URLs with usernames, register each object store with
+the same username used in its file URLs. For example, a registration for
+`https://host/` no longer matches a lookup for `https://user@host/file.parquet`.
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between
