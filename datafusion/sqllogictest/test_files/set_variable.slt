@@ -1027,6 +1027,25 @@ caused by
 Invalid or Unsupported Configuration: value must be greater than 0
 
 
+statement error
+SET datafusion.execution.parquet.max_row_group_size = 0
+----
+DataFusion error: Error setting config datafusion.execution.parquet.max_row_group_size
+caused by
+Invalid or Unsupported Configuration: value must be greater than 0
+
+
+statement ok
+SET datafusion.execution.parquet.max_row_group_size = 1000
+
+query TT
+SHOW datafusion.execution.parquet.max_row_group_size
+----
+datafusion.execution.parquet.max_row_group_size 1000
+
+statement ok
+RESET datafusion.execution.parquet.max_row_group_size
+
 # max_buffered_batches_per_output_file is halved to size an internal channel
 # capacity, so 0 and 1 both round down to a zero-capacity channel and must be
 # rejected, not just 0.
