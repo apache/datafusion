@@ -369,3 +369,64 @@ query T
 SELECT regexp_replace('abcabc', 'b', 'x', 'g');
 ----
 axcaxc
+
+# Constant pattern/replacement/flags over a Utf8View column exercising
+# per-expression compiled regex reuse across multiple batches, zero-copy
+# StringView slicing, Dictionary preservation, and global capture-group
+# replacement.
+statement ok
+CREATE TABLE regexp_replace_static_utf8view AS
+SELECT id, arrow_cast(val, 'Utf8View') AS val
+FROM (VALUES
+    (1, 'https://www.subdomain.example.com/path/to/page?q=1'),
+    (2, 'http://a.org/very/long/path/that/exceeds/twelve/bytes'),
+    (3, 'plain-unmatched-long-string-kept-zero-copy'),
+    (4, 'short'),
+    (5, ''),
+    (6, NULL)
+) AS t(id, val);
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+query IT
+SELECT id, regexp_replace(val, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+FROM regexp_replace_static_utf8view
+ORDER BY id;
+----
+1 subdomain.example.com
+2 a.org
+3 plain-unmatched-long-string-kept-zero-copy
+4 short
+5 (empty)
+6 NULL
+
+query IT
+SELECT id, regexp_replace(val, '([a-z]+)-([a-z]+)', '\2:\1', 'g')
+FROM regexp_replace_static_utf8view
+ORDER BY id;
+----
+1 https://www.subdomain.example.com/path/to/page?q=1
+2 http://a.org/very/long/path/that/exceeds/twelve/bytes
+3 unmatched:plain-string:long-zero:kept-copy
+4 short
+5 (empty)
+6 NULL
+
+query IT
+SELECT id, regexp_replace(arrow_cast(val, 'Dictionary(Int32, Utf8View)'), '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+FROM regexp_replace_static_utf8view
+ORDER BY id;
+----
+1 subdomain.example.com
+2 a.org
+3 plain-unmatched-long-string-kept-zero-copy
+4 short
+5 (empty)
+6 NULL
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE regexp_replace_static_utf8view;

@@ -31,8 +31,8 @@ use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::ExprProperties;
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
-    ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Volatility, expr_vec_fmt,
+    ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Volatility, expr_vec_fmt,
 };
 
 /// Physical expression of a scalar function
@@ -64,6 +64,11 @@ impl ScalarFunctionExpr {
         return_field: FieldRef,
         config_options: Arc<ConfigOptions>,
     ) -> Self {
+        let arguments = args
+            .iter()
+            .map(|e| e.downcast_ref::<Literal>().map(Literal::value))
+            .collect::<Vec<_>>();
+        let fun = specialize(fun, &arguments);
         Self {
             fun,
             name: name.to_owned(),
@@ -98,6 +103,7 @@ impl ScalarFunctionExpr {
             scalar_arguments: &arguments,
         };
         let return_field = fun.return_field_from_args(ret_args)?;
+        let fun = specialize(fun, &arguments);
         Ok(Self {
             fun,
             name,
@@ -226,6 +232,17 @@ impl Hash for ScalarFunctionExpr {
         name.hash(state);
         args.hash(state);
         return_field.hash(state);
+    }
+}
+
+/// See [`ScalarUDFImpl::with_scalar_args`].
+fn specialize(
+    fun: Arc<ScalarUDF>,
+    scalar_arguments: &[Option<&ScalarValue>],
+) -> Arc<ScalarUDF> {
+    match fun.with_scalar_args(ScalarArgs::new(scalar_arguments)) {
+        Some(specialized) => Arc::new(specialized),
+        None => fun,
     }
 }
 
@@ -837,5 +854,133 @@ mod tests {
         assert!(!stable_expr.is_volatile_node());
         let stable_arc: Arc<dyn PhysicalExpr> = Arc::new(stable_expr);
         assert!(!is_volatile(&stable_arc));
+    }
+
+    #[test]
+    fn test_scalar_function_with_scalar_args() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SpecializingUdf {
+            signature: Signature,
+            specializations: Arc<AtomicUsize>,
+            specialized: bool,
+        }
+
+        impl PartialEq for SpecializingUdf {
+            fn eq(&self, other: &Self) -> bool {
+                self.signature == other.signature
+            }
+        }
+        impl Eq for SpecializingUdf {}
+        impl Hash for SpecializingUdf {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.signature.hash(state);
+            }
+        }
+
+        impl ScalarUDFImpl for SpecializingUdf {
+            fn name(&self) -> &str {
+                "specializing_udf"
+            }
+
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Utf8)
+            }
+
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                    self.specialized.to_string(),
+                ))))
+            }
+
+            fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+                args.scalar_arguments.get(1)?.as_ref()?;
+                self.specializations.fetch_add(1, Ordering::Relaxed);
+                Some(ScalarUDF::new_from_impl(Self {
+                    signature: self.signature.clone(),
+                    specializations: Arc::clone(&self.specializations),
+                    specialized: true,
+                }))
+            }
+        }
+
+        let specializations = Arc::new(AtomicUsize::new(0));
+        let udf = Arc::new(ScalarUDF::from(SpecializingUdf {
+            signature: Signature::exact(
+                vec![DataType::Utf8, DataType::Utf8],
+                Volatility::Immutable,
+            ),
+            specializations: Arc::clone(&specializations),
+            specialized: false,
+        }));
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let col_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let lit: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("pat".to_string()))));
+        let config = Arc::new(ConfigOptions::new());
+
+        // Non-literal second arg keeps the shared UDF without specializing.
+        let unspecialized = ScalarFunctionExpr::try_new(
+            Arc::clone(&udf),
+            vec![Arc::clone(&col_a), Arc::clone(&col_b)],
+            &schema,
+            Arc::clone(&config),
+        )
+        .unwrap();
+        assert_eq!(specializations.load(Ordering::Relaxed), 0);
+        assert!(Arc::ptr_eq(unspecialized.fun().inner(), udf.inner()));
+
+        // Literal second arg specializes in try_new.
+        let specialized = ScalarFunctionExpr::try_new(
+            Arc::clone(&udf),
+            vec![Arc::clone(&col_a), Arc::clone(&lit)],
+            &schema,
+            Arc::clone(&config),
+        )
+        .unwrap();
+        assert_eq!(specializations.load(Ordering::Relaxed), 1);
+        assert!(!Arc::ptr_eq(specialized.fun().inner(), udf.inner()));
+        assert_eq!(specialized.fun(), udf.as_ref());
+
+        // ScalarFunctionExpr::new also specializes (e.g. proto deserialization).
+        let via_new = ScalarFunctionExpr::new(
+            "specializing_udf",
+            Arc::clone(&udf),
+            vec![Arc::clone(&col_a), Arc::clone(&lit)],
+            Arc::new(Field::new("r", DataType::Utf8, true)),
+            Arc::clone(&config),
+        );
+        assert_eq!(specializations.load(Ordering::Relaxed), 2);
+        assert_eq!(via_new.fun(), udf.as_ref());
+
+        // with_new_children re-specializes for the new literal children.
+        let lit2: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("pat2".to_string()))));
+        let rebuilt = Arc::new(specialized)
+            .with_new_children(vec![Arc::clone(&col_a), lit2])
+            .unwrap();
+        assert_eq!(specializations.load(Ordering::Relaxed), 3);
+        let rebuilt_expr = rebuilt.downcast_ref::<ScalarFunctionExpr>().unwrap();
+        assert_eq!(rebuilt_expr.fun(), udf.as_ref());
+
+        // with_new_children with non-literal children skips re-specialization
+        // and preserves observational equivalence.
+        let rebuilt_non_lit = rebuilt
+            .with_new_children(vec![Arc::clone(&col_a), col_b])
+            .unwrap();
+        assert_eq!(specializations.load(Ordering::Relaxed), 3);
+        let rebuilt_non_lit = rebuilt_non_lit
+            .downcast_ref::<ScalarFunctionExpr>()
+            .unwrap();
+        assert_eq!(rebuilt_non_lit.fun(), udf.as_ref());
     }
 }

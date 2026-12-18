@@ -219,6 +219,14 @@ impl ScalarUDF {
         self.inner.return_field_from_args(args)
     }
 
+    /// Create a specialized instance of this function for the given constant
+    /// scalar arguments, if supported.
+    ///
+    /// See [`ScalarUDFImpl::with_scalar_args`] for more details.
+    pub fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+        self.inner.with_scalar_args(args)
+    }
+
     /// Returns whether this scalar function should be evaluated during
     /// constant folding for the specified literal arguments.
     pub fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
@@ -451,6 +459,26 @@ pub struct ReturnFieldArgs<'a> {
     pub scalar_arguments: &'a [Option<&'a ScalarValue>],
 }
 
+/// Arguments passed to [`ScalarUDFImpl::with_scalar_args`].
+///
+/// Marked `#[non_exhaustive]` so additional call-site context can be added in
+/// the future without breaking [`ScalarUDFImpl`] implementations.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ScalarArgs<'a> {
+    /// Constant (literal) value of each argument, if known.
+    ///
+    /// Entry `i` is `Some` when argument `i` is a literal and `None` otherwise.
+    pub scalar_arguments: &'a [Option<&'a ScalarValue>],
+}
+
+impl<'a> ScalarArgs<'a> {
+    /// Create a new [`ScalarArgs`].
+    pub fn new(scalar_arguments: &'a [Option<&'a ScalarValue>]) -> Self {
+        Self { scalar_arguments }
+    }
+}
+
 /// Trait for implementing user defined scalar functions.
 ///
 /// This trait exposes the full API for implementing user defined functions and
@@ -605,6 +633,119 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// * `Some(ScalarUDF)` - A new instance of this function configured with the new settings
     /// * `None` - If this function does not change with new configuration settings (the default)
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
+        None
+    }
+
+    /// Create a specialized instance of this function for a call site whose
+    /// constant arguments are known.
+    ///
+    /// Called when constructing a physical scalar function expression. Each
+    /// entry in `args.scalar_arguments` is `Some` when the corresponding
+    /// argument is a literal and `None` otherwise.
+    ///
+    /// Functions that compile or parse constant arguments (such as regular
+    /// expressions or format strings) can return a fresh [`ScalarUDF`] holding
+    /// per-expression state (for example, a [`OnceLock`](std::sync::OnceLock))
+    /// so compiled state is reused across batches of a query and freed when
+    /// the plan is dropped. This method is intentionally infallible (`Option`
+    /// rather than `Result`) so physical expression construction stays
+    /// infallible, invalid constant arguments keep lazy evaluation-time error
+    /// semantics on `EXPLAIN` or empty inputs, and unused expressions created
+    /// during physical optimization do not pay compilation cost.
+    ///
+    /// The returned instance must have the same name and concrete type as `self`,
+    /// because expressions are serialized by function name and optimizer rules
+    /// find functions by downcasting. It must also be observationally equivalent
+    /// to `self` for all inputs, and its [`PartialEq`] and [`Hash`]
+    /// implementations should ignore any memoized state so expression equality
+    /// and hashing are unaffected.
+    ///
+    /// Because an expression can later be rewritten (for example, replacing a
+    /// literal child with a column) or invoked directly with different
+    /// arguments, [`Self::invoke_with_args`] must verify that runtime arguments
+    /// match any cached state and fall back cleanly when they do not; a
+    /// specialized instance may also return an unspecialized [`ScalarUDF`] from
+    /// [`Self::with_scalar_args`] to release cached state when literal arguments
+    /// are replaced by non-literals.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use std::sync::{Arc, OnceLock};
+    /// # use arrow::array::{AsArray, BooleanArray};
+    /// # use arrow::datatypes::DataType;
+    /// # use datafusion_common::{Result, ScalarValue, not_impl_err};
+    /// # use datafusion_expr::{
+    /// #     ColumnarValue, ScalarArgs, ScalarFunctionArgs, ScalarUDF,
+    /// #     ScalarUDFImpl, Signature, Volatility,
+    /// # };
+    /// /// `contains_ignore_case(str, needle)`
+    /// #[derive(Debug)]
+    /// struct ContainsIgnoreCase {
+    ///     signature: Signature,
+    ///     /// A literal `needle` and its lowercase form, computed on first use.
+    ///     lowercased: Option<OnceLock<(String, String)>>,
+    /// }
+    /// # impl PartialEq for ContainsIgnoreCase {
+    /// #     fn eq(&self, other: &Self) -> bool { self.signature == other.signature }
+    /// # }
+    /// # impl Eq for ContainsIgnoreCase {}
+    /// # impl std::hash::Hash for ContainsIgnoreCase {
+    /// #     fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.signature.hash(state); }
+    /// # }
+    /// impl ScalarUDFImpl for ContainsIgnoreCase {
+    ///     fn name(&self) -> &str { "contains_ignore_case" }
+    ///     fn signature(&self) -> &Signature { &self.signature }
+    ///     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
+    ///
+    ///     fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+    ///         let is_literal = matches!(args.scalar_arguments, [_, Some(_)]);
+    ///         (is_literal || self.lowercased.is_some()).then(|| {
+    ///             ScalarUDF::new_from_impl(Self {
+    ///                 signature: self.signature.clone(),
+    ///                 lowercased: is_literal.then(OnceLock::new),
+    ///             })
+    ///         })
+    ///     }
+    ///
+    ///     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    ///         let [
+    ///             ColumnarValue::Array(values),
+    ///             ColumnarValue::Scalar(ScalarValue::Utf8(Some(needle))),
+    ///         ] = args.args.as_slice()
+    ///         else {
+    ///             return not_impl_err!("contains_ignore_case needs a constant needle");
+    ///         };
+    ///         let cached = self.lowercased.as_ref().map(|cell| {
+    ///             cell.get_or_init(|| (needle.clone(), needle.to_lowercase()))
+    ///         });
+    ///         let computed;
+    ///         let lowercased = match cached {
+    ///             Some((raw, lowercased)) if raw == needle => lowercased,
+    ///             // Not specialized, or called with a different needle.
+    ///             _ => {
+    ///                 computed = needle.to_lowercase();
+    ///                 &computed
+    ///             }
+    ///         };
+    ///         let result: BooleanArray = values
+    ///             .as_string::<i32>()
+    ///             .iter()
+    ///             .map(|v| v.map(|v| v.to_lowercase().contains(lowercased.as_str())))
+    ///             .collect();
+    ///         Ok(ColumnarValue::Array(Arc::new(result)))
+    ///     }
+    /// }
+    ///
+    /// let udf = ScalarUDF::from(ContainsIgnoreCase {
+    ///     signature: Signature::exact(vec![DataType::Utf8; 2], Volatility::Immutable),
+    ///     lowercased: None,
+    /// });
+    /// let needle = ScalarValue::from("ABC");
+    /// let specialized = udf.with_scalar_args(ScalarArgs::new(&[None, Some(&needle)]));
+    /// assert_eq!(specialized, Some(udf));
+    /// ```
+    fn with_scalar_args(&self, _args: ScalarArgs) -> Option<ScalarUDF> {
         None
     }
 
@@ -1188,6 +1329,14 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         None
     }
 
+    fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+        let specialized = self.inner.with_scalar_args(args)?;
+        Some(ScalarUDF::new_from_impl(AliasedScalarUDFImpl {
+            inner: specialized.inner.into(),
+            aliases: self.aliases.clone(),
+        }))
+    }
+
     fn aliases(&self) -> &[String] {
         &self.aliases
     }
@@ -1345,6 +1494,68 @@ mod tests {
             &[DataType::Int64],
             &[Some(&ScalarValue::Int64(Some(1)))],
         ));
+    }
+
+    #[test]
+    fn test_aliased_with_scalar_args() {
+        #[derive(Debug)]
+        struct SpecializingTestUdf {
+            signature: Signature,
+            specialized: bool,
+        }
+
+        impl PartialEq for SpecializingTestUdf {
+            fn eq(&self, other: &Self) -> bool {
+                self.signature == other.signature
+            }
+        }
+        impl Eq for SpecializingTestUdf {}
+        impl Hash for SpecializingTestUdf {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.signature.hash(state);
+            }
+        }
+
+        impl ScalarUDFImpl for SpecializingTestUdf {
+            fn name(&self) -> &str {
+                "spec_udf"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Utf8)
+            }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(
+                    self.specialized,
+                ))))
+            }
+            fn with_scalar_args(&self, args: ScalarArgs) -> Option<ScalarUDF> {
+                args.scalar_arguments.first()?.as_ref()?;
+                Some(ScalarUDF::new_from_impl(Self {
+                    signature: self.signature.clone(),
+                    specialized: true,
+                }))
+            }
+        }
+
+        let aliased = ScalarUDF::from(SpecializingTestUdf {
+            signature: Signature::any(1, Volatility::Immutable),
+            specialized: false,
+        })
+        .with_aliases(["spec_alias"]);
+
+        assert!(aliased.with_scalar_args(ScalarArgs::new(&[None])).is_none());
+
+        let lit = ScalarValue::Utf8(Some("x".to_string()));
+        let specialized = aliased
+            .with_scalar_args(ScalarArgs::new(&[Some(&lit)]))
+            .unwrap();
+        assert_eq!(specialized.aliases(), aliased.aliases());
+        assert_eq!(specialized, aliased);
+        assert_eq!(hash(&specialized), hash(&aliased));
+        assert!(!Arc::ptr_eq(specialized.inner(), aliased.inner()));
     }
 
     fn test_func(name: &'static str, parameter: &'static str) -> ScalarUDF {
