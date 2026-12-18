@@ -3342,6 +3342,9 @@ impl PartialEq for TableScan {
             && self.filters == other.filters
             && self.fetch == other.fetch
             && self.skip == other.skip
+            // Table function scans share a `table_name` across calls with
+            // different arguments.
+            && self.source.table_function_args() == other.source.table_function_args()
     }
 }
 
@@ -3363,6 +3366,8 @@ impl PartialOrd for TableScan {
             pub fetch: &'a Option<usize>,
             /// Optional number of rows to skip
             pub skip: &'a Option<usize>,
+            /// The arguments of the table function that created the source
+            pub table_function_args: Option<&'a [Expr]>,
         }
         let comparable_self = ComparableTableScan {
             table_name: &self.table_name,
@@ -3370,6 +3375,7 @@ impl PartialOrd for TableScan {
             filters: &self.filters,
             fetch: &self.fetch,
             skip: &self.skip,
+            table_function_args: self.source.table_function_args(),
         };
         let comparable_other = ComparableTableScan {
             table_name: &other.table_name,
@@ -3377,6 +3383,7 @@ impl PartialOrd for TableScan {
             filters: &other.filters,
             fetch: &other.fetch,
             skip: &other.skip,
+            table_function_args: other.source.table_function_args(),
         };
         comparable_self
             .partial_cmp(&comparable_other)
@@ -3393,6 +3400,7 @@ impl Hash for TableScan {
         self.filters.hash(state);
         self.fetch.hash(state);
         self.skip.hash(state);
+        self.source.table_function_args().hash(state);
     }
 }
 
