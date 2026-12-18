@@ -72,9 +72,14 @@ struct AggregateStreamInner {
 }
 
 impl AggregateStreamInner {
+    /// Drops the upstream input stream so its buffers and reservations can be reclaimed.
+    fn release_input(&mut self) {
+        self.input = Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+    }
+
     /// Drops the input and accumulators and frees their memory reservation.
     fn release_resources(&mut self) {
-        self.input = Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+        self.release_input();
         self.accumulators.clear();
         self.reservation.free();
     }
@@ -436,6 +441,8 @@ impl AggregateStream {
                     }
                     Some(Err(e)) => Err(e),
                     None => {
+                        // Release the input pipeline's resources before finalization.
+                        this.release_input();
                         this.finished = true;
                         let timer = this.baseline_metrics.elapsed_compute().timer();
                         let result = finalize_aggregation_with_metrics(
