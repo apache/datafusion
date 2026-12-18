@@ -121,8 +121,13 @@ JOIN (SELECT * FROM dense_probe ORDER BY p) p
 103 12
 104 99
 
+# The value under a NULL probe key is unspecified and usually 0. Build key 0
+# must not match it in the grouped or the unique dense lookup.
 statement ok
 CREATE TABLE zero_build(k BIGINT) AS VALUES (0), (0);
+
+statement ok
+CREATE TABLE zero_unique_build(k BIGINT) AS VALUES (0), (1);
 
 statement ok
 CREATE TABLE zero_probe(k BIGINT) AS VALUES (0), (NULL);
@@ -132,6 +137,13 @@ SELECT p.k, b.k
 FROM zero_build b RIGHT JOIN zero_probe p ON b.k = p.k;
 ----
 0 0
+0 0
+NULL NULL
+
+query II rowsort
+SELECT p.k, b.k
+FROM zero_unique_build b RIGHT JOIN zero_probe p ON b.k = p.k;
+----
 0 0
 NULL NULL
 

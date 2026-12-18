@@ -172,14 +172,52 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use arrow::array::Int32Array;
+    use arrow::array::{Int32Array, Int64Array};
     use arrow::compute::cast;
     use arrow::datatypes::DataType;
     use datafusion_common::assert_contains;
+    use datafusion_common::hash_utils::create_hashes;
     use datafusion_execution::memory_pool::{
         MemoryConsumer, MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
     };
     use rstest::rstest;
+
+    /// The dynamic filter hashes probe keys with `create_hashes`, while
+    /// `IntegerDirectory` rehashes the key stored in each entry. If the two
+    /// disagree for a type, the filter silently drops matching probe rows.
+    #[rstest]
+    fn contain_hashes_accepts_every_build_key(
+        #[values(
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64
+        )]
+        data_type: DataType,
+    ) -> Result<()> {
+        // `-1` and the 33-bit value become NULL for the types they do not fit.
+        let values = Int64Array::from(vec![Some(-1), Some(7), Some((1 << 33) + 5), None]);
+        let keys = [cast(&values, &data_type)?];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("join index test").register(&pool);
+        let random_state = RandomState::default();
+        let index = JoinIndexMap::try_new(
+            &keys,
+            &random_state,
+            NullEquality::NullEqualsNull,
+            None,
+            keys[0].len(),
+            &reservation,
+        )?;
+        let mut hashes = vec![0; keys[0].len()];
+        create_hashes(&keys, &random_state, &mut hashes)?;
+        assert_eq!(index.contain_hashes(&hashes).true_count(), hashes.len());
+        Ok(())
+    }
 
     /// Targets [`IntegerDirectory`](super::directory::integer::IntegerDirectory).
     #[rstest]
