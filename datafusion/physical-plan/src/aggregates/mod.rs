@@ -1643,7 +1643,22 @@ impl AggregateExec {
 
             column_statistics
         };
-        match self.exact_output_rows_without_group_exprs(partition) {
+        let is_final_uniform_constant = self.mode.output_mode()
+            == AggregateOutputMode::Final
+            && self.has_uniform_constant_group_keys();
+        let exact_output_rows = self
+            .exact_output_rows_without_group_exprs(partition)
+            .or_else(|| {
+                if partition.is_none()
+                    && is_final_uniform_constant
+                    && let Precision::Exact(input_rows) = child_statistics.num_rows
+                {
+                    Some(input_rows.min(1))
+                } else {
+                    None
+                }
+            });
+        match exact_output_rows {
             Some(output_rows) => {
                 let total_byte_size =
                     Self::calculate_scaled_byte_size(child_statistics, output_rows);
@@ -1655,7 +1670,9 @@ impl AggregateExec {
                 })
             }
             None => {
-                let group_count = if use_range_bounds {
+                let group_count = if is_final_uniform_constant {
+                    Some(1)
+                } else if use_range_bounds {
                     // A range only bounds the groups from above, so it caps
                     // a known input row count but does not replace it.
                     let has_input_rows = child_statistics.num_rows.get_value().is_some();
@@ -8390,6 +8407,127 @@ mod tests {
         assert_eq!(group_column.max_value, typed_null);
         assert_eq!(group_column.distinct_count, Precision::Exact(0));
         assert_eq!(group_column.null_count, Precision::Exact(1));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_aggregate_stats_uniform_constant_group_keys() -> Result<()> {
+        use datafusion_physical_expr::{AcrossPartitions, ConstExpr};
+
+        let schema = empty_grouping_sets_test_schema();
+        let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+
+        #[derive(Debug)]
+        struct ConstStatsExec {
+            props: Arc<PlanProperties>,
+            stats: Statistics,
+        }
+        impl DisplayAs for ConstStatsExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "ConstStatsExec")
+            }
+        }
+        impl ExecutionPlan for ConstStatsExec {
+            fn name(&self) -> &'static str {
+                "ConstStatsExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                unreachable!()
+            }
+            fn statistics_from_inputs(
+                &self,
+                _input_stats: &[Arc<Statistics>],
+                _args: &StatisticsArgs,
+            ) -> Result<Arc<Statistics>> {
+                Ok(Arc::new(self.stats.clone()))
+            }
+        }
+
+        let make_agg = |across: AcrossPartitions,
+                        num_rows: Precision<usize>|
+         -> Result<AggregateExec> {
+            let mut eq = EquivalenceProperties::new(Arc::clone(&schema));
+            eq.add_constants([ConstExpr::new(Arc::clone(&col_a), across)])?;
+            let input: Arc<dyn ExecutionPlan> = Arc::new(ConstStatsExec {
+                props: Arc::new(PlanProperties::new(
+                    eq,
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+                stats: Statistics {
+                    num_rows,
+                    total_byte_size: Precision::Absent,
+                    column_statistics: vec![
+                        ColumnStatistics::new_unknown(),
+                        ColumnStatistics::new_unknown(),
+                    ],
+                },
+            });
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![(Arc::clone(&col_a), "a".to_string())]),
+                vec![count_a_aggregate(&schema)?],
+                vec![None],
+                input,
+                Arc::clone(&schema),
+            )
+        };
+
+        let ctx = StatisticsContext::new();
+        let uniform = AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(1))));
+
+        let exact_non_empty = make_agg(uniform.clone(), Precision::Exact(5))?;
+        assert_eq!(
+            ctx.compute(&exact_non_empty, &StatisticsArgs::new())?
+                .num_rows,
+            Precision::Exact(1)
+        );
+
+        let exact_empty = make_agg(uniform.clone(), Precision::Exact(0))?;
+        assert_eq!(
+            ctx.compute(&exact_empty, &StatisticsArgs::new())?.num_rows,
+            Precision::Exact(0)
+        );
+
+        let inexact = make_agg(uniform, Precision::Inexact(1000))?;
+        assert_eq!(
+            ctx.compute(&inexact, &StatisticsArgs::new())?.num_rows,
+            Precision::Inexact(1)
+        );
+
+        let hetero = make_agg(AcrossPartitions::Heterogeneous, Precision::Exact(5))?;
+        assert_eq!(
+            ctx.compute(&hetero, &StatisticsArgs::new())?.num_rows,
+            Precision::Inexact(5)
+        );
 
         Ok(())
     }

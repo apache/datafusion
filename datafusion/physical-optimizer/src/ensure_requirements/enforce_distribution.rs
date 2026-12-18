@@ -40,7 +40,7 @@ use datafusion_physical_expr::{
 };
 use datafusion_physical_plan::ExecutionPlanProperties;
 use datafusion_physical_plan::aggregates::{
-    AggregateExec, AggregateMode, PhysicalGroupBy,
+    AggregateExec, AggregateMode, AggregateOutputMode, PhysicalGroupBy,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::{
@@ -1332,13 +1332,24 @@ fn get_repartition_requirement_status(
     {
         // Decide whether adding a round robin is beneficial depending on
         // the statistical information we have on the number of rows:
-        let roundrobin_beneficial_stats = match stats_ctx
-            .compute_arc(child, &StatisticsArgs::new())?
-            .num_rows
-        {
-            Precision::Exact(n_rows) => n_rows > batch_size,
-            Precision::Inexact(n_rows) => !should_use_estimates || (n_rows > batch_size),
-            Precision::Absent => true,
+        let at_most_one_row_aggregate =
+            child.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+                agg.mode().output_mode() == AggregateOutputMode::Final
+                    && agg.has_uniform_constant_group_keys()
+            });
+        let roundrobin_beneficial_stats = if at_most_one_row_aggregate {
+            false
+        } else {
+            match stats_ctx
+                .compute_arc(child, &StatisticsArgs::new())?
+                .num_rows
+            {
+                Precision::Exact(n_rows) => n_rows > batch_size,
+                Precision::Inexact(n_rows) => {
+                    !should_use_estimates || (n_rows > batch_size)
+                }
+                Precision::Absent => true,
+            }
         };
         let is_hash = matches!(
             requirement,
@@ -1772,6 +1783,12 @@ pub fn ensure_distribution_with_stats(
     // Align against the children's current range partitioning before deriving
     // requirements that could otherwise introduce unnecessary repartitioning.
     plan = reorder_join_keys_to_range_inputs(plan)?;
+
+    if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+        && let Some(downgraded) = agg.try_downgrade_constant_key_mode()
+    {
+        plan = Arc::new(downgraded);
+    }
 
     // For joins in partitioned mode, we need exact hash matching between
     // both sides, so subset partitioning logic must be disabled.

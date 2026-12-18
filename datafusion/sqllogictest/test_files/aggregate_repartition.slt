@@ -116,6 +116,279 @@ physical_plan
 02)--AggregateExec: mode=Single, gby=[env@0 as env], aggr=[count(Int64(1))]
 03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/dim.parquet]]}, projection=[env], file_type=parquet
 
+# Test 4: Uniform constant GROUP BY keys avoid hash repartitioning and use Final + CoalescePartitionsExec
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+query I
+COPY (
+  SELECT
+    CASE WHEN value % 2 = 0 THEN 'prod' ELSE 'dev' END AS env,
+    CASE WHEN value % 4 < 2 THEN 'A' ELSE 'B' END AS category,
+    value
+  FROM generate_series(1, 20000)
+)
+TO 'test_files/scratch/aggregate_repartition/const_gby.parquet'
+STORED AS PARQUET;
+----
+20000
+
+statement ok
+CREATE EXTERNAL TABLE const_gby_parquet
+STORED AS PARQUET
+LOCATION 'test_files/scratch/aggregate_repartition/const_gby.parquet';
+
+# Single equality-filtered grouping key: Final + CoalescePartitionsExec, no hash RepartitionExec
+query TT
+EXPLAIN SELECT env, count(*) FROM const_gby_parquet WHERE env = 'prod' GROUP BY env;
+----
+logical_plan
+01)Projection: const_gby_parquet.env, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[const_gby_parquet.env]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod")
+04)------TableScan: const_gby_parquet projection=[env], partial_filters=[const_gby_parquet.env = Utf8View("prod")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=Final, gby=[env@0 as env], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[env@0 as env], aggr=[count(Int64(1))]
+05)--------FilterExec: env@0 = prod
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env], file_type=parquet, predicate=env@0 = prod, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1, required_guarantees=[env in (prod)]
+
+query TI
+SELECT env, count(*) FROM const_gby_parquet WHERE env = 'prod' GROUP BY env;
+----
+prod 10000
+
+# Non-trivial projection above Final does not insert a RoundRobinBatch repartition over the <=1-row output
+query TT
+EXPLAIN SELECT env, count(*) + 1 AS c FROM const_gby_parquet WHERE env = 'prod' GROUP BY env;
+----
+logical_plan
+01)Projection: const_gby_parquet.env, count(Int64(1)) AS count(*) + Int64(1) AS c
+02)--Aggregate: groupBy=[[const_gby_parquet.env]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod")
+04)------TableScan: const_gby_parquet projection=[env], partial_filters=[const_gby_parquet.env = Utf8View("prod")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, count(Int64(1))@1 + 1 as c]
+02)--AggregateExec: mode=Final, gby=[env@0 as env], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[env@0 as env], aggr=[count(Int64(1))]
+05)--------FilterExec: env@0 = prod
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env], file_type=parquet, predicate=env@0 = prod, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1, required_guarantees=[env in (prod)]
+
+# Same with Parquet filter pushdown enabled
+statement ok
+SET datafusion.execution.parquet.pushdown_filters = true;
+
+query TT
+EXPLAIN SELECT env, count(*) + 1 AS c FROM const_gby_parquet WHERE env = 'prod' GROUP BY env;
+----
+logical_plan
+01)Projection: const_gby_parquet.env, count(Int64(1)) AS count(*) + Int64(1) AS c
+02)--Aggregate: groupBy=[[const_gby_parquet.env]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod")
+04)------TableScan: const_gby_parquet projection=[env], partial_filters=[const_gby_parquet.env = Utf8View("prod")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, count(Int64(1))@1 + 1 as c]
+02)--AggregateExec: mode=Final, gby=[env@0 as env], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[env@0 as env], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env], file_type=parquet, predicate=env@0 = prod, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1, required_guarantees=[env in (prod)]
+
+statement ok
+RESET datafusion.execution.parquet.pushdown_filters;
+
+# Multiple constant grouping keys
+query TT
+EXPLAIN SELECT env, category, count(*) FROM const_gby_parquet WHERE env = 'prod' AND category = 'A' GROUP BY env, category;
+----
+logical_plan
+01)Projection: const_gby_parquet.env, const_gby_parquet.category, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[const_gby_parquet.env, const_gby_parquet.category]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod") AND const_gby_parquet.category = Utf8View("A")
+04)------TableScan: const_gby_parquet projection=[env, category], partial_filters=[const_gby_parquet.env = Utf8View("prod"), const_gby_parquet.category = Utf8View("A")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, category@1 as category, count(Int64(1))@2 as count(*)]
+02)--AggregateExec: mode=Final, gby=[env@0 as env, category@1 as category], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[env@0 as env, category@1 as category], aggr=[count(Int64(1))]
+05)--------FilterExec: env@0 = prod AND category@1 = A
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env, category], file_type=parquet, predicate=env@0 = prod AND category@1 = A, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1 AND category_null_count@6 != row_count@3 AND category_min@4 <= A AND A <= category_max@5, required_guarantees=[category in (A), env in (prod)]
+
+query TTI
+SELECT env, category, count(*) FROM const_gby_parquet WHERE env = 'prod' AND category = 'A' GROUP BY env, category;
+----
+prod A 5000
+
+# Literal grouping key
+query TT
+EXPLAIN SELECT 1 AS k, count(*) FROM const_gby_parquet GROUP BY 1;
+----
+logical_plan
+01)Projection: Int64(1) AS k, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[Int64(1)]], aggr=[[count(Int64(1))]]
+03)----TableScan: const_gby_parquet projection=[]
+physical_plan
+01)ProjectionExec: expr=[Int64(1)@0 as k, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=Final, gby=[Int64(1)@0 as Int64(1)], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[1 as Int64(1)], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, file_type=parquet
+
+query II
+SELECT 1 AS k, count(*) FROM const_gby_parquet GROUP BY 1;
+----
+1 20000
+
+# Empty-input grouped semantics must still return 0 rows (not 1 row as in ungrouped COUNT(*))
+query TI
+SELECT env, count(*) FROM const_gby_parquet WHERE env = 'missing' GROUP BY env;
+----
+
+query II
+SELECT 1 AS k, count(*) FROM const_gby_parquet WHERE value < 0 GROUP BY 1;
+----
+
+# Constant join folded by AggregateStatistics is downgraded by EnsureRequirements
+query TT
+EXPLAIN SELECT t.env, count(*)
+FROM const_gby_parquet t
+JOIN (SELECT max(env) AS max_env FROM const_gby_parquet) m
+  ON t.env = m.max_env
+GROUP BY t.env;
+----
+logical_plan
+01)Projection: t.env, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[t.env]], aggr=[[count(Int64(1))]]
+03)----Projection: t.env
+04)------Inner Join: t.env = m.max_env
+05)--------SubqueryAlias: t
+06)----------TableScan: const_gby_parquet projection=[env]
+07)--------SubqueryAlias: m
+08)----------Projection: max(const_gby_parquet.env) AS max_env
+09)------------Aggregate: groupBy=[[]], aggr=[[max(const_gby_parquet.env)]]
+10)--------------TableScan: const_gby_parquet projection=[env]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=Final, gby=[env@0 as env], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[env@0 as env], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(max_env@0, env@0)], projection=[env@1]
+06)----------ProjectionExec: expr=[prod as max_env]
+07)------------PlaceholderRowExec
+08)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+09)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query TI
+SELECT t.env, count(*)
+FROM const_gby_parquet t
+JOIN (SELECT max(env) AS max_env FROM const_gby_parquet) m
+  ON t.env = m.max_env
+GROUP BY t.env;
+----
+prod 10000
+
+# Negative: mixed constant and non-constant grouping keys must keep FinalPartitioned
+query TT
+EXPLAIN SELECT env, category, count(*) FROM const_gby_parquet WHERE env = 'prod' GROUP BY env, category;
+----
+logical_plan
+01)Projection: const_gby_parquet.env, const_gby_parquet.category, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[const_gby_parquet.env, const_gby_parquet.category]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod")
+04)------TableScan: const_gby_parquet projection=[env, category], partial_filters=[const_gby_parquet.env = Utf8View("prod")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, category@1 as category, count(Int64(1))@2 as count(*)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[env@0 as env, category@1 as category], aggr=[count(Int64(1))]
+03)----RepartitionExec: partitioning=Hash([env@0, category@1], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[env@0 as env, category@1 as category], aggr=[count(Int64(1))]
+05)--------FilterExec: env@0 = prod
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env, category], file_type=parquet, predicate=env@0 = prod, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1, required_guarantees=[env in (prod)]
+
+# Negative: grouping sets (ROLLUP) must keep FinalPartitioned
+query TT
+EXPLAIN SELECT env, count(*) FROM const_gby_parquet WHERE env = 'prod' GROUP BY ROLLUP(env);
+----
+logical_plan
+01)Projection: const_gby_parquet.env, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[ROLLUP (const_gby_parquet.env)]], aggr=[[count(Int64(1))]]
+03)----Filter: const_gby_parquet.env = Utf8View("prod")
+04)------TableScan: const_gby_parquet projection=[env], partial_filters=[const_gby_parquet.env = Utf8View("prod")]
+physical_plan
+01)ProjectionExec: expr=[env@0 as env, count(Int64(1))@2 as count(*)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[env@0 as env, __grouping_id@1 as __grouping_id], aggr=[count(Int64(1))]
+03)----RepartitionExec: partitioning=Hash([env@0, __grouping_id@1], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[(NULL as env), (env@0 as env)], aggr=[count(Int64(1))]
+05)--------FilterExec: env@0 = prod
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[env], file_type=parquet, predicate=env@0 = prod, pruning_predicate=env_null_count@2 != row_count@3 AND env_min@0 <= prod AND prod <= env_max@1, required_guarantees=[env in (prod)]
+
+query TI rowsort
+SELECT env, count(*) FROM const_gby_parquet WHERE env = 'prod' GROUP BY ROLLUP(env);
+----
+NULL 10000
+prod 10000
+
+# Negative: per-partition (heterogeneous) constant keys from UNION ALL must keep FinalPartitioned
+query TT
+EXPLAIN SELECT k, count(*) FROM (
+  SELECT 'a' AS k, value FROM const_gby_parquet
+  UNION ALL
+  SELECT 'b' AS k, value FROM const_gby_parquet
+) u GROUP BY k;
+----
+logical_plan
+01)Projection: u.k, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[u.k]], aggr=[[count(Int64(1))]]
+03)----SubqueryAlias: u
+04)------Union
+05)--------Projection: Utf8("a") AS k
+06)----------TableScan: const_gby_parquet projection=[]
+07)--------Projection: Utf8("b") AS k
+08)----------TableScan: const_gby_parquet projection=[]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1))]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+06)----------UnionExec
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[a as k], file_type=parquet
+08)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, projection=[b as k], file_type=parquet
+
+query TI rowsort
+SELECT k, count(*) FROM (
+  SELECT 'a' AS k, value FROM const_gby_parquet
+  UNION ALL
+  SELECT 'b' AS k, value FROM const_gby_parquet
+) u GROUP BY k;
+----
+a 20000
+b 20000
+
+# Negative: volatile expression must keep FinalPartitioned
+query TT
+EXPLAIN SELECT random(), count(*) FROM const_gby_parquet GROUP BY 1;
+----
+logical_plan
+01)Projection: random(), count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[random()]], aggr=[[count(Int64(1))]]
+03)----TableScan: const_gby_parquet projection=[]
+physical_plan
+01)ProjectionExec: expr=[random()@0 as random(), count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[random()@0 as random()], aggr=[count(Int64(1))]
+03)----RepartitionExec: partitioning=Hash([random()@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[random()], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/aggregate_repartition/const_gby.parquet]]}, file_type=parquet
+
 # Config reset
 
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
