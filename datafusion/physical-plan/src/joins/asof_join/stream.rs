@@ -9,32 +9,42 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::{
-    Array, ArrayRef, DynComparator, RecordBatch, RecordBatchOptions, make_comparator,
-    new_null_array,
+    Array, ArrayRef, BooleanArray, DynComparator, RecordBatch, RecordBatchOptions,
+    make_comparator, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::{SortOptions, interleave};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::float_semantics;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{JoinSide, NullEquality, Result, internal_err};
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 use futures::{Stream, StreamExt, ready};
 
 use crate::joins::utils::{ColumnIndex, JoinKeyComparator, matchable_join_keys};
-use crate::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, Gauge, MetricBuilder, RecordOutput, Time,
-};
+use crate::metrics::{BaselineMetrics, Gauge, RecordOutput, Time};
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
 use super::exec::BroadcastRightInput;
+
+/// Who pays for the input batches a stream holds in the memory pool.
+pub(super) enum InputMemory {
+    /// Held so the shared batches stay reserved until the last stream
+    /// finishes, even if the plan is dropped first.
+    Broadcast { _input: Arc<BroadcastRightInput> },
+    Streamed {
+        reservation: MemoryReservation,
+        peak_mem_used: Gauge,
+    },
+}
 
 /// Last eligible right row for the current left equality group.
 ///
 /// The row and its evaluated keys survive right batch changes and output
 /// flushes. It belongs to the join state rather than `InputCursor` because its
 /// validity also depends on the current left equality group.
-#[derive(Clone)]
 struct Candidate {
     /// Right batch containing the nearest eligible row.
     batch: Arc<RecordBatch>,
@@ -97,23 +107,31 @@ impl InputCursor {
         }
     }
 
+    fn has_row(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| self.row < batch.num_rows())
+    }
+
+    fn clear_batch(&mut self) {
+        self.batch = None;
+        self.key_arrays = Arc::from([]);
+        self.key_validity = None;
+        self.match_array = None;
+        self.match_validity = None;
+        self.row = 0;
+    }
+
     fn poll_ensure_row(
         &mut self,
         cx: &mut Context<'_>,
         elapsed_compute: &Time,
     ) -> Poll<Result<bool>> {
         loop {
-            if let Some(batch) = &self.batch
-                && self.row < batch.num_rows()
-            {
+            if self.has_row() {
                 return Poll::Ready(Ok(true));
             }
-            self.batch = None;
-            self.key_arrays = Arc::from([]);
-            self.key_validity = None;
-            self.match_array = None;
-            self.match_validity = None;
-            self.row = 0;
+            self.clear_batch();
             if self.eof {
                 return Poll::Ready(Ok(false));
             }
@@ -172,27 +190,6 @@ impl InputCursor {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct AsOfJoinMetrics {
-    /// Standard output-row and elapsed-compute metrics.
-    baseline: BaselineMetrics,
-    /// Peak bytes retained for the shared right input.
-    ///
-    /// `peak_memory_usage` records this as `MetricValue::PeakMemoryUsage`; `Gauge`
-    /// is the handle used to update that metric.
-    pub(super) build_mem_used: Gauge,
-}
-
-impl AsOfJoinMetrics {
-    pub(super) fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
-        Self {
-            baseline: BaselineMetrics::new(metrics, partition),
-            build_mem_used: MetricBuilder::new(metrics)
-                .peak_memory_usage("build_mem_used", partition),
-        }
-    }
-}
-
 /// Row references accumulated for the next output batch.
 ///
 /// For right output, `None` represents NULL padding for an unmatched left row.
@@ -235,7 +232,7 @@ impl PendingRows {
     fn materialize_column(
         &self,
         source_column: usize,
-        data_type: &arrow::datatypes::DataType,
+        data_type: &DataType,
         interleave_indices: &mut Vec<(usize, usize)>,
     ) -> Result<ArrayRef> {
         if self.indices.is_empty() {
@@ -300,10 +297,10 @@ pub(super) struct AsOfJoinStream {
     schema: SchemaRef,
     /// Cursor over the current left partition.
     left: InputCursor,
-    /// Independent cursor over the shared, ordered right input.
+    /// Independent cursor over the ordered right input.
     right: InputCursor,
-    /// Retains the shared right batches and their memory reservation.
-    _right_input: Arc<BroadcastRightInput>,
+    /// How this stream's input batches are counted in the memory pool.
+    input_memory: InputMemory,
     /// Validated ordered match operator.
     op: Operator,
     /// Projected output columns and their input sides.
@@ -328,7 +325,7 @@ pub(super) struct AsOfJoinStream {
     pending_right: PendingRows,
     /// Maximum number of pending rows before an output flush.
     batch_size: usize,
-    metrics: AsOfJoinMetrics,
+    metrics: BaselineMetrics,
 }
 
 impl AsOfJoinStream {
@@ -340,8 +337,8 @@ impl AsOfJoinStream {
         op: Operator,
         column_indices: Vec<ColumnIndex>,
         batch_size: usize,
-        metrics: AsOfJoinMetrics,
-        right_input: Arc<BroadcastRightInput>,
+        metrics: BaselineMetrics,
+        input_memory: InputMemory,
     ) -> Self {
         let group_sort_options = vec![
             SortOptions {
@@ -356,7 +353,7 @@ impl AsOfJoinStream {
             schema,
             left,
             right,
-            _right_input: right_input,
+            input_memory,
             op,
             projects_right: column_indices
                 .iter()
@@ -372,11 +369,82 @@ impl AsOfJoinStream {
         }
     }
 
+    /// Releases the exhausted right batch and flushes any older pending rows
+    /// before polling upstream for the next right batch.
+    fn release_exhausted_right(&mut self) -> Result<Option<RecordBatch>> {
+        let had_batch = self.right.batch.is_some();
+        if had_batch {
+            self.right.clear_batch();
+            self.input_group_comparator = None;
+            self.input_match_comparator = None;
+        }
+        if matches!(self.input_memory, InputMemory::Streamed { .. }) {
+            if self.pending_right.sources.iter().any(|batch| {
+                self.candidate
+                    .as_ref()
+                    .is_none_or(|candidate| !Arc::ptr_eq(batch, &candidate.batch))
+            }) {
+                return self.flush().map(Some);
+            }
+            if had_batch {
+                self.update_reservation()?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reserves right-side memory currently held by this stream: the right
+    /// cursor's batch, evaluated keys, and validity bitmaps, the candidate's
+    /// batch and keys, and any batches referenced by `pending_right`.
+    ///
+    /// Left batches are not reserved because every left row is emitted in
+    /// order, bounding `pending_left` to at most `batch_size` rows.
+    fn update_reservation(&mut self) -> Result<()> {
+        let InputMemory::Streamed {
+            reservation,
+            peak_mem_used,
+        } = &mut self.input_memory
+        else {
+            return Ok(());
+        };
+        let mut counter = RecordBatchMemoryCounter::new();
+        for batch in &self.pending_right.sources {
+            counter.count_batch(batch);
+        }
+        if let Some(batch) = &self.right.batch {
+            counter.count_batch(batch);
+        }
+        for array in self
+            .right
+            .key_arrays
+            .iter()
+            .chain(self.right.match_array.as_ref())
+        {
+            counter.count_array(array.as_ref());
+        }
+        for validity in [&self.right.key_validity, &self.right.match_validity]
+            .into_iter()
+            .flatten()
+        {
+            counter.count_array(&BooleanArray::new(validity.inner().clone(), None));
+        }
+        if let Some(candidate) = &self.candidate {
+            counter.count_batch(&candidate.batch);
+            for array in candidate.key_arrays.iter() {
+                counter.count_array(array.as_ref());
+            }
+        }
+        let size = counter.memory_usage();
+        reservation.try_resize(size)?;
+        peak_mem_used.set_max(size);
+        Ok(())
+    }
+
     fn compare_input_groups(&mut self) -> Result<Ordering> {
         if self.group_sort_options.is_empty() {
             return Ok(Ordering::Equal);
         }
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
+        let _timer = self.metrics.elapsed_compute().timer();
         let right_batch_id = self.right.key_batch_id;
         let left_batch_id = self.left.key_batch_id;
         if self
@@ -409,7 +477,7 @@ impl AsOfJoinStream {
         if self.group_sort_options.is_empty() {
             return Ok(false);
         }
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
+        let _timer = self.metrics.elapsed_compute().timer();
         let candidate_batch_id = candidate.key_batch_id;
         let left_batch_id = self.left.key_batch_id;
         if self
@@ -441,7 +509,7 @@ impl AsOfJoinStream {
     /// of scan direction. [`is_eligible`] interprets that order for the four ASOF
     /// operators, keeping direction-specific logic out of the comparator cache.
     fn compare_input_matches(&mut self) -> Result<Ordering> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
+        let _timer = self.metrics.elapsed_compute().timer();
         let right_batch_id = self.right.key_batch_id;
         let left_batch_id = self.left.key_batch_id;
         if self
@@ -507,21 +575,32 @@ impl AsOfJoinStream {
             if self.pending_left.len() >= self.batch_size {
                 return Poll::Ready(Some(self.flush()));
             }
+            // Replacing a candidate can release a right batch. Return its
+            // reservation before the left input needs memory for its next batch.
+            if self.left.batch.is_some() && !self.left.has_row() {
+                self.update_reservation()?;
+            }
             if !ready!(
                 self.left
-                    .poll_ensure_row(cx, self.metrics.baseline.elapsed_compute())
+                    .poll_ensure_row(cx, self.metrics.elapsed_compute())
             )? {
                 if !self.pending_left.is_empty() {
                     return Poll::Ready(Some(self.flush()));
                 }
-                self.metrics.baseline.done();
+                self.candidate = None;
+                self.candidate_group_comparator = None;
+                self.input_group_comparator = None;
+                self.input_match_comparator = None;
+                self.right.clear_batch();
+                self.update_reservation()?;
+                self.metrics.done();
                 return Poll::Ready(None);
             }
 
             if self.left.match_is_null() || self.left.group_has_null() {
                 self.candidate = None;
                 self.candidate_group_comparator = None;
-                self.push_current_left(None)?;
+                self.push_current_left()?;
                 self.left.advance();
                 continue;
             }
@@ -531,11 +610,20 @@ impl AsOfJoinStream {
             }
 
             loop {
-                if !ready!(
-                    self.right
-                        .poll_ensure_row(cx, self.metrics.baseline.elapsed_compute())
-                )? {
-                    break;
+                if !self.right.has_row() {
+                    if self.right.eof {
+                        break;
+                    }
+                    if let Some(batch) = self.release_exhausted_right()? {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    if !ready!(
+                        self.right
+                            .poll_ensure_row(cx, self.metrics.elapsed_compute())
+                    )? {
+                        break;
+                    }
+                    self.update_reservation()?;
                 }
                 if self.right.group_has_null() {
                     self.right.advance();
@@ -557,6 +645,13 @@ impl AsOfJoinStream {
                     break;
                 }
                 let (batch, row) = self.right.batch_row()?;
+                if self
+                    .candidate_group_comparator
+                    .as_ref()
+                    .is_some_and(|(batch_id, _, _)| *batch_id != self.right.key_batch_id)
+                {
+                    self.candidate_group_comparator = None;
+                }
                 // Replacing the candidate selects the nearest eligible row.
                 // Equal match values have no secondary ordering, so which tied
                 // row wins is intentionally nondeterministic.
@@ -569,60 +664,58 @@ impl AsOfJoinStream {
                 self.right.advance();
             }
 
-            self.push_current_left(self.candidate.clone())?;
+            self.push_current_left()?;
             self.left.advance();
         }
     }
 
-    fn push_current_left(&mut self, candidate: Option<Candidate>) -> Result<()> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
+    fn push_current_left(&mut self) -> Result<()> {
+        let _timer = self.metrics.elapsed_compute().timer();
         let (left_batch, left_row) = self.left.batch_row()?;
         self.pending_left.push(left_batch, left_row);
-        match candidate {
-            Some(candidate) => {
-                if self.projects_right {
-                    self.pending_right.push(candidate.batch, candidate.row);
+        if self.projects_right {
+            match &self.candidate {
+                Some(candidate) => {
+                    self.pending_right
+                        .push(Arc::clone(&candidate.batch), candidate.row);
                 }
-            }
-            None => {
-                if self.projects_right {
-                    self.pending_right.push_null();
-                }
+                None => self.pending_right.push_null(),
             }
         }
         Ok(())
     }
 
     /// Materializes pending row references while preserving both cursors and the
-    /// current equality-group candidate for the next output batch.
+    /// current equality-group candidate.
     fn flush(&mut self) -> Result<RecordBatch> {
-        let _timer = self.metrics.baseline.elapsed_compute().timer();
-        let row_count = self.pending_left.len();
-        let mut arrays = Vec::with_capacity(self.schema.fields().len());
-        let mut interleave_indices = Vec::new();
-        for (field, column) in self.schema.fields().iter().zip(&self.column_indices) {
-            let pending = match column.side {
-                JoinSide::Left => &self.pending_left,
-                JoinSide::Right => &self.pending_right,
-                JoinSide::None => {
-                    return internal_err!("ASOF projection cannot contain a mark column");
-                }
-            };
-            arrays.push(pending.materialize_column(
-                column.index,
-                field.data_type(),
-                &mut interleave_indices,
-            )?);
-        }
-        self.pending_left.clear();
-        self.pending_right.clear();
-        let options = RecordBatchOptions::new().with_row_count(Some(row_count));
-        let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&self.schema),
-            arrays,
-            &options,
-        )?;
-        (&batch).record_output(&self.metrics.baseline);
+        let batch = {
+            let _timer = self.metrics.elapsed_compute().timer();
+            let row_count = self.pending_left.len();
+            let mut arrays = Vec::with_capacity(self.schema.fields().len());
+            let mut interleave_indices = Vec::new();
+            for (field, column) in self.schema.fields().iter().zip(&self.column_indices) {
+                let pending = match column.side {
+                    JoinSide::Left => &self.pending_left,
+                    JoinSide::Right => &self.pending_right,
+                    JoinSide::None => {
+                        return internal_err!(
+                            "ASOF projection cannot contain a mark column"
+                        );
+                    }
+                };
+                arrays.push(pending.materialize_column(
+                    column.index,
+                    field.data_type(),
+                    &mut interleave_indices,
+                )?);
+            }
+            self.pending_left.clear();
+            self.pending_right.clear();
+            let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+            RecordBatch::try_new_with_options(Arc::clone(&self.schema), arrays, &options)?
+        };
+        self.update_reservation()?;
+        (&batch).record_output(&self.metrics);
         Ok(batch)
     }
 }

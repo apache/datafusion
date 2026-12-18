@@ -7,28 +7,35 @@
 
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::task::Context;
 
 use arrow::array::{Array, ArrayRef, RecordBatch};
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::stats::Precision;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{ColumnStatistics, Result, Statistics};
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, get_record_batch_memory_size,
+};
+use datafusion_common::{
+    ColumnStatistics, Result, ScalarValue, Statistics, assert_contains, exec_err,
+};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
+use futures::{StreamExt, stream};
 
-use crate::ExecutionPlan;
 use crate::joins::utils::JoinOn;
 use crate::projection::ProjectionExec;
 use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::stream::RecordBatchStreamAdapter;
+use crate::streaming::{PartitionStream, StreamingTableExec};
+use crate::test::TestMemoryExec;
+use crate::test::exec::MockExec;
+use crate::{ExecutionPlan, SendableRecordBatchStream, collect};
 
 use super::{AsOfJoinExec, AsOfMatchExpr};
-use crate::collect;
-use crate::test::TestMemoryExec;
 use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field};
-use datafusion_common::ScalarValue;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -504,7 +511,8 @@ async fn complex_equality_and_match_expressions() -> Result<()> {
 }
 
 // Ensure the build-side memory usage equals the sum of all build-side input
-// batches, verifying that the build-side buffer is shared.
+// batches, verifying that the build-side buffer is shared. Two left
+// partitions force broadcast mode, and the memory limit fits only one copy.
 #[tokio::test]
 async fn shared_right_buffers_are_reserved_once() -> Result<()> {
     let left_schema = Arc::new(Schema::new(vec![
@@ -513,12 +521,20 @@ async fn shared_right_buffers_are_reserved_once() -> Result<()> {
         Field::new("id", DataType::Int32, false),
     ]));
     let left = TestMemoryExec::try_new_exec(
-        &[vec![make_batch(
-            &left_schema,
-            vec![Some("A")],
-            vec![Some(4095)],
-            vec![0],
-        )?]],
+        &[
+            vec![make_batch(
+                &left_schema,
+                vec![Some("A")],
+                vec![Some(4095)],
+                vec![0],
+            )?],
+            vec![make_batch(
+                &left_schema,
+                vec![Some("A")],
+                vec![Some(2047)],
+                vec![1],
+            )?],
+        ],
         Arc::clone(&left_schema),
         None,
     )?;
@@ -563,7 +579,7 @@ async fn shared_right_buffers_are_reserved_once() -> Result<()> {
     let context = Arc::new(TaskContext::default().with_runtime(runtime));
 
     let batches = collect(Arc::clone(&exec) as _, context).await?;
-    let prices = batches
+    let mut prices = batches
         .iter()
         .flat_map(|batch| {
             batch
@@ -574,7 +590,8 @@ async fn shared_right_buffers_are_reserved_once() -> Result<()> {
                 .iter()
         })
         .collect::<Vec<_>>();
-    assert_eq!(prices, vec![Some(4095)]);
+    prices.sort();
+    assert_eq!(prices, vec![Some(2047), Some(4095)]);
 
     let metrics = exec.metrics().expect("ASOF metrics must be present");
     assert_eq!(
@@ -681,5 +698,412 @@ fn statistics_follow_left_preserving_contract() -> Result<()> {
         exec.child_stats_requests(None),
         vec![ChildStats::At(None), ChildStats::Skip]
     );
+    Ok(())
+}
+
+/// 16 left rows and 16 separately allocated right batches of 256 rows each.
+/// Left row `i` matches row `match_row` of right batch `i`.
+fn sparse_inputs(match_row: i64) -> Result<(RecordBatch, Vec<RecordBatch>)> {
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+    ]));
+    let left_batch = make_batch(
+        &left_schema,
+        vec![Some("A"); 16],
+        (0..16).map(|row| Some(row * 256 + match_row)).collect(),
+        (0..16).collect(),
+    )?;
+
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let right_batches = (0..16)
+        .map(|batch| {
+            let rows = batch * 256..(batch + 1) * 256;
+            make_batch(
+                &right_schema,
+                vec![Some("A"); 256],
+                rows.clone().map(|row| Some(row as i64)).collect(),
+                rows.collect(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((left_batch, right_batches))
+}
+
+/// Joins the inputs from [`sparse_inputs`] and outputs the left `id` and
+/// the matched right `value`.
+fn sparse_join(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<AsOfJoinExec>> {
+    AsOfJoinExec::try_new(
+        left,
+        right,
+        vec![(
+            Arc::new(PhysicalColumn::new("key", 0)),
+            Arc::new(PhysicalColumn::new("key", 0)),
+        )],
+        AsOfMatchExpr::new(
+            Arc::new(PhysicalColumn::new("ts", 1)),
+            Operator::GtEq,
+            Arc::new(PhysicalColumn::new("ts", 1)),
+        ),
+        Some(vec![2, 5]),
+    )
+    .map(Arc::new)
+}
+
+/// The join from [`sparse_join`] over in-memory inputs, with the left rows
+/// in `left_partitions` partitions.
+fn streaming_memory_exec(
+    left_partitions: usize,
+) -> Result<(Arc<AsOfJoinExec>, Vec<RecordBatch>)> {
+    let (left_batch, right_batches) = sparse_inputs(100)?;
+    let left_schema = left_batch.schema();
+    let mut left_batches = vec![vec![]; left_partitions];
+    left_batches[0].push(left_batch);
+    let left = TestMemoryExec::try_new_exec(&left_batches, left_schema, None)?;
+    let right = TestMemoryExec::try_new_exec(
+        std::slice::from_ref(&right_batches),
+        right_batches[0].schema(),
+        None,
+    )?;
+    Ok((sparse_join(left, right)?, right_batches))
+}
+
+/// An input partition that returns `Pending` once before each batch.
+#[derive(Debug)]
+struct PendingPartition(Vec<RecordBatch>);
+
+impl PartitionStream for PendingPartition {
+    fn schema(&self) -> &SchemaRef {
+        self.0[0].schema_ref()
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let batches = stream::iter(self.0.clone()).then(|batch| async move {
+            tokio::task::yield_now().await;
+            Ok(batch)
+        });
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(self.schema()),
+            batches,
+        ))
+    }
+}
+
+fn pending_exec(batches: Vec<RecordBatch>) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = batches[0].schema();
+    let partition: Arc<dyn PartitionStream> = Arc::new(PendingPartition(batches));
+    Ok(Arc::new(StreamingTableExec::try_new(
+        schema,
+        vec![partition],
+        None,
+        vec![],
+        false,
+        None,
+    )?))
+}
+
+// With one left partition the right input is streamed, so the join fits
+// under a limit that broadcasting exceeds. Each left row matches in a
+// different right batch, so without flushing pending rows the join would
+// hold all 16 right batches. Flushing before loading the next right batch
+// bounds it to at most two: the cursor's batch and the candidate's batch.
+#[tokio::test]
+async fn streaming_reserves_only_retained_batches() -> Result<()> {
+    let (exec, right_batches) = streaming_memory_exec(1)?;
+    let right_batch_size = get_record_batch_memory_size(&right_batches[0]);
+    let limit = right_batch_size * right_batches.len() / 2;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(limit, 1.0)
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(256))
+            .with_runtime(Arc::clone(&runtime)),
+    );
+
+    let batches = collect(Arc::clone(&exec) as _, Arc::clone(&context)).await?;
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        (0..16).map(|row| row * 256 + 100).collect::<Vec<_>>()
+    );
+
+    let metrics = exec.metrics().expect("ASOF metrics must be present");
+    let peak = metrics
+        .sum_by_name("peak_mem_used")
+        .expect("streaming reports its peak")
+        .as_usize();
+    assert_eq!(peak, 2 * right_batch_size);
+    assert_eq!(metrics.sum_by_name("build_mem_used"), None);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
+
+    let (broadcast, _) = streaming_memory_exec(2)?;
+    let err = collect(broadcast as _, context).await.unwrap_err();
+    assert_contains!(err.to_string(), "AsOfJoinInput");
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_fails_when_retained_batches_exceed_limit() -> Result<()> {
+    let (exec, right_batches) = streaming_memory_exec(1)?;
+    let limit = get_record_batch_memory_size(&right_batches[0]) / 2;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(limit, 1.0)
+        .build_arc()?;
+    let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+    let err = collect(exec as _, context).await.unwrap_err();
+    assert_contains!(err.to_string(), "AsOfJoinStream[0]");
+    Ok(())
+}
+
+// Both inputs return `Pending` before every batch. Each left row matches
+// the last row of a right batch, so the join only knows it has its match
+// after loading the next right batch, which first returns `Pending`. Early
+// flushes at those loads also return partial batches from inside the join
+// loop.
+#[tokio::test]
+async fn streaming_resumes_after_pending_inputs() -> Result<()> {
+    let (left_batch, right_batches) = sparse_inputs(255)?;
+    let exec = sparse_join(
+        pending_exec(vec![left_batch])?,
+        pending_exec(right_batches)?,
+    )?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_batch_size(5)),
+    );
+
+    let batches = collect(exec as _, context).await?;
+    assert!(batches.len() > 1);
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            let values = batch.column(1).as_any().downcast_ref::<Int32Array>();
+            values.unwrap().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        (0..16).map(|row| row * 256 + 255).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_returns_right_input_error() -> Result<()> {
+    let (left_batch, right_batches) = sparse_inputs(100)?;
+    let left = TestMemoryExec::try_new_exec(
+        &[vec![left_batch.clone()]],
+        left_batch.schema(),
+        None,
+    )?;
+    let right = MockExec::new(
+        vec![
+            Ok(right_batches[0].clone()),
+            exec_err!("right input failed"),
+        ],
+        right_batches[0].schema(),
+    )
+    .with_use_task(false);
+
+    let exec = sparse_join(left, Arc::new(right))?;
+    let err = collect(exec as _, Arc::new(TaskContext::default()))
+        .await
+        .unwrap_err();
+    assert_contains!(err.to_string(), "right input failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_releases_right_batch_before_polling_next() -> Result<()> {
+    #[derive(Debug)]
+    struct ObservingPartition {
+        batches: Vec<RecordBatch>,
+        reserved_on_poll: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl PartitionStream for ObservingPartition {
+        fn schema(&self) -> &SchemaRef {
+            self.batches[0].schema_ref()
+        }
+
+        fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let pool = Arc::clone(ctx.memory_pool());
+            let observed = Arc::clone(&self.reserved_on_poll);
+            let batches = self.batches.clone();
+            let stream = stream::iter(batches).map(move |batch| {
+                observed.lock().unwrap().push(pool.reserved());
+                Ok(batch)
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(self.schema()),
+                stream,
+            ))
+        }
+    }
+
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+    ]));
+    let left_batch = make_batch(
+        &left_schema,
+        vec![Some("A"), Some("B")],
+        vec![Some(100), Some(300)],
+        vec![0, 1],
+    )?;
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let right_batch_0 = make_batch(
+        &right_schema,
+        vec![Some("A"); 256],
+        (0..256).map(|row| Some(row as i64)).collect(),
+        (0..256).collect(),
+    )?;
+    let right_batch_1 = make_batch(
+        &right_schema,
+        vec![Some("B"); 256],
+        (256..512).map(|row| Some(row as i64)).collect(),
+        (256..512).collect(),
+    )?;
+
+    let reserved_on_poll = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let right_partition: Arc<dyn PartitionStream> = Arc::new(ObservingPartition {
+        batches: vec![right_batch_0, right_batch_1],
+        reserved_on_poll: Arc::clone(&reserved_on_poll),
+    });
+    let left = TestMemoryExec::try_new_exec(&[vec![left_batch]], left_schema, None)?;
+    let right = Arc::new(StreamingTableExec::try_new(
+        right_schema,
+        vec![right_partition],
+        None,
+        vec![],
+        false,
+        None,
+    )?);
+    let exec = sparse_join(left, right)?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(1024 * 1024, 1.0)
+        .build_arc()?;
+    let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+    let _ = collect(exec as _, context).await?;
+    // When group "B" clears the "A" candidate and polls for batch 1, batch 0
+    // and its pending row must already be released from the reservation.
+    assert_eq!(*reserved_on_poll.lock().unwrap(), vec![0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_counts_combined_key_validity_bitmap() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int32, true),
+        Field::new("k2", DataType::Int32, true),
+        Field::new("ts", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..256).map(|i| (i != 0).then_some(1)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                (0..256).map(|i| (i != 1).then_some(1)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from_iter_values(0..256)),
+        ],
+    )?;
+    let batch_size = get_record_batch_memory_size(&batch);
+
+    let run_peak = |keys: Vec<(PhysicalExprRef, PhysicalExprRef)>| {
+        let batch = batch.clone();
+        let schema = Arc::clone(&schema);
+        async move {
+            let left = TestMemoryExec::try_new_exec(
+                &[vec![batch.slice(2, 1)]],
+                Arc::clone(&schema),
+                None,
+            )?;
+            let right = TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)?;
+            let exec = Arc::new(AsOfJoinExec::try_new(
+                left,
+                right,
+                keys,
+                AsOfMatchExpr::new(
+                    Arc::new(PhysicalColumn::new("ts", 2)),
+                    Operator::GtEq,
+                    Arc::new(PhysicalColumn::new("ts", 2)),
+                ),
+                Some(vec![2, 5]),
+            )?);
+            let _ =
+                collect(Arc::clone(&exec) as _, Arc::new(TaskContext::default())).await?;
+            Ok::<usize, datafusion_common::DataFusionError>(
+                exec.metrics()
+                    .unwrap()
+                    .sum_by_name("peak_mem_used")
+                    .unwrap()
+                    .as_usize(),
+            )
+        }
+    };
+
+    let k1 = || Arc::new(PhysicalColumn::new("k1", 0)) as PhysicalExprRef;
+    let k2 = || Arc::new(PhysicalColumn::new("k2", 1)) as PhysicalExprRef;
+
+    // One nullable key shares the column's existing null buffer.
+    assert_eq!(run_peak(vec![(k1(), k1())]).await?, batch_size);
+    // Two nullable keys allocate a combined validity bitmap in matchable_join_keys.
+    let combined_peak = run_peak(vec![(k1(), k1()), (k2(), k2())]).await?;
+    assert!(
+        combined_peak > batch_size,
+        "expected combined key validity bitmap to be counted: {combined_peak} <= {batch_size}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_releases_replaced_candidate_before_polling_left() -> Result<()> {
+    let (left, right) = sparse_inputs(100)?;
+    // The first left row skips past batch 0 and replaces its candidate in batch 1.
+    let expected = get_record_batch_memory_size(&right[1]);
+    let left = pending_exec(vec![left.slice(1, 1), left.slice(2, 1)])?;
+    let right = TestMemoryExec::try_new_exec(
+        std::slice::from_ref(&right),
+        right[0].schema(),
+        None,
+    )?;
+    let exec = sparse_join(left, right)?;
+    let ctx = Arc::new(TaskContext::default());
+    let mut output = exec.execute(0, Arc::clone(&ctx))?;
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(output.poll_next_unpin(&mut cx).is_pending());
+    assert!(output.poll_next_unpin(&mut cx).is_pending());
+    assert_eq!(ctx.memory_pool().reserved(), expected);
     Ok(())
 }

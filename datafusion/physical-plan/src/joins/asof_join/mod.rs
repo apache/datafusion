@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Broadcast, left-preserving ASOF join execution.
+//! Left-preserving ASOF join execution.
 //!
 //! An ASOF join emits exactly one output row for every left row. Within an
 //! optional equality-key group, it selects the closest right row that satisfies
@@ -13,9 +13,8 @@
 //! left.ts <= right.ts  => smallest eligible right.ts
 //! ```
 //!
-//! The right input is collected and shared by all output partitions. The left
-//! input remains partitioned, and each partition performs an independent
-//! monotonic scan over the ordered right input.
+//! The left input remains partitioned, and each partition performs an
+//! independent monotonic scan over the ordered right input.
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`] requires a single right
 //! partition but leaves the left distribution unrestricted.
@@ -40,10 +39,13 @@
 //! ```
 //!
 //! Each left partition owns its cursors, equality-group state, and current
-//! candidate, while the collected right batches are immutable and shared.
-//! The key state-machine entry point is [`stream::AsOfJoinStream::poll_next_impl`].
+//! candidate. With several left partitions, the right input is collected once
+//! and every partition reads the same batches. With a single left partition,
+//! the right input is streamed instead, and the stream reserves only the few
+//! batches it is holding. The key state-machine entry point is
+//! [`stream::AsOfJoinStream::poll_next_impl`].
 //!
-//! This mode preserves probe-side parallelism when there are no equality keys
+//! Broadcasting preserves probe-side parallelism when there are no equality keys
 //! or when equality keys have low cardinality or skew. It retains the complete
 //! right input in the memory pool and may scan it once per left partition.
 //! Alternative strategies, including broadcasting the other side or
