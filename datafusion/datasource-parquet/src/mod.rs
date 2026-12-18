@@ -31,6 +31,7 @@ mod schema_coercion;
 mod sink;
 mod sort;
 pub mod source;
+mod statistics_expr;
 #[cfg(test)]
 mod statistics_order_tests;
 mod supported_predicates;
@@ -43,7 +44,8 @@ pub use access_plan::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
 pub use bloom_filter::BloomFilterStatistics;
 pub use file_format::*;
 pub use metrics::ParquetFileMetrics;
-pub use page_filter::PagePruningAccessPlanFilter;
+pub use page_filter::{PagePruningAccessPlanFilter, PagePruningAccessPlanFilterBuilder};
+pub use pruning::ParquetPruningPredicate;
 pub use reader::*; // Expose so downstream crates can use it
 pub use row_filter::build_row_filter;
 pub use row_filter::can_expr_be_pushed_down_with_schemas;

@@ -31,16 +31,18 @@
 //! the statistics of the body. The planner copies them to the scan with
 //! [`MaterializedCteScanExec::with_body_statistics`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::task::{Context, Poll};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, Statistics, internal_err};
+use datafusion_common::{Result, Statistics, exec_err, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
@@ -291,8 +293,17 @@ impl MaterializedCteBuffer {
         self.id
     }
 
+    /// The name of the CTE.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn set_body(&self, body: Arc<dyn ExecutionPlan>) {
         *self.body.lock() = Some(body);
+    }
+
+    fn body_schema(&self) -> Option<SchemaRef> {
+        self.body.lock().as_ref().map(|body| body.schema())
     }
 
     fn reset(&self) {
@@ -305,8 +316,13 @@ impl MaterializedCteBuffer {
         self: &Arc<Self>,
         context: Arc<TaskContext>,
     ) -> Result<OnceFut<MaterializedOutput>> {
+        // A plan from the planner always has the body. A decoded plan does
+        // not have it when the plan was split between the body and a scan.
         let Some(body) = self.body.lock().clone() else {
-            return internal_err!("MaterializedCte {} has no body", self.name);
+            return exec_err!(
+                "The materialized CTE {} has a MaterializedCteScanExec but no MaterializedCteExec in this plan. The body and the scans of a materialized CTE must be in one plan and run in one process",
+                self.name
+            );
         };
         let once = Arc::clone(&self.output.lock());
         let name = self.name.clone();
@@ -315,6 +331,39 @@ impl MaterializedCteBuffer {
         once.try_once(move || {
             Ok(buffer_body(name, body, scan_partitions, context, metrics))
         })
+    }
+}
+
+/// The buffers of the materialized CTEs in one decoded plan.
+///
+/// A [`MaterializedCteExec`] and its [`MaterializedCteScanExec`]s are encoded
+/// as separate nodes that have the same id. The decoder of each node asks for
+/// the buffer of that id, so all of them share one buffer, in any decode
+/// order. A scan in a scalar subquery is not below its `MaterializedCteExec`,
+/// so one registry must be used for the whole plan.
+///
+/// The ids in an encoded plan come from another process and can be equal to
+/// the ids of plans made in this process. Each buffer therefore gets a new id
+/// from a counter that starts at 2^63. The planner takes its ids from
+/// `datafusion_expr::MaterializedCteId`, which counts up from 0, so the two
+/// ranges do not overlap.
+#[derive(Debug, Default)]
+pub struct DecodedMaterializedCteBuffers {
+    /// The buffers, by the id in the encoded plan.
+    buffers: Mutex<HashMap<u64, Arc<MaterializedCteBuffer>>>,
+}
+
+impl DecodedMaterializedCteBuffers {
+    /// Return the buffer of the CTE that has the id `encoded_id` in the
+    /// encoded plan. The first call for an id creates the buffer.
+    pub fn buffer(&self, encoded_id: u64, name: &str) -> Arc<MaterializedCteBuffer> {
+        let mut buffers = self.buffers.lock();
+        let buffer = buffers.entry(encoded_id).or_insert_with(|| {
+            static NEXT_DECODED_ID: AtomicU64 = AtomicU64::new(1 << 63);
+            let id = NEXT_DECODED_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            Arc::new(MaterializedCteBuffer::new(id, name))
+        });
+        Arc::clone(buffer)
     }
 }
 
@@ -651,6 +700,85 @@ impl ExecutionPlan for MaterializedCteExec {
         // continuation handles it.
         Ok(FilterPushdownPropagation::if_any(child_pushdown_result))
     }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_proto_models::protobuf;
+
+        // Destructure exhaustively (no `..`) so that adding a field to
+        // `MaterializedCteExec` is a compile error here until it is either
+        // serialized or explicitly documented as not needing to be.
+        let Self {
+            body,
+            continuation,
+            // Only the id and the name are encoded. The decoder makes a new
+            // buffer and shares it with the scans that have the same id.
+            buffer,
+            // Copied from the continuation's properties, recomputed on decode.
+            cache: _,
+        } = self;
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::MaterializedCte(
+                    Box::new(protobuf::MaterializedCteExecNode {
+                        id: buffer.id(),
+                        name: buffer.name().to_string(),
+                        body: Some(Box::new(ctx.encode_child(body)?)),
+                        continuation: Some(Box::new(ctx.encode_child(continuation)?)),
+                    }),
+                ),
+            ),
+        }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl MaterializedCteExec {
+    /// Reconstruct a [`MaterializedCteExec`] from its protobuf representation.
+    ///
+    /// The node shares the buffer that the decode context holds for its id
+    /// with the decoded [`MaterializedCteScanExec`]s of the same id.
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+        ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion_proto_models::protobuf;
+
+        let cte = crate::expect_plan_variant!(
+            node,
+            protobuf::physical_plan_node::PhysicalPlanType::MaterializedCte,
+            "MaterializedCteExec",
+        );
+        // Destructure exhaustively so that a new field on
+        // `MaterializedCteExecNode` is a compile error here rather than a
+        // silently dropped field.
+        let protobuf::MaterializedCteExecNode {
+            id,
+            name,
+            body,
+            continuation,
+        } = &**cte;
+        let body =
+            ctx.decode_required_child(body.as_deref(), "MaterializedCteExec", "body")?;
+        let continuation = ctx.decode_required_child(
+            continuation.as_deref(),
+            "MaterializedCteExec",
+            "continuation",
+        )?;
+        let buffer = ctx.materialized_cte_buffer(*id, name)?;
+        // A second node would replace the body that the scans read. Encoded
+        // bytes can cause this, and so can a decode context that is used for
+        // two plans, so it is not an internal error.
+        if buffer.body.lock().is_some() {
+            return datafusion_common::plan_err!(
+                "Two MaterializedCteExec nodes have the id {id} in one decode context. An encoded plan must have one MaterializedCteExec for each id, and each plan must be decoded with a new decode context"
+            );
+        }
+        Ok(Arc::new(Self::new(body, continuation, buffer)))
+    }
 }
 
 /// Reads the buffered output of a [`MaterializedCteExec`] body.
@@ -666,6 +794,9 @@ pub struct MaterializedCteScanExec {
     /// or a filter) is ever pushed down into this scan, these statistics
     /// must be updated to match.
     statistics: Option<Arc<Statistics>>,
+    /// The indexes of the columns of the body that this scan outputs. `None`
+    /// means all the columns.
+    projection: Option<Vec<usize>>,
     buffer: Option<Arc<MaterializedCteBuffer>>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
@@ -673,6 +804,9 @@ pub struct MaterializedCteScanExec {
 
 impl MaterializedCteScanExec {
     /// Create a scan that is not yet bound to a buffer. See [`Self::bind`].
+    ///
+    /// The scan outputs all the columns of the body, which must have the
+    /// schema `schema`. See [`Self::with_body_projection`].
     pub fn new(
         id: u64,
         name: impl Into<String>,
@@ -691,10 +825,63 @@ impl MaterializedCteScanExec {
             name: name.into(),
             schema,
             statistics: None,
+            projection: None,
             buffer: None,
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         }
+    }
+
+    /// Make this scan output only the columns `projection` of the body, in
+    /// this order.
+    ///
+    /// The schema given to [`Self::new`] must then be the schema of these
+    /// columns, not the schema of the body. Returns an error if `projection`
+    /// does not have one index for each column of that schema.
+    pub fn with_body_projection(mut self, projection: Vec<usize>) -> Result<Self> {
+        let len = self.schema.fields().len();
+        if projection.len() != len {
+            return internal_err!(
+                "The scan of the materialized CTE {} has {len} columns, but its projection has {} indexes",
+                self.name,
+                projection.len()
+            );
+        }
+        self.projection = Some(projection);
+        Ok(self)
+    }
+
+    /// The indexes of the columns of the body that this scan outputs. `None`
+    /// means all the columns.
+    pub fn projection(&self) -> Option<&[usize]> {
+        self.projection.as_deref()
+    }
+
+    /// Check that this scan can read a body with the schema `body`: the
+    /// columns that it reads must exist and have the names and types of its
+    /// schema.
+    pub fn check_body_schema(&self, body: &Schema) -> Result<()> {
+        let indices: Vec<usize> = match &self.projection {
+            Some(projection) => projection.clone(),
+            None => (0..body.fields().len()).collect(),
+        };
+        let matches = indices.len() == self.schema.fields().len()
+            && indices
+                .iter()
+                .zip(self.schema.fields())
+                .all(|(index, field)| {
+                    body.fields().get(*index).is_some_and(|b| {
+                        b.name() == field.name() && b.data_type() == field.data_type()
+                    })
+                });
+        if !matches {
+            return internal_err!(
+                "MaterializedCteScanExec {} reads the columns {indices:?} as {}, but the CTE has the schema {body}",
+                self.name,
+                self.schema
+            );
+        }
+        Ok(())
     }
 
     /// Bind this scan to the buffer of its [`MaterializedCteExec`].
@@ -708,6 +895,7 @@ impl MaterializedCteScanExec {
             name: self.name.clone(),
             schema: Arc::clone(&self.schema),
             statistics: self.statistics.clone(),
+            projection: self.projection.clone(),
             buffer: Some(buffer),
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::clone(&self.cache),
@@ -724,11 +912,38 @@ impl MaterializedCteScanExec {
             id: self.id,
             name: self.name.clone(),
             schema: Arc::clone(&self.schema),
-            statistics: Some(statistics),
+            statistics: Some(Arc::new(self.project_statistics(statistics))),
+            projection: self.projection.clone(),
             buffer: self.buffer.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::clone(&self.cache),
         }
+    }
+
+    /// The statistics of the columns that this scan reads, from the
+    /// statistics of the body. `Statistics::project` keeps the byte size of
+    /// the body, so the byte size is computed again for the projected columns.
+    fn project_statistics(&self, statistics: Arc<Statistics>) -> Statistics {
+        let statistics = Arc::unwrap_or_clone(statistics);
+        if self.projection.is_none() {
+            return statistics;
+        }
+        let mut statistics = statistics.project(self.projection.as_ref());
+        statistics.calculate_total_byte_size(&self.schema);
+        statistics
+    }
+
+    /// The names of the columns that this scan outputs, if it has a
+    /// projection.
+    fn projected_names(&self) -> Option<String> {
+        self.projection.as_ref()?;
+        let names: Vec<&str> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        Some(names.join(", "))
     }
 
     /// The id of the [`MaterializedCteBuffer`] this scan reads.
@@ -746,10 +961,19 @@ impl DisplayAs for MaterializedCteScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "MaterializedCteScanExec: name={}", self.name)
+                write!(f, "MaterializedCteScanExec: name={}", self.name)?;
+                if let Some(names) = self.projected_names() {
+                    write!(f, ", projection=[{names}]")?;
+                }
             }
-            DisplayFormatType::TreeRender => write!(f, "name={}", self.name),
+            DisplayFormatType::TreeRender => {
+                writeln!(f, "name={}", self.name)?;
+                if let Some(names) = self.projected_names() {
+                    writeln!(f, "projection=[{names}]")?;
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -802,14 +1026,27 @@ impl ExecutionPlan for MaterializedCteScanExec {
                 self.name
             );
         };
+        // A decoded scan can be bound before its body is decoded, so the
+        // decoder cannot check the schema. The planner checks it when it binds.
+        if let Some(body) = buffer.body_schema() {
+            self.check_body_schema(&body)?;
+        }
         let mut output = buffer.materialize(context)?;
         let output_partitions = self.cache.partitioning.partition_count();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let projection = self.projection.clone();
         let stream = futures::stream::once(async move {
             let output = std::future::poll_fn(|cx| output.get_shared(cx)).await?;
             replay(output, partition, output_partitions)
         })
         .try_flatten()
+        .map(move |batch| match (batch, &projection) {
+            // The buffered batches are shared, so only the scan drops the
+            // columns that it does not output. The row count is kept when
+            // no column is left.
+            (Ok(batch), Some(projection)) => Ok(batch.project(projection)?),
+            (batch, _) => batch,
+        })
         .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
         // The replay of in-memory batches never returns `Pending`, so it must
         // consume the Tokio budget explicitly.
@@ -845,6 +1082,108 @@ impl ExecutionPlan for MaterializedCteScanExec {
             }
             _ => Ok(Arc::new(Statistics::new_unknown(&self.schema))),
         }
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_common::utils::usize_to_wire;
+        use datafusion_proto_models::protobuf;
+
+        // Destructure exhaustively (no `..`) so that adding a field to
+        // `MaterializedCteScanExec` is a compile error here until it is
+        // either serialized or explicitly documented as not needing to be.
+        let Self {
+            id,
+            name,
+            schema,
+            // The decoder binds the scan to the buffer of `id` again.
+            buffer: _,
+            // Runtime metrics, created empty on decode.
+            metrics: _,
+            // The body statistics are not serialized: a decoded scan reports
+            // unknown statistics until the planner sets them again.
+            statistics: _,
+            projection,
+            cache,
+        } = self;
+        let partitions = usize_to_wire(
+            cache.partitioning.partition_count(),
+            "MaterializedCteScanExec",
+            "partitions",
+        )?;
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::MaterializedCteScan(
+                    protobuf::MaterializedCteScanExecNode {
+                        id: *id,
+                        name: name.clone(),
+                        schema: Some(schema.as_ref().try_into()?),
+                        partitions,
+                        projection: projection.as_ref().map(|indices| {
+                            protobuf::MaterializedCteScanProjection {
+                                indices: indices.iter().map(|i| *i as u64).collect(),
+                            }
+                        }),
+                    },
+                ),
+            ),
+        }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl MaterializedCteScanExec {
+    /// Reconstruct a [`MaterializedCteScanExec`] from its protobuf
+    /// representation.
+    ///
+    /// The scan is bound to the buffer that the decode context holds for its
+    /// id. The decoded [`MaterializedCteExec`] of the same id gives that
+    /// buffer its body. If the decoded plan has no such node, the scan fails
+    /// when it is executed.
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::PhysicalPlanNode,
+        ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion_common::utils::usize_from_wire;
+        use datafusion_proto_models::protobuf;
+
+        let scan = crate::expect_plan_variant!(
+            node,
+            protobuf::physical_plan_node::PhysicalPlanType::MaterializedCteScan,
+            "MaterializedCteScanExec",
+        );
+        // Destructure exhaustively so that a new field on
+        // `MaterializedCteScanExecNode` is a compile error here rather than a
+        // silently dropped field.
+        let protobuf::MaterializedCteScanExecNode {
+            id,
+            name,
+            schema,
+            partitions,
+            projection,
+        } = scan;
+        let schema = schema.as_ref().ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!(
+                "MaterializedCteScanExec is missing required field 'schema'"
+            )
+        })?;
+        let schema = Arc::new(Schema::try_from(schema)?);
+        let partitions =
+            usize_from_wire(*partitions, "MaterializedCteScanExec", "partitions")?;
+        let buffer = ctx.materialized_cte_buffer(*id, name)?;
+        let mut scan = Self::new(buffer.id(), name, schema, partitions);
+        if let Some(projection) = projection {
+            let indices = projection
+                .indices
+                .iter()
+                .map(|i| usize_from_wire(*i, "MaterializedCteScanExec", "projection"))
+                .collect::<Result<Vec<_>>>()?;
+            scan = scan.with_body_projection(indices)?;
+        }
+        Ok(Arc::new(scan.bind(buffer)))
     }
 }
 
@@ -934,6 +1273,22 @@ mod tests {
         let args = StatisticsArgs::new().with_partition(Some(0));
         let statistics = context.compute(&scan, &args)?;
         assert_eq!(*statistics, body_statistics);
+
+        // A scan with a projection reports the statistics of its columns.
+        let projected_schema = Arc::new(schema.project(&[1])?);
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let scan = MaterializedCteScanExec::new(0, "c", projected_schema, 1)
+            .with_body_projection(vec![1])?
+            .bind(buffer)
+            .with_body_statistics(Arc::new(body_statistics.clone()));
+        let statistics = context.compute(&scan, &StatisticsArgs::new())?;
+        // The scan reads 1 of the 2 Int32 columns of the 100 rows.
+        assert_eq!(statistics.total_byte_size, Precision::Exact(400));
+        assert_eq!(statistics.num_rows, Precision::Exact(100));
+        assert_eq!(
+            statistics.column_statistics,
+            vec![body_statistics.column_statistics[1].clone()]
+        );
         Ok(())
     }
 
@@ -962,6 +1317,97 @@ mod tests {
         assert_eq!(parent_filters.len(), 2);
         assert!(matches!(parent_filters[0][0].discriminant, PushedDown::No));
         assert!(matches!(parent_filters[1][0].discriminant, PushedDown::Yes));
+        Ok(())
+    }
+
+    /// A scan with a projection outputs the selected columns of the buffered
+    /// batches. A scan that selects no column keeps the row count.
+    #[tokio::test]
+    async fn scan_projection() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![100, 200, 300])),
+            ],
+        )?;
+        let body =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let _exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let context = Arc::new(TaskContext::default());
+
+        let all = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+        all.check_body_schema(&schema)?;
+        assert_eq!(all.projection(), None);
+
+        let ca_schema = Arc::new(schema.project(&[2, 0])?);
+        let ca = MaterializedCteScanExec::new(0, "c", Arc::clone(&ca_schema), 1)
+            .with_body_projection(vec![2, 0])?;
+        ca.check_body_schema(&schema)?;
+        assert_eq!(ca.projection(), Some([2, 0].as_slice()));
+        // The projection selects other types or columns than the scan schema.
+        assert!(all.check_body_schema(&ca_schema).is_err());
+        let wrong = MaterializedCteScanExec::new(0, "c", Arc::clone(&ca_schema), 1)
+            .with_body_projection(vec![2, 5])?;
+        assert!(wrong.check_body_schema(&schema).is_err());
+        // The projection must have one index for each column of the schema.
+        let short = MaterializedCteScanExec::new(0, "c", Arc::clone(&ca_schema), 1)
+            .with_body_projection(vec![2]);
+        assert!(short.is_err());
+        // The columns must also have the names of the scan schema.
+        let renamed = Arc::new(Schema::new(vec![
+            Field::new("x", ca_schema.field(0).data_type().clone(), true),
+            ca_schema.field(1).as_ref().clone(),
+        ]));
+        let renamed = MaterializedCteScanExec::new(0, "c", renamed, 1)
+            .with_body_projection(vec![2, 0])?;
+        assert!(renamed.check_body_schema(&schema).is_err());
+        assert_eq!(
+            crate::displayable(&ca).one_line().to_string().trim(),
+            "MaterializedCteScanExec: name=c, projection=[c, a]"
+        );
+        assert_eq!(
+            crate::displayable(&ca).tree_render().to_string(),
+            "┌───────────────────────────┐\n\
+             │  MaterializedCteScanExec  │\n\
+             │    --------------------   │\n\
+             │          name: c          │\n\
+             │     projection: [c, a]    │\n\
+             └───────────────────────────┘\n"
+        );
+
+        let ca = ca.bind(Arc::clone(&buffer));
+        let batches = collect(ca.execute(0, Arc::clone(&context))?).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), ca_schema);
+        let column = |i: usize| {
+            let array = batches[0].column(i).as_any().downcast_ref::<Int32Array>();
+            array.unwrap().values().to_vec()
+        };
+        assert_eq!(column(0), [100, 200, 300]);
+        assert_eq!(column(1), [1, 2, 3]);
+
+        let empty_schema = Arc::new(Schema::empty());
+        let none = MaterializedCteScanExec::new(0, "c", empty_schema, 1)
+            .with_body_projection(vec![])?;
+        none.check_body_schema(&schema)?;
+        assert_eq!(none.projection(), Some([].as_slice()));
+        let none = none.bind(Arc::clone(&buffer));
+        let batches = collect(none.execute(0, context)?).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_columns(), 0);
+        assert_eq!(batches[0].num_rows(), 3);
         Ok(())
     }
 
@@ -1037,6 +1483,87 @@ mod tests {
             assert_eq!(values, (0..10_000).collect::<Vec<_>>());
         }
         assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    /// Scans with different projections, one of them reordered, read a
+    /// multi-column body whose prefix is spilled. Each scan returns its
+    /// columns, with its own schema, for every row in order.
+    #[tokio::test]
+    async fn spill_replay_with_scan_projections() -> Result<()> {
+        let memory_limit = 60_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let rows = 10_000;
+        let batches = (0..10)
+            .map(|i| {
+                let range = || i * 1000..(i + 1) * 1000;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(range())),
+                        Arc::new(Int32Array::from_iter_values(range().map(|v| -v))),
+                        Arc::new(Int32Array::from_iter_values(range().map(|v| 2 * v))),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let body = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let _exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let scan = |projection: Vec<usize>| {
+            let projected = Arc::new(schema.project(&projection).unwrap());
+            let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&projected), 1)
+                .with_body_projection(projection)
+                .unwrap();
+            scan.check_body_schema(&schema).unwrap();
+            (projected, scan.bind(Arc::clone(&buffer)))
+        };
+        let scans = [scan(vec![2, 0]), scan(vec![1]), scan(vec![0, 1, 2])];
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(memory_limit, 1.0)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let mut once = buffer.materialize(Arc::clone(&context))?;
+        let output = std::future::poll_fn(|cx| once.get_shared(cx)).await?;
+        assert!(
+            !output.partitions[0].spill_files.is_empty(),
+            "the prefix was not spilled"
+        );
+        drop((once, output));
+
+        let expected = |column: &str| -> Vec<i32> {
+            match column {
+                "a" => (0..rows).collect(),
+                "b" => (0..rows).map(|v| -v).collect(),
+                "c" => (0..rows).map(|v| 2 * v).collect(),
+                _ => unreachable!(),
+            }
+        };
+        for (projected, scan) in scans {
+            let batches = collect(scan.execute(0, Arc::clone(&context))?).await?;
+            assert!(batches.iter().all(|b| b.schema() == projected));
+            let num_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(num_rows, rows as usize);
+            for (i, field) in projected.fields().iter().enumerate() {
+                let values: Vec<i32> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let array = b.column(i).as_any().downcast_ref::<Int32Array>();
+                        array.unwrap().values().to_vec()
+                    })
+                    .collect();
+                assert_eq!(values, expected(field.name()), "column {}", field.name());
+            }
+        }
         Ok(())
     }
 

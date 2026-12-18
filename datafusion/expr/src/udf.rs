@@ -375,6 +375,21 @@ impl ScalarUDF {
         self.inner.coerce_types(arg_types)
     }
 
+    /// Coerce user-defined arguments using the session's numeric policy.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        policy: crate::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        self.inner
+            .coerce_types_with_numeric_policy(arg_types, policy)
+    }
+
     /// Returns the documentation for this Scalar UDF.
     ///
     /// Documentation can be accessed programmatically as well as
@@ -1057,6 +1072,25 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         inner(self.name())
     }
 
+    /// Session-aware common-type coercion. Existing UDFs retain their declared
+    /// coercion contract unless they explicitly opt into the numeric policy.
+    /// The default delegates to [`Self::coerce_types`], so downstream UDFs keep
+    /// their current behavior without implementing this hook. Union-like builtins
+    /// may opt in, but their return-type inference must accept the resulting
+    /// argument types. This does not rewrite fixed signatures.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        _policy: crate::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        self.coerce_types(arg_types)
+    }
+
     /// For struct-producing functions, return how output fields map to input
     /// arguments. This enables the optimizer to propagate orderings through
     /// struct projections.
@@ -1084,18 +1118,28 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
-    /// Returns placement information for this function.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`]. `args` holds the placement of each argument.
     ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
-    ///
-    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`],
-    /// meaning the expression should be kept where it is in the plan.
-    ///
-    /// Override this method to indicate that the function can be pushed down
-    /// closer to the data source.
+    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
         ExpressionPlacement::KeepInPlace
+    }
+
+    /// Mask of argument positions whose element metadata contributes to the
+    /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
+    /// function, or `None` to use the default `ArraySignature` element type
+    /// resolution without metadata reconciliation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        None
     }
 }
 
@@ -1254,12 +1298,25 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         self.inner.coerce_types(arg_types)
     }
 
+    fn coerce_types_with_numeric_policy(
+        &self,
+        arg_types: &[DataType],
+        policy: crate::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Vec<DataType>> {
+        self.inner
+            .coerce_types_with_numeric_policy(arg_types, policy)
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
     }
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         self.inner.placement(args)
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        self.inner.array_value_arguments()
     }
 }
 

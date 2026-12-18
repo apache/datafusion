@@ -49,9 +49,8 @@ use datafusion_common::{
     get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
     plan_err,
 };
-use datafusion_expr_common::type_coercion::binary::{
-    type_union_coercion, type_union_resolution,
-};
+use datafusion_expr_common::casts::is_lossless_decimal_cast;
+use datafusion_expr_common::type_coercion::binary::type_union_coercion;
 
 use indexmap::IndexSet;
 
@@ -130,40 +129,8 @@ fn recursive_type_can_be_coerced(from: &DataType, into: &DataType) -> bool {
         )
         | (DataType::Int64 | DataType::UInt64, DataType::Float64) => false,
         (from, into) if from.is_decimal() && into.is_floating() => false,
-        (from, into) if into.is_decimal() => {
-            if from.is_floating() {
-                return false;
-            }
-            let Some((into_precision, into_scale)) = decimal_precision_scale(into) else {
-                return false;
-            };
-            let from_precision_scale = match from {
-                DataType::Int8 | DataType::UInt8 => Some((3, 0)),
-                DataType::Int16 | DataType::UInt16 => Some((5, 0)),
-                DataType::Int32 | DataType::UInt32 => Some((10, 0)),
-                DataType::Int64 => Some((19, 0)),
-                DataType::UInt64 => Some((20, 0)),
-                _ => decimal_precision_scale(from),
-            };
-            let Some((from_precision, from_scale)) = from_precision_scale else {
-                return false;
-            };
-            into_scale >= from_scale
-                && into_precision - into_scale >= from_precision - from_scale
-        }
+        (from, into) if into.is_decimal() => is_lossless_decimal_cast(from, into),
         _ => true,
-    }
-}
-
-fn decimal_precision_scale(data_type: &DataType) -> Option<(i16, i16)> {
-    match data_type {
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => {
-            Some((*precision as i16, *scale as i16))
-        }
-        _ => None,
     }
 }
 
@@ -364,10 +331,30 @@ impl LogicalPlanBuilder {
     ///
     /// If the values include params/binders such as $1, $2, $3, etc, then the `param_data_types` should be provided.
     pub fn values(values: Vec<Vec<Expr>>) -> Result<Self> {
+        Self::values_with_numeric_policy(
+            values,
+            crate::type_coercion::numeric::NumericCoercion::default(),
+        )
+    }
+
+    /// Infer a VALUES schema using the selected numeric common-type policy.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn values_with_numeric_policy(
+        values: Vec<Vec<Expr>>,
+        numeric_policy: crate::type_coercion::numeric::NumericCoercion,
+    ) -> Result<Self> {
+        Self::validate_values_shape(&values, values.first().map_or(0, Vec::len))?;
+        Self::infer_data(values, numeric_policy, true)
+    }
+
+    fn validate_values_shape(values: &[Vec<Expr>], n_cols: usize) -> Result<()> {
         if values.is_empty() {
             return plan_err!("Values list cannot be empty");
         }
-        let n_cols = values[0].len();
         if n_cols == 0 {
             return plan_err!("Values list cannot be zero length");
         }
@@ -382,8 +369,7 @@ impl LogicalPlanBuilder {
             }
         }
 
-        // Infer from data itself
-        Self::infer_data(values)
+        Ok(())
     }
 
     /// Create a values list based relation, and the schema is inferred from data itself or table schema if provided, consuming
@@ -399,24 +385,7 @@ impl LogicalPlanBuilder {
         values: Vec<Vec<Expr>>,
         schema: &DFSchemaRef,
     ) -> Result<Self> {
-        if values.is_empty() {
-            return plan_err!("Values list cannot be empty");
-        }
-        let n_cols = schema.fields().len();
-        if n_cols == 0 {
-            return plan_err!("Values list cannot be zero length");
-        }
-        for (i, row) in values.iter().enumerate() {
-            if row.len() != n_cols {
-                return plan_err!(
-                    "Inconsistent data length across values list: got {} values in row {} but expected {}",
-                    row.len(),
-                    i,
-                    n_cols
-                );
-            }
-        }
-
+        Self::validate_values_shape(&values, schema.fields().len())?;
         // Check the type of value against the schema
         Self::infer_values_from_schema(values, schema)
     }
@@ -455,7 +424,11 @@ impl LogicalPlanBuilder {
         Self::infer_inner(values, fields, schema)
     }
 
-    fn infer_data(values: Vec<Vec<Expr>>) -> Result<Self> {
+    fn infer_data(
+        values: Vec<Vec<Expr>>,
+        numeric_policy: crate::type_coercion::numeric::NumericCoercion,
+        defer_numeric_inference: bool,
+    ) -> Result<Self> {
         let n_cols = values[0].len();
         let schema = DFSchema::empty();
         let mut fields = ValuesFields::new();
@@ -490,7 +463,7 @@ impl LogicalPlanBuilder {
                     // Widen the running type so that it can hold both the
                     // previously seen rows and this row's value.
                     let data_types = [prev_type.clone(), data_type.clone()];
-                    let Some(new_type) = type_union_resolution(&data_types) else {
+                    let Some(new_type) = numeric_policy.resolution(&data_types) else {
                         return plan_err!(
                             "Inconsistent data type across values list at row {i} column {j}. Was {prev_type} but found {data_type}"
                         );
@@ -509,7 +482,64 @@ impl LogicalPlanBuilder {
             fields.push_with_metadata(data_type, nullable, common_metadata);
         }
 
-        Self::infer_inner(values, fields, &schema)
+        if defer_numeric_inference
+            && numeric_policy == crate::type_coercion::numeric::NumericCoercion::Float
+        {
+            // Do not freeze casts before session-aware UDF/CASE coercion has
+            // established the real row types. Explicit destination schemas use
+            // infer_values_from_schema and never take this path.
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                crate::type_coercion::numeric::NumericCoercion::VALUES_INFERENCE_KEY
+                    .to_owned(),
+                "float".to_owned(),
+            );
+            let schema = Arc::new(DFSchema::from_unqualified_fields(
+                fields.into_fields(),
+                metadata,
+            )?);
+            Ok(Self::new(LogicalPlan::Values(Values { schema, values })))
+        } else {
+            Self::infer_inner(values, fields, &schema)
+        }
+    }
+
+    /// Finish inferred VALUES after the analyzer coerces its row expressions.
+    /// Keeps names and user metadata, and consumes the reserved planning marker.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn finish_values_numeric_inference(values: Values) -> Result<LogicalPlan> {
+        let original_schema = values.schema;
+        Self::validate_values_shape(&values.values, original_schema.fields().len())?;
+        let plan = Self::infer_data(
+            values.values,
+            crate::type_coercion::numeric::NumericCoercion::Float,
+            false,
+        )?
+        .build()?;
+        let LogicalPlan::Values(mut values) = plan else {
+            return datafusion_common::internal_err!("Expected inferred VALUES");
+        };
+        let fields = original_schema
+            .iter()
+            .zip(values.schema.fields())
+            .map(|((qualifier, original), inferred)| {
+                let field = original
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inferred.data_type().clone())
+                    .with_nullable(inferred.is_nullable());
+                (qualifier.cloned(), Arc::new(field))
+            })
+            .collect();
+        let mut metadata = original_schema.metadata().clone();
+        metadata
+            .remove(crate::type_coercion::numeric::NumericCoercion::VALUES_INFERENCE_KEY);
+        values.schema = Arc::new(DFSchema::new_with_metadata(fields, metadata)?);
+        Ok(LogicalPlan::Values(values))
     }
 
     fn infer_inner(
@@ -762,8 +792,10 @@ impl LogicalPlanBuilder {
             .map(Self::new)
     }
 
-    /// Apply a projection, aliasing non-Column/non-Alias expressions to
-    /// match the field names from the provided schema.
+    /// Apply a projection, aliasing non-Column expressions and colliding
+    /// aliases to match the field names from the provided schema. Unique
+    /// aliases are preserved so downstream clauses (`GROUP BY`, `HAVING`,
+    /// `QUALIFY`, `DISTINCT ON`, `ORDER BY`) can still resolve them.
     pub fn project_with_validation_and_schema(
         self,
         expr: impl IntoIterator<Item = impl Into<SelectExpr>>,
@@ -2281,12 +2313,66 @@ fn project_with_validation(
         );
     }
 
-    // When inside a set expression, alias non-Column/non-Alias expressions
-    // to match the left side's field names, avoiding duplicate name errors.
+    // When inside a set expression, disambiguate duplicate output names against
+    // the left side's schema while preserving unique user aliases so clauses
+    // like GROUP BY / HAVING / QUALIFY / DISTINCT ON can still resolve them.
     if let Some(schema) = &schema {
-        for (expr, field) in projected_expr.iter_mut().zip(schema.fields()) {
-            if !matches!(expr, Expr::Column(_) | Expr::Alias(_)) {
-                *expr = std::mem::take(expr).alias(field.name());
+        let output_name = |expr: &Expr| match expr {
+            Expr::Column(c) => c.name.clone(),
+            Expr::Alias(a) => a.name.clone(),
+            _ => expr.schema_name().to_string(),
+        };
+        let mut name_counts: HashMap<String, usize> =
+            HashMap::with_capacity(projected_expr.len());
+        for expr in &projected_expr {
+            *name_counts.entry(output_name(expr)).or_default() += 1;
+        }
+        let mut reserved: HashSet<String> = projected_expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::Column(c) => Some(c.name.clone()),
+                Expr::Alias(a) if name_counts[&a.name] == 1 => Some(a.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let next_unique_name =
+            |base: &str, idx: usize, reserved: &mut HashSet<String>| {
+                let candidate = if !reserved.contains(base) {
+                    base.to_string()
+                } else {
+                    let mut name = format!("{base}_{idx}");
+                    while reserved.contains(&name) {
+                        name.push('_');
+                    }
+                    name
+                };
+                reserved.insert(candidate.clone());
+                candidate
+            };
+
+        for (i, (expr, field)) in
+            projected_expr.iter_mut().zip(schema.fields()).enumerate()
+        {
+            match expr {
+                Expr::Column(_) => {}
+                Expr::Alias(alias) => {
+                    if name_counts[&alias.name] > 1 {
+                        alias.name = next_unique_name(field.name(), i, &mut reserved);
+                    }
+                }
+                _ => {
+                    let current = output_name(expr);
+                    let is_dup = name_counts[&current] > 1;
+                    if !reserved.contains(field.name())
+                        || is_dup
+                        || reserved.contains(&current)
+                    {
+                        let name = next_unique_name(field.name(), i, &mut reserved);
+                        *expr = std::mem::take(expr).alias(name);
+                    } else {
+                        reserved.insert(current);
+                    }
+                }
             }
         }
     }
@@ -2461,7 +2547,6 @@ pub fn wrap_projection_for_join_if_necessary(
             .into_iter()
             .map(Expr::Column)
             .collect::<Vec<_>>();
-        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // Expr contains Arc with interior mutability but is intentionally used as hash key
         let join_key_items = alias_join_keys
             .iter()

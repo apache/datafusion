@@ -12,7 +12,7 @@ use crate::utils::make_decimal_type;
 use arrow::datatypes::*;
 use arrow_schema::extension::{Json, Uuid};
 use datafusion_common::TableReference;
-use datafusion_common::config::{Dialect, SqlParserOptions};
+use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
 use datafusion_common::error::add_possible_columns_to_diag;
 use datafusion_common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
@@ -31,8 +31,6 @@ use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
 /// SQL parser options
 #[derive(Debug, Clone, Copy)]
 pub struct ParserOptions {
-    /// SQL dialect used for dialect-specific literal semantics.
-    pub dialect: Dialect,
     /// Whether to parse float as decimal.
     pub parse_float_as_decimal: bool,
     /// Whether to normalize identifiers.
@@ -62,7 +60,6 @@ impl ParserOptions {
     /// ```
     pub fn new() -> Self {
         Self {
-            dialect: Dialect::Generic,
             parse_float_as_decimal: false,
             enable_ident_normalization: true,
             support_varchar_with_length: true,
@@ -143,7 +140,6 @@ impl Default for ParserOptions {
 impl From<&SqlParserOptions> for ParserOptions {
     fn from(options: &SqlParserOptions) -> Self {
         Self {
-            dialect: options.dialect,
             parse_float_as_decimal: options.parse_float_as_decimal,
             enable_ident_normalization: options.enable_ident_normalization,
             support_varchar_with_length: options.support_varchar_with_length,
@@ -768,7 +764,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                 }
             }
             SQLDataType::Timestamp(precision, tz_info)
-                if precision.is_none() || [0, 3, 6, 9].contains(&precision.unwrap()) =>
+                if let Some(unit) = time_unit_for_precision(*precision) =>
             {
                 let tz = if *tz_info == TimezoneInfo::Tz
                     || *tz_info == TimezoneInfo::WithTimeZone
@@ -792,17 +788,10 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                     // Timestamp Without Time zone
                     None
                 };
-                let precision = match precision {
-                    Some(0) => TimeUnit::Second,
-                    Some(3) => TimeUnit::Millisecond,
-                    Some(6) => TimeUnit::Microsecond,
-                    None | Some(9) => TimeUnit::Nanosecond,
-                    _ => unreachable!(),
-                };
-                Ok(DataType::Timestamp(precision, tz.map(Into::into)))
+                Ok(DataType::Timestamp(unit, tz.map(Into::into)))
             }
             SQLDataType::Datetime(precision)
-                if precision.is_none() || [0, 3, 6, 9].contains(&precision.unwrap()) =>
+                if time_unit_for_precision(*precision).is_some() =>
             {
                 self.convert_simple_data_type(&SQLDataType::Timestamp(
                     *precision,
@@ -810,11 +799,18 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                 ))
             }
             SQLDataType::Date => Ok(DataType::Date32),
-            SQLDataType::Time(None, tz_info) => {
+            SQLDataType::Time(precision, tz_info)
+                if let Some(unit) = time_unit_for_precision(*precision) =>
+            {
                 if *tz_info == TimezoneInfo::None
                     || *tz_info == TimezoneInfo::WithoutTimeZone
                 {
-                    Ok(DataType::Time64(TimeUnit::Nanosecond))
+                    Ok(match unit {
+                        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(unit),
+                        TimeUnit::Microsecond | TimeUnit::Nanosecond => {
+                            DataType::Time64(unit)
+                        }
+                    })
                 } else {
                     // We don't support TIMETZ and TIME WITH TIME ZONE for now
                     not_impl_err!("Unsupported SQL type {sql_type}")
@@ -884,7 +880,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             | SQLDataType::CharacterLargeObject(_)
             | SQLDataType::CharLargeObject(_)
             | SQLDataType::Timestamp(_, _)
-            | SQLDataType::Time(Some(_), _)
+            | SQLDataType::Time(_, _)
             | SQLDataType::Dec(_)
             | SQLDataType::BigNumeric(_)
             | SQLDataType::BigDecimal(_)
@@ -956,6 +952,18 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             object_name,
             self.options.enable_ident_normalization,
         )
+    }
+}
+
+/// Maps SQL fractional-seconds precision to an Arrow [`TimeUnit`]. No precision
+/// means nanoseconds. Returns `None` for unsupported precisions.
+fn time_unit_for_precision(precision: Option<u64>) -> Option<TimeUnit> {
+    match precision {
+        Some(0) => Some(TimeUnit::Second),
+        Some(3) => Some(TimeUnit::Millisecond),
+        Some(6) => Some(TimeUnit::Microsecond),
+        None | Some(9) => Some(TimeUnit::Nanosecond),
+        _ => None,
     }
 }
 

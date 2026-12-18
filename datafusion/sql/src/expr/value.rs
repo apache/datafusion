@@ -85,7 +85,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             &signed_number
         };
 
-        if self.options.dialect == datafusion_common::config::Dialect::Spark {
+        if self.context_provider.options().sql_parser.dialect
+            == datafusion_common::config::Dialect::Spark
+        {
             if long {
                 return signed_number.parse::<i64>().map(lit).map_err(|_| {
                     datafusion_common::plan_datafusion_err!(

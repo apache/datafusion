@@ -6,12 +6,12 @@
 
 use crate::cli_context::CliSessionContext;
 use crate::helper::split_from_semicolon;
-use crate::print_format::PrintFormat;
+use crate::print_format::{PrintFormat, TableOptions};
 use crate::{
     command::{Command, OutputFormat},
     helper::CliHelper,
-    object_storage::{get_object_store, stdin::StdinUtils},
-    print_options::{MaxRows, PrintOptions},
+    object_storage::{register_object_store, stdin::StdinUtils},
+    print_options::{MaxRows, PrintOptions, TargetWidth},
 };
 use datafusion::common::instant::Instant;
 use datafusion::common::{plan_datafusion_err, plan_err};
@@ -19,7 +19,7 @@ use datafusion::config::{ConfigFileType, Dialect};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::logical_expr::{DdlStatement, LogicalPlan};
+use datafusion::logical_expr::{DdlStatement, ExplainFormat, LogicalPlan};
 use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
 use datafusion::physical_plan::{ExecutionPlanProperties, execute_stream};
@@ -96,8 +96,13 @@ pub async fn exec_from_files(
 ) -> Result<()> {
     let files = files
         .into_iter()
-        .map(|file_path| File::open(file_path).unwrap())
-        .collect::<Vec<_>>();
+        .map(|file_path| {
+            File::open(&file_path).map_err(|err| {
+                DataFusionError::from(err)
+                    .context(format!("Failed to open SQL file '{file_path}'"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     for file in files {
         let mut reader = BufReader::new(file);
@@ -216,12 +221,26 @@ pub(super) async fn exec_and_print(
         .build()?
         .parse_statements()?;
     for statement in statements {
-        StatementExecutor::new(statement)
-            .execute(ctx, print_options)
-            .await?;
+        ctx.execute_statement(statement, print_options).await?;
     }
 
     Ok(())
+}
+
+/// Default implementation of [`CliSessionContext::execute_statement`].
+///
+/// Plans, executes (including S3 region-detection retries), and prints a single
+/// parsed SQL [`Statement`]. Downstream [`CliSessionContext`] implementations
+/// that override [`CliSessionContext::execute_statement`] can delegate to this
+/// function.
+pub async fn execute_statement(
+    ctx: &(impl CliSessionContext + ?Sized),
+    statement: Statement,
+    print_options: &PrintOptions,
+) -> Result<()> {
+    StatementExecutor::new(statement)
+        .execute(ctx, print_options)
+        .await
 }
 
 /// Executor for SQL statements, including special handling for S3 region detection retry logic
@@ -243,17 +262,40 @@ impl StatementExecutor {
 
     async fn execute(
         self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
         let (df, adjusted) = self
             .create_and_execute_logical_plan(ctx, print_options)
             .await?;
+        let (print_options, table_options) = adjusted.into_options();
+        let df = if table_options.explain_format == Some(ExplainFormat::Tree)
+            && print_options.format == PrintFormat::Table
+        {
+            let (mut state, plan) = df.into_parts();
+            let render_width = match (table_options.width, print_options.target_width) {
+                (Some(width), _) => {
+                    // The renderer emits whole 29-column boxes, rounding its limit up.
+                    Some((usize::from(width) / 29 * 29).max(1))
+                }
+                (None, TargetWidth::Unlimited) => Some(0),
+                _ => None,
+            };
+            if let Some(width) = render_width {
+                state
+                    .config_mut()
+                    .options_mut()
+                    .explain
+                    .tree_maximum_render_width = width;
+            }
+            datafusion::dataframe::DataFrame::new(state, plan)
+        } else {
+            df
+        };
         let physical_plan = df.create_physical_plan().await?;
         let task_ctx = ctx.task_ctx();
         let options = task_ctx.session_config().options();
-        let print_options = adjusted.into_inner();
 
         // Track memory usage for the query result if it's bounded
         let reservation =
@@ -270,7 +312,12 @@ impl StatementExecutor {
             // However, memory safety is not guaranteed.
             let stream = execute_stream(physical_plan, task_ctx.clone())?;
             print_options
-                .print_stream(stream, now, &options.format)
+                .print_stream_with_width(
+                    stream,
+                    now,
+                    &options.format,
+                    table_options.width,
+                )
                 .await?;
         } else {
             // Non-table formats write every row, so only limit collection when the
@@ -295,12 +342,13 @@ impl StatementExecutor {
                 }
                 row_count += curr_num_rows;
             }
-            print_options.print_batches(
+            print_options.print_batches_with_options(
                 schema,
                 &results,
                 now,
                 row_count,
                 &options.format,
+                table_options,
             )?;
             reservation.free();
         }
@@ -310,7 +358,7 @@ impl StatementExecutor {
 
     async fn create_and_execute_logical_plan(
         mut self,
-        ctx: &dyn CliSessionContext,
+        ctx: &(impl CliSessionContext + ?Sized),
         print_options: &PrintOptions,
     ) -> Result<(datafusion::dataframe::DataFrame, AdjustedPrintOptions)> {
         let adjusted = AdjustedPrintOptions::new(print_options.clone())
@@ -344,11 +392,17 @@ impl StatementExecutor {
 #[derive(Debug)]
 struct AdjustedPrintOptions {
     inner: PrintOptions,
+    width: Option<u16>,
+    explain_format: Option<ExplainFormat>,
 }
 
 impl AdjustedPrintOptions {
     fn new(inner: PrintOptions) -> Self {
-        Self { inner }
+        Self {
+            width: inner.target_width.resolve(),
+            inner,
+            explain_format: None,
+        }
     }
     /// Adjust print options based on any statement specific requirements
     fn with_statement(mut self, statement: &Statement) -> Self {
@@ -363,6 +417,11 @@ impl AdjustedPrintOptions {
 
     /// Adjust print options based on any plan specific requirements
     fn with_plan(mut self, plan: &LogicalPlan) -> Self {
+        self.explain_format = match plan {
+            LogicalPlan::Explain(explain) => Some(explain.explain_format.clone()),
+            LogicalPlan::Analyze(analyze) => Some(analyze.format.clone()),
+            _ => None,
+        };
         // For plans like `Explain` ignore `MaxRows` option and always display
         // all rows
         if matches!(
@@ -374,13 +433,18 @@ impl AdjustedPrintOptions {
         self
     }
 
-    /// Finalize and return the inner `PrintOptions`
-    fn into_inner(mut self) -> PrintOptions {
+    /// Finalize the print options and table layout.
+    fn into_options(mut self) -> (PrintOptions, TableOptions) {
         if self.inner.format == PrintFormat::Automatic {
             self.inner.format = PrintFormat::Table;
         }
 
-        self.inner
+        let table_options = TableOptions {
+            maxrows: self.inner.maxrows,
+            width: self.width,
+            explain_format: self.explain_format,
+        };
+        (self.inner, table_options)
     }
 }
 
@@ -394,7 +458,7 @@ fn config_file_type_from_str(ext: &str) -> Option<ConfigFileType> {
 }
 
 async fn create_plan(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     statement: Statement,
     resolve_region: bool,
 ) -> Result<LogicalPlan, DataFusionError> {
@@ -408,7 +472,7 @@ async fn create_plan(
         let format = config_file_type_from_str(&cmd.file_type);
 
         // Expose stdin (e.g. `cat data.csv | datafusion-cli`) as a `stdin://`
-        // object store, registered like any other scheme in `get_object_store`.
+        // object store, registered via `register_object_store`.
         for location in &mut cmd.locations {
             *location = StdinUtils::rewrite_location(location, format.as_ref());
             register_object_store_and_config_extensions(
@@ -465,7 +529,7 @@ async fn create_plan(
 /// alteration fails, or if the object store cannot be retrieved and registered
 /// successfully.
 pub(crate) async fn register_object_store_and_config_extensions(
-    ctx: &dyn CliSessionContext,
+    ctx: &(impl CliSessionContext + ?Sized),
     location: &String,
     options: &HashMap<String, String>,
     format: Option<ConfigFileType>,
@@ -490,20 +554,17 @@ pub(crate) async fn register_object_store_and_config_extensions(
     }
     table_options.alter_with_string_hash_map(options)?;
 
-    // Retrieve the appropriate object store based on the scheme, URL, and modified table options
-    let store = get_object_store(
+    register_object_store(
         &ctx.session_state(),
         scheme,
         url,
         &table_options,
         resolve_region,
+        |store| {
+            ctx.register_object_store(url, store);
+        },
     )
-    .await?;
-
-    // Register the retrieved object store in the session context's runtime environment
-    ctx.register_object_store(url, store);
-
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
@@ -752,6 +813,132 @@ mod tests {
             "CREATE EXTERNAL TABLE test STORED AS CSV LOCATION '{location}' OPTIONS('format.has_header' 'true')"
         );
         create_external_table_test(location, &sql).await.unwrap();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_statement_wraps_whole_statement() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        use arrow::array::AsArray;
+        use arrow::datatypes::{DataType, Int64Type};
+        use datafusion::execution::{TaskContext, context::SessionState};
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+        use futures::future::LocalBoxFuture;
+        use object_store::ObjectStore;
+
+        use crate::object_storage::instrumented::InstrumentedObjectStoreRegistry;
+        use crate::print_options::TargetWidth;
+
+        struct RecordingContext {
+            inner: SessionContext,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CliSessionContext for RecordingContext {
+            fn task_ctx(&self) -> Arc<TaskContext> {
+                self.inner.task_ctx()
+            }
+
+            fn session_state(&self) -> SessionState {
+                self.inner.state()
+            }
+
+            fn register_object_store(
+                &self,
+                url: &Url,
+                object_store: Arc<dyn ObjectStore>,
+            ) -> Option<Arc<dyn ObjectStore + 'static>> {
+                self.inner.register_object_store(url, object_store)
+            }
+
+            fn register_table_options_extension_from_scheme(&self, scheme: &str) {
+                CliSessionContext::register_table_options_extension_from_scheme(
+                    &self.inner,
+                    scheme,
+                );
+            }
+
+            async fn execute_logical_plan(
+                &self,
+                plan: LogicalPlan,
+            ) -> Result<datafusion::dataframe::DataFrame> {
+                self.events.lock().unwrap().push("logical_plan".to_string());
+                self.inner.execute_logical_plan(plan).await
+            }
+
+            fn execute_statement<'a>(
+                &'a self,
+                statement: Statement,
+                print_options: &'a PrintOptions,
+            ) -> LocalBoxFuture<'a, Result<()>> {
+                let events = Arc::clone(&self.events);
+                let start = format!("start({statement})");
+                Box::pin(async move {
+                    events.lock().unwrap().push(start);
+                    let res = execute_statement(self, statement, print_options).await;
+                    events.lock().unwrap().push("end".to_string());
+                    res
+                })
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let udf_events = Arc::clone(&events);
+        let record_udf = create_udf(
+            "record",
+            vec![DataType::Int64],
+            DataType::Int64,
+            // Keep Volatile so constant folding cannot evaluate `record(n)` during planning.
+            Volatility::Volatile,
+            Arc::new(move |args: &[ColumnarValue]| {
+                let array = args[0].to_array(1)?;
+                let mut log = udf_events.lock().unwrap();
+                for v in array.as_primitive::<Int64Type>().iter().flatten() {
+                    log.push(format!("eval({v})"));
+                }
+                Ok(args[0].clone())
+            }),
+        );
+
+        let inner = SessionContext::new();
+        inner.register_udf(record_udf);
+
+        let ctx = RecordingContext {
+            inner,
+            events: Arc::clone(&events),
+        };
+        let print_options = PrintOptions {
+            format: PrintFormat::Table,
+            quiet: true,
+            maxrows: MaxRows::Unlimited,
+            target_width: TargetWidth::Unlimited,
+            color: false,
+            instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
+        };
+
+        exec_and_print(
+            &ctx,
+            &print_options,
+            "SELECT record(1); SELECT record(2);".to_string(),
+        )
+        .await?;
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "start(SELECT record(1))",
+                "logical_plan",
+                "eval(1)",
+                "end",
+                "start(SELECT record(2))",
+                "logical_plan",
+                "eval(2)",
+                "end",
+            ]
+        );
 
         Ok(())
     }

@@ -23,6 +23,7 @@ use datafusion_common::parquet_config::{
     DFParquetWriterVersion, RowGroupRangeAssignment,
 };
 use datafusion_common::parsers::CompressionTypeVariant;
+use datafusion_expr::logical_plan::MaterializedCtePlan;
 use datafusion_functions_aggregate::sum::sum_distinct;
 use prost::Message;
 use std::any::Any;
@@ -43,9 +44,9 @@ use datafusion::execution::FunctionRegistry;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::expr_fn::{
-    approx_median, approx_percentile_cont, approx_percentile_cont_with_weight, count,
-    count_distinct, covar_pop, covar_samp, first_value, grouping, max, median, min,
-    stddev, stddev_pop, sum, var_pop, var_sample,
+    approx_median, approx_percentile_cont, approx_percentile_cont_with_weight,
+    approx_top_k, count, count_distinct, covar_pop, covar_samp, first_value, grouping,
+    max, median, min, stddev, stddev_pop, sum, var_pop, var_sample,
 };
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::functions_nested::map::map;
@@ -74,7 +75,7 @@ use datafusion_expr::dml::{
 };
 use datafusion_expr::expr::{
     self, Between, BinaryExpr, Case, Cast, GroupingSet, InList, LambdaVariable, Like,
-    NullTreatment, ScalarFunction, Unnest, WildcardOptions,
+    NullTreatment, ScalarFunction, Unnest,
 };
 use datafusion_expr::logical_plan::{
     ExplainOption, Extension, UserDefinedLogicalNodeCore,
@@ -643,6 +644,51 @@ async fn roundtrip_logical_plan_limit_skip() -> Result<()> {
     Ok(())
 }
 
+/// A listing scan in the Avro format decodes when the `avro` feature is
+/// enabled, and returns an error rather than panicking when it is not.
+#[tokio::test]
+async fn listing_scan_avro_format_decode() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_csv("t1", "tests/testdata/test.csv", CsvReadOptions::default())
+        .await?;
+    let plan = ctx.table("t1").await?.into_optimized_plan()?;
+
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let mut node = protobuf::LogicalPlanNode::decode(bytes.as_ref())
+        .map_err(|e| internal_datafusion_err!("{e}"))?;
+    let Some(protobuf::logical_plan_node::LogicalPlanType::ListingScan(scan)) =
+        node.logical_plan_type.as_mut()
+    else {
+        unreachable!("expected a ListingScan")
+    };
+    scan.file_format_type = Some(
+        protobuf::listing_table_scan_node::FileFormatType::Avro(protobuf::AvroFormat {}),
+    );
+
+    let result = logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx());
+    #[cfg(feature = "avro")]
+    {
+        use datafusion_catalog::default_table_source::source_as_provider;
+        use datafusion_datasource_avro::file_format::AvroFormat;
+
+        let LogicalPlan::TableScan(scan) = result? else {
+            unreachable!("expected a TableScan");
+        };
+        let provider = source_as_provider(&scan.source)?;
+        let listing_table = provider
+            .downcast_ref::<ListingTable>()
+            .expect("expected a ListingTable");
+        assert!(listing_table.options().format.is::<AvroFormat>());
+    }
+    #[cfg(not(feature = "avro"))]
+    datafusion_common::assert_contains!(
+        result.unwrap_err().to_string(),
+        "`avro` feature is not enabled"
+    );
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn roundtrip_logical_plan_dml() -> Result<()> {
     let ctx = SessionContext::new();
@@ -1066,6 +1112,34 @@ async fn roundtrip_logical_plan_copy_to_csv() -> Result<()> {
         _ => panic!(),
     }
 
+    Ok(())
+}
+
+/// Unset and `false` must stay distinct so that an unset table option still
+/// falls back to the session default
+#[test]
+fn roundtrip_csv_options_match_columns_by_header() -> Result<()> {
+    let ctx = SessionContext::new();
+    let codec = CsvLogicalExtensionCodec {};
+    for value in [None, Some(false), Some(true)] {
+        let mut options = TableOptions::default().csv;
+        options.match_columns_by_header = value;
+
+        let mut buf = vec![];
+        codec.try_encode_file_format(
+            &mut buf,
+            Arc::new(CsvFormatFactory::new_with_options(options)),
+        )?;
+        let decoded = codec.try_decode_file_format(&buf, &ctx.task_ctx())?;
+        let decoded = decoded
+            .as_ref()
+            .downcast_ref::<CsvFormatFactory>()
+            .unwrap()
+            .options
+            .as_ref()
+            .unwrap();
+        assert_eq!(decoded.match_columns_by_header, value);
+    }
     Ok(())
 }
 
@@ -1641,6 +1715,7 @@ async fn roundtrip_expr_api() -> Result<()> {
         stddev_pop(lit(2.2)),
         approx_distinct(lit(2)),
         approx_median(lit(2)),
+        approx_top_k(col("a"), lit(3)),
         approx_percentile_cont(lit(2).sort(true, false), lit(0.5), None),
         approx_percentile_cont(lit(2).sort(true, false), lit(0.5), Some(lit(50))),
         approx_percentile_cont_with_weight(
@@ -2706,6 +2781,7 @@ fn roundtrip_binary_op() {
     test(Operator::NotILikeMatch);
     test(Operator::BitwiseShiftRight);
     test(Operator::BitwiseShiftLeft);
+    test(Operator::Overlap);
     test(Operator::BitwiseAnd);
     test(Operator::BitwiseOr);
     test(Operator::BitwiseXor);
@@ -2751,6 +2827,96 @@ fn roundtrip_null_literal() {
 
     let ctx = SessionContext::new();
     roundtrip_expr_test(test_expr, ctx);
+}
+
+#[test]
+fn roundtrip_alias_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]));
+
+    let ctx = SessionContext::new();
+    roundtrip_expr_test(
+        col("c1").alias_with_metadata("my_column", Some(metadata.clone())),
+        ctx.clone(),
+    );
+    roundtrip_expr_test(
+        col("c1").alias_qualified_with_metadata(
+            Some("my_table"),
+            "my_column",
+            Some(metadata),
+        ),
+        ctx.clone(),
+    );
+    roundtrip_expr_test(col("c1").alias("plain"), ctx);
+}
+
+#[test]
+fn roundtrip_literal_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+    use datafusion_proto::protobuf::logical_expr_node::ExprType;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ("description".to_string(), "identifier".to_string()),
+    ]));
+
+    let ctx = SessionContext::new();
+    let codec = DefaultLogicalExtensionCodec {};
+
+    for value in [
+        ScalarValue::FixedSizeBinary(16, Some(vec![1; 16])),
+        ScalarValue::FixedSizeBinary(16, None),
+        ScalarValue::Int32(Some(42)),
+        ScalarValue::Int32(None),
+    ] {
+        let expr = Expr::Literal(value.clone(), Some(metadata.clone()));
+        roundtrip_expr_test(expr.clone(), ctx.clone());
+
+        let bytes = serialize_expr(&expr, &codec).unwrap().encode_to_vec();
+        let decoded_proto = protobuf::LogicalExprNode::decode(bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded_proto.expr_type,
+            Some(ExprType::LiteralWithMetadata(_))
+        ));
+        let decoded =
+            from_proto::parse_expr(&decoded_proto, ctx.task_ctx().as_ref(), &codec)
+                .unwrap();
+        assert_eq!(decoded, expr);
+
+        // Plain literals keep using the legacy Literal variant for compatibility.
+        let plain = Expr::Literal(value.clone(), None);
+        let plain_proto = serialize_expr(&plain, &codec).unwrap();
+        assert!(matches!(plain_proto.expr_type, Some(ExprType::Literal(_))));
+        roundtrip_expr_test(plain, ctx.clone());
+
+        // Empty metadata also uses the legacy Literal variant.
+        let empty_meta = Expr::Literal(value, Some(FieldMetadata::new_empty()));
+        let empty_meta_proto = serialize_expr(&empty_meta, &codec).unwrap();
+        assert!(matches!(
+            empty_meta_proto.expr_type,
+            Some(ExprType::Literal(_))
+        ));
+    }
+
+    // Reject LiteralWithMetadata missing its required value.
+    let missing_value = protobuf::LogicalExprNode {
+        expr_type: Some(ExprType::LiteralWithMetadata(protobuf::LiteralNode {
+            value: None,
+            metadata: HashMap::new(),
+        })),
+    };
+    let err = from_proto::parse_expr(&missing_value, ctx.task_ctx().as_ref(), &codec)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Missing required field value"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -2845,30 +3011,6 @@ fn roundtrip_unnest_outer() {
 }
 
 #[test]
-fn roundtrip_wildcard() {
-    #[expect(deprecated)]
-    let test_expr = Expr::Wildcard {
-        qualifier: None,
-        options: Box::new(WildcardOptions::default()),
-    };
-
-    let ctx = SessionContext::new();
-    roundtrip_expr_test(test_expr, ctx);
-}
-
-#[test]
-fn roundtrip_qualified_wildcard() {
-    #[expect(deprecated)]
-    let test_expr = Expr::Wildcard {
-        qualifier: Some("foo".into()),
-        options: Box::new(WildcardOptions::default()),
-    };
-
-    let ctx = SessionContext::new();
-    roundtrip_expr_test(test_expr, ctx);
-}
-
-#[test]
 fn roundtrip_like() {
     fn like(negated: bool, escape_char: Option<char>) {
         let test_expr = Expr::Like(Like::new(
@@ -2908,21 +3050,23 @@ fn roundtrip_ilike() {
 
 #[test]
 fn roundtrip_similar_to() {
-    fn similar_to(negated: bool, escape_char: Option<char>) {
+    fn similar_to(negated: bool, escape_char: Option<char>, case_insensitive: bool) {
         let test_expr = Expr::SimilarTo(Like::new(
             negated,
             Box::new(col("col")),
             Box::new(lit("[0-9]+")),
             escape_char,
-            false,
+            case_insensitive,
         ));
         let ctx = SessionContext::new();
         roundtrip_expr_test(test_expr, ctx);
     }
-    similar_to(true, Some('X'));
-    similar_to(false, Some('\\'));
-    similar_to(true, None);
-    similar_to(false, None);
+    similar_to(true, Some('X'), false);
+    similar_to(false, Some('\\'), false);
+    similar_to(true, None, false);
+    similar_to(false, None, false);
+    similar_to(false, None, true);
+    similar_to(true, Some('X'), true);
 }
 
 #[test]
@@ -3587,6 +3731,156 @@ async fn roundtrip_recursive_query() {
         format!("{}", pretty_format_batches(&output).unwrap()),
         format!("{}", pretty_format_batches(&output_round_trip).unwrap())
     );
+}
+
+/// Replace each `MaterializedCteId(n)` in `debug` with the index of the first
+/// occurrence of `n`.
+fn normalize_materialized_cte_ids(debug: &str) -> String {
+    const PREFIX: &str = "MaterializedCteId(";
+    let mut ids: Vec<&str> = vec![];
+    let mut output = String::new();
+    let mut rest = debug;
+    while let Some(start) = rest.find(PREFIX) {
+        let (before, after) = rest.split_at(start + PREFIX.len());
+        let end = after.find(')').expect("the id is closed");
+        let id = &after[..end];
+        let index = ids.iter().position(|seen| *seen == id).unwrap_or_else(|| {
+            ids.push(id);
+            ids.len() - 1
+        });
+        output.push_str(before);
+        output.push_str(&index.to_string());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Round trip the plan of `sql`, which uses a materialized CTE, before and
+/// after the optimizer. The decoded plans must return the rows of `sql`.
+async fn roundtrip_materialized_cte(sql: &str, scans: usize) -> Result<()> {
+    // sqlparser only parses `MATERIALIZED` for the PostgreSQL dialect.
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config.clone());
+    let dataframe = ctx.sql(sql).await?;
+    let plans = [
+        dataframe.logical_plan().clone(),
+        dataframe.clone().into_optimized_plan()?,
+    ];
+    let output = dataframe.collect().await?;
+
+    for plan in plans {
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let ctx = SessionContext::new_with_config(config.clone());
+        let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        // The decoder gives each CTE a new id, so the plans are compared with
+        // the ids numbered in the order of their first occurrence. The scans
+        // must still have the id of their CTE.
+        assert_ne!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
+        assert_eq!(
+            normalize_materialized_cte_ids(&format!("{plan:?}")),
+            normalize_materialized_cte_ids(&format!("{logical_round_trip:?}"))
+        );
+
+        let mut cte_scans = vec![];
+        logical_round_trip.apply_with_subqueries(|node| {
+            if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = node {
+                cte_scans.push(cte.scans()?.len());
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(cte_scans, vec![scans]);
+
+        let dataframe = ctx.execute_logical_plan(logical_round_trip).await?;
+        let output_round_trip = dataframe.collect().await?;
+        assert_eq!(
+            format!("{}", pretty_format_batches(&output)?),
+            format!("{}", pretty_format_batches(&output_round_trip)?)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_materialized_cte_with_two_scans() -> Result<()> {
+    roundtrip_materialized_cte(
+        "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1), (2), (3), (4), (5)) AS t(v))
+        SELECT a.v, b.v FROM c AS a JOIN c AS b ON a.v + 1 = b.v ORDER BY a.v",
+        2,
+    )
+    .await
+}
+
+/// After the optimizer, each scan reads a different subset of the columns of
+/// the body.
+#[tokio::test]
+async fn roundtrip_materialized_cte_scans_with_projections() -> Result<()> {
+    let sql = "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1, 10, 100), (2, 20, 200)) AS t(v, w, x))
+        SELECT a.w, b.x FROM c AS a JOIN c AS b ON a.v = b.v ORDER BY a.w";
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let mut projections = vec![];
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) = node {
+            projections.push(scan.projection().map(<[usize]>::to_vec));
+        }
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    })?;
+    // The round trip below checks that the decoded plan is equal to `plan`
+    // except for the ids, so it covers these projections.
+    assert_eq!(projections.len(), 2);
+    assert!(projections.iter().all(Option::is_some), "{projections:?}");
+    assert_ne!(projections[0], projections[1]);
+
+    roundtrip_materialized_cte(sql, 2).await
+}
+
+#[tokio::test]
+async fn roundtrip_materialized_cte_scan_in_scalar_subquery() -> Result<()> {
+    roundtrip_materialized_cte(
+        "WITH c AS MATERIALIZED (SELECT * FROM (VALUES (1), (2), (3), (4), (5)) AS t(v))
+        SELECT v FROM c WHERE v < (SELECT max(v) FROM c) ORDER BY v",
+        2,
+    )
+    .await
+}
+
+/// The body groups by `v`, so the schema of each scan has the functional
+/// dependency `v -> n`. The round trip must keep it: the decoder cannot
+/// compute it again, because a scan is a leaf.
+#[tokio::test]
+async fn roundtrip_materialized_cte_scan_with_functional_dependencies() -> Result<()> {
+    let sql = "WITH c AS MATERIALIZED (
+            SELECT v, count(*) AS n FROM (VALUES (1), (2), (2)) AS t(v) GROUP BY v)
+        SELECT v, n FROM c GROUP BY v ORDER BY v";
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    use datafusion_common::{Dependency, FunctionalDependence, NullEquality};
+
+    let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let mut dependencies = vec![];
+    decoded.apply_with_subqueries(|node| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) = node {
+            dependencies.extend(scan.schema().functional_dependencies().iter().cloned());
+        }
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(
+        dependencies,
+        vec![
+            FunctionalDependence::new(vec![0], vec![0, 1], false)
+                .with_null_equality(NullEquality::NullEqualsNull)
+                .with_mode(Dependency::Single)
+        ]
+    );
+
+    roundtrip_materialized_cte(sql, 1).await
 }
 
 #[tokio::test]
