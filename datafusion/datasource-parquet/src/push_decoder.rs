@@ -45,7 +45,6 @@ use parquet::arrow::push_decoder::{
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::pruning::ParquetPruningPredicate;
-use crate::pruning::parquet_predicate_builder;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
@@ -224,13 +223,19 @@ impl RowGroupPruner {
             .is_some_and(|tracker| tracker.changed());
         let file_metadata = self.parquet_metadata.file_metadata();
         if self.needs_initial_build || dynamic_changed {
-            self.pruning_predicate = parquet_predicate_builder(
+            self.pruning_predicate = match ParquetPruningPredicate::try_new(
+                Arc::clone(&self.predicate),
                 &self.arrow_schema,
-                file_metadata.schema_descr(),
-            )
-            .with_error_counter(&self.predicate_creation_errors)
-            .with_max_in_list_size(self.max_in_list_size)
-            .build(Arc::clone(&self.predicate));
+                &file_metadata.schema_descr_ptr(),
+                self.max_in_list_size,
+            ) {
+                Ok(pp) => pp.map(Arc::new),
+                Err(e) => {
+                    debug!("Could not create pruning predicate for: {e}");
+                    self.predicate_creation_errors.add(1);
+                    None
+                }
+            };
             self.needs_initial_build = false;
         }
 
@@ -252,7 +257,7 @@ impl RowGroupPruner {
             ),
         };
 
-        match pp.prune(&stats) {
+        match pp.predicate().prune(&stats) {
             // `prune` returns `false` per container that the predicate proves
             // cannot contain matching rows. We can skip the run only when
             // every requested row group is in that state.

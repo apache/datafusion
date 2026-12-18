@@ -5,6 +5,7 @@
 //! Execution [`RuntimeEnv`] environment that manages access to object
 //! store, memory manager, disk manager.
 
+use crate::byte_size::format_byte_size;
 use crate::disk_manager::SpillingProgress;
 use crate::{
     disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode},
@@ -111,7 +112,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.memory_limit".to_string(),
                 value: memory_limit,
-                description: "Maximum memory limit for query execution. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory limit for query execution. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.memory_pool".to_string(),
@@ -121,7 +122,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.max_temp_directory_size".to_string(),
                 value: max_temp_directory_size,
-                description: "Maximum temporary file directory size. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum temporary file directory size. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.max_spill_merge_fan_in".to_string(),
@@ -136,12 +137,12 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.metadata_cache_limit".to_string(),
                 value: metadata_cache_limit,
-                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file metadata cache such as Parquet metadata. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_limit".to_string(),
                 value: list_files_cache_limit,
-                description: "Maximum memory to use for list files cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for list files cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
             ConfigEntry {
                 key: "datafusion.runtime.list_files_cache_ttl".to_string(),
@@ -151,7 +152,7 @@ impl RuntimeConfigValues {
             ConfigEntry {
                 key: "datafusion.runtime.file_statistics_cache_limit".to_string(),
                 value: file_statistics_cache_limit,
-                description: "Maximum memory to use for file statistics cache. Supports suffixes K (kilobytes), M (megabytes), and G (gigabytes) or '0' for 0. Example: '2G' for 2 gigabytes.",
+                description: "Maximum memory to use for file statistics cache. Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes.",
             },
         ]
     }
@@ -248,20 +249,6 @@ impl RuntimeEnv {
     /// Returns the current runtime configuration entries
     pub fn config_entries(&self) -> Vec<ConfigEntry> {
         use crate::memory_pool::MemoryLimit;
-
-        /// Convert bytes to a human-readable format
-        fn format_byte_size(size: u64) -> String {
-            const GB: u64 = 1024 * 1024 * 1024;
-            const MB: u64 = 1024 * 1024;
-            const KB: u64 = 1024;
-
-            match size {
-                s if s >= GB => format!("{}G", s / GB),
-                s if s >= MB => format!("{}M", s / MB),
-                s if s >= KB => format!("{}K", s / KB),
-                s => format!("{s}"),
-            }
-        }
 
         fn format_duration(duration: Duration) -> String {
             let total = duration.as_secs();
@@ -425,16 +412,31 @@ impl RuntimeEnvBuilder {
     ///
     /// Note DataFusion does not yet respect this limit in all cases.
     pub fn with_memory_limit(self, max_memory: usize, memory_fraction: f64) -> Self {
-        let pool_size = (max_memory as f64 * memory_fraction) as usize;
+        // f64 holds integers exactly only up to 2^53, so skip it for the
+        // common whole-limit case.
+        let pool_size = if memory_fraction == 1.0 {
+            max_memory
+        } else {
+            (max_memory as f64 * memory_fraction) as usize
+        };
         self.with_memory_pool(Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(pool_size),
             NonZeroUsize::new(5).unwrap(),
         )))
     }
 
+    /// [`Self::from_runtime_env`] keeps the disk manager but no builder for it,
+    /// so start from its settings to keep the ones a disk setter does not change
+    fn take_disk_manager_builder(&mut self) -> DiskManagerBuilder {
+        self.disk_manager_builder
+            .take()
+            .or_else(|| self.disk_manager.as_deref().map(DiskManager::to_builder))
+            .unwrap_or_default()
+    }
+
     /// Use the specified path to create any needed temporary files
     pub fn with_temp_file_path(mut self, path: impl Into<PathBuf>) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(
             builder.with_mode(DiskManagerMode::Directories(vec![path.into()])),
         )
@@ -442,7 +444,7 @@ impl RuntimeEnvBuilder {
 
     /// Specify a limit on the size of the temporary file directory in bytes
     pub fn with_max_temp_directory_size(mut self, size: u64) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_temp_directory_size(size))
     }
 
@@ -450,8 +452,32 @@ impl RuntimeEnvBuilder {
     ///
     /// A value of 0 means unlimited.
     pub fn with_max_spill_merge_fan_in(mut self, fan_in: usize) -> Self {
-        let builder = self.disk_manager_builder.take().unwrap_or_default();
+        let builder = self.take_disk_manager_builder();
         self.with_disk_manager_builder(builder.with_max_spill_merge_fan_in(fan_in))
+    }
+
+    /// Spill to a temporary directory chosen by the OS, keeping the maximum
+    /// temporary directory size and spill merge fan-in of the disk manager
+    ///
+    /// ```
+    /// # use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    /// let runtime = RuntimeEnvBuilder::new()
+    ///     .with_temp_file_path("/tmp/spill")
+    ///     .with_max_temp_directory_size(1024)
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let runtime = RuntimeEnvBuilder::from_runtime_env(&runtime)
+    ///     .with_max_spill_merge_fan_in(16)
+    ///     .with_os_temp_directory()
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(runtime.disk_manager.max_temp_directory_size(), 1024);
+    /// assert_eq!(runtime.disk_manager.max_spill_merge_fan_in(), 16);
+    /// ```
+    pub fn with_os_temp_directory(mut self) -> Self {
+        let builder = self.take_disk_manager_builder();
+        self.with_disk_manager_builder(builder.with_mode(DiskManagerMode::OsTmpDirectory))
     }
 
     /// Specify the limit of the file-embedded metadata cache, in bytes.

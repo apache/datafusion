@@ -363,6 +363,11 @@ SET datafusion.runtime.list_files_cache_ttl = '1m'
 statement ok
 RESET datafusion.runtime.list_files_cache_ttl
 
+query TT
+SHOW datafusion.runtime.list_files_cache_ttl
+----
+datafusion.runtime.list_files_cache_ttl NULL
+
 # reset invalid variable - typo in namespace
 statement error DataFusion error: Invalid or Unsupported Configuration: Could not find config namespace "dataexplosion"
 RESET dataexplosion.execution.batch_size
@@ -677,6 +682,19 @@ query TT
 SHOW datafusion.runtime.max_spill_merge_fan_in
 ----
 datafusion.runtime.max_spill_merge_fan_in 16
+
+# SET and RESET of one disk setting keep the others
+statement ok
+SET datafusion.runtime.temp_directory = './'
+
+statement ok
+RESET datafusion.runtime.temp_directory
+
+query TT
+SELECT name, value FROM information_schema.df_settings WHERE name IN ('datafusion.runtime.max_spill_merge_fan_in', 'datafusion.runtime.max_temp_directory_size') ORDER BY name
+----
+datafusion.runtime.max_spill_merge_fan_in 16
+datafusion.runtime.max_temp_directory_size 10G
 
 statement ok
 RESET datafusion.runtime.max_spill_merge_fan_in
@@ -1064,6 +1082,91 @@ SET datafusion.optimizer.default_filter_selectivity = 0
 statement ok
 SET datafusion.optimizer.default_filter_selectivity = 20
 
+
+# SHOW prints runtime byte sizes exactly, so SET parses the output back to the same byte count.
+
+statement ok
+SET datafusion.runtime.memory_limit = '1.5G'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1536M
+
+statement ok
+SET datafusion.runtime.memory_limit = '1536M'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1536M
+
+statement ok
+SET datafusion.runtime.memory_limit = '1G'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1G
+
+statement ok
+SET datafusion.runtime.memory_limit = '1025'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1025
+
+statement ok
+SET datafusion.runtime.memory_limit = '1.0009765625K'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 1025
+
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '2.5M'
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 2560K
+
+statement ok
+SET datafusion.runtime.max_temp_directory_size = '9007199254740993'
+
+query TT
+SHOW datafusion.runtime.max_temp_directory_size
+----
+datafusion.runtime.max_temp_directory_size 9007199254740993
+
+statement ok
+SET datafusion.runtime.memory_limit = '9007199254740993'
+
+query TT
+SHOW datafusion.runtime.memory_limit
+----
+datafusion.runtime.memory_limit 9007199254740993
+
+statement ok
+RESET datafusion.runtime.memory_limit
+
+statement ok
+RESET datafusion.runtime.max_temp_directory_size
+
+# SET rejects inputs that are not a plain number with an optional unit.
+statement error DataFusion error: Error during planning: Invalid value '1e3K' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = '1e3K'
+
+statement error DataFusion error: Error during planning: Invalid value '\+1K' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = '+1K'
+
+statement error DataFusion error: Error during planning: Invalid value 'NaNK' for 'datafusion.runtime.memory_limit': invalid byte size: expected digits
+SET datafusion.runtime.memory_limit = 'NaNK'
+
+statement error DataFusion error: Error during planning: Invalid value '1\.5' for 'datafusion.runtime.memory_limit': invalid byte size: a fraction needs a unit, expected K, M or G
+SET datafusion.runtime.memory_limit = '1.5'
 
 # Config reset
 statement ok

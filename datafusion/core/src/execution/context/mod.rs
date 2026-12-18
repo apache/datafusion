@@ -16,8 +16,8 @@ use crate::execution::session_state::SessionStateBuilder;
 use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
-        CatalogProvider, CatalogProviderFactory, CatalogProviderList, TableProvider,
-        TableProviderFactory,
+        CatalogProvider, CatalogProviderFactory, CatalogProviderList,
+        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -64,13 +64,14 @@ use datafusion_common::{
     tree_node::{TreeNodeRecursion, TreeNodeVisitor},
 };
 pub use datafusion_execution::TaskContext;
+use datafusion_execution::byte_size::parse_byte_size;
 use datafusion_execution::cache::cache_manager::{
     DEFAULT_FILE_STATISTICS_MEMORY_LIMIT, DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT,
     DEFAULT_LIST_FILES_CACHE_TTL, DEFAULT_METADATA_CACHE_LIMIT,
 };
 pub use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{
-    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerBuilder,
+    DEFAULT_MAX_SPILL_MERGE_FAN_IN, DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
 };
 use datafusion_execution::memory_pool::{
     FairSpillPool, MemoryLimit, MemoryPool, TrackConsumersPool,
@@ -314,8 +315,13 @@ impl SessionContext {
                 let schema = cat
                     .schema(schema_name.as_str())?
                     .ok_or_else(|| internal_datafusion_err!("Schema not found!"))?;
-                let lister = schema.downcast_ref::<ListingSchemaProvider>();
-                if let Some(lister) = lister {
+                let mut schema = schema.as_ref();
+                while let Some(wrapper) =
+                    schema.downcast_ref::<DynamicFileSchemaProvider>()
+                {
+                    schema = wrapper.inner();
+                }
+                if let Some(lister) = schema.downcast_ref::<ListingSchemaProvider>() {
                     lister.refresh(&self.state()).await?;
                 }
             }
@@ -1276,8 +1282,8 @@ impl SessionContext {
                 }
             }
             "max_temp_directory_size" => {
-                let directory_size = Self::parse_capacity_limit(variable, value)?;
-                builder.with_max_temp_directory_size(directory_size as u64)
+                let directory_size = Self::parse_byte_size_config(variable, value)?;
+                builder.with_max_temp_directory_size(directory_size)
             }
             "temp_directory" => builder.with_temp_file_path(value),
             "metadata_cache_limit" => {
@@ -1337,7 +1343,7 @@ impl SessionContext {
                     builder.with_max_temp_directory_size(DEFAULT_MAX_TEMP_DIRECTORY_SIZE);
             }
             "temp_directory" => {
-                builder.disk_manager_builder = Some(DiskManagerBuilder::default());
+                builder = builder.with_os_temp_directory();
             }
             "metadata_cache_limit" => {
                 builder = builder.with_metadata_cache_limit(DEFAULT_METADATA_CACHE_LIMIT);
@@ -1347,6 +1353,13 @@ impl SessionContext {
                     .with_object_list_cache_limit(DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT);
             }
             "list_files_cache_ttl" => {
+                // `CacheManager::try_new` keeps the cache's TTL when the config
+                // has none, so clear it on the cache
+                if let Some(cache) =
+                    state.runtime_env().cache_manager.get_list_files_cache()
+                {
+                    cache.update_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
+                }
                 builder =
                     builder.with_object_list_cache_ttl(DEFAULT_LIST_FILES_CACHE_TTL);
             }
@@ -1394,7 +1407,7 @@ impl SessionContext {
     /// );
     /// assert_eq!(
     ///     SessionContext::parse_memory_limit("1.5G").unwrap(),
-    ///     (1.5 * 1024.0 * 1024.0 * 1024.0) as usize
+    ///     1536 * 1024 * 1024
     /// );
     /// ```
     #[deprecated(
@@ -1402,33 +1415,17 @@ impl SessionContext {
         note = "please use `parse_capacity_limit` function instead."
     )]
     pub fn parse_memory_limit(limit: &str) -> Result<usize> {
-        if limit.trim().is_empty() {
-            return Err(plan_datafusion_err!("Empty limit value found!"));
-        }
-        let (unit_start, unit) = limit
-            .char_indices()
-            .next_back()
-            .ok_or_else(|| plan_datafusion_err!("Empty limit value found!"))?;
-        let number = &limit[..unit_start];
-        let number: f64 = number.parse().map_err(|_| {
-            plan_datafusion_err!("Failed to parse number from memory limit '{limit}'")
-        })?;
-        if number.is_sign_negative() || number.is_infinite() {
-            return Err(plan_datafusion_err!(
-                "Limit value should be positive finite number"
-            ));
-        }
-
-        match unit {
-            'K' => Ok((number * 1024.0) as usize),
-            'M' => Ok((number * 1024.0 * 1024.0) as usize),
-            'G' => Ok((number * 1024.0 * 1024.0 * 1024.0) as usize),
-            _ => plan_err!("Unsupported unit '{unit}' in memory limit '{limit}'"),
-        }
+        let bytes = parse_byte_size(limit)
+            .map_err(|e| plan_datafusion_err!("Invalid memory limit '{limit}': {e}"))?;
+        usize::try_from(bytes).map_err(|_| {
+            plan_datafusion_err!("Invalid memory limit '{limit}': the value is too large")
+        })
     }
 
     /// Parse capacity limit from string to number of bytes by allowing units: K, M and G.
-    /// Supports formats like '1.5G', '100M', '512K'. Capacity limit can be set to 0 with '0'.
+    /// Supports formats like '1.5G', '100M', '512K', and a plain byte count such as '1025'.
+    ///
+    /// See [`parse_byte_size`] for the exact grammar and rounding.
     ///
     /// # Examples
     /// ```
@@ -1440,42 +1437,22 @@ impl SessionContext {
     /// );
     /// assert_eq!(
     ///     SessionContext::parse_capacity_limit("datafusion.runtime.memory_limit", "1.5G").unwrap(),
-    ///     (1.5 * 1024.0 * 1024.0 * 1024.0) as usize
+    ///     1536 * 1024 * 1024
     /// );
     /// ```
     pub fn parse_capacity_limit(config_name: &str, limit: &str) -> Result<usize> {
-        if limit.trim().is_empty() {
-            return Err(plan_datafusion_err!(
-                "Empty limit value found for '{config_name}'"
-            ));
-        }
-        if limit == "0" {
-            return Ok(0);
-        }
-        let (unit_start, unit) = limit.char_indices().next_back().ok_or_else(|| {
-            plan_datafusion_err!("Empty limit value found for '{config_name}'")
-        })?;
-        let number = &limit[..unit_start];
-        let number: f64 = number.parse().map_err(|_| {
+        let bytes = Self::parse_byte_size_config(config_name, limit)?;
+        usize::try_from(bytes).map_err(|_| {
             plan_datafusion_err!(
-                "Failed to parse number from '{config_name}', limit '{limit}'"
+                "Invalid value '{limit}' for '{config_name}': the value is too large"
             )
-        })?;
-        if number.is_sign_negative() || number.is_infinite() {
-            return Err(plan_datafusion_err!(
-                "Limit value should be positive finite number for '{config_name}'"
-            ));
-        }
+        })
+    }
 
-        match unit {
-            'K' => Ok((number * 1024.0) as usize),
-            'M' => Ok((number * 1024.0 * 1024.0) as usize),
-            'G' => Ok((number * 1024.0 * 1024.0 * 1024.0) as usize),
-            _ => plan_err!(
-                "Unsupported unit '{unit}' in '{config_name}', limit '{limit}'. \
-            Unit must be one of: 'K', 'M', 'G'"
-            ),
-        }
+    fn parse_byte_size_config(config_name: &str, limit: &str) -> Result<u64> {
+        parse_byte_size(limit).map_err(|e| {
+            plan_datafusion_err!("Invalid value '{limit}' for '{config_name}': {e}")
+        })
     }
 
     fn parse_duration(config_name: &str, duration: &str) -> Result<Duration> {
@@ -3176,6 +3153,7 @@ mod tests {
     fn test_parse_memory_limit() {
         // Valid memory_limit
         for (limit, want) in [
+            ("0", 0),
             ("1.5K", (1.5 * 1024.0) as usize),
             ("2M", (2f64 * 1024.0 * 1024.0) as usize),
             ("1G", (1f64 * 1024.0 * 1024.0 * 1024.0) as usize),
@@ -3213,6 +3191,7 @@ mod tests {
         // Valid capacity_limit
         for (limit, want) in [
             ("0", 0),
+            ("1025", 1025),
             ("1.5K", (1.5 * 1024.0) as usize),
             ("2M", (2f64 * 1024.0 * 1024.0) as usize),
             ("1G", (1f64 * 1024.0 * 1024.0 * 1024.0) as usize),
@@ -3235,10 +3214,24 @@ mod tests {
             "1024B",
             "invalid_size",
             "1\u{b5}",
+            "99999999999999999999999G",
+            "1.5",
+            "1.K",
+            ".5K",
+            "1e3K",
+            "+1K",
+            "NaNK",
         ] {
             let have = SessionContext::parse_capacity_limit(MEMORY_LIMIT, limit);
             assert!(have.is_err());
             assert!(have.unwrap_err().to_string().contains(MEMORY_LIMIT));
         }
+
+        let err = SessionContext::parse_capacity_limit(MEMORY_LIMIT, "1B").unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: Invalid value '1B' for 'datafusion.runtime.memory_limit': \
+             invalid byte size: unsupported unit 'B', expected K, M or G"
+        );
     }
 }
