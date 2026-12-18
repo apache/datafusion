@@ -72,6 +72,34 @@ points, check for duplicates yourself before calling them.
 
 [#27384]: https://github.com/apache/datafusion/pull/27384
 
+### `INTERSECT ALL` and `EXCEPT ALL` preserve duplicate counts
+
+SQL `INTERSECT ALL` and `EXCEPT ALL`, `DataFrame::intersect`, and
+`DataFrame::except` now count rows on each side and expand the result with
+`unnest(range(..))`, returning `min(m, n)` copies for `INTERSECT ALL` and
+`max(m - n, 0)` for `EXCEPT ALL`. Previously they were planned as semi or anti
+joins and could return the wrong number of duplicate rows.
+
+A custom `ContextProvider` or `SessionState` that does not register the `count`
+aggregate and `range` scalar functions (for example one built with
+`SessionStateBuilder::new()` without `with_default_features()`) now returns a
+planning error for these queries. Custom providers must implement
+`ContextProvider::get_set_operation_functions` and return the built-in
+functions, not registry entries, because users can shadow them. Builds without
+default features must enable `nested_expressions`, or `range` is unavailable.
+Custom `SubstraitConsumer`s must also implement `get_set_operation_functions`,
+or multiset set operations return a planning error.
+
+`LogicalPlanBuilder::intersect` and `except` with `is_all = true` still build
+the old plan and do not preserve duplicate counts; use
+`LogicalPlanBuilder::intersect_all` and `except_all` instead.
+
+These plans contain `Unnest`, which the Substrait producer cannot serialize, so
+exporting them fails with `Unsupported plan type: Unnest` instead of exporting a
+plan with different results ([#26372]).
+
+[#26372]: https://github.com/apache/datafusion/issues/26372
+
 ### Substrait consumers use explicit scope context
 
 Custom relation and expression callbacks on `SubstraitConsumer` take a final
