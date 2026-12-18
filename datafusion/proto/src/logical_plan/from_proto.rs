@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Result, ScalarValue, SplitPoint, TableReference, exec_datafusion_err, internal_err,
     plan_datafusion_err,
@@ -191,6 +192,11 @@ pub fn parse_expr(
             let scalar_value: ScalarValue = literal.try_into()?;
             Ok(Expr::Literal(scalar_value, None))
         }
+        ExprType::LiteralWithMetadata(protobuf::LiteralNode { value, metadata }) => {
+            let scalar_value: ScalarValue = value.as_ref().required("value")?;
+            let metadata = (!metadata.is_empty()).then(|| FieldMetadata::from(metadata));
+            Ok(Expr::Literal(scalar_value, metadata))
+        }
         ExprType::WindowExpr(expr) => {
             let window_function = expr
                 .window_function
@@ -264,15 +270,26 @@ pub fn parse_expr(
 
             builder.build().map_err(Error::DataFusionError)
         }
-        ExprType::Alias(alias) => Ok(Expr::Alias(Alias::new(
-            parse_required_expr(alias.expr.as_deref(), ctx, "expr", codec)?,
-            alias
-                .relation
-                .first()
-                .map(|r| TableReference::try_from(r.clone()))
-                .transpose()?,
-            alias.alias.clone(),
-        ))),
+        ExprType::Alias(alias) => {
+            let protobuf::AliasNode {
+                expr,
+                alias,
+                relation,
+                metadata,
+            } = alias.as_ref();
+            let metadata = (!metadata.is_empty()).then(|| FieldMetadata::from(metadata));
+            Ok(Expr::Alias(
+                Alias::new(
+                    parse_required_expr(expr.as_deref(), ctx, "expr", codec)?,
+                    relation
+                        .first()
+                        .map(|r| TableReference::try_from(r.clone()))
+                        .transpose()?,
+                    alias.clone(),
+                )
+                .with_metadata(metadata),
+            ))
+        }
         ExprType::IsNullExpr(is_null) => Ok(Expr::IsNull(Box::new(parse_required_expr(
             is_null.expr.as_deref(),
             ctx,

@@ -15,6 +15,7 @@ use arrow::util::display::{ArrayFormatterFactory, DurationFormat, FormatOptions}
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
+use datafusion_common::metadata::has_extension_type_metadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
@@ -130,6 +131,17 @@ impl Hash for OwnedCastOptions {
 /// (e.g., `List<Struct>`, `Dictionary<_, Struct>`).
 fn can_cast_named_struct_types(source: &DataType, target: &DataType) -> bool {
     validate_data_type_compatibility("", source, target).is_ok()
+}
+
+/// Planning-time check shared by CAST and TRY_CAST. Struct casts (including
+/// nested ones) are checked by field name, matching `ColumnarValue::cast_to`
+/// at runtime.
+pub(crate) fn can_plan_cast(source: &DataType, target: &DataType) -> bool {
+    if requires_nested_struct_cast(source, target) {
+        can_cast_named_struct_types(source, target)
+    } else {
+        can_cast_types(source, target)
+    }
 }
 
 /// CAST expression casts an expression to a specific data type and returns a runtime error on invalid cast
@@ -815,13 +827,7 @@ pub fn cast_with_options(
         return Ok(Arc::clone(&expr));
     }
 
-    let can_build_cast = if requires_nested_struct_cast(&expr_type, &cast_type) {
-        can_cast_named_struct_types(&expr_type, &cast_type)
-    } else {
-        can_cast_types(&expr_type, &cast_type)
-    };
-
-    if !can_build_cast {
+    if !can_plan_cast(&expr_type, &cast_type) {
         return not_impl_err!("Unsupported CAST from {expr_type} to {cast_type}");
     }
 
@@ -857,26 +863,12 @@ pub fn cast_with_target_field(
     // Otherwise we need the CastExpr to strip extension metadata from the source.
     if expr_type == *cast_type && is_type_only {
         let source_field = expr.return_field(input_schema)?;
-        let has_extension_metadata = source_field
-            .metadata()
-            .contains_key(EXTENSION_TYPE_NAME_KEY);
-        if !has_extension_metadata {
+        if !has_extension_type_metadata(source_field.metadata()) {
             return Ok(Arc::clone(&expr));
         }
     }
 
-    let can_build_cast = if requires_nested_struct_cast(&expr_type, cast_type) {
-        // Allow casts involving structs (including nested inside Lists, Dictionaries,
-        // etc.) that pass name-based compatibility validation. This validation is
-        // applied at planning time (now) to fail fast, rather than deferring errors
-        // to execution time. The name-based casting logic will be executed at runtime
-        // via ColumnarValue::cast_to.
-        can_cast_named_struct_types(&expr_type, cast_type)
-    } else {
-        can_cast_types(&expr_type, cast_type)
-    };
-
-    if !can_build_cast {
+    if !can_plan_cast(&expr_type, cast_type) {
         return not_impl_err!("Unsupported CAST from {expr_type} to {cast_type}");
     }
 
