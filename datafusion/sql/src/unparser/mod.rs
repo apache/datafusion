@@ -49,6 +49,7 @@ pub mod extension_unparser;
 pub struct Unparser<'a> {
     dialect: &'a dyn Dialect,
     pretty: bool,
+    explicit_joins: bool,
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
     names: Option<Arc<scope::PlanNames>>,
     ctes: HashSet<MaterializedCteId>,
@@ -65,6 +66,7 @@ impl<'a> Unparser<'a> {
         Self {
             dialect,
             pretty: false,
+            explicit_joins: false,
             extension_unparsers: vec![],
             outer_aggregates: None,
             names: None,
@@ -87,6 +89,7 @@ impl<'a> Unparser<'a> {
         Self {
             dialect: self.dialect,
             pretty: self.pretty,
+            explicit_joins: self.explicit_joins,
             extension_unparsers: self.extension_unparsers.clone(),
             outer_aggregates: self.outer_aggregates.clone(),
             names: self.names.clone(),
@@ -137,6 +140,34 @@ impl<'a> Unparser<'a> {
     /// [`Expr`]: datafusion_expr::Expr
     pub fn with_pretty(mut self, pretty: bool) -> Self {
         self.pretty = pretty;
+        self
+    }
+
+    /// Write ordinary semi and anti joins as explicit SQL joins.
+    ///
+    /// The default uses subqueries such as `EXISTS` for portability. Enable
+    /// this option to inspect a decorrelated [logical plan](datafusion_expr::LogicalPlan)
+    /// or to target an engine that supports explicit `SEMI JOIN` and
+    /// `ANTI JOIN` on either side. A subquery in the plan stays a subquery.
+    /// Mark joins and null-aware joins still use predicates because a plain
+    /// semi or anti join would lose the mark column or SQL's unknown result.
+    ///
+    /// ```
+    /// use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
+    /// use datafusion_sql::unparser::Unparser;
+    /// # fn main() -> datafusion_common::Result<()> {
+    /// let students = LogicalPlanBuilder::values(vec![vec![lit(1)]])?.alias("s")?;
+    /// let exams = LogicalPlanBuilder::values(vec![vec![lit(1)]])?.alias("e")?;
+    /// let plan = students
+    ///     .join_on(exams.build()?, JoinType::LeftSemi, [col("s.column1").eq(col("e.column1"))])?
+    ///     .build()?;
+    /// let sql = Unparser::default().with_explicit_joins(true).plan_to_sql(&plan)?;
+    /// assert!(sql.to_string().contains("LEFT SEMI JOIN"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_explicit_joins(mut self, explicit: bool) -> Self {
+        self.explicit_joins = explicit;
         self
     }
 

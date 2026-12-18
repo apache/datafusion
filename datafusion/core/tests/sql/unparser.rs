@@ -2083,8 +2083,206 @@ async fn join_context() -> Result<SessionContext> {
     Ok(ctx)
 }
 
+#[tokio::test]
+async fn flattened_join_keeps_outermost_alias() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE students AS VALUES (1), (2)").await?;
+    ctx.sql("CREATE TABLE exams AS VALUES (1, 60), (2, 80)")
+        .await?;
+    assert_join_roundtrip_in(
+        &ctx,
+        "SELECT s.column1 AS student, x.column1 AS exam
+         FROM students s
+         CROSS JOIN LATERAL (
+             SELECT e.column1, e.column2 FROM exams e
+             WHERE e.column1 = s.column1 OR e.column2 > 70
+         ) x
+         ORDER BY student, exam",
+        &[
+            "+---------+------+",
+            "| student | exam |",
+            "+---------+------+",
+            "| 1       | 1    |",
+            "| 1       | 2    |",
+            "| 2       | 2    |",
+            "+---------+------+",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn explicit_joins_follow_the_current_plan() -> Result<()> {
+    let ctx = join_context().await?;
+    ctx.sql("CREATE TABLE students AS VALUES (1), (1), (2), (NULL)")
+        .await?;
+    ctx.sql("CREATE TABLE exams AS VALUES (1), (1), (NULL)")
+        .await?;
+    let frame = ctx
+        .sql(
+            "SELECT s.column1 FROM students s
+             WHERE EXISTS (SELECT 1 FROM exams e WHERE e.column1 = s.column1)",
+        )
+        .await?;
+    let writer = Unparser::default().with_explicit_joins(true);
+    let raw = writer.plan_to_sql(frame.logical_plan())?.to_string();
+    assert!(raw.contains("EXISTS"), "{raw}");
+    let optimized = frame.into_optimized_plan()?;
+    let portable = plan_to_sql(&optimized)?.to_string();
+    assert!(portable.contains("EXISTS"), "{portable}");
+    let sql = writer.plan_to_sql(&optimized)?.to_string();
+    assert!(
+        sql.contains("LEFT SEMI JOIN") && !sql.contains("EXISTS"),
+        "{sql}"
+    );
+    let restored = ctx.sql(&sql).await?;
+    assert_output_schema(
+        "explicit join",
+        &sql,
+        optimized.schema().as_arrow(),
+        restored.schema().as_arrow(),
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+",
+            "| column1 |",
+            "+---------+",
+            "| 1       |",
+            "| 1       |",
+            "+---------+"
+        ],
+        &restored.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_joins_keep_filters_on_their_inputs() -> Result<()> {
+    let ctx = join_context().await?;
+    let writer = Unparser::default().with_explicit_joins(true);
+    for (kind, retained, expected) in [
+        ("LEFT SEMI", "l", "2"),
+        ("LEFT ANTI", "l", "3"),
+        ("RIGHT SEMI", "r", "2"),
+        ("RIGHT ANTI", "r", "4"),
+    ] {
+        let query = format!(
+            "SELECT {retained}.k FROM
+             (SELECT k FROM (VALUES (1), (2), (3)) t(k) WHERE k > 1) l
+             {kind} JOIN
+             (SELECT k FROM (VALUES (1), (2), (4)) t(k) WHERE k > 1) r
+             ON l.k = r.k"
+        );
+        let plan = ctx.sql(&query).await?.into_optimized_plan()?;
+        let sql = writer.plan_to_sql(&plan)?.to_string();
+        assert!(sql.contains(&format!("{kind} JOIN")), "{sql}");
+        let rows = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&rows)?.to_string(),
+            format!("+---+\n| k |\n+---+\n| {expected} |\n+---+"),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_anti_join_with_pushed_filters() -> Result<()> {
+    use datafusion::datasource::provider_as_source;
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, TableScanBuilder, col};
+
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE students AS VALUES (1), (2), (3)")
+        .await?;
+    ctx.sql("CREATE TABLE exams AS VALUES (2, 60), (3, 80)")
+        .await?;
+    let students = TableScanBuilder::new(
+        "students",
+        provider_as_source(ctx.table_provider("students").await?),
+    )
+    .with_filters(vec![col("students.column1").gt(lit(1_i64))])
+    .build()?;
+    let exams = TableScanBuilder::new(
+        "exams",
+        provider_as_source(ctx.table_provider("exams").await?),
+    )
+    .with_projection(Some(vec![0]))
+    .with_filters(vec![col("exams.column2").gt(lit(70_i64))])
+    .build()?;
+    let plan = LogicalPlanBuilder::table_scan(students)?
+        .alias("s")?
+        .join(
+            LogicalPlanBuilder::table_scan(exams)?.alias("e")?.build()?,
+            JoinType::LeftAnti,
+            (vec!["s.column1"], vec!["e.column1"]),
+            None,
+        )?
+        .build()?;
+    let sql = Unparser::default()
+        .with_explicit_joins(true)
+        .plan_to_sql(&plan)?
+        .to_string();
+    let rows = ctx
+        .sql(&sql)
+        .await
+        .map_err(|e| e.context(sql))?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+",
+            "| column1 |",
+            "+---------+",
+            "| 2       |",
+            "+---------+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_joins_keep_mark_and_null_aware_predicates() -> Result<()> {
+    let ctx = join_context().await?;
+    let writer = Unparser::default().with_explicit_joins(true);
+    let plan = ctx
+        .sql(
+            "SELECT o.k FROM (VALUES (1), (2), (NULL)) o(k)
+             WHERE o.k NOT IN (SELECT i.k FROM (VALUES (1), (NULL)) i(k))",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let sql = writer.plan_to_sql(&plan)?.to_string();
+    assert!(
+        sql.contains("NOT IN") && !sql.contains("ANTI JOIN"),
+        "{sql}"
+    );
+    assert_eq!(ctx.sql(&sql).await?.count().await?, 0);
+    let plan = ctx
+        .sql(
+            "SELECT EXISTS (SELECT 1 FROM (VALUES (2)) i(k) WHERE i.k = o.k) AS found
+             FROM (VALUES (1), (2)) o(k)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let sql = writer.plan_to_sql(&plan)?.to_string();
+    assert!(sql.contains("EXISTS"), "{sql}");
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+-------+",
+            "| found |",
+            "+-------+",
+            "| false |",
+            "| true  |",
+            "+-------+"
+        ],
+        &ctx.sql(&sql).await?.collect().await?
+    );
+    Ok(())
+}
+
 // For each correlated operator, use different values in same-named columns
-// and include a LIMIT 0 case. Both SQL modes must preserve the public schema
+// and include a LIMIT 0 case. All SQL modes must preserve the public schema
 // even when there are no batches. Use join_roundtrips and compare sorted
 // results when the query leaves row order unspecified.
 async fn assert_join_roundtrip(sql: &str, expected: &[&str]) -> Result<()> {
@@ -2183,11 +2381,14 @@ async fn join_roundtrips(
         optimized.schema().as_arrow(),
     );
     let mut frames = vec![];
-    for (mode, source, expected) in [
-        ("original SQL", original, public),
-        ("optimized SQL", &optimized, &expected_plan),
+    for (mode, source, expected, explicit) in [
+        ("original SQL", original, public, false),
+        ("optimized SQL", &optimized, &expected_plan, false),
+        ("explicit joins", &optimized, &expected_plan, true),
     ] {
-        let query = plan_to_sql(source)
+        let query = Unparser::default()
+            .with_explicit_joins(explicit)
+            .plan_to_sql(source)
             .map_err(|e| e.context(format!("{mode}: {sql}")))?
             .to_string();
         let restored = ctx
@@ -3907,22 +4108,63 @@ async fn roundtrip_join_scalar_source() -> Result<()> {
 }
 
 #[tokio::test]
-async fn roundtrip_join_marks_in_projection() -> Result<()> {
+async fn roundtrip_tuple_membership() -> Result<()> {
     assert_join_roundtrip(
-        "SELECT o.k, 1 NOT IN (
-             SELECT i.v FROM (VALUES (1, NULL), (2, 1)) i(k, v) WHERE i.k = o.k
-         ) AS absent FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k",
+        "SELECT o.k, (o.x, o.y) NOT IN (
+             SELECT i.x, i.y FROM (VALUES (1, 2, 3), (2, 4, NULL)) i(k, x, y)
+             WHERE i.k = o.k
+         ) AS absent
+         FROM (VALUES (1, 2, 3), (2, 4, 8), (3, NULL, 1)) o(k, x, y)
+         ORDER BY o.k",
         &[
             "+---+--------+",
             "| k | absent |",
             "+---+--------+",
-            "| 1 |        |",
-            "| 2 | false  |",
+            "| 1 | false  |",
+            "| 2 |        |",
             "| 3 | true   |",
             "+---+--------+",
         ],
     )
     .await
+}
+
+#[tokio::test]
+async fn roundtrip_join_marks_in_projection() -> Result<()> {
+    use datafusion::optimizer::{
+        Optimizer, decorrelate_predicate_subquery::DecorrelatePredicateSubquery,
+    };
+
+    let sql = "SELECT o.k, 1 NOT IN (
+             SELECT i.v FROM (VALUES (1, NULL), (2, 1)) i(k, v) WHERE i.k = o.k
+         ) AS absent FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k";
+    let expected = [
+        "+---+--------+",
+        "| k | absent |",
+        "+---+--------+",
+        "| 1 |        |",
+        "| 2 | false  |",
+        "| 3 | true   |",
+        "+---+--------+",
+    ];
+    let ctx = join_context().await?;
+    assert_join_roundtrip_in(&ctx, sql, &expected).await?;
+
+    // Isolate the predicate rule. Top-down analysis can consume this subquery
+    // first, and equijoin extraction would move the keys from the filter to ON.
+    let state = ctx.state();
+    let optimizer =
+        Optimizer::with_rules(vec![Arc::new(DecorrelatePredicateSubquery::new())]);
+    let plan =
+        optimizer.optimize(state.create_logical_plan(sql).await?, &state, |_, _| {})?;
+    assert!(plan.display_indent().to_string().contains("LeftMark Join"));
+    let generated = Unparser::default()
+        .with_explicit_joins(true)
+        .plan_to_sql(&plan)?
+        .to_string();
+    let rows = ctx.sql(&generated).await?.collect().await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+    Ok(())
 }
 
 #[tokio::test]

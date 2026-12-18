@@ -110,6 +110,11 @@ pub(super) enum SelectInputs {
     #[default]
     Inline,
     Join(Arc<[Self; 2]>),
+    // ON sees both inputs. Only the retained input is in scope above the join.
+    SemiAnti {
+        inputs: Arc<[Self; 2]>,
+        retain_left: bool,
+    },
     Mark(Arc<MarkInput>),
     Passthrough(Arc<Self>),
     Derived(Arc<InputFields>),
@@ -265,6 +270,13 @@ impl SelectInputs {
         match self {
             Self::Inline => Ok(None),
             Self::Passthrough(input) => input.resolve(column),
+            Self::SemiAnti {
+                inputs,
+                retain_left,
+            } => {
+                let [left, right] = inputs.as_ref();
+                if *retain_left { left } else { right }.resolve(column)
+            }
             Self::Mark(mark) => {
                 let Some(slot) = mark.schema.maybe_index_of_column(column) else {
                     return Ok(None);
@@ -334,7 +346,7 @@ impl Unparser<'_> {
 
     pub(super) fn join_inputs(&self) -> Option<[Self; 2]> {
         match &self.inputs {
-            SelectInputs::Join(inputs) => {
+            SelectInputs::Join(inputs) | SelectInputs::SemiAnti { inputs, .. } => {
                 // A lateral query on the right may still refer to the left
                 // occurrence after that input acquired a derived table alias.
                 let mut right = self.with_inputs(&inputs[1]);
@@ -630,6 +642,18 @@ impl Unparser<'_> {
                 ));
             }
             LogicalPlan::Join(join) => {
+                if self.use_explicit_join(join) {
+                    let retain_left =
+                        matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+                    let inputs = [
+                        self.bind_semi_anti_input(&join.left, &join.right, retain_left)?,
+                        self.bind_semi_anti_input(&join.right, &join.left, !retain_left)?,
+                    ];
+                    return Ok(SelectInputs::SemiAnti {
+                        inputs: Arc::new(inputs),
+                        retain_left,
+                    });
+                }
                 if let Some((retained, tested)) = Self::existence_inputs(join) {
                     let mark = matches!(
                         join.join_type,
@@ -731,6 +755,50 @@ impl Unparser<'_> {
             }
         }
         Ok(SelectInputs::Inline)
+    }
+
+    fn bind_semi_anti_input(
+        &mut self,
+        input: &LogicalPlan,
+        other: &LogicalPlan,
+        retained: bool,
+    ) -> Result<SelectInputs> {
+        // Keep the original qualifiers when the output includes both l.k
+        // and r.k. A single derived table would hide their owners.
+        if matches!(
+            input,
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
+        ) || (retained && has_multiple_qualifiers(input.schema()))
+        {
+            return self.bind_select_inputs(input, true, MarkUse::Field);
+        }
+        // A tested-side filter cannot be lifted to WHERE. A retained-side
+        // filter in ON would bring rejected rows back in an anti join.
+        // An alias alone does not isolate filters pushed into a scan.
+        let mut source = input;
+        let mut qualifier = None;
+        while let LogicalPlan::SubqueryAlias(alias) = source {
+            qualifier.get_or_insert(&alias.alias);
+            source = &alias.input;
+        }
+        if let LogicalPlan::TableScan(scan) = source {
+            qualifier.get_or_insert(&scan.table_name);
+        }
+        let alias = if let Some(name) = qualifier
+            && !other.schema().iter().any(|(q, _)| q == Some(name))
+        {
+            if matches!(source, LogicalPlan::TableScan(scan)
+                if scan.filters.is_empty() && scan.fetch.is_none() && scan.skip.is_none())
+            {
+                return Ok(SelectInputs::Inline);
+            }
+            name.table().to_owned()
+        } else {
+            self.next_input_name("__input")?
+        };
+        Ok(SelectInputs::DerivedJoinInput(
+            self.derived_fields(input.schema(), alias)?,
+        ))
     }
 
     pub(super) fn bind_tested_input(

@@ -38,7 +38,10 @@ use datafusion_common::{
 use datafusion_expr::{
     Between, BinaryExpr, Case, Cast, Expr, GroupingSet, Like, LogicalPlan, Operator,
     TryCast,
-    expr::{Alias, Exists, InList, ScalarFunction, SetQuantifier, Sort, WindowFunction},
+    expr::{
+        Alias, Exists, InList, ScalarFunction, SetQuantifier, Sort, WindowFunction,
+        in_subquery_tuple_values,
+    },
 };
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::tokenizer::Span;
@@ -531,17 +534,26 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Subquery(sub_query))
             }
             Expr::InSubquery(insubq) => {
-                let inexpr = Box::new(self.predicate_operand(&insubq.expr)?);
-                let sub_statement = self
-                    .correlated_query()
-                    .plan_to_sql(insubq.subquery.subquery.as_ref())?;
+                let input = &insubq.subquery.subquery;
+                // Only a multi-column subquery compares a tuple element by
+                // element. A single struct-valued column stays one operand.
+                let value = match in_subquery_tuple_values(&insubq.expr, input)? {
+                    Some(values) => ast::Expr::Tuple(
+                        values
+                            .iter()
+                            .map(|expr| self.expr_to_sql_inner(expr))
+                            .collect::<Result<_>>()?,
+                    ),
+                    None => self.predicate_operand(&insubq.expr)?,
+                };
+                let sub_statement = self.correlated_query().plan_to_sql(input)?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
                 };
                 Ok(ast::Expr::InSubquery {
-                    expr: inexpr,
+                    expr: Box::new(value),
                     subquery: sub_query,
                     negated: insubq.negated,
                 })

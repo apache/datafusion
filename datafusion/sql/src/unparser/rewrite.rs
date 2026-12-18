@@ -18,6 +18,9 @@ use datafusion_expr::logical_plan::{
     InvariantLevel, MaterializedCte, MaterializedCtePlan, Subquery,
 };
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_expr::utils::{
+    conjunction, find_valid_equijoin_key_pair, split_conjunction_owned,
+};
 use datafusion_expr::{
     Expr, ExprSchemable, Join, JoinConstraint, LogicalPlan, LogicalPlanBuilder, Operator,
     Projection, Sort, SortExpr, UserDefinedLogicalNodeCore, cast, lit, when,
@@ -388,20 +391,26 @@ fn restore_scalar_subquery(
 pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.clone();
     let transformed_plan = plan.transform_up(|plan| match plan {
-        LogicalPlan::Join(_) => plan.map_children(|input| {
-            if matches!(input, LogicalPlan::Window(_)) {
-                return Ok(Transformed::yes(project_window_columns(Arc::new(input))?));
-            }
-            // A join reads the groups and aggregate values in schema order.
-            // Without its own SELECT, the aggregate would group the joined rows.
-            if matches!(input, LogicalPlan::Aggregate(_)) {
-                let columns = input.schema().columns();
-                let projection =
-                    LogicalPlanBuilder::from(input).project(columns)?.build()?;
-                return Ok(Transformed::yes(projection));
-            }
-            Ok(Transformed::no(input))
-        }),
+        LogicalPlan::Join(join) => {
+            restore_membership_keys(join)?.transform_data(|plan| {
+                plan.map_children(|input| {
+                    if matches!(input, LogicalPlan::Window(_)) {
+                        return Ok(Transformed::yes(project_window_columns(Arc::new(
+                            input,
+                        ))?));
+                    }
+                    // A join reads the groups and aggregate values in schema order.
+                    // Without its own SELECT, the aggregate would group the joined rows.
+                    if matches!(input, LogicalPlan::Aggregate(_)) {
+                        let columns = input.schema().columns();
+                        let projection =
+                            LogicalPlanBuilder::from(input).project(columns)?.build()?;
+                        return Ok(Transformed::yes(projection));
+                    }
+                    Ok(Transformed::no(input))
+                })
+            })
+        }
         LogicalPlan::Extension(ref extension) => {
             let Some(expansion) = extension
                 .node
@@ -460,6 +469,37 @@ pub(super) fn normalize_for_sql(plan: &LogicalPlan) -> Result<LogicalPlan> {
             _ => Ok(Transformed::no(plan)),
         })
         .data()
+}
+
+// Before equijoin extraction, Join::null_aware_value_keys counts the leading
+// equalities in the filter. Only those belong in IN. The remaining conjuncts
+// restrict the subquery, including any equalities on correlation columns.
+fn restore_membership_keys(mut join: Join) -> Result<Transformed<LogicalPlan>> {
+    if !join.null_aware || !join.on.is_empty() || join.null_aware_value_keys == 0 {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+    let mut predicates = join
+        .filter
+        .take()
+        .into_iter()
+        .flat_map(split_conjunction_owned);
+    for _ in 0..join.null_aware_value_keys {
+        if let Some(Expr::BinaryExpr(eq)) = predicates.next()
+            && eq.op == Operator::Eq
+            && let Some(keys) = find_valid_equijoin_key_pair(
+                &eq.left,
+                &eq.right,
+                join.left.schema(),
+                join.right.schema(),
+            )?
+        {
+            join.on.push(keys);
+        } else {
+            return not_impl_err!("Cannot identify null-aware membership keys");
+        }
+    }
+    join.filter = conjunction(predicates);
+    Ok(Transformed::yes(LogicalPlan::Join(join)))
 }
 
 // DISTINCT ON partitions a window directly. INTERSECT ALL and EXCEPT ALL

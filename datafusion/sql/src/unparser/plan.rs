@@ -769,6 +769,7 @@ impl Unparser<'_> {
             }));
         }
         if let LogicalPlan::Join(join) = plan
+            && !self.use_explicit_join(join)
             && let LogicalPlan::Distinct(Distinct::All(left)) = join.left.as_ref()
             && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
             && join.filter.is_none()
@@ -1348,6 +1349,18 @@ impl Unparser<'_> {
         self.project_window_output(&window_expr, select, None)
     }
 
+    pub(super) fn use_explicit_join(&self, join: &Join) -> bool {
+        self.explicit_joins
+            && !join.null_aware
+            && matches!(
+                join.join_type,
+                JoinType::LeftSemi
+                    | JoinType::LeftAnti
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+            )
+    }
+
     pub(super) fn existence_inputs(join: &Join) -> Option<(&LogicalPlan, &LogicalPlan)> {
         match join.join_type {
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
@@ -1556,17 +1569,22 @@ impl Unparser<'_> {
         relation: &mut RelationBuilder,
     ) -> Result<()> {
         let projected = select.already_projected();
-        crate::stack::maybe_grow(|| match plan {
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
-                self.materialized_cte_to_sql(cte, query, select, relation)
+        crate::stack::maybe_grow(|| {
+            if projected && let SelectInputs::DerivedJoinInput(fields) = &self.inputs {
+                return self.derive_bound_input(plan, relation, fields);
             }
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
-                self.materialized_scan_to_sql(scan, select, relation)
+            match plan {
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                    self.materialized_cte_to_sql(cte, query, select, relation)
+                }
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => {
+                    self.materialized_scan_to_sql(scan, select, relation)
+                }
+                LogicalPlan::RecursiveQuery(recursive) => {
+                    self.recursive_query_to_sql(recursive, query, relation)
+                }
+                _ => self.select_to_sql_inner(plan, query, select, relation),
             }
-            LogicalPlan::RecursiveQuery(recursive) => {
-                self.recursive_query_to_sql(recursive, query, relation)
-            }
-            _ => self.select_to_sql_inner(plan, query, select, relation),
         })?;
         // Only a complete input can supply an implicit star. Operators that
         // choose fields must account for their own output before returning.
@@ -1599,11 +1617,6 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
-        if select.already_projected()
-            && let SelectInputs::DerivedJoinInput(fields) = &self.inputs
-        {
-            return self.derive_bound_input(plan, relation, fields);
-        }
         match plan {
             LogicalPlan::TableScan(scan) => {
                 self.table_scan_to_sql(scan, plan, query, select, relation)
@@ -1929,9 +1942,11 @@ impl Unparser<'_> {
                         }
                         return self.derive_bound_input(plan, relation, fields);
                     }
-                    return self.existence_join_to_sql(
-                        join, retained, tested, query, select, relation,
-                    );
+                    if !self.use_explicit_join(join) {
+                        return self.existence_join_to_sql(
+                            join, retained, tested, query, select, relation,
+                        );
+                    }
                 }
 
                 let (left_plan, right_plan) = (&join.left, &join.right);
@@ -1974,7 +1989,11 @@ impl Unparser<'_> {
                     &right_plan,
                 )?;
                 let left_plan =
-                    Self::unwrap_qualified_passthrough_join_projection(left_plan);
+                    if matches!(left.inputs, SelectInputs::DerivedJoinInput(_)) {
+                        left_plan
+                    } else {
+                        Self::unwrap_qualified_passthrough_join_projection(left_plan)
+                    };
                 left.select_to_sql_recursively(
                     left_plan.as_ref(),
                     query,
@@ -2007,6 +2026,7 @@ impl Unparser<'_> {
                 }
 
                 let join_constraint = self.join_constraint_to_sql(
+                    [left, right],
                     join.join_constraint,
                     &join.on,
                     join_filters.as_ref(),
@@ -2533,6 +2553,7 @@ impl Unparser<'_> {
         } else if constraint == JoinConstraint::On
             && let (Some(left_width), Some(right_width)) =
                 (full_scan(left), full_scan(right))
+            && left_width + right_width == schema.fields().len()
         {
             select.project_source(left_width + right_width);
             return Ok(());
@@ -2616,6 +2637,7 @@ impl Unparser<'_> {
             return internal_err!("Failed to build ASOF right relation");
         };
         let constraint = self.join_constraint_to_sql(
+            [left, right],
             join.join_constraint,
             &join.on,
             None,
@@ -2998,6 +3020,9 @@ impl Unparser<'_> {
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
     ) -> Result<Option<RelationBuilder>> {
+        if matches!(self.inputs, SelectInputs::DerivedJoinInput(_)) {
+            return Ok(None);
+        }
         let join_plan = match plan {
             LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => plan,
             LogicalPlan::Projection(projection)
@@ -3313,10 +3338,10 @@ impl Unparser<'_> {
         join_type: JoinType,
         constraint: ast::JoinConstraint,
     ) -> Result<ast::JoinOperator> {
-        // SQL requires an outer join condition even when optimization
+        // Only an inner join can be written as CROSS JOIN when the optimizer
         // has removed a true predicate.
         let constraint = match constraint {
-            ast::JoinConstraint::None if join_type.is_outer() => {
+            ast::JoinConstraint::None if join_type != JoinType::Inner => {
                 ast::JoinConstraint::On(ast::Expr::value(ast::Value::Boolean(true)))
             }
             constraint => constraint,
@@ -3397,12 +3422,16 @@ impl Unparser<'_> {
 
     fn join_constraint_to_sql(
         &self,
+        inputs: [&Self; 2],
         constraint: JoinConstraint,
         conditions: &[(Expr, Expr)],
         filter: Option<&Expr>,
         equality: NullEquality,
     ) -> Result<ast::JoinConstraint> {
+        let semi_anti = matches!(self.inputs, SelectInputs::SemiAnti { .. });
+        let [lhs, rhs] = if semi_anti { inputs } else { [self, self] };
         if constraint == JoinConstraint::Using
+            && !semi_anti
             && !conditions.is_empty()
             && filter.is_none()
             && equality == NullEquality::NullEqualsNothing
@@ -3413,8 +3442,8 @@ impl Unparser<'_> {
         let mut predicate = None;
         for (left, right) in conditions {
             let key = self.join_key_to_sql(
-                self.predicate_operand(left)?,
-                self.predicate_operand(right)?,
+                lhs.predicate_operand(left)?,
+                rhs.predicate_operand(right)?,
                 equality,
             )?;
             predicate = Some(match predicate {
@@ -3423,9 +3452,16 @@ impl Unparser<'_> {
             });
         }
         if let Some(filter) = filter {
+            let scope = match &self.inputs {
+                SelectInputs::SemiAnti { inputs, .. } => {
+                    Some(self.with_inputs(&SelectInputs::Join(Arc::clone(inputs))))
+                }
+                _ => None,
+            };
+            let both = scope.as_ref().unwrap_or(self);
             predicate = Some(match predicate {
-                Some(expr) => self.and_op_to_sql(expr, self.expr_to_sql_inner(filter)?),
-                None => self.expr_to_sql(filter)?,
+                Some(expr) => self.and_op_to_sql(expr, both.expr_to_sql_inner(filter)?),
+                None => both.expr_to_sql(filter)?,
             });
         }
         Ok(predicate.map_or(ast::JoinConstraint::None, ast::JoinConstraint::On))

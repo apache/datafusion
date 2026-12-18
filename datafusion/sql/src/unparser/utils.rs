@@ -362,7 +362,8 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
     while let Some(current_plan) = plan_stack.pop() {
         match current_plan {
             LogicalPlan::SubqueryAlias(alias) => {
-                table_alias = Some(alias.alias.clone());
+                // Only the outermost alias is visible to the enclosing join.
+                table_alias.get_or_insert_with(|| alias.alias.clone());
                 plan_stack.push(alias.input.as_ref());
             }
             // A predicate below an alias still names the inner relation.
