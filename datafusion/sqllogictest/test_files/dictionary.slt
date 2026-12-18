@@ -447,8 +447,8 @@ SELECT * from test where column2 = arrow_cast('1', 'Utf8View');
 ----
 row1 1
 
-# An integer dictionary column against an integer literal: the common type is
-# the value type's own, so the literal unwraps back under the dictionary
+# Every Int32 value fits in Int64, and the literal fits back into Int32
+# exactly, so the comparison can stay dictionary-encoded.
 statement ok
 create table test_int as values
   ('row1', arrow_cast(1, 'Dictionary(Int32, Int32)')),
