@@ -26,7 +26,9 @@ pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
-use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
+use sqlparser::ast::{
+    DataType as SQLDataType, Expr as SQLExpr, Ident, ObjectName, TableAlias,
+};
 
 /// SQL parser options
 #[derive(Debug, Clone, Copy)]
@@ -515,20 +517,6 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<(String, Expr)>> {
         let mut column_defaults = vec![];
-        // Default expressions are restricted, column references are not allowed
-        let empty_schema = DFSchema::empty();
-        let error_desc = |e: DataFusionError| match e {
-            DataFusionError::SchemaError(ref err, _)
-                if matches!(**err, SchemaError::FieldNotFound { .. }) =>
-            {
-                plan_datafusion_err!(
-                    "Column reference is not allowed in the DEFAULT expression : {}",
-                    e
-                )
-            }
-            _ => e,
-        };
-
         for column in columns {
             if let Some(default_sql_expr) =
                 column.options.iter().find_map(|o| match &o.option {
@@ -537,8 +525,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                 })
             {
                 let default_expr = self
-                    .sql_to_expr(default_sql_expr.clone(), &empty_schema, planner_context)
-                    .map_err(error_desc)?;
+                    .column_default_to_expr(default_sql_expr.clone(), planner_context)?;
                 column_defaults.push((
                     self.ident_normalizer.normalize(column.name.clone()),
                     default_expr,
@@ -546,6 +533,26 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             }
         }
         Ok(column_defaults)
+    }
+
+    /// Plans a column's `DEFAULT` expression, which can't refer to columns
+    pub(super) fn column_default_to_expr(
+        &self,
+        default_sql_expr: SQLExpr,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        self.sql_to_expr(default_sql_expr, &DFSchema::empty(), planner_context)
+            .map_err(|e| match e {
+                DataFusionError::SchemaError(ref err, _)
+                    if matches!(**err, SchemaError::FieldNotFound { .. }) =>
+                {
+                    plan_datafusion_err!(
+                        "Column reference is not allowed in the DEFAULT expression : {}",
+                        e
+                    )
+                }
+                _ => e,
+            })
     }
 
     /// Apply the given TableAlias to the input plan

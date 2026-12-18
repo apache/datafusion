@@ -8,6 +8,7 @@ use crate::{SchemaProvider, TableProvider};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use datafusion_common::{DataFusionError, exec_err};
+use datafusion_session::Session;
 use std::sync::Arc;
 
 /// Simple in-memory implementation of a schema.
@@ -68,5 +69,21 @@ impl SchemaProvider for MemorySchemaProvider {
 
     fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
         Ok(self.tables.contains_key(name))
+    }
+
+    async fn rename_table(
+        &self,
+        _state: &dyn Session,
+        name: &str,
+        new_name: &str,
+    ) -> datafusion_common::Result<()> {
+        if self.tables.contains_key(new_name) {
+            return exec_err!("The table {new_name} already exists");
+        }
+        let Some((_, table)) = self.tables.remove(name) else {
+            return exec_err!("The table {name} doesn't exist");
+        };
+        self.tables.insert(new_name.to_string(), table);
+        Ok(())
     }
 }

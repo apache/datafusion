@@ -353,6 +353,42 @@ DROP TABLE users;
 DROP TABLE IF EXISTS nonexistent_table;
 ```
 
+## ALTER TABLE
+
+Changes a table's columns or properties, or renames the table.
+
+<pre>
+ALTER TABLE [ IF EXISTS ] <b><i>table_name</i></b> <i>action</i> [, <i>action</i> ...];
+ALTER TABLE [ IF EXISTS ] <b><i>table_name</i></b> RENAME TO <b><i>new_table_name</i></b>;
+
+where <i>action</i> is one of:
+
+ADD [ COLUMN ] [ IF NOT EXISTS ] <b><i>column_name</i></b> <i>data_type</i> [ NOT NULL ] [ DEFAULT <i>expression</i> ] [ COMMENT '<i>comment</i>' ]
+DROP [ COLUMN ] [ IF EXISTS ] <b><i>column_name</i></b>
+RENAME COLUMN <b><i>column_name</i></b> TO <b><i>new_column_name</i></b>
+ALTER [ COLUMN ] <b><i>column_name</i></b> [ SET DATA ] TYPE <i>data_type</i>
+ALTER [ COLUMN ] <b><i>column_name</i></b> { SET | DROP } NOT NULL
+ALTER [ COLUMN ] <b><i>column_name</i></b> SET DEFAULT <i>expression</i>
+ALTER [ COLUMN ] <b><i>column_name</i></b> DROP DEFAULT
+SET TBLPROPERTIES ( '<i>key</i>' = '<i>value</i>' [, ...] )
+</pre>
+
+DataFusion checks the actions against the table's columns, in order: for
+example, a column must exist to be dropped. The catalog that holds the table
+then makes the changes, and decides which it supports, such as which type
+changes. DataFusion's in-memory catalog can rename tables, but can't change
+their columns or properties.
+
+`RENAME TO` can't move a table to another schema. An unqualified new name is
+in the table's schema.
+
+```sql
+CREATE TABLE users AS VALUES(1,2),(2,3);
+ALTER TABLE users RENAME TO customers;
+-- Needs a catalog that supports column changes
+ALTER TABLE customers ADD COLUMN email VARCHAR, RENAME COLUMN column1 TO id;
+```
+
 ## CREATE VIEW
 
 View is a virtual table based on the result of a SQL query. It can be created from an existing table or values list.

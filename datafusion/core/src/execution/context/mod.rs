@@ -17,7 +17,7 @@ use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
         CatalogProvider, CatalogProviderFactory, CatalogProviderList,
-        DynamicFileSchemaProvider, TableProvider, TableProviderFactory,
+        DynamicFileSchemaProvider, SchemaProvider, TableProvider, TableProviderFactory,
     },
     dataframe::DataFrame,
     datasource::listing::{
@@ -33,10 +33,11 @@ use crate::{
     logical_expr::AggregateUDF,
     logical_expr::ScalarUDF,
     logical_expr::{
-        CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,
-        CreateFunction, CreateMemoryTable, CreateView, DropCatalog, DropCatalogSchema,
-        DropFunction, DropTable, DropView, Execute, LogicalPlan, LogicalPlanBuilder,
-        Prepare, ResetVariable, SetVariable, TableType, UNNAMED_TABLE,
+        AlterTable, CreateCatalog, CreateCatalogSchema, CreateExternalCatalog,
+        CreateExternalTable, CreateFunction, CreateMemoryTable, CreateView, DropCatalog,
+        DropCatalogSchema, DropFunction, DropTable, DropView, Execute, LogicalPlan,
+        LogicalPlanBuilder, Prepare, RenameTable, ResetVariable, SetVariable,
+        TableChange, TableType, UNNAMED_TABLE,
     },
     physical_expr::PhysicalExpr,
     physical_plan::ExecutionPlan,
@@ -59,7 +60,7 @@ use datafusion_common::metadata::ScalarAndMetadata;
 use datafusion_common::{
     DFSchema, DataFusionError, ParamValues, SchemaError, SchemaReference, TableReference,
     config::{ConfigExtension, TableOptions},
-    exec_datafusion_err, exec_err, internal_datafusion_err, not_impl_err,
+    exec_datafusion_err, exec_err, internal_datafusion_err, internal_err, not_impl_err,
     plan_datafusion_err, plan_err, schema_err,
     tree_node::{TreeNodeRecursion, TreeNodeVisitor},
 };
@@ -729,6 +730,12 @@ impl SessionContext {
                         Box::pin(self.create_function(*cmd)).await
                     }
                     DdlStatement::DropFunction(cmd) => self.drop_function(&cmd),
+                    DdlStatement::AlterTable(cmd) => {
+                        Box::pin(self.alter_table(cmd)).await
+                    }
+                    DdlStatement::RenameTable(cmd) => {
+                        Box::pin(self.rename_table(cmd)).await
+                    }
                     ddl => Ok(DataFrame::new(self.state(), LogicalPlan::Ddl(ddl))),
                 }
             }
@@ -1128,6 +1135,82 @@ impl SessionContext {
             self.return_empty_dataframe()
         } else {
             exec_err!("View '{name}' doesn't exist.")
+        }
+    }
+
+    async fn alter_table(&self, cmd: AlterTable) -> Result<DataFrame> {
+        let AlterTable {
+            name,
+            if_exists,
+            changes,
+            ..
+        } = cmd;
+        if let Some((schema, table)) = self.find_table_to_alter(&name, if_exists).await? {
+            let changes = check_table_changes(&name, &table.schema(), &changes)?;
+            if !changes.is_empty() {
+                schema
+                    .alter_table(&self.state(), name.table(), &changes)
+                    .await?;
+            }
+        }
+        self.return_empty_dataframe()
+    }
+
+    async fn rename_table(&self, cmd: RenameTable) -> Result<DataFrame> {
+        let RenameTable {
+            name,
+            new_name,
+            if_exists,
+            ..
+        } = cmd;
+        // An unqualified new name stays in the table's schema
+        if !matches!(new_name, TableReference::Bare { .. }) {
+            let state = self.state.read();
+            let resolved = state.resolve_table_ref(name.clone());
+            let new_resolved = state.resolve_table_ref(new_name.clone());
+            if (resolved.catalog, resolved.schema)
+                != (new_resolved.catalog, new_resolved.schema)
+            {
+                return not_impl_err!(
+                    "Renaming table '{name}' to '{new_name}' in another schema is not supported"
+                );
+            }
+        }
+        if let Some((schema, _)) = self.find_table_to_alter(&name, if_exists).await? {
+            schema
+                .rename_table(&self.state(), name.table(), new_name.table())
+                .await?;
+        }
+        self.return_empty_dataframe()
+    }
+
+    /// Returns the table `name` and the schema that holds it, or `None` if it
+    /// doesn't exist and `if_exists` is set
+    async fn find_table_to_alter(
+        &self,
+        name: &TableReference,
+        if_exists: bool,
+    ) -> Result<Option<(Arc<dyn SchemaProvider>, Arc<dyn TableProvider>)>> {
+        let schema = {
+            let state = self.state.read();
+            let resolved = state.resolve_table_ref(name.clone());
+            match state.catalog_list().catalog(&resolved.catalog) {
+                Some(catalog) => catalog.schema(&resolved.schema)?,
+                None => None,
+            }
+        };
+        if let Some(schema) = schema
+            && let Some(table) = schema.table(name.table()).await?
+        {
+            if table.table_type() == TableType::View {
+                return exec_err!("ALTER TABLE can't change view '{name}'");
+            }
+            return Ok(Some((schema, table)));
+        }
+        if if_exists {
+            Ok(None)
+        } else {
+            exec_err!("Table '{name}' doesn't exist.")
         }
     }
 
@@ -2166,6 +2249,74 @@ impl SessionContext {
             .write()
             .register_table_options_extension(extension)
     }
+}
+
+/// Checks `ALTER TABLE` changes against the table's schema, applying them in
+/// order, and removes the ones that `IF EXISTS` or `IF NOT EXISTS` make no-ops.
+fn check_table_changes(
+    table: &TableReference,
+    schema: &Schema,
+    changes: &[TableChange],
+) -> Result<Vec<TableChange>> {
+    let mut columns: Vec<&str> =
+        schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let mut checked = Vec::with_capacity(changes.len());
+    for change in changes {
+        let position =
+            |columns: &[&str], name: &str| columns.iter().position(|c| *c == name);
+        let missing = |name: &str| -> Result<()> {
+            exec_err!("Column '{name}' doesn't exist in table '{table}'")
+        };
+        let already_exists = |name: &str| -> Result<()> {
+            exec_err!("Column '{name}' already exists in table '{table}'")
+        };
+        match change {
+            TableChange::AddColumn {
+                field,
+                if_not_exists,
+                ..
+            } => {
+                if position(&columns, field.name()).is_some() {
+                    if *if_not_exists {
+                        continue;
+                    }
+                    already_exists(field.name())?;
+                }
+                columns.push(field.name());
+            }
+            TableChange::DropColumn { name, if_exists } => {
+                match position(&columns, name) {
+                    Some(i) => {
+                        columns.remove(i);
+                    }
+                    None if *if_exists => continue,
+                    None => missing(name)?,
+                }
+            }
+            TableChange::RenameColumn { name, new_name } => {
+                if position(&columns, new_name).is_some() {
+                    already_exists(new_name)?;
+                }
+                match position(&columns, name) {
+                    Some(i) => columns[i] = new_name,
+                    None => missing(name)?,
+                }
+            }
+            TableChange::SetColumnType { name, .. }
+            | TableChange::SetColumnNullable { name, .. }
+            | TableChange::SetColumnDefault { name, .. } => {
+                if position(&columns, name).is_none() {
+                    missing(name)?;
+                }
+            }
+            TableChange::SetProperties { .. } => {}
+            change => {
+                return internal_err!("ALTER TABLE change is not checked: {change}");
+            }
+        }
+        checked.push(change.clone());
+    }
+    Ok(checked)
 }
 
 impl FunctionRegistry for SessionContext {

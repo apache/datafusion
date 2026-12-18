@@ -321,7 +321,9 @@ impl TreeNode for LogicalPlan {
                     | DdlStatement::DropCatalogSchema(_)
                     | DdlStatement::DropCatalog(_)
                     | DdlStatement::CreateFunction(_)
-                    | DdlStatement::DropFunction(_) => Transformed::no(ddl),
+                    | DdlStatement::DropFunction(_)
+                    | DdlStatement::AlterTable(_)
+                    | DdlStatement::RenameTable(_) => Transformed::no(ddl),
                 }
                 .update_data(LogicalPlan::Ddl)
             }
