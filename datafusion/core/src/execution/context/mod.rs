@@ -3007,6 +3007,13 @@ mod tests {
         | Int32  | Timestamp(s) |
         +--------+--------------+
         ");
+
+        // An error from a planner is returned as is
+        let err = ctx.sql("SELECT CAST(1 AS my_int(8))").await.unwrap_err();
+        assert_snapshot!(
+            err.strip_backtrace(),
+            @"Error during planning: my_int does not take arguments"
+        );
         Ok(())
     }
 
@@ -3016,7 +3023,10 @@ mod tests {
     impl TypePlanner for MyIntTypePlanner {
         fn plan_type_field(&self, sql_type: &ast::DataType) -> Result<Option<FieldRef>> {
             match sql_type {
-                ast::DataType::Custom(name, _) if name.to_string() == "my_int" => {
+                ast::DataType::Custom(name, args) if name.to_string() == "my_int" => {
+                    if !args.is_empty() {
+                        return plan_err!("my_int does not take arguments");
+                    }
                     Ok(Some(DataType::Int32.into_nullable_field_ref()))
                 }
                 _ => Ok(None),

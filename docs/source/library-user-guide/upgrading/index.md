@@ -133,7 +133,7 @@ frame with `NULLS FIRST`. `PlainAggregateWindowExpr::add_equal_orderings` is
 deprecated; inspect the window execution plan's equivalence properties instead.
 
 [#27439]: https://github.com/apache/datafusion/pull/27439
-[`setmonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
+[`SetMonotonicity`]: https://github.com/apache/datafusion/blob/4926a018a405890e82862d93b24317d51c082967/datafusion/expr/src/udaf.rs#L1730-L1755
 
 ### `datafusion-spark` moved to its own repository
 
