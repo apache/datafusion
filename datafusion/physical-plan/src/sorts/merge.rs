@@ -15,6 +15,7 @@ use crate::metrics::BaselineMetrics;
 use crate::sorts::builder::BatchBuilder;
 use crate::sorts::cursor::{Cursor, CursorValues};
 use crate::sorts::stream::PartitionedStream;
+use crate::spill::spilled_row_sizes::SpilledRowSizes;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 use arrow::datatypes::SchemaRef;
@@ -76,11 +77,11 @@ pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
     /// See [`Self::with_max_batch_bytes`]
     max_batch_bytes: Option<usize>,
 
-    /// The average memory size of the rows of each input's current batch
-    avg_row_bytes: Vec<usize>,
-
-    /// The estimated memory size of the in-progress rows, tracked when
+    /// The row sizes of each input's current batch, kept when
     /// `max_batch_bytes` is set
+    row_sizes: Vec<Option<SpilledRowSizes>>,
+
+    /// The size of the in-progress rows, tracked when `max_batch_bytes` is set
     in_progress_bytes: usize,
 
     /// Cursors for each input partition. `None` means the input is exhausted
@@ -144,16 +145,16 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             loser_tree: vec![],
             batch_size,
             max_batch_bytes: None,
-            avg_row_bytes: vec![0; stream_count],
+            row_sizes: (0..stream_count).map(|_| None).collect(),
             in_progress_bytes: 0,
             fetch,
             produced: 0,
         }
     }
 
-    /// Also emits a batch once its rows take about `max_batch_bytes`, as
-    /// estimated from the average row size of the batches they come from,
-    /// before it has `batch_size` rows.
+    /// Also emits a batch before a row would take it past `max_batch_bytes`,
+    /// by the size each row takes once spilled (see [`SpilledRowSizes`]),
+    /// before it has `batch_size` rows. A larger row is a batch of its own.
     pub(crate) fn with_max_batch_bytes(mut self, max_batch_bytes: Option<usize>) -> Self {
         self.max_batch_bytes = max_batch_bytes;
         self
@@ -188,17 +189,18 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
         }
 
         match futures::ready!(self.streams.poll_next(cx, idx)) {
-            None => Poll::Ready(Ok(())),
+            None => {
+                // Releases the buffers that sizing the last batch held
+                self.row_sizes[idx] = None;
+                Poll::Ready(Ok(()))
+            }
             Some(Err(e)) => Poll::Ready(Err(e)),
             Some(Ok((cursor, batch))) => {
                 self.cursors[idx] = Some(Cursor::new(cursor));
-                let num_rows = batch.num_rows();
-                let size = match self.in_progress.push_batch(idx, batch) {
-                    Ok(size) => size,
-                    Err(e) => return Poll::Ready(Err(e)),
-                };
-                self.avg_row_bytes[idx] = size.div_ceil(num_rows.max(1));
-                Poll::Ready(Ok(()))
+                if self.max_batch_bytes.is_some() {
+                    self.row_sizes[idx] = Some(SpilledRowSizes::new(&batch));
+                }
+                Poll::Ready(self.in_progress.push_batch(idx, batch))
             }
         }
     }
@@ -266,10 +268,27 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             while !self.is_exhausted() {
                 // 3.1. add loser_tree[0] (minimum) stream to pending record batch
                 let winner_stream = self.loser_tree[0];
-                self.in_progress.push_row(winner_stream);
-                if self.max_batch_bytes.is_some() {
-                    self.in_progress_bytes += self.avg_row_bytes[winner_stream];
+                if let Some(max_batch_bytes) = self.max_batch_bytes {
+                    let Some(row_sizes) = &self.row_sizes[winner_stream] else {
+                        return internal_err!(
+                            "merge input {winner_stream} has no row sizes"
+                        );
+                    };
+                    let row_bytes =
+                        row_sizes.row(self.in_progress.next_row(winner_stream));
+                    if !self.in_progress.is_empty()
+                        && self.in_progress_bytes + row_bytes > max_batch_bytes
+                    {
+                        let Some(batch) = self.emit_in_progress_batch()? else {
+                            return internal_err!("must have batch in progress to emit");
+                        };
+                        drop(timer);
+                        emitter.emit(batch).await;
+                        timer = elapsed_compute.timer();
+                    }
+                    self.in_progress_bytes += row_bytes;
                 }
+                self.in_progress.push_row(winner_stream);
 
                 // 3.2. If the new row reached the limit
                 if self.fetch_reached() {
