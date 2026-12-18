@@ -276,6 +276,47 @@ WHERE EXISTS (
 ----
 2
 
+# UNNEST slices a single large list into output batches that share the same
+# backing buffer. The null-aware sort-merge join must handle that input under
+# a memory limit smaller than the shared buffer.
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+statement ok
+SET datafusion.execution.batch_size = 1024
+
+statement ok
+SET datafusion.execution.sort_spill_reservation_bytes = 131072
+
+statement ok
+SET datafusion.runtime.memory_limit = '1M'
+
+statement ok
+CREATE VIEW oversized_probe AS
+SELECT unnest(generate_series(1, 200000)) AS x
+UNION ALL SELECT CAST(NULL AS BIGINT);
+
+query I
+SELECT count(*) FROM oversized_probe
+WHERE x NOT IN (SELECT unnest(generate_series(1, 1000)));
+----
+199000
+
+query I
+SELECT count(*) FROM oversized_probe
+WHERE x NOT IN (SELECT y FROM (VALUES (CAST(NULL AS BIGINT)), (1)) AS t(y));
+----
+0
+
+query I
+SELECT count(*) FROM oversized_probe
+WHERE x NOT IN (SELECT y FROM (VALUES (CAST(NULL AS BIGINT))) AS t(y) WHERE false);
+----
+200001
+
+statement ok
+DROP VIEW oversized_probe;
+
 statement ok
 RESET datafusion.execution.sort_spill_reservation_bytes
 
