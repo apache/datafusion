@@ -194,6 +194,15 @@ SELECT MAP(null, [41, 33, 30]);
 query error DataFusion error: Execution error: map requires key and value lists to have the same length
 SELECT MAP(['POST', 'HEAD', 'PATCH'], [41, 33]);
 
+query error DataFusion error: Execution error: map requires key and value lists to have the same length
+SELECT MAP(k, v) FROM (VALUES (['a', 'b'], [1]), (['c'], [2, 3])) AS t(k, v);
+
+query error DataFusion error: Execution error: map requires key and value lists to have the same length
+SELECT MAP(k, v) FROM (VALUES (['a'], [1, 2])) AS t(k, v);
+
+query error DataFusion error: Execution error: map requires key and value lists to have the same length
+SELECT MAP(arrow_cast(k, 'LargeList(Utf8)'), arrow_cast(v, 'LargeList(Int64)')) FROM (VALUES (['a', 'b'], [1]), (['c'], [2, 3])) AS t(k, v);
+
 query error DataFusion error: Execution error: map key cannot be null
 SELECT MAP(['POST', 'HEAD', null], [41, 33, 30]);
 
