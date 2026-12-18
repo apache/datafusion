@@ -58,8 +58,8 @@ use datafusion_expr::utils::{
     conjunction, expr_to_columns, split_conjunction, split_conjunction_owned,
 };
 use datafusion_expr::{
-    BinaryExpr, Distinct, EmptyRelation, Expr, Filter, Operator, Projection,
-    TableProviderFilterPushDown, and, or,
+    BinaryExpr, Distinct, EmptyRelation, Expr, ExprSchemable, Filter, Operator,
+    Projection, TableProviderFilterPushDown, and, or,
 };
 
 use crate::extract_leaf_expressions::is_pure_extraction_projection;
@@ -413,13 +413,58 @@ fn extract_or_clause(
     predicate
 }
 
-/// push down join/cross-join
-fn push_down_all_join(
-    predicates: Vec<Expr>,
-    inferred_join_predicates: Vec<Expr>,
+/// A volatile predicate, including a dependent scalar, must see the rows at
+/// its original evaluation site. A join can discard or duplicate input rows.
+/// Only a leading condition that is definitely false on discarded rows
+/// can move ahead of it. `NULL AND x` still evaluates `x`.
+fn split_join_predicates(
+    predicate: Option<Expr>,
+    schema: &DFSchema,
+) -> (Vec<Expr>, Vec<Expr>) {
+    let mut predicates = predicate.map_or_else(Vec::new, split_conjunction_owned);
+    let Some(first_volatile) = predicates.iter().position(Expr::is_volatile) else {
+        return (predicates, vec![]);
+    };
+    // A semi or anti join's output schema can omit columns used in ON.
+    let end = predicates[..first_volatile]
+        .iter()
+        .position(|expr| expr.nullable(schema).unwrap_or(true))
+        .unwrap_or(first_volatile);
+    let keep = predicates.split_off(end);
+    (predicates, keep)
+}
+
+fn push_down_join(
     mut join: Join,
-    on_filter: Vec<Expr>,
+    parent_predicate: Option<Expr>,
 ) -> Result<Transformed<LogicalPlan>> {
+    if parent_predicate.is_none() && join.filter.is_none() {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+
+    // Inference and OR extraction also copy predicates onto join inputs.
+    // Give all three paths the same eligible conjuncts.
+    let (on_filters, keep_on) = split_join_predicates(join.filter.take(), &join.schema);
+    let (predicates, keep_above) = if keep_on.is_empty() {
+        split_join_predicates(parent_predicate, &join.schema)
+    } else {
+        // WHERE runs after ON. Moving it first could skip a volatile ON call.
+        (vec![], parent_predicate.into_iter().collect())
+    };
+    let inferred_join_predicates = with_debug_timing("infer_join_predicates", || {
+        infer_join_predicates(&join, &predicates, &on_filters)
+    })?;
+
+    if log_enabled!(Level::Debug) {
+        debug!(
+            "push_down_filter: join_type={:?}, parent_predicates={}, on_filters={}, inferred_join_predicates={}",
+            join.join_type,
+            predicates.len(),
+            on_filters.len(),
+            inferred_join_predicates.len()
+        );
+    }
+
     let is_inner_join = join.join_type == JoinType::Inner;
     // Get pushable predicates from current optimizer state
     let (left_preserved, mut right_preserved) = lr_is_preserved(join.join_type);
@@ -481,7 +526,7 @@ fn push_down_all_join(
     }
 
     let mut on_filter_join_conditions = vec![];
-    for on in on_filter {
+    for on in on_filters {
         if on_left_preserved && checker.is_left_only(&on) {
             left_push.push(on)
         } else if on_right_preserved && checker.is_right_only(&on) {
@@ -532,7 +577,9 @@ fn push_down_all_join(
     // Add any new join conditions as the non join predicates
     let join_conditions_empty = join_conditions.is_empty();
     join_conditions.extend(on_filter_join_conditions);
+    join_conditions.extend(keep_on);
     join.filter = conjunction(join_conditions);
+    keep_predicates.extend(keep_above);
 
     if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
         // wrap the join on the filter whose predicates must be kept, if any
@@ -555,44 +602,6 @@ fn push_down_all_join(
         keep_predicates,
         LogicalPlan::Join(join),
     )))
-}
-
-fn push_down_join(
-    mut join: Join,
-    parent_predicate: Option<Expr>,
-) -> Result<Transformed<LogicalPlan>> {
-    // Split the parent predicate into individual conjunctive parts.
-    let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
-
-    // Extract conjunctions from the JOIN's ON filter, if present.
-    let on_filters = join
-        .filter
-        .take()
-        .map_or_else(Vec::new, split_conjunction_owned);
-
-    // Are there any new join predicates that can be inferred from the filter expressions?
-    let inferred_join_predicates = with_debug_timing("infer_join_predicates", || {
-        infer_join_predicates(&join, &predicates, &on_filters)
-    })?;
-
-    if log_enabled!(Level::Debug) {
-        debug!(
-            "push_down_filter: join_type={:?}, parent_predicates={}, on_filters={}, inferred_join_predicates={}",
-            join.join_type,
-            predicates.len(),
-            on_filters.len(),
-            inferred_join_predicates.len()
-        );
-    }
-
-    if on_filters.is_empty()
-        && predicates.is_empty()
-        && inferred_join_predicates.is_empty()
-    {
-        return Ok(Transformed::no(LogicalPlan::Join(join)));
-    }
-
-    push_down_all_join(predicates, inferred_join_predicates, join, on_filters)
 }
 
 /// Extracts any equi-join join predicates from the given filter expressions.
@@ -4714,6 +4723,36 @@ mod tests {
         Filter: r > Float64(0.5)
           Aggregate: groupBy=[[test1.a, TestScalarUDF() + Int32(1) AS r]], aggr=[[sum(test1.b)]]
             TableScan: test1, full_filters=[test1.a > Int32(5)]
+        "
+        )
+    }
+
+    #[test]
+    fn push_only_the_conditions_before_a_volatile_join_filter() -> Result<()> {
+        let udf = ScalarUDF::from(TestScalarUDF {
+            signature: Signature::exact(vec![DataType::UInt32], Volatility::Volatile),
+        });
+        let on = col("test.a")
+            .gt(lit(1u32))
+            .and(udf.call(vec![col("test.a")]).gt(lit(0)))
+            .and(col("test2.b").lt(lit(5u32)));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .join(
+                test_table_scan_with_name("test2")?,
+                JoinType::Inner,
+                (vec!["a"], vec!["a"]),
+                Some(on),
+            )?
+            .filter(col("test.c").gt(lit(2u32)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.c > UInt32(2)
+          Inner Join: test.a = test2.a Filter: TestScalarUDF(test.a) > Int32(0) AND test2.b < UInt32(5)
+            TableScan: test, full_filters=[test.a > UInt32(1)]
+            TableScan: test2, full_filters=[test2.a > UInt32(1)]
         "
         )
     }

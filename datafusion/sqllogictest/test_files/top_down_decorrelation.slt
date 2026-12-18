@@ -337,6 +337,64 @@ ORDER BY o.k;
 2 false
 3 true
 
+# The join only equates the IDs on matching pairs. Inferring a second copy of
+# the minimum on grades would bind a NULL sid to the non-nullable s.id.
+query II rowsort
+WITH grades(sid, grade) AS (VALUES (1, 70), (1, 70), (1, 90), (NULL, 40))
+SELECT s.id, e.grade
+FROM (VALUES (1)) s(id) JOIN grades e ON e.sid = s.id
+WHERE e.grade = (SELECT MIN(g.grade) FROM grades g WHERE g.sid = s.id);
+----
+1 70
+1 70
+
+# Only student 1 reaches the scalar. Pushing a one-sided predicate below
+# the join would ask for both of student 2's grades and fail cardinality.
+query I
+SELECT s.id
+FROM (VALUES (1, 10), (2, 20)) s(id, k)
+JOIN (VALUES (1)) e(sid) ON s.id = e.sid
+WHERE (SELECT g.v FROM (VALUES (10, 5), (20, 6), (20, 7)) g(k, v)
+       WHERE g.k = s.k) = 5;
+----
+1
+
+# Extracting the left parts of this OR would ask the same skipped question.
+query I
+SELECT s.id
+FROM (VALUES (1, 10), (2, 20)) s(id, k)
+JOIN (VALUES (1, 42)) e(sid, v) ON s.id = e.sid
+WHERE (s.k = 30 AND e.v = 99) OR
+      ((SELECT g.v FROM (VALUES (10, 5), (20, 6), (20, 7)) g(k, v)
+        WHERE g.k = s.k) = 5 AND e.v = 42);
+----
+1
+
+# When student 2 does match, both grades reach the scalar.
+statement error Scalar subquery returned more than one row
+SELECT s.id
+FROM (VALUES (1, 10), (2, 20)) s(id, k)
+JOIN (VALUES (2)) e(sid) ON s.id = e.sid
+WHERE (SELECT g.v FROM (VALUES (10, 5), (20, 6), (20, 7)) g(k, v)
+       WHERE g.k = s.k) = 5;
+
+# A left join keeps student 2. The later comparison rejects the padded row,
+# but turning this into an inner join would skip the scalar on that row.
+statement error Scalar subquery returned more than one row
+SELECT s.id
+FROM (VALUES (1, 10), (2, 20)) s(id, k)
+LEFT JOIN (VALUES (1, 42)) e(sid, v) ON s.id = e.sid
+WHERE (SELECT g.v FROM (VALUES (10, 5), (20, 6), (20, 7)) g(k, v)
+       WHERE g.k = s.k) = 5 AND e.v = 42;
+
+# NULL does not short-circuit AND. A separate filter on e would drop student 2.
+statement error Scalar subquery returned more than one row
+SELECT s.id
+FROM (VALUES (1, 10), (2, 20)) s(id, k)
+JOIN (VALUES (1, 42), (2, NULL)) e(sid, v) ON s.id = e.sid
+WHERE e.v = 42 AND (SELECT g.v FROM (VALUES (10, 5), (20, 6), (20, 7)) g(k, v)
+                     WHERE g.k = s.k) = 5;
+
 # A skipped scalar must not evaluate its build or check its cardinality.
 query I
 SELECT CASE WHEN o.active THEN (SELECT v FROM (VALUES (1), (2)) AS i(v)) ELSE 7 END

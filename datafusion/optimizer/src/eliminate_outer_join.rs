@@ -151,7 +151,9 @@ fn try_simplify_join(join: &Join, predicate: &Expr) -> Option<LogicalPlan> {
         null_rejecting_sides.left,
         null_rejecting_sides.right,
     );
-    if new_join_type == join.join_type {
+    // A padded row can still require a scalar cardinality check even
+    // when the predicate cannot return TRUE for that row.
+    if new_join_type == join.join_type || predicate.contains_scalar_subquery() {
         return None;
     }
 
@@ -173,10 +175,8 @@ fn try_simplify_join(join: &Join, predicate: &Expr) -> Option<LogicalPlan> {
 /// the projection's defining expressions (stripped of any `Alias` wrapper).
 /// The result expresses `predicate` over the projection's *input* schema.
 ///
-/// Unlike `PushDownFilter`, this rule does not change expression evaluation
-/// behavior (in fact, the rewritten expressions are only used for analysis
-/// purposes). Therefore, function volatility and `MoveTowardsLeafNodes`
-/// placement can be ignored here.
+/// Only the analysis uses this copy. Checking for scalar subqueries after
+/// inlining also covers a scalar referenced by its projected alias.
 fn inline_through_projection(predicate: Expr, p: &Projection) -> Result<Expr> {
     let mut map: HashMap<String, Expr> = HashMap::with_capacity(p.expr.len());
     for ((qualifier, field), expr) in p.schema.iter().zip(p.expr.iter()) {
