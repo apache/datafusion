@@ -516,8 +516,8 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
 
         if narrowed.downcast_ref::<Literal>().is_some() {
             // The path is missing from the file, so the access reads as null.
-            // Like the whole-struct check, only the first missing key's
-            // nullability matters. An empty source skips the overlap check.
+            // A missing nullable parent fills its whole subtree with nulls.
+            // An empty source skips the overlap check.
             let DataType::Struct(logical) = cast.target_field().data_type() else {
                 return Ok(());
             };
@@ -532,6 +532,12 @@ impl<'a> DefaultPhysicalExprAdapterRewriter<'a> {
                         &[Arc::clone(logical_field)],
                     ));
                 };
+                if physical_field.is_nullable() && !logical_field.is_nullable() {
+                    return parent.with_context(validate_struct_compatibility(
+                        std::slice::from_ref(physical_field),
+                        std::slice::from_ref(logical_field),
+                    ));
+                }
                 match (logical_field.data_type(), physical_field.data_type()) {
                     (DataType::Struct(l), DataType::Struct(p)) => {
                         logical = l;
@@ -2805,48 +2811,71 @@ mod tests {
     /// typed null literal.
     #[test]
     fn test_narrow_struct_cast_flattened_field_path_missing_leaf() {
-        let (logical_schema, physical_schema) = struct_schemas(
-            vec![Field::new(
-                "inner",
-                DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
-                true,
-            )],
-            vec![Field::new(
-                "inner",
-                DataType::Struct(
+        for (physical_nullable, logical_nullable, rejects_ancestor) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let (logical_schema, physical_schema) = struct_schemas(
+                vec![Field::new(
+                    "inner",
+                    DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+                    physical_nullable,
+                )],
+                vec![Field::new(
+                    "inner",
+                    DataType::Struct(
+                        vec![
+                            Field::new("x", DataType::Int32, true),
+                            Field::new("y", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    logical_nullable,
+                )],
+            );
+
+            let adapter = DefaultPhysicalExprAdapterFactory
+                .create(Arc::clone(&logical_schema), Arc::clone(&physical_schema))
+                .unwrap();
+            let expr = Arc::new(
+                ScalarFunctionExpr::try_new(
+                    Arc::new(datafusion_expr::ScalarUDF::from(GetFieldFunc::new())),
                     vec![
-                        Field::new("x", DataType::Int32, true),
-                        Field::new("y", DataType::Utf8, true),
-                    ]
-                    .into(),
-                ),
-                true,
-            )],
-        );
+                        Arc::new(Column::new("s", 0)),
+                        Arc::new(Literal::new(ScalarValue::from("inner"))),
+                        Arc::new(Literal::new(ScalarValue::from("y"))),
+                    ],
+                    &logical_schema,
+                    Arc::new(datafusion_common::config::ConfigOptions::default()),
+                )
+                .unwrap(),
+            ) as Arc<dyn PhysicalExpr>;
 
-        let adapter = DefaultPhysicalExprAdapterFactory
-            .create(Arc::clone(&logical_schema), physical_schema)
-            .unwrap();
-        let expr = Arc::new(
-            ScalarFunctionExpr::try_new(
-                Arc::new(datafusion_expr::ScalarUDF::from(GetFieldFunc::new())),
-                vec![
-                    Arc::new(Column::new("s", 0)),
-                    Arc::new(Literal::new(ScalarValue::from("inner"))),
-                    Arc::new(Literal::new(ScalarValue::from("y"))),
-                ],
-                &logical_schema,
-                Arc::new(datafusion_common::config::ConfigOptions::default()),
-            )
-            .unwrap(),
-        ) as Arc<dyn PhysicalExpr>;
-
-        let rewritten = adapter.rewrite(expr).unwrap();
-
-        let literal = rewritten
-            .downcast_ref::<Literal>()
-            .expect("Expected a null literal");
-        assert_eq!(*literal.value(), ScalarValue::Utf8(None));
+            if rejects_ancestor {
+                let whole_struct_error = adapter
+                    .rewrite(Arc::new(Column::new("s", 0)))
+                    .unwrap_err()
+                    .to_string();
+                assert_contains!(
+                    &whole_struct_error,
+                    "Cannot cast nullable struct field 'inner' to non-nullable field"
+                );
+                assert_eq!(
+                    adapter.rewrite(expr).unwrap_err().to_string(),
+                    whole_struct_error
+                );
+            } else {
+                let rewritten = adapter.rewrite(expr).unwrap();
+                assert!(matches!(
+                    rewritten
+                        .evaluate(&RecordBatch::new_empty(physical_schema))
+                        .unwrap(),
+                    datafusion_expr::ColumnarValue::Scalar(ScalarValue::Utf8(None))
+                ));
+            }
+        }
     }
 
     /// Accessing a field the file does not have yields a typed null literal.
