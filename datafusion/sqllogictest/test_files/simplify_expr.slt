@@ -1583,3 +1583,67 @@ WHERE CAST(d64 AS TIMESTAMP(9)) > TIMESTAMP '1970-01-01 00:00:00';
 
 statement ok
 DROP TABLE cast_preimage_date_overflow;
+
+# Timestamp -> Date32: floor day bucket over source units.
+statement ok
+CREATE TABLE cast_preimage_ts_date32 AS
+SELECT
+  id,
+  arrow_cast(v_ns, 'Timestamp(Nanosecond, None)') AS ts_ns,
+  arrow_cast(v_us, 'Timestamp(Microsecond, None)') AS ts_us
+FROM (VALUES
+  (1, -86400000000001, -86400000001),
+  (2, -86400000000000, -86400000000),
+  (3, -1, -1),
+  (4, 0, 0),
+  (5, 86399999999999, 86399999999),
+  (6, 86400000000000, 86400000000),
+  (7, NULL, NULL)
+) AS t(id, v_ns, v_us);
+
+# Pre-epoch microsecond TRY_CAST rewrites to the adjacent day bucket through 0.
+query TT
+EXPLAIN SELECT * FROM cast_preimage_ts_date32
+WHERE TRY_CAST(ts_us AS DATE) = DATE '1969-12-31';
+----
+logical_plan
+01)Filter: cast_preimage_ts_date32.ts_us >= TimestampMicrosecond(-86400000000, None) AND cast_preimage_ts_date32.ts_us < TimestampMicrosecond(0, None)
+02)--TableScan: cast_preimage_ts_date32 projection=[id, ts_ns, ts_us]
+physical_plan
+01)FilterExec: ts_us@2 >= -86400000000 AND ts_us@2 < 0
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Overflowing day bucket keeps the cast.
+query TT
+EXPLAIN SELECT * FROM cast_preimage_ts_date32
+WHERE CAST(ts_ns AS DATE) = DATE '2262-04-11';
+----
+logical_plan
+01)Filter: CAST(cast_preimage_ts_date32.ts_ns AS Date32) = Date32("2262-04-11")
+02)--TableScan: cast_preimage_ts_date32 projection=[id, ts_ns, ts_us]
+physical_plan
+01)FilterExec: CAST(ts_ns@1 AS Date32) = 2262-04-11
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Floor boundaries, negative epoch, swapped comparison and NULL-safe semantics.
+query IBBBBBBB
+SELECT id,
+  CAST(ts_ns AS DATE) = DATE '1969-12-31',
+  CAST(ts_us AS DATE) < DATE '1970-01-01',
+  DATE '1969-12-31' < CAST(ts_ns AS DATE),
+  CAST(ts_ns AS DATE) IS DISTINCT FROM arrow_cast(NULL, 'Date32'),
+  CAST(ts_ns AS DATE) IS NOT DISTINCT FROM arrow_cast(NULL, 'Date32'),
+  CAST(ts_ns AS DATE) = arrow_cast(NULL, 'Date32'),
+  TRY_CAST(ts_us AS DATE) <= DATE '1969-12-31'
+FROM cast_preimage_ts_date32 ORDER BY id;
+----
+1 false true false true false NULL true
+2 true true false true false NULL true
+3 true true false true false NULL true
+4 false false true true false NULL false
+5 false false true true false NULL false
+6 false false true true false NULL false
+7 NULL NULL NULL false true NULL NULL
+
+statement ok
+DROP TABLE cast_preimage_ts_date32;
