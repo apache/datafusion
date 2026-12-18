@@ -567,6 +567,10 @@ fn plan_alter_table() {
         @r#"AlterTable: Bare { table: "person" } if exists:=true changes:=[ADD COLUMN IF NOT EXISTS score Int32 NOT NULL DEFAULT Int64(1) + Int64(1)]"#
     );
     assert_snapshot!(
+        plan("ALTER TABLE person ADD COLUMN email VARCHAR COMMENT 'the user''s email'"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ADD COLUMN email Utf8View COMMENT 'the user''s email']"#
+    );
+    assert_snapshot!(
         plan(r#"ALTER TABLE person ADD "Score" INT NULL"#),
         @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ADD COLUMN Score Int32]"#
     );
@@ -591,8 +595,8 @@ fn plan_alter_table() {
         @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET DEFAULT Int64(0), ALTER COLUMN age DROP DEFAULT]"#
     );
     assert_snapshot!(
-        plan("ALTER TABLE person SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = 4, Flag = true)"),
-        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = '4', 'Flag' = 'true')]"#
+        plan("ALTER TABLE person SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = 4, Flag = true, 'note' = 'it''s')"),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[SET TBLPROPERTIES ('write.format.default' = 'parquet', 'commit.retry.num-retries' = '4', 'Flag' = 'true', 'note' = 'it''s')]"#
     );
 }
 

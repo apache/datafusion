@@ -1734,12 +1734,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             ast::ColumnOption::Null
                                 | ast::ColumnOption::NotNull
                                 | ast::ColumnOption::Default(_)
+                                | ast::ColumnOption::Comment(_)
                         )
                     }) {
                         return not_impl_err!(
                             "ADD COLUMN with column option {option} is not supported"
                         );
                     }
+                    let comment =
+                        column_def.options.iter().find_map(|o| match &o.option {
+                            ast::ColumnOption::Comment(comment) => Some(comment.clone()),
+                            _ => None,
+                        });
                     let column_def = vec![column_def];
                     let default = self
                         .build_column_defaults(&column_def, planner_context)?
@@ -1749,6 +1755,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     changes.push(TableChange::AddColumn {
                         field,
                         default,
+                        comment,
                         if_not_exists,
                     });
                 }
