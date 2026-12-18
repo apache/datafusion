@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::expr::reject_window_functions;
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::config::Dialect;
 use datafusion_common::{DFSchema, HashMap, Result, not_impl_err};
+use datafusion_expr::type_coercion::numeric::NumericCoercion;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 use sqlparser::ast::Values as SQLValues;
 
@@ -51,7 +53,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         let schema = planner_context.table_schema().unwrap_or(empty_schema);
         if schema.fields().is_empty() {
-            LogicalPlanBuilder::values(values)?.build()
+            let numeric_policy =
+                if self.context_provider.options().sql_parser.dialect == Dialect::Spark {
+                    NumericCoercion::Float
+                } else {
+                    NumericCoercion::Decimal
+                };
+            LogicalPlanBuilder::values_with_numeric_policy(values, numeric_policy)?
+                .build()
         } else {
             LogicalPlanBuilder::values_with_schema(values, &schema)?.build()
         }
