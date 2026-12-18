@@ -851,7 +851,9 @@ enum AggregateKind {
         group_by: Arc<PhysicalGroupBy>,
         aggr_expr: Arc<[Arc<AggregateFunctionExpr>]>,
         filter_expr: Arc<[Option<Arc<dyn PhysicalExpr>>]>,
-        planned_filters: Arc<[AggregateFilter]>,
+        /// Empty if there are no filters or the input is partial state.
+        /// Otherwise each aggregate belongs to exactly one filter group.
+        filter_groups: Arc<[AggregateFilter]>,
     },
     /// `SELECT DISTINCT k FROM t LIMIT n`: eligible streams may stop after n groups.
     /// Other streams consume all input; the parent LIMIT enforces the row count.
@@ -1083,7 +1085,7 @@ impl AggregateExec {
             mode,
             kind: AggregateKind::General {
                 group_by,
-                planned_filters: AggregateFilter::plan(mode, &aggr_expr, &filter_expr),
+                filter_groups: AggregateFilter::plan(mode, &aggr_expr, &filter_expr),
                 aggr_expr: aggr_expr.into(),
                 filter_expr,
             },
@@ -1130,7 +1132,7 @@ impl AggregateExec {
             group_by: Arc::clone(self.group_by()),
             aggr_expr: self.clone_aggr_exprs(),
             filter_expr: self.clone_filter_exprs(),
-            planned_filters: Arc::default(),
+            filter_groups: Arc::default(),
         };
         self
     }
@@ -1264,9 +1266,7 @@ impl AggregateExec {
 
     fn aggregate_filters(&self) -> Vec<AggregateFilter> {
         match &self.kind {
-            AggregateKind::General {
-                planned_filters, ..
-            } => planned_filters.to_vec(),
+            AggregateKind::General { filter_groups, .. } => filter_groups.to_vec(),
             _ => vec![],
         }
     }

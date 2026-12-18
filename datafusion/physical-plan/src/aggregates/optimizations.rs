@@ -349,10 +349,10 @@ impl AggregateExec {
             AggregateKind::General {
                 aggr_expr: old,
                 filter_expr,
-                planned_filters,
+                filter_groups,
                 ..
             } => {
-                *planned_filters =
+                *filter_groups =
                     super::AggregateFilter::plan(self.mode, &aggr_expr, filter_expr);
                 *old = aggr_expr;
             }
@@ -372,7 +372,7 @@ impl AggregateExec {
                 new.kind = AggregateKind::General {
                     group_by: Arc::clone(group_by),
                     filter_expr: vec![None; aggr_expr.len()].into(),
-                    planned_filters: Arc::default(),
+                    filter_groups: Arc::default(),
                     aggr_expr,
                 };
             }

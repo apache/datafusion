@@ -131,6 +131,8 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
 
 /// Methods shared by all aggregate hash table modes.
 impl<AggrMode> AggregateHashTable<AggrMode> {
+    /// Pass the filter groups from `AggregateFilter::plan`, or an empty
+    /// list when merging partial states.
     pub(super) fn new_with_filters(
         agg: &AggregateExec,
         partition: usize,
@@ -832,7 +834,9 @@ impl HashAggregateAccumulator {
                 (self.null_arguments(num_rows), Some(rejected))
             }
             AggregateSelection::Rows(selection) => {
-                let selected = selected.expect("nonempty selection");
+                let Some(selected) = selected else {
+                    return internal_err!("Missing compacted batch for selected rows");
+                };
                 let arguments = self
                     .arguments
                     .iter_mut()

@@ -162,6 +162,8 @@ pub(super) struct ClusteredAggregateTableBuffer {
 
 /// Methods shared by all aggregate modes
 impl<AggrMode> ClusteredAggregateTable<AggrMode> {
+    /// Pass the filter groups from `AggregateFilter::plan`, or an empty
+    /// list when merging partial states.
     #[expect(
         clippy::too_many_arguments,
         reason = "keeps clustered single, partial and final table construction explicit"

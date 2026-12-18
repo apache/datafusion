@@ -175,6 +175,8 @@ pub(in crate::aggregates) enum AggregateSelection {
 }
 
 impl AggregateFilter {
+    /// Group aggregates by FILTER, then by the columns they read.
+    /// Skip filtering when merging partial states or when no FILTER is present.
     pub(super) fn plan(
         mode: AggregateMode,
         aggregates: &[Arc<AggregateFunctionExpr>],
@@ -186,6 +188,23 @@ impl AggregateFilter {
             return Arc::default();
         }
 
+        let groups = Self::group_aggregates(aggregates, filters);
+        debug_assert!(
+            groups
+                .iter()
+                .flat_map(|filter| &filter.groups)
+                .flat_map(|group| group.indices.iter().copied())
+                .sorted_unstable()
+                .eq(0..aggregates.len()),
+            "filter groups must visit each aggregate exactly once"
+        );
+        groups
+    }
+
+    fn group_aggregates(
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        filters: &[Option<Arc<dyn PhysicalExpr>>],
+    ) -> Arc<[Self]> {
         let mut plan = IndexMap::new();
         for (index, (agg, filter)) in aggregates.iter().zip(filters).enumerate() {
             let args = raw_aggregate_expressions(agg);
@@ -246,6 +265,10 @@ impl AggregateFilter {
     }
 
     /// Visit aggregates in filter order, one compacted batch at a time.
+    /// If several aggregates fail, this can change which error is reported first.
+    ///
+    /// The first aggregate in each filter group records the filter time.
+    /// The first in each column group records the compaction time.
     ///
     /// * All rows selected: reuse the input batch.
     /// * No rows selected: pass `None` so we skip argument evaluation.
