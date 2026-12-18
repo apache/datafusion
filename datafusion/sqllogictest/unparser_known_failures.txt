@@ -93,6 +93,7 @@ joins.slt
 lateral_join.slt
 limit.slt
 map.slt
+map_agg.slt
 math.slt
 metadata.slt
 min_max/fixed_size_list.slt
