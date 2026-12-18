@@ -1043,14 +1043,17 @@ impl OptimizerRule for PushDownFilter {
                     let contains_struct_columns =
                         unnest_struct_columns.iter().any(|c| accum.contains(c));
 
-                    if contains_list_columns || contains_struct_columns {
+                    if predicate.is_volatile()
+                        || contains_list_columns
+                        || contains_struct_columns
+                    {
                         unnest_predicates.push(predicate);
                     } else {
                         non_unnest_predicates.push(predicate);
                     }
                 }
 
-                // Unnest predicates should not be pushed down.
+                // Predicates on unnested columns and volatile predicates must stay above Unnest.
                 // If no non-unnest predicates exist, early return
                 if non_unnest_predicates.is_empty() {
                     filter.input = Arc::new(LogicalPlan::Unnest(unnest));
@@ -4723,6 +4726,44 @@ mod tests {
         Filter: r > Float64(0.5)
           Aggregate: groupBy=[[test1.a, TestScalarUDF() + Int32(1) AS r]], aggr=[[sum(test1.b)]]
             TableScan: test1, full_filters=[test1.a > Int32(5)]
+        "
+        )
+    }
+
+    #[test]
+    fn test_volatile_filter_stays_above_unnest() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("items", DataType::new_list(DataType::Int32, true), true),
+            Field::new("key", DataType::Int32, false),
+        ]);
+        let fun = ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let volatile =
+            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]))
+                .gt(lit(0.5));
+        let unnest = table_scan(Some("t"), &schema, None)?.unnest_column("items")?;
+        let plan = unnest.clone().filter(volatile.clone())?.build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: TestScalarUDF() > Float64(0.5)
+          Unnest: lists[t.items|depth=1] structs[]
+            TableScan: t
+        "
+        )?;
+
+        let plan = unnest
+            .filter(volatile.and(col("key").gt(lit(5))))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: TestScalarUDF() > Float64(0.5)
+          Unnest: lists[t.items|depth=1] structs[]
+            TableScan: t, full_filters=[t.key > Int32(5)]
         "
         )
     }
