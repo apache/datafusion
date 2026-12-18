@@ -38,12 +38,29 @@ fn bench_schema_rewrite(c: &mut Criterion) {
             b.iter(|| black_box(adapter.rewrite(black_box(present.clone())).unwrap()))
         });
     }
+
+    let adapter = DefaultPhysicalExprAdapter::new(
+        Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )])),
+        Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int32,
+            true,
+        )])),
+    );
+    let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("value", 0));
+    c.bench_function("schema_rewrite/scalar_cast", |b| {
+        b.iter(|| black_box(adapter.rewrite(black_box(Arc::clone(&column))).unwrap()))
+    });
 }
 
 /// A struct column whose file type lacks one of the table's fields, so every
 /// reference to it needs a cast.
 fn bench_struct_rewrite(c: &mut Criterion) {
-    for field_count in [128, 1024, 4096] {
+    for field_count in [16, 128, 1024, 4096] {
         let physical_fields: Vec<Field> = (0..field_count)
             .map(|index| Field::new(format!("field_{index}"), DataType::Utf8, true))
             .collect();
