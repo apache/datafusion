@@ -11,6 +11,7 @@
 #
 # `imdb.slt` overflows the stack only in a build with `--features substrait`.
 aggregate.slt
+aggregate_byte_group_keys.slt
 aggregate_memory_spill.slt
 aggregates_topk.slt
 alias.slt
