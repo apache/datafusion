@@ -8222,6 +8222,74 @@ SELECT count(DISTINCT b) FROM (
 ----
 7
 
+# Constant unpartitioned aggregate window functions across multiple batches,
+# including FILTER clauses that reject whole batches or all rows.
+statement ok
+CREATE TABLE unpartitioned_agg_win (k INT, v INT, flag BOOLEAN) AS VALUES
+  (1, 10, false), (2, 20, NULL),  (3, NULL, false), (4, 40, false),
+  (5, 50, true),  (6, 60, false), (7, 70, true),    (8, NULL, true),
+  (9, 90, false), (10, 100, true);
+
+statement ok
+set datafusion.execution.batch_size = 4;
+
+query IIIIIIII
+SELECT k, v,
+  sum(v) OVER (),
+  count(*) OVER (),
+  sum(v) FILTER (WHERE flag) OVER (),
+  count(*) FILTER (WHERE v > 1000) OVER (),
+  sum(v) FILTER (WHERE v > 1000) OVER (),
+  count(*) FILTER (WHERE false) OVER ()
+FROM unpartitioned_agg_win
+ORDER BY k;
+----
+1 10 440 10 220 0 NULL 0
+2 20 440 10 220 0 NULL 0
+3 NULL 440 10 220 0 NULL 0
+4 40 440 10 220 0 NULL 0
+5 50 440 10 220 0 NULL 0
+6 60 440 10 220 0 NULL 0
+7 70 440 10 220 0 NULL 0
+8 NULL 440 10 220 0 NULL 0
+9 90 440 10 220 0 NULL 0
+10 100 440 10 220 0 NULL 0
+
+query III
+SELECT k, sum(v) OVER (), row_number() OVER ()
+FROM (SELECT k, v FROM unpartitioned_agg_win WHERE k <= 5 ORDER BY k);
+----
+1 120 1
+2 120 2
+3 120 3
+4 120 4
+5 120 5
+
+query I?
+SELECT k,
+  array_agg(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM unpartitioned_agg_win
+WHERE k <= 5
+ORDER BY k;
+----
+1 [10, 20, NULL, 40, 50]
+2 [10, 20, NULL, 40, 50]
+3 [10, 20, NULL, 40, 50]
+4 [10, 20, NULL, 40, 50]
+5 [10, 20, NULL, 40, 50]
+
+query II
+SELECT k, sum(v) OVER ()
+FROM unpartitioned_agg_win
+WHERE false;
+----
+
+statement ok
+reset datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE unpartitioned_agg_win;
+
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
 # restore that value rather than resetting.
 statement ok
