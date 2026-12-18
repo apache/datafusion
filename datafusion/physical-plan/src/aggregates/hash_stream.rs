@@ -226,7 +226,7 @@ impl PartialHashAggregateStream {
         let skip_aggregation_probe = if agg.group_by().is_single() {
             let options = &context.session_config().options().execution;
             let probe_ratio_threshold =
-                options.skip_partial_aggregation_probe_ratio_threshold;
+                options.skip_partial_aggregation_probe_ratio_threshold.get();
             // A threshold >= 1.0 means the ratio (num_groups / input_rows) can
             // never exceed it, so the feature is effectively disabled.
             if probe_ratio_threshold >= 1.0 {
@@ -1026,7 +1026,7 @@ mod tests {
             .build_arc()?;
         let session_config = task_ctx.session_config().clone().set(
             "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
-            &datafusion_common::ScalarValue::Float64(Some(2.0)),
+            &datafusion_common::ScalarValue::Float64(Some(1.0)),
         );
         let no_skip_task_ctx = Arc::new(
             TaskContext::default()

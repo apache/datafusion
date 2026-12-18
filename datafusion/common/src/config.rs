@@ -830,6 +830,82 @@ impl Display for ConfigFilterSelectivity {
     }
 }
 
+/// Private helper for hard-coded defaults in `config_namespace!`, which cannot
+/// use `?`. All external construction should use
+/// [`ConfigUnitInterval::try_new`].
+const fn unit_interval_default(value: f64) -> ConfigUnitInterval {
+    if value.is_finite() && value >= 0.0 && value <= 1.0 {
+        ConfigUnitInterval(value)
+    } else {
+        panic!("value must be finite and should be between 0.0 and 1.0")
+    }
+}
+/// Used for [`ExecutionOptions::skip_partial_aggregation_probe_ratio_threshold`]
+/// to represent a finite ratio in the inclusive range [0.0, 1.0].
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct ConfigUnitInterval(f64);
+
+impl ConfigUnitInterval {
+    pub fn try_new(value: f64) -> Result<Self> {
+        if value.is_finite() && (0.0..=1.0).contains(&value) {
+            Ok(Self(value))
+        } else {
+            _config_err!("value must be finite and between 0.0 and 1.0, got {value}")
+        }
+    }
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl From<ConfigUnitInterval> for f64 {
+    fn from(value: ConfigUnitInterval) -> Self {
+        value.get()
+    }
+}
+
+impl FromStr for ConfigUnitInterval {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let value = default_config_transform::<f64>(s)?;
+        Self::try_new(value)
+    }
+}
+impl ConfigField for ConfigUnitInterval {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        if !key.is_empty() {
+            return _config_err!(
+                "Config field skip_partial_aggregation_probe_ratio_threshold is a scalar ConfigUnitInterval and does not have nested field \"{}\"",
+                key
+            );
+        }
+
+        *self = ConfigUnitInterval::from_str(value)?;
+        Ok(())
+    }
+
+    fn reset(&mut self, key: &str) -> Result<()> {
+        if key.is_empty() {
+            Ok(())
+        } else {
+            _config_err!(
+                "Config field skip_partial_aggregation_probe_ratio_threshold is a scalar ConfigUnitInterval and does not have nested field \"{}\"",
+                key
+            )
+        }
+    }
+}
+impl Display for ConfigUnitInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 impl From<SpillCompression> for Option<CompressionType> {
     fn from(c: SpillCompression) -> Self {
         match c {
@@ -1102,9 +1178,9 @@ config_namespace! {
         /// Aggregation ratio (number of groups the partial aggregation creates /
         /// number of input rows) threshold for skipping partial aggregation. A key
         /// that returns after an early emit under memory pressure counts again.
-        /// If the value is greater then partial aggregation will skip aggregation
+        /// If the value is greater than partial aggregation will skip aggregation
         /// for further input
-        pub skip_partial_aggregation_probe_ratio_threshold: f64, default = 0.8
+        pub skip_partial_aggregation_probe_ratio_threshold: ConfigUnitInterval, default = unit_interval_default(0.8)
 
         /// Number of input rows partial aggregation partition should process, before
         /// aggregation ratio check and trying to switch to skipping aggregation mode
