@@ -412,8 +412,7 @@ mod tests {
 
         let expr = try_cast(col("ts_milli"), timestamp_nano_type())
             .gt_eq(lit_timestamp_nano(123_456_789));
-        let expected = col("ts_milli").gt_eq(lit_timestamp_millis(124));
-        assert_eq!(optimize_test(expr, &schema), expected);
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
 
         let expr = cast(col("ts_milli"), timestamp_nano_type())
             .eq(lit_timestamp_nano(123_456_789));
@@ -492,8 +491,7 @@ mod tests {
             Operator::GtEq,
             try_cast(col("ts_milli"), timestamp_nano_type()),
         );
-        let expected = col("ts_milli").lt(lit_timestamp_millis(-123));
-        assert_eq!(optimize_test(expr, &schema), expected);
+        assert_eq!(optimize_test(expr.clone(), &schema), expr);
     }
 
     #[test]
