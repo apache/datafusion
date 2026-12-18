@@ -5139,3 +5139,214 @@ fn post_phase_is_idempotent_on_hash_join() {
         "second invocation of FilterPushdown::new_post_optimization mutated the plan",
     );
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightMarkCase {
+    CollectLeft,
+    EmptyBuild,
+    Partitioned,
+    NullEqualsNull,
+    SortAboveJoin,
+    Chained,
+}
+
+#[rstest::rstest]
+#[case::collect_left(RightMarkCase::CollectLeft, 3)]
+#[case::empty_build(RightMarkCase::EmptyBuild, 2)]
+#[case::partitioned(RightMarkCase::Partitioned, 3)]
+#[case::null_equals_null(RightMarkCase::NullEqualsNull, 4)]
+#[case::sort_above_join(RightMarkCase::SortAboveJoin, 3)]
+#[case::chained(RightMarkCase::Chained, 4)]
+#[tokio::test]
+async fn test_right_mark_dynamic_filter_pushdown(
+    #[case] case: RightMarkCase,
+    #[case] expected_probe_scan_rows: usize,
+) {
+    use datafusion_common::NullEquality;
+    use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_physical_plan::get_plan_string;
+
+    let mode = if case == RightMarkCase::Partitioned {
+        PartitionMode::Partitioned
+    } else {
+        PartitionMode::CollectLeft
+    };
+    let null_equality = if case == RightMarkCase::NullEqualsNull {
+        NullEquality::NullEqualsNull
+    } else {
+        NullEquality::NullEqualsNothing
+    };
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("c_id", DataType::Int32, true),
+        Field::new("o_id", DataType::Int32, true),
+        Field::new("j_match", DataType::Boolean, false),
+    ]));
+    // id=1: j_match only (NULL FKs); id=2: c only; id=3: o only; id=4: all;
+    // id=5: none; id=6: j_match=false, c_id=NULL (matches under NullEqualsNull).
+    let probe_batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4, 5, 6]),
+        (
+            "c_id",
+            Int32,
+            [None, Some(10), Some(999), Some(10), Some(999), None]
+        ),
+        (
+            "o_id",
+            Int32,
+            [None, Some(999), Some(20), Some(20), Some(999), Some(999)]
+        ),
+        ("j_match", Boolean, [true, false, false, true, false, false])
+    )
+    .unwrap();
+    let build_schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+    let c_batch = match case {
+        RightMarkCase::EmptyBuild => RecordBatch::new_empty(Arc::clone(&build_schema)),
+        RightMarkCase::NullEqualsNull => {
+            record_batch!(("k", Int32, [Some(10), None])).unwrap()
+        }
+        _ => record_batch!(("k", Int32, [Some(10)])).unwrap(),
+    };
+    let o_batch = record_batch!(("k", Int32, [Some(20)])).unwrap();
+
+    let build_plan = || -> Arc<dyn ExecutionPlan> {
+        let mut probe: Arc<dyn ExecutionPlan> =
+            TestScanBuilder::new(Arc::clone(&probe_schema))
+                .with_support(true)
+                .with_batches(vec![probe_batch.clone()])
+                .build();
+        let mut build_c: Arc<dyn ExecutionPlan> =
+            TestScanBuilder::new(Arc::clone(&build_schema))
+                .with_support(true)
+                .with_batches(vec![c_batch.clone()])
+                .build();
+        if mode == PartitionMode::Partitioned {
+            build_c = Arc::new(
+                RepartitionExec::try_new(
+                    build_c,
+                    Partitioning::Hash(vec![col("k", &build_schema).unwrap()], 2),
+                )
+                .unwrap(),
+            );
+            probe = Arc::new(
+                RepartitionExec::try_new(
+                    probe,
+                    Partitioning::Hash(vec![col("c_id", &probe_schema).unwrap()], 2),
+                )
+                .unwrap(),
+            );
+        }
+        let mut input: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExec::try_new(
+                build_c,
+                probe,
+                vec![(
+                    col("k", &build_schema).unwrap(),
+                    col("c_id", &probe_schema).unwrap(),
+                )],
+                None,
+                &JoinType::RightMark,
+                None,
+                mode,
+                null_equality,
+                false,
+            )
+            .unwrap(),
+        );
+        let mut pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &input.schema()).unwrap(),
+            Operator::Or,
+            Arc::new(Column::new("mark", 4)),
+        ));
+        if case == RightMarkCase::Chained {
+            let build_o = TestScanBuilder::new(Arc::clone(&build_schema))
+                .with_support(true)
+                .with_batches(vec![o_batch.clone()])
+                .build();
+            let input_schema = input.schema();
+            input = Arc::new(
+                HashJoinExec::try_new(
+                    build_o,
+                    input,
+                    vec![(
+                        col("k", &build_schema).unwrap(),
+                        col("o_id", &input_schema).unwrap(),
+                    )],
+                    None,
+                    &JoinType::RightMark,
+                    None,
+                    mode,
+                    null_equality,
+                    false,
+                )
+                .unwrap(),
+            );
+            pred = Arc::new(BinaryExpr::new(
+                pred,
+                Operator::Or,
+                Arc::new(Column::new("mark", 5)),
+            ));
+        }
+        if case == RightMarkCase::SortAboveJoin {
+            input = Arc::new(SortExec::new(
+                LexOrdering::new(vec![PhysicalSortExpr::new(
+                    col("id", &input.schema()).unwrap(),
+                    SortOptions::default(),
+                )])
+                .unwrap(),
+                input,
+            ));
+        }
+        Arc::new(FilterExec::try_new(pred, input).unwrap())
+    };
+
+    let mut enabled = ConfigOptions::default();
+    enabled.execution.parquet.pushdown_filters = true;
+    enabled.optimizer.enable_join_dynamic_filter_pushdown = true;
+
+    let mut disabled = enabled.clone();
+    disabled.optimizer.enable_join_dynamic_filter_pushdown = false;
+
+    // Post-phase pushdown is idempotent and does not duplicate FilterExec below SortExec.
+    let rule = FilterPushdown::new_post_optimization();
+    let once = rule.optimize(build_plan(), &enabled).unwrap();
+    let twice = rule.optimize(Arc::clone(&once), &enabled).unwrap();
+    assert_eq!(get_plan_string(&once), get_plan_string(&twice));
+
+    // Differential check: dynamic filter pushdown must produce identical rows to disabled.
+    let (optimized, actual) =
+        optimize_and_collect_pushdown_plan(build_plan(), enabled).await;
+    let (_, baseline) = optimize_and_collect_pushdown_plan(build_plan(), disabled).await;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&baseline),
+    );
+
+    let (mut joins_with_df, mut filter_count, mut probe_rows) = (0usize, 0usize, None);
+    optimized
+        .apply(|p| {
+            if let Some(hj) = p.downcast_ref::<HashJoinExec>()
+                && !hj.dynamic_expressions_produced().is_empty()
+            {
+                joins_with_df += 1;
+            }
+            if p.is::<FilterExec>() {
+                filter_count += 1;
+            }
+            if let Some(ds) = p.downcast_ref::<DataSourceExec>()
+                && ds.schema().field_with_name("j_match").is_ok()
+            {
+                probe_rows = ds.metrics().and_then(|m| m.output_rows());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    assert_eq!(
+        joins_with_df,
+        if case == RightMarkCase::Chained { 2 } else { 1 }
+    );
+    assert_eq!(filter_count, 1);
+    assert_eq!(probe_rows, Some(expected_probe_scan_rows));
+}
