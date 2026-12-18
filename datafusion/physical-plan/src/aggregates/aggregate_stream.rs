@@ -1393,7 +1393,7 @@ mod tests {
             assert_eq!(out.column(0).as_string::<i32>().value(0), "7");
             let samples = reserved.lock().unwrap();
             assert_eq!(samples.len(), 9);
-            for pair in samples[1..].chunks_exact(2) {
+            for pair in samples[1..].as_chunks::<2>().0 {
                 assert!(
                     pair[0] >= 450_000,
                     "expected peak >= 450000, got {}",
