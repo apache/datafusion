@@ -58,7 +58,7 @@ use datafusion::functions_window::rank::rank_udwf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::*;
 use datafusion::test_util::{TestTableFactory, TestTableProvider};
-use datafusion_common::config::TableOptions;
+use datafusion_common::config::{ConfigNonZeroUsize, TableOptions};
 use datafusion_common::format::{
     ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
 };
@@ -1397,6 +1397,9 @@ async fn roundtrip_default_codec_parquet() -> Result<()> {
     let mut parquet_format = table_options.parquet;
     parquet_format.global.bloom_filter_on_read = true;
     parquet_format.global.created_by = "DefaultCodecTest".to_string();
+    parquet_format
+        .global
+        .maximum_buffered_record_batches_per_stream = ConfigNonZeroUsize::try_new(4)?;
 
     let file_type = format_as_file_type(Arc::new(
         ParquetFormatFactory::new_with_options(parquet_format.clone()),
@@ -1431,6 +1434,13 @@ async fn roundtrip_default_codec_parquet() -> Result<()> {
             let decoded = pq.options.as_ref().unwrap();
             assert!(decoded.global.bloom_filter_on_read);
             assert_eq!("DefaultCodecTest", decoded.global.created_by);
+            assert_eq!(
+                decoded
+                    .global
+                    .maximum_buffered_record_batches_per_stream
+                    .get(),
+                4
+            );
         }
         _ => panic!("Expected CopyTo plan"),
     }
