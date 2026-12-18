@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 use crate::expressions::Literal;
 use crate::physical_expr::physical_exprs_bag_equal;
+use crate::simplifier::const_evaluator::create_dummy_batch;
 
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -104,10 +105,9 @@ fn evaluate_list(
 /// or other constant expressions.
 fn try_evaluate_constant_list(
     list: &[Arc<dyn PhysicalExpr>],
-    schema: &Schema,
 ) -> Result<Option<ArrayRef>> {
-    // An item can read a column yet return a scalar on an empty batch (a CASE whose
-    // WHEN matches all zero rows returns its THEN), so require literal leaves.
+    // A CASE that reads a column can still return a scalar for a particular
+    // batch, so require literal leaves before treating the list as constant.
     for expr in list {
         if expr.exists(|e| {
             Ok(e.is_volatile_node() || (e.children().is_empty() && !e.is::<Literal>()))
@@ -115,12 +115,11 @@ fn try_evaluate_constant_list(
             return Ok(None);
         }
     }
-    let batch = RecordBatch::new_empty(Arc::new(schema.clone()));
-    match evaluate_list(list, &batch) {
+
+    match evaluate_list(list, create_dummy_batch()?) {
         Ok(array) => Ok(Some(array)),
         Err(_) => {
-            // Non-constant expressions can't be evaluated on an empty batch
-            // This is not an error, just means we can't use a static filter
+            // Fall back to evaluating the list at runtime.
             Ok(None)
         }
     }
@@ -242,7 +241,7 @@ impl InListExpr {
         }
 
         // Try to create a static filter if all list expressions are constants
-        let static_filter = match try_evaluate_constant_list(&list, schema)? {
+        let static_filter = match try_evaluate_constant_list(&list)? {
             Some(in_array) => Some(instantiate_static_filter(in_array, &expr_data_type)?),
             None => None, // Non-constant expressions, fall back to dynamic evaluation
         };

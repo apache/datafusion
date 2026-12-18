@@ -1030,7 +1030,7 @@ no_match false true
 nulls NULL NULL
 
 ####
-## List items that read a column
+## CASE expressions in list items
 ####
 
 statement ok
@@ -1055,6 +1055,17 @@ ORDER BY n
 ----
 2
 10
+
+# The empty right side makes r.d a constant NULL before the list is evaluated.
+query I
+SELECT l.n FROM in_list_case_items l LEFT JOIN in_list_case_items r ON FALSE
+WHERE 5 IN (6, CASE WHEN r.d > 3 AND r.d < 100 THEN 5 END)
+----
+
+query I
+SELECT l.n FROM in_list_case_items l LEFT JOIN in_list_case_items r ON FALSE
+WHERE 5 NOT IN (6, CASE WHEN r.d > 3 AND r.d < 100 THEN 7 END)
+----
 
 # Cleanup
 statement ok
