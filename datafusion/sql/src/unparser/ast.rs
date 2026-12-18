@@ -56,6 +56,13 @@ impl QueryBuilder {
     pub(super) fn has_limit_or_offset(&self) -> bool {
         self.limit.is_some() || self.offset.is_some()
     }
+    /// Whether the query has clauses that apply after its body.
+    pub(super) fn has_query_clauses(&self) -> bool {
+        self.has_limit_or_offset()
+            || self.order_by_kind.is_some()
+            || self.fetch.is_some()
+            || !self.limit_by.is_empty()
+    }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
         self

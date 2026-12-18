@@ -35,11 +35,14 @@ use datafusion_common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     utils::combine_limit,
 };
-use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX};
+use datafusion_expr::expr::{
+    Exists, InSubquery, OUTER_REFERENCE_COLUMN_PREFIX, SetComparison,
+    UNNEST_COLUMN_PREFIX,
+};
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    Subquery, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -606,6 +609,94 @@ impl Unparser<'_> {
         }
     }
 
+    fn duplicate_names(schema: &DFSchema) -> HashSet<&String> {
+        let mut names = HashSet::with_capacity(schema.fields().len());
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .filter(|name| !names.insert(*name))
+            .collect()
+    }
+
+    /// Correlated subqueries refer to the derived input through outer
+    /// references. Without a derived table alias, they keep the inner
+    /// qualifier, which the unaliased derived table still exposes.
+    fn rebase_outer_references(
+        expr: Expr,
+        scope: DerivedInputScope<'_>,
+        duplicates: &HashSet<&String>,
+    ) -> Result<Expr> {
+        let rebase_subquery = |subquery: Subquery| -> Result<Subquery> {
+            let rebase = |e: Expr| {
+                e.transform(|e| match e {
+                    Expr::OuterReferenceColumn(field, column)
+                        if column.relation.is_some()
+                            && !duplicates.contains(&column.name)
+                            && scope.schema.has_column(&column) =>
+                    {
+                        let column = Column::new(
+                            Some(TableReference::bare(scope.alias)),
+                            column.name,
+                        );
+                        Ok(Transformed::yes(Expr::OuterReferenceColumn(field, column)))
+                    }
+                    other => Ok(Transformed::no(other)),
+                })
+                .data()
+            };
+            let plan = Arc::unwrap_or_clone(subquery.subquery)
+                .transform_up_with_subqueries(|plan| {
+                    plan.map_expressions(|e| rebase(e).map(Transformed::yes))
+                })
+                .data()?;
+            Ok(Subquery {
+                subquery: Arc::new(plan),
+                outer_ref_columns: subquery
+                    .outer_ref_columns
+                    .into_iter()
+                    .map(rebase)
+                    .collect::<Result<_>>()?,
+                spans: subquery.spans,
+            })
+        };
+        expr.transform(|e| {
+            Ok(match e {
+                Expr::Exists(Exists { subquery, negated }) => {
+                    Transformed::yes(Expr::Exists(Exists {
+                        subquery: rebase_subquery(subquery)?,
+                        negated,
+                    }))
+                }
+                Expr::InSubquery(InSubquery {
+                    expr,
+                    subquery,
+                    negated,
+                }) => Transformed::yes(Expr::InSubquery(InSubquery {
+                    expr,
+                    subquery: rebase_subquery(subquery)?,
+                    negated,
+                })),
+                Expr::SetComparison(SetComparison {
+                    expr,
+                    subquery,
+                    op,
+                    quantifier,
+                }) => Transformed::yes(Expr::SetComparison(SetComparison {
+                    expr,
+                    subquery: rebase_subquery(subquery)?,
+                    op,
+                    quantifier,
+                })),
+                Expr::ScalarSubquery(subquery) => {
+                    Transformed::yes(Expr::ScalarSubquery(rebase_subquery(subquery)?))
+                }
+                other => Transformed::no(other),
+            })
+        })
+        .data()
+    }
+
     fn rebase_derived_input_expr(
         &self,
         expr: Expr,
@@ -614,33 +705,31 @@ impl Unparser<'_> {
         let Some(scope) = scope else {
             return Ok(expr);
         };
-        if scope.skip_duplicate_names {
-            let mut names = HashSet::with_capacity(scope.schema.fields().len());
-            let duplicates: HashSet<&String> = scope
-                .schema
-                .fields()
-                .iter()
-                .map(|field| field.name())
-                .filter(|name| !names.insert(*name))
-                .collect();
-            if !duplicates.is_empty() {
-                let scope = DerivedInputScope {
-                    skip_duplicate_names: false,
-                    ..scope
-                };
-                return expr
-                    .transform(|e| match e {
-                        Expr::Column(column) if !duplicates.contains(&column.name) => {
-                            self.rebase_derived_input_expr(
-                                Expr::Column(column),
-                                Some(scope),
-                            )
-                            .map(Transformed::yes)
-                        }
-                        other => Ok(Transformed::no(other)),
-                    })
-                    .data();
-            }
+        let duplicates = if scope.skip_duplicate_names {
+            Self::duplicate_names(scope.schema)
+        } else {
+            HashSet::new()
+        };
+        let expr = if scope.skip_duplicate_names
+            && self.dialect.requires_derived_table_alias()
+        {
+            Self::rebase_outer_references(expr, scope, &duplicates)?
+        } else {
+            expr
+        };
+        if !duplicates.is_empty() {
+            let scope = DerivedInputScope {
+                skip_duplicate_names: false,
+                ..scope
+            };
+            return expr
+                .transform(|e| match e {
+                    Expr::Column(column) if !duplicates.contains(&column.name) => self
+                        .rebase_derived_input_expr(Expr::Column(column), Some(scope))
+                        .map(Transformed::yes),
+                    other => Ok(Transformed::no(other)),
+                })
+                .data();
         }
         if self.dialect.requires_derived_table_alias() {
             let mut alias_rewriter = TableAliasRewriter {
@@ -704,14 +793,24 @@ impl Unparser<'_> {
                     .map(|field| self.column_alias_to_sql(field.name()))
                     .collect::<Result<Vec<_>>>()?,
             );
-        } else if let LogicalPlan::Limit(limit) = plan {
-            let mut input = limit.input.as_ref();
-            while let LogicalPlan::Sort(_) | LogicalPlan::Filter(_) = input {
+        } else {
+            // A second Limit on the way down is derived separately and names
+            // its own aggregate.
+            let mut input = plan;
+            let mut below_limit = false;
+            loop {
+                match input {
+                    LogicalPlan::Limit(_) if !below_limit => below_limit = true,
+                    LogicalPlan::Sort(_)
+                    | LogicalPlan::Filter(_)
+                    | LogicalPlan::Distinct(Distinct::All(_)) => {}
+                    _ => break,
+                }
                 input = input.inputs()[0];
             }
             // Outer clauses refer to the aggregate's columns by name. The order
             // is that of the SELECT list in the Aggregate arm.
-            if let LogicalPlan::Aggregate(agg) = input {
+            if below_limit && let LogicalPlan::Aggregate(agg) = input {
                 derived_builder.projection_names(
                     agg.aggr_expr
                         .iter()
@@ -907,11 +1006,48 @@ impl Unparser<'_> {
         )
     }
 
+    /// The scope of a Window that [`Self::window_to_sql_with_derived_input`]
+    /// unparses because a stacked Limit is below it.
+    fn stacked_limit_window_scope<'a>(
+        window: &'a Window,
+        query: &QueryBuilder,
+        select: &SelectBuilder,
+    ) -> Option<DerivedInputScope<'a>> {
+        Self::stacked_limit_scope(window.input.as_ref(), query, select).map(|_| {
+            DerivedInputScope {
+                alias: "derived_window_input",
+                schema: window.input.schema().as_ref(),
+                skip_duplicate_names: true,
+            }
+        })
+    }
+
+    /// [`Self::stacked_limit_window_scope`] of the Window below `input`'s
+    /// QUALIFY filters, which are written into the same SELECT as the Window.
+    fn stacked_limit_window_scope_above<'a>(
+        input: &'a LogicalPlan,
+        query: &QueryBuilder,
+        select: &SelectBuilder,
+    ) -> Option<DerivedInputScope<'a>> {
+        match input {
+            LogicalPlan::Filter(filter) => Self::stacked_limit_window_scope_above(
+                filter.input.as_ref(),
+                query,
+                select,
+            ),
+            LogicalPlan::Window(window) => {
+                Self::stacked_limit_window_scope(window, query, select)
+            }
+            _ => None,
+        }
+    }
+
     fn window_to_sql_with_derived_input(
         &self,
         window: &Window,
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
+        skip_duplicate_names: bool,
     ) -> Result<()> {
         let input_alias = "derived_window_input";
         self.derive(
@@ -927,10 +1063,26 @@ impl Unparser<'_> {
             alias_name: TableReference::bare(input_alias),
             rewrite_unqualified: true,
         };
+        let duplicates = if skip_duplicate_names {
+            Self::duplicate_names(input_schema)
+        } else {
+            HashSet::new()
+        };
         let window_expr = window
             .window_expr
             .iter()
-            .map(|expr| expr.clone().rewrite(&mut alias_rewriter).data())
+            .map(|expr| {
+                expr.clone()
+                    .transform(|e| match e {
+                        Expr::Column(column) if !duplicates.contains(&column.name) => {
+                            Expr::Column(column)
+                                .rewrite(&mut alias_rewriter)
+                                .map(|t| Transformed::yes(t.data))
+                        }
+                        other => Ok(Transformed::no(other)),
+                    })
+                    .data()
+            })
             .collect::<Result<Vec<_>>>()?;
 
         self.project_window_output(&window_expr, select, None)
@@ -1349,6 +1501,15 @@ impl Unparser<'_> {
                     Self::stacked_limit_scope(filter.input.as_ref(), q, select)
                 });
                 let derived_input_scope = stacked_limit_scope
+                    .or_else(|| {
+                        query.as_ref().and_then(|q| {
+                            Self::stacked_limit_window_scope_above(
+                                filter.input.as_ref(),
+                                q,
+                                select,
+                            )
+                        })
+                    })
                     .or_else(|| Self::derived_input_scope(plan, select));
                 // An Aggregate/Window below a derived stacked Limit belongs to
                 // that derived query, not to this SELECT.
@@ -1484,7 +1645,14 @@ impl Unparser<'_> {
                 }
 
                 let stacked_limit_scope =
-                    Self::stacked_limit_scope(sort.input.as_ref(), query_ref, select);
+                    Self::stacked_limit_scope(sort.input.as_ref(), query_ref, select)
+                        .or_else(|| {
+                            Self::stacked_limit_window_scope_above(
+                                sort.input.as_ref(),
+                                query_ref,
+                                select,
+                            )
+                        });
                 let derived_input_scope = stacked_limit_scope
                     .or_else(|| Self::derived_input_scope(plan, select));
                 // An Aggregate below a derived stacked Limit belongs to that
@@ -1929,10 +2097,26 @@ impl Unparser<'_> {
                     );
                 }
 
+                // Each input gets its own query: a LIMIT, OFFSET or ORDER BY of
+                // one input must neither apply to the whole UNION nor make a
+                // sibling's Limit look stacked.
                 let input_exprs: Vec<SetExpr> = union
                     .inputs
                     .iter()
-                    .map(|input| self.select_to_sql_expr(input, query))
+                    .map(|input| {
+                        if query.is_none() {
+                            return self.select_to_sql_expr(input, query);
+                        }
+                        let mut input_query = Some(QueryBuilder::default());
+                        let body = self.select_to_sql_expr(input, &mut input_query)?;
+                        match input_query.filter(|q| q.has_query_clauses()) {
+                            Some(mut input_query) => {
+                                input_query.body(Box::new(body));
+                                Ok(SetExpr::Query(Box::new(input_query.build()?)))
+                            }
+                            None => Ok(body),
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
 
                 assert_or_internal_err!(
@@ -1978,16 +2162,20 @@ impl Unparser<'_> {
                 // Window nodes without an enclosing Projection, so in that case
                 // the Window node itself must contribute its output expressions.
                 let project_window_output = !select.already_projected();
+                let stacked_limit_window = query.as_ref().is_some_and(|q| {
+                    Self::stacked_limit_window_scope(window, q, select).is_some()
+                });
                 if project_window_output
                     && (Self::window_input_requires_derived_subquery(
                         window.input.as_ref(),
-                    ) || query.as_ref().is_some_and(|q| {
-                        Self::stacked_limit_scope(window.input.as_ref(), q, select)
-                            .is_some()
-                    }))
+                    ) || stacked_limit_window)
                 {
-                    return self
-                        .window_to_sql_with_derived_input(window, select, relation);
+                    return self.window_to_sql_with_derived_input(
+                        window,
+                        select,
+                        relation,
+                        stacked_limit_window,
+                    );
                 }
 
                 let agg = if project_window_output {
