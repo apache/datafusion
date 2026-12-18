@@ -59,6 +59,8 @@ options.format.datetime_format = Some("%F".parse()?);
 let format: Option<&str> = options.format.datetime_format.as_deref();
 ```
 
+See [#27845](https://github.com/apache/datafusion/pull/27845).
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old

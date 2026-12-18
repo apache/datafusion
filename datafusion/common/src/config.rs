@@ -4441,13 +4441,17 @@ mod tests {
         use crate::config::FormatOptions;
 
         let mut options = FormatOptions::default();
-        for format in ["%", "%Q", "%z"] {
+        for (format, expected_err) in [
+            ("%", "Invalid format: bad or unsupported format string"),
+            ("%Q", "Invalid format: bad or unsupported format string"),
+            (
+                "%z",
+                r#"Invalid format "%z": contains directives incompatible with a timezone-naive datetime"#,
+            ),
+        ] {
             let err = options.set("datetime_format", format).unwrap_err();
 
-            assert!(
-                err.to_string()
-                    .contains("Invalid datafusion.format.datetime_format:")
-            );
+            assert!(err.to_string().contains(expected_err));
         }
     }
 
