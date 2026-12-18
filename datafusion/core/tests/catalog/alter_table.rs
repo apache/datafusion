@@ -134,7 +134,7 @@ async fn alter_table_receives_checked_changes() {
         &ctx,
         "ALTER TABLE remote.t \
             DROP COLUMN IF EXISTS missing, \
-            ADD COLUMN c BIGINT NOT NULL DEFAULT 7, \
+            ADD COLUMN c BIGINT NOT NULL DEFAULT 7 COMMENT 'a count', \
             RENAME COLUMN a TO z, \
             ALTER COLUMN z TYPE BIGINT, \
             ALTER COLUMN b SET NOT NULL, \
@@ -154,6 +154,7 @@ async fn alter_table_receives_checked_changes() {
                 TableChange::AddColumn {
                     field: Arc::new(Field::new("c", DataType::Int64, false)),
                     default: Some(lit(7i64)),
+                    comment: Some("a count".to_string()),
                     if_not_exists: false,
                 },
                 TableChange::RenameColumn {
@@ -176,6 +177,7 @@ async fn alter_table_receives_checked_changes() {
                 TableChange::AddColumn {
                     field: Arc::new(Field::new("a", DataType::Int32, true)),
                     default: None,
+                    comment: None,
                     if_not_exists: true,
                 },
                 TableChange::SetProperties {

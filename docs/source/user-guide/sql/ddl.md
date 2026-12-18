@@ -363,7 +363,7 @@ ALTER TABLE [ IF EXISTS ] <b><i>table_name</i></b> RENAME TO <b><i>new_table_nam
 
 where <i>action</i> is one of:
 
-ADD [ COLUMN ] [ IF NOT EXISTS ] <b><i>column_name</i></b> <i>data_type</i> [ NOT NULL ] [ DEFAULT <i>expression</i> ]
+ADD [ COLUMN ] [ IF NOT EXISTS ] <b><i>column_name</i></b> <i>data_type</i> [ NOT NULL ] [ DEFAULT <i>expression</i> ] [ COMMENT '<i>comment</i>' ]
 DROP [ COLUMN ] [ IF EXISTS ] <b><i>column_name</i></b>
 RENAME COLUMN <b><i>column_name</i></b> TO <b><i>new_column_name</i></b>
 ALTER [ COLUMN ] <b><i>column_name</i></b> [ SET DATA ] TYPE <i>data_type</i>

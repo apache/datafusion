@@ -850,6 +850,7 @@ impl PartialOrd for AlterTable {
 /// let add = TableChange::AddColumn {
 ///     field: Arc::new(Field::new("b", DataType::Int32, true)),
 ///     default: None,
+///     comment: None,
 ///     if_not_exists: false,
 /// };
 /// assert!(apply(&add).is_ok());
@@ -866,12 +867,15 @@ impl PartialOrd for AlterTable {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 #[non_exhaustive]
 pub enum TableChange {
-    /// `ADD [COLUMN] [IF NOT EXISTS] <name> <type> [NOT NULL] [DEFAULT <expr>]`
+    /// `ADD [COLUMN] [IF NOT EXISTS] <name> <type> [NOT NULL] [DEFAULT <expr>]
+    /// [COMMENT '<comment>']`
     AddColumn {
         /// The new column. It is nullable unless the statement says `NOT NULL`.
         field: FieldRef,
         /// The `DEFAULT` expression, if any
         default: Option<Expr>,
+        /// The `COMMENT`, if any
+        comment: Option<String>,
         /// `IF NOT EXISTS`: do nothing if the table has a column of this name
         if_not_exists: bool,
     },
@@ -925,6 +929,7 @@ impl Display for TableChange {
             TableChange::AddColumn {
                 field,
                 default,
+                comment,
                 if_not_exists,
             } => {
                 write!(f, "ADD COLUMN ")?;
@@ -937,6 +942,9 @@ impl Display for TableChange {
                 }
                 if let Some(default) = default {
                     write!(f, " DEFAULT {default}")?;
+                }
+                if let Some(comment) = comment {
+                    write!(f, " COMMENT {}", quote_string(comment))?;
                 }
                 Ok(())
             }
@@ -970,12 +978,17 @@ impl Display for TableChange {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "'{key}' = '{value}'")?;
+                    write!(f, "{} = {}", quote_string(key), quote_string(value))?;
                 }
                 write!(f, ")")
             }
         }
     }
+}
+
+/// Quotes `s` as a SQL string literal
+fn quote_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// Renames a table: `ALTER TABLE <name> RENAME TO <new_name>`.
