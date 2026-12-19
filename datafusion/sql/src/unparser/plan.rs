@@ -41,8 +41,8 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    Subquery, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    Limit, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort,
+    SortExpr, Subquery, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -256,7 +256,36 @@ impl Unparser<'_> {
         not_impl_err!("Unsupported extension node: {node:?}")
     }
 
+    /// `PushDownLimit` copies `skip + fetch` of a Limit into the scan below it.
+    /// A Limit that starts a query already implies that copy, so the scan needs
+    /// no derived table of its own.
+    fn without_implied_scan_fetch(plan: &LogicalPlan) -> Option<LogicalPlan> {
+        let LogicalPlan::Limit(limit) = plan else {
+            return None;
+        };
+        let LogicalPlan::TableScan(scan) = limit.input.as_ref() else {
+            return None;
+        };
+        let (Ok(SkipType::Literal(skip)), Ok(FetchType::Literal(Some(fetch)))) =
+            (limit.get_skip_type(), limit.get_fetch_type())
+        else {
+            return None;
+        };
+        let implied = scan.fetch.is_some_and(|n| skip.saturating_add(fetch) <= n);
+        implied.then(|| {
+            LogicalPlan::Limit(Limit {
+                input: Arc::new(LogicalPlan::TableScan(TableScan {
+                    fetch: None,
+                    ..scan.clone()
+                })),
+                ..limit.clone()
+            })
+        })
+    }
+
     fn select_to_sql_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        let unwrapped = Self::without_implied_scan_fetch(plan);
+        let plan = unwrapped.as_ref().unwrap_or(plan);
         let mut query_builder = Some(QueryBuilder::default());
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
@@ -709,23 +738,27 @@ impl Unparser<'_> {
         duplicates: &HashSet<&String>,
         bound: &HashSet<TableReference>,
     ) -> Result<Subquery> {
-        let mut inner_bound = bound.clone();
-        subquery.subquery.apply(|plan| {
+        // A nested subquery sees the relations of the plan node it belongs to.
+        let bound_by = |plan: &LogicalPlan| {
+            let mut bound = bound.clone();
+            for input in plan.inputs() {
+                bound.extend(input.schema().iter().filter_map(|(q, _)| q.cloned()));
+            }
+            bound
+        };
+        let alias = TableReference::bare(scope.alias);
+        // The subquery's own derived relation of the same name would capture
+        // the rebased reference.
+        let generates_alias = subquery.subquery.exists(|plan| {
+            let unwrapped = Self::without_implied_scan_fetch(plan);
+            let plan = unwrapped.as_ref().unwrap_or(plan);
             Ok(match plan {
-                // Relations below an alias are hidden from the subquery.
-                LogicalPlan::SubqueryAlias(alias) => {
-                    inner_bound.insert(alias.alias.clone());
-                    TreeNodeRecursion::Jump
-                }
-                LogicalPlan::TableScan(scan) => {
-                    inner_bound.insert(scan.table_name.clone());
-                    TreeNodeRecursion::Continue
-                }
-                _ => TreeNodeRecursion::Continue,
+                LogicalPlan::Window(_) => scope.alias == "derived_window_input",
+                _ => Self::find_stacked_limit_scope(plan, false)
+                    .is_some_and(|inner| inner.alias == scope.alias),
             })
         })?;
-        let alias = TableReference::bare(scope.alias);
-        let rebase = |e: Expr| {
+        let rebase = |e: Expr, inner_bound: &HashSet<TableReference>| {
             e.transform(|e| match e {
                 Expr::OuterReferenceColumn(field, column)
                     if column.relation.as_ref().is_some_and(|q| !bound.contains(q))
@@ -733,7 +766,11 @@ impl Unparser<'_> {
                 {
                     // A relation of the same name in between would capture
                     // the rebased reference.
-                    if duplicates.contains(&column.name) || inner_bound.contains(&alias)
+                    // Any qualifier of the same table name, such as
+                    // `public.derived_limit`, is visible as `derived_limit`.
+                    if generates_alias
+                        || duplicates.contains(&column.name)
+                        || inner_bound.iter().any(|q| q.table() == alias.table())
                     {
                         return not_impl_err!(
                             "Unsupported outer reference {column} to derived relation {alias}"
@@ -748,8 +785,10 @@ impl Unparser<'_> {
         };
         let plan = Arc::unwrap_or_clone(subquery.subquery)
             .transform_up(|plan| {
+                let inner_bound = bound_by(&plan);
                 plan.map_expressions(|e| {
-                    Self::rebase_subqueries(rebase(e)?, scope, duplicates, &inner_bound)
+                    let e = rebase(e, &inner_bound)?;
+                    Self::rebase_subqueries(e, scope, duplicates, &inner_bound)
                         .map(Transformed::yes)
                 })
             })
@@ -759,7 +798,7 @@ impl Unparser<'_> {
             outer_ref_columns: subquery
                 .outer_ref_columns
                 .into_iter()
-                .map(rebase)
+                .map(|e| rebase(e, bound))
                 .collect::<Result<_>>()?,
             spans: subquery.spans,
         })
@@ -891,6 +930,30 @@ impl Unparser<'_> {
         }
     }
 
+    fn parenthesized_set_operand(&self, query: ast::Query) -> Result<SetExpr> {
+        let query = Box::new(query);
+        if self.dialect.supports_parenthesized_set_operands() {
+            return Ok(SetExpr::Query(query));
+        }
+        let alias = self
+            .dialect
+            .requires_derived_table_alias()
+            .then(|| self.new_table_alias("derived_union_input".to_string(), vec![]));
+        let mut derived = DerivedRelationBuilder::default();
+        derived.lateral(false).alias(alias).subquery(query);
+        let mut relation = RelationBuilder::default();
+        relation.derived(derived);
+        let mut from = TableWithJoinsBuilder::default();
+        from.relation(relation);
+        let mut select = SelectBuilder::default();
+        select
+            .projection(vec![ast::SelectItem::Wildcard(
+                ast::WildcardAdditionalOptions::default(),
+            )])
+            .push_from(from);
+        Ok(SetExpr::Select(Box::new(select.build()?)))
+    }
+
     fn derive(
         &self,
         plan: &LogicalPlan,
@@ -926,7 +989,19 @@ impl Unparser<'_> {
             }
             // Outer clauses refer to the aggregate's columns by name. The order
             // is that of the SELECT list in the Aggregate arm.
-            if below_limit && let LogicalPlan::Aggregate(agg) = input {
+            if below_limit
+                && let LogicalPlan::Projection(projection) = input
+                && projection.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+            {
+                derived_builder.projection_names(
+                    projection
+                        .schema
+                        .fields()
+                        .iter()
+                        .map(|field| self.column_alias_to_sql(field.name()))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            } else if below_limit && let LogicalPlan::Aggregate(agg) = input {
                 derived_builder.projection_names(
                     agg.aggr_expr
                         .iter()
@@ -2269,22 +2344,39 @@ impl Unparser<'_> {
                     );
                 }
 
+                let set_quantifier =
+                    if query.as_ref().is_some_and(|q| q.is_distinct_union()) {
+                        // Setting the SetQuantifier to None will unparse as a `UNION`
+                        // rather than a `UNION ALL`.
+                        ast::SetQuantifier::None
+                    } else {
+                        ast::SetQuantifier::All
+                    };
+
                 // Each input gets its own query: a LIMIT, OFFSET or ORDER BY of
                 // one input must neither apply to the whole UNION nor make a
                 // sibling's Limit look stacked.
                 let input_exprs: Vec<SetExpr> = union
                     .inputs
                     .iter()
-                    .map(|input| {
+                    .enumerate()
+                    .map(|(i, input)| {
                         if query.is_none() {
                             return self.select_to_sql_expr(input, query);
                         }
                         let mut input_query = Some(QueryBuilder::default());
                         let body = self.select_to_sql_expr(input, &mut input_query)?;
-                        match input_query.filter(|q| q.has_query_clauses()) {
+                        // `a UNION (b UNION ALL c)` needs the grouping.
+                        let mixed = i > 0
+                            && matches!(
+                                &body,
+                                SetExpr::SetOperation { set_quantifier: inner, .. }
+                                    if *inner != set_quantifier
+                            );
+                        match input_query.filter(|q| mixed || q.has_query_clauses()) {
                             Some(mut input_query) => {
                                 input_query.body(Box::new(body));
-                                Ok(SetExpr::Query(Box::new(input_query.build()?)))
+                                self.parenthesized_set_operand(input_query.build()?)
                             }
                             None => Ok(body),
                         }
@@ -2295,15 +2387,6 @@ impl Unparser<'_> {
                     input_exprs.len() >= 2,
                     "UNION operator requires at least 2 inputs"
                 );
-
-                let set_quantifier =
-                    if query.as_ref().is_some_and(|q| q.is_distinct_union()) {
-                        // Setting the SetQuantifier to None will unparse as a `UNION`
-                        // rather than a `UNION ALL`.
-                        ast::SetQuantifier::None
-                    } else {
-                        ast::SetQuantifier::All
-                    };
 
                 // Build the union expression tree bottom-up by reversing the order
                 // note that we are also swapping left and right inputs because of the rev

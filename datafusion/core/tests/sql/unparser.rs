@@ -1071,6 +1071,7 @@ async fn unparse_optimized_limits() -> Result<()> {
         "select * from (select a, sum(b) from l group by a limit 3) order by 2 limit 5",
         "select * from (select * from l left join ra on l.a = ra.a limit 3) \
          order by b limit 5",
+        "select a, b from l union all select x, c from r limit 2",
     ] {
         let plan = ctx.sql(sql).await?.into_optimized_plan()?;
         let expected = (
@@ -1082,10 +1083,68 @@ async fn unparse_optimized_limits() -> Result<()> {
         );
         for dialect in [default, postgres] {
             let unparsed = Unparser::new(dialect).plan_to_sql(&plan)?.to_string();
-            let df = ctx.sql(&unparsed).await?;
+            let df = ctx
+                .sql(&unparsed)
+                .await
+                .map_err(|e| e.context(format!("{sql}: {unparsed}")))?;
             let actual = (df.schema().fields().len(), df.count().await?);
             assert_eq!(actual, expected, "{sql}: {unparsed}");
         }
+    }
+    Ok(())
+}
+
+/// `GROUP BY` and `DISTINCT` refer to the table inside the limited subquery.
+/// The default dialect leaves that subquery unaliased; dialects that alias it
+/// are tracked in <https://github.com/apache/datafusion/issues/27426>.
+#[tokio::test]
+async fn unparse_optimized_aggregate_over_limit() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)")
+        .await?
+        .collect()
+        .await?;
+    for (sql, expected) in [
+        (
+            "select b, count(*) from (select * from l limit 2) group by b",
+            2,
+        ),
+        (
+            "select distinct a from (select * from l limit 1 offset 1)",
+            1,
+        ),
+        ("select max(a) from (select * from l limit 5)", 1),
+    ] {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let unparsed = plan_to_sql(&plan)?.to_string();
+        let actual = ctx.sql(&unparsed).await?.count().await?;
+        assert_eq!(actual, expected, "{sql}: {unparsed}");
+    }
+    Ok(())
+}
+
+/// A nested set operation with a different quantifier keeps its grouping.
+#[tokio::test]
+async fn unparse_nested_union_grouping() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)")
+        .await?
+        .collect()
+        .await?;
+    for (sql, expected) in [
+        (
+            "select a from l union (select a from l union all select a from l)",
+            3,
+        ),
+        (
+            "select a from l union all (select a from l union select a from l)",
+            6,
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+        let unparsed = plan_to_sql(&plan)?.to_string();
+        let actual = ctx.sql(&unparsed).await?.count().await?;
+        assert_eq!(actual, expected, "{sql}: {unparsed}");
     }
     Ok(())
 }

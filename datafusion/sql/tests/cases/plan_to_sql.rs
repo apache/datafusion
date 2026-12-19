@@ -4656,25 +4656,37 @@ fn test_unparse_stacked_limits_union_inputs() -> Result<()> {
             .limit(0, Some(1))?
             .union(scan("t")?.build()?)?
             .limit(0, Some(5))?,
+        scan("e")?.union_distinct(scan("t")?.union(scan("r")?.build()?)?.build()?)?,
+        scan("e")?.union(scan("t")?.union_distinct(scan("r")?.build()?)?.build()?)?,
     ];
     let sqls = plans
         .into_iter()
         .map(|plan| {
             let plan = plan.build()?;
             Ok(format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 plan_to_sql(&plan)?,
-                Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?
+                Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+                Unparser::new(&SqliteDialect {}).plan_to_sql(&plan)?
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     assert_snapshot!(sqls.join("\n"), @r#"
     (SELECT * FROM e LIMIT 1) UNION ALL (SELECT * FROM t LIMIT 2)
     (SELECT * FROM "e" LIMIT 1) UNION ALL (SELECT * FROM "t" LIMIT 2)
+    SELECT * FROM (SELECT * FROM `e` LIMIT 1) UNION ALL SELECT * FROM (SELECT * FROM `t` LIMIT 2)
     (SELECT * FROM e LIMIT 1) UNION (SELECT * FROM t LIMIT 2)
     (SELECT * FROM "e" LIMIT 1) UNION (SELECT * FROM "t" LIMIT 2)
+    SELECT * FROM (SELECT * FROM `e` LIMIT 1) UNION SELECT * FROM (SELECT * FROM `t` LIMIT 2)
     (SELECT * FROM e ORDER BY e.a ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM t LIMIT 5
     (SELECT * FROM "e" ORDER BY "e"."a" ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM "t" LIMIT 5
+    SELECT * FROM (SELECT * FROM `e` ORDER BY `e`.`a` ASC NULLS FIRST LIMIT 1) UNION ALL SELECT * FROM `t` LIMIT 5
+    SELECT * FROM e UNION (SELECT * FROM t UNION ALL SELECT * FROM r)
+    SELECT * FROM "e" UNION (SELECT * FROM "t" UNION ALL SELECT * FROM "r")
+    SELECT * FROM `e` UNION SELECT * FROM (SELECT * FROM `t` UNION ALL SELECT * FROM `r`)
+    SELECT * FROM e UNION ALL (SELECT * FROM t UNION SELECT * FROM r)
+    SELECT * FROM "e" UNION ALL (SELECT * FROM "t" UNION SELECT * FROM "r")
+    SELECT * FROM `e` UNION ALL SELECT * FROM (SELECT * FROM `t` UNION SELECT * FROM `r`)
     "#);
     Ok(())
 }
@@ -4755,6 +4767,26 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         .alias("s")?
         .filter(exists(Arc::new(correlated()?.build()?)))?
         .build()?;
+    let aliased_rebinding = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .alias("s")?
+        .build()?;
+    let qualified = table_scan(Some("public.derived_limit"), &schema, None)?
+        .filter(col("public.derived_limit.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .build()?;
+    let nested_stacked = table_scan(Some("r"), &schema, None)?
+        .limit(0, Some(3))?
+        .filter(col("r.a").eq(out_ref_col(DataType::Int32, "t.a")))?
+        .limit(0, Some(2))?
+        .build()?;
+    let sibling_rebinding = table_scan(Some("t"), &schema, None)?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .union(
+            table_scan(Some("e"), &schema, None)?
+                .filter(exists(Arc::new(correlated()?.build()?)))?
+                .build()?,
+        )?
+        .build()?;
     let plans = [
         table_scan(Some("t"), &schema, None)?
             .limit(0, Some(3))?
@@ -4768,6 +4800,18 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
             .limit(0, Some(2))?,
         limited()?
             .filter(exists(Arc::new(hidden)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(aliased_rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(sibling_rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(qualified)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(nested_stacked)))?
             .limit(0, Some(2))?,
         table_scan(Some("t"), &schema, None)?
             .limit(0, Some(3))?
@@ -4801,9 +4845,62 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a"))) LIMIT 2
         SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS s WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a))) LIMIT 2
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "s" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a"))) LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a))) AS s) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a"))) AS "s") LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a)) UNION ALL SELECT * FROM e WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a")) UNION ALL SELECT * FROM "e" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a"))) LIMIT 2
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
+        This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
         SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE derived_limit.b IN (SELECT r.b FROM r WHERE (r.a = derived_limit.a)) LIMIT 2
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE "derived_limit"."b" IN (SELECT "r"."b" FROM "r" WHERE ("r"."a" = "derived_limit"."a")) LIMIT 2
     "#);
+    Ok(())
+}
+
+/// Outer clauses refer to the columns of a Projection below a stacked Limit
+/// by name.
+#[test]
+fn test_unparse_stacked_limits_projected_aggregate() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![col("sum(t.b)"), col("t.a")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_snapshot!(sql, @r#"SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5"#);
+    Ok(())
+}
+
+/// A scan fetch copied from the Limit above it by `PushDownLimit` adds no
+/// derived table, but a smaller scan fetch still does.
+#[test]
+fn test_unparse_limit_over_scan_fetch() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let mut sqls = vec![];
+    for scan_fetch in [3, 2] {
+        let LogicalPlan::TableScan(mut scan) =
+            table_scan(Some("t"), &schema, None)?.build()?
+        else {
+            unreachable!()
+        };
+        scan.fetch = Some(scan_fetch);
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .limit(1, Some(2))?
+            .build()?;
+        sqls.push(plan_to_sql(&plan)?.to_string());
+    }
+    assert_snapshot!(sqls.join("\n"), @r"
+    SELECT * FROM t LIMIT 2 OFFSET 1
+    SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 2 OFFSET 1
+    ");
     Ok(())
 }
 
