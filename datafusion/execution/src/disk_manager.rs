@@ -101,6 +101,7 @@ impl DiskManagerBuilder {
 
     /// Create a DiskManager given the builder
     pub fn build(self) -> Result<DiskManager> {
+        let mode = self.mode.clone();
         match self.mode {
             DiskManagerMode::OsTmpDirectory => Ok(DiskManager {
                 local_dirs: Mutex::new(Some(vec![])),
@@ -110,6 +111,7 @@ impl DiskManagerBuilder {
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: None,
+                mode,
             }),
             DiskManagerMode::Directories(conf_dirs) => Ok(DiskManager {
                 // Created on the first `create_tmp_file`, as `OsTmpDirectory`
@@ -122,6 +124,7 @@ impl DiskManagerBuilder {
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: None,
+                mode,
             }),
             DiskManagerMode::Disabled => Ok(DiskManager {
                 local_dirs: Mutex::new(None),
@@ -131,6 +134,7 @@ impl DiskManagerBuilder {
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: None,
+                mode,
             }),
             DiskManagerMode::Custom(factory) => Ok(DiskManager {
                 local_dirs: Mutex::new(None),
@@ -140,6 +144,7 @@ impl DiskManagerBuilder {
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: Some(factory),
+                mode,
             }),
         }
     }
@@ -201,6 +206,8 @@ pub struct DiskManager {
     active_files_count: Arc<AtomicUsize>,
     /// Factory
     factory: Option<Arc<dyn TempFileFactory>>,
+    /// The mode this disk manager was built with
+    mode: DiskManagerMode,
 }
 impl Debug for DiskManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -226,6 +233,18 @@ impl DiskManager {
     /// Creates a builder for [DiskManager]
     pub fn builder() -> DiskManagerBuilder {
         DiskManagerBuilder::default()
+    }
+
+    /// Returns a builder with this disk manager's mode and limits.
+    ///
+    /// The new disk manager does not share this one's temporary directories,
+    /// files or used disk space.
+    pub(crate) fn to_builder(&self) -> DiskManagerBuilder {
+        DiskManagerBuilder {
+            mode: self.mode.clone(),
+            max_temp_directory_size: self.max_temp_directory_size(),
+            max_spill_merge_fan_in: self.max_spill_merge_fan_in(),
+        }
     }
 
     /// Atomically set the max temp directory size at runtime.

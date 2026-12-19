@@ -203,6 +203,32 @@ SELECT 1.0 / f, day FROM filter_zeros_parquet WHERE f = peer ORDER BY f, day;
 -Infinity 2
 Infinity 1
 
+# A cast on the other side of the predicate can also match both zero signs.
+query I
+COPY (SELECT f, 0 AS day, day AS seq FROM filter_zeros ORDER BY seq)
+TO 'test_files/scratch/signed_zero_ordering/cast.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE filter_cast_zeros_parquet STORED AS PARQUET WITH ORDER (day, seq)
+LOCATION 'test_files/scratch/signed_zero_ordering/cast.parquet';
+
+query RII
+SELECT 1.0 / f, day, seq FROM filter_cast_zeros_parquet
+WHERE f = CAST(day AS DOUBLE) ORDER BY f, day, seq;
+----
+-Infinity 0 2
+Infinity 0 1
+
+query TT
+EXPLAIN SELECT f, day, seq FROM filter_cast_zeros_parquet
+WHERE f = CAST(day AS DOUBLE) ORDER BY f, day, seq;
+----
+<slt:ignore>physical_plan
+01)SortExec:<slt:ignore>
+02)--DataSourceExec:<slt:ignore>predicate=f@0 = CAST(day@1 AS Float64)<slt:ignore>
+
 query I
 COPY (SELECT f, day FROM filter_nonzero ORDER BY day)
 TO 'test_files/scratch/signed_zero_ordering/nonzero.parquet' STORED AS PARQUET;

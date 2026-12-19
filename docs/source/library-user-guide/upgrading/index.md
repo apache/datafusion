@@ -14,6 +14,27 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Custom `MemoryPool`s should override `MemoryPool::transfer`
+
+`MemoryPool` has a new provided method, `transfer`, that moves bytes between
+the reservations of two consumers without making them free in between
+([#28316]). DataFusion calls it when a producer hands memory over to a
+`MergeMemoryPool`. The default grows the target reservation and then shrinks
+the source, so the bytes are counted twice in between, and a pool backed by
+another allocator acquires them there and releases them again. Override
+`transfer` to move the bytes in one step. A pool that tracks only a total can
+leave it empty, as `GreedyMemoryPool` does. A pool that keeps a count per
+consumer, or per `can_spill`, must move the bytes between those counts, also
+when it wraps another pool. A pool that wraps another should forward it:
+
+```rust,ignore
+fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+    self.inner.transfer(from, to, bytes);
+}
+```
+
+[#28316]: https://github.com/apache/datafusion/pull/28316
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag and the old
@@ -620,6 +641,22 @@ SELECT make_array(CAST(first_ext AS VARCHAR), CAST(second_ext AS VARCHAR)) FROM 
 ```
 
 [#27502]: https://github.com/apache/datafusion/pull/27502
+
+### Decimal `avg` rounds instead of truncating
+
+`avg` over decimals now rounds its result to the output scale, half away from
+zero, instead of truncating it ([#27786]). Update expected results that relied
+on truncation. Only the last digit of an inexact average changes.
+
+```txt
+SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2)))) AS t(x);
+-- Before
+1.666666
+-- After
+1.666667
+```
+
+[#27786]: https://github.com/apache/datafusion/pull/27786
 
 ### `EquivalenceProperties::add_equal_conditions` skips floating-point equalities
 
