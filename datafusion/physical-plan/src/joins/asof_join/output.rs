@@ -12,7 +12,7 @@ use datafusion_common::{JoinSide, Result, internal_err};
 
 use crate::joins::utils::ColumnIndex;
 
-/// Materializes joined rows and coalesces them to the configured batch size.
+/// Materializes joined rows and coalesces small output batches.
 ///
 /// Holds no input state: each [`Self::append`] names its left rows and the
 /// right batch its matches index, so the caller alone tracks input progress.
@@ -38,9 +38,11 @@ impl AsOfOutput {
         column_indices: Vec<ColumnIndex>,
         batch_size: usize,
     ) -> Self {
+        let batch_size = batch_size.max(1);
         Self {
             column_indices,
-            output_batch: BatchCoalescer::new(schema, batch_size.max(1)),
+            output_batch: BatchCoalescer::new(schema, batch_size)
+                .with_biggest_coalesce_batch_size(Some(batch_size / 2)),
         }
     }
 
