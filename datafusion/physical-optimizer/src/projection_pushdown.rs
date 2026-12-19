@@ -508,8 +508,9 @@ fn leaf_column_name(index: usize) -> String {
 
 /// Calls [`try_split_leaf_projection`] on each node of `plan`, from the root down.
 ///
-/// Since the split can drop a column that gives the output its ordering, if an ancestor relies on that,
-/// the query would plan to fail, so this function tracks if the order matters
+/// The split can drop a column that gives the output its ordering. If an ancestor
+/// relies on that ordering, the query would fail to plan, so this function tracks
+/// whether the order matters.
 ///
 /// `order_matters` is true if something above `plan` can rely on its ordering
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
@@ -588,29 +589,32 @@ fn split_projections(
 ///
 /// # Example 2: Sorted Properties
 ///
-/// Table `t` has columns `(c, a, b, s)` and is sorted by `c`.
+/// Table `t` has columns `(c, a, b, s)` and is sorted by `c`. `c` is an `INT`, `a`
+/// and `b` are `BIGINT`, so the filter `c = a + b` compares `CAST(c AS BIGINT)`.
 ///
 /// In the input plan, the projection reads `a` and `b` outside the leaf
-/// `s['v']`, and nothing reads `c`. However, the scan is sorted on `c` and the
-/// predicate `c = a + b` tells DataFusion that it is also sorted on `a + b`,
-/// and thus also sorted by `k`. The merge relies on that order.
+/// `s['v']`, and nothing reads `c`. However, the scan is sorted on `c`, so also on
+/// `CAST(c)`, and the predicate says that this is `a + b`, which is `k`. The merge
+/// relies on that order.
 ///
 /// ```text
 /// SortPreservingMergeExec: [k@1 ASC]                         <-- needs the input sorted on k
 ///   ProjectionExec: expr=[s@3['v'] + 1 as l, a@1 + b@2 as k] <-- k comes from a and b
 ///     RepartitionExec
-///       DataSourceExec: projection=[c, a, b, s], output_ordering=[c@0 ASC], predicate=c@0 = a@1 + b@2    <-- sorted on c
+///       DataSourceExec: projection=[c, a, b, s], output_ordering=[c@0 ASC], predicate=CAST(c@0) = a@1 + b@2    <-- sorted on c
 /// ```
 ///
-/// The split must therefore pass `c` through as well as `a` and `b`. Without
-/// `c` in its output, the scan no longer reports that it is sorted, `k` is no
-/// longer known to be sorted, and the merge is invalid:
+/// The split must therefore pass `c` through as well as `a` and `b`. `a + b` equals
+/// `CAST(c)`, not `c`, so without `c` in its output the scan has no expression to
+/// report its order with, `k` is no longer known to be sorted, and the merge is
+/// invalid. With `c` as a `BIGINT`, `a + b` would replace `c` and the split would
+/// not need it. Instead, the split keeps `c`:
 ///
 /// ```text
 /// SortPreservingMergeExec: [k@1 ASC]
 ///   ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
 ///     RepartitionExec
-///       DataSourceExec: projection=[c, a, b, s@3['v'] as __datafusion_leaf_0], output_ordering=[c@0 ASC], predicate=c@0 = a@1 + b@2    <-- retains c, still sorted on c
+///       DataSourceExec: projection=[c, a, b, s@3['v'] as __datafusion_leaf_0], output_ordering=[c@0 ASC], predicate=CAST(c@0) = a@1 + b@2    <-- retains c, still sorted on c
 /// ```
 fn try_split_leaf_projection(
     plan: &Arc<dyn ExecutionPlan>,
@@ -680,8 +684,8 @@ fn choose_passthrough(
     let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
 
     // A property of the output can depend on a column that no expression reads.
-    // With `c = a + b`, input sorted by `c` sorts `a + b`, and a constant `c` makes
-    // `a + b` constant. An ancestor may rely on either, so also pass through the
+    // With `CAST(c) = a + b`, input sorted by `c` sorts `a + b`, but the order cannot
+    // be expressed without `c`. An ancestor may rely on it, so also pass through the
     // columns that the lost property can come from.
     let child_properties = child.equivalence_properties();
     let mut add_columns = |expr: &Arc<dyn PhysicalExpr>| {
@@ -689,7 +693,11 @@ fn choose_passthrough(
     };
     if !keeps_equivalences(plan, &split)? {
         for class in child_properties.eq_group().iter() {
-            class.iter().for_each(&mut add_columns);
+            for expr in class.iter() {
+                if !holds_leaf(expr)? {
+                    add_columns(expr);
+                }
+            }
         }
     }
     if order_matters && !keeps_orderings(plan, &split)? {
@@ -788,10 +796,7 @@ fn keeps_equivalences(
     for class in old_group.iter() {
         let mut first = None;
         for expr in class.iter() {
-            let holds_leaf = expr.exists(|node| {
-                Ok(node.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
-            })?;
-            if holds_leaf {
+            if holds_leaf(expr)? {
                 continue;
             }
             let first = first.get_or_insert(expr);
@@ -804,6 +809,10 @@ fn keeps_equivalences(
         }
     }
     Ok(true)
+}
+
+fn holds_leaf(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+    expr.exists(|node| Ok(node.placement() == ExpressionPlacement::MoveTowardsLeafNodes))
 }
 
 /// Returns true if `new_plan` satisfies every output ordering of `old_plan`.
@@ -930,7 +939,7 @@ mod test {
     use datafusion_expr_common::operator::Operator;
     use datafusion_functions::core::get_field;
     use datafusion_functions::math::random;
-    use datafusion_physical_expr::expressions::{binary, lit};
+    use datafusion_physical_expr::expressions::{binary, cast, lit};
     use datafusion_physical_expr::{Distribution, ScalarFunctionExpr};
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
@@ -948,15 +957,14 @@ mod test {
         let v = Field::new("v", DataType::Int32, false);
         let schema = Arc::new(Schema::new(vec![
             Field::new("c", DataType::Int32, false),
-            Field::new("a", DataType::Int32, false),
-            Field::new("b", DataType::Int32, false),
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
             Field::new_struct("s", vec![v], false),
         ]));
         let column = |name: &str, index| -> Arc<dyn PhysicalExpr> {
             Arc::new(Column::new(name, index))
         };
         let sum = binary(column("a", 1), Operator::Plus, column("b", 2), &schema)?;
-        let predicate = binary(column("c", 0), Operator::Eq, Arc::clone(&sum), &schema)?;
         let get_v = Arc::new(ScalarFunctionExpr::try_new(
             get_field(),
             vec![column("s", 3), lit("v")],
@@ -965,8 +973,25 @@ mod test {
         )?);
         let leaf = binary(get_v, Operator::Plus, lit(1), &schema)?;
 
+        // `w` leaves `CAST(c) = a + b` behind, so only `c` shows that `a + b` is sorted.
+        let wide_c = cast(column("c", 0), &schema, DataType::Int64)?;
+        let exprs = [
+            (column("c", 0), "c"),
+            (column("a", 1), "a"),
+            (column("b", 2), "b"),
+            (column("s", 3), "s"),
+            (wide_c, "w"),
+        ]
+        .map(|(expr, alias)| (expr, alias.to_string()));
+        let plan = ProjectionExec::try_new(exprs, Arc::new(EmptyExec::new(schema)))?;
         let sort_c = [PhysicalSortExpr::new_default(column("c", 0))].into();
-        let plan = Arc::new(SortExec::new(sort_c, Arc::new(EmptyExec::new(schema))));
+        let plan = Arc::new(SortExec::new(sort_c, Arc::new(plan)));
+        let predicate = binary(
+            column("w", 4),
+            Operator::Eq,
+            Arc::clone(&sum),
+            &plan.schema(),
+        )?;
         let plan = Arc::new(FilterExec::try_new(predicate, plan)?);
         // Absorbs the lower part of the split. The rename keeps it from being removed.
         let exprs = [("c", "c2"), ("a", "a"), ("b", "b"), ("s", "s")]
@@ -999,9 +1024,10 @@ mod test {
             ProjectionExec: expr=[a@1 + b@2 as k, a@1 as a, __datafusion_leaf_0@3 + 1 as v]
               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
                 ProjectionExec: expr=[c@0 as c2, a@1 as a, b@2 as b, get_field(s@3, v) as __datafusion_leaf_0]
-                  FilterExec: c@0 = a@1 + b@2
+                  FilterExec: w@4 = a@1 + b@2, projection=[c@0, a@1, b@2, s@3]
                     SortExec: expr=[c@0 ASC], preserve_partitioning=[false]
-                      EmptyExec
+                      ProjectionExec: expr=[c@0 as c, a@1 as a, b@2 as b, s@3 as s, CAST(c@0 AS Int64) as w]
+                        EmptyExec
         ");
         Ok(())
     }
