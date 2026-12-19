@@ -1168,13 +1168,13 @@ impl<S> RequiredColumns<S> {
         (stats_expr, key): StatisticsExpr<'_, K>,
         column_expr: &Arc<dyn PhysicalExpr>,
         field: &Field,
-        stat_type: StatisticsType,
+        stat_type: &StatisticsType,
     ) -> Result<Arc<dyn PhysicalExpr>>
     where
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        let standard = match &stat_type {
+        let standard = match stat_type {
             StatisticsType::Min => StandardStatistic::Min(key.clone()),
             StatisticsType::Max => StandardStatistic::Max(key.clone()),
             StatisticsType::NullCount => StandardStatistic::NullCount(key.clone()),
@@ -1196,7 +1196,7 @@ impl<S> RequiredColumns<S> {
         let stat_column_name = if !need_to_insert {
             self.columns[idx].field.name().clone()
         } else {
-            match &stat_type {
+            match stat_type {
                 StatisticsType::Min => format!("{column_name}_min"),
                 StatisticsType::Max => format!("{column_name}_max"),
                 StatisticsType::NullCount => format!("{column_name}_null_count"),
@@ -1248,7 +1248,7 @@ impl<S> RequiredColumns<S> {
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::Min)
+        self.stat_column_expr(stats_expr, column_expr, field, &StatisticsType::Min)
     }
 
     /// rewrite col --> col_max
@@ -1262,7 +1262,7 @@ impl<S> RequiredColumns<S> {
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::Max)
+        self.stat_column_expr(stats_expr, column_expr, field, &StatisticsType::Max)
     }
 
     /// rewrite col --> col_null_count
@@ -1276,7 +1276,7 @@ impl<S> RequiredColumns<S> {
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::NullCount)
+        self.stat_column_expr(stats_expr, column_expr, field, &StatisticsType::NullCount)
     }
 
     /// rewrite col --> col_row_count
@@ -1290,7 +1290,7 @@ impl<S> RequiredColumns<S> {
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::RowCount)
+        self.stat_column_expr(stats_expr, column_expr, field, &StatisticsType::RowCount)
     }
 
     /// Creates a boolean column reference that checks [`PruningStatistics::contained`]
@@ -1309,7 +1309,7 @@ impl<S> RequiredColumns<S> {
             stats_expr,
             stats_expr.0,
             &field,
-            StatisticsType::Contained(Arc::new(values)),
+            &StatisticsType::Contained(Arc::new(values)),
         )
     }
 }
