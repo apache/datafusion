@@ -17,7 +17,9 @@ use arrow::array::BooleanArray;
 use arrow::{array::ArrayRef, datatypes::SchemaRef};
 use datafusion_common::ScalarValue;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
-use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningStatistics};
+use datafusion_pruning::{
+    MAX_IN_LIST_SIZE, PruningPredicate, PruningStatistics, StandardStatistic,
+};
 
 use log::{debug, trace};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
@@ -640,7 +642,9 @@ impl<'a> PagePruner<'a> {
     fn fully_matched_selection(
         &self,
         row_group_index: usize,
-        inverted_predicates: &[&PruningPredicate<ParquetStatisticsKey>],
+        inverted_predicates: &[&PruningPredicate<
+            StandardStatistic<ParquetStatisticsKey>,
+        >],
     ) -> Option<RowSelection> {
         let mut fully_matched_selection = None;
 
@@ -670,7 +674,7 @@ impl<'a> PagePruner<'a> {
     fn prune_pages_for_predicate(
         &self,
         row_group_index: usize,
-        predicate: &PruningPredicate<ParquetStatisticsKey>,
+        predicate: &PruningPredicate<StandardStatistic<ParquetStatisticsKey>>,
     ) -> Option<(RowSelection, Vec<bool>)> {
         #[cfg(test)]
         tests::PAGE_PREDICATE_CALLS.set(tests::PAGE_PREDICATE_CALLS.get() + 1);
@@ -702,7 +706,7 @@ impl<'a> PagePruner<'a> {
 /// page information is not present.
 fn prune_pages_in_one_row_group(
     row_group_index: usize,
-    pruning_predicate: &PruningPredicate<ParquetStatisticsKey>,
+    pruning_predicate: &PruningPredicate<StandardStatistic<ParquetStatisticsKey>>,
     key: &ParquetStatisticsKey,
     converter: StatisticsConverter<'_>,
     parquet_metadata: &ParquetMetaData,

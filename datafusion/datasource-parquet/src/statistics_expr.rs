@@ -47,7 +47,7 @@ use arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use datafusion_pruning::StatisticsResolver;
+use datafusion_pruning::{StandardStatistic, StatisticsResolver};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::parquet_column;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
@@ -131,6 +131,7 @@ impl<'a> ParquetStatisticsResolver<'a> {
 
 impl StatisticsResolver for ParquetStatisticsResolver<'_> {
     type Key = ParquetStatisticsKey;
+    type Stat = StandardStatistic<ParquetStatisticsKey>;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ParquetStatisticsKey> {
         let (column, path, field) = statistics_field(self.arrow_schema, expr)?;
@@ -172,6 +173,7 @@ impl<'a> ArrowStatisticsResolver<'a> {
 
 impl StatisticsResolver for ArrowStatisticsResolver<'_> {
     type Key = String;
+    type Stat = StandardStatistic<String>;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
         let (column, path, _) = statistics_field(self.arrow_schema, expr)?;
