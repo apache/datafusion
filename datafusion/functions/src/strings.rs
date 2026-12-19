@@ -974,7 +974,14 @@ impl<'a> ZeroCopyStringViewBuilder<'a> {
     /// stored in the source buffers.
     #[inline]
     pub unsafe fn append_view(&mut self, view: u128) {
-        self.uses_source_buffers |= view as u32 as usize > MAX_INLINE_LEN;
+        let is_long = view as u32 as usize > MAX_INLINE_LEN;
+        debug_assert!(
+            !is_long
+                || (ByteView::from(view).buffer_index as usize)
+                    < self.source_buffers.len(),
+            "long view buffer_index out of bounds for source_buffers"
+        );
+        self.uses_source_buffers |= is_long;
         self.inner.views.push(view);
     }
 

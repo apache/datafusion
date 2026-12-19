@@ -247,6 +247,7 @@ fn specialize(
                 (specialized.inner().as_ref() as &dyn std::any::Any).type_id(),
                 (fun.inner().as_ref() as &dyn std::any::Any).type_id(),
             );
+            debug_assert_eq!(specialized, *fun);
             Arc::new(specialized)
         }
         None => fun,
@@ -970,6 +971,7 @@ mod tests {
         assert_eq!(via_new.fun(), udf.as_ref());
 
         // with_new_children re-specializes for the new literal children.
+        let specialized_inner = Arc::clone(specialized.fun().inner());
         let lit2: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Utf8(Some("pat2".to_string()))));
         let rebuilt = Arc::new(specialized)
@@ -977,10 +979,11 @@ mod tests {
             .unwrap();
         assert_eq!(specializations.load(Ordering::Relaxed), 3);
         let rebuilt_expr = rebuilt.downcast_ref::<ScalarFunctionExpr>().unwrap();
+        assert!(!Arc::ptr_eq(rebuilt_expr.fun().inner(), &specialized_inner));
         assert_eq!(rebuilt_expr.fun(), udf.as_ref());
 
         // with_new_children with non-literal children skips re-specialization
-        // and preserves observational equivalence.
+        // and preserves UDF equality.
         let rebuilt_non_lit = rebuilt
             .with_new_children(vec![Arc::clone(&col_a), col_b])
             .unwrap();

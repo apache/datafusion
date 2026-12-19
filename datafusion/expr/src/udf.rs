@@ -661,12 +661,15 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// and hashing are unaffected.
     ///
     /// Because an expression can later be rewritten (for example, replacing a
-    /// literal child with a column) or invoked directly with different
-    /// arguments, [`Self::invoke_with_args`] must verify that runtime arguments
-    /// match any cached state and fall back cleanly when they do not; a
-    /// specialized instance may also return an unspecialized [`ScalarUDF`] from
-    /// [`Self::with_scalar_args`] to release cached state when literal arguments
-    /// are replaced by non-literals.
+    /// literal child with a column, or reindexing a column child during
+    /// optimization) or invoked directly with different arguments,
+    /// [`Self::invoke_with_args`] must verify that runtime arguments match any
+    /// cached state and fall back cleanly when they do not. A specialized
+    /// instance may return `None` from [`Self::with_scalar_args`] when
+    /// `args.scalar_arguments` already matches its state to avoid redundant
+    /// eager work on child rewrites, or return an unspecialized [`ScalarUDF`]
+    /// to release cached state when literal arguments are replaced by
+    /// non-literals.
     ///
     /// # Example
     ///
