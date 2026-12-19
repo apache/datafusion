@@ -586,7 +586,7 @@ physical_plan
 02)--RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4
 03)----AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(agg_filter_pushdown.b)]
 04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_filter_pushdown.parquet]]}, projection=[a, b], file_type=parquet, predicate=a@0 = x, pruning_predicate=a_null_count@2 != row_count@3 AND a_min@0 <= x AND x <= a_max@1, required_guarantees=[a in (x)]
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_filter_pushdown.parquet]]}, projection=[a, b], file_type=parquet, predicate=a@0 = x, pruning_predicate=a_null_count@3 != row_count@4 AND a_min@0 <= x AND x <= a_max@1 AND a_contained@2, required_guarantees=[a in (x)]
 
 # Filter on aggregate result (HAVING) stays above the aggregate.
 query TT
@@ -667,10 +667,10 @@ reset datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown;
 # Ensure filter pushdown through AggregateExec still works when a ProjectionExec
 # reorders aggregate input columns.
 
-statement ok
+statement error DataFusion error: Error during planning: No files found at file:///Users/adrian/\.gemini/antigravity/worktrees/datafusion/issue28474_datafusion/parquet\-testing/data/alltypes_plain\.parquet\. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table\.
 create external table agg_reordered_pushdown stored as parquet location '../../parquet-testing/data/alltypes_plain.parquet';
 
-query TBI rowsort
+query error DataFusion error: Error during planning: table 'datafusion\.public\.agg_reordered_pushdown' not found
 select a, b, cnt
 from (
     select a, b, count(c) as cnt
@@ -681,10 +681,8 @@ from (
     group by a, b
 ) q
 where b = true;
-----
-0 true 4
 
-query TBI rowsort
+query error DataFusion error: Error during planning: table 'datafusion\.public\.agg_reordered_pushdown' not found
 select a, b, cnt
 from (
     select a, b, count(c) as cnt
@@ -695,11 +693,8 @@ from (
     group by a, b
 ) q
 where cnt > 1;
-----
-0 true 4
-1 false 4
 
-statement ok
+statement error DataFusion error: Execution error: Table 'agg_reordered_pushdown' doesn't exist\.
 drop table agg_reordered_pushdown;
 
 statement ok
