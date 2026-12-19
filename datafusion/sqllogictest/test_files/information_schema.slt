@@ -305,6 +305,9 @@ datafusion.format.timestamp_format %Y-%m-%dT%H:%M:%S%.f
 datafusion.format.timestamp_tz_format NULL
 datafusion.format.types_info false
 datafusion.optimizer.allow_symmetric_joins_without_pruning true
+datafusion.optimizer.asof_join_broadcast_threshold 4194304
+datafusion.optimizer.asof_join_broadcast_threshold_rows 131072
+datafusion.optimizer.asof_join_mode auto
 datafusion.optimizer.default_filter_selectivity 20
 datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown true
 datafusion.optimizer.enable_distinct_aggregation_soft_limit true
@@ -478,6 +481,9 @@ datafusion.format.timestamp_format %Y-%m-%dT%H:%M:%S%.f Timestamp format for tim
 datafusion.format.timestamp_tz_format NULL Timestamp format for timestamp with timezone arrays. When `None`, ISO 8601 format is used.
 datafusion.format.types_info false Show types in visual representation batches
 datafusion.optimizer.allow_symmetric_joins_without_pruning true Should DataFusion allow symmetric hash joins for unbounded data sources even when its inputs do not have any ordering or filtering If the flag is not enabled, the SymmetricHashJoin operator will be unable to prune its internal buffers, resulting in certain join types - such as Full, Left, LeftAnti, LeftSemi, Right, RightAnti, and RightSemi - being produced only at the end of the execution. This is not typical in stream processing. Additionally, without proper design for long runner execution, all types of joins may encounter out-of-memory errors.
+datafusion.optimizer.asof_join_broadcast_threshold 4194304 With `asof_join_mode` set to `auto`, an ASOF join runs as `broadcast` when the estimated size in bytes of its right input is below this value.
+datafusion.optimizer.asof_join_broadcast_threshold_rows 131072 With `asof_join_mode` set to `auto`, an ASOF join runs as `broadcast` when the estimated size in rows of its right input is below this value. It is used only when the size in bytes is unknown.
+datafusion.optimizer.asof_join_mode auto How ASOF joins distribute their inputs across partitions. Valid values are: auto, broadcast, partitioned. `broadcast` collects the right input into one partition and shares it with every left partition. `partitioned` repartitions both inputs on the equality keys, so that each partition joins independently. A join without equality keys always runs as `broadcast`. `auto` chooses `broadcast` when the right input is below `asof_join_broadcast_threshold` (or `asof_join_broadcast_threshold_rows` if its byte size is unknown), or when `repartition_joins` is disabled. Otherwise it chooses `partitioned`. Statistics do not show how rows are spread over the keys: set `broadcast` if a few keys hold most of the rows.
 datafusion.optimizer.default_filter_selectivity 20 The default filter selectivity used by Filter Statistics when an exact selectivity cannot be determined. Valid values are between 0 (no selectivity) and 100 (all rows are selected).
 datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown true When set to true, the optimizer will attempt to push down Aggregate dynamic filters into the file scan phase.
 datafusion.optimizer.enable_distinct_aggregation_soft_limit true When set to true, the optimizer will push a limit operation into grouped aggregations which have no aggregate expressions, as a soft limit, emitting groups once the limit is reached, before all rows in the group are read.

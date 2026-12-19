@@ -1939,13 +1939,20 @@ impl DefaultPhysicalPlanner {
                         planning_ctx,
                     )?,
                 );
-                Arc::new(AsOfJoinExec::try_new(
-                    physical_left,
-                    physical_right,
-                    join_on,
-                    match_condition,
-                    None,
-                )?)
+                // For simplicity, the mode is chosen here, during initial
+                // planning, instead of in a physical optimizer rule. See
+                // `AsOfJoinExec::choose_partition_mode` for details.
+                let statistics = SessionOptimizerContext::new(session).statistics_context;
+                Arc::new(
+                    AsOfJoinExec::try_new(
+                        physical_left,
+                        physical_right,
+                        join_on,
+                        match_condition,
+                        None,
+                    )?
+                    .choose_partition_mode(session.config_options(), &statistics)?,
+                )
             }
             LogicalPlan::RecursiveQuery(RecursiveQuery {
                 name,
