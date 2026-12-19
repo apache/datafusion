@@ -180,6 +180,10 @@ impl SchemaProvider for ListingSchemaProvider {
             .expect("Can't lock tables")
             .contains_key(name))
     }
+
+    async fn refresh(&self, state: &dyn Session) -> datafusion_common::Result<()> {
+        ListingSchemaProvider::refresh(self, state).await
+    }
 }
 
 /// Stores metadata along with a table's path.

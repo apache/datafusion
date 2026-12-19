@@ -11,6 +11,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::Session;
 use crate::table::TableProvider;
 use datafusion_common::Result;
 use datafusion_expr::TableType;
@@ -80,6 +81,11 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// catalog that timed out), so callers do not mistake a failure for a
     /// missing table.
     fn table_exist(&self, name: &str) -> Result<bool>;
+
+    /// Refreshes the schema's table metadata, if supported.
+    async fn refresh(&self, _state: &dyn Session) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl dyn SchemaProvider {
