@@ -10,7 +10,7 @@ use crate::statistics_expr::{ParquetStatisticsKey, ParquetStatisticsResolver};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::Result;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
+use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder, StandardStatistic};
 use parquet::schema::types::SchemaDescPtr;
 
 /// A pruning predicate that reads the statistics of the leaf columns of one
@@ -21,7 +21,7 @@ use parquet::schema::types::SchemaDescPtr;
 /// file that has another column layout, the predicate does not prune.
 #[derive(Debug, Clone)]
 pub struct ParquetPruningPredicate {
-    predicate: PruningPredicate<ParquetStatisticsKey>,
+    predicate: PruningPredicate<StandardStatistic<ParquetStatisticsKey>>,
     /// The Parquet schema that `predicate` was built for. The inverse must
     /// use it: an inverse built with the schema of another file can read the
     /// wrong leaf columns.
@@ -37,7 +37,7 @@ pub struct ParquetPruningPredicate {
     ///
     /// A `OnceLock` lets `&self` fill it: callers share the predicate through
     /// `Arc` and `&` references.
-    inverse: OnceLock<Option<PruningPredicate<ParquetStatisticsKey>>>,
+    inverse: OnceLock<Option<PruningPredicate<StandardStatistic<ParquetStatisticsKey>>>>,
 }
 
 impl ParquetPruningPredicate {
@@ -117,7 +117,9 @@ impl ParquetPruningPredicate {
     }
 
     /// Returns the predicate that reads the leaf column statistics.
-    pub(crate) fn predicate(&self) -> &PruningPredicate<ParquetStatisticsKey> {
+    pub(crate) fn predicate(
+        &self,
+    ) -> &PruningPredicate<StandardStatistic<ParquetStatisticsKey>> {
         &self.predicate
     }
 
@@ -134,7 +136,7 @@ impl ParquetPruningPredicate {
     /// the same one leaf column as the predicate. See [`Self::single_key`].
     pub(crate) fn single_key_inverse(
         &self,
-    ) -> Option<&PruningPredicate<ParquetStatisticsKey>> {
+    ) -> Option<&PruningPredicate<StandardStatistic<ParquetStatisticsKey>>> {
         let inverse = self.inverse()?;
         single_key(inverse).is_some().then_some(inverse)
     }
@@ -144,7 +146,9 @@ impl ParquetPruningPredicate {
     ///
     /// The first call builds the inverse, with the schemas that the
     /// predicate was built for. Later calls reuse it.
-    pub(crate) fn inverse(&self) -> Option<&PruningPredicate<ParquetStatisticsKey>> {
+    pub(crate) fn inverse(
+        &self,
+    ) -> Option<&PruningPredicate<StandardStatistic<ParquetStatisticsKey>>> {
         self.inverse
             .get_or_init(|| {
                 Self::builder(
@@ -162,8 +166,13 @@ impl ParquetPruningPredicate {
 
 /// Returns the key of every statistic that `predicate` reads. Returns `None`
 /// if the predicate reads the statistics of several keys, or of none.
-pub(crate) fn single_key<K: PartialEq>(predicate: &PruningPredicate<K>) -> Option<&K> {
-    let mut keys = predicate.required_columns().keys();
+pub(crate) fn single_key<K: PartialEq>(
+    predicate: &PruningPredicate<StandardStatistic<K>>,
+) -> Option<&K> {
+    let mut keys = predicate
+        .required_columns()
+        .statistics()
+        .filter_map(StandardStatistic::key);
     let first = keys.next()?;
     keys.all(|key| key == first).then_some(first)
 }
