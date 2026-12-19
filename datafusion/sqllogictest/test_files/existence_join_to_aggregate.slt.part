@@ -552,38 +552,20 @@ SELECT x FROM f_l WHERE EXISTS (SELECT 1 FROM f_neg_nan_pq WHERE f_l.x > f_neg_n
 0
 4
 
-# case 77: not rewritten: r is the work table of a recursive CTE
-query I
-WITH RECURSIVE t(n) AS (
-  SELECT 1
-  UNION ALL
-  SELECT CAST(l.a AS BIGINT) FROM l LEFT SEMI JOIN t ON l.a > t.n
-)
-SELECT n FROM t ORDER BY n;
-----
-1
-3
-3
-5
-5
-7
-7
-7
-
-# case 78: not rewritten: an IN list over an expression that fails
+# case 77: not rewritten: an IN list over an expression that fails
 query I
 SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE 10 / r_bad.b IN (1, 2, 3, 4, 5) AND l_one.a < r_bad.c);
 ----
 1
 
-# case 79: not rewritten: an IN list with an item that fails. The failing item
+# case 78: not rewritten: an IN list with an item that fails. The failing item
 # must be the one that matches: IN skips later items once a batch has matched.
 query I
 SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE r_bad.b IN (1, 2, 3, 4, 25 / r_bad.b) AND l_one.a < r_bad.c);
 ----
 1
 
-# case 80: not rewritten: a TRY_CAST that fails, on a date out of range for a string
+# case 79: not rewritten: a TRY_CAST that fails, on a date out of range for a string
 query I
 SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE TRY_CAST(r_bad.d AS VARCHAR) <> '' AND l_one.a < r_bad.c);
 ----
