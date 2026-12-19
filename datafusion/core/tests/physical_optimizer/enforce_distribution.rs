@@ -42,6 +42,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_expr::{JoinType, Operator};
+use datafusion_expr::{WindowFrame, WindowFunctionDefinition};
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal, binary, lit};
@@ -56,12 +57,14 @@ use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion_physical_optimizer::join_selection::JoinSelection;
 use datafusion_physical_optimizer::output_requirements::OutputRequirements;
 use datafusion_physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion_physical_plan::InputOrderMode;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
 use datafusion_physical_plan::operator_statistics::{
     ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
 };
+use datafusion_physical_plan::windows::{BoundedWindowAggExec, create_window_expr};
 
 use datafusion_physical_expr::{
     AcrossPartitions, ConstExpr, Distribution, Partitioning, RangePartitioning,
@@ -7349,6 +7352,45 @@ fn local_limit_keeps_a_merge_with_a_fetch_below_a_filter() -> Result<()> {
           SortPreservingMergeExec: [c@2 DESC], fetch=4
             DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     ");
+    Ok(())
+}
+
+/// A window between an offset and the merge it reads already has the single
+/// partition its keys need, so it is not split by key either.
+#[test]
+fn offset_keeps_a_window_on_its_merge() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let window_expr = create_window_expr(
+        &WindowFunctionDefinition::AggregateUDF(count_udaf()),
+        "count".to_owned(),
+        &[col("c", &schema())?],
+        &[col("a", &schema())?],
+        &ordered_by("c", true)?,
+        Arc::new(WindowFrame::new(Some(false))),
+        schema(),
+        false,
+        false,
+        None,
+    )?;
+    let window = Arc::new(BoundedWindowAggExec::try_new(
+        vec![window_expr],
+        merge,
+        InputOrderMode::Linear,
+        true,
+    )?);
+    let offset = Arc::new(GlobalLimitExec::new(window, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r#"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        BoundedWindowAggExec: wdw=[count: Field { "count": Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Linear]
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    "#);
     Ok(())
 }
 

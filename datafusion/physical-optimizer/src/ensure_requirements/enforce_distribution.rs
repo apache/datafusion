@@ -1202,6 +1202,10 @@ struct RepartitionRequirementStatus {
     roundrobin_beneficial_stats: bool,
     /// Designates whether hash partitioning is necessary.
     hash_necessary: bool,
+    /// A limit above depends on the rows of the child in their partitions
+    /// (see [`mark_limit_inputs`]): it is repartitioned only when its
+    /// partitioning does not satisfy the requirement.
+    keeps_partitioning: bool,
 }
 
 /// Per-child state while enforcing a parent's distribution requirements.
@@ -1418,6 +1422,7 @@ fn get_repartition_requirement_status(
                 roundrobin_beneficial,
                 roundrobin_beneficial_stats,
                 hash_necessary: is_hash && multi_partitions,
+                keeps_partitioning: false,
             },
         ));
     }
@@ -1889,13 +1894,14 @@ pub fn ensure_distribution_with_stats(
         should_use_estimates,
         stats_ctx,
     )?;
-    // A limit reads the rows of a marked child in their order, so the child is
-    // not split into more partitions. A removed node is not marked, so neither
-    // are its children, and the marks still match `children`.
+    // A limit reads the rows of a marked child in their partitions, so the
+    // child is not split into more of them. A removed node is not marked, so
+    // neither are its children, and the marks still match `children`.
     for (status, &marked) in repartition_status_flags.iter_mut().zip(&marked_children) {
         if marked {
             status.roundrobin_beneficial = false;
             status.roundrobin_beneficial_stats = false;
+            status.keeps_partitioning = true;
         }
     }
     // This loop iterates over all the children to:
@@ -1927,6 +1933,7 @@ pub fn ensure_distribution_with_stats(
                 requirement,
                 roundrobin_beneficial_stats,
                 hash_necessary,
+                keeps_partitioning,
                 ..
             } = status;
 
@@ -1973,11 +1980,15 @@ pub fn ensure_distribution_with_stats(
                             },
                         );
                     let should_add_repartition = hash_necessary
-                        && policy.needs_hash_repartition(
-                            partitioning_satisfied,
-                            child_partitions,
-                            target_partitions,
-                        );
+                        && if keeps_partitioning {
+                            !partitioning_satisfied
+                        } else {
+                            policy.needs_hash_repartition(
+                                partitioning_satisfied,
+                                child_partitions,
+                                target_partitions,
+                            )
+                        };
 
                     // See https://github.com/apache/datafusion/issues/18341#issuecomment-3503238325 for background
                     // Enforce unmet requirements, or increase parallelism when beneficial.
@@ -2269,6 +2280,7 @@ mod tests {
             roundrobin_beneficial: true,
             roundrobin_beneficial_stats: true,
             hash_necessary: true,
+            keeps_partitioning: false,
         }
     }
 
