@@ -2997,15 +2997,23 @@ logical_plan
 05)--------Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k
 06)----------Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
 07)------------TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=3
+02)--ProjectionExec: expr=[k@0 as k, __unnest_placeholder(make_array(l,l),depth=1)@1 as u]
+03)----UnnestExec
+04)------ProjectionExec: expr=[k@1 as k, make_array(l@0, l@0) as __unnest_placeholder(make_array(l,l))]
+05)--------ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
 
-query error
+query II
 SELECT k, unnest([l, l]) AS u
 FROM (SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b)
 ORDER BY k LIMIT 3;
 ----
-DataFusion error: SanityCheckPlan: order and distribution requirements stopped holding after physical optimizer rule 'ProjectionPushdown'
-caused by
-Error during planning: Plan: ["SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=3", "  ProjectionExec: expr=[k@0 as k, __unnest_placeholder(make_array(l,l),depth=1)@1 as u]", "    UnnestExec", "      ProjectionExec: expr=[k@1 as k, make_array(l@0, l@0) as __unnest_placeholder(make_array(l,l))]", "        ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]", "          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1", "            DataSourceExec: file_groups={1 group: [[Users/adrian/GitHub/datafusion/.claude/worktrees/fair-take-assessment-790e98/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2"] does not satisfy order requirements: [k@0 ASC NULLS LAST]. Child-0 order: []
+0 1
+0 1
+2 2
 
 
 statement ok
@@ -3029,16 +3037,25 @@ logical_plan
 06)----Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k, leaf_ordered.a
 07)------Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
 08)--------TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@1 ASC NULLS LAST], fetch=3
+02)--UnionExec
+03)----ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k, a@1 as a]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST, a@1 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+06)----ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k, a@1 as a]
+07)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+08)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
 
-query error
+query III
 SELECT s['v'] + 1 AS l, a + b AS k, a FROM leaf_ordered_by_two WHERE c = a + b
 UNION ALL
 SELECT s['v'] + 1 AS l, a + b AS k, a FROM leaf_ordered WHERE c = a + b
 ORDER BY k LIMIT 3;
 ----
-DataFusion error: SanityCheckPlan: order and distribution requirements stopped holding after physical optimizer rule 'ProjectionPushdown'
-caused by
-Error during planning: Plan: ["SortPreservingMergeExec: [k@1 ASC NULLS LAST], fetch=3", "  UnionExec", "    ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k, a@0 as a]", "      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1", "        DataSourceExec: file_groups={1 group: [[Users/adrian/GitHub/datafusion/.claude/worktrees/fair-take-assessment-790e98/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2", "    ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k, a@1 as a]", "      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true", "        DataSourceExec: file_groups={1 group: [[Users/adrian/GitHub/datafusion/.claude/worktrees/fair-take-assessment-790e98/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2"] does not satisfy order requirements: [k@1 ASC NULLS LAST]. Child-0 order: []
+1 0 0
+1 0 0
+2 2 1
 
 
 statement ok
@@ -3065,17 +3082,25 @@ logical_plan
 07)--------Projection: get_field(leaf_ordered.s, Utf8("v")) + Int64(1) AS l, leaf_ordered.a + leaf_ordered.b AS k, leaf_ordered.a
 08)----------Filter: leaf_ordered.c = leaf_ordered.a + leaf_ordered.b
 09)------------TableScan: leaf_ordered projection=[c, a, b, s], partial_filters=[leaf_ordered.c = leaf_ordered.a + leaf_ordered.b]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=3
+02)--ProjectionExec: expr=[k@1 as k, l@0 as l]
+03)----PiecewiseMergeJoin: operator=Lt, join_type=RightSemi, on=(a < a)
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a], file_type=parquet
+05)------ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k, a@1 as a]
+06)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
 
-query error
+query II
 SELECT x.k, x.l
 FROM (SELECT a FROM leaf_ordered) y
 RIGHT SEMI JOIN (SELECT s['v'] + 1 AS l, a + b AS k, a FROM leaf_ordered WHERE c = a + b) x
 ON y.a < x.a
 ORDER BY x.k LIMIT 3;
 ----
-DataFusion error: SanityCheckPlan: order and distribution requirements stopped holding after physical optimizer rule 'ProjectionPushdown'
-caused by
-Error during planning: Plan: ["SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=3", "  ProjectionExec: expr=[k@1 as k, l@0 as l]", "    PiecewiseMergeJoin: operator=Lt, join_type=RightSemi, on=(a < a)", "      DataSourceExec: file_groups={1 group: [[Users/adrian/GitHub/datafusion/.claude/worktrees/fair-take-assessment-790e98/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a], file_type=parquet", "      ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k, a@0 as a]", "        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1", "          DataSourceExec: file_groups={1 group: [[Users/adrian/GitHub/datafusion/.claude/worktrees/fair-take-assessment-790e98/datafusion/sqllogictest/test_files/scratch/projection_pushdown/leaf_ordered.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2"] does not satisfy order requirements: [k@0 ASC NULLS LAST]. Child-0 order: []
+2 2
+4 3
+6 4
 
 
 statement ok

@@ -524,7 +524,8 @@ fn split_projections(
     for ((child, required), maintains) in
         plan.children().into_iter().zip(required).zip(maintains)
     {
-        let order_matters = required.is_some() || (maintains && order_matters);
+        let order_matters = required.is_some()
+            || (order_matters && (maintains || passes_ordering(&plan, child)?));
         let new_child = split_projections(Arc::clone(child), order_matters)?;
         changed |= !Arc::ptr_eq(child, &new_child);
         children.push(new_child);
@@ -536,6 +537,27 @@ fn split_projections(
         children,
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )
+}
+
+/// Returns true if `child` already has the output ordering of `plan`, column for
+/// column.
+///
+/// `UnionExec` does not claim to maintain the order of an input that is sorted
+/// by more columns than the union, because `EnforceSorting` relies on that to
+/// remove the finer sort. A split must still keep the ordering the union has.
+fn passes_ordering(
+    plan: &Arc<dyn ExecutionPlan>,
+    child: &Arc<dyn ExecutionPlan>,
+) -> Result<bool> {
+    let Some(ordering) = plan.output_ordering() else {
+        return Ok(false);
+    };
+    if child.schema().fields().len() != plan.schema().fields().len() {
+        return Ok(false);
+    }
+    child
+        .equivalence_properties()
+        .ordering_satisfy(ordering.clone())
 }
 
 /// Splits a `ProjectionExec` that mixes leaf expressions with ones that must

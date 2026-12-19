@@ -529,6 +529,10 @@ impl ExecutionPlan for PiecewiseMergeJoinExec {
         &self.cache
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        Self::maintains_input_order(self.join_type)
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.buffered, &self.streamed]
     }
