@@ -639,3 +639,60 @@ async fn group_by_ree_dict_column() -> Result<()> {
 
     Ok(())
 }
+
+/// Regression test for #16550: `first_value` over a `Dictionary(UInt16, Utf8)`
+/// column with more groups than the key domain used to fail while building the
+/// result array (`Can not create index of type UInt16 from value 65536`).
+#[tokio::test]
+async fn first_value_dictionary_uint16_many_groups() -> Result<()> {
+    use arrow::array::types::UInt16Type;
+
+    const N: usize = 70_000;
+    let ids = Int32Array::from_iter_values(0..N as i32);
+    let groups = Int32Array::from_iter_values((0..N as i32).map(|i| i % 40_000));
+    let dict_values = StringArray::from(vec!["a", "b", "c"]);
+    let dict_keys = UInt16Array::from_iter_values((0..N).map(|i| (i % 3) as u16));
+    let dict = DictionaryArray::<UInt16Type>::try_new(dict_keys, Arc::new(dict_values))?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("k", DataType::Int32, false),
+        Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(ids), Arc::new(groups), Arc::new(dict)],
+    )?;
+
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let provider = MemTable::try_new(schema, vec![vec![batch]])?;
+    ctx.register_table("t", Arc::new(provider))?;
+
+    let results = ctx
+        .sql(
+            "SELECT count(DISTINCT d) AS cnt FROM (
+                SELECT k, first_value(d ORDER BY id) AS d FROM t GROUP BY k
+             )",
+        )
+        .await?
+        .collect()
+        .await?;
+
+    assert_snapshot!(
+        batches_to_string(&results),
+        @r"
+    +-----+
+    | cnt |
+    +-----+
+    | 3   |
+    +-----+
+    "
+    );
+
+    Ok(())
+}

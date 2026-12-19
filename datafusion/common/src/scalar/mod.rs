@@ -3337,16 +3337,40 @@ impl ScalarValue {
                 let values = Self::iter_to_array(value_scalars)?;
                 assert_eq!(values.data_type(), value_type.as_ref());
 
-                match key_type.as_ref() {
-                    DataType::Int8 => dict_from_values::<Int8Type>(values)?,
-                    DataType::Int16 => dict_from_values::<Int16Type>(values)?,
-                    DataType::Int32 => dict_from_values::<Int32Type>(values)?,
-                    DataType::Int64 => dict_from_values::<Int64Type>(values)?,
-                    DataType::UInt8 => dict_from_values::<UInt8Type>(values)?,
-                    DataType::UInt16 => dict_from_values::<UInt16Type>(values)?,
-                    DataType::UInt32 => dict_from_values::<UInt32Type>(values)?,
-                    DataType::UInt64 => dict_from_values::<UInt64Type>(values)?,
-                    _ => unreachable!("Invalid dictionary keys type: {}", key_type),
+                // Prefer Arrow's dictionary cast so repeated values share keys.
+                // `dict_from_values` assigns key == row index without
+                // deduplication, which overflows small key types (UInt16 /
+                // Int16, …) once the row count exceeds the key domain even
+                // when only a few distinct values are present (#16550).
+                let dict_type =
+                    DataType::Dictionary(key_type.clone(), value_type.clone());
+                match cast_with_options(&values, &dict_type, &DEFAULT_CAST_OPTIONS) {
+                    Ok(array) => array,
+                    Err(e) => {
+                        // Fall back for value types Arrow cannot pack into a
+                        // dictionary (most nested types). Propagate other
+                        // cast failures (e.g. too many distinct values for
+                        // the key type).
+                        let unsupported = e
+                            .to_string()
+                            .contains("Unsupported output type for dictionary packing");
+                        if !unsupported {
+                            return Err(e.into());
+                        }
+                        match key_type.as_ref() {
+                            DataType::Int8 => dict_from_values::<Int8Type>(values)?,
+                            DataType::Int16 => dict_from_values::<Int16Type>(values)?,
+                            DataType::Int32 => dict_from_values::<Int32Type>(values)?,
+                            DataType::Int64 => dict_from_values::<Int64Type>(values)?,
+                            DataType::UInt8 => dict_from_values::<UInt8Type>(values)?,
+                            DataType::UInt16 => dict_from_values::<UInt16Type>(values)?,
+                            DataType::UInt32 => dict_from_values::<UInt32Type>(values)?,
+                            DataType::UInt64 => dict_from_values::<UInt64Type>(values)?,
+                            _ => {
+                                unreachable!("Invalid dictionary keys type: {}", key_type)
+                            }
+                        }
+                    }
                 }
             }
             DataType::RunEndEncoded(run_ends_field, value_field) => {
@@ -6863,6 +6887,41 @@ mod tests {
         let expected = list_of_string_builder.finish();
 
         assert_eq!(result, &expected);
+    }
+
+    /// Regression test for #16550: aggregations that funnel dictionary
+    /// scalars through `iter_to_array` must not assign one dictionary key per
+    /// row. With a `UInt16` key type that overflowed once the row count
+    /// reached 65536 even when only a few distinct values were present.
+    #[test]
+    fn iter_to_array_dictionary_dedups_values() {
+        const N: usize = 70_000;
+        let scalars = (0..N).map(|i| {
+            let value = match i % 3 {
+                0 => "a",
+                1 => "b",
+                _ => "c",
+            };
+            ScalarValue::Dictionary(
+                Box::new(DataType::UInt16),
+                Box::new(ScalarValue::Utf8(Some(value.to_string()))),
+            )
+        });
+
+        let array = ScalarValue::iter_to_array(scalars).unwrap();
+        assert_eq!(array.len(), N);
+        assert_eq!(
+            array.data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8))
+        );
+
+        let dict = as_dictionary_array::<UInt16Type>(&array).unwrap();
+        // Only the three distinct values should appear in the dictionary.
+        assert_eq!(dict.values().len(), 3);
+        assert_eq!(dict.keys().value(0), 0);
+        assert_eq!(dict.keys().value(1), 1);
+        assert_eq!(dict.keys().value(2), 2);
+        assert_eq!(dict.keys().value(3), 0);
     }
 
     #[test]
