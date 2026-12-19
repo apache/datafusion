@@ -67,7 +67,8 @@ pub mod test;
 
 pub use analyzer::{Analyzer, AnalyzerRule};
 pub use optimizer::{
-    ApplyOrder, Optimizer, OptimizerConfig, OptimizerContext, OptimizerRule,
+    ApplyOrder, Optimizer, OptimizerConfig, OptimizerContext, OptimizerPhase,
+    OptimizerRule,
 };
 
 pub(crate) mod join_key_set;

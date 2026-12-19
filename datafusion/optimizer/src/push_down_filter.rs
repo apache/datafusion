@@ -5315,12 +5315,23 @@ mod tests {
     /// rules that changed the plan in that pass.
     fn rules_that_changed_plan_per_pass(plan: LogicalPlan) -> Result<Vec<Vec<String>>> {
         let optimizer = Optimizer::new();
-        let rules_per_pass = optimizer.rules.len();
+        let main_rules_per_pass = optimizer
+            .rules
+            .iter()
+            .filter(|r| r.phase() == crate::OptimizerPhase::Main)
+            .count();
         let mut previous = plan.display_indent().to_string();
         let mut calls = 0;
+        let mut in_finalize = false;
         let mut passes: Vec<Vec<String>> = vec![];
         optimizer.optimize(plan, &OptimizerContext::new(), |plan, rule| {
-            if calls % rules_per_pass == 0 {
+            if rule.phase() == crate::OptimizerPhase::Finalize {
+                in_finalize = true;
+            }
+            if in_finalize {
+                return;
+            }
+            if calls % main_rules_per_pass == 0 {
                 passes.push(vec![]);
             }
             calls += 1;
