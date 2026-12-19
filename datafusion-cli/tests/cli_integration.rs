@@ -927,13 +927,9 @@ SELECT * FROM partitioned_data ORDER BY column_1, column_2 LIMIT 5;
     assert_cmd_snapshot!(cli().with_rustfs(&container).await.pass_stdin(input));
 }
 
-/// Validate object store profiling output
-#[tokio::test]
-async fn test_object_store_profiling() {
-    let Some(container) = start_rustfs_or_skip().await else {
-        return;
-    };
-
+/// Settings that remove timestamps and durations from object store profiling
+/// output so snapshots are stable
+fn make_object_store_profiling_settings() -> Settings {
     let mut settings = make_settings();
 
     // as the object store profiling contains timestamps and durations, we must
@@ -956,6 +952,18 @@ async fn test_object_store_profiling() {
         "| $1$2 | duration | ...NORMALIZED...| $3 |",
     );
 
+    settings
+}
+
+/// Validate object store profiling output
+#[tokio::test]
+async fn test_object_store_profiling() {
+    let Some(container) = start_rustfs_or_skip().await else {
+        return;
+    };
+
+    let settings = make_object_store_profiling_settings();
+
     let _bound = settings.bind_to_scope();
 
     let input = r#"
@@ -977,6 +985,36 @@ SELECT * from CARS LIMIT 1;
 "#;
 
     assert_cmd_snapshot!(cli().with_rustfs(&container).await.pass_stdin(input));
+}
+
+/// Validate object store profiling of local files: a direct query is profiled
+/// from the first statement of a session, and later statements that register
+/// the local store again do not make a query record its requests twice.
+#[rstest]
+#[case("disabled")]
+#[case("summary")]
+#[case("trace")]
+#[test]
+fn test_object_store_profiling_local_file(#[case] mode: &str) {
+    let mut settings = make_object_store_profiling_settings();
+    settings.set_snapshot_suffix(mode);
+    // Local paths in trace output are absolute
+    settings.add_filter(r"path=\S*/datafusion/core/tests/data/", "path=[DATA_DIR]/");
+    settings.add_filter(r"path=\S*/datafusion-cli/", "path=[CLI_DIR]/");
+    let _bound = settings.bind_to_scope();
+
+    let input = r#"
+SELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';
+CREATE EXTERNAL TABLE t1 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');
+CREATE EXTERNAL TABLE t2 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');
+SELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';
+"#;
+
+    assert_cmd_snapshot!(
+        cli()
+            .args(["--object-store-profiling", mode])
+            .pass_stdin(input)
+    );
 }
 
 /// Add the RustFS connection information to a Command.

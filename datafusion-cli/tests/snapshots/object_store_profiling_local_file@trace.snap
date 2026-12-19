@@ -1,0 +1,114 @@
+---
+source: datafusion-cli/tests/cli_integration.rs
+info:
+  program: datafusion-cli
+  args:
+    - "--object-store-profiling"
+    - trace
+  stdin: "\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\nCREATE EXTERNAL TABLE t1 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nCREATE EXTERNAL TABLE t2 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\n"
+---
+success: true
+exit_code: 0
+----- stdout -----
+[CLI_VERSION]
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Trace, inner: LocalFileSystem(file:///)
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 2     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 2012 B    | 2     |
+| Head       | duration | ...NORMALIZED...| 4     |
+| Head      | size     |           |           |           |           | 4     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+0 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Trace, inner: LocalFileSystem(file:///)
+<TIMESTAMP> operation=List duration=[DURATION] path=[CLI_DIR]/t1
+<TIMESTAMP> operation=List duration=[DURATION] path=[CLI_DIR]/t1
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 1     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 1006 B    | 1     |
+| Head       | duration | ...NORMALIZED...| 3     |
+| Head      | size     |           |           |           |           | 3     |
+| List       | duration | ...NORMALIZED...| 2     |
+| List      | size     |           |           |           |           | 2     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+0 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Trace, inner: LocalFileSystem(file:///)
+<TIMESTAMP> operation=List duration=[DURATION] path=[CLI_DIR]/t2
+<TIMESTAMP> operation=List duration=[DURATION] path=[CLI_DIR]/t2
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 1     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 1006 B    | 1     |
+| Head       | duration | ...NORMALIZED...| 3     |
+| Head      | size     |           |           |           |           | 3     |
+| List       | duration | ...NORMALIZED...| 2     |
+| List      | size     |           |           |           |           | 2     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Trace, inner: LocalFileSystem(file:///)
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Head duration=[DURATION] path=[DATA_DIR]/cars.csv
+<TIMESTAMP> operation=Get duration=[DURATION] size=1006 path=[DATA_DIR]/cars.csv
+
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 2     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 2012 B    | 2     |
+| Head       | duration | ...NORMALIZED...| 4     |
+| Head      | size     |           |           |           |           | 4     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+\q
+
+----- stderr -----

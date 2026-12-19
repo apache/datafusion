@@ -1,0 +1,38 @@
+---
+source: datafusion-cli/tests/cli_integration.rs
+info:
+  program: datafusion-cli
+  args:
+    - "--object-store-profiling"
+    - disabled
+  stdin: "\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\nCREATE EXTERNAL TABLE t1 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nCREATE EXTERNAL TABLE t2 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\n"
+---
+success: true
+exit_code: 0
+----- stdout -----
+[CLI_VERSION]
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+0 row(s) fetched. 
+[ELAPSED]
+
+0 row(s) fetched. 
+[ELAPSED]
+
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+\q
+
+----- stderr -----
