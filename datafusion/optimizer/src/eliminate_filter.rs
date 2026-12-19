@@ -227,8 +227,8 @@ fn simplify_filter_or(left: Expr, right: Expr) -> SimplifiedFilterPredicate {
 /// so this is deliberately a small allowlist. In particular, arithmetic,
 /// casts, and function calls are retained even when another branch proves that
 /// a filter cannot accept a row. `LIKE` is included only with the default
-/// backslash escape: other escapes fail during physical planning, and that
-/// error must not be suppressed.
+/// escape and a short literal pattern, because long patterns can fail regex
+/// compilation.
 fn is_safe_to_discard(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
@@ -252,7 +252,7 @@ fn is_safe_to_discard(expr: &Expr) -> bool {
         Expr::Like(like)
             if matches!(like.escape_char, None | Some('\\'))
                 && is_safe_to_discard(&like.expr)
-                && is_safe_to_discard(&like.pattern) =>
+                && is_safe_like_pattern(&like.pattern) =>
         {
             true
         }
@@ -265,6 +265,25 @@ fn is_safe_to_discard(expr: &Expr) -> bool {
         | Expr::IsNotTrue(expr)
         | Expr::IsNotFalse(expr)
         | Expr::IsNotUnknown(expr) => is_safe_to_discard(expr),
+        _ => false,
+    }
+}
+
+/// Arrow's LIKE kernel compiles the pattern to a regex with a 10 MiB size
+/// limit; very long patterns can fail compilation, so only short literal
+/// patterns are safe to discard.
+const MAX_DISCARDABLE_LIKE_PATTERN_LEN: usize = 64;
+
+fn is_safe_like_pattern(pattern: &Expr) -> bool {
+    match pattern {
+        Expr::Literal(
+            ScalarValue::Utf8(value)
+            | ScalarValue::LargeUtf8(value)
+            | ScalarValue::Utf8View(value),
+            _,
+        ) => value
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_DISCARDABLE_LIKE_PATTERN_LEN),
         _ => false,
     }
 }
@@ -292,7 +311,8 @@ mod tests {
     };
 
     use crate::eliminate_filter::{
-        EliminateFilter, FilterPredicate, is_safe_to_discard, simplify_filter_predicate,
+        EliminateFilter, FilterPredicate, MAX_DISCARDABLE_LIKE_PATTERN_LEN,
+        is_safe_to_discard, simplify_filter_predicate,
     };
     use crate::test::*;
     use datafusion_expr::test::function_stub::sum;
@@ -463,6 +483,52 @@ mod tests {
             false,
         ));
         assert!(!is_safe_to_discard(&like));
+    }
+
+    #[test]
+    fn like_with_column_pattern_is_not_discardable() {
+        let like = Expr::Like(Like::new(
+            false,
+            Box::new(lit("val_1")),
+            Box::new(col("a")),
+            None,
+            false,
+        ));
+        assert!(!is_safe_to_discard(&like));
+    }
+
+    #[test]
+    fn like_with_long_literal_pattern_is_not_discardable() {
+        let long_pattern = "_".repeat(MAX_DISCARDABLE_LIKE_PATTERN_LEN + 1);
+        let like = Expr::Like(Like::new(
+            false,
+            Box::new(lit("val_1")),
+            Box::new(lit(long_pattern.clone())),
+            None,
+            false,
+        ));
+        assert!(!is_safe_to_discard(&like));
+
+        let ilike = Expr::Like(Like::new(
+            false,
+            Box::new(lit("val_1")),
+            Box::new(lit(long_pattern)),
+            None,
+            true,
+        ));
+        assert!(!is_safe_to_discard(&ilike));
+    }
+
+    #[test]
+    fn like_with_null_literal_pattern_is_discardable() {
+        let like = Expr::Like(Like::new(
+            false,
+            Box::new(lit("val_1")),
+            Box::new(Expr::Literal(ScalarValue::Utf8(None), None)),
+            None,
+            false,
+        ));
+        assert!(is_safe_to_discard(&like));
     }
 
     #[test]

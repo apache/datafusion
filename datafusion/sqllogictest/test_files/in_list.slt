@@ -1158,6 +1158,17 @@ select label from in_list_nulls
 where label not in ('one', NULL) and label ilike 'one%';
 ----
 
+# LIKE with a pattern too large for Arrow's regex compiler must still error,
+# not be folded away by the NULL conjunct
+statement error Compiled regex exceeds size limit
+select * from (values ('a'), ('b')) as t(s)
+where s not in ('x', NULL) and s like repeat('_', 50000);
+
+# LIKE with a pattern from a column is not discarded either.
+statement error Compiled regex exceeds size limit
+select * from (values ('a', repeat('_', 50000))) as t(s, p)
+where s not in ('x', NULL) and s like p;
+
 # Outside a filter the NULL must still make the result NULL, not FALSE.
 query B
 select 3 in (1, NULL);
