@@ -2,16 +2,23 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Helper that helps with interactive editing, including multi-line parsing and validation,
-//! and auto-completion for file name during creating external table.
+//! Interactive SQL editing, validation, and completion of table names and file paths.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 
 use crate::highlighter::{Color, NoSyntaxHighlighter, SyntaxHighlighter};
 
+use datafusion::execution::context::SessionState;
 use datafusion::sql::parser::{DFParser, DFParserBuilder, Statement};
-use datafusion::sql::sqlparser::dialect::dialect_from_str;
+use datafusion::sql::sqlparser::{
+    ast::{Statement as SqlStatement, TableFactor},
+    dialect::{Dialect as SqlDialect, dialect_from_str},
+    keywords::Keyword,
+    parser::Parser,
+    tokenizer::{Span, Token, TokenWithSpan, Tokenizer},
+};
+use datafusion_common::TableReference;
 use datafusion_common::config::{Dialect, SqlParserOptions};
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
@@ -28,6 +35,7 @@ pub struct CliHelper {
     completer: FilenameCompleter,
     dialect: Dialect,
     recursion_limit: usize,
+    session_state: Option<SessionState>,
     highlighter: Box<dyn Highlighter>,
     /// Tracks whether to show the default hint. Set to `false` once the user
     /// types anything, so the hint doesn't reappear after deleting back to
@@ -46,9 +54,15 @@ impl CliHelper {
             completer: FilenameCompleter::new(),
             dialect: *dialect,
             recursion_limit: SqlParserOptions::default().recursion_limit.get(),
+            session_state: None,
             highlighter,
             show_hint: Cell::new(true),
         }
+    }
+
+    pub(crate) fn set_session_state(&mut self, state: SessionState) {
+        self.set_parser_options(&state.config_options().sql_parser);
+        self.session_state = Some(state);
     }
 
     pub fn set_dialect(&mut self, dialect: &Dialect) {
@@ -62,6 +76,31 @@ impl CliHelper {
     pub fn set_parser_options(&mut self, options: &SqlParserOptions) {
         self.set_dialect(&options.dialect);
         self.recursion_limit = options.recursion_limit.get();
+    }
+
+    fn complete_table(&self, line: &str, pos: usize) -> Option<(usize, Vec<Pair>)> {
+        let state = self.session_state.as_ref()?;
+        let dialect = dialect_from_str(self.dialect)?;
+        let prefix = table_prefix(line, pos, dialect.as_ref(), self.recursion_limit)?;
+        let schema = state.schema_for_ref(TableReference::bare(prefix)).ok()?;
+        let mut names = schema.table_names().ok()?;
+        let normalize = state.config_options().sql_parser.enable_ident_normalization;
+        names.retain(|name| {
+            name.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                && (!normalize || !name.bytes().any(|b| b.is_ascii_uppercase()))
+                && is_bare_name(name, dialect.as_ref())
+        });
+        names.sort_unstable();
+        names.dedup();
+        let candidates = names
+            .into_iter()
+            .map(|name| Pair {
+                display: name.clone(),
+                replacement: name,
+            })
+            .collect();
+        Some((pos - prefix.len(), candidates))
     }
 
     /// Re-enable the default hint for the next prompt.
@@ -150,6 +189,56 @@ fn is_open_quote_for_location(line: &str, pos: usize) -> bool {
     })
 }
 
+fn table_prefix<'a>(
+    line: &'a str,
+    pos: usize,
+    dialect: &dyn SqlDialect,
+    recursion_limit: usize,
+) -> Option<&'a str> {
+    let (before, after) = line.split_at_checked(pos)?;
+    if !after.is_empty()
+        && !after.starts_with(char::is_whitespace)
+        && !after.starts_with(';')
+    {
+        return None;
+    }
+    let (sql, prefix) = before.rsplit_once(char::is_whitespace)?;
+    if !prefix.chars().all(|ch| dialect.is_identifier_part(ch)) {
+        return None;
+    }
+    let mut tokens = Tokenizer::new(dialect, sql.trim_end())
+        .tokenize_with_location()
+        .ok()?;
+    if !matches!(&tokens.last()?.token, Token::Word(w) if w.keyword == Keyword::FROM) {
+        return None;
+    }
+
+    // Give the incomplete query a table name with an empty source span. Check
+    // where it parsed, since FROM can also occur in expressions like EXTRACT.
+    tokens.push(TokenWithSpan::wrap(Token::make_word("_", None)));
+    let statements = Parser::new(dialect)
+        .with_recursion_limit(recursion_limit)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .ok()?;
+    let SqlStatement::Query(query) = statements.last()? else {
+        return None;
+    };
+    let TableFactor::Table { name, .. } = &query.body.as_select()?.from.first()?.relation
+    else {
+        return None;
+    };
+    let ident = name.0.first()?.as_ident()?;
+    (ident.quote_style.is_none() && ident.span == Span::empty()).then_some(prefix)
+}
+
+fn is_bare_name(name: &str, dialect: &dyn SqlDialect) -> bool {
+    matches!(
+        Tokenizer::new(dialect, name).tokenize().as_deref(),
+        Ok([Token::Word(word)]) if word.keyword == Keyword::NoKeyword && word.quote_style.is_none()
+    )
+}
+
 impl Completer for CliHelper {
     type Candidate = Pair;
 
@@ -162,7 +251,7 @@ impl Completer for CliHelper {
         if is_open_quote_for_location(line, pos) {
             self.completer.complete(line, pos, ctx)
         } else {
-            Ok((0, Vec::new()))
+            Ok(self.complete_table(line, pos).unwrap_or_default())
         }
     }
 }
@@ -212,10 +301,80 @@ pub(crate) fn split_from_semicolon(sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Cursor};
+    use std::sync::Arc;
 
     use super::*;
 
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::RecordBatch;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_common::config::ConfigNonZeroUsize;
+    use rustyline::history::DefaultHistory;
+
+    #[test]
+    fn table_name_completion() {
+        let config =
+            SessionConfig::new().with_default_catalog_and_schema("demo", "sales");
+        let session = SessionContext::new_with_config(config);
+        let mut helper = CliHelper::default();
+        helper.set_session_state(session.state());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let complete = |line: &str, pos| {
+            let (start, pairs) = helper.complete(line, pos, &ctx).unwrap();
+            let names = pairs.into_iter().map(|p| p.replacement).collect::<Vec<_>>();
+            (start, names)
+        };
+
+        let sql = "SELECT * FROM ";
+        assert!(complete(sql, sql.len()).1.is_empty());
+        for name in [
+            "orders",
+            "customers",
+            "order",
+            "customer orders",
+            "MixedCase",
+        ] {
+            let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+            session
+                .register_batch(TableReference::bare(name), batch)
+                .unwrap();
+        }
+        let (start, names) = complete(sql, sql.len());
+        assert_eq!(start, sql.len());
+        assert_eq!(names, ["customers", "orders"]);
+
+        let query = "SELECT * FROM ord";
+        let (start, names) = complete(query, query.len());
+        assert_eq!(&query[start..], "ord");
+        assert_eq!(names, ["orders"]);
+
+        let query = "select 'é'\nfrom OR;";
+        let (start, names) = complete(query, query.len() - 1);
+        assert_eq!(&query[start..], "OR;");
+        assert_eq!(names, ["orders"]);
+
+        for line in [
+            "SELECT * FROM orders ",
+            "SELECT * FROM orders WHERE ord",
+            "SELECT * FROM orders AS ord",
+            "SELECT * FROM customers JOIN ord",
+            "SELECT * FROM customers, ord",
+            "SELECT * FROM public.ord",
+            "SELECT * FROM \"orders\"",
+            "SELECT * FROM -- ord",
+            "SELECT * -- FROM ord",
+            "SELECT 'FROM ord'",
+            "SELECT extract(year FROM ord",
+            "SELECT * FROM orders WHERE id IS DISTINCT FROM ord",
+        ] {
+            assert!(complete(line, line.len()).1.is_empty(), "{line}");
+        }
+        assert!(complete("SELECT * FROM orders", sql.len() + 2).1.is_empty());
+
+        session.deregister_table("orders").unwrap();
+        assert_eq!(complete(sql, sql.len()).1, ["customers"]);
+    }
 
     fn readline_direct(
         mut reader: impl BufRead,
