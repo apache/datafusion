@@ -633,10 +633,25 @@ impl Unparser<'_> {
         alias: Option<ast::TableAlias>,
         lateral: bool,
     ) -> Result<()> {
-        let preserve_names = matches!(plan, LogicalPlan::Projection(_))
-            && alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
+        self.derive_with_output_names(
+            plan,
+            relation,
+            alias,
+            lateral,
+            matches!(plan, LogicalPlan::Projection(_)),
+        )
+    }
+
+    fn derive_with_output_names(
+        &self,
+        plan: &LogicalPlan,
+        relation: &mut RelationBuilder,
+        alias: Option<ast::TableAlias>,
+        lateral: bool,
+        preserve_names: bool,
+    ) -> Result<()> {
         let mut derived_builder = DerivedRelationBuilder::default();
-        if preserve_names {
+        if preserve_names && alias.as_ref().is_none_or(|alias| alias.columns.is_empty()) {
             derived_builder.projection_names(
                 plan.schema()
                     .fields()
@@ -891,11 +906,10 @@ impl Unparser<'_> {
                 // A derived table hides the original qualifiers. Names that
                 // differ only by case can also collide in the target dialect.
                 let mut names = HashSet::new();
-                input
-                    .schema()
-                    .fields()
-                    .iter()
-                    .all(|field| names.insert(field.name().to_lowercase()))
+                input.schema().fields().iter().all(|field| {
+                    self.column_alias_to_sql(field.name())
+                        .is_ok_and(|alias| names.insert(alias.value.to_lowercase()))
+                })
             }
     }
 
@@ -1583,13 +1597,13 @@ impl Unparser<'_> {
                     if let Some(query) = query.as_mut() {
                         query.mark_distinct_offset_scope();
                     }
-                    return self.derive_with_dialect_alias(
-                        "derived_limit",
-                        input,
-                        relation,
-                        false,
-                        vec![],
-                    );
+                    // The outer ORDER BY can reference a computed column by
+                    // its logical name even though Limit wraps the projection.
+                    let alias = self.dialect.requires_derived_table_alias().then(|| {
+                        self.new_table_alias("derived_limit".to_string(), vec![])
+                    });
+                    return self
+                        .derive_with_output_names(input, relation, alias, false, true);
                 }
                 self.select_to_sql_recursively(input, query, select, relation)
             }

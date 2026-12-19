@@ -2630,6 +2630,70 @@ fn unbounded_limit_keeps_offset_below_distinct() -> Result<()> {
 }
 
 #[test]
+fn unbounded_limit_names_computed_columns_below_distinct() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let expr = col("r.id") + lit(1i32);
+    let output = Expr::Column(Column::from_name(expr.schema_name().to_string()));
+    let plan = table_scan(Some("r"), &schema, None)?
+        .project(vec![expr])?
+        .limit(1, None)?
+        .distinct()?
+        .sort(vec![output.sort(true, true)])?
+        .build()?;
+
+    for (unparser, name, limit, alias, nulls) in [
+        (
+            Unparser::new(&SqliteDialect {}),
+            "r.id + Int32(1)",
+            "-1",
+            "",
+            " NULLS FIRST",
+        ),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            "r.id + Int32(1)",
+            "18446744073709551615",
+            " AS `derived_limit`",
+            "",
+        ),
+        (
+            Unparser::new(&BigQueryDialect {}),
+            "r_46id + Int32_401_41",
+            "9223372036854775807",
+            "",
+            " NULLS FIRST",
+        ),
+    ] {
+        assert_eq!(
+            unparser.plan_to_sql(&plan)?.to_string(),
+            format!(
+                "SELECT DISTINCT * FROM (SELECT (`r`.`id` + 1) AS `{name}` FROM `r` LIMIT {limit} OFFSET 1){alias} ORDER BY `{name}` ASC{nulls}"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_checks_distinct_names_after_dialect_rewriting() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let plan = table_scan(Some("r"), &schema, None)?
+        .project(vec![
+            col("r.id") + lit(1i32),
+            col("r.id").alias("r_46id + Int32_401_41"),
+        ])?
+        .limit(1, None)?
+        .distinct()?
+        .build()?;
+    let err = Unparser::new(&BigQueryDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_contains!(err.to_string(), "OFFSET outside its original query scope");
+    assert!(Unparser::new(&SqliteDialect {}).plan_to_sql(&plan).is_ok());
+    Ok(())
+}
+
+#[test]
 fn unbounded_limit_does_not_hide_duplicate_distinct_input_names() -> Result<()> {
     let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     let left_key = Column::new(Some(TableReference::bare("l")), "id");
