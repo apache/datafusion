@@ -1320,6 +1320,13 @@ impl SessionStateBuilder {
     /// be cloned from `existing`. If the default
     /// catalog exists in existing session state, the new session state will not
     /// create default catalog and schema.
+    ///
+    /// The existing functions keep the names and aliases they are registered under.
+    /// [`Self::scalar_functions`], [`Self::higher_order_functions`],
+    /// [`Self::aggregate_functions`] and [`Self::window_functions`] do not return them, only
+    /// the functions added to this builder, which take precedence over the existing ones.
+    /// Setting functions, such as with [`Self::with_scalar_functions`], replaces the existing
+    /// ones of that kind.
     pub fn new_from_existing(existing: SessionState) -> Self {
         let default_catalog_exist = existing
             .catalog_list()
@@ -2992,6 +2999,21 @@ mod tests {
         let mut state = SessionStateBuilder::new().with_default_features().build();
         // `postgres_to_char` claims the builtin `to_char` name as an alias, so the override must survive
         state.register_udf(simple_udf("postgres_to_char", ["to_char"]))?;
+        // These builtins stay registered under their aliases. Registering the functions again
+        // in `HashMap` order would let some of them take their names back, so override several
+        // to make that all but certain to be caught.
+        for name in [
+            "btrim",
+            "character_length",
+            "date_part",
+            "date_trunc",
+            "nvl",
+            "power",
+            "strpos",
+            "substr",
+        ] {
+            state.register_udf(simple_udf(name, []))?;
+        }
 
         let roundtrip = SessionStateBuilder::new_from_existing(state.clone()).build();
         assert_eq!(state.scalar_functions(), roundtrip.scalar_functions());
