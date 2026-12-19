@@ -2487,6 +2487,39 @@ fn test_cast_to_tinyint_default_dialect() -> Result<(), DataFusionError> {
 }
 
 #[test]
+fn offset_without_limit_dialects() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let scan = table_scan(Some("t"), &schema, None)?;
+    let offset = scan.clone().limit(5, None)?.build()?;
+    let limited = scan.limit(5, Some(0))?.build()?;
+
+    let nested = LogicalPlanBuilder::from(offset.clone())
+        .alias("sub")?
+        .limit(0, Some(1))?
+        .build()?;
+    assert_snapshot!(plan_to_sql(&offset)?, @"SELECT * FROM t OFFSET 5");
+    for (unparser, limit) in [
+        (Unparser::new(&SqliteDialect {}), "-1"),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            "18446744073709551615",
+        ),
+    ] {
+        let inner = format!("SELECT * FROM `t` LIMIT {limit} OFFSET 5");
+        assert_eq!(unparser.plan_to_sql(&offset)?.to_string(), inner);
+        assert_eq!(
+            unparser.plan_to_sql(&nested)?.to_string(),
+            format!("SELECT * FROM ({inner}) AS `sub` LIMIT 1")
+        );
+        assert_eq!(
+            unparser.plan_to_sql(&limited)?.to_string(),
+            "SELECT * FROM `t` LIMIT 0 OFFSET 5"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_with_offset0() {
     let statement = generate_round_trip_statement(MySqlDialect {}, "select 1 offset 0");
     assert_snapshot!(

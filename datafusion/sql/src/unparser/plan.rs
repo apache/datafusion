@@ -248,7 +248,17 @@ impl Unparser<'_> {
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
 
-        let query = query_builder.unwrap().body(Box::new(body)).build()?;
+        let mut query = query_builder.unwrap().body(Box::new(body)).build()?;
+        if let Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset: Some(_),
+            ..
+        }) = &mut query.limit_clause
+            && limit.is_none()
+            && query.fetch.is_none()
+        {
+            *limit = self.dialect.unbounded_limit();
+        }
 
         Ok(ast::Statement::Query(Box::new(query)))
     }
