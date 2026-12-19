@@ -15,9 +15,9 @@ use super::metrics::SortMergeJoinMetrics;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::expressions::PhysicalSortExpr;
 use crate::joins::utils::{
-    JoinFilter, JoinOn, JoinOnRef, build_join_schema, check_join_is_valid,
-    estimate_join_statistics, reorder_output_after_swap, swap_join_projection,
-    symmetric_join_output_partitioning,
+    JoinFilter, JoinOn, JoinOnRef, JoinProjectionSplit, build_join_schema,
+    check_join_is_valid, estimate_join_statistics, reorder_output_after_swap,
+    swap_join_projection, symmetric_join_output_partitioning,
 };
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet, SpillMetrics};
 use crate::projection::{
@@ -1140,20 +1140,16 @@ pub(crate) fn sort_merge_join_stream(
         // The stream materializes only the columns that the projection keeps,
         // in the join schema's order, and `project_stream` puts them in the
         // projection's order.
-        let mut emitted = projection
-            .clone()
-            .unwrap_or_else(|| (0..schema.fields().len()).collect());
-        emitted.sort_unstable();
-        emitted.dedup();
-        let split = emitted.partition_point(|&c| c < left_width);
-        let left_columns = emitted[..split].to_vec();
-        let right_columns = emitted[split..].iter().map(|c| c - left_width).collect();
-        let reorder = projection.filter(|p| *p != emitted).map(|projection| {
-            projection
-                .iter()
-                .map(|c| emitted.partition_point(|e| e < c))
-                .collect()
-        });
+        let projection =
+            projection.unwrap_or_else(|| (0..schema.fields().len()).collect());
+        let split = JoinProjectionSplit::new(&projection, left_width);
+        let emitted = split.kept();
+        let JoinProjectionSplit {
+            left_columns,
+            right_columns,
+            reorder,
+            ..
+        } = split;
         let (streamed_columns, buffered_columns) = if streamed_is_left {
             (left_columns, right_columns)
         } else {
