@@ -499,7 +499,6 @@ type BatchPair = (usize, usize);
 struct Comparisons {
     options: Vec<SortOptions>,
     groups: [Option<(BatchPair, JoinKeyComparator)>; 2],
-    next_slot: usize,
     values: Option<(BatchPair, DynComparator)>,
 }
 
@@ -508,7 +507,6 @@ impl Comparisons {
         Self {
             options: vec![SortOptions::default(); num_keys],
             groups: [None, None],
-            next_slot: 0,
             values: None,
         }
     }
@@ -534,8 +532,7 @@ impl Comparisons {
                         .groups
                         .iter()
                         .position(Option::is_none)
-                        .unwrap_or(self.next_slot);
-                    self.next_slot = (slot + 1) % self.groups.len();
+                        .expect("retain_batches frees the slot of a replaced batch");
                     self.groups[slot] = Some((
                         pair,
                         JoinKeyComparator::new(
