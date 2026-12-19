@@ -28,6 +28,24 @@ NULL
 6
 7
 
+# Folding the NULL places argument must preserve the decimal type used by CASE.
+query ?
+SELECT CASE round(100.0::numeric, CAST(NULL AS INT))
+    WHEN 100.0::numeric THEN NULL
+    WHEN 2.25::numeric THEN NULL
+    ELSE NULL END;
+----
+NULL
+
+query II
+SELECT CASE round(x, NULL) WHEN 100.0::numeric THEN 1 ELSE 3 END,
+       CASE round(x, CAST(NULL AS INT))
+           WHEN 100.0::numeric THEN 1 WHEN 2.25::numeric THEN 2 ELSE 3 END
+FROM (VALUES (100.0::numeric), (NULL::numeric)) AS t(x);
+----
+3 3
+3 3
+
 # CASE nullability remains consistent through type coercion
 query I
 SELECT count(endpoint)
