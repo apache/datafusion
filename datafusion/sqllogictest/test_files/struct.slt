@@ -1910,11 +1910,10 @@ query TT
 explain select s['b'] from struct_ctor_view where s is not null;
 ----
 logical_plan
-01)Projection: __datafusion_extracted_1 AS struct_ctor_view.s[b]
+01)Projection: get_field(struct_ctor_view.s, Utf8("b"))
 02)--SubqueryAlias: struct_ctor_view
-03)----Projection: get_field(__common_expr_2, Utf8("b")) AS __datafusion_extracted_1
-04)------Projection: named_struct(Utf8("a"), struct_ctor_null.a, Utf8("b"), struct_ctor_null.b, Utf8("c"), struct_ctor_null.c) AS __common_expr_2
-05)--------TableScan: struct_ctor_null projection=[a, b, c]
+03)----Projection: named_struct(Utf8("a"), struct_ctor_null.a, Utf8("b"), struct_ctor_null.b, Utf8("c"), struct_ctor_null.c) AS s
+04)------TableScan: struct_ctor_null projection=[a, b, c]
 physical_plan
 01)ProjectionExec: expr=[get_field(named_struct(a, a@0, b, b@1, c, c@2), b) as struct_ctor_view.s[b]]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
@@ -1956,13 +1955,13 @@ explain select a, s['b'] from (select -a as a, s from leaf_same_name where a > 0
 logical_plan
 01)Projection: (- leaf_same_name.a) AS a, __datafusion_extracted_1 AS leaf_same_name.s[b]
 02)--Filter: leaf_same_name.a > Int32(0)
-03)----Projection: get_field(leaf_same_name.s, Utf8("b")) AS __datafusion_extracted_1, leaf_same_name.a
+03)----Projection: leaf_same_name.a, get_field(leaf_same_name.s, Utf8("b")) AS __datafusion_extracted_1
 04)------TableScan: leaf_same_name projection=[a, s]
 physical_plan
-01)ProjectionExec: expr=[(- a@1) as a, __datafusion_extracted_1@0 as leaf_same_name.s[b]]
+01)ProjectionExec: expr=[(- a@0) as a, __datafusion_extracted_1@1 as leaf_same_name.s[b]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-03)----FilterExec: a@1 > 0
-04)------ProjectionExec: expr=[get_field(s@1, b) as __datafusion_extracted_1, a@0 as a]
+03)----FilterExec: a@0 > 0
+04)------ProjectionExec: expr=[a@0 as a, get_field(s@1, b) as __datafusion_extracted_1]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Through a Filter
@@ -2078,12 +2077,12 @@ explain select b, a, s['x'] from (select rename_swap_struct.a as b, rename_swap_
 logical_plan
 01)Projection: rename_swap_struct.a AS b, rename_swap_struct.b AS a, __datafusion_extracted_1 AS rename_swap_struct.s[x]
 02)--Filter: rename_swap_struct.b > Int32(15)
-03)----Projection: get_field(rename_swap_struct.s, Utf8("x")) AS __datafusion_extracted_1, rename_swap_struct.a, rename_swap_struct.b
+03)----Projection: rename_swap_struct.a, rename_swap_struct.b, get_field(rename_swap_struct.s, Utf8("x")) AS __datafusion_extracted_1
 04)------TableScan: rename_swap_struct projection=[a, b, s]
 physical_plan
-01)ProjectionExec: expr=[a@1 as b, b@2 as a, __datafusion_extracted_1@0 as rename_swap_struct.s[x]]
-02)--FilterExec: b@2 > 15
-03)----ProjectionExec: expr=[get_field(s@2, x) as __datafusion_extracted_1, a@0 as a, b@1 as b]
+01)ProjectionExec: expr=[a@0 as b, b@1 as a, __datafusion_extracted_1@2 as rename_swap_struct.s[x]]
+02)--FilterExec: b@1 > 15
+03)----ProjectionExec: expr=[a@0 as a, b@1 as b, get_field(s@2, x) as __datafusion_extracted_1]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
@@ -2126,12 +2125,13 @@ select env, sum(s['a']) from expanded group by env order by env;
 ----
 logical_plan
 01)Sort: expanded.env ASC NULLS LAST
-02)--Projection: expanded.env, sum(__datafusion_extracted_1) AS sum(expanded.s[a])
-03)----Aggregate: groupBy=[[expanded.env]], aggr=[[sum(CAST(__datafusion_extracted_1 AS Int64))]]
+02)--Projection: expanded.env, sum(expanded.__datafusion_extracted_1) AS sum(expanded.s[a])
+03)----Aggregate: groupBy=[[expanded.env]], aggr=[[sum(CAST(expanded.__datafusion_extracted_1 AS Int64))]]
 04)------SubqueryAlias: expanded
-05)--------SubqueryAlias: samples
-06)----------Projection: get_field(leaf_merge_source.s, Utf8("a")) AS __datafusion_extracted_1, leaf_merge_source.env
-07)------------TableScan: leaf_merge_source projection=[s, env]
+05)--------Projection: samples.env AS env, samples.__datafusion_extracted_1
+06)----------SubqueryAlias: samples
+07)------------Projection: leaf_merge_source.env, get_field(leaf_merge_source.s, Utf8("a")) AS __datafusion_extracted_1
+08)--------------TableScan: leaf_merge_source projection=[s, env]
 
 statement ok
 set datafusion.explain.logical_plan_only = false;

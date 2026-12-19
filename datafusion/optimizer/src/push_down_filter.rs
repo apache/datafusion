@@ -6,11 +6,11 @@
 //!
 //! # Precedence: pure extraction projections win
 //!
-//! [`PushDownLeafProjections`] moves a *pure extraction projection* towards the
-//! leaves. Such a projection has only `__datafusion_extracted_N` aliases and
-//! pass-through columns. [`PushDownFilter`] moves filters towards the leaves
-//! too. For an adjacent filter and pure extraction projection the two rules
-//! want the opposite order, so they undo each other on every optimizer pass.
+//! [`ScanExpressionPushdown`] places a *pure extraction projection* directly
+//! above a `TableScan`. Such a projection has only `__datafusion_extracted_N`
+//! aliases and pass-through columns. When an already-optimized plan is wrapped
+//! in another filter and re-optimized, [`PushDownFilter`] yields to that pure
+//! extraction projection so it stays next to the scan.
 //!
 //! **Invariant: `PushDownFilter` yields to a pure extraction projection.** A
 //! filter is never moved below such a projection. The extraction projection
@@ -32,7 +32,7 @@
 //! source accepts, and a predicate that the source applies exactly leaves the
 //! filter.
 //!
-//! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
+//! [`ScanExpressionPushdown`]: crate::scan_expression_pushdown::ScanExpressionPushdown
 
 use datafusion_expr::logical_plan::MaterializedCtePlan;
 use std::collections::{HashMap, HashSet};
@@ -62,8 +62,8 @@ use datafusion_expr::{
     TableProviderFilterPushDown, and, or,
 };
 
-use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
+use crate::scan_expression_pushdown::is_pure_extraction_projection;
 use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
 use crate::utils::{
     ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
