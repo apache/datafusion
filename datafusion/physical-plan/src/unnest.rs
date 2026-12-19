@@ -209,6 +209,10 @@ impl ExecutionPlan for UnnestExec {
         "UnnestExec"
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
