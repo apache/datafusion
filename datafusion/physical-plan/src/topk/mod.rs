@@ -181,6 +181,8 @@ pub struct TopKDynamicFilters {
     /// The expression used to evaluate the dynamic filter
     /// Only updated when lock held for the duration of the update
     expr: Arc<DynamicFilterPhysicalExpr>,
+    /// The run of `expr` this state belongs to
+    run: u64,
     /// Number of local TopK emitters that have not called `emit` yet.
     ///
     /// A partition-preserving `SortExec` creates one local TopK per output
@@ -302,6 +304,7 @@ impl TopKDynamicFilters {
         debug_assert!(topk_emitter_count > 0);
         Self {
             shared_threshold: None,
+            run: expr.run(),
             expr,
             remaining_topk_emitters: AtomicUsize::new(topk_emitter_count),
         }
@@ -326,7 +329,7 @@ impl TopKDynamicFilters {
         );
 
         if previous == 1 {
-            self.expr.mark_complete();
+            self.expr.mark_complete_for_run(self.run);
         }
     }
 }
@@ -600,7 +603,7 @@ impl TopK {
         if let Some(pred) = predicate
             && !pred.eq(&lit(true))
         {
-            filter.expr.update(pred)?;
+            filter.expr.update_for_run(filter.run, pred)?;
         }
 
         Ok(())
@@ -3902,6 +3905,41 @@ mod tests {
         .await
         .expect("single-emitter TopK should mark the dynamic filter complete");
 
+        Ok(())
+    }
+
+    /// A cancelled TopK can still be processing a batch when the filter is
+    /// reset for the next execution. It must not publish its bound there, while
+    /// a TopK built after the reset still does.
+    #[test]
+    fn test_topk_does_not_publish_after_filter_reset() -> Result<()> {
+        let expr = Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+        let dyn_expr: Arc<dyn PhysicalExpr> = Arc::clone(&expr) as _;
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+
+        let (schema, mut cancelled) = make_single_column_topk(Arc::clone(&expr))?;
+        expr.reset();
+        cancelled.insert_batch(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::clone(&array)],
+        )?)?;
+        assert!(expr.current()?.eq(&lit(true)));
+
+        let _stream = cancelled.emit()?;
+        assert!(matches!(
+            DynamicFilterTracking::classify(&dyn_expr),
+            DynamicFilterTracking::Watching(_)
+        ));
+
+        let (schema, mut current) = make_single_column_topk(Arc::clone(&expr))?;
+        current.insert_batch(RecordBatch::try_new(schema, vec![array])?)?;
+        assert!(!expr.current()?.eq(&lit(true)));
+
+        let _stream = current.emit()?;
+        assert!(matches!(
+            DynamicFilterTracking::classify(&dyn_expr),
+            DynamicFilterTracking::AllComplete
+        ));
         Ok(())
     }
 
