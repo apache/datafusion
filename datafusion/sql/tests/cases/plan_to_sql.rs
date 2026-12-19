@@ -4601,6 +4601,10 @@ fn test_unparse_stacked_limits_qualify() -> Result<()> {
         windowed()?
             .filter(exists(Arc::new(correlated)))?
             .limit(0, Some(2))?,
+        windowed()?
+            .window(vec![row_number_over(vec![col("a")]).alias("rn2")])?
+            .filter(col("a").gt(lit(1)))?
+            .limit(0, Some(2))?,
         table_scan(Some("t"), &schema, None)?
             .aggregate(vec![col("a")], vec![sum(col("b"))])?
             .limit(0, Some(1))?
@@ -4617,6 +4621,7 @@ fn test_unparse_stacked_limits_qualify() -> Result<()> {
         SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) > 0) ORDER BY derived_window_input.a ASC NULLS FIRST LIMIT 2
         SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (derived_window_input.a > 1) ORDER BY derived_window_input.a ASC NULLS FIRST LIMIT 2
         SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY EXISTS (SELECT * FROM r WHERE (r.a = derived_window_input.a)) LIMIT 2
+        SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn, row_number() OVER (PARTITION BY derived_window_input.a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn2 FROM (SELECT * FROM t WHERE (t.a > 0) LIMIT 1) AS derived_window_input QUALIFY (derived_window_input.a > 1) LIMIT 2
         SELECT *, row_number() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rn FROM (SELECT sum(t.b) AS "sum(t.b)", t.a FROM t GROUP BY t.a LIMIT 1) AS derived_window_input QUALIFY ("sum(t.b)" > 15) LIMIT 2
     "#);
     Ok(())
@@ -4736,6 +4741,10 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
     let rebinding = table_scan(Some("t"), &schema, None)?
         .filter(exists(Arc::new(correlated()?.build()?)))?
         .build()?;
+    let hidden = table_scan(Some("t"), &schema, None)?
+        .alias("s")?
+        .filter(exists(Arc::new(correlated()?.build()?)))?
+        .build()?;
     let plans = [
         table_scan(Some("t"), &schema, None)?
             .limit(0, Some(3))?
@@ -4746,6 +4755,9 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
             .limit(0, Some(2))?,
         limited()?
             .filter(exists(Arc::new(rebinding)))?
+            .limit(0, Some(2))?,
+        limited()?
+            .filter(exists(Arc::new(hidden)))?
             .limit(0, Some(2))?,
         table_scan(Some("t"), &schema, None)?
             .limit(0, Some(3))?
@@ -4777,6 +4789,8 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         This feature is not implemented: Unsupported outer reference t.a to derived relation derived_limit
         SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t WHERE EXISTS (SELECT * FROM r WHERE (r.a = t.a))) LIMIT 2
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "t"."a"))) LIMIT 2
+        SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS s WHERE EXISTS (SELECT * FROM r WHERE (r.a = derived_limit.a))) LIMIT 2
+        SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "s" WHERE EXISTS (SELECT * FROM "r" WHERE ("r"."a" = "derived_limit"."a"))) LIMIT 2
         SELECT * FROM (SELECT * FROM t LIMIT 3) AS derived_limit WHERE derived_limit.b IN (SELECT r.b FROM r WHERE (r.a = derived_limit.a)) LIMIT 2
         SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" WHERE "derived_limit"."b" IN (SELECT "r"."b" FROM "r" WHERE ("r"."a" = "derived_limit"."a")) LIMIT 2
     "#);

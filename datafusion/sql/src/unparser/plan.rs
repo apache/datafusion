@@ -702,8 +702,18 @@ impl Unparser<'_> {
     ) -> Result<Subquery> {
         let mut inner_bound = bound.clone();
         subquery.subquery.apply(|plan| {
-            inner_bound.extend(plan.schema().iter().filter_map(|(q, _)| q.cloned()));
-            Ok(TreeNodeRecursion::Continue)
+            Ok(match plan {
+                // Relations below an alias are hidden from the subquery.
+                LogicalPlan::SubqueryAlias(alias) => {
+                    inner_bound.insert(alias.alias.clone());
+                    TreeNodeRecursion::Jump
+                }
+                LogicalPlan::TableScan(scan) => {
+                    inner_bound.insert(scan.table_name.clone());
+                    TreeNodeRecursion::Continue
+                }
+                _ => TreeNodeRecursion::Continue,
+            })
         })?;
         let alias = TableReference::bare(scope.alias);
         let rebase = |e: Expr| {
