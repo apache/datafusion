@@ -286,6 +286,23 @@ pub fn is_eq_and_ne_with_different_literal(eq_expr: &Expr, ne_expr: &Expr) -> bo
     }
 }
 
+/// Returns `(operand, literal)` when `expr` is `operand = literal` or `literal = operand`.
+pub(super) fn as_eq_literal(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => match (left.as_ref(), right.as_ref()) {
+            (operand, lit @ Expr::Literal(..)) | (lit @ Expr::Literal(..), operand) => {
+                Some((operand, lit))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// negate a Not clause
 /// input is the clause to be negated.(args of Not clause)
 /// For BinaryExpr, use the negation of op instead.
