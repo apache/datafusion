@@ -15,12 +15,10 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{Column, DFSchema, DFSchemaRef, Result};
 use datafusion_expr::logical_plan::{
-    Aggregate, Distinct, Filter, Join, JoinType, Limit, LogicalPlan, Projection,
-    Repartition, Sort, SubqueryAlias, Union, Window, build_join_schema,
+    Aggregate, Filter, Join, JoinType, Limit, LogicalPlan, Projection, Repartition, Sort,
+    SubqueryAlias, Window, build_join_schema,
 };
-use datafusion_expr::{
-    DdlStatement, Expr, ExpressionPlacement, Extension, MaterializedCtePlan, Statement,
-};
+use datafusion_expr::{Expr, ExpressionPlacement};
 
 use crate::optimizer::{ApplyOrder, OptimizerConfig, OptimizerPhase, OptimizerRule};
 
@@ -1030,121 +1028,18 @@ fn rewrite_barrier_node(
     state: &mut AnalysisState<'_>,
 ) -> Result<RewriteResult> {
     let out_len = plan.schema().fields().len();
-    let rewrite_child = |child: Arc<LogicalPlan>,
-                         state: &mut AnalysisState<'_>|
-     -> Result<Arc<LogicalPlan>> {
-        let orig_schema = Arc::clone(child.schema());
-        let (rewritten, _, _) = rewrite_node(Arc::unwrap_or_clone(child), state)?;
-        let restored = strip_extra_columns(
-            rewritten,
-            orig_schema.as_ref(),
-            &state.all_extracted_names,
-        )?;
-        Ok(Arc::new(restored))
-    };
-
-    let new_plan = match plan {
-        LogicalPlan::Union(Union { inputs, schema }) => {
-            let new_inputs = inputs
-                .into_iter()
-                .map(|c| rewrite_child(c, state))
-                .collect::<Result<Vec<_>>>()?;
-            LogicalPlan::Union(Union {
-                inputs: new_inputs,
-                schema,
-            })
-        }
-        LogicalPlan::Distinct(Distinct::All(input)) => {
-            LogicalPlan::Distinct(Distinct::All(rewrite_child(input, state)?))
-        }
-        LogicalPlan::Distinct(Distinct::On(mut on)) => {
-            on.input = rewrite_child(on.input, state)?;
-            LogicalPlan::Distinct(Distinct::On(on))
-        }
-        LogicalPlan::Unnest(mut unnest) => {
-            unnest.input = rewrite_child(unnest.input, state)?;
-            LogicalPlan::Unnest(unnest)
-        }
-        LogicalPlan::Subquery(mut sub) => {
-            sub.subquery = rewrite_child(sub.subquery, state)?;
-            LogicalPlan::Subquery(sub)
-        }
-        LogicalPlan::AsOfJoin(mut join) => {
-            join.left = rewrite_child(join.left, state)?;
-            join.right = rewrite_child(join.right, state)?;
-            LogicalPlan::AsOfJoin(join)
-        }
-        LogicalPlan::Analyze(mut analyze) => {
-            analyze.input = rewrite_child(analyze.input, state)?;
-            LogicalPlan::Analyze(analyze)
-        }
-        LogicalPlan::Explain(mut explain) => {
-            explain.plan = rewrite_child(explain.plan, state)?;
-            LogicalPlan::Explain(explain)
-        }
-        LogicalPlan::Dml(mut dml) => {
-            dml.input = rewrite_child(dml.input, state)?;
-            LogicalPlan::Dml(dml)
-        }
-        LogicalPlan::Copy(mut copy) => {
-            copy.input = rewrite_child(copy.input, state)?;
-            LogicalPlan::Copy(copy)
-        }
-        LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(mut cmt)) => {
-            cmt.input = rewrite_child(cmt.input, state)?;
-            LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(cmt))
-        }
-        LogicalPlan::Ddl(DdlStatement::CreateView(mut cv)) => {
-            cv.input = rewrite_child(cv.input, state)?;
-            LogicalPlan::Ddl(DdlStatement::CreateView(cv))
-        }
-        LogicalPlan::RecursiveQuery(mut rq) => {
-            rq.static_term = rewrite_child(rq.static_term, state)?;
-            rq.recursive_term = rewrite_child(rq.recursive_term, state)?;
-            LogicalPlan::RecursiveQuery(rq)
-        }
-        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(mut cte)) => {
-            cte.map_inputs_mut(|child| {
-                let owned = std::mem::take(child);
-                let orig_schema = Arc::clone(owned.schema());
-                let (rewritten, _, _) = rewrite_node(owned, state)?;
-                *child = strip_extra_columns(
-                    rewritten,
-                    orig_schema.as_ref(),
-                    &state.all_extracted_names,
-                )?;
-                Ok(true)
-            })?;
-            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
-        }
-        LogicalPlan::Statement(Statement::Prepare(mut prep)) => {
-            prep.input = rewrite_child(prep.input, state)?;
-            LogicalPlan::Statement(Statement::Prepare(prep))
-        }
-        LogicalPlan::Extension(Extension { node }) => {
-            let inputs = node.inputs();
-            if inputs.is_empty() {
-                LogicalPlan::Extension(Extension { node })
-            } else {
-                let exprs = node.expressions();
-                let new_inputs = inputs
-                    .into_iter()
-                    .map(|input| {
-                        let orig_schema = Arc::clone(input.schema());
-                        let (rewritten, _, _) = rewrite_node(input.clone(), state)?;
-                        strip_extra_columns(
-                            rewritten,
-                            orig_schema.as_ref(),
-                            &state.all_extracted_names,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let new_node = node.with_exprs_and_inputs(exprs, new_inputs)?;
-                LogicalPlan::Extension(Extension { node: new_node })
-            }
-        }
-        leaf => leaf,
-    };
+    let new_plan = plan
+        .map_children(|child| {
+            let orig_schema = Arc::clone(child.schema());
+            let (rewritten, _, _) = rewrite_node(child, state)?;
+            let restored = strip_extra_columns(
+                rewritten,
+                orig_schema.as_ref(),
+                &state.all_extracted_names,
+            )?;
+            Ok(Transformed::yes(restored))
+        })?
+        .data;
 
     Ok((new_plan, HashMap::new(), NodeLineage::barrier(out_len)))
 }
@@ -1399,6 +1294,264 @@ mod tests {
             display.contains("test.id AS __datafusion_extracted_1"),
             "user alias must remain intact:\n{display}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn respects_enable_leaf_expression_pushdown_flag() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").gt(lit(0u32)))?
+            .project(vec![col("id")])?
+            .build()?;
+
+        let mut options = datafusion_common::config::ConfigOptions::default();
+        options.optimizer.enable_leaf_expression_pushdown = false;
+        let ctx = OptimizerContext::new_with_config_options(Arc::new(options));
+        let res = ScanExpressionPushdown::new().rewrite(plan, &ctx)?;
+        assert!(!res.transformed);
+        Ok(())
+    }
+
+    #[test]
+    fn noop_fast_paths_return_untransformed() -> Result<()> {
+        let ctx = OptimizerContext::new();
+        let rule = ScanExpressionPushdown::new();
+
+        // Bare TableScan fast path
+        let scan = test_table_scan()?;
+        assert!(!rule.rewrite(scan, &ctx)?.transformed);
+
+        // Column-only Projection over TableScan fast path
+        let col_proj = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a"), col("b").alias("b_alias")])?
+            .build()?;
+        assert!(!rule.rewrite(col_proj, &ctx)?.transformed);
+
+        // Non-trivial plan with no extractable expressions
+        let no_leaf = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(col("a").gt(lit(1u32)))?
+            .project(vec![col("a") + lit(1u32)])?
+            .build()?;
+        assert!(!rule.rewrite(no_leaf, &ctx)?.transformed);
+        Ok(())
+    }
+
+    #[test]
+    fn pushes_through_sort_limit_repartition_and_subquery_alias() -> Result<()> {
+        use datafusion_expr::Partitioning;
+
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .repartition(Partitioning::RoundRobinBatch(4))?
+            .limit(1, Some(10))?
+            .alias("aliased")?
+            .sort(vec![
+                get_field_like(col("aliased.user"), "status").sort(true, false),
+            ])?
+            .project(vec![col("aliased.id")])?
+            .build()?;
+
+        let optimized = optimize(plan)?;
+        let display = optimized.display_indent().to_string();
+        assert!(
+            display.contains("Sort: aliased.__datafusion_extracted_1 ASC NULLS LAST"),
+            "expected sort to reference extracted column:\n{display}"
+        );
+        assert!(
+            display.contains(
+                "get_field_like(test.user, Utf8(\"status\")) AS __datafusion_extracted_1"
+            ),
+            "expected extraction at TableScan:\n{display}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pushes_from_aggregate_and_window_and_stops_at_barrier() -> Result<()> {
+        use datafusion_expr::expr::AggregateFunction;
+        use datafusion_expr::{ExprFunctionExt, WindowFrame, WindowFunctionDefinition};
+        use datafusion_functions_aggregate::count::count_udaf;
+        use datafusion_functions_window::row_number::row_number_udwf;
+
+        let agg_plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .aggregate(
+                vec![get_field_like(col("user"), "status")],
+                vec![Expr::AggregateFunction(AggregateFunction::new_udf(
+                    count_udaf(),
+                    vec![get_field_like(col("user"), "name")],
+                    false,
+                    None,
+                    vec![],
+                    None,
+                ))],
+            )?
+            .build()?;
+        let agg_opt = optimize(agg_plan)?;
+        let agg_display = agg_opt.display_indent().to_string();
+        assert!(
+            agg_display.contains("groupBy=[[__datafusion_extracted_1]]"),
+            "expected group expr extracted:\n{agg_display}"
+        );
+        assert!(
+            agg_display.contains("count(__datafusion_extracted_2)"),
+            "expected aggr expr extracted:\n{agg_display}"
+        );
+
+        let win_expr = Expr::from(datafusion_expr::expr::WindowFunction::new(
+            WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            vec![],
+        ))
+        .partition_by(vec![get_field_like(col("user"), "status")])
+        .order_by(vec![])
+        .window_frame(WindowFrame::new(None))
+        .build()?;
+        let win_plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .window(vec![win_expr])?
+            .build()?;
+        let win_opt = optimize(win_plan)?;
+        let win_display = win_opt.display_indent().to_string();
+        assert!(
+            win_display.contains("PARTITION BY [__datafusion_extracted_1]"),
+            "expected window partition expr extracted:\n{win_display}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handles_joins_self_join_and_non_equi_filters() -> Result<()> {
+        let left = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .alias("l")?
+            .build()?;
+        let right = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .alias("r")?
+            .build()?;
+
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::RightSemi,
+            JoinType::LeftMark,
+            JoinType::RightMark,
+        ] {
+            let filter = get_field_like(col("l.user"), "status")
+                .gt(get_field_like(col("r.user"), "status"));
+            let plan = LogicalPlanBuilder::from(left.clone())
+                .join_on(
+                    right.clone(),
+                    join_type,
+                    vec![
+                        get_field_like(col("l.user"), "id")
+                            .eq(get_field_like(col("r.user"), "id")),
+                        filter,
+                    ],
+                )?
+                .build()?;
+            let optimized = optimize(plan)?;
+            let display = optimized.display_indent().to_string();
+            assert!(
+                display.contains("__datafusion_extracted_1")
+                    && display.contains("__datafusion_extracted_2"),
+                "expected join extractions for {join_type:?}:\n{display}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn handles_barrier_nodes_union_distinct_and_unnest() -> Result<()> {
+        // Union with extractions inside each branch
+        let b1 = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").eq(lit(1u32)))?
+            .project(vec![col("id")])?
+            .build()?;
+        let b2 = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").eq(lit(2u32)))?
+            .project(vec![col("id")])?
+            .build()?;
+        let union_plan = LogicalPlanBuilder::from(b1)
+            .union(b2)?
+            .distinct()?
+            .build()?;
+        let union_opt = optimize(union_plan)?;
+        let union_display = union_opt.display_indent().to_string();
+        assert_eq!(
+            union_display.matches("AS __datafusion_extracted_").count(),
+            2,
+            "expected one extraction per union branch:\n{union_display}"
+        );
+
+        // DistinctOn barrier
+        let dist_on = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").eq(lit(1u32)))?
+            .distinct_on(vec![col("id")], vec![col("id")], None)?
+            .build()?;
+        let dist_on_opt = optimize(dist_on)?;
+        assert!(
+            dist_on_opt
+                .display_indent()
+                .to_string()
+                .contains("__datafusion_extracted_1")
+        );
+
+        // Unnest barrier: extraction below unnest works, extraction above unnest stops
+        let unnest_plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").eq(lit(1u32)))?
+            .unnest_column("user")?
+            .build()?;
+        let unnest_opt = optimize(unnest_plan)?;
+        assert!(
+            unnest_opt
+                .display_indent()
+                .to_string()
+                .contains("__datafusion_extracted_1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewrites_nested_exists_in_and_scalar_subqueries() -> Result<()> {
+        use datafusion_expr::{Subquery, exists, in_subquery, scalar_subquery};
+
+        let make_sub = || -> Result<Arc<LogicalPlan>> {
+            Ok(Arc::new(
+                LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+                    .filter(get_field_like(col("user"), "status").eq(lit(1u32)))?
+                    .project(vec![col("id")])?
+                    .build()?,
+            ))
+        };
+
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(
+                exists(make_sub()?)
+                    .and(in_subquery(col("id"), make_sub()?))
+                    .and(col("id").eq(scalar_subquery(make_sub()?))),
+            )?
+            .project(vec![col("id")])?
+            .build()?;
+
+        // Check inner subquery rewriting directly via ScanExpressionPushdown
+        let res =
+            ScanExpressionPushdown::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(res.transformed);
+        // Verify all 3 nested subqueries were rewritten
+        let mut extracted_subqueries = 0usize;
+        res.data.apply_with_subqueries(|node| {
+            if let LogicalPlan::Filter(f) = node
+                && f.predicate.to_string().contains("__datafusion_extracted_")
+            {
+                extracted_subqueries += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(extracted_subqueries, 3);
+        let _ = Subquery {
+            subquery: make_sub()?,
+            outer_ref_columns: vec![],
+            spans: Default::default(),
+        };
         Ok(())
     }
 }

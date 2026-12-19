@@ -101,13 +101,19 @@ mod tests {
             .build()?;
 
         let config = OptimizerContext::new();
-        let extracted = ExtractLeafExpressions::new().rewrite(plan, &config)?;
+        let extract = ExtractLeafExpressions::new();
+        assert_eq!(extract.name(), "scan_expression_pushdown");
+        assert_eq!(extract.phase(), OptimizerPhase::Finalize);
+        assert_eq!(extract.apply_order(), None);
+
+        let extracted = extract.rewrite(plan, &config)?;
         assert!(extracted.transformed);
-        assert_eq!(
-            PushDownLeafProjections::new().phase(),
-            OptimizerPhase::Finalize
-        );
-        let noop = PushDownLeafProjections::new().rewrite(extracted.data, &config)?;
+
+        let pushdown = PushDownLeafProjections::new();
+        assert_eq!(pushdown.name(), "push_down_leaf_projections");
+        assert_eq!(pushdown.phase(), OptimizerPhase::Finalize);
+        assert_eq!(pushdown.apply_order(), None);
+        let noop = pushdown.rewrite(extracted.data, &config)?;
         assert!(!noop.transformed);
         Ok(())
     }
