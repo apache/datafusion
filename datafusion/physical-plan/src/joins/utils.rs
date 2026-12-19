@@ -5,7 +5,7 @@
 //! Join related functionality used both on logical and physical plans
 
 use std::cmp::{Ordering, min};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::future::Future;
 use std::iter::once;
@@ -38,7 +38,7 @@ pub use crate::joins::{JoinOn, JoinOnRef};
 use arrow::array::{
     Array, ArrowPrimitiveType, BooleanBufferBuilder, NativeAdapter, PrimitiveArray,
     RecordBatch, RecordBatchOptions, UInt32Array, UInt32Builder, UInt64Array,
-    builder::UInt64Builder, downcast_array, new_null_array,
+    builder::UInt64Builder, downcast_array, make_array, new_null_array,
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -1563,6 +1563,38 @@ fn new_empty_schema_batch(schema: &SchemaRef, row_count: usize) -> Result<Record
     )?)
 }
 
+/// Precomputes, for each output column position, an earlier output index that
+/// references the exact same `(side, index)` descriptor.
+///
+/// Returns `None` when every output column is distinct so callers skip
+/// deduplication lookups on every batch.
+pub(crate) fn compute_duplicate_column_sources(
+    column_indices: &[ColumnIndex],
+) -> Option<Vec<Option<usize>>> {
+    if column_indices.len() < 2 {
+        return None;
+    }
+    let mut seen: HashMap<(u8, usize), usize> =
+        HashMap::with_capacity(column_indices.len());
+    let mut sources = Vec::with_capacity(column_indices.len());
+    let mut has_duplicate = false;
+    for (idx, ci) in column_indices.iter().enumerate() {
+        let side_tag = match ci.side {
+            JoinSide::Left => 0u8,
+            JoinSide::Right => 1u8,
+            JoinSide::None => 2u8,
+        };
+        if let Some(&first_idx) = seen.get(&(side_tag, ci.index)) {
+            sources.push(Some(first_idx));
+            has_duplicate = true;
+        } else {
+            seen.insert((side_tag, ci.index), idx);
+            sources.push(None);
+        }
+    }
+    has_duplicate.then_some(sources)
+}
+
 /// Returns a new [RecordBatch] by combining the `left` and `right` according to `indices`.
 /// The resulting batch has [Schema] `schema`.
 #[expect(clippy::too_many_arguments)]
@@ -1573,6 +1605,37 @@ pub(crate) fn build_batch_from_indices(
     build_indices: &UInt64Array,
     probe_indices: &UInt32Array,
     column_indices: &[ColumnIndex],
+    build_side: JoinSide,
+    join_type: JoinType,
+    mark_column: Option<&ArrayRef>,
+) -> Result<RecordBatch> {
+    build_batch_from_indices_with_dedup(
+        schema,
+        build_input_buffer,
+        probe_batch,
+        build_indices,
+        probe_indices,
+        column_indices,
+        None,
+        build_side,
+        join_type,
+        mark_column,
+    )
+}
+
+/// Like [`build_batch_from_indices`], but accepts precomputed
+/// `duplicate_column_sources` from [`compute_duplicate_column_sources`] so
+/// repeated `(side, index)` descriptors reuse the already-materialized array
+/// in `O(1)` per column without per-batch scanning.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn build_batch_from_indices_with_dedup(
+    schema: &SchemaRef,
+    build_input_buffer: &RecordBatch,
+    probe_batch: &RecordBatch,
+    build_indices: &UInt64Array,
+    probe_indices: &UInt32Array,
+    column_indices: &[ColumnIndex],
+    duplicate_column_sources: Option<&[Option<usize>]>,
     build_side: JoinSide,
     join_type: JoinType,
     mark_column: Option<&ArrayRef>,
@@ -1588,6 +1651,10 @@ pub(crate) fn build_batch_from_indices(
         return new_empty_schema_batch(schema, row_count);
     }
 
+    if let Some(sources) = duplicate_column_sources {
+        debug_assert_eq!(sources.len(), column_indices.len());
+    }
+
     // build the columns of the new [RecordBatch]:
     // 1. pick whether the column is from the left or right
     // 2. based on the pick, `take` items from the different RecordBatches, or slice
@@ -1596,8 +1663,12 @@ pub(crate) fn build_batch_from_indices(
     // Looked for at the first probe column, so an output without one never scans.
     let mut probe_run = None;
 
-    for column_index in column_indices {
-        let array = if column_index.side == JoinSide::None {
+    for (out_idx, column_index) in column_indices.iter().enumerate() {
+        let array = if let Some(prev_idx) =
+            duplicate_column_sources.and_then(|sources| sources[out_idx])
+        {
+            Arc::clone(&columns[prev_idx])
+        } else if column_index.side == JoinSide::None {
             // For mark joins, callers can provide a custom mark column. Otherwise,
             // matched rows are `true` and unmatched rows are `false`.
             match mark_column {
@@ -1623,7 +1694,19 @@ pub(crate) fn build_batch_from_indices(
             } else if let Some(run) = probe_run
                 .get_or_insert_with(|| contiguous_probe_run(probe_batch, probe_indices))
             {
-                array.slice(run.start, run.len())
+                let sliced = array.slice(run.start, run.len());
+                if sliced.nulls().is_some()
+                    && sliced.null_count() == 0
+                    && output_requires_non_null_buffer(
+                        schema,
+                        out_idx,
+                        duplicate_column_sources,
+                    )
+                {
+                    strip_empty_null_buffer(&sliced)?
+                } else {
+                    sliced
+                }
             } else {
                 take(array.as_ref(), probe_indices, None)?
             }
@@ -1632,6 +1715,34 @@ pub(crate) fn build_batch_from_indices(
         columns.push(array);
     }
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+}
+
+/// Returns `true` if `out_idx` or any later deduplicated output column reusing
+/// `out_idx` is declared non-nullable in `schema`.
+fn output_requires_non_null_buffer(
+    schema: &SchemaRef,
+    out_idx: usize,
+    duplicate_column_sources: Option<&[Option<usize>]>,
+) -> bool {
+    if !schema.field(out_idx).is_nullable() {
+        return true;
+    }
+    duplicate_column_sources.is_some_and(|sources| {
+        sources[out_idx + 1..]
+            .iter()
+            .enumerate()
+            .any(|(offset, src)| {
+                *src == Some(out_idx) && !schema.field(out_idx + 1 + offset).is_nullable()
+            })
+    })
+}
+
+/// Drops a retained all-valid `NullBuffer` from a sliced array without copying
+/// its value buffer.
+fn strip_empty_null_buffer(array: &ArrayRef) -> Result<ArrayRef> {
+    debug_assert_eq!(array.null_count(), 0);
+    let data = array.to_data().into_builder().nulls(None).build()?;
+    Ok(make_array(data))
 }
 
 /// The rows of `probe_batch` to slice rather than copy with `take`: those that
@@ -6338,5 +6449,255 @@ mod tests {
             ),
             Inexact(10)
         );
+    }
+
+    #[test]
+    fn test_build_batch_from_indices_deduplicates_identical_columns() -> Result<()> {
+        let build_schema = Arc::new(Schema::new(vec![
+            Field::new("b0", DataType::Int64, false),
+            Field::new("b1", DataType::Int32, false),
+        ]));
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("p0", DataType::Int64, false),
+            Field::new("p1", DataType::Int32, false),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("out_p0_a", DataType::Int64, false),
+            Field::new("out_b1_a", DataType::Int32, false),
+            Field::new("out_p0_b", DataType::Int64, false),
+            Field::new("out_b1_b", DataType::Int32, false),
+            Field::new("out_p1", DataType::Int32, false),
+        ]));
+
+        let build_batch = RecordBatch::try_new(
+            build_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+            ],
+        )?;
+        let probe_batch = RecordBatch::try_new(
+            probe_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![20, 10])),
+                Arc::new(Int32Array::from(vec![200, 100])),
+            ],
+        )?;
+
+        let build_indices = UInt64Array::from(vec![1, 0]);
+        let probe_indices = UInt32Array::from(vec![0, 1]);
+        let column_indices = vec![
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Right,
+            },
+        ];
+
+        let duplicate_sources = compute_duplicate_column_sources(&column_indices);
+        assert_eq!(
+            duplicate_sources.as_deref(),
+            Some(&[None, None, Some(0), Some(1), None][..])
+        );
+
+        let batch = build_batch_from_indices_with_dedup(
+            &out_schema,
+            &build_batch,
+            &probe_batch,
+            &build_indices,
+            &probe_indices,
+            &column_indices,
+            duplicate_sources.as_deref(),
+            JoinSide::Left,
+            JoinType::Inner,
+            None,
+        )?;
+
+        assert!(Arc::ptr_eq(batch.column(0), batch.column(2)));
+        assert!(Arc::ptr_eq(batch.column(1), batch.column(3)));
+        assert!(!Arc::ptr_eq(batch.column(1), batch.column(4)));
+        assert_eq!(
+            batch.column(0).as_any().downcast_ref::<Int64Array>(),
+            Some(&Int64Array::from(vec![20, 10]))
+        );
+        assert_eq!(
+            batch.column(1).as_any().downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![2, 1]))
+        );
+        assert_eq!(
+            batch.column(4).as_any().downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![200, 100]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_duplicate_column_sources_wide_unique_schema_returns_none()
+    -> Result<()> {
+        const HALF_WIDTH: usize = 256;
+        let left_fields: Vec<Field> = (0..HALF_WIDTH)
+            .map(|i| Field::new(format!("l{i}"), DataType::Int32, false))
+            .collect();
+        let right_fields: Vec<Field> = (0..HALF_WIDTH)
+            .map(|i| Field::new(format!("r{i}"), DataType::Int32, false))
+            .collect();
+        let out_fields: Vec<Field> = left_fields
+            .iter()
+            .chain(right_fields.iter())
+            .cloned()
+            .collect();
+        let column_indices: Vec<ColumnIndex> = (0..HALF_WIDTH)
+            .map(|index| ColumnIndex {
+                index,
+                side: JoinSide::Left,
+            })
+            .chain((0..HALF_WIDTH).map(|index| ColumnIndex {
+                index,
+                side: JoinSide::Right,
+            }))
+            .collect();
+
+        // 512 distinct output descriptors must skip per-batch deduplication entirely.
+        assert!(compute_duplicate_column_sources(&column_indices).is_none());
+
+        let left_cols: Vec<ArrayRef> = (0..HALF_WIDTH)
+            .map(|i| Arc::new(Int32Array::from(vec![i as i32])) as ArrayRef)
+            .collect();
+        let right_cols: Vec<ArrayRef> = (0..HALF_WIDTH)
+            .map(|i| {
+                Arc::new(Int32Array::from(vec![(i + HALF_WIDTH) as i32])) as ArrayRef
+            })
+            .collect();
+        let build_batch =
+            RecordBatch::try_new(Arc::new(Schema::new(left_fields)), left_cols)?;
+        let probe_batch =
+            RecordBatch::try_new(Arc::new(Schema::new(right_fields)), right_cols)?;
+        let out_schema = Arc::new(Schema::new(out_fields));
+
+        let empty_batch = build_batch_from_indices_with_dedup(
+            &out_schema,
+            &build_batch,
+            &probe_batch,
+            &UInt64Array::from(Vec::<u64>::new()),
+            &UInt32Array::from(Vec::<u32>::new()),
+            &column_indices,
+            None,
+            JoinSide::Left,
+            JoinType::Inner,
+            None,
+        )?;
+        assert_eq!(empty_batch.num_rows(), 0);
+        assert_eq!(empty_batch.num_columns(), HALF_WIDTH * 2);
+
+        let matched_batch = build_batch_from_indices_with_dedup(
+            &out_schema,
+            &build_batch,
+            &probe_batch,
+            &UInt64Array::from(vec![0u64]),
+            &UInt32Array::from(vec![0u32]),
+            &column_indices,
+            None,
+            JoinSide::Left,
+            JoinType::Inner,
+            None,
+        )?;
+        assert_eq!(matched_batch.num_rows(), 1);
+        assert_eq!(matched_batch.num_columns(), HALF_WIDTH * 2);
+        assert_eq!(
+            matched_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![0]))
+        );
+        assert_eq!(
+            matched_batch
+                .column(HALF_WIDTH * 2 - 1)
+                .as_any()
+                .downcast_ref::<Int32Array>(),
+            Some(&Int32Array::from(vec![(HALF_WIDTH * 2 - 1) as i32]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_batch_with_dedup_strips_all_valid_null_buffer_on_probe_slice()
+    -> Result<()> {
+        use arrow::array::AsArray;
+
+        let build_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("lk", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
+        )?;
+        let probe_col = Int32Array::from(vec![None, Some(10), Some(20), Some(30)]);
+        let probe_values_ptr = probe_col.values().inner().data_ptr();
+        let probe_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("rk", DataType::Int32, true)])),
+            vec![Arc::new(probe_col)],
+        )?;
+        let build_indices = UInt64Array::from(vec![0u64, 1, 2]);
+        let probe_indices = UInt32Array::from(vec![1u32, 2, 3]);
+        let column_indices = vec![
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+            ColumnIndex {
+                index: 0,
+                side: JoinSide::Right,
+            },
+        ];
+        let dup_sources = compute_duplicate_column_sources(&column_indices);
+
+        // Test both output field orders: non-nullable first (SELECT lk, rk) and
+        // nullable first (SELECT rk, lk).
+        for fields in [
+            vec![
+                Field::new("lk", DataType::Int32, false),
+                Field::new("rk", DataType::Int32, true),
+            ],
+            vec![
+                Field::new("rk", DataType::Int32, true),
+                Field::new("lk", DataType::Int32, false),
+            ],
+        ] {
+            let out_schema = Arc::new(Schema::new(fields));
+            let batch = build_batch_from_indices_with_dedup(
+                &out_schema,
+                &build_batch,
+                &probe_batch,
+                &build_indices,
+                &probe_indices,
+                &column_indices,
+                dup_sources.as_deref(),
+                JoinSide::Left,
+                JoinType::Inner,
+                None,
+            )?;
+            assert!(Arc::ptr_eq(batch.column(0), batch.column(1)));
+            assert!(batch.column(0).nulls().is_none());
+            assert!(batch.column(1).nulls().is_none());
+            let values = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            assert_eq!(values.values().to_vec(), vec![10, 20, 30]);
+            assert_eq!(values.values().inner().data_ptr(), probe_values_ptr);
+        }
+        Ok(())
     }
 }
