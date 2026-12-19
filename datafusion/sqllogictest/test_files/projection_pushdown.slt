@@ -2926,6 +2926,23 @@ ORDER BY k LIMIT 3;
 1 0
 2 2
 
+# `a = s['v']` puts `l` in order. A split would lose that equality, so the plan
+# is not split.
+statement ok
+CREATE EXTERNAL TABLE leaf_ordered_by_two (c INT, a BIGINT, b BIGINT, s STRUCT<v BIGINT>)
+STORED AS PARQUET LOCATION 'test_files/scratch/projection_pushdown/leaf_ordered.parquet'
+WITH ORDER (c ASC, a ASC);
+
+query II
+SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered_by_two
+WHERE c = a + b AND a = s['v'] ORDER BY k, l LIMIT 2;
+----
+1 0
+2 2
+
+statement ok
+DROP TABLE leaf_ordered_by_two;
+
 # Nothing needs the order of `k`, so the scan does not read `c`.
 query TT
 EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM leaf_ordered WHERE c = a + b;
@@ -3023,6 +3040,18 @@ GROUP BY k, a ORDER BY k, a;
 7 4 1
 7 5 1
 7 9 1
+
+# A split would lose that `k` is constant, so the plan is not split.
+query III
+SELECT k, a, sum(l) AS l
+FROM (SELECT s['v'] + 1 AS l, a + b + 1 AS k, a FROM leaf_constant
+      WHERE c = a + b AND c = 6 AND c + 1 = s['w'] + 1)
+GROUP BY k, a ORDER BY k, a;
+----
+7 -1 0
+7 4 5
+7 5 6
+7 9 10
 
 statement ok
 DROP TABLE leaf_constant;
