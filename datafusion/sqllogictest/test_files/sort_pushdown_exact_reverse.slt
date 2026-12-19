@@ -83,7 +83,7 @@ logical_plan
 01)Sort: single_file.id DESC NULLS FIRST, fetch=4
 02)--Filter: single_file.category = Utf8View("a")
 03)----TableScan: single_file projection=[id, category], partial_filters=[single_file.category = Utf8View("a")]
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], limit=4, output_ordering=[id@0 DESC], file_type=parquet, predicate=category@1 = a, reverse_row_groups=true, reverse_rows=true, pruning_predicate=category_null_count@2 != row_count@3 AND category_min@0 <= a AND a <= category_max@1, required_guarantees=[category in (a)]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/single/data.parquet]]}, projection=[id, category], limit=4, output_ordering=[id@0 DESC], file_type=parquet, predicate=category@1 = a, reverse_row_groups=true, reverse_rows=true, pruning_predicate=category_null_count@3 != row_count@4 AND category_min@0 <= a AND a <= category_max@1 AND category_contained@2, required_guarantees=[category in (a)]
 
 query IT
 SELECT * FROM single_file WHERE category = 'a' ORDER BY id DESC LIMIT 4;
@@ -437,7 +437,7 @@ logical_plan
 01)Sort: ab.b DESC NULLS FIRST, fetch=3
 02)--Filter: ab.a = Int64(1)
 03)----TableScan: ab projection=[a, b], partial_filters=[ab.a = Int64(1)]
-physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/ab/data.parquet]]}, projection=[a, b], limit=3, output_ordering=[a@0 DESC, b@1 DESC], file_type=parquet, predicate=a@0 = 1, reverse_row_groups=true, reverse_rows=true, pruning_predicate=a_null_count@2 != row_count@3 AND a_min@0 <= 1 AND 1 <= a_max@1, required_guarantees=[a in (1)]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown_exact_reverse/ab/data.parquet]]}, projection=[a, b], limit=3, output_ordering=[a@0 DESC, b@1 DESC], file_type=parquet, predicate=a@0 = 1, reverse_row_groups=true, reverse_rows=true, pruning_predicate=a_null_count@3 != row_count@4 AND a_min@0 <= 1 AND 1 <= a_max@1 AND a_contained@2, required_guarantees=[a in (1)]
 
 query II
 SELECT * FROM ab WHERE a = 1 ORDER BY b DESC LIMIT 3;

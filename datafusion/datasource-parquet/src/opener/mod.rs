@@ -1536,14 +1536,16 @@ impl RowGroupsPrunedParquetOpen {
                 reader_metadata,
             );
 
-            // The leaf column of each key with a literal guarantee.
+            // The leaf column of each key with a containment check.
             // Keys that read the same leaf share its Bloom filter.
             let parquet_schema = builder.parquet_schema();
             let mut bloom_filter_leaves = vec![];
-            for guarantee in predicate.predicate().literal_guarantees() {
-                let leaf = guarantee.key.leaf();
-                if !bloom_filter_leaves.contains(&leaf) {
-                    bloom_filter_leaves.push(leaf);
+            for stat in predicate.predicate().required_statistics() {
+                if let datafusion_pruning::StandardStatistic::Contained(key, _) = stat {
+                    let leaf = key.leaf();
+                    if !bloom_filter_leaves.contains(&leaf) {
+                        bloom_filter_leaves.push(leaf);
+                    }
                 }
             }
             let parquet_columns = bloom_filter_leaves
@@ -1587,10 +1589,14 @@ impl RowGroupsPrunedParquetOpen {
                         *type_length,
                     );
 
+                    let stats_metadata = prepared
+                        .enable_row_group_stats_pruning
+                        .then(|| builder.metadata().as_ref());
                     if self.row_groups.prune_row_group_with_bloom_filters(
                         idx,
                         predicate,
                         &bloom_filter_stats,
+                        stats_metadata,
                         &prepared.file_metrics,
                     ) {
                         pruned = true;
@@ -5279,6 +5285,94 @@ mod test {
         // Bloom reads and evaluation are skipped for an entirely fully matched file.
         assert_eq!(pruned, 0);
         assert_eq!(matched, 0);
+    }
+
+    #[tokio::test]
+    async fn bloom_filter_prunes_or_across_columns_and_statistics() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        // Two row groups covering the same min/max range, containing only even values.
+        // Row group 0 holds i % 4 == 0; row group 1 holds i % 4 == 2.
+        let make_batch = |remainder: usize| {
+            let mut a_vals = Vec::new();
+            let mut b_vals = Vec::new();
+            for i in 0..2000usize {
+                if i % 2 == remainder {
+                    let n = i * 2;
+                    a_vals.push(format!("a{n:06}"));
+                    b_vals.push(format!("b{n:06}"));
+                }
+            }
+            RecordBatch::try_from_iter(vec![
+                (
+                    "a",
+                    Arc::new(arrow::array::StringArray::from(a_vals))
+                        as arrow::array::ArrayRef,
+                ),
+                (
+                    "b",
+                    Arc::new(arrow::array::StringArray::from(b_vals))
+                        as arrow::array::ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        let batches = vec![make_batch(0), make_batch(1)];
+        let schema = batches[0].schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1000))
+            .set_bloom_filter_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "bloom_or.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("bloom_or.parquet".to_string(), data_size as u64);
+
+        let run = |expr: Expr, stats_pruning: bool| {
+            let store = Arc::clone(&store);
+            let schema = Arc::clone(&schema);
+            let file = file.clone();
+            async move {
+                let predicate = logical2physical(&expr, &schema);
+                let metrics = ExecutionPlanMetricsSet::new();
+                let morselizer = ParquetMorselizerBuilder::new()
+                    .with_store(store)
+                    .with_schema(schema)
+                    .with_predicate(predicate)
+                    .with_pushdown_filters(true)
+                    .with_row_group_stats_pruning(stats_pruning)
+                    .with_enable_bloom_filter(true)
+                    .with_metrics(metrics.clone())
+                    .build();
+                let stream = open_file(&morselizer, file).await.unwrap();
+                let (_, num_rows) = count_batches_and_rows(stream).await;
+                (num_rows, bloom_filter_pruning_metrics(&metrics))
+            }
+        };
+
+        // 1. OR of equalities on two columns: both bloom filters exclude their value.
+        let expr = col("a").eq(lit("a001001")).or(col("b").eq(lit("b001001")));
+        assert_eq!(run(expr.clone(), true).await, (0, (2, 0)));
+        // Still prunes when row-group statistics pruning is disabled.
+        assert_eq!(run(expr, false).await, (0, (2, 0)));
+
+        // 2. OR of equality and range on one column: bloom excludes first, min/max excludes second.
+        let expr = col("a").eq(lit("a001001")).or(col("a").gt(lit("a999999")));
+        assert_eq!(run(expr.clone(), true).await, (0, (2, 0)));
+        // With statistics pruning disabled, the range branch is unknown so neither group prunes.
+        assert_eq!(run(expr, false).await, (0, (0, 2)));
+
+        // 3. OR of equality on one column and range on another column.
+        let expr = col("a").eq(lit("a001001")).or(col("b").gt(lit("b999999")));
+        assert_eq!(run(expr, true).await, (0, (2, 0)));
+
+        // 4. Soundness check: 'b001000' exists in row group 0 (i = 500, 500 % 2 == 0) only.
+        let expr = col("a").eq(lit("a001001")).or(col("b").eq(lit("b001000")));
+        assert_eq!(run(expr, true).await, (1, (1, 1)));
     }
 
     #[test]
