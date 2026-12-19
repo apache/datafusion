@@ -4739,9 +4739,8 @@ mod tests {
         let fun = ScalarUDF::new_from_impl(TestScalarUDF {
             signature: Signature::exact(vec![], Volatility::Volatile),
         });
-        let volatile =
-            Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]))
-                .gt(lit(0.5));
+        let expr = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]));
+        let volatile = expr.clone().gt(lit(0.5));
         let unnest = table_scan(Some("t"), &schema, None)?.unnest_column("items")?;
         let plan = unnest.clone().filter(volatile.clone())?.build()?;
 
@@ -4755,6 +4754,7 @@ mod tests {
         )?;
 
         let plan = unnest
+            .clone()
             .filter(volatile.and(col("key").gt(lit(5))))?
             .build()?;
 
@@ -4764,6 +4764,17 @@ mod tests {
         Filter: TestScalarUDF() > Float64(0.5)
           Unnest: lists[t.items|depth=1] structs[]
             TableScan: t, full_filters=[t.key > Int32(5)]
+        "
+        )?;
+
+        let plan = unnest.filter(add(col("key"), expr).gt(lit(0.5)))?.build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: t.key + TestScalarUDF() > Float64(0.5)
+          Unnest: lists[t.items|depth=1] structs[]
+            TableScan: t
         "
         )
     }
