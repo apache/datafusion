@@ -5,21 +5,18 @@
 //! Defines the merge plan for executing partitions in parallel and then merging the results
 //! into a single partition
 
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use super::common::SharedMemoryReservation;
 use super::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, SpillMetrics,
 };
-#[cfg(target_arch = "wasm32")]
-use super::stream::RecordBatchStreamAdapter;
-use super::stream::{EmptyRecordBatchStream, ObservedStream, ReceiverStreamBuilder};
+use super::stream::{ObservedStream, ReceiverStreamBuilder, RecordBatchStreamAdapter};
 use super::{
-    DisplayAs, ExecutionPlanProperties, PlanProperties, RecordBatchStream,
-    SendableRecordBatchStream, Statistics,
+    DisplayAs, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
+    Statistics,
 };
+use crate::aggregates::incoming_state_batch_reservation_bytes;
 use crate::execution_plan::LimitBehavior;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::filter_pushdown::{FilterDescription, FilterPushdownPhase};
@@ -33,7 +30,6 @@ use crate::{
     ReplaceChildrenOptions, validate_child_count,
 };
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_common::config::ConfigOptions;
@@ -42,8 +38,7 @@ use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_physical_expr::PhysicalExpr;
-use futures::stream::BoxStream;
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 
 /// Merge execution plan executes partitions in parallel and combines them into a single
 /// partition. No guarantees are made about the order of the resulting partition.
@@ -272,9 +267,13 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 let (spill_writer, spill_stream) =
                     spill_pool::mpsc_channel(max_file_size, Arc::new(spill_manager));
 
+                let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
+
+                // Not marked as spillable: a fair pool splits its memory between the
+                // spillable consumers, so that would shrink the share of every other
+                // operator even when nothing is queued.
                 let reservation: SharedMemoryReservation = Arc::new(
                     MemoryConsumer::new(format!("{}[{partition}]", self.name()))
-                        .with_can_spill(true)
                         .register(context.memory_pool()),
                 );
 
@@ -316,7 +315,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                 }
                             };
 
-                            if batch.num_rows() == 0 {
+                            // Slices share their buffers, and batches of ordinary rows
+                            // are not charged while they pass between operators.
+                            let size = incoming_state_batch_reservation_bytes(&batch);
+                            if size == 0 {
                                 let msg = CoalesceBatch::Memory {
                                     batch,
                                     reserved_bytes: 0,
@@ -327,24 +329,37 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                 continue;
                             }
 
-                            let size = batch.get_array_memory_size();
                             let (payload, reserved_bytes) =
                                 match reservation.try_grow(size) {
                                     Ok(_) => (
-                                        Ok(CoalesceBatch::Memory {
+                                        CoalesceBatch::Memory {
                                             batch,
                                             reserved_bytes: size,
-                                        }),
+                                        },
                                         size,
                                     ),
+                                    Err(_) if !can_spill => (
+                                        CoalesceBatch::Memory {
+                                            batch,
+                                            reserved_bytes: 0,
+                                        },
+                                        0,
+                                    ),
                                     Err(_) => match spill_sink.push_batch(&batch) {
-                                        Ok(()) => (Ok(CoalesceBatch::Spilled), 0),
-                                        Err(e) => (Err(e), 0),
+                                        Ok(()) => {
+                                            // `send` can wait for room in the channel
+                                            drop(batch);
+                                            (CoalesceBatch::Spilled, 0)
+                                        }
+                                        Err(e) => {
+                                            // Don't read the rest of the input
+                                            let _ = tx.send(Err(e)).await;
+                                            return Ok(());
+                                        }
                                     },
                                 };
 
-                            let result = tx.send(payload).await;
-                            if result.is_err() {
+                            if tx.send(Ok(payload)).await.is_err() {
                                 if reserved_bytes > 0 {
                                     reservation.shrink(reserved_bytes);
                                 }
@@ -357,13 +372,35 @@ impl ExecutionPlan for CoalescePartitionsExec {
                 drop(spill_writer);
 
                 let receiver = builder.build();
-                let stream = Box::pin(CoalescePartitionsStream {
-                    schema: self.schema(),
-                    receiver,
-                    reservation,
-                    spill_stream,
-                    state: StreamState::ReadingMemory,
-                });
+                let stream = Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    futures::stream::unfold(
+                        (receiver, spill_stream, reservation),
+                        |(mut receiver, mut spill_stream, reservation)| async move {
+                            let item = match receiver.next().await? {
+                                Ok(CoalesceBatch::Memory {
+                                    batch,
+                                    reserved_bytes,
+                                }) => {
+                                    if reserved_bytes > 0 {
+                                        reservation.shrink(reserved_bytes);
+                                    }
+                                    Ok(batch)
+                                }
+                                Ok(CoalesceBatch::Spilled) => {
+                                    match spill_stream.next().await {
+                                        Some(item) => item,
+                                        None => internal_err!(
+                                            "SpillPool ended before yielding a spilled batch"
+                                        ),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            Some((item, (receiver, spill_stream, reservation)))
+                        },
+                    ),
+                ));
 
                 Ok(Box::pin(ObservedStream::new(
                     stream,
@@ -571,89 +608,6 @@ enum CoalesceBatch {
     Spilled,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum StreamState {
-    ReadingMemory,
-    ReadingSpilled,
-}
-
-/// Stream that receives batches from all input partitions, maintaining
-/// memory accounting for batches queued in the channel and replaying spilled batches.
-struct CoalescePartitionsStream {
-    schema: SchemaRef,
-    receiver: BoxStream<'static, Result<CoalesceBatch>>,
-    reservation: SharedMemoryReservation,
-    spill_stream: SendableRecordBatchStream,
-    state: StreamState,
-}
-
-impl Stream for CoalescePartitionsStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        loop {
-            match self.state {
-                StreamState::ReadingMemory => {
-                    let next = match self.receiver.poll_next_unpin(cx) {
-                        Poll::Ready(v) => v,
-                        Poll::Pending => return Poll::Pending,
-                    };
-
-                    match next {
-                        Some(Ok(CoalesceBatch::Memory {
-                            batch,
-                            reserved_bytes,
-                        })) => {
-                            if reserved_bytes > 0 {
-                                self.reservation.shrink(reserved_bytes);
-                            }
-                            return Poll::Ready(Some(Ok(batch)));
-                        }
-                        Some(Ok(CoalesceBatch::Spilled)) => {
-                            self.state = StreamState::ReadingSpilled;
-                        }
-                        Some(Err(e)) => {
-                            return Poll::Ready(Some(Err(e)));
-                        }
-                        None => {
-                            return Poll::Ready(None);
-                        }
-                    }
-                }
-                StreamState::ReadingSpilled => {
-                    match self.spill_stream.poll_next_unpin(cx) {
-                        Poll::Ready(Some(Ok(batch))) => {
-                            self.state = StreamState::ReadingMemory;
-                            return Poll::Ready(Some(Ok(batch)));
-                        }
-                        Poll::Ready(Some(Err(e))) => {
-                            return Poll::Ready(Some(Err(e)));
-                        }
-                        Poll::Ready(None) => {
-                            let spill_schema = self.spill_stream.schema();
-                            self.spill_stream =
-                                Box::pin(EmptyRecordBatchStream::new(spill_schema));
-                            self.state = StreamState::ReadingMemory;
-                        }
-                        Poll::Pending => {
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl RecordBatchStream for CoalescePartitionsStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,7 +620,7 @@ mod tests {
     use std::time::Duration;
 
     use arrow::array::RecordBatch;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_physical_expr::expressions::col;
 
     use futures::FutureExt;
@@ -920,27 +874,80 @@ mod tests {
         ));
     }
 
+    /// Bytes referenced by the rows of [`large_state_batch`]
+    const LARGE_STATE_BYTES: usize = 64 * (16 * 1024 + size_of::<i32>());
+
+    /// 64 rows of 16 KiB, like the states of `median` or `array_agg`
+    fn large_state_batch() -> RecordBatch {
+        use arrow::array::StringArray;
+
+        let value = "x".repeat(16 * 1024);
+        let states = StringArray::from_iter_values(std::iter::repeat_n(value, 64));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "state",
+            DataType::Utf8,
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(states)]).unwrap()
+    }
+
+    /// Runs `partitions` until every producer waits for room in the channel,
+    /// and returns the bytes reserved then, and the spilled rows at the end.
+    async fn reserved_and_spilled(
+        partitions: &[Vec<RecordBatch>],
+        limit: usize,
+    ) -> Result<(usize, usize)> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let pool = Arc::clone(&runtime.memory_pool);
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let schema = partitions[0][0].schema();
+        let input = test::TestMemoryExec::try_new_exec(partitions, schema, None)?;
+        let coalesce = CoalescePartitionsExec::new(input);
+        let stream = coalesce.execute(0, task_ctx)?;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let reserved = pool.reserved();
+        let rows: usize = common::collect(stream)
+            .await?
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum();
+        let expected: usize = partitions.iter().flatten().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok((
+            reserved,
+            coalesce.metrics().unwrap().spilled_rows().unwrap(),
+        ))
+    }
+
     #[tokio::test]
     async fn test_coalesce_partitions_spilling() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-
-        let num_partitions = 4;
-        let csv = test::scan_partitioned(num_partitions);
 
         // Memory limit of 1 byte forces all batches to spill to disk
         let runtime = RuntimeEnvBuilder::default()
             .with_memory_limit(1, 1.0)
             .build_arc()?;
-
         let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
 
-        let coalesce = CoalescePartitionsExec::new(csv);
+        let batch = large_state_batch();
+        let schema = batch.schema();
+        let input =
+            test::TestMemoryExec::try_new_exec(&vec![vec![batch]; 4], schema, None)?;
+
+        let coalesce = CoalescePartitionsExec::new(input);
         let stream = coalesce.execute(0, task_ctx)?;
         let batches = common::collect(stream).await?;
 
-        // 4 partitions with 100 rows each -> 400 rows total
+        // 4 partitions with 64 rows each -> 256 rows total
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 400);
+        assert_eq!(total_rows, 256);
 
         let metrics = coalesce.metrics().unwrap();
         assert!(
@@ -951,9 +958,10 @@ mod tests {
             metrics.spilled_bytes().unwrap() > 0,
             "expected spilled bytes > 0"
         );
-        assert!(
-            metrics.spilled_rows().unwrap() > 0,
-            "expected spilled rows > 0"
+        assert_eq!(
+            metrics.spilled_rows().unwrap(),
+            256,
+            "expected all 256 rows spilled"
         );
 
         Ok(())
@@ -961,20 +969,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_coalesce_partitions_channel_memory_reservation() -> Result<()> {
-        use arrow::array::Int32Array;
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch1 = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-        )?;
-        let batch2 = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![4, 5, 6]))],
-        )?;
-        let expected_reserved =
-            batch1.get_array_memory_size() + batch2.get_array_memory_size();
+        let batch1 = large_state_batch();
+        let batch2 = large_state_batch();
+        let schema = batch1.schema();
+        let expected_reserved = 2 * LARGE_STATE_BYTES;
 
         let runtime = RuntimeEnvBuilder::default().build_arc()?;
         let pool = Arc::clone(&runtime.memory_pool);
@@ -1015,7 +1015,7 @@ mod tests {
         while let Some(b) = stream.next().await {
             row_count += b?.num_rows();
         }
-        assert_eq!(row_count, 6);
+        assert_eq!(row_count, 128);
 
         // Once all batches are read, memory reservation should be completely freed
         assert_eq!(
@@ -1028,51 +1028,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_coalesce_partitions_zero_row_sliced_batch() -> Result<()> {
-        use arrow::array::Int32Array;
-        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let full_batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
-        )?;
-        // A zero-row slice still reports non-zero get_array_memory_size()
-        let empty_slice = full_batch.slice(0, 0);
-        assert!(empty_slice.get_array_memory_size() > 0);
-
-        let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(1, 1.0)
-            .build_arc()?;
-        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
-
-        let input = Arc::new(
-            BarrierExec::new(vec![vec![empty_slice.clone()], vec![empty_slice]], schema)
-                .without_start_barrier()
-                .with_log(false),
-        );
-
-        let coalesce = CoalescePartitionsExec::new(input);
-        let stream = coalesce.execute(0, task_ctx)?;
-        let batches = common::collect(stream).await?;
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 0);
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_coalesce_partitions_partial_spill() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let batch = test::make_partition(100);
-        let batch_size = batch.get_array_memory_size();
-        let schema = batch.schema();
+        let schema = large_state_batch().schema();
 
         // Room for 2 batches in memory; with 4 partitions sending concurrently
         // before the finish barrier, 2 batches stay reserved in the channel and
         // 2 spill to disk.
-        let pool_limit = batch_size * 2;
+        let pool_limit = LARGE_STATE_BYTES * 2;
         let runtime = RuntimeEnvBuilder::default()
             .with_memory_limit(pool_limit, 1.0)
             .build_arc()?;
@@ -1082,10 +1046,10 @@ mod tests {
         let input = Arc::new(
             BarrierExec::new(
                 vec![
-                    vec![test::make_partition(100)],
-                    vec![test::make_partition(100)],
-                    vec![test::make_partition(100)],
-                    vec![test::make_partition(100)],
+                    vec![large_state_batch()],
+                    vec![large_state_batch()],
+                    vec![large_state_batch()],
+                    vec![large_state_batch()],
                 ],
                 schema,
             )
@@ -1111,13 +1075,216 @@ mod tests {
 
         let batches = common::collect(stream).await?;
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 400);
+        assert_eq!(total_rows, 256);
         assert_eq!(pool.reserved(), 0);
 
         let metrics = coalesce.metrics().unwrap();
         assert!(metrics.spill_count().unwrap() > 0);
-        assert_eq!(metrics.spilled_rows().unwrap(), 200);
+        assert_eq!(metrics.spilled_rows().unwrap(), 128);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_does_not_charge_slices_of_ordinary_rows()
+    -> Result<()> {
+        use arrow::array::Int64Array;
+
+        // Aggregates and sorts emit one large output as zero-copy slices
+        let output = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from_iter_values(0..16 * 8192))],
+        )?;
+        let slices: Vec<_> = (0..16).map(|i| output.slice(i * 8192, 8192)).collect();
+
+        let limit = output.get_array_memory_size();
+        assert_eq!(reserved_and_spilled(&vec![slices; 4], limit).await?, (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_charges_only_the_rows_of_a_slice() -> Result<()> {
+        let slice = large_state_batch().slice(8, 8);
+        assert_eq!(
+            reserved_and_spilled(&[vec![slice.clone()], vec![slice]], usize::MAX).await?,
+            (2 * LARGE_STATE_BYTES / 8, 0)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_frees_spilled_batches() -> Result<()> {
+        use crate::stream::RecordBatchStreamAdapter;
+        use crate::streaming::{PartitionStream, StreamingTableExec};
+        use arrow::array::{Array, ArrayRef};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use std::sync::Weak;
+
+        type Produced = Arc<parking_lot::Mutex<Vec<Weak<dyn Array>>>>;
+
+        #[derive(Debug)]
+        struct TrackedPartition {
+            schema: SchemaRef,
+            produced: Produced,
+        }
+
+        impl PartitionStream for TrackedPartition {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                let produced = Arc::clone(&self.produced);
+                let batches = futures::stream::iter(0..8).map(move |_| {
+                    let batch = large_state_batch();
+                    let state: &ArrayRef = batch.column(0);
+                    produced.lock().push(Arc::downgrade(state));
+                    Ok(batch)
+                });
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    batches,
+                ))
+            }
+        }
+
+        let schema = large_state_batch().schema();
+        let produced = Produced::default();
+        let partitions = (0..4)
+            .map(|_| {
+                Arc::new(TrackedPartition {
+                    schema: Arc::clone(&schema),
+                    produced: Arc::clone(&produced),
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        let input =
+            StreamingTableExec::try_new(schema, partitions, None, vec![], false, None)?;
+
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let coalesce = CoalescePartitionsExec::new(Arc::new(input));
+        let _stream = coalesce.execute(0, task_ctx)?;
+
+        // 4 markers fill the channel, and then each producer waits to send one more
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coalesce.metrics().unwrap().spilled_rows() < Some(8 * 64) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("8 batches should spill");
+
+        let produced = produced.lock();
+        let in_memory = produced.iter().filter(|b| b.strong_count() > 0).count();
+        assert_eq!(in_memory, 0, "spilled batches must not stay in memory");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_keeps_fair_share_of_other_consumers() -> Result<()>
+    {
+        use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(1000));
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let coalesce = CoalescePartitionsExec::new(test::scan_partitioned(2));
+        let _stream = coalesce.execute(0, task_ctx)?;
+
+        // Nothing is queued yet, so the only spillable operator gets the whole pool
+        let operator = MemoryConsumer::new("sort")
+            .with_can_spill(true)
+            .register(&pool);
+        operator.try_grow(1000)
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_without_disk_manager() -> Result<()> {
+        use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let batch = large_state_batch();
+        let schema = batch.schema();
+        let input =
+            test::TestMemoryExec::try_new_exec(&vec![vec![batch]; 4], schema, None)?;
+        let stream = CoalescePartitionsExec::new(input).execute(0, task_ctx)?;
+        let rows: usize = common::collect(stream)
+            .await?
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 256);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_partitions_empty_batch_above_fair_share() -> Result<()> {
+        use arrow::array::StringArray;
+        use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let state = large_state_batch();
+        let schema = state.schema();
+        let small = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec!["s"]))],
+        )?;
+        let mut first = vec![small.clone(); 6];
+        first[0] = state.clone();
+        let mut second = vec![small; 6];
+        second[1] = state.slice(0, 0);
+        let input = Arc::new(
+            BarrierExec::new(vec![first, second], schema)
+                .without_start_barrier()
+                .with_batch_barrier()
+                .with_log(false),
+        );
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(FairSpillPool::new(LARGE_STATE_BYTES * 3 / 2));
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let coalesce = CoalescePartitionsExec::new(Arc::clone(&input) as _);
+        let stream = coalesce.execute(0, task_ctx)?;
+
+        // Queue the state, then halve the share so that the pool refuses even
+        // 0 more bytes when the empty batch arrives
+        input.wait_batch().await;
+        tokio::task::yield_now().await;
+        let _operator = MemoryConsumer::new("sort")
+            .with_can_spill(true)
+            .register(&pool);
+        input.wait_batch().await;
+        tokio::task::yield_now().await;
+
+        let release = async {
+            for _ in 2..6 {
+                input.wait_batch().await;
+                tokio::task::yield_now().await;
+            }
+        };
+        let (_, batches) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(release, common::collect(stream))
+        })
+        .await
+        .expect("the reader must not wait for a batch that was never spilled");
+        let rows: usize = batches?.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 64 + 10);
         Ok(())
     }
 }

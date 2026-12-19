@@ -221,7 +221,7 @@ const MAX_IN_FLIGHT_STATE_BYTES_PER_ROW: usize = 1024;
 /// Below this size a batch is never charged, whatever its row count.
 const MIN_CHARGED_STATE_BATCH_BYTES: usize = 64 * 1024;
 
-fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
+pub(crate) fn incoming_state_batch_reservation_bytes(batch: &RecordBatch) -> usize {
     let in_flight_bytes = batch
         .num_rows()
         .saturating_mul(MAX_IN_FLIGHT_STATE_BYTES_PER_ROW)
