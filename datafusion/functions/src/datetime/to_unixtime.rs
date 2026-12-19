@@ -4,8 +4,10 @@
 
 use super::to_timestamp::ToTimestampSecondsFunc;
 use crate::datetime::common::*;
+use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::{Result, exec_err};
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -165,6 +167,30 @@ impl ScalarUDFImpl for ToUnixtimeFunc {
                     data_type,
                     DataType::Date32 | DataType::Timestamp(TimeUnit::Second, _)
                 )))
+    }
+
+    fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {
+        let [value] = input else {
+            return Interval::make_unbounded(&DataType::Int64);
+        };
+        let cast_options = CastOptions {
+            safe: true,
+            ..Default::default()
+        };
+        let interval = match value.data_type() {
+            dt if dt.is_integer() => value.cast_to(&DataType::Int64, &cast_options),
+            DataType::Date32 | DataType::Date64 => value
+                .cast_to(&DataType::Timestamp(TimeUnit::Second, None), &cast_options)
+                .and_then(|ts| ts.cast_to(&DataType::Int64, &cast_options)),
+            DataType::Timestamp(_, tz) => value
+                .cast_to(&DataType::Timestamp(TimeUnit::Second, tz), &cast_options)
+                .and_then(|ts| ts.cast_to(&DataType::Int64, &cast_options)),
+            _ => return Interval::make_unbounded(&DataType::Int64),
+        };
+        match interval {
+            Ok(interval) => Ok(interval),
+            Err(_) => Interval::make_unbounded(&DataType::Int64),
+        }
     }
 
     fn documentation(&self) -> Option<&Documentation> {
