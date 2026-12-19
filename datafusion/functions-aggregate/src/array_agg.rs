@@ -269,6 +269,8 @@ impl AggregateUDFImpl for ArrayAgg {
 #[derive(Debug)]
 pub struct ArrayAggAccumulator {
     values: VecDeque<ArrayRef>,
+    /// Estimated memory of `values`, kept up to date so `size()` is O(1)
+    values_bytes: usize,
     value_field: FieldRef,
     ignore_nulls: bool,
     /// Number of elements already consumed (retracted) from the front array.
@@ -288,10 +290,26 @@ impl ArrayAggAccumulator {
     fn new_with_field(value_field: FieldRef, ignore_nulls: bool) -> Result<Self> {
         Ok(Self {
             values: VecDeque::new(),
+            values_bytes: 0,
             value_field,
             ignore_nulls,
             front_offset: 0,
         })
+    }
+
+    /// Each ArrayRef might be just a reference to a bigger array, and many
+    /// ArrayRefs here might be referencing exactly the same array, so if we
+    /// were to call `arr.get_array_memory_size()`, we would be double-counting
+    /// the same underlying data many times.
+    ///
+    /// Instead, we do an approximation by estimating how much memory each
+    /// ArrayRef would occupy if its underlying data was fully owned by this
+    /// accumulator.
+    ///
+    /// Note that this is just an estimation, but the reality is that this
+    /// accumulator might not own any data.
+    fn value_size(value: &ArrayRef) -> usize {
+        value.to_data().get_slice_memory_size().unwrap_or_default()
     }
 
     /// This function will return the underlying list array values if all valid values are consecutive without gaps (i.e. no null value point to a non-empty list)
@@ -425,6 +443,7 @@ impl Accumulator for ArrayAggAccumulator {
         };
 
         if !val.is_empty() {
+            self.values_bytes += Self::value_size(&val);
             self.values.push_back(val)
         }
 
@@ -445,11 +464,13 @@ impl Accumulator for ArrayAggAccumulator {
             Some(values) => {
                 // Make sure we don't insert empty lists
                 if !values.is_empty() {
+                    self.values_bytes += Self::value_size(&values);
                     self.values.push_back(values);
                 }
             }
             None => {
                 for arr in list_arr.iter().flatten() {
+                    self.values_bytes += Self::value_size(&arr);
                     self.values.push_back(arr);
                 }
             }
@@ -520,6 +541,7 @@ impl Accumulator for ArrayAggAccumulator {
             };
             let available = front.len() - self.front_offset;
             if to_retract >= available {
+                self.values_bytes -= Self::value_size(front);
                 self.values.pop_front();
                 to_retract -= available;
                 self.front_offset = 0;
@@ -539,22 +561,7 @@ impl Accumulator for ArrayAggAccumulator {
     fn size(&self) -> usize {
         size_of_val(self)
             + (size_of::<ArrayRef>() * self.values.capacity())
-            + self
-                .values
-                .iter()
-                // Each ArrayRef might be just a reference to a bigger array, and many
-                // ArrayRefs here might be referencing exactly the same array, so if we
-                // were to call `arr.get_array_memory_size()`, we would be double-counting
-                // the same underlying data many times.
-                //
-                // Instead, we do an approximation by estimating how much memory each
-                // ArrayRef would occupy if its underlying data was fully owned by this
-                // accumulator.
-                //
-                // Note that this is just an estimation, but the reality is that this
-                // accumulator might not own any data.
-                .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
-                .sum::<usize>()
+            + self.values_bytes
             + self.value_field.size()
     }
 }
@@ -2751,7 +2758,7 @@ mod tests {
         acc2.update_batch(&[data(["b", "c", "a"])])?;
         acc1 = merge(acc1, acc2)?;
 
-        assert_eq!(acc1.size(), 234);
+        assert_eq!(acc1.size(), 242);
 
         Ok(())
     }
@@ -5321,6 +5328,30 @@ mod tests {
             "expected null list after retracting every row, got {result:?}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn array_agg_size_tracks_values() -> Result<()> {
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..8));
+        let field = Arc::new(Field::new_list_field(DataType::Int32, true));
+        let lists = |nulls| {
+            let offsets = OffsetBuffer::from_lengths([2, 3, 3]);
+            ListArray::new(Arc::clone(&field), offsets, Arc::clone(&ints), nulls)
+        };
+        let refs =
+            |acc: &ArrayAggAccumulator| size_of::<ArrayRef>() * acc.values.capacity();
+        let mut acc = ArrayAggAccumulator::try_new(&DataType::Int32, false)?;
+        let empty = acc.size();
+        acc.update_batch(&[ints.slice(2, 3)])?;
+        acc.merge_batch(&[Arc::new(lists(None))])?;
+        // A null list over values makes the state merge list by list.
+        acc.merge_batch(&[Arc::new(lists(Some(vec![true, false, true].into())))])?;
+        let bytes: usize = acc.values.iter().map(ArrayAggAccumulator::value_size).sum();
+        assert_eq!(acc.size(), empty + refs(&acc) + bytes);
+        acc.retract_batch(&[ints.slice(0, 8)])?;
+        acc.retract_batch(&[ints.slice(0, 8)])?;
+        assert_eq!(acc.size(), empty + refs(&acc));
         Ok(())
     }
 }
