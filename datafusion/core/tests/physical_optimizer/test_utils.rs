@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Test utilities for physical optimizer tests
 
@@ -45,7 +32,9 @@ use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion_physical_expr::expressions::{self, col};
 use datafusion_physical_expr::projection::ProjectionExprs;
-use datafusion_physical_expr::{Distribution, EquivalenceProperties};
+use datafusion_physical_expr::{
+    AcrossPartitions, ConstExpr, Distribution, EquivalenceProperties,
+};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
@@ -189,6 +178,7 @@ pub fn create_test_schema3() -> Result<SchemaRef> {
     Ok(schema)
 }
 
+/// Creates a sort-merge join with null-aware semantics disabled by default.
 pub fn sort_merge_join_exec(
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
@@ -238,8 +228,39 @@ pub fn inexact_memory_exec(
     partitions: &[Vec<RecordBatch>],
     schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let source = InexactMemorySource {
+    let source = PushdownMemorySource {
         inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: false,
+        split: false,
+    };
+    Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+}
+
+/// A memory scan that answers `Exact` to any sort pushdown by putting every
+/// batch in a partition of its own. Each batch must already be in the order
+/// the test requests.
+pub fn splitting_exact_memory_exec(
+    partitions: &[Vec<RecordBatch>],
+    schema: SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let source = PushdownMemorySource {
+        inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: true,
+        split: true,
+    };
+    Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+}
+
+/// A memory scan that answers `Exact` to any sort pushdown. The batches
+/// must already be in the order the test requests.
+pub fn exact_memory_exec(
+    partitions: &[Vec<RecordBatch>],
+    schema: SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let source = PushdownMemorySource {
+        inner: MemorySourceConfig::try_new(partitions, schema, None)?,
+        exact: true,
+        split: false,
     };
     Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
 }
@@ -434,23 +455,42 @@ pub fn projection_exec(
     Ok(Arc::new(ProjectionExec::try_new(proj_exprs, input)?))
 }
 
-/// A test [`ExecutionPlan`] whose requirements can be configured.
+/// A test [`ExecutionPlan`] with configurable input requirements.
+/// Its output properties follow its first input unless boundedness is overridden.
 #[derive(Debug)]
 pub struct RequirementsTestExec {
     required_input_ordering: Option<LexOrdering>,
     required_input_distribution: Distribution,
     maintains_input_order: bool,
-    input: Arc<dyn ExecutionPlan>,
+    inputs: Vec<Arc<dyn ExecutionPlan>>,
+    bounded_output: bool,
+    cache: Arc<PlanProperties>,
 }
 
 impl RequirementsTestExec {
     pub fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+        let cache = Arc::clone(input.properties());
         Self {
             required_input_ordering: None,
             required_input_distribution: Distribution::UnspecifiedDistribution,
             maintains_input_order: true,
-            input,
+            inputs: vec![input],
+            bounded_output: false,
+            cache,
         }
+    }
+
+    /// Add another input with the same requirements and order-preservation flag.
+    pub fn with_additional_input(mut self, input: Arc<dyn ExecutionPlan>) -> Self {
+        self.inputs.push(input);
+        self
+    }
+
+    /// Model a custom operator that stops reading an unbounded input.
+    pub fn with_bounded_output(mut self) -> Self {
+        self.bounded_output = true;
+        Arc::make_mut(&mut self.cache).boundedness = Boundedness::Bounded;
+        self
     }
 
     /// sets the required input ordering
@@ -503,27 +543,31 @@ impl ExecutionPlan for RequirementsTestExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.input.properties()
+        &self.cache
     }
 
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
         vec![
             self.required_input_ordering
                 .as_ref()
-                .map(|ordering| OrderingRequirements::from(ordering.clone())),
+                .map(|ordering| OrderingRequirements::from(ordering.clone()));
+            self.inputs.len()
         ]
     }
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        InputDistributionRequirements::new(vec![self.required_input_distribution.clone()])
+        InputDistributionRequirements::new(vec![
+            self.required_input_distribution.clone();
+            self.inputs.len()
+        ])
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![self.maintains_input_order]
+        vec![self.maintains_input_order; self.inputs.len()]
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        self.inputs.iter().collect()
     }
 
     fn replace_children(
@@ -531,12 +575,16 @@ impl ExecutionPlan for RequirementsTestExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
         _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        assert_eq!(children.len(), 1);
-        Ok(RequirementsTestExec::new(Arc::clone(&children[0]))
+        assert_eq!(children.len(), self.inputs.len());
+        let mut plan = RequirementsTestExec::new(Arc::clone(&children[0]))
             .with_required_input_ordering(self.required_input_ordering.clone())
             .with_required_input_distribution(self.required_input_distribution.clone())
-            .with_maintains_input_order(self.maintains_input_order)
-            .into_arc())
+            .with_maintains_input_order(self.maintains_input_order);
+        plan.inputs.extend(children.into_iter().skip(1));
+        if self.bounded_output {
+            plan = plan.with_bounded_output();
+        }
+        Ok(plan.into_arc())
     }
 
     fn with_new_children(
@@ -914,6 +962,13 @@ pub struct TestScan {
     supports_fetch: bool,
     /// The fetch (LIMIT) value pushed into this scan via `with_fetch()`.
     fetch: Option<usize>,
+    /// If set, the scan returned by `try_pushdown_sort` has this many partitions, as a
+    /// source that splits a group to serve the ordering would.
+    pushdown_partition_count: Option<usize>,
+    /// If true, an `Exact` answer satisfies the leading sort key by holding it
+    /// constant in each partition, and reports only the remaining keys as its
+    /// output ordering.
+    leading_key_constant_per_partition: bool,
 }
 
 impl TestScan {
@@ -950,6 +1005,8 @@ impl TestScan {
             exact_pushdown: false,
             supports_fetch: false,
             fetch: None,
+            pushdown_partition_count: None,
+            leading_key_constant_per_partition: false,
         }
     }
 
@@ -967,6 +1024,18 @@ impl TestScan {
     /// Set whether `with_fetch()` returns `Some` (true) or `None` (false).
     pub fn with_supports_fetch(mut self, supports: bool) -> Self {
         self.supports_fetch = supports;
+        self
+    }
+
+    /// Set the number of partitions the scan has after `try_pushdown_sort`.
+    pub fn with_pushdown_partition_count(mut self, partition_count: usize) -> Self {
+        self.pushdown_partition_count = Some(partition_count);
+        self
+    }
+
+    /// Make an `Exact` answer hold the leading sort key constant in each partition.
+    pub fn with_leading_key_constant_per_partition(mut self) -> Self {
+        self.leading_key_constant_per_partition = true;
         self
     }
 
@@ -1099,17 +1168,31 @@ impl ExecutionPlan for TestScan {
 
         let mut new_scan = self.clone();
         new_scan.requested_ordering = requested_ordering;
+        if let Some(partition_count) = self.pushdown_partition_count {
+            new_scan = new_scan.with_partition_count(partition_count);
+        }
 
         if self.exact_pushdown {
             // Update plan properties to reflect the guaranteed ordering
-            let orderings: Vec<Vec<PhysicalSortExpr>> = vec![order.to_vec()];
-            let eq_properties = EquivalenceProperties::new_with_orderings(
-                Arc::clone(&self.schema),
-                orderings,
-            );
+            let eq_properties = if self.leading_key_constant_per_partition {
+                let mut eq_properties = EquivalenceProperties::new_with_orderings(
+                    Arc::clone(&self.schema),
+                    vec![order[1..].to_vec()],
+                );
+                eq_properties.add_constants([ConstExpr::new(
+                    Arc::clone(&order[0].expr),
+                    AcrossPartitions::Heterogeneous,
+                )])?;
+                eq_properties
+            } else {
+                EquivalenceProperties::new_with_orderings(
+                    Arc::clone(&self.schema),
+                    vec![order.to_vec()],
+                )
+            };
             new_scan.plan_properties = Arc::new(PlanProperties::new(
                 eq_properties,
-                Partitioning::UnknownPartitioning(1),
+                new_scan.plan_properties.output_partitioning().clone(),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             ));
@@ -1140,11 +1223,15 @@ pub fn test_scan_with_ordering(
 }
 
 #[derive(Debug, Clone)]
-struct InexactMemorySource {
+struct PushdownMemorySource {
     inner: MemorySourceConfig,
+    /// If true, `try_pushdown_sort` returns `Exact` instead of `Inexact`.
+    exact: bool,
+    /// If true, an `Exact` answer puts every batch in a partition of its own.
+    split: bool,
 }
 
-impl DataSource for InexactMemorySource {
+impl DataSource for PushdownMemorySource {
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
@@ -1197,8 +1284,26 @@ impl DataSource for InexactMemorySource {
         &self,
         _order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
-        Ok(SortOrderPushdownResult::Inexact {
-            inner: Arc::new(self.clone()),
-        })
+        let mut source = self.clone();
+        if self.exact && self.split {
+            let partitions = self
+                .inner
+                .partitions()
+                .iter()
+                .flatten()
+                .map(|batch| vec![batch.clone()])
+                .collect::<Vec<_>>();
+            source.inner = MemorySourceConfig::try_new(
+                &partitions,
+                self.inner.original_schema(),
+                self.inner.projection().clone(),
+            )?;
+        }
+        let inner: Arc<dyn DataSource> = Arc::new(source);
+        if self.exact {
+            Ok(SortOrderPushdownResult::Exact { inner })
+        } else {
+            Ok(SortOrderPushdownResult::Inexact { inner })
+        }
     }
 }

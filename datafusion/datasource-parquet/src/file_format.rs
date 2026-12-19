@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ParquetFormat`]: Parquet [`FileFormat`] abstractions
 
@@ -33,7 +20,8 @@ pub use crate::schema_coercion::{
 
 pub use crate::sink::ParquetSink;
 
-use arrow::datatypes::{Fields, Metadata, Schema, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Fields, Metadata, Schema, SchemaRef};
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
@@ -51,10 +39,13 @@ use datafusion_common::{
     DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, Result, internal_datafusion_err,
     internal_err, not_impl_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::write::get_writer_schema;
+use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
@@ -62,7 +53,8 @@ use datafusion_session::Session;
 
 use crate::metadata::{DFParquetMetadata, lex_ordering_to_sorting_columns};
 use crate::reader::CachedParquetFileReaderFactory;
-use crate::source::{ParquetSource, parse_coerce_int96_tz_string};
+use crate::schema_coercion::{demote_dictionary_columns, dictionary_reads_enabled};
+use crate::source::ParquetSource;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_datasource::source::DataSourceExec;
@@ -255,7 +247,8 @@ impl ParquetFormat {
 }
 
 /// Clears all metadata (Schema level and field level) on an iterator
-/// of Schemas
+/// of Schemas, except for the extension type of the fields, which is part
+/// of the type of a field.
 fn clear_metadata(
     schemas: impl IntoIterator<Item = Schema>,
 ) -> impl Iterator<Item = Schema> {
@@ -264,39 +257,116 @@ fn clear_metadata(
             .fields()
             .iter()
             .map(|field| {
-                field.as_ref().clone().with_metadata(Metadata::new()) // clear meta
+                let metadata = field
+                    .metadata()
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.as_str() == EXTENSION_TYPE_NAME_KEY
+                            || key.as_str() == EXTENSION_TYPE_METADATA_KEY
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Metadata>();
+                field.as_ref().clone().with_metadata(metadata)
             })
             .collect::<Fields>();
         Schema::new(fields)
     })
 }
 
-/// Marks every field that is missing from at least one of the `file_count`
-/// files as nullable: reading such a file yields nulls for that column.
-fn mark_partially_present_fields_nullable(
-    schema: Schema,
-    presence: &HashMap<String, usize>,
-    file_count: usize,
-) -> Schema {
-    if presence.values().all(|&count| count == file_count) {
+/// Widen fields missing from some of their containing schemas. An absent parent
+/// produces a null parent, not a null value for each required child, so children
+/// are compared only across files in which their parent exists.
+fn mark_partially_present_fields_nullable(schema: Schema, sources: &[Schema]) -> Schema {
+    if sources.len() <= 1
+        || sources[1..]
+            .iter()
+            .all(|source| source.fields() == sources[0].fields())
+    {
         return schema;
     }
-    let metadata = schema.metadata().clone();
-    let fields = schema
-        .fields()
+    let fields = widen_fields(
+        schema.fields(),
+        &sources.iter().map(Schema::fields).collect::<Vec<_>>(),
+    );
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn widen_fields(fields: &Fields, sources: &[&Fields]) -> Fields {
+    if !sources.is_empty()
+        && fields == sources[0]
+        && sources[1..].iter().all(|source| *source == sources[0])
+    {
+        return fields.clone();
+    }
+
+    let mut present: HashMap<&str, Vec<&FieldRef>> = HashMap::new();
+    for source in sources {
+        for field in *source {
+            present.entry(field.name()).or_default().push(field);
+        }
+    }
+    fields
         .iter()
         .map(|field| {
-            let present_everywhere = presence
-                .get(field.name())
-                .is_some_and(|&count| count == file_count);
-            if present_everywhere || field.is_nullable() {
-                Arc::clone(field)
-            } else {
-                Arc::new(field.as_ref().clone().with_nullable(true))
-            }
+            let occurrences = present
+                .get(field.name().as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = occurrences.is_empty() || occurrences.len() < sources.len();
+            widen_field(field, occurrences, missing)
         })
-        .collect::<Vec<_>>();
-    Schema::new_with_metadata(fields, metadata)
+        .collect()
+}
+
+fn widen_field(field: &FieldRef, sources: &[&FieldRef], missing: bool) -> FieldRef {
+    let source_types = sources.iter().map(|f| f.data_type()).collect::<Vec<_>>();
+    let data_type = widen_nested_type(field.data_type(), &source_types);
+    let nullable = field.is_nullable() || missing;
+    if &data_type == field.data_type() && nullable == field.is_nullable() {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(nullable),
+        )
+    }
+}
+
+fn widen_nested_type(data_type: &DataType, sources: &[&DataType]) -> DataType {
+    match data_type {
+        DataType::Struct(fields) => {
+            let sources = sources
+                .iter()
+                .filter_map(|t| match t {
+                    DataType::Struct(fields) => Some(fields),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(widen_fields(fields, &sources))
+        }
+        DataType::List(field) | DataType::LargeList(field) => {
+            let sources = sources
+                .iter()
+                .filter_map(|t| match t {
+                    DataType::List(f) | DataType::LargeList(f) => Some(f),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let field = widen_field(field, &sources, false);
+            if matches!(data_type, DataType::List(_)) {
+                DataType::List(field)
+            } else {
+                DataType::LargeList(field)
+            }
+        }
+        // Parquet cannot represent unions. Arrow requires exact type equality
+        // for ListView, LargeListView, FixedSizeList, Map, Dictionary, and
+        // RunEndEncoded, so nested evolution in those types is rejected earlier.
+        _ => data_type.clone(),
+    }
 }
 
 #[cfg(feature = "parquet_encryption")]
@@ -333,6 +403,49 @@ async fn get_file_decryption_properties(
     Ok(None)
 }
 
+/// Returns the session's [`FileMetadataCache`] together with the URL under
+/// which `store` is registered in the session's object store registry.
+///
+/// [`FileFormat`] methods such as [`FileFormat::infer_schema`] are only given
+/// the [`ObjectStore`], but the [`FileMetadataCache`] key needs the store's
+/// URL. Callers such as `ListingTable` obtain `store` from the registry, so
+/// the registry can map it back. If it cannot, `None` is returned and the
+/// cache is not used for that call.
+fn file_metadata_cache(
+    state: &dyn Session,
+    store: &Arc<dyn ObjectStore>,
+) -> Option<(Arc<FileMetadataCache>, ObjectStoreUrl)> {
+    let runtime_env = state.runtime_env();
+    let url = runtime_env.object_store_registry.get_store_url(store)?;
+    Some((runtime_env.cache_manager.get_file_metadata_cache(), url))
+}
+
+/// Fetch the footer of `object` and compute its statistics and ordering for
+/// [`ParquetFormat::infer_stats_and_ordering`].
+async fn fetch_stats_and_ordering(
+    store: &dyn ObjectStore,
+    object: &ObjectMeta,
+    metadata_size_hint: Option<usize>,
+    file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
+    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
+    table_schema: &SchemaRef,
+) -> Result<datafusion_datasource::file_format::FileMeta> {
+    let metadata = DFParquetMetadata::new(store, object)
+        .with_metadata_size_hint(metadata_size_hint)
+        .with_decryption_properties(file_decryption_properties)
+        .with_file_metadata_cache(file_metadata_cache)
+        .fetch_metadata()
+        .await?;
+    let statistics =
+        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
+    let ordering =
+        crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
+    Ok(
+        datafusion_datasource::file_format::FileMeta::new(statistics)
+            .with_ordering(ordering),
+    )
+}
+
 #[async_trait]
 impl FileFormat for ParquetFormat {
     fn get_ext(&self) -> String {
@@ -366,11 +479,15 @@ impl FileFormat for ParquetFormat {
             .global
             .coerce_int96_tz
             .as_ref()
-            .map(|tz| parse_coerce_int96_tz_string(tz))
-            .transpose()?;
+            .map(|tz| Arc::<str>::from(tz.as_str()));
+        let dictionary_read_max_distinct_values =
+            self.options.global.dictionary_read_max_distinct_values;
+        let dictionary_reads_are_enabled = dictionary_reads_enabled(
+            self.options.global.enable_rle_to_dictionary,
+            dictionary_read_max_distinct_values,
+        );
 
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
+        let file_metadata_cache = file_metadata_cache(state, store);
 
         let mut schemas: Vec<_> = futures::stream::iter(objects)
             .map(|object| async {
@@ -383,11 +500,14 @@ impl FileFormat for ParquetFormat {
                 let meta = DFParquetMetadata::new(store.as_ref(), object)
                     .with_metadata_size_hint(self.metadata_size_hint())
                     .with_decryption_properties(file_decryption_properties)
-                    .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+                    .with_file_metadata_cache(file_metadata_cache.clone())
                     .with_coerce_int96(coerce_int96)
                     .with_coerce_int96_tz(coerce_int96_tz.clone())
                     .with_enable_rle_to_dictionary(
                         self.options.global.enable_rle_to_dictionary,
+                    )
+                    .with_dictionary_read_max_distinct_values(
+                        dictionary_read_max_distinct_values,
                     );
                 let result = meta.fetch_schema_with_location().await?;
                 Ok::<_, DataFusionError>(result)
@@ -424,34 +544,44 @@ impl FileFormat for ParquetFormat {
         }
         drop(seen);
 
-        // A column that some files do not have is read as all-null from those
-        // files, so the merged table schema must declare it nullable even
-        // when every file that has it declares it required. `Schema::try_merge`
-        // only widens nullability for fields that appear in more than one
-        // schema, so track presence separately.
-        let file_count = schemas.len();
-        let mut presence: HashMap<String, usize> = HashMap::new();
-        for (_, schema) in &schemas {
-            for field in schema.fields() {
-                *presence.entry(field.name().clone()).or_insert(0) += 1;
-            }
-        }
-
         // Normalize dict-promoted schemas before merging so mixed dict/plain files merge cleanly.
         let mut schemas: Vec<Schema> =
             schemas.into_iter().map(|(_, schema)| schema).collect();
-        if self.options.global.enable_rle_to_dictionary {
+        if dictionary_reads_are_enabled {
+            if dictionary_read_max_distinct_values.is_some() {
+                let (dictionary_columns, plain_columns) = schemas
+                    .iter()
+                    .flat_map(|schema| schema.fields())
+                    .fold((HashSet::new(), HashSet::new()), |mut columns, field| {
+                        match field.data_type() {
+                            DataType::Dictionary(_, _) => &mut columns.0,
+                            _ => &mut columns.1,
+                        }
+                        .insert(field.name().clone());
+                        columns
+                    });
+                let mixed: HashSet<String> = dictionary_columns
+                    .intersection(&plain_columns)
+                    .cloned()
+                    .collect();
+                schemas = schemas
+                    .into_iter()
+                    .map(|schema| {
+                        demote_dictionary_columns(&schema, &mixed).unwrap_or(schema)
+                    })
+                    .collect();
+            }
             schemas = crate::schema_coercion::uniform_dict_schemas(schemas);
         }
 
+        let source_schemas = schemas.clone();
         let schema = if self.skip_metadata() {
             Schema::try_merge(clear_metadata(schemas))
         } else {
             Schema::try_merge(schemas)
         }?;
 
-        let schema =
-            mark_partially_present_fields_nullable(schema, &presence, file_count);
+        let schema = mark_partially_present_fields_nullable(schema, &source_schemas);
 
         let schema = if self.binary_as_string() {
             transform_binary_to_string(&schema)
@@ -478,12 +608,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_statistics(&table_schema)
             .await
     }
@@ -498,12 +626,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         let metadata = DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_metadata()
             .await?;
         crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)
@@ -519,24 +645,43 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(self.metadata_size_hint())
-            .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
-            .fetch_metadata()
-            .await?;
-        let statistics = DFParquetMetadata::statistics_from_parquet_metadata(
-            &metadata,
-            &table_schema,
-        )?;
-        let ordering =
-            crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)?;
-        Ok(
-            datafusion_datasource::file_format::FileMeta::new(statistics)
-                .with_ordering(ordering),
-        )
+        let file_metadata_cache = file_metadata_cache(state, store);
+        let metadata_size_hint = self.metadata_size_hint();
+
+        // Decoding the footer and converting its statistics is CPU bound and
+        // grows with the number of columns. Callers such as `ListingTable` run
+        // this for many files concurrently from a single planning task, so run
+        // it in its own task to spread that work over the runtime's threads
+        // instead of decoding every file on the thread polling the planner.
+        // As in `spawn_buffered`, only spawn from a multi-thread tokio runtime.
+        let store = Arc::clone(store);
+        let object = object.clone();
+        let fetch = async move {
+            fetch_stats_and_ordering(
+                store.as_ref(),
+                &object,
+                metadata_size_hint,
+                file_decryption_properties,
+                file_metadata_cache,
+                &table_schema,
+            )
+            .await
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                SpawnedTask::spawn(fetch)
+                    .join_unwind()
+                    .await
+                    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+            }
+            // Otherwise do the work on this task, where the caller polls it
+            // together with the other files (for example in `ListingTable`'s
+            // `buffer_unordered`).
+            _ => fetch.await,
+        }
     }
 
     async fn create_physical_plan(
@@ -562,8 +707,11 @@ impl FileFormat for ParquetFormat {
         let store = state
             .runtime_env()
             .object_store(conf.object_store_url.clone())?;
-        let cached_parquet_read_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let cached_parquet_read_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            conf.object_store_url.clone(),
+            metadata_cache,
+        ));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
 
         if let Some(metadata_size_hint) = metadata_size_hint {
@@ -610,7 +758,11 @@ impl FileFormat for ParquetFormat {
 
         let sink = Arc::new(
             ParquetSink::new(conf, self.options.clone())
-                .with_sorting_columns(sorting_columns),
+                .with_sorting_columns(sorting_columns)
+                // Nothing on this path reads `ParquetSink::written`, and keeping
+                // every file's metadata would grow memory with the number of
+                // files a statement writes.
+                .with_retain_written_metadata(false),
         );
 
         Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)) as _)
@@ -713,6 +865,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             pushdown_filters: global_options.global.pushdown_filters,
             reorder_filters: global_options.global.reorder_filters,
             force_filter_selections: global_options.global.force_filter_selections,
+            enable_exact_reverse_scan: global_options.global.enable_exact_reverse_scan,
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,
             write_batch_size: global_options.global.write_batch_size as u64,
             writer_version: global_options.global.writer_version.to_string(),
@@ -720,6 +873,10 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
                 parquet_options::CompressionOpt::Compression(compression.to_string())
             }),
             enable_rle_to_dictionary: global_options.global.enable_rle_to_dictionary,
+            dictionary_read_max_distinct_values: global_options
+                .global
+                .dictionary_read_max_distinct_values
+                .map(|max_distinct_values| max_distinct_values as u64),
             dictionary_enabled_opt: global_options.global.dictionary_enabled.map(|enabled| {
                 parquet_options::DictionaryEnabledOpt::DictionaryEnabled(enabled)
             }),
@@ -739,7 +896,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             }),
             data_page_row_count_limit: global_options.global.data_page_row_count_limit as u64,
             encoding_opt: global_options.global.encoding.map(|encoding| {
-                parquet_options::EncodingOpt::Encoding(encoding)
+                parquet_options::EncodingOpt::Encoding(encoding.to_string())
             }),
             bloom_filter_on_read: global_options.global.bloom_filter_on_read,
             bloom_filter_on_write: global_options.global.bloom_filter_on_write,
@@ -762,7 +919,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
                 parquet_options::CoerceInt96Opt::CoerceInt96(time_unit.to_string())
             }),
             coerce_int96_tz_opt: global_options.global.coerce_int96_tz.map(|tz| {
-                parquet_options::CoerceInt96TzOpt::CoerceInt96Tz(tz)
+                parquet_options::CoerceInt96TzOpt::CoerceInt96Tz(tz.to_string())
             }),
             max_predicate_cache_size_opt: global_options.global.max_predicate_cache_size.map(|size| {
                 parquet_options::MaxPredicateCacheSizeOpt::MaxPredicateCacheSize(size as u64)
@@ -812,5 +969,116 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             })
             .collect(),
     }
+    }
+}
+
+#[cfg(test)]
+mod schema_presence_tests {
+    use super::*;
+    use arrow::datatypes::Field;
+
+    fn structure(include_y: bool) -> DataType {
+        let mut fields = vec![Field::new("x", DataType::Int32, false)];
+        if include_y {
+            fields.push(
+                Field::new("y", DataType::Int32, false)
+                    .with_metadata(HashMap::from([("tag".into(), "retained".into())])),
+            );
+        }
+        DataType::Struct(fields.into())
+    }
+
+    #[test]
+    fn nested_presence_respects_parent_and_container_constraints() {
+        for wrapper in ["struct", "list", "large_list"] {
+            let make = |include_y| {
+                let nested = structure(include_y);
+                let item = Arc::new(Field::new("item", nested.clone(), false));
+                let dt = match wrapper {
+                    "struct" => nested,
+                    "list" => DataType::List(item),
+                    "large_list" => DataType::LargeList(item),
+                    _ => unreachable!(),
+                };
+                Schema::new(vec![Field::new("s", dt, false)])
+            };
+            let sources = vec![make(true), make(false), Schema::empty()];
+            let merged = Schema::try_merge(sources.clone())
+                .unwrap()
+                .with_metadata(HashMap::from([("schema".into(), "retained".into())]));
+            let result = mark_partially_present_fields_nullable(merged, &sources);
+            assert_eq!(result.metadata()["schema"], "retained");
+            let parent = result.field(0);
+            assert!(parent.is_nullable(), "{wrapper}");
+            let nested = match parent.data_type() {
+                DataType::Struct(_) => parent.data_type(),
+                DataType::List(f) | DataType::LargeList(f) => {
+                    assert!(!f.is_nullable());
+                    f.data_type()
+                }
+                _ => panic!(),
+            };
+            let DataType::Struct(children) = nested else {
+                panic!()
+            };
+            assert!(!children[0].is_nullable(), "{wrapper}");
+            assert!(children[1].is_nullable(), "{wrapper}");
+            assert_eq!(children[1].metadata()["tag"], "retained");
+        }
+    }
+
+    #[test]
+    fn nested_paths_are_independent() {
+        let sources = [true, false].map(|include_y| {
+            Schema::new(vec![
+                Field::new(
+                    "a",
+                    DataType::Struct(
+                        vec![Field::new("s", structure(include_y), false)].into(),
+                    ),
+                    false,
+                ),
+                Field::new("b", structure(true), false),
+                Field::new("a.s.y", DataType::Int32, false),
+            ])
+        });
+        let merged = Schema::try_merge(sources.clone()).unwrap();
+        let result = mark_partially_present_fields_nullable(merged, &sources);
+        let DataType::Struct(a) = result.field(0).data_type() else {
+            panic!()
+        };
+        let DataType::Struct(children) = a[0].data_type() else {
+            panic!()
+        };
+        assert!(children[1].is_nullable());
+        let DataType::Struct(b) = result.field(1).data_type() else {
+            panic!()
+        };
+        assert!(!b[1].is_nullable());
+        assert!(!result.field(2).is_nullable());
+    }
+
+    #[test]
+    fn absent_parent_does_not_widen_required_children() {
+        let sources = vec![
+            Schema::new(vec![Field::new("s", structure(true), false)]),
+            Schema::empty(),
+        ];
+        let merged = Schema::try_merge(sources.clone()).unwrap();
+        let result = mark_partially_present_fields_nullable(merged, &sources);
+        assert!(result.field(0).is_nullable());
+        let DataType::Struct(children) = result.field(0).data_type() else {
+            panic!()
+        };
+        assert!(children.iter().all(|f| !f.is_nullable()));
+    }
+
+    #[test]
+    fn missing_merged_field_is_defensively_nullable() {
+        let fields = Fields::from(vec![Field::new("missing", DataType::Int32, false)]);
+        let source = Fields::from(vec![Field::new("present", DataType::Int32, false)]);
+        let result = widen_fields(&fields, &[&source]);
+
+        assert!(result[0].is_nullable());
     }
 }

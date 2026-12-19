@@ -1,26 +1,19 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::array::{Array, BooleanArray, RecordBatch};
-use arrow::compute::{BatchCoalescer, prep_null_mask_filter};
-use arrow::datatypes::SchemaRef;
+use arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
+use arrow::compute::{BatchCoalescer, filter_record_batch, prep_null_mask_filter};
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::{Result, assert_or_internal_err};
 
-/// Concatenate multiple [`RecordBatch`]es and apply a limit
+/// Concatenate multiple [`RecordBatch`]es and apply a limit.
+///
+/// The limit is a hard cap on the total number of output rows across all batches.
+///
+/// For example, with a limit of 5, pushing batches of 3 and 4 rows coalesces all 3 rows
+/// from the first batch and only the first 2 from the second. The second push
+/// returns [`PushBatchStatus::LimitReached`] to indicate that the limit has been reached.
 ///
 /// See [`BatchCoalescer`] for more details on how this works.
 #[derive(Debug)]
@@ -120,11 +113,52 @@ impl LimitedBatchCoalescer {
         Ok(PushBatchStatus::Continue)
     }
 
+    /// Pushes a batch after applying `indices` and returns the coalescer status.
+    ///
+    /// This is semantically equivalent to calling [`Self::push_batch`] with the
+    /// result of taking `indices` from `batch`. See
+    /// [`BatchCoalescer::push_batch_with_indices`] for the supported index types
+    /// and error behavior.
+    pub fn push_batch_with_indices(
+        &mut self,
+        batch: RecordBatch,
+        indices: &dyn Array,
+    ) -> Result<PushBatchStatus> {
+        assert_or_internal_err!(
+            !self.finished,
+            "LimitedBatchCoalescer: cannot push batch after finish"
+        );
+
+        if let Some(fetch) = self.fetch {
+            if self.total_rows >= fetch {
+                return Ok(PushBatchStatus::LimitReached);
+            }
+
+            if self.total_rows + indices.len() >= fetch {
+                let remaining = fetch - self.total_rows;
+                debug_assert!(remaining > 0);
+                let indices = indices.slice(0, remaining);
+                self.inner
+                    .push_batch_with_indices(batch, indices.as_ref())?;
+                self.total_rows += remaining;
+                return Ok(PushBatchStatus::LimitReached);
+            }
+        }
+
+        self.inner.push_batch_with_indices(batch, indices)?;
+        self.total_rows += indices.len();
+        Ok(PushBatchStatus::Continue)
+    }
+
     /// Pushes the next [`RecordBatch`] into the coalescer after applying `filter`,
     /// avoiding a separate materialization pass compared to calling
     /// [`filter_record_batch`] followed by [`Self::push_batch`].
     ///
-    /// [`filter_record_batch`]: arrow::compute::filter_record_batch
+    /// Batches with `Utf8View` or `BinaryView` columns that reference data
+    /// buffers are filtered first and then pushed with [`Self::push_batch`]:
+    /// arrow's fused path keeps the whole input data buffers alive for the few
+    /// selected strings, while [`Self::push_batch`] copies them into compact
+    /// buffers.
     pub fn push_batch_with_filter(
         &mut self,
         batch: RecordBatch,
@@ -134,6 +168,11 @@ impl LimitedBatchCoalescer {
             !self.finished,
             "LimitedBatchCoalescer: cannot push batch after finish"
         );
+
+        if has_view_data_buffers(&batch) {
+            let batch = filter_record_batch(&batch, filter)?;
+            return self.push_batch(batch);
+        }
 
         let Some(fetch) = self.fetch else {
             self.inner.push_batch_with_filter(batch, filter)?;
@@ -191,13 +230,23 @@ impl LimitedBatchCoalescer {
     }
 }
 
+/// Returns true if `batch` has a `Utf8View` or `BinaryView` column whose views
+/// reference data buffers (strings longer than 12 bytes).
+fn has_view_data_buffers(batch: &RecordBatch) -> bool {
+    batch.columns().iter().any(|array| match array.data_type() {
+        DataType::Utf8View => !array.as_string_view().data_buffers().is_empty(),
+        DataType::BinaryView => !array.as_binary_view().data_buffers().is_empty(),
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ops::Range;
     use std::sync::Arc;
 
-    use arrow::array::UInt32Array;
+    use arrow::array::{StringViewArray, UInt32Array};
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Schema};
 
@@ -296,6 +345,98 @@ mod tests {
     }
 
     #[test]
+    fn test_push_batch_with_indices_and_fetch() {
+        let batch = uint32_batch(0..8);
+        let indices = UInt32Array::from(vec![7, 1, 5, 3]);
+        let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 100, Some(3));
+
+        assert_eq!(
+            coalescer.push_batch_with_indices(batch, &indices).unwrap(),
+            PushBatchStatus::LimitReached,
+        );
+        coalescer.finish().unwrap();
+        assert_next_batch_values(&mut coalescer, vec![7, 1, 5]);
+    }
+
+    #[test]
+    fn test_push_batch_with_indices_fetch_boundaries() {
+        let batch1 = uint32_batch(0..4);
+        let batch2 = uint32_batch(4..8);
+        let mut coalescer = LimitedBatchCoalescer::new(batch1.schema(), 2, Some(5));
+
+        assert_eq!(
+            coalescer
+                .push_batch_with_indices(batch1, &UInt32Array::from(vec![3, 1]))
+                .unwrap(),
+            PushBatchStatus::Continue,
+        );
+        assert_eq!(
+            coalescer
+                .push_batch_with_indices(batch2, &UInt32Array::from(vec![2, 0, 3, 1]))
+                .unwrap(),
+            PushBatchStatus::LimitReached,
+        );
+        coalescer.finish().unwrap();
+        assert_next_batch_values(&mut coalescer, vec![3, 1]);
+        assert_next_batch_values(&mut coalescer, vec![6, 4, 7]);
+    }
+
+    #[test]
+    fn test_push_batch_with_indices_empty_and_invalid() {
+        let batch = uint32_batch(0..4);
+        let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 2, None);
+        assert_eq!(
+            coalescer
+                .push_batch_with_indices(batch, &UInt32Array::from(Vec::<u32>::new()))
+                .unwrap(),
+            PushBatchStatus::Continue,
+        );
+        assert!(coalescer.is_empty());
+
+        for invalid_indices in [
+            Arc::new(BooleanArray::from(vec![true])) as Arc<dyn Array>,
+            Arc::new(UInt32Array::from(vec![4])) as Arc<dyn Array>,
+        ] {
+            let batch = uint32_batch(0..4);
+            let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 2, Some(1));
+            assert!(
+                coalescer
+                    .push_batch_with_indices(batch.clone(), invalid_indices.as_ref())
+                    .is_err()
+            );
+            assert_eq!(
+                coalescer
+                    .push_batch_with_indices(batch, &UInt32Array::from(vec![0]))
+                    .unwrap(),
+                PushBatchStatus::LimitReached,
+            );
+            coalescer.finish().unwrap();
+            assert_next_batch_values(&mut coalescer, vec![0]);
+        }
+    }
+
+    #[test]
+    fn test_push_batch_with_indices_after_limit_reached() {
+        let batch = uint32_batch(0..8);
+        let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 100, Some(2));
+        assert_eq!(
+            coalescer
+                .push_batch_with_indices(batch.clone(), &UInt32Array::from(vec![0, 1]))
+                .unwrap(),
+            PushBatchStatus::LimitReached,
+        );
+        assert_eq!(
+            coalescer
+                .push_batch_with_indices(batch, &UInt32Array::from(vec![4, 5]))
+                .unwrap(),
+            PushBatchStatus::LimitReached,
+        );
+        coalescer.finish().unwrap();
+        assert_next_batch_values(&mut coalescer, vec![0, 1]);
+        assert!(coalescer.next_completed_batch().is_none());
+    }
+
+    #[test]
     fn test_push_batch_with_filter_fetch_boundaries() {
         let batch1 = uint32_batch(0..4);
         let batch2 = uint32_batch(4..8);
@@ -358,6 +499,40 @@ mod tests {
         );
         coalescer.finish().unwrap();
         assert!(coalescer.next_completed_batch().is_none());
+    }
+
+    /// A selective filter over long strings must not keep the whole input
+    /// data buffer alive for the few selected rows.
+    #[test]
+    fn test_push_batch_with_filter_compacts_string_views() {
+        let strings =
+            (0..1600).map(|i| format!("a string longer than twelve bytes {i:05}"));
+        let array = StringViewArray::from_iter_values(strings);
+        let input_bytes: usize = array.data_buffers().iter().map(|b| b.capacity()).sum();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
+        // Select every 100th row: 16 of 1600 rows
+        let filter = BooleanArray::from_iter((0..1600).map(|i| Some(i % 100 == 0)));
+
+        let mut coalescer = LimitedBatchCoalescer::new(schema, 100, None);
+        coalescer.push_batch_with_filter(batch, &filter).unwrap();
+        coalescer.finish().unwrap();
+        let output = coalescer.next_completed_batch().unwrap();
+
+        let output = output.column(0).as_string_view();
+        assert_eq!(output.len(), 16);
+        assert_eq!(output.value(1), "a string longer than twelve bytes 00100");
+        let output_bytes: usize =
+            output.data_buffers().iter().map(|b| b.capacity()).sum();
+        assert!(
+            output_bytes * 4 < input_bytes,
+            "output keeps {output_bytes} of {input_bytes} input string bytes"
+        );
     }
 
     /// Test for [`LimitedBatchCoalescer`]

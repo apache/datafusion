@@ -1,20 +1,7 @@
-<!---
-  Licensed to the Apache Software Foundation (ASF) under one
-  or more contributor license agreements.  See the NOTICE file
-  distributed with this work for additional information
-  regarding copyright ownership.  The ASF licenses this file
-  to you under the Apache License, Version 2.0 (the
-  "License"); you may not use this file except in compliance
-  with the License.  You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-  Unless required by applicable law or agreed to in writing,
-  software distributed under the License is distributed on an
-  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-  KIND, either express or implied.  See the License for the
-  specific language governing permissions and limitations
-  under the License.
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
 # Download
@@ -26,7 +13,7 @@ For example:
 
 ```toml
 [dependencies]
-datafusion = "55.1.0"
+datafusion = "56.0.0"
 ```
 
 While DataFusion is distributed via [crates.io] as a convenience, the
@@ -36,8 +23,16 @@ official Apache DataFusion releases are provided as source artifacts.
 
 ## Releases
 
-You can find the latest releases, signatures and checksums on
-the [ASF Release Page](https://dist.apache.org/repos/dist/release/datafusion)
+These are the latest source releases of DataFusion and of each subproject without its own download page:
+
+- DataFusion: [apache-datafusion-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-56.0.0/apache-datafusion-56.0.0.tar.gz.sha512))
+- DataFusion Ballista: [apache-datafusion-ballista-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-ballista-56.0.0/apache-datafusion-ballista-56.0.0.tar.gz.sha512))
+- DataFusion Java: [apache-datafusion-java-56.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-java-56.0.0/apache-datafusion-java-56.0.0.tar.gz.sha512))
+- DataFusion Python: [apache-datafusion-python-55.0.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-python-55.0.0/apache-datafusion-python-55.0.0.tar.gz.sha512))
+- DataFusion Spark: [apache-datafusion-spark-56.1.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-spark-56.1.0/apache-datafusion-spark-56.1.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-spark-56.1.0/apache-datafusion-spark-56.1.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-spark-56.1.0/apache-datafusion-spark-56.1.0.tar.gz.sha512))
+- DataFusion SQL Parser: [apache-datafusion-sqlparser-rs-0.64.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-sqlparser-rs-0.64.0/apache-datafusion-sqlparser-rs-0.64.0.tar.gz?action=download) ([asc](https://downloads.apache.org/datafusion/datafusion-sqlparser-rs-0.64.0/apache-datafusion-sqlparser-rs-0.64.0.tar.gz.asc), [sha512](https://downloads.apache.org/datafusion/datafusion-sqlparser-rs-0.64.0/apache-datafusion-sqlparser-rs-0.64.0.tar.gz.sha512))
+
+DataFusion Comet has its own [download page](https://datafusion.apache.org/comet/download.html).
 
 For previous releases, please check the [archive](https://archive.apache.org/dist/datafusion/).
 

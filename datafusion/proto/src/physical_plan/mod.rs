@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -21,12 +8,16 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::datatypes::{IntervalMonthDayNanoType, Schema, SchemaRef};
+use arrow::datatypes::Schema;
 use datafusion_catalog::memory::MemorySourceConfig;
-use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
-    plan_err,
+};
+use datafusion_datasource::file::{FileSource, decode_extension_file_source};
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::sink::{DataSink, DataSinkExec, decode_extension_data_sink};
+use datafusion_datasource::source::{
+    DataSource, DataSourceExec, decode_extension_data_source,
 };
 use datafusion_datasource_arrow::source::ArrowSource;
 #[cfg(feature = "avro")]
@@ -42,9 +33,7 @@ use datafusion_datasource_parquet::source::ParquetSource;
 use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
-use datafusion_functions_table::generate_series::{
-    Empty, GenSeriesArgs, GenerateSeriesTable, GenericSeriesState, TimestampValue,
-};
+use datafusion_functions_table::generate_series;
 use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
 use datafusion_physical_plan::aggregates::AggregateExec;
@@ -66,6 +55,10 @@ use datafusion_physical_plan::joins::{
     PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::materialized_cte::{
+    DecodedMaterializedCteBuffers, MaterializedCteBuffer, MaterializedCteExec,
+    MaterializedCteScanExec,
+};
 use datafusion_physical_plan::memory::LazyMemoryExec;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -85,11 +78,12 @@ use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use prost::Message;
 use prost::bytes::BufMut;
 
-use crate::convert_required;
 use crate::physical_plan::from_proto::parse_physical_expr_with_converter;
 use crate::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use crate::protobuf::physical_plan_node::PhysicalPlanType;
-use crate::protobuf::{self, proto_error};
+use crate::protobuf::{
+    self, data_sink_node::SinkType, file_source_node::FileSourceType, proto_error,
+};
 
 pub mod from_proto;
 pub mod to_proto;
@@ -424,7 +418,10 @@ mod file_scan_config_serde {
         assert!(!do_not_preserve_with_ordering.output_ordering.is_empty());
         let mut encoded = serde.encode(&do_not_preserve_with_ordering)?;
         assert_eq!(encoded.preserve_order, Some(false));
-        assert!(!serde.decode(&encoded)?.preserve_order);
+        let decoded = serde.decode(&encoded)?;
+        assert!(!decoded.preserve_order);
+        // The output ordering alone keeps the files in order.
+        assert!(decoded.preserves_file_order());
 
         // Older payloads had no flag and derived it from the ordering.
         encoded.preserve_order = None;
@@ -1042,11 +1039,19 @@ mod tests {
 /// This bundles the stable per-call inputs for deserialization and the
 /// per-scope `ScalarSubqueryResults` handle needed while reconstructing
 /// `ScalarSubqueryExpr` nodes inside a `ScalarSubqueryExec` input plan.
+///
+/// It also holds the buffers that bind each decoded `MaterializedCteScanExec`
+/// to the decoded `MaterializedCteExec` with the same id. Create one root
+/// context for one plan and pass it (or a context derived from it) to every
+/// nested decode call. A scan that is decoded with a different root context
+/// than its `MaterializedCteExec` is not bound to it, and fails when it is
+/// executed.
 #[derive(Clone)]
 pub struct PhysicalPlanDecodeContext<'a> {
     task_ctx: &'a TaskContext,
     codec: &'a dyn PhysicalExtensionCodec,
     scalar_subquery_results: Option<ScalarSubqueryResults>,
+    materialized_cte_buffers: Arc<DecodedMaterializedCteBuffers>,
 }
 
 impl<'a> PhysicalPlanDecodeContext<'a> {
@@ -1056,6 +1061,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx,
             codec,
             scalar_subquery_results: None,
+            materialized_cte_buffers: Arc::default(),
         }
     }
 
@@ -1085,6 +1091,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx: self.task_ctx,
             codec: self.codec,
             scalar_subquery_results: Some(scalar_subquery_results),
+            materialized_cte_buffers: Arc::clone(&self.materialized_cte_buffers),
         }
     }
 }
@@ -1153,6 +1160,48 @@ pub trait PhysicalPlanNodeExt: Sized {
     /// Returns a reference to the underlying [`protobuf::PhysicalPlanNode`].
     fn node(&self) -> &protobuf::PhysicalPlanNode;
 
+    /// Compatibility helper for callers migrating to generator-owned encoding.
+    #[deprecated(note = "Match GenerateSeriesName directly instead")]
+    fn generate_series_name_to_str(name: protobuf::GenerateSeriesName) -> &'static str {
+        match name {
+            protobuf::GenerateSeriesName::GsGenerateSeries => "generate_series",
+            protobuf::GenerateSeriesName::GsRange => "range",
+        }
+    }
+
+    /// Decode the legacy payload through the generator-owned implementation.
+    #[deprecated(note = "Use generate_series::proto::try_from_proto instead")]
+    fn try_into_generate_series_physical_plan(
+        &self,
+        generate_series: &protobuf::GenerateSeriesNode,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        generate_series::proto::try_from_proto(generate_series)
+    }
+
+    /// Compatibility helper for callers migrating to generator-owned encoding.
+    #[deprecated(note = "Use GenerateSeriesName variants directly instead")]
+    fn str_to_generate_series_name(name: &str) -> Result<protobuf::GenerateSeriesName> {
+        match name {
+            "generate_series" => Ok(protobuf::GenerateSeriesName::GsGenerateSeries),
+            "range" => Ok(protobuf::GenerateSeriesName::GsRange),
+            _ => internal_err!("unknown name: {name}"),
+        }
+    }
+
+    /// Encode through the plan hook, preserving unsupported-generator fallback.
+    #[deprecated(
+        note = "Use ExecutionPlan::try_to_proto or AsExecutionPlan::try_from_physical_plan instead"
+    )]
+    fn try_from_lazy_memory_exec(
+        exec: &LazyMemoryExec,
+    ) -> Result<Option<protobuf::PhysicalPlanNode>> {
+        let encoder = ConverterPlanEncoder {
+            codec: &DefaultPhysicalExtensionCodec {},
+            proto_converter: &DefaultPhysicalProtoConverter {},
+        };
+        exec.try_to_proto(&ExecutionPlanEncodeCtx::new(&encoder))
+    }
+
     fn try_into_physical_plan_with_converter(
         &self,
         ctx: &TaskContext,
@@ -1163,6 +1212,7 @@ pub trait PhysicalPlanNodeExt: Sized {
         self.try_into_physical_plan_with_context(&decode_ctx, proto_converter)
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn try_into_physical_plan_with_context(
         &self,
         ctx: &PhysicalPlanDecodeContext<'_>,
@@ -1192,38 +1242,8 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Filter(_) => {
                 FilterExec::try_from_proto(self.node(), &decode_ctx)
             }
-            PhysicalPlanType::CsvScan(_) => {
-                CsvSource::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::JsonScan(_) => {
-                JsonSource::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ParquetScan(_) => {
-                #[cfg(feature = "parquet")]
-                {
-                    ParquetSource::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "parquet"))]
-                not_impl_err!(
-                    "Unable to process a Parquet PhysicalPlan when the `parquet` feature is not enabled"
-                )
-            }
-            PhysicalPlanType::AvroScan(_) => {
-                #[cfg(feature = "avro")]
-                {
-                    AvroSource::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "avro"))]
-                panic!(
-                    "Unable to process a Avro PhysicalPlan when `avro` feature is not enabled"
-                )
-            }
-            PhysicalPlanType::MemoryScan(_) => {
-                MemorySourceConfig::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ArrowScan(_) => {
-                ArrowSource::try_from_proto(self.node(), &decode_ctx)
-            }
+            PhysicalPlanType::DataSource(node) => decode_data_source(node, &decode_ctx),
+            PhysicalPlanType::DataSink(node) => decode_data_sink(node, &decode_ctx),
             #[expect(
                 deprecated,
                 reason = "`CoalesceBatchesExec` remains supported for protobuf compatibility"
@@ -1285,20 +1305,6 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Analyze(_) => {
                 AnalyzeExec::try_from_proto(self.node(), &decode_ctx)
             }
-            PhysicalPlanType::JsonSink(_) => {
-                JsonSink::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::CsvSink(_) => {
-                CsvSink::try_from_proto(self.node(), &decode_ctx)
-            }
-            PhysicalPlanType::ParquetSink(_) => {
-                #[cfg(feature = "parquet")]
-                {
-                    ParquetSink::try_from_proto(self.node(), &decode_ctx)
-                }
-                #[cfg(not(feature = "parquet"))]
-                not_impl_err!("ParquetSink requires the `parquet` feature")
-            }
             PhysicalPlanType::Unnest(_) => {
                 UnnestExec::try_from_proto(self.node(), &decode_ctx)
             }
@@ -1306,7 +1312,7 @@ pub trait PhysicalPlanNodeExt: Sized {
                 CooperativeExec::try_from_proto(self.node(), &decode_ctx)
             }
             PhysicalPlanType::GenerateSeries(generate_series) => {
-                self.try_into_generate_series_physical_plan(generate_series)
+                generate_series::proto::try_from_proto(generate_series)
             }
             PhysicalPlanType::SortMergeJoin(_) => {
                 SortMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
@@ -1326,9 +1332,16 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::PiecewiseMergeJoin(_) => {
                 PiecewiseMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
             }
+            PhysicalPlanType::MaterializedCte(_) => {
+                MaterializedCteExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::MaterializedCteScan(_) => {
+                MaterializedCteScanExec::try_from_proto(self.node(), &decode_ctx)
+            }
         }
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn try_from_physical_plan_with_converter(
         plan: Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
@@ -1336,31 +1349,19 @@ pub trait PhysicalPlanNodeExt: Sized {
     ) -> Result<protobuf::PhysicalPlanNode> {
         let plan_clone = Arc::clone(&plan);
         let mut plan = plan.as_ref();
-        // Resolve the downcast identity first so wrapper plans serialize as
-        // their delegate, matching how the `downcast_ref` chain below sees
-        // them. Without this a wrapper around a migrated plan would hit the
-        // wrapper's default `try_to_proto` (`Ok(None)`) and find no fallback
-        // arm for the delegate.
+        // Resolve wrapper plans to their delegate before calling its hook.
         while let Some(delegate) = plan.downcast_delegate() {
             plan = delegate;
         }
 
-        // Self-serializing plans handle themselves via the `try_to_proto` hook
-        // (#22419). `Ok(None)` means "not migrated" and falls through to the
-        // central downcast chain below.
+        // Built-in plans serialize through their `try_to_proto` hook.
+        // `Ok(None)` falls through to the extension codec.
         let encoder = ConverterPlanEncoder {
             codec,
             proto_converter,
         };
         let encode_ctx = ExecutionPlanEncodeCtx::new(&encoder);
         if let Some(node) = plan.try_to_proto(&encode_ctx)? {
-            return Ok(node);
-        }
-
-        if let Some(exec) = plan.downcast_ref::<LazyMemoryExec>()
-            && let Some(node) =
-                protobuf::PhysicalPlanNode::try_from_lazy_memory_exec(exec)?
-        {
             return Ok(node);
         }
 
@@ -1456,221 +1457,6 @@ pub trait PhysicalPlanNodeExt: Sized {
                 None => e,
             })
     }
-
-    fn generate_series_name_to_str(name: protobuf::GenerateSeriesName) -> &'static str {
-        match name {
-            protobuf::GenerateSeriesName::GsGenerateSeries => "generate_series",
-            protobuf::GenerateSeriesName::GsRange => "range",
-        }
-    }
-
-    fn try_into_generate_series_physical_plan(
-        &self,
-        generate_series: &protobuf::GenerateSeriesNode,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema: SchemaRef = Arc::new(convert_required!(generate_series.schema)?);
-
-        let args = match &generate_series.args {
-            Some(protobuf::generate_series_node::Args::ContainsNull(args)) => {
-                GenSeriesArgs::ContainsNull {
-                    name: protobuf::PhysicalPlanNode::generate_series_name_to_str(
-                        args.name(),
-                    ),
-                }
-            }
-            Some(protobuf::generate_series_node::Args::Int64Args(args)) => {
-                GenSeriesArgs::Int64Args {
-                    start: args.start,
-                    end: args.end,
-                    step: args.step,
-                    include_end: args.include_end,
-                    name: protobuf::PhysicalPlanNode::generate_series_name_to_str(
-                        args.name(),
-                    ),
-                }
-            }
-            Some(protobuf::generate_series_node::Args::TimestampArgs(args)) => {
-                let step_proto = args.step.as_ref().ok_or_else(|| {
-                    internal_datafusion_err!("Missing step in TimestampArgs")
-                })?;
-                let step = IntervalMonthDayNanoType::make_value(
-                    step_proto.months,
-                    step_proto.days,
-                    step_proto.nanos,
-                );
-                GenSeriesArgs::TimestampArgs {
-                    start: args.start,
-                    end: args.end,
-                    step,
-                    tz: args.tz.as_ref().map(|s| Arc::from(s.as_str())),
-                    include_end: args.include_end,
-                    name: protobuf::PhysicalPlanNode::generate_series_name_to_str(
-                        args.name(),
-                    ),
-                }
-            }
-            Some(protobuf::generate_series_node::Args::DateArgs(args)) => {
-                let step_proto = args.step.as_ref().ok_or_else(|| {
-                    internal_datafusion_err!("Missing step in DateArgs")
-                })?;
-                let step = IntervalMonthDayNanoType::make_value(
-                    step_proto.months,
-                    step_proto.days,
-                    step_proto.nanos,
-                );
-                GenSeriesArgs::DateArgs {
-                    start: args.start,
-                    end: args.end,
-                    step,
-                    include_end: args.include_end,
-                    name: protobuf::PhysicalPlanNode::generate_series_name_to_str(
-                        args.name(),
-                    ),
-                }
-            }
-            None => return internal_err!("Missing args in GenerateSeriesNode"),
-        };
-
-        let table = GenerateSeriesTable::new(Arc::clone(&schema), args);
-        let target_batch_size = usize_from_wire(
-            generate_series.target_batch_size,
-            "GenerateSeriesNode",
-            "target_batch_size",
-        )?;
-        if target_batch_size == 0 {
-            return plan_err!(
-                "GenerateSeriesNode: target_batch_size must be greater than 0"
-            );
-        }
-        let generator = table.as_generator(target_batch_size)?;
-
-        Ok(Arc::new(LazyMemoryExec::try_new(schema, vec![generator])?))
-    }
-
-    fn str_to_generate_series_name(name: &str) -> Result<protobuf::GenerateSeriesName> {
-        match name {
-            "generate_series" => Ok(protobuf::GenerateSeriesName::GsGenerateSeries),
-            "range" => Ok(protobuf::GenerateSeriesName::GsRange),
-            _ => internal_err!("unknown name: {name}"),
-        }
-    }
-
-    fn try_from_lazy_memory_exec(
-        exec: &LazyMemoryExec,
-    ) -> Result<Option<protobuf::PhysicalPlanNode>> {
-        let generators = exec.generators();
-
-        // ensure we only have one generator
-        let [generator] = generators.as_slice() else {
-            return Ok(None);
-        };
-
-        let generator_guard = generator.read();
-
-        // Try to downcast to different generate_series types
-        if let Some(empty_gen) = generator_guard.as_any().downcast_ref::<Empty>() {
-            let schema = exec.schema();
-            let node = protobuf::GenerateSeriesNode {
-                schema: Some(schema.as_ref().try_into()?),
-                target_batch_size: 8192, // Default batch size
-                args: Some(protobuf::generate_series_node::Args::ContainsNull(
-                    protobuf::GenerateSeriesArgsContainsNull {
-                        name: protobuf::PhysicalPlanNode::str_to_generate_series_name(
-                            empty_gen.name(),
-                        )? as i32,
-                    },
-                )),
-            };
-
-            return Ok(Some(protobuf::PhysicalPlanNode {
-                physical_plan_type: Some(PhysicalPlanType::GenerateSeries(node)),
-            }));
-        }
-
-        let encode_target_batch_size =
-            |size| usize_to_wire::<u32>(size, "GenerateSeriesNode", "target_batch_size");
-        if let Some(int_64) = generator_guard
-            .as_any()
-            .downcast_ref::<GenericSeriesState<i64>>()
-        {
-            let schema = exec.schema();
-            let node = protobuf::GenerateSeriesNode {
-                schema: Some(schema.as_ref().try_into()?),
-                target_batch_size: encode_target_batch_size(int_64.batch_size())?,
-                args: Some(protobuf::generate_series_node::Args::Int64Args(
-                    protobuf::GenerateSeriesArgsInt64 {
-                        start: *int_64.start(),
-                        end: *int_64.end(),
-                        step: *int_64.step(),
-                        include_end: int_64.include_end(),
-                        name: protobuf::PhysicalPlanNode::str_to_generate_series_name(
-                            int_64.name(),
-                        )? as i32,
-                    },
-                )),
-            };
-
-            return Ok(Some(protobuf::PhysicalPlanNode {
-                physical_plan_type: Some(PhysicalPlanType::GenerateSeries(node)),
-            }));
-        }
-
-        if let Some(timestamp_args) = generator_guard
-            .as_any()
-            .downcast_ref::<GenericSeriesState<TimestampValue>>()
-        {
-            let schema = exec.schema();
-
-            let start = timestamp_args.start().value();
-            let end = timestamp_args.end().value();
-
-            let step_value = timestamp_args.step();
-
-            let step = Some(datafusion_proto_common::IntervalMonthDayNanoValue {
-                months: step_value.months,
-                days: step_value.days,
-                nanos: step_value.nanoseconds,
-            });
-            let include_end = timestamp_args.include_end();
-            let name = protobuf::PhysicalPlanNode::str_to_generate_series_name(
-                timestamp_args.name(),
-            )? as i32;
-
-            let args = match timestamp_args.current().tz_str() {
-                Some(tz) => protobuf::generate_series_node::Args::TimestampArgs(
-                    protobuf::GenerateSeriesArgsTimestamp {
-                        start,
-                        end,
-                        step,
-                        include_end,
-                        name,
-                        tz: Some(tz.to_string()),
-                    },
-                ),
-                None => protobuf::generate_series_node::Args::DateArgs(
-                    protobuf::GenerateSeriesArgsDate {
-                        start,
-                        end,
-                        step,
-                        include_end,
-                        name,
-                    },
-                ),
-            };
-
-            let node = protobuf::GenerateSeriesNode {
-                schema: Some(schema.as_ref().try_into()?),
-                target_batch_size: encode_target_batch_size(timestamp_args.batch_size())?,
-                args: Some(args),
-            };
-
-            return Ok(Some(protobuf::PhysicalPlanNode {
-                physical_plan_type: Some(PhysicalPlanType::GenerateSeries(node)),
-            }));
-        }
-
-        Ok(None)
-    }
 }
 
 impl PhysicalPlanNodeExt for protobuf::PhysicalPlanNode {
@@ -1748,6 +1534,13 @@ pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
 
     /// Decode a custom extension expression from `buf`.
     ///
+    /// Expressions can instead name themselves on the wire and be decoded by a
+    /// per-type decoder registered on the session — see
+    /// [`ExtensionExprFromProto`] and [`ExtensionExprFromProto::register_proto`]. That path
+    /// resolves by name rather than by codec registration order, so two crates
+    /// claiming the same name collide at registration. This method stays the
+    /// fallback for everything unnamed or unregistered.
+    ///
     /// `inputs` holds the already-decoded children carried in the
     /// `PhysicalExtensionExprNode.inputs` field. If the codec instead embeds
     /// nested `PhysicalExprNode`s *inside* `buf`, decode them through
@@ -1760,6 +1553,8 @@ pub trait PhysicalExtensionCodec: Debug + Send + Sync + Any {
     /// cache-hits on its `expr_id` and re-shares one `Arc<dyn PhysicalExpr>`.
     ///
     /// [`parse_physical_expr`]: crate::physical_plan::from_proto::parse_physical_expr
+    /// [`ExtensionExprFromProto`]: datafusion_physical_plan::proto::ExtensionExprFromProto
+    /// [`ExtensionExprFromProto::register_proto`]: datafusion_physical_plan::proto::ExtensionExprFromProto::register_proto
     fn try_decode_expr(
         &self,
         _buf: &[u8],
@@ -1885,9 +1680,10 @@ pub trait PhysicalProtoConverterExtension {
 }
 
 /// DataEncoderTuple captures the position of the encoder
-/// in the codec list that was used to encode the data and actual encoded data
+/// in the codec list that was used to encode the data and actual encoded data.
+/// Both composed codecs write it, so their payloads share one layout.
 #[derive(Clone, PartialEq, prost::Message)]
-struct DataEncoderTuple {
+pub(crate) struct DataEncoderTuple {
     /// The position of encoder used to encode data
     /// (to be used for decoding)
     #[prost(uint32, tag = 1)]
@@ -2023,6 +1819,51 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
 /// [`DynamicFilterPhysicalExpr`] are pushed down, it is important to preserve
 /// referential integrity).
 ///
+/// Because of this, a serialize and decode round trip with this converter
+/// makes a deep copy of a plan that can run at the same time as other copies.
+///
+/// # Example: copying a plan to run it more than once concurrently
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion::physical_plan::collect;
+/// # use datafusion::prelude::*;
+/// # use datafusion_common::Result;
+/// # use datafusion_proto::bytes::{
+/// #     physical_plan_from_bytes_with_proto_converter,
+/// #     physical_plan_to_bytes_with_proto_converter,
+/// # };
+/// # use datafusion_proto::physical_plan::{
+/// #     DeduplicatingProtoConverter, DefaultPhysicalExtensionCodec,
+/// # };
+/// # #[tokio::main]
+/// # async fn main() -> Result<()> {
+/// let ctx = SessionContext::new();
+/// let plan = ctx
+///     .sql("SELECT a FROM (VALUES (3), (1), (2)) t(a) ORDER BY a LIMIT 1")
+///     .await?
+///     .create_physical_plan()
+///     .await?;
+///
+/// let codec = DefaultPhysicalExtensionCodec {};
+/// let converter = DeduplicatingProtoConverter {};
+/// let bytes =
+///     physical_plan_to_bytes_with_proto_converter(Arc::clone(&plan), &codec, &converter)?;
+/// let task_ctx = ctx.task_ctx();
+/// let copy = || {
+///     physical_plan_from_bytes_with_proto_converter(&bytes, &task_ctx, &codec, &converter)
+/// };
+///
+/// // Each copy has its own state, such as its dynamic filters, so the copies
+/// // can run at the same time
+/// let (first, second) = (copy()?, copy()?);
+/// let (first, second) = tokio::try_join!(
+///     collect(first, ctx.task_ctx()),
+///     collect(second, ctx.task_ctx()),
+/// )?;
+/// assert_eq!(first, second);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// [`DynamicFilterPhysicalExpr`]: https://docs.rs/datafusion-physical-expr/latest/datafusion_physical_expr/expressions/struct.DynamicFilterPhysicalExpr.html
 #[derive(Debug, Default, Clone, Copy)]
@@ -2110,7 +1951,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = vec![];
         let mut encoder_position = None;
 
         // find the encoder
@@ -2120,16 +1961,32 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
         let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
+            let Some(last_error) = errors.pop() else {
+                return DataFusionError::NotImplemented(
                     "Empty list of composed codecs".to_owned(),
-                )
-            })
+                );
+            };
+            if errors.is_empty() {
+                return last_error;
+            }
+
+            let failures = errors
+                .iter()
+                .enumerate()
+                .map(|(position, err)| {
+                    format!("codec {position}: {}", err.strip_backtrace())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            last_error.context(format!(
+                "None of the {} composed codecs could encode the input\n{failures}",
+                errors.len() + 1
+            ))
         })?;
 
         // encode with encoder position
@@ -2339,4 +2196,239 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
                 .or_else(|_| self.ctx.codec().try_decode_udwf(name, &[])),
         }
     }
+
+    // The buffers live in the root decode context, so a scan and its
+    // `MaterializedCteExec` get the same buffer wherever they are in the plan.
+    fn materialized_cte_buffer(
+        &self,
+        encoded_id: u64,
+        name: &str,
+    ) -> Result<Arc<MaterializedCteBuffer>> {
+        Ok(self.ctx.materialized_cte_buffers.buffer(encoded_id, name))
+    }
+}
+
+/// Borrow a required message field, or fail with a protobuf error naming it.
+fn required<'a, T>(field: Option<&'a T>, message: &str, name: &str) -> Result<&'a T> {
+    field.ok_or_else(|| {
+        proto_error(format!("{message} is missing required field '{name}'"))
+    })
+}
+
+/// The error for an `extension` arm whose name has no registered decoder.
+///
+/// Lists what is registered, because the usual cause is a session configured
+/// on the writing side but not on the reading one.
+fn unregistered_extension_err(
+    kind: &str,
+    name: &str,
+    mut registered: Vec<&str>,
+) -> DataFusionError {
+    registered.sort_unstable();
+    let registered = if registered.is_empty() {
+        "none".to_string()
+    } else {
+        registered.join(", ")
+    };
+    DataFusionError::Plan(format!(
+        "No decoder is registered for the extension {kind} '{name}'. Register \
+         it in the ProtoDecoderRegistry attached to the decoding session's \
+         SessionConfig. Registered extension {kind} names: {registered}"
+    ))
+}
+
+/// Decode a `DataSourceExecNode`, dispatching on the source type.
+fn decode_data_source(
+    node: &protobuf::DataSourceExecNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use protobuf::data_source_node::SourceType;
+
+    let source = node
+        .source
+        .as_ref()
+        .and_then(|source| source.source_type.as_ref())
+        .ok_or_else(|| proto_error("DataSourceExecNode is missing its source"))?;
+    match source {
+        SourceType::File(scan) => {
+            let base = scan
+                .base
+                .as_ref()
+                .ok_or_else(|| proto_error("FileScanNode is missing its base"))?;
+            let file_source = scan
+                .source
+                .as_ref()
+                .and_then(|source| source.file_source_type.as_ref())
+                .ok_or_else(|| proto_error("FileScanNode is missing its source"))?;
+            decode_file_scan(base, file_source, ctx)
+        }
+        SourceType::Memory(node) => Ok(DataSourceExec::from_data_source(
+            MemorySourceConfig::try_from_proto_source(node, ctx)?,
+        )),
+        SourceType::Extension(ext) => {
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_source(registry, &ext.name, &ext.payload, ctx)
+            });
+            match decoded {
+                Some(source) => Ok(Arc::new(DataSourceExec::new(source?))),
+                None => Err(unregistered_extension_err(
+                    "DataSource",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSource>().collect())
+                        .unwrap_or_default(),
+                )),
+            }
+        }
+    }
+}
+
+/// Decode a file scan from its shared config and format-specific source.
+fn decode_file_scan(
+    base: &protobuf::FileScanExecConf,
+    source: &FileSourceType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let file_source = match source {
+        #[cfg(feature = "parquet")]
+        FileSourceType::Parquet(node) => {
+            ParquetSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileSourceType::Parquet(_) => {
+            return not_impl_err!(
+                "Unable to process a Parquet PhysicalPlan when the `parquet` feature is not enabled"
+            );
+        }
+        FileSourceType::Csv(node) => {
+            CsvSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        FileSourceType::Json(node) => {
+            JsonSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(feature = "avro")]
+        FileSourceType::Avro(node) => {
+            AvroSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        #[cfg(not(feature = "avro"))]
+        FileSourceType::Avro(_) => {
+            return not_impl_err!(
+                "Unable to process an Avro PhysicalPlan when the `avro` feature is not enabled"
+            );
+        }
+        FileSourceType::Arrow(node) => {
+            ArrowSource::try_from_proto_file_source(node, base, ctx)?
+        }
+        FileSourceType::Extension(ext) => {
+            let table_schema = FileScanConfig::parse_table_schema_from_proto(base)?;
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_file_source(
+                    registry,
+                    &ext.name,
+                    &ext.payload,
+                    &table_schema,
+                    ctx,
+                )
+            });
+            match decoded {
+                Some(source) => source?,
+                None => {
+                    return Err(unregistered_extension_err(
+                        "FileSource",
+                        &ext.name,
+                        registry
+                            .as_deref()
+                            .map(|registry| registry.names::<dyn FileSource>().collect())
+                            .unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+    };
+    Ok(DataSourceExec::from_data_source(
+        FileScanConfig::try_from_proto(base, ctx, file_source)?,
+    ))
+}
+
+/// Decode a `DataSinkExecNode`, dispatching on the built-in sink types.
+fn decode_data_sink(
+    node: &protobuf::DataSinkExecNode,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let protobuf::DataSinkExecNode {
+        input,
+        sink,
+        sort_order,
+    } = node;
+    // Report a missing input before a missing sink.
+    let input = required(input.as_deref(), "DataSinkExecNode", "input")?;
+    let sink = sink
+        .as_ref()
+        .and_then(|sink| sink.sink_type.as_ref())
+        .ok_or_else(|| proto_error("DataSinkExecNode is missing its sink"))?;
+    build_data_sink(
+        Some(input),
+        decode_sink_type(sink, ctx)?,
+        sort_order.as_ref(),
+        ctx,
+    )
+}
+
+/// Decode a `DataSinkNode` into its sink.
+fn decode_sink_type(
+    sink: &SinkType,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn DataSink>> {
+    Ok(match sink {
+        SinkType::Json(sink) => Arc::new(JsonSink::try_from(sink)?),
+        SinkType::Csv(sink) => Arc::new(CsvSink::try_from(sink)?),
+        #[cfg(feature = "parquet")]
+        SinkType::Parquet(sink) => Arc::new(ParquetSink::try_from(sink)?),
+        #[cfg(not(feature = "parquet"))]
+        SinkType::Parquet(_) => {
+            return not_impl_err!("ParquetSink requires the `parquet` feature");
+        }
+        SinkType::Extension(ext) => {
+            let registry = ctx
+                .task_ctx()
+                .session_config()
+                .get_extension::<ProtoDecoderRegistry>();
+            let decoded = registry.as_deref().and_then(|registry| {
+                decode_extension_data_sink(registry, &ext.name, &ext.payload, ctx)
+            });
+            return match decoded {
+                Some(sink) => sink,
+                None => Err(unregistered_extension_err(
+                    "DataSink",
+                    &ext.name,
+                    registry
+                        .as_deref()
+                        .map(|registry| registry.names::<dyn DataSink>().collect())
+                        .unwrap_or_default(),
+                )),
+            };
+        }
+    })
+}
+
+/// Wrap a decoded sink in a `DataSinkExec` over its decoded input.
+fn build_data_sink(
+    input: Option<&protobuf::PhysicalPlanNode>,
+    sink: Arc<dyn DataSink>,
+    sort_order: Option<&protobuf::PhysicalSortExprNodeCollection>,
+    ctx: &ExecutionPlanDecodeCtx<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let input = ctx.decode_required_child(input, "DataSinkExecNode", "input")?;
+    let sort_order =
+        DataSinkExec::decode_sort_order(sort_order, ctx, input.schema().as_ref())?;
+    Ok(Arc::new(DataSinkExec::new(input, sink, sort_order)))
 }

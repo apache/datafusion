@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ScalarUDFImpl`] definitions for `make_array` function.
 
@@ -23,19 +10,17 @@ use std::vec;
 use crate::utils::make_scalar_function;
 use arrow::array::{
     Array, ArrayData, ArrayRef, Capacities, GenericListArray, MutableArrayData,
-    NullArray, OffsetSizeTrait, new_null_array,
+    NullArray, OffsetSizeTrait, new_empty_array,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::datatypes::{DataType::Null, Field};
-use datafusion_common::utils::SingleRowListArrayBuilder;
-use datafusion_common::{Result, plan_err};
-use datafusion_expr::binary::{
-    try_type_union_resolution_with_struct, type_union_resolution,
-};
+use datafusion_common::metadata::coerced_fields_metadata;
+use datafusion_common::{DataFusionError, Result, internal_err, plan_datafusion_err};
+use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use datafusion_expr_common::sort_properties::ExprProperties;
 use datafusion_macros::user_doc;
@@ -106,8 +91,25 @@ impl ScalarUDFImpl for MakeArray {
         Ok(DataType::new_list(element_type, true))
     }
 
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        // Argument storage types have already been coerced to a common type.
+        let element_type = args
+            .arg_fields
+            .first()
+            .map_or(Null, |f| f.data_type().clone());
+        let metadata =
+            coerced_fields_metadata(args.arg_fields.iter().map(|f| f.as_ref()))?;
+        let element = metadata.add_to_field(Field::new_list_field(element_type, true));
+        Ok(Field::new(self.name(), DataType::List(Arc::new(element)), true).into())
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(make_array_inner)(&args.args)
+        let DataType::List(field) = args.return_type() else {
+            return internal_err!("incorrect make_array return type");
+        };
+        make_scalar_function(|arrays| {
+            array_array_with_field::<i32>(arrays, Arc::clone(field))
+        })(&args.args)
     }
 
     fn aliases(&self) -> &[String] {
@@ -130,19 +132,6 @@ impl ScalarUDFImpl for MakeArray {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
-}
-
-/// `make_array_inner` is the implementation of the `make_array` function.
-/// Constructs an array using the input `data` as `ArrayRef`.
-/// Returns a reference-counted `Array` instance result.
-pub(crate) fn make_array_inner(arrays: &[ArrayRef]) -> Result<ArrayRef> {
-    let data_type = arrays.iter().find_map(|arg| {
-        let arg_type = arg.data_type();
-        (!arg_type.is_null()).then_some(arg_type)
-    });
-
-    let data_type = data_type.unwrap_or(&Null);
-    array_array::<i32>(arrays, data_type.clone(), Field::LIST_FIELD_DEFAULT_NAME)
 }
 
 /// Convert zero or more [`ArrayRef`] of the same type into a
@@ -197,19 +186,29 @@ pub fn array_array<O: OffsetSizeTrait>(
     data_type: DataType,
     field_name: &str,
 ) -> Result<ArrayRef> {
+    array_array_with_field::<O>(args, Arc::new(Field::new(field_name, data_type, true)))
+}
+
+pub(crate) fn array_array_with_field<O: OffsetSizeTrait>(
+    args: &[ArrayRef],
+    field: FieldRef,
+) -> Result<ArrayRef> {
+    let data_type = field.data_type();
     if args.is_empty() {
-        // If input is empty, combined output is an empty array with `Null` data type
-        let array = new_null_array(&Null, 0);
-        return Ok(Arc::new(
-            SingleRowListArrayBuilder::new(array).build_list_array(),
-        ));
+        let values = new_empty_array(data_type);
+        return Ok(Arc::new(GenericListArray::<O>::try_new(
+            field,
+            OffsetBuffer::new_zeroed(1),
+            values,
+            None,
+        )?));
     }
 
     let mut data = Vec::with_capacity(args.len());
     let mut total_len = 0;
     for arg in args {
         let arg_data = if arg.as_any().is::<NullArray>() {
-            ArrayData::new_empty(&data_type)
+            ArrayData::new_empty(data_type)
         } else {
             arg.to_data()
         };
@@ -241,7 +240,7 @@ pub fn array_array<O: OffsetSizeTrait>(
     let data = mutable.freeze();
 
     Ok(Arc::new(GenericListArray::<O>::try_new(
-        Arc::new(Field::new(field_name, data_type, true)),
+        field,
         OffsetBuffer::new(offsets.into()),
         arrow::array::make_array(data),
         None,
@@ -249,17 +248,81 @@ pub fn array_array<O: OffsetSizeTrait>(
 }
 
 pub fn coerce_types_inner(arg_types: &[DataType], name: &str) -> Result<Vec<DataType>> {
-    if let Ok(unified) = try_type_union_resolution_with_struct(arg_types) {
-        return Ok(unified);
+    try_type_union_resolution(arg_types).map_err(|err| match err {
+        DataFusionError::Execution(_) => plan_datafusion_err!(
+            "Failed to unify argument types of {name}: [{}]",
+            arg_types.iter().join(", ")
+        ),
+        err => err,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Fields, Metadata};
+
+    #[test]
+    fn make_array_udf_return_type_preserves_type_only_contract() -> Result<()> {
+        let udf = make_array_udf();
+        assert_eq!(udf.return_type(&[])?, DataType::new_list(Null, true));
+        assert_eq!(
+            udf.return_type(&[DataType::Int32, DataType::Int32])?,
+            DataType::new_list(DataType::Int32, true),
+        );
+        let struct_type =
+            DataType::Struct(Fields::from(vec![Field::new("v", DataType::Utf8, false)]));
+        assert_eq!(
+            udf.return_type(std::slice::from_ref(&struct_type))?,
+            DataType::new_list(struct_type, true),
+        );
+        Ok(())
     }
 
-    if let Some(unified) = type_union_resolution(arg_types) {
-        Ok(vec![unified; arg_types.len()])
-    } else {
-        plan_err!(
-            "Failed to unify argument types of {}: [{}]",
-            name,
-            arg_types.iter().join(", ")
-        )
+    #[test]
+    fn empty_array_array_with_field_preserves_field_and_offset() -> Result<()> {
+        let field = Arc::new(
+            Field::new("element", DataType::Int32, false)
+                .with_metadata(Metadata::new().with("origin", "spark")),
+        );
+        let array = array_array_with_field::<i64>(&[], Arc::clone(&field))?;
+        assert_eq!(array.len(), 1);
+        assert_eq!(array.null_count(), 0);
+        assert_eq!(array.data_type(), &DataType::LargeList(field));
+        assert_eq!(array.as_list::<i64>().value_length(0), 0);
+
+        let array = array_array::<i64>(&[], DataType::Int32, "element")?;
+        assert_eq!(
+            array.data_type(),
+            &DataType::LargeList(Arc::new(Field::new("element", DataType::Int32, true),))
+        );
+        assert_eq!(array.as_list::<i64>().value_length(0), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn coerce_types_inner_propagates_metadata_conflict_and_maps_unification_error() {
+        let s1 = DataType::Struct(Fields::from(vec![
+            Field::new("v", DataType::Utf8, true)
+                .with_metadata(Metadata::new().with("ARROW:extension:name", "ext.a")),
+        ]));
+        let s2 = DataType::Struct(Fields::from(vec![
+            Field::new("v", DataType::Utf8, true)
+                .with_metadata(Metadata::new().with("ARROW:extension:name", "ext.b")),
+        ]));
+        let err = coerce_types_inner(&[s1, s2], "make_array").unwrap_err();
+        assert!(
+            matches!(&err, DataFusionError::Plan(msg) if msg.contains("ARROW:extension:name")),
+            "unexpected error: {err}"
+        );
+
+        let incompatible = [DataType::Boolean, DataType::Int64];
+        let err = coerce_types_inner(&incompatible, "custom_array").unwrap_err();
+        assert!(matches!(&err, DataFusionError::Plan(_)), "{err}");
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: Failed to unify argument types of custom_array: [Boolean, Int64]"
+        );
     }
 }

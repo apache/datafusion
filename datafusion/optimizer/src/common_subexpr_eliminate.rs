@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`CommonSubexprEliminate`] to avoid redundant computation of common sub-expressions
 
@@ -89,11 +76,22 @@ impl CommonSubexprEliminate {
             ..
         } = projection;
         let input = Arc::unwrap_or_clone(input);
-        self.try_unary_plan(expr, input, config)?
-            .map_data(|(new_expr, new_input)| {
-                Projection::try_new_with_schema(new_expr, Arc::new(new_input), schema)
-                    .map(LogicalPlan::Projection)
-            })
+        let rewritten = self.try_unary_plan(expr, input, config)?;
+        let transformed = rewritten.transformed;
+        rewritten.map_data(|(new_expr, new_input)| {
+            let new_input = Arc::new(new_input);
+            // The rewritten expressions keep their names, but their fields can
+            // differ: a CASE whose `WHEN x IS NOT NULL THEN x` guard is split
+            // into two common subexpressions can no longer be proven non-null.
+            // Derive the schema from the new expressions so it matches what
+            // the physical planner will compute from them.
+            if transformed {
+                Projection::try_new(new_expr, new_input)
+            } else {
+                Projection::try_new_with_schema(new_expr, new_input, schema)
+            }
+            .map(LogicalPlan::Projection)
+        })
     }
 
     fn try_optimize_sort(
@@ -580,13 +578,14 @@ impl OptimizerRule for CommonSubexprEliminate {
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Statement(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(_)
             | LogicalPlan::Distinct(_)
             | LogicalPlan::Extension(_)
             | LogicalPlan::Dml(_)
             | LogicalPlan::Copy(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::RecursiveQuery(_) => {
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::MaterializedCte(_) => {
                 // This rule handles recursion itself in a `ApplyOrder::TopDown` like
                 // manner. Process uncorrelated subqueries in expressions
                 // (e.g., Expr::ScalarSubquery), then direct children.
@@ -622,7 +621,6 @@ enum ExprMask {
     /// - [`Columns`](Expr::Column)
     /// - [`ScalarVariable`](Expr::ScalarVariable)
     /// - [`Alias`](Expr::Alias)
-    /// - [`Wildcard`](Expr::Wildcard)
     /// - [`AggregateFunction`](Expr::AggregateFunction)
     Normal,
 
@@ -662,6 +660,11 @@ impl CSEController for ExprCSEController<'_> {
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 func.conditional_arguments(args)
             }
+
+            // A lambda body runs once per element of its input, and not at all for
+            // an empty input. Extracting a body subexpression would run it for
+            // every row.
+            Expr::Lambda(lambda) => Some((vec![], vec![lambda.body.as_ref()])),
 
             // In case of `And` and `Or` the first child is surely executed, but we
             // account subexpressions as conditional in the second.
@@ -756,9 +759,12 @@ impl CSEController for ExprCSEController<'_> {
         }
     }
 
+    // `Lambda` and `LambdaVariable` are valid. A lambda variable only appears in
+    // the body of the lambda that binds it, and `conditional_children` marks every
+    // lambda body as conditional. So CSE never extracts a subtree with a lambda
+    // variable that the subtree does not bind.
     fn is_valid(node: &Expr) -> bool {
         !node.is_volatile_node()
-            && !matches!(node, Expr::Lambda(_) | Expr::LambdaVariable(_))
     }
 
     fn is_ignored(&self, node: &Expr) -> bool {
@@ -774,8 +780,6 @@ impl CSEController for ExprCSEController<'_> {
             return true;
         }
 
-        // TODO: remove the next line after `Expr::Wildcard` is removed
-        #[expect(deprecated)]
         let is_normal_minus_aggregates = matches!(
             node,
             // TODO: there's an argument for removing `Literal` from here,
@@ -787,7 +791,6 @@ impl CSEController for ExprCSEController<'_> {
                 | Expr::Column(..)
                 | Expr::ScalarVariable(..)
                 | Expr::Alias(..)
-                | Expr::Wildcard { .. }
                 | Expr::Lambda(_)
                 | Expr::LambdaVariable(_)
                 | Expr::WindowFunction(..)
@@ -901,11 +904,11 @@ mod test {
     use std::iter;
 
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_expr::logical_plan::{JoinType, table_scan};
+    use datafusion_expr::logical_plan::{JoinType, projection_schema, table_scan};
     use datafusion_expr::{
         AccumulatorFactoryFunction, AggregateUDF, ColumnarValue, ExprFunctionExt,
         ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF,
-        Volatility, WindowFunctionDefinition, grouping_set, is_null, not,
+        Volatility, WindowFunctionDefinition, grouping_set, is_null, not, when,
     };
     use datafusion_expr::{lit, logical_plan::builder::LogicalPlanBuilder};
 
@@ -2031,7 +2034,7 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @ "
-        Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)), COUNT(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS COUNT(test.a + test.b) FILTER (WHERE test.c > Int32(0))]]
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS count(test.a + test.b) FILTER (WHERE test.c > Int32(0))]]
           Projection: test.c > Int32(0) AS __common_expr_1, test.a, test.b, test.c
             TableScan: test
         "
@@ -2052,7 +2055,7 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @ "
-        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE test.c > Int32(0)), COUNT(__common_expr_1 AS test.a + test.b)]]
+        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(__common_expr_1 AS test.a + test.b)]]
           Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
             TableScan: test
         "
@@ -2166,6 +2169,410 @@ mod test {
           WindowAggr: windowExpr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_2 AS test.c > Int32(0)) PARTITION BY [__common_expr_1 AS test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, sum((test.a + test.b) * Int32(2)) FILTER (WHERE __common_expr_2 AS test.c > Int32(0)) PARTITION BY [__common_expr_1 AS test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS sum(test.a + test.b * Int32(2)) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
             Projection: test.a * test.b AS __common_expr_1, test.c > Int32(0) AS __common_expr_2, test.a, test.b, test.c
               TableScan: test
+        "
+        )
+    }
+
+    /// A projection rewritten by CSE carries the schema its new expressions
+    /// derive, not the one derived before the rewrite.
+    #[test]
+    fn projection_schema_follows_rewritten_exprs() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let table_scan = table_scan(Some("t"), &schema, None)?.build()?;
+        let a = || col("a") + lit(1);
+        let expr = when(a().is_not_null(), a())
+            .when(a().is_not_null(), a())
+            .otherwise(lit(0))?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![expr])?
+            .build()?;
+        // Before the rewrite the guard proves the CASE non-null.
+        assert!(!plan.schema().field(0).is_nullable());
+
+        let optimized = CommonSubexprEliminate::new()
+            .rewrite(plan, &OptimizerContext::new())?
+            .data;
+        let LogicalPlan::Projection(projection) = &optimized else {
+            panic!("expected a projection, got {optimized}");
+        };
+        let derived = projection_schema(&projection.input, &projection.expr)?;
+        assert_eq!(projection.schema.as_ref(), derived.as_ref());
+        Ok(())
+    }
+    /// A higher-order function stub that takes a value and a lambda.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct HigherOrderStub {
+        signature: datafusion_expr::HigherOrderSignature,
+    }
+
+    impl datafusion_expr::HigherOrderUDFImpl for HigherOrderStub {
+        fn name(&self) -> &str {
+            "hof"
+        }
+
+        fn signature(&self) -> &datafusion_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion_expr::ValueOrLambda<
+                arrow::datatypes::FieldRef,
+                Option<arrow::datatypes::FieldRef>,
+            >],
+        ) -> Result<datafusion_expr::LambdaParametersProgress> {
+            Ok(datafusion_expr::LambdaParametersProgress::Complete(vec![
+                vec![Arc::new(Field::new("", DataType::UInt32, true))],
+            ]))
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion_expr::HigherOrderReturnFieldArgs,
+        ) -> Result<arrow::datatypes::FieldRef> {
+            Ok(Arc::new(Field::new("", DataType::UInt32, true)))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::HigherOrderFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            unimplemented!()
+        }
+    }
+
+    fn hof(volatility: Volatility, value: Expr, lambda: Expr) -> Expr {
+        let func = datafusion_expr::HigherOrderUDF::new_from_impl(HigherOrderStub {
+            signature: datafusion_expr::HigherOrderSignature::any(2, volatility),
+        });
+        Expr::HigherOrderFunction(HigherOrderFunction::new(
+            Arc::new(func),
+            vec![value, lambda],
+        ))
+    }
+
+    fn lambda_var(name: &str) -> Expr {
+        Expr::LambdaVariable(datafusion_expr::expr::LambdaVariable::new(
+            name.to_string(),
+            Some(Arc::new(Field::new(name, DataType::UInt32, true))),
+        ))
+    }
+
+    #[test]
+    fn test_lambda_body_subexpression_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The lambda body runs once per element, and not at all for an empty
+        // list. Extracting `test.b + test.c` would run it for every row.
+        let common = col("b") + col("c");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                hof(
+                    Volatility::Immutable,
+                    col("a"),
+                    datafusion_expr::lambda(
+                        ["x"],
+                        lambda_var("x") + common.clone() + common,
+                    ),
+                )
+                .alias("c1"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> x + test.b + test.c + test.b + test.c) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("b")),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                common
+                    .clone()
+                    .eq(lit(1u32))
+                    .or(common.clone().eq(lit(2u32)))
+                    .or(common.eq(lit(3u32))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) OR __common_expr_1 = UInt32(2) OR __common_expr_1 = UInt32(3)
+            Projection: hof(test.a, (x) -> x + test.b) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_in_or_of_conjunctions_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The shape of https://github.com/apache/datafusion/issues/27631 after
+        // PushDownFilter. `u` is in the first leg of each `AND`, so it is
+        // extracted. `v` is only in the second legs, which are conditional, so
+        // it stays repeated.
+        let u = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("b")),
+        );
+        let v = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("c")),
+        );
+        let branch = |i: u32| u.clone().eq(lit(i)).and(v.clone().eq(lit(i)));
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(branch(1).or(branch(2)).or(branch(3)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) AND hof(test.a, (x) -> x + test.c) = UInt32(1) OR __common_expr_1 = UInt32(2) AND hof(test.a, (x) -> x + test.c) = UInt32(2) OR __common_expr_1 = UInt32(3) AND hof(test.a, (x) -> x + test.c) = UInt32(3)
+            Projection: hof(test.a, (x) -> x + test.b) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_ignoring_params_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], col("b") + lit(1u32)),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                common
+                    .clone()
+                    .eq(lit(1u32))
+                    .or(common.clone().eq(lit(2u32)))
+                    .or(common.eq(lit(3u32))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) OR __common_expr_1 = UInt32(2) OR __common_expr_1 = UInt32(3)
+            Projection: hof(test.a, (x) -> test.b + UInt32(1)) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_with_shadowed_parameter_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The inner lambda rebinds `x`, so the inner `x` is bound and the outer
+        // lambda is closed.
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(
+                ["x"],
+                hof(
+                    Volatility::Immutable,
+                    lambda_var("x"),
+                    datafusion_expr::lambda(["x"], lambda_var("x") + lit(1u32)),
+                ),
+            ),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (x) -> hof(x, (x) -> x + UInt32(1))) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_parameter_named_like_column_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The parameter `b` and the column `test.b` are different expressions.
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["b"], lambda_var("b") + col("b")),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (b) -> b + test.b) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_in_lambda_body_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The outer lambda body runs once per element, and not at all for an
+        // empty list. Extracting `inner` would run it for every row.
+        let inner = hof(
+            Volatility::Immutable,
+            col("b"),
+            datafusion_expr::lambda(["y"], lambda_var("y") + col("c")),
+        );
+        let outer = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], inner.clone() * inner),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![outer.alias("c1")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> hof(test.b, (y) -> y + test.c) * hof(test.b, (y) -> y + test.c)) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_variable_subtree_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // `x + test.b` is repeated in one body and across two identical
+        // lambdas. It references `x`, so only the whole call is extracted.
+        let body = (lambda_var("x") + col("b")) * (lambda_var("x") + col("b"));
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], body),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (x) -> (x + test.b) * (x + test.b)) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambdas_with_swapped_params_not_merged() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let body = lambda_var("x") - lambda_var("y");
+        let xy = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x", "y"], body.clone()),
+        );
+        let yx = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["y", "x"], body),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![xy.alias("c1"), yx.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x, y) -> x - y) AS c1, hof(test.a, (y, x) -> x - y) AS c2
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_with_outer_variable_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The inner `hof` references `x`, which the outer lambda binds. Extracting
+        // the inner `hof` would detach `x` from its binder.
+        let inner = hof(
+            Volatility::Immutable,
+            col("b"),
+            datafusion_expr::lambda(["y"], lambda_var("x") + lambda_var("y")),
+        );
+        let outer = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], inner.clone() * inner),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![outer.alias("c1")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> hof(test.b, (y) -> x + y) * hof(test.b, (y) -> x + y)) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_volatile_lambda_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let rand = rand_func().call(vec![]);
+        let not_extracted = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + rand),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                not_extracted.clone().alias("c1"),
+                not_extracted.alias("c2"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> x + random()) AS c1, hof(test.a, (x) -> x + random()) AS c2
+          TableScan: test
         "
         )
     }

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Expression simplification API
 
@@ -29,6 +16,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::nested_struct::has_one_of_more_common_fields;
 use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err,
@@ -36,7 +24,7 @@ use datafusion_common::{
 use datafusion_common::{
     HashMap,
     cast::{as_large_list_array, as_list_array},
-    metadata::FieldMetadata,
+    metadata::{FieldMetadata, coerced_fields_metadata},
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use datafusion_expr::expr::HigherOrderFunction;
@@ -59,18 +47,16 @@ use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionP
 use super::inlist_simplifier::ShortenInListSimplifier;
 use super::utils::*;
 use crate::simplify_expressions::SimplifyContext;
-use crate::simplify_expressions::regex::simplify_regex_expr;
-use crate::simplify_expressions::unwrap_cast::{
-    is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary,
-    is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist,
-    unwrap_cast_in_comparison_for_binary,
+use crate::simplify_expressions::cast_preimage::{
+    rewrite_cast_predicate_for_binary, rewrite_cast_predicate_for_inlist,
+    supports_cast_predicate_for_binary, supports_cast_predicate_for_inlist,
 };
+use crate::simplify_expressions::regex::simplify_regex_expr;
 use crate::{
     analyzer::type_coercion::TypeCoercionRewriter,
     simplify_expressions::udf_preimage::rewrite_with_preimage,
 };
 use datafusion_expr::expr_rewriter::rewrite_with_guarantees_map;
-use datafusion_expr_common::casts::try_cast_literal_to_type;
 use indexmap::IndexSet;
 use regex::{Error as RegexError, Regex, RegexBuilder};
 
@@ -117,6 +103,12 @@ pub struct ExprSimplifier {
     max_simplifier_cycles: u32,
 }
 
+/// Largest `IN` list considered for expansion into binary comparisons.
+///
+/// The final decision also accounts for the measured performance of the column
+/// representation and whether the list values are literals.
+/// See [PR #25187](https://github.com/apache/datafusion/pull/25187) for the
+/// benchmark evidence.
 pub const THRESHOLD_INLINE_INLIST: usize = 3;
 pub const DEFAULT_MAX_SIMPLIFIER_CYCLES: u32 = 3;
 
@@ -196,10 +188,15 @@ impl ExprSimplifier {
         &self,
         mut expr: Expr,
     ) -> Result<(Transformed<Expr>, u32)> {
+        if self.guarantees.is_empty() && is_trivially_simplified(&expr) {
+            return Ok((Transformed::no(expr), 1));
+        }
+
         let mut simplifier = Simplifier::new(&self.info);
         let config_options = Some(Arc::clone(self.info.config_options()));
         let mut const_evaluator = ConstEvaluator::try_new(config_options)?;
-        let mut shorten_in_list_simplifier = ShortenInListSimplifier::new();
+        let mut shorten_in_list_simplifier =
+            ShortenInListSimplifier::new(self.info.schema());
         let guarantees_map: HashMap<&Expr, &NullableInterval> =
             self.guarantees.iter().map(|(k, v)| (k, v)).collect();
 
@@ -219,7 +216,11 @@ impl ExprSimplifier {
                 .rewrite(&mut const_evaluator)?
                 .transform_data(|expr| expr.rewrite(&mut simplifier))?
                 .transform_data(|expr| {
-                    rewrite_with_guarantees_map(expr, &guarantees_map)
+                    if guarantees_map.is_empty() {
+                        Ok(Transformed::no(expr))
+                    } else {
+                        rewrite_with_guarantees_map(expr, &guarantees_map)
+                    }
                 })?;
             expr = data;
             num_cycles += 1;
@@ -243,7 +244,7 @@ impl ExprSimplifier {
     /// See the [type coercion module](datafusion_expr::type_coercion)
     /// documentation for more details on type coercion
     pub fn coerce(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        let mut expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
+        let expr_rewrite = TypeCoercionRewriter::new(schema).with_session_time_zone(
             self.info
                 .config_options()
                 .execution
@@ -251,7 +252,7 @@ impl ExprSimplifier {
                 .as_ref()
                 .map(|tz| tz.as_str()),
         );
-        expr.rewrite(&mut expr_rewrite).data()
+        expr_rewrite.coerce_expr(expr)
     }
 
     /// Input guarantees about the values of columns.
@@ -633,8 +634,6 @@ impl ConstEvaluator {
         // added they can be checked for their ability to be evaluated
         // at plan time
         match expr {
-            // TODO: remove the next line after `Expr::Wildcard` is removed
-            #[expect(deprecated)]
             Expr::AggregateFunction { .. }
             | Expr::ScalarVariable(_, _)
             | Expr::Column(_)
@@ -645,7 +644,6 @@ impl ConstEvaluator {
             | Expr::ScalarSubquery(_)
             | Expr::WindowFunction { .. }
             | Expr::GroupingSet(_)
-            | Expr::Wildcard { .. }
             | Expr::Placeholder(_) => false,
             Expr::ScalarFunction(ScalarFunction { func, .. }) => {
                 Self::volatility_ok(func.signature().volatility)
@@ -1490,7 +1488,60 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 .iter()
                 .any(|(when, _)| is_true(when.as_ref()) || is_false(when.as_ref())) =>
             {
-                let out_type = info.get_data_type(&when_then_expr[0].1)?;
+                // Dropping a branch must not change the field metadata of the CASE,
+                // which merges the metadata of all its value branches. Each branch's
+                // field is read once, before any branch is dropped.
+                let schema = info.schema().as_ref();
+                let fields = when_then_expr
+                    .iter()
+                    .map(|(_, then)| then.as_ref())
+                    .chain(else_expr.as_deref())
+                    .map(|expr| expr.to_field(schema).map(|(_, field)| field))
+                    .collect::<Result<Vec<_>>>()?;
+                let metadata =
+                    coerced_fields_metadata(fields.iter().map(|f| f.as_ref()))?;
+
+                // The value branches that are left, as indices into `fields`: the THEN
+                // of each WHEN that is not false, up to the first WHEN true, whose THEN
+                // becomes the ELSE
+                let first_true = when_then_expr
+                    .iter()
+                    .position(|(when, _)| is_true(when.as_ref()));
+                let mut kept = (0..first_true.unwrap_or(when_then_expr.len()))
+                    .filter(|&i| !is_false(when_then_expr[i].0.as_ref()))
+                    .collect::<Vec<_>>();
+                let new_else = first_true
+                    .or_else(|| else_expr.is_some().then_some(when_then_expr.len()));
+                let keeps_metadata = match (kept.is_empty(), new_else) {
+                    // A literal takes the CASE's field metadata, such as an extension type
+                    (true, None) => true,
+                    (true, Some(i)) => {
+                        let branch = when_then_expr
+                            .get(i)
+                            .map(|(_, then)| then)
+                            .or(else_expr.as_ref());
+                        matches!(branch.map(|e| e.as_ref()), Some(Expr::Literal(..)))
+                            || FieldMetadata::new_from_field(&fields[i]) == metadata
+                    }
+                    (false, _) => {
+                        kept.extend(new_else);
+                        coerced_fields_metadata(kept.iter().map(|&i| fields[i].as_ref()))?
+                            == metadata
+                    }
+                };
+                if !keeps_metadata {
+                    return Ok(Transformed::no(Expr::Case(Case {
+                        expr: None,
+                        when_then_expr,
+                        else_expr,
+                    })));
+                }
+                let data_type = fields
+                    .iter()
+                    .map(|f| f.data_type())
+                    .find(|t| !t.is_null())
+                    .unwrap_or(&DataType::Null);
+
                 let mut new_when_then_expr = Vec::with_capacity(when_then_expr.len());
 
                 for (when, then) in when_then_expr.into_iter() {
@@ -1506,23 +1557,27 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 }
 
                 // Exclude CASE statement altogether if there are no when-then expressions left
-                if new_when_then_expr.is_empty() {
-                    // CASE WHEN false THEN A ELSE B END --> B
-                    if let Some(else_expr) = else_expr {
-                        return Ok(Transformed::yes(*else_expr));
+                let simplified = match (new_when_then_expr.is_empty(), else_expr) {
                     // CASE WHEN false THEN A END --> NULL
-                    } else {
-                        let null =
-                            Expr::Literal(ScalarValue::try_new_null(&out_type)?, None);
-                        return Ok(Transformed::yes(null));
+                    (true, None) => {
+                        Expr::Literal(ScalarValue::try_new_null(data_type)?, None)
                     }
-                }
+                    // CASE WHEN false THEN A ELSE B END --> B
+                    (true, Some(else_expr)) => *else_expr,
+                    (false, else_expr) => Expr::Case(Case {
+                        expr: None,
+                        when_then_expr: new_when_then_expr,
+                        else_expr,
+                    }),
+                };
 
-                Transformed::yes(Expr::Case(Case {
-                    expr: None,
-                    when_then_expr: new_when_then_expr,
-                    else_expr,
-                }))
+                match simplified {
+                    Expr::Literal(value, _) => Transformed::yes(Expr::Literal(
+                        value,
+                        (!metadata.is_empty()).then_some(metadata),
+                    )),
+                    simplified => Transformed::yes(simplified),
+                }
             }
 
             // CASE
@@ -1549,7 +1604,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     || (when_then_expr.iter().all(|(_, then)| is_bool_lit(then))
                         && when_then_expr.iter().filter(|(_, then)| is_true(then)).count() < 3))
                 && info.is_boolean_type(&when_then_expr[0].1)?
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref())
+                && !case_branch_has_metadata(&when_then_expr, else_expr.as_deref(), info)? =>
             {
                 // String disjunction of all the when predicates encountered so far. Not nullable.
                 let mut filter_expr = lit(false);
@@ -1607,7 +1663,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .count()
                     < 3
                 && else_expr.as_deref().is_none_or(is_bool_lit)
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref())
+                && !case_branch_has_metadata(&when_then_expr, else_expr.as_deref(), info)? =>
             {
                 Transformed::yes(
                     Expr::Case(Case {
@@ -1622,6 +1679,66 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .not(),
                 )
             }
+            // CASE
+            //  WHEN <expr> = 'a' THEN A
+            //  WHEN <expr> = 'b' THEN B,
+            //  ...
+            //  ELSE C,
+            // END
+            //
+            // If `<expr>` is immutable, can be turned into:
+            //
+            // CASE <expr>
+            //   WHEN 'a' THEN A
+            //   WHEN 'b' THEN B
+            //   ...
+            //   ELSE C
+            // END
+            Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr,
+            }) if when_then_expr.len() >= 2
+                && let Some((head, _)) =
+                    when_then_expr.first().and_then(|(e, _)| as_eq_literal(e))
+                && !head.is_volatile()
+                && when_then_expr.iter().skip(1).all(|(when, _)| {
+                    as_eq_literal(when).is_some_and(|(when, _)| when == head)
+                }) =>
+            {
+                let mut head = None;
+                let mut new_when_then = Vec::with_capacity(when_then_expr.len());
+
+                for (when, then) in when_then_expr {
+                    let (op, lit) = match *when {
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&right) => (left, right),
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&left) => (right, left),
+                        _ => {
+                            return internal_err!(
+                                "Verified that every `when` matches is `op` = `lit`"
+                            );
+                        }
+                    };
+
+                    head.get_or_insert(op);
+                    new_when_then.push((lit, then));
+                }
+
+                Transformed::yes(Expr::Case(Case {
+                    expr: head,
+                    when_then_expr: new_when_then,
+                    else_expr,
+                }))
+            }
+
             Expr::ScalarFunction(ScalarFunction { func: udf, args }) => {
                 match udf.simplify(args, info)? {
                     ExprSimplifyResult::Original(args) => {
@@ -1658,12 +1775,12 @@ impl TreeNodeRewriter for Simplifier<'_> {
             // a between 3 and 5  -->  a >= 3 AND a <=5
             // a not between 3 and 5  -->  a < 3 OR a > 5
             Expr::Between(between) => Transformed::yes(if between.negated {
-                let l = *between.expr.clone();
+                let l = between.expr.as_ref().clone();
                 let r = *between.expr;
                 or(l.lt(*between.low), r.gt(*between.high))
             } else {
                 and(
-                    between.expr.clone().gt_eq(*between.low),
+                    between.expr.as_ref().clone().gt_eq(*between.low),
                     between.expr.lt_eq(*between.high),
                 )
             }),
@@ -1814,7 +1931,6 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }) if are_inlist_and_eq(left.as_ref(), right.as_ref()) => {
                 let lhs = to_inlist(*left).unwrap();
                 let rhs = to_inlist(*right).unwrap();
-                #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                 // Expr contains Arc with interior mutability but is intentionally used as hash key
                 let mut seen: HashSet<Expr> =
                     HashSet::with_capacity(lhs.list.len() + rhs.list.len());
@@ -1991,28 +2107,27 @@ impl TreeNodeRewriter for Simplifier<'_> {
             }
 
             // =======================================
-            // unwrap_cast_in_comparison
+            // cast_predicate_in_comparison
             // =======================================
             //
             // For case:
             // try_cast/cast(expr as data_type) op literal
             Expr::BinaryExpr(BinaryExpr { left, op, right })
-                if is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary(
-                    info, &left, op, &right,
-                ) && op.supports_propagation() =>
+                if supports_cast_predicate_for_binary(info, &left, op, &right)
+                    && op.supports_propagation() =>
             {
-                unwrap_cast_in_comparison_for_binary(info, *left, *right, op)?
+                rewrite_cast_predicate_for_binary(info, *left, *right, op)?
             }
             // literal op try_cast/cast(expr as data_type)
             // -->
             // try_cast/cast(expr as data_type) op_swap literal
             Expr::BinaryExpr(BinaryExpr { left, op, right })
-                if is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary(
-                    info, &right, op, &left,
-                ) && op.supports_propagation()
-                    && op.swap().is_some() =>
+                if op.supports_propagation()
+                    && op.swap().is_some_and(|swapped| {
+                        supports_cast_predicate_for_binary(info, &right, swapped, &left)
+                    }) =>
             {
-                unwrap_cast_in_comparison_for_binary(
+                rewrite_cast_predicate_for_binary(
                     info,
                     *right,
                     *left,
@@ -2022,52 +2137,11 @@ impl TreeNodeRewriter for Simplifier<'_> {
             // For case:
             // try_cast/cast(expr as left_type) in (expr1,expr2,expr3)
             Expr::InList(InList {
-                expr: mut left,
+                expr,
                 list,
                 negated,
-            }) if is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist(
-                info, &left, &list,
-            ) =>
-            {
-                let (Expr::TryCast(TryCast {
-                    expr: left_expr, ..
-                })
-                | Expr::Cast(Cast {
-                    expr: left_expr, ..
-                })) = left.as_mut()
-                else {
-                    return internal_err!("Expect cast expr, but got {:?}", left)?;
-                };
-
-                let expr_type = info.get_data_type(left_expr)?;
-                let right_exprs = list
-                    .into_iter()
-                    .map(|right| {
-                        match right {
-                            Expr::Literal(right_lit_value, _) => {
-                                // if the right_lit_value can be casted to the type of internal_left_expr
-                                // we need to unwrap the cast for cast/try_cast expr, and add cast to the literal
-                                let Some(value) = try_cast_literal_to_type(&right_lit_value, &expr_type) else {
-                                    internal_err!(
-                                        "Can't cast the list expr {:?} to type {}",
-                                        right_lit_value, &expr_type
-                                    )?
-                                };
-                                Ok(lit(value))
-                            }
-                            other_expr => internal_err!(
-                                "Only support literal expr to optimize, but the expr is {:?}",
-                                &other_expr
-                            ),
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                Transformed::yes(Expr::InList(InList {
-                    expr: std::mem::take(left_expr),
-                    list: right_exprs,
-                    negated,
-                }))
+            }) if supports_cast_predicate_for_inlist(info, &expr, &list) => {
+                rewrite_cast_predicate_for_inlist(info, *expr, list, negated)?
             }
 
             // =======================================
@@ -2182,6 +2256,11 @@ fn get_preimage(
     if func.signature().volatility != Volatility::Immutable {
         return Ok(PreimageResult::None);
     }
+    // We can get duplicate expressions due to preimage rewrites due to volatile arguments
+    if args.iter().any(Expr::is_volatile) {
+        return Ok(PreimageResult::None);
+    }
+
     func.preimage(args, right_expr, info)
 }
 
@@ -2247,7 +2326,6 @@ impl<'a> StringScalar<'a> {
     }
 }
 
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
     let lhs_set: HashSet<&Expr> = iter_conjunction(lhs).collect();
     iter_conjunction(rhs).any(|e| lhs_set.contains(&e) && !e.is_volatile())
@@ -2279,8 +2357,9 @@ fn are_inlist_and_eq_and_match_neg(
 fn inlists_have_set_comparable_literals(left: &Expr, right: &Expr) -> bool {
     match (left, right) {
         (Expr::InList(l), Expr::InList(r)) => l.list.iter().chain(&r.list).all(|item| {
-            item.as_literal()
-                .is_some_and(|value| !value.is_null() && !value.data_type().is_floating())
+            item.as_literal().is_some_and(|value| {
+                !value.is_null() && !has_float_leaf(&value.data_type())
+            })
         }),
         _ => false,
     }
@@ -2310,12 +2389,12 @@ fn as_inlist(expr: &'_ Expr) -> Option<Cow<'_, InList>> {
             match (left.as_ref(), right.as_ref()) {
                 (Expr::Column(_), Expr::Literal(_, _)) => Some(Cow::Owned(InList {
                     expr: left.clone(),
-                    list: vec![*right.clone()],
+                    list: vec![right.as_ref().clone()],
                     negated: false,
                 })),
                 (Expr::Literal(_, _), Expr::Column(_)) => Some(Cow::Owned(InList {
                     expr: right.clone(),
-                    list: vec![*left.clone()],
+                    list: vec![left.as_ref().clone()],
                     negated: false,
                 })),
                 _ => None,
@@ -2351,7 +2430,6 @@ fn to_inlist(expr: Expr) -> Option<InList> {
 
 /// Return the union of two inlist expressions
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_union(mut l1: InList, l2: InList, negated: bool) -> Result<Expr> {
     // extend the list in l1 with the elements in l2 that are not already in l1
     let l1_items: HashSet<_> = l1.list.iter().collect();
@@ -2370,7 +2448,6 @@ fn inlist_union(mut l1: InList, l2: InList, negated: bool) -> Result<Expr> {
 
 /// Return the intersection of two inlist expressions
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_intersection(mut l1: InList, l2: &InList, negated: bool) -> Result<Expr> {
     let l2_items = l2.list.iter().collect::<HashSet<_>>();
 
@@ -2387,7 +2464,6 @@ fn inlist_intersection(mut l1: InList, l2: &InList, negated: bool) -> Result<Exp
 
 /// Return the all items in l1 that are not in l2
 /// maintaining the order of the elements in the two lists
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn inlist_except(mut l1: InList, l2: &InList) -> Result<Expr> {
     let l2_items = l2.list.iter().collect::<HashSet<_>>();
 
@@ -2440,6 +2516,25 @@ fn can_lower_case_to_boolean(
         .iter()
         .all(|(when, then)| is_leaf(when) && is_leaf(then))
         && else_expr.is_none_or(is_leaf)
+}
+
+/// Whether a value branch of a CASE has field metadata, which AND/OR cannot keep
+fn case_branch_has_metadata(
+    when_then_expr: &[(Box<Expr>, Box<Expr>)],
+    else_expr: Option<&Expr>,
+    info: &SimplifyContext,
+) -> Result<bool> {
+    let branches = when_then_expr
+        .iter()
+        .map(|(_, then)| then.as_ref())
+        .chain(else_expr);
+    for expr in branches {
+        let (_, field) = expr.to_field(info.schema().as_ref())?;
+        if !field.metadata().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns expression testing a boolean `expr` for being exactly `true` (not `false` or NULL).
@@ -2499,6 +2594,7 @@ mod tests {
         interval_arithmetic::Interval,
         *,
     };
+    use datafusion_functions::string::{lower::LowerFunc, uuid::UuidFunc};
     use datafusion_functions_window_common::field::WindowUDFFieldArgs;
     use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
     use datafusion_physical_expr::PhysicalExpr;
@@ -4352,18 +4448,15 @@ mod tests {
         // CASE WHEN c2 THEN true ELSE c2
         // -->
         // c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(
                     Box::new(col("c2_non_null").not_eq(lit(false))),
                     Box::new(lit("ok").eq(lit("ok"))),
                 )],
                 Some(Box::new(col("c2_non_null").eq(lit(true)))),
-            )))),
+            ))),
             col("c2_non_null")
         );
 
@@ -4377,11 +4470,11 @@ mod tests {
             Some(Box::new(col("c2"))),
         ));
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c2").is_null()), Box::new(lit(true)),)],
                 Some(Box::new(col("c2"))),
-            )))),
+            ))),
             expected
         );
 
@@ -4389,18 +4482,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND FALSE) OR (NOT(c1 OR c2) AND TRUE)
         // --> c1 OR (NOT(c1) AND NOT(c2))
         // --> c1 OR NOT(c2)
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4408,18 +4498,15 @@ mod tests {
         // --> c1 OR (NOT(c1) AND c2 AND TRUE) OR (NOT(c1 OR c2) AND FALSE)
         // --> c1 OR (NOT(c1) AND c2)
         // --> c1 OR c2
-        //
-        // Need to call simplify 2x due to
-        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
-            simplify(simplify(Expr::Case(Case::new(
+            simplify(Expr::Case(Case::new(
                 None,
                 vec![
                     (Box::new(col("c1_non_null")), Box::new(lit(true)),),
                     (Box::new(col("c2_non_null")), Box::new(lit(false)),),
                 ],
                 Some(Box::new(lit(true))),
-            )))),
+            ))),
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
@@ -4436,7 +4523,7 @@ mod tests {
                 Some(Box::new(lit(false))),
             )),
         ] {
-            assert_eq!(simplify(simplify(expr.clone())), expr);
+            assert_eq!(simplify(expr.clone()), expr);
         }
     }
 
@@ -4632,6 +4719,203 @@ mod tests {
             Some(Box::new(lit(2))),
         ));
         assert_eq!(simplify(expr.clone()), expr);
+    }
+
+    #[test]
+    fn simplify_expr_case_keeps_field_metadata() -> Result<()> {
+        let metadata = FieldMetadata::from(HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "a.type".to_string(),
+        )]));
+        let schema = Arc::new(DFSchema::from_unqualified_fields(
+            vec![
+                metadata.add_to_field(Field::new("ext", DataType::Utf8, true)),
+                Field::new("plain", DataType::Utf8, true),
+                metadata.add_to_field(Field::new("flag", DataType::Boolean, true)),
+                Field::new("b1", DataType::Boolean, true),
+                Field::new("b2", DataType::Boolean, true),
+                Field::new("b3", DataType::Boolean, true),
+            ]
+            .into(),
+            HashMap::new(),
+        )?);
+        let simplifier =
+            ExprSimplifier::new(SimplifyContext::builder().with_schema(schema).build());
+
+        // A CASE that simplifies to a literal gives it the CASE's metadata
+        let to_literal = [
+            // CASE WHEN false THEN ext END --> NULL
+            (
+                Case::new(
+                    None,
+                    vec![(Box::new(lit(false)), Box::new(col("ext")))],
+                    None,
+                ),
+                ScalarValue::Utf8(None),
+            ),
+            // CASE WHEN false THEN ext ELSE NULL END --> NULL
+            (
+                Case::new(
+                    None,
+                    vec![(Box::new(lit(false)), Box::new(col("ext")))],
+                    Some(Box::new(Expr::Literal(ScalarValue::Utf8(None), None))),
+                ),
+                ScalarValue::Utf8(None),
+            ),
+            // CASE WHEN true THEN 'x' ELSE ext END --> 'x'
+            (
+                Case::new(
+                    None,
+                    vec![(Box::new(lit(true)), Box::new(lit("x")))],
+                    Some(Box::new(col("ext"))),
+                ),
+                ScalarValue::from("x"),
+            ),
+        ];
+        for (case, expected) in to_literal {
+            assert_eq!(
+                simplifier.simplify(Expr::Case(case))?,
+                Expr::Literal(expected, Some(metadata.clone()))
+            );
+        }
+
+        // Dropping a branch without metadata still simplifies, also when the metadata
+        // comes from the ELSE:
+        // CASE WHEN b1 THEN plain WHEN false THEN plain ELSE ext END
+        //   --> CASE WHEN b1 THEN plain ELSE ext END
+        assert_eq!(
+            simplifier.simplify(Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(col("b1")), Box::new(col("plain"))),
+                    (Box::new(lit(false)), Box::new(col("plain"))),
+                ],
+                Some(Box::new(col("ext"))),
+            )))?,
+            Expr::Case(Case::new(
+                None,
+                vec![(Box::new(col("b1")), Box::new(col("plain")))],
+                Some(Box::new(col("ext"))),
+            ))
+        );
+
+        // Rewrites that would drop the metadata of a branch leave the CASE as is
+        let unchanged = [
+            // CASE WHEN false THEN ext ELSE plain END
+            Case::new(
+                None,
+                vec![(Box::new(lit(false)), Box::new(col("ext")))],
+                Some(Box::new(col("plain"))),
+            ),
+            // CASE WHEN true THEN plain ELSE ext END
+            Case::new(
+                None,
+                vec![(Box::new(lit(true)), Box::new(col("plain")))],
+                Some(Box::new(col("ext"))),
+            ),
+            // CASE WHEN b1 THEN plain WHEN false THEN ext END
+            Case::new(
+                None,
+                vec![
+                    (Box::new(col("b1")), Box::new(col("plain"))),
+                    (Box::new(lit(false)), Box::new(col("ext"))),
+                ],
+                None,
+            ),
+            // CASE WHEN b1 THEN flag END, which AND/OR cannot express with metadata
+            Case::new(
+                None,
+                vec![(Box::new(col("b1")), Box::new(col("flag")))],
+                None,
+            ),
+            // CASE WHEN b1 THEN true WHEN b2 THEN true WHEN b3 THEN true ELSE false END,
+            // with metadata on the first THEN, which NOT(CASE ...) cannot keep
+            Case::new(
+                None,
+                vec![
+                    (
+                        Box::new(col("b1")),
+                        Box::new(Expr::Literal(
+                            ScalarValue::Boolean(Some(true)),
+                            Some(metadata.clone()),
+                        )),
+                    ),
+                    (Box::new(col("b2")), Box::new(lit(true))),
+                    (Box::new(col("b3")), Box::new(lit(true))),
+                ],
+                Some(Box::new(lit(false))),
+            ),
+        ];
+        for case in unchanged {
+            let expr = Expr::Case(case);
+            assert_eq!(simplifier.simplify(expr.clone())?, expr);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simplify_expr_case_when_repeated_when() {
+        // Non volatile function
+        // CASE
+        //  lower(C1) == 'a' THEN A
+        //  lower(C1) == 'b' THEN B
+        //  lower(C1) == 'c' THEN C
+        //  ELSE D
+        // DONE
+        // ->
+        // CASE lower(C1)
+        //  'a' THEN A
+        //  'b' THEN B
+        //  'c' THEN C
+        //  ELSE D
+        // DONE
+
+        let lower = |e: Expr| -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(LowerFunc::default())),
+                args: vec![e],
+            })
+        };
+        assert_eq!(
+            simplify(Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(lower(col("c1")).eq(lit("a"))), Box::new(lit("A"))),
+                    (Box::new(lower(col("c1")).eq(lit("b"))), Box::new(lit("B"))),
+                    (Box::new(lower(col("c1")).eq(lit("c"))), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))),
+            Expr::Case(Case::new(
+                Some(Box::new(lower(col("c1")))),
+                vec![
+                    (Box::new(lit("a")), Box::new(lit("A"))),
+                    (Box::new(lit("b")), Box::new(lit("B"))),
+                    (Box::new(lit("c")), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))
+        );
+
+        // volatile expression does not get simplified
+        let uuid = || -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(UuidFunc::default())),
+                args: vec![],
+            })
+        };
+
+        let input = Expr::Case(Case::new(
+            None,
+            vec![
+                (Box::new(uuid().eq(lit("a"))), Box::new(lit("A"))),
+                (Box::new(uuid().eq(lit("b"))), Box::new(lit("B"))),
+                (Box::new(uuid().eq(lit("c"))), Box::new(lit("C"))),
+            ],
+            Some(Box::new(lit("D"))),
+        ));
+
+        assert_eq!(simplify(input.clone()), input);
     }
 
     #[test]
@@ -4913,10 +5197,10 @@ mod tests {
         assert_eq!(simplify(expr.clone()), expr);
     }
 
-    fn assert_inlist_simplification_result(
+    fn assert_simplification_preserves_results(
         expr: Expr,
         batch: &RecordBatch,
-        expected: Vec<bool>,
+        expected: impl Into<BooleanArray>,
     ) -> Result<()> {
         let schema = batch.schema().to_dfschema_ref()?;
         let simplifier = ExprSimplifier::new(
@@ -4939,8 +5223,21 @@ mod tests {
         };
         let original_result = evaluate(&original)?;
         let actual = evaluate(&simplified)?;
-        assert_eq!(original_result.as_ref(), actual.as_ref());
-        assert_eq!(actual.as_boolean(), &BooleanArray::from(expected));
+
+        assert_eq!(
+            original_result.as_ref(),
+            actual.as_ref(),
+            "Original expression: {original:?}\n\\
+             Simplified expression: {simplified:?}\n\\
+             Input schema: {schema:?}"
+        );
+
+        assert_eq!(
+            actual.as_boolean(),
+            &expected.into(),
+            "Original expression: {original:?}\n\\
+             Input schema: {schema:?}"
+        );
         Ok(())
     }
 
@@ -4976,7 +5273,7 @@ mod tests {
             (left(false).or(right(false)), vec![true, true, true]),
             (left(true).and(right(true)), vec![false, false, false]),
         ] {
-            assert_inlist_simplification_result(expr, &batch, expected)?;
+            assert_simplification_preserves_results(expr, &batch, expected)?;
         }
 
         // Coercion must precede structural comparison of mixed integer literals.
@@ -4986,7 +5283,76 @@ mod tests {
                 vec![lit(1i64), lit(3i64), lit(12i64), lit(13i64)],
                 false,
             ));
-        assert_inlist_simplification_result(expr, &batch, vec![true, false, false])
+        assert_simplification_preserves_results(expr, &batch, vec![true, false, false])
+    }
+
+    #[test]
+    fn simplify_signed_zero_conjunctions_preserve_results() -> Result<()> {
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let values = arrow::compute::cast(
+                &Float64Array::from(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(1.5),
+                    Some(-1.5),
+                    None,
+                    Some(f64::NAN),
+                ]),
+                &data_type,
+            )?;
+            let schema = Arc::new(Schema::new(vec![Field::new("f", data_type, true)]));
+            let batch = RecordBatch::try_new(schema, vec![values])?;
+            let zero = |value: f64| {
+                ScalarValue::Float64(Some(value))
+                    .cast_to(batch.schema().field(0).data_type())
+                    .map(lit)
+            };
+            let (pos, neg) = (zero(0.0)?, zero(-0.0)?);
+            let f = col("f");
+            // NULL input gives NULL, NaN is not equal to zero
+            let true_for_zeros = vec![
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            let false_unless_null = vec![
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            for (a, b) in [(pos.clone(), neg.clone()), (neg, pos)] {
+                let eq = |lit: &Expr| f.clone().eq(lit.clone());
+                let ne = |lit: &Expr| f.clone().not_eq(lit.clone());
+                let in_list =
+                    |lit: &Expr, negated| f.clone().in_list(vec![lit.clone()], negated);
+                for (expr, expected) in [
+                    (eq(&a).and(eq(&b)), &true_for_zeros),
+                    (eq(&a).and(ne(&b)), &false_unless_null),
+                    (ne(&b).and(eq(&a)), &false_unless_null),
+                    (
+                        in_list(&a, false).and(in_list(&b, true)),
+                        &false_unless_null,
+                    ),
+                    (
+                        in_list(&b, true).and(in_list(&a, false)),
+                        &false_unless_null,
+                    ),
+                ] {
+                    assert_simplification_preserves_results(
+                        expr,
+                        &batch,
+                        expected.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -5006,6 +5372,8 @@ mod tests {
             };
             let left_list = literals(&[0.0, 1.0, 2.0, 3.0])?;
             let right_list = literals(&[-0.0, 4.0, 5.0, 6.0])?;
+            let retains_short_lists =
+                matches!(data_type, DataType::Float32 | DataType::Float64);
             let schema = Arc::new(Schema::new(vec![Field::new("x", data_type, false)]));
             let batch = RecordBatch::try_new(schema, vec![values])?;
             let schema = batch.schema().to_dfschema_ref()?;
@@ -5030,7 +5398,7 @@ mod tests {
                     (left(true).or(right(true)), vec![false, false]),
                 ] {
                     let simplified = simplifier.simplify(expr.clone())?;
-                    if list_len > THRESHOLD_INLINE_INLIST {
+                    if list_len > THRESHOLD_INLINE_INLIST || retains_short_lists {
                         // Floating-point literals must bypass structural set rewrites.
                         assert_eq!(simplified, expr);
                     } else {
@@ -5096,6 +5464,80 @@ mod tests {
                 left.or(right)
             };
             assert_eq!(simplify_no_canonicalize(expr.clone()), expr);
+        }
+    }
+
+    #[test]
+    fn simplify_short_inlist_types() {
+        for (data_type, retain_short) in [
+            (DataType::Int32, true),
+            (DataType::Int64, true),
+            (DataType::UInt64, true),
+            (DataType::Float32, true),
+            (DataType::Float64, true),
+            (DataType::FixedSizeBinary(1), true),
+            (DataType::FixedSizeBinary(2), true),
+            (DataType::FixedSizeBinary(4), true),
+            (DataType::FixedSizeBinary(8), true),
+            (DataType::FixedSizeBinary(16), true),
+            (DataType::Float16, false),
+            (DataType::FixedSizeBinary(3), false),
+            (DataType::Utf8View, false),
+            (
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Float64),
+                ),
+                false,
+            ),
+        ] {
+            let values = (1..=3)
+                .map(|value| {
+                    lit(match &data_type {
+                        DataType::FixedSizeBinary(width) => ScalarValue::FixedSizeBinary(
+                            *width,
+                            Some(vec![value; *width as usize]),
+                        ),
+                        DataType::Utf8View => {
+                            ScalarValue::Utf8View(Some(value.to_string()))
+                        }
+                        _ => ScalarValue::Int32(Some(i32::from(value)))
+                            .cast_to(&data_type)
+                            .unwrap(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let schema = Schema::new(vec![Field::new("value", data_type.clone(), true)])
+                .to_dfschema_ref()
+                .unwrap();
+            let simplifier = ExprSimplifier::new(
+                SimplifyContext::builder().with_schema(schema).build(),
+            );
+            for list_len in [2, 3] {
+                for negated in [false, true] {
+                    let expr =
+                        in_list(col("value"), values[..list_len].to_vec(), negated);
+                    let simplified = simplifier.simplify(expr.clone()).unwrap();
+                    if retain_short {
+                        assert_eq!(simplified, expr, "{data_type:?}");
+                    } else {
+                        let op = if negated { Operator::And } else { Operator::Or };
+                        assert!(
+                            matches!(simplified, Expr::BinaryExpr(binary) if binary.op == op),
+                            "{data_type:?}, list_len={list_len}, negated={negated}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simplify_short_inlist_coerced_literals() {
+        for negated in [false, true] {
+            let expr = in_list(col("c3"), vec![lit(1_i32), lit(2_i32)], negated);
+            let expected = in_list(col("c3"), vec![lit(1_i64), lit(2_i64)], negated);
+            assert_eq!(simplify(coerce(expr)), expected);
         }
     }
 

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Explicit immutable build reuse for embedding executors.
 
@@ -32,13 +19,16 @@ use datafusion_execution::memory_pool::MemoryPool;
 /// and non-spilling INNER joins. Residual conditions belong to each consuming
 /// join; null-aware joins remain unsupported.
 ///
+/// Preparation chooses the index and executor. Every consumer uses that executor,
+/// even if its migration setting differs from preparation.
+///
 /// Hash-join gathers copy supported build columns into output buffers,
 /// including contiguous selections. Output batches can therefore outlive this
 /// object without retaining unaccounted cached payload. View, dictionary and
 /// nested build columns remain unsupported. UTF-8 and fixed-size binary keys
 /// use hash-table membership filters instead of copying range or IN-list values.
 pub struct PreparedHashJoinBuild {
-    build: Arc<JoinBuildData>,
+    build: JoinBuildData,
     keys: Vec<usize>,
     null_equality: NullEquality,
 }
@@ -47,7 +37,7 @@ impl fmt::Debug for PreparedHashJoinBuild {
     /// Describe immutable metadata without dumping table contents.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedHashJoinBuild")
-            .field("schema", &self.build.batch.schema())
+            .field("schema", &self.build.batch().schema())
             .field("keys", &self.keys)
             .field("rows", &self.num_rows())
             .field("reserved_bytes", &self.reserved_bytes())
@@ -58,32 +48,46 @@ impl fmt::Debug for PreparedHashJoinBuild {
 impl PreparedHashJoinBuild {
     /// Return the retained build reservation, excluding all per-probe state.
     pub fn reserved_bytes(&self) -> usize {
-        self.build.reservation.size()
+        self.build.reservation().size() + self.build.map_reserved_bytes()
     }
 
     /// Return the complete build row count, including duplicate and null keys.
     pub fn num_rows(&self) -> usize {
-        self.build.batch.num_rows()
+        self.build.batch().num_rows()
     }
 
-    /// Create independent mutable state for one consuming join.
-    pub(super) fn probe_data(&self, probe_threads: usize) -> JoinLeftData {
-        JoinLeftData {
-            build: Arc::clone(&self.build),
-            null_aware_scope_map: None,
-            null_value_build_rows: None,
+    pub(super) fn is_regular(&self) -> bool {
+        matches!(&self.build, JoinBuildData::Regular(_))
+    }
+
+    /// Create independent mutable state for one consuming legacy join.
+    pub(super) fn probe_data(&self, probe_threads: usize) -> Result<JoinLeftData> {
+        let JoinBuildData::Legacy(build) = &self.build else {
+            return internal_err!("Regular prepared build requires the regular executor");
+        };
+        Ok(JoinLeftData {
+            build: Arc::clone(build),
+            // Prepared builds exclude null-aware joins.
+            not_in: None,
             visited_indices_bitmap: Mutex::new(BooleanBufferBuilder::new(0)),
-            null_indices_bitmap: Mutex::new(BooleanBufferBuilder::new(0)),
             probe_completion: ProbeCompletion::new(probe_threads),
-            build_side_has_null: false,
-        }
+        })
+    }
+
+    /// Create independent [`RegularJoinLeftData`] for one consuming regular join.
+    /// Prepared builds currently support INNER only, so no unmatched-row state is needed.
+    pub(super) fn regular_probe_data(&self) -> Result<RegularJoinLeftData> {
+        let JoinBuildData::Regular(build) = &self.build else {
+            return internal_err!("Legacy prepared build requires the legacy executor");
+        };
+        Ok(RegularJoinLeftData::new(Arc::clone(build), None, 0))
     }
 
     /// Validate the build descriptor and current execution restrictions without
     /// consuming input or modifying either plan. Cache identity is caller-owned.
     pub(super) fn validate(&self, join: &HashJoinExec) -> Result<()> {
         let keys = prepared_key_indices(join)?;
-        if join.left.schema() != self.build.batch.schema()
+        if join.left.schema() != self.build.batch().schema()
             || keys != self.keys
             || join.null_equality != self.null_equality
         {
@@ -120,8 +124,10 @@ impl HashJoinExec {
     ///   embedding executor. This method does not provide a cache.
     ///
     /// Errors and cancellation release unfinished work. `config` controls
-    /// perfect-map and dynamic-filter choices. Byte keys use hash membership
-    /// to avoid copying payloads into range bounds and IN-list literals.
+    /// the index, executor, perfect-map and dynamic-filter choices. The prepared
+    /// build selects each consumer's executor independently of the consumer's
+    /// `enable_migration_hash_join` setting. Byte keys use hash membership to
+    /// avoid copying payloads into range bounds and IN-list literals.
     /// Consumer-local dynamic-filter allocations are outside this reservation.
     ///
     /// # Example
@@ -184,6 +190,7 @@ impl HashJoinExec {
         let count = MetricBuilder::new(&metrics_set)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, 0);
         let reservation = MemoryConsumer::new("PreparedHashJoinBuild").register(&pool);
+        let regular = config.execution.enable_migration_hash_join;
         let data = collect_left_input(
             self.random_state.random_state().clone(),
             input,
@@ -197,8 +204,8 @@ impl HashJoinExec {
             self.null_equality,
             None,
             count,
-            Count::new(),
             BuildMode::Prepared,
+            regular,
         )
         .await?;
         Ok(Arc::new(PreparedHashJoinBuild {
@@ -249,14 +256,15 @@ pub(super) fn prepared_copy_bytes(batches: &[RecordBatch]) -> Result<usize> {
         .ok_or_else(overflow)
 }
 
-/// Bound hashes and flat-key null masks for the largest input batch.
+/// Bound hashes and flat-key null masks for the largest slice the hash map is
+/// filled from.
 pub(super) fn prepared_scratch_bytes(
-    max_batch_rows: usize,
+    chunk_rows: usize,
     num_keys: usize,
     null_equality: NullEquality,
 ) -> Result<usize> {
     let overflow = || exec_datafusion_err!("Prepared hash-join scratch size overflow");
-    let hash_bytes = max_batch_rows
+    let hash_bytes = chunk_rows
         .checked_mul(size_of::<u64>())
         .ok_or_else(overflow)?;
     if null_equality == NullEquality::NullEqualsNull {
@@ -264,7 +272,7 @@ pub(super) fn prepared_scratch_bytes(
     }
     // Allow one logical null mask per key plus the combined mask.
     let masks = num_keys.checked_add(1).ok_or_else(overflow)?;
-    let mask_bytes = max_batch_rows
+    let mask_bytes = chunk_rows
         .div_ceil(8)
         .checked_add(64)
         .and_then(|bytes| bytes.checked_mul(masks))
@@ -306,8 +314,8 @@ impl HashJoinExecBuilder {
     ///   executions. An existing expression handle is preserved for its probe
     ///   consumers, while the build-report accumulator is reset.
     /// * Retain a prepared-build lease if a dynamic-filter expression outlives
-    ///   this plan. Its array/map references preserve allocation lifetime, but
-    ///   the lease is what preserves the corresponding memory charge.
+    ///   this plan. The map carries its own charge, but the IN-list arrays
+    ///   share the build batch, and the lease is what preserves their charge.
     /// * Attach after physical optimizations that rewrite the build child.
     ///   Probe-only rewrites must preserve the attached join's `left()`; replacing
     ///   it or making incompatible key, mode, or join-type changes fails.

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Resolution of expressions against a Parquet file's schema into a
 //! [`ParquetReadPlan`]: the leaf-level [`ProjectionMask`] to install on the
@@ -223,20 +210,20 @@ impl<'schema> PushdownChecker<'schema> {
     }
 
     /// Checks whether a struct's root column exists in the file schema and, if so,
-    /// records its index so the entire struct is decoded for filter evaluation.
+    /// records its index and accessed field path for filter evaluation.
     ///
     /// This is called when we see a `get_field` expression that resolves to a
-    /// primitive leaf type. We only need the *root* column index because the
-    /// Parquet reader decodes all leaves of a struct together.
+    /// primitive leaf type. Only the Struct field prefix is recorded; any
+    /// runtime lookups (e.g. Map keys) require that field's entire subtree.
     ///
     /// # Example
     ///
-    /// Given file schema `{a: Int32, s: Struct(foo: Utf8, bar: Int64)}` and the
-    /// expression `get_field(s, 'foo') = 'hello'`:
+    /// Given file schema `{a: Int32, s: Struct(foo: Map(Utf8, Utf8), bar: Int64)}`
+    /// and the expression `get_field(get_field(s, 'foo'), 'en') = 'hello'`:
     ///
     /// - `column_name` = `"s"` (the root struct column)
     /// - `file_schema.index_of("s")` returns `1`
-    /// - We push `1` into `required_columns`
+    /// - We record `1` and `["foo"]` in `struct_field_accesses`
     /// - Return `None` (no issue — traversal continues in the caller)
     ///
     /// If `"s"` is not in the file schema (e.g. a projected-away column), we set
@@ -244,12 +231,31 @@ impl<'schema> PushdownChecker<'schema> {
     fn check_struct_field_column(
         &mut self,
         column_name: &str,
-        field_path: Vec<String>,
+        mut field_path: Vec<String>,
     ) -> Option<TreeNodeRecursion> {
         let Ok(idx) = self.file_schema.index_of(column_name) else {
             self.projected_columns = true;
             return Some(TreeNodeRecursion::Jump);
         };
+
+        let root_type = self.file_schema.field(idx).data_type();
+        let struct_prefix_len = field_path
+            .iter()
+            .scan(root_type, |data_type, name| {
+                let DataType::Struct(fields) = *data_type else {
+                    return None;
+                };
+                let (_, field) = fields.find(name)?;
+                *data_type = field.data_type();
+                Some(())
+            })
+            .count();
+
+        // Drop runtime lookup keys.
+        // For example, ["foo", "en"] becomes ["foo"],
+        // selecting the Map's entire subtree
+        // so the key lookup can be evaluated at runtime.
+        field_path.truncate(struct_prefix_len);
 
         self.struct_field_accesses.push(StructFieldAccess {
             root_index: idx,
@@ -361,6 +367,11 @@ impl<'schema> PushdownChecker<'schema> {
     /// 1. The data type is a list variant (List, LargeList, or FixedSizeList)
     /// 2. The expression contains supported list predicates (e.g., array_has_all)
     fn is_nested_type_supported(&self, data_type: &DataType) -> bool {
+        // A projection reads every leaf under a struct-valued `get_field`
+        // path. Row filters still require a primitive result.
+        if self.collect_cast_accesses && matches!(data_type, DataType::Struct(_)) {
+            return true;
+        }
         let is_list = matches!(
             data_type,
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
@@ -467,9 +478,15 @@ impl TreeNodeVisitor<'_> for PushdownChecker<'_> {
                         None => {
                             // Could not resolve field path — fall back to
                             // reading the entire struct root column.
-                            if let Some(recursion) =
-                                self.check_single_column(column.name())
-                            {
+                            let recursion = self.check_single_column(column.name());
+                            // A non-literal key, such as a map lookup by
+                            // `arrow_typeof(id)`, can reference other columns.
+                            // The `Jump` below skips the children, so visit
+                            // the keys here to keep those columns in the scan.
+                            for key in &args[1..] {
+                                key.visit(self)?;
+                            }
+                            if let Some(recursion) = recursion {
                                 return Ok(recursion);
                             }
                         }

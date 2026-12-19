@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Defines the cross join plan for loading the left side of the cross join
 //! and producing batches in parallel for the right partitions
@@ -23,7 +10,7 @@ use std::sync::Arc;
 
 use super::utils::{
     BuildProbeJoinMetrics, OnceAsync, OnceFut, adjust_right_output_partitioning,
-    reorder_output_after_swap,
+    build_join_schema, reorder_output_after_swap,
 };
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -41,7 +28,7 @@ use crate::{
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Fields, Schema, SchemaRef};
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
@@ -104,23 +91,11 @@ pub struct CrossJoinExec {
 impl CrossJoinExec {
     /// Create a new [CrossJoinExec].
     pub fn new(left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>) -> Self {
-        // left then right
-        let (all_columns, metadata) = {
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let left_fields = left_schema.fields().iter();
-            let right_fields = right_schema.fields().iter();
-
-            let mut metadata = left_schema.metadata().clone();
-            metadata.extend(right_schema.metadata().clone());
-
-            (
-                left_fields.chain(right_fields).cloned().collect::<Fields>(),
-                metadata,
-            )
-        };
-
-        let schema = Arc::new(Schema::new(all_columns).with_metadata(metadata));
+        // Use the shared helper (inner join) so metadata merges the same way as
+        // the logical plan; merging it here independently let schemas diverge.
+        let (schema, _) =
+            build_join_schema(&left.schema(), &right.schema(), &JoinType::Inner);
+        let schema = Arc::new(schema);
         let cache = Self::compute_properties(&left, &right, Arc::clone(&schema)).unwrap();
 
         CrossJoinExec {
@@ -149,13 +124,15 @@ impl CrossJoinExec {
         right: &Arc<dyn ExecutionPlan>,
         schema: SchemaRef,
     ) -> Result<PlanProperties> {
-        // Calculate equivalence properties
+        // Calculate equivalence properties. A cross join is an inner join
+        // without keys: no side is padded with NULLs, so the constants of
+        // both sides still hold.
         // TODO: Check equivalence properties of cross join, it may preserve
         //       ordering in some cases.
         let eq_properties = join_equivalence_properties(
             left.equivalence_properties().clone(),
             right.equivalence_properties().clone(),
-            &JoinType::Full,
+            &JoinType::Inner,
             schema,
             &[false, false],
             None,
@@ -717,9 +694,39 @@ mod tests {
         TestMemoryExec, assert_join_metrics, build_table_i32, build_table_scan_i32,
     };
 
+    use arrow::datatypes::{DataType, Field};
     use datafusion_common::{assert_contains, test_util::batches_to_sort_string};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use insta::assert_snapshot;
+    use std::collections::HashMap;
+
+    // On a conflicting schema-metadata key, the cross join keeps the LEFT value,
+    // matching `build_join_schema` and the logical plan (mirrors the per-join-type
+    // metadata tests #16221 added in joins/utils.rs and the logical builder.rs).
+    #[test]
+    fn cross_join_schema_metadata_is_left_biased() {
+        let input = |field: &str, meta_value: &str| {
+            let schema = Arc::new(
+                Schema::new(vec![Field::new(field, DataType::Int32, false)])
+                    .with_metadata(HashMap::from([(
+                        String::from("metadata_key"),
+                        String::from(meta_value),
+                    )])),
+            );
+            TestMemoryExec::try_new_exec(&[vec![]], schema, None).unwrap()
+        };
+
+        let join =
+            CrossJoinExec::new(input("a", "left value"), input("b", "right value"));
+
+        assert_eq!(
+            join.schema()
+                .metadata()
+                .get("metadata_key")
+                .map(String::as_str),
+            Some("left value"),
+        );
+    }
 
     async fn join_collect(
         left: Arc<dyn ExecutionPlan>,

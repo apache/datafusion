@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`DynamicFileCatalog`] that creates tables from file paths
 
@@ -90,17 +77,20 @@ impl DynamicFileCatalogProvider {
 }
 
 impl CatalogProvider for DynamicFileCatalogProvider {
-    fn schema_names(&self) -> Vec<String> {
+    fn schema_names(&self) -> datafusion_common::Result<Vec<String>> {
         self.inner.schema_names()
     }
 
-    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        self.inner.schema(name).map(|schema| {
+    fn schema(
+        &self,
+        name: &str,
+    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
+        Ok(self.inner.schema(name)?.map(|schema| {
             Arc::new(DynamicFileSchemaProvider::new(
                 schema,
                 Arc::clone(&self.factory),
             )) as _
-        })
+        }))
     }
 
     fn register_schema(
@@ -132,11 +122,23 @@ impl DynamicFileSchemaProvider {
     ) -> Self {
         Self { inner, factory }
     }
+
+    /// Returns the wrapped schema provider.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn inner(&self) -> &dyn SchemaProvider {
+        self.inner.as_ref()
+    }
 }
 
 #[async_trait]
 impl SchemaProvider for DynamicFileSchemaProvider {
-    fn table_names(&self) -> Vec<String> {
+    fn table_names(&self) -> datafusion_common::Result<Vec<String>> {
         self.inner.table_names()
     }
 
@@ -166,7 +168,7 @@ impl SchemaProvider for DynamicFileSchemaProvider {
         self.inner.deregister_table(name)
     }
 
-    fn table_exist(&self, name: &str) -> bool {
+    fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
         self.inner.table_exist(name)
     }
 }

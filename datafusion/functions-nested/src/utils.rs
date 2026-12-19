@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! array function utils
 
@@ -30,6 +17,7 @@ use datafusion_common::cast::{
     as_fixed_size_list_array, as_float64_array, as_generic_list_array,
     as_large_list_array, as_large_list_view_array, as_list_array, as_list_view_array,
 };
+use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::utils::{offset_span, offset_span_len};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 
@@ -159,39 +147,56 @@ impl<I: Iterator<Item = u64>> SetBitCounter<I> {
     }
 }
 
-/// Computes the return type of a function that produces a list with the same
-/// inner field as `array_type`, plus an element that may be null when
-/// `element_nullable` is set.
+/// Returns a list type of the same variant (`List`/`LargeList`) and inner field
+/// name as `array_type`, with inner field nullability widened when
+/// `element_field` is nullable and inner field metadata merged with
+/// `element_field` via [`coerced_fields_metadata`].
 ///
-/// The inner field is carried over from `array_type` verbatim — name, metadata
-/// and all — so that the type promised at planning time is the one the kernel
-/// can actually build. Its nullability is widened when `element_nullable` is
-/// set, because a nullable new element may introduce nulls into a list whose
-/// elements were previously declared non-nullable.
+/// `element_first` controls argument precedence when merging metadata (`true`
+/// for `array_prepend`, `false` for `array_append` and `array_replace*`).
 ///
 /// Types other than `List`/`LargeList` are returned unchanged; callers handle
 /// `Null` themselves and the kernels reject anything else at execution time.
 pub(crate) fn list_type_with_element(
     array_type: &DataType,
-    element_nullable: bool,
-) -> DataType {
+    element_field: &Field,
+    element_first: bool,
+) -> Result<DataType> {
     match array_type {
-        DataType::List(field) => {
-            DataType::List(widen_nullability(field, element_nullable))
-        }
-        DataType::LargeList(field) => {
-            DataType::LargeList(widen_nullability(field, element_nullable))
-        }
-        other => other.clone(),
+        DataType::List(field) => Ok(DataType::List(merge_element_into_list_field(
+            field,
+            element_field,
+            element_first,
+        )?)),
+        DataType::LargeList(field) => Ok(DataType::LargeList(
+            merge_element_into_list_field(field, element_field, element_first)?,
+        )),
+        other => Ok(other.clone()),
     }
 }
 
-fn widen_nullability(field: &FieldRef, nullable: bool) -> FieldRef {
-    if nullable && !field.is_nullable() {
-        Arc::new(field.as_ref().clone().with_nullable(true))
+fn merge_element_into_list_field(
+    list_field: &FieldRef,
+    element_field: &Field,
+    element_first: bool,
+) -> Result<FieldRef> {
+    let fields = if element_first {
+        [element_field, list_field.as_ref()]
     } else {
-        Arc::clone(field)
+        [list_field.as_ref(), element_field]
+    };
+    let metadata = coerced_fields_metadata(fields)?;
+    let nullable = list_field.is_nullable() || element_field.is_nullable();
+    if list_field.is_nullable() == nullable && list_field.metadata() == metadata.inner() {
+        return Ok(Arc::clone(list_field));
     }
+    Ok(Arc::new(
+        list_field
+            .as_ref()
+            .clone()
+            .with_nullable(nullable)
+            .with_metadata(metadata.into_inner()),
+    ))
 }
 
 /// Extracts the inner field of a `List`/`LargeList` type, so that a kernel can
@@ -259,8 +264,12 @@ where
     }
 }
 
+/// Wraps each argument in extra list levels until all have the same number of
+/// dimensions. With `keep_null_rows`, a null row stays null; otherwise it is
+/// wrapped into a list holding one null element.
 pub(crate) fn align_array_dimensions<O: OffsetSizeTrait>(
     args: Vec<ArrayRef>,
+    keep_null_rows: bool,
 ) -> Result<Vec<ArrayRef>> {
     let args_ndim = args
         .iter()
@@ -279,12 +288,17 @@ pub(crate) fn align_array_dimensions<O: OffsetSizeTrait>(
                     let data_type = aligned_array.data_type().to_owned();
                     let array_lengths = std::iter::repeat_n(1, aligned_array.len());
                     let offsets = OffsetBuffer::<O>::from_lengths(array_lengths);
+                    let nulls = if keep_null_rows {
+                        aligned_array.nulls().cloned()
+                    } else {
+                        None
+                    };
 
                     aligned_array = Arc::new(GenericListArray::<O>::try_new(
                         Arc::new(Field::new_list_field(data_type, true)),
                         offsets,
                         aligned_array,
-                        None,
+                        nulls,
                     )?)
                 }
                 Ok(aligned_array)
@@ -447,7 +461,7 @@ pub(crate) fn get_map_entry_field(data_type: &DataType) -> Result<&Fields> {
                 }
             }
         }
-        _ => internal_err!("Expected a Map type, got {data_type}"),
+        _ => plan_err!("Expected a Map type, got {data_type}"),
     }
 }
 
@@ -793,10 +807,10 @@ pub(crate) mod tests {
             SingleRowListArrayBuilder::new(Arc::clone(&array1d_2)).build_list_array(),
         );
 
-        let res = align_array_dimensions::<i32>(vec![
-            array1d_1.to_owned(),
-            array2d_2.to_owned(),
-        ])
+        let res = align_array_dimensions::<i32>(
+            vec![array1d_1.to_owned(), array2d_2.to_owned()],
+            false,
+        )
         .unwrap();
 
         let expected = as_list_array(&array2d_1).unwrap();
@@ -811,7 +825,8 @@ pub(crate) mod tests {
             Arc::new(SingleRowListArrayBuilder::new(array2d_1).build_list_array());
         let array3d_2: ArrayRef =
             Arc::new(SingleRowListArrayBuilder::new(array2d_2).build_list_array());
-        let res = align_array_dimensions::<i32>(vec![array1d_1, array3d_2]).unwrap();
+        let res =
+            align_array_dimensions::<i32>(vec![array1d_1, array3d_2], false).unwrap();
 
         let expected = as_list_array(&array3d_1).unwrap();
         let expected_dim = datafusion_common::utils::list_ndims(array3d_1.data_type());
@@ -820,6 +835,45 @@ pub(crate) mod tests {
             datafusion_common::utils::list_ndims(res[0].data_type()),
             expected_dim
         );
+    }
+
+    #[test]
+    fn test_align_array_dimensions_null_rows() {
+        // Rows: NULL, [1], and a sliced input so the null buffer has an offset
+        let array1d: ArrayRef = Arc::new(
+            ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(9)]),
+                None,
+                Some(vec![Some(1)]),
+            ])
+            .slice(1, 2),
+        );
+        let array3d: ArrayRef = Arc::new(
+            SingleRowListArrayBuilder::new(Arc::new(
+                SingleRowListArrayBuilder::new(Arc::clone(&array1d)).build_list_array(),
+            ))
+            .build_list_array(),
+        );
+
+        let res = align_array_dimensions::<i32>(
+            vec![Arc::clone(&array1d), Arc::clone(&array3d)],
+            true,
+        )
+        .unwrap();
+        let outer = as_list_array(&res[0]).unwrap();
+        assert_eq!(datafusion_common::utils::list_ndims(outer.data_type()), 3);
+        assert!(outer.is_null(0));
+        assert!(outer.is_valid(1));
+
+        let res = align_array_dimensions::<i32>(vec![array1d, array3d], false).unwrap();
+        let outer = as_list_array(&res[0]).unwrap();
+        assert!(outer.is_valid(0));
+        let middle = outer.value(0);
+        let middle = as_list_array(&middle).unwrap();
+        assert_eq!(middle.len(), 1);
+        assert!(middle.is_valid(0));
+        assert_eq!(middle.value(0).len(), 1);
+        assert!(middle.value(0).is_null(0));
     }
 
     #[test]

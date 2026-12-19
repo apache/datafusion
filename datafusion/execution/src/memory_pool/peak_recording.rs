@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Records the peak [`MemoryPool`] reservation reached during a benchmark.
 //!
@@ -235,6 +222,11 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // The total, and so the peak and the drift, stays the same
+        self.inner.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
@@ -270,6 +262,9 @@ mod tests {
         a.try_grow(300).unwrap();
         b.try_grow(400).unwrap();
         // Peak of the sum, not the largest single reservation.
+        assert_eq!(recording.peak_reserved(), 700);
+        // A transfer keeps the sum, and so the peak.
+        b.transfer_to(&a, 100).unwrap();
         assert_eq!(recording.peak_reserved(), 700);
 
         a.shrink(300);

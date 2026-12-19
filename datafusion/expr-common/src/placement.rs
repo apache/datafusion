@@ -1,40 +1,31 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Expression placement information for optimization decisions.
 
-/// Describes where an expression should be placed in the query plan for
-/// optimal execution. This is used by optimizers to make decisions about
-/// expression placement, such as whether to push expressions down through
-/// projections.
+/// Describes where in the query plan an expression is best evaluated.
+/// Optimizer rules use it to decide whether to move an expression toward the
+/// leaf nodes, for example through projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpressionPlacement {
     /// A constant literal value.
     Literal,
     /// A simple column reference.
     Column,
-    /// A cheap expression that can be pushed to leaf nodes in the plan.
-    /// Examples include `get_field` for struct field access.
-    /// Pushing these expressions down in the plan can reduce data early
-    /// at low compute cost.
+    /// Can be much cheaper to evaluate at the scan, and is never much more
+    /// expensive. An example is struct field access with `get_field`.
+    ///
+    /// Optimizer rules may move this expression toward the leaf nodes. They
+    /// may evaluate it more than once. They may also evaluate it for rows that
+    /// a later filter or `CASE` branch excludes. An expression that can raise
+    /// an error for some inputs should not return this variant.
+    ///
     /// See [`ExpressionPlacement::should_push_to_leaves`] for details.
     MoveTowardsLeafNodes,
-    /// An expensive expression that should stay where it is in the plan.
-    /// Examples include complex scalar functions or UDFs.
+    /// No placement preference. This is the default. It says nothing about
+    /// cost: the expression can be cheap or expensive. Examples include `CAST`
+    /// and most UDFs.
     KeepInPlace,
 }
 
@@ -47,7 +38,7 @@ impl ExpressionPlacement {
     ///   decrease the amount of data being processed.
     ///   A projection that reduces the number of columns can eliminate unnecessary data early,
     ///   but this method only considers one expression at a time, not a projection as a whole.
-    /// - [`ExpressionPlacement::MoveTowardsLeafNodes`]: Cheap expressions can be pushed down to leaves to take advantage of
+    /// - [`ExpressionPlacement::MoveTowardsLeafNodes`]: These expressions can be pushed down to leaves to take advantage of
     ///   early computation and potential optimizations at the data source level.
     ///   For example `struct_col['field']` is cheap to compute (just an Arc clone of the nested array for `'field'`)
     ///   and thus can reduce data early in the plan at very low compute cost.

@@ -1,23 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::getfield::GetFieldFunc;
+use super::r#struct::struct_field;
 use arrow::array::StructArray;
-use arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
@@ -25,6 +13,7 @@ use datafusion_expr::{
 };
 use datafusion_expr::{ScalarUDFImpl, Signature, Volatility};
 use datafusion_macros::user_doc;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[user_doc(
@@ -110,46 +99,28 @@ impl ScalarUDFImpl for NamedStructFunc {
             );
         }
 
-        let names = args
+        let fields = args
             .scalar_arguments
             .iter()
             .enumerate()
             .step_by(2)
-            .map(|(i, sv)|
-                sv.and_then(|sv| sv.try_as_str().flatten().filter(|s| !s.is_empty()))
-                .map_or_else(
-                    ||
-                        exec_err!(
-                    "{} requires {i}-th (0-indexed) field name as non-empty constant string",
-                    self.name()
-                ),
-                Ok
-                )
-            )
-            .collect::<Result<Vec<_>>>()?;
-        let types = args
-            .arg_fields
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .map(|f| f.data_type())
-            .collect::<Vec<_>>();
-
-        let return_fields = names
-            .into_iter()
-            .zip(types)
-            .map(|(name, data_type)| Ok(Field::new(name, data_type.to_owned(), true)))
-            .collect::<Result<Vec<Field>>>()?;
+            .zip(args.arg_fields.iter().skip(1).step_by(2))
+            .map(|((i, sv), field)| {
+                let name = sv.and_then(|sv| sv.try_as_str().flatten());
+                let Some(name) = name.filter(|s| !s.is_empty()) else {
+                    return exec_err!(
+                        "{} requires {i}-th (0-indexed) field name as non-empty constant string",
+                        self.name()
+                    );
+                };
+                Ok(struct_field(field, name))
+            })
+            .collect::<Result<_>>()?;
 
         // The constructed struct row is never NULL: `invoke_with_args` builds
         // the `StructArray` without a null buffer, so the output field is
         // non-nullable and `named_struct(...) IS NOT NULL` folds to `true`.
-        Ok(Field::new(
-            self.name(),
-            DataType::Struct(Fields::from(return_fields)),
-            false,
-        )
-        .into())
+        Ok(Field::new(self.name(), DataType::Struct(fields), false).into())
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -191,9 +162,14 @@ impl ScalarUDFImpl for NamedStructFunc {
         }
 
         let mut fields = Vec::with_capacity(literal_args.len() / 2);
+        let mut names = HashSet::new();
         for (i, chunk) in literal_args.chunks(2).enumerate() {
             match chunk {
                 [Some(ScalarValue::Utf8(Some(name))), _] => {
+                    // Field access resolves only the first occurrence of a name.
+                    if !names.insert(name) {
+                        return None;
+                    }
                     fields.push((
                         vec![ScalarValue::Utf8(Some(name.clone()))],
                         i * 2 + 1, // index of the value argument

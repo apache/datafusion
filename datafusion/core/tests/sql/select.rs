@@ -1,24 +1,16 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::HashMap;
 
 use super::*;
-use datafusion_common::{ParamValues, ScalarValue, metadata::ScalarAndMetadata};
+use arrow::array::AsArray;
+use arrow::datatypes::Metadata;
+use datafusion::datasource::MemTable;
+use datafusion_common::{
+    DataFusionError, ParamValues, ScalarValue, metadata::ScalarAndMetadata,
+};
 use insta::assert_snapshot;
 
 #[tokio::test]
@@ -591,5 +583,787 @@ async fn test_recursive_cte_batch_schema_stable_with_order_by_limit() -> Result<
             "batch {i} schema field names leaked from recursive branch"
         );
     }
+    Ok(())
+}
+
+async fn assert_list_query(
+    ctx: &SessionContext,
+    sql: &str,
+    expected_type: &DataType,
+    expected_values: &dyn Array,
+    expected_offsets: &[i32],
+) -> Result<()> {
+    let df = ctx.sql(sql).await?;
+    assert_eq!(df.schema().field(0).data_type(), expected_type, "{sql}");
+    let batches = df.collect().await?;
+    let array = batches[0].column(0).as_list::<i32>();
+    assert_eq!(array.data_type(), expected_type, "{sql}");
+    assert_eq!(array.values().as_ref(), expected_values, "{sql}");
+    assert_eq!(array.value_offsets(), expected_offsets, "{sql}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_scalar_constructor_field_metadata() -> Result<()> {
+    use arrow::array::{Int64Array, StructArray};
+
+    let ctx = SessionContext::new();
+    let metadata = Metadata::new()
+        .with("ARROW:extension:name", "example.id")
+        .with("ARROW:extension:metadata", "{}")
+        .with("origin", "input");
+    let int32 = ScalarValue::Int32(Some(7));
+    let promoted = DataType::List(Arc::new(
+        Field::new_list_field(DataType::Int64, true)
+            .with_metadata(Metadata::new().with("origin", "input")),
+    ));
+    let promote = "SELECT make_array($1, CAST(8 AS BIGINT))";
+    for (sql, value, expected) in [
+        (
+            "SELECT make_array($1)",
+            int32.clone(),
+            DataType::List(Arc::new(
+                Field::new_list_field(DataType::Int32, true)
+                    .with_metadata(metadata.clone()),
+            )),
+        ),
+        (
+            "SELECT named_struct('value', $1)",
+            int32.clone(),
+            DataType::Struct(
+                vec![
+                    Field::new("value", DataType::Int32, true)
+                        .with_metadata(metadata.clone()),
+                ]
+                .into(),
+            ),
+        ),
+        (promote, int32, promoted.clone()),
+        (promote, ScalarValue::Int32(None), promoted),
+        (
+            promote,
+            ScalarValue::Null,
+            DataType::new_list(DataType::Int64, true),
+        ),
+    ] {
+        let param = ScalarAndMetadata::new(value, Some(metadata.clone().into()));
+        let df = ctx
+            .sql(sql)
+            .await?
+            .with_param_values(ParamValues::List(vec![param]))?;
+        assert_eq!(df.schema().field(0).data_type(), &expected, "{sql}");
+        let batches = df.collect().await?;
+        assert_eq!(batches[0].column(0).data_type(), &expected, "{sql}");
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    // Bound parameters become `Expr::Literal` before `TypeCoercion` runs, so
+    // Struct literals whose child metadata differs exercise `coerce_scalar_function_argument`.
+    let struct_param = |val: i32, child_key: &str, meta: Metadata| {
+        let array = StructArray::new(
+            vec![
+                Field::new("v", DataType::Int32, true)
+                    .with_metadata(Metadata::new().with(child_key, "1")),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![Some(val)]))],
+            None,
+        );
+        ScalarAndMetadata::new(ScalarValue::Struct(Arc::new(array)), Some(meta.into()))
+    };
+    let first_struct = struct_param(7, "a", metadata.clone());
+    let second_struct = struct_param(
+        8,
+        "b",
+        Metadata::new()
+            .with("ARROW:extension:name", "example.id")
+            .with("only_second", "2"),
+    );
+
+    let reconciled_df = ctx
+        .sql("SELECT make_array($1, $2) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![
+            first_struct.clone(),
+            second_struct,
+        ]))?;
+    let reconciled_values = StructArray::new(
+        vec![
+            Field::new("v", DataType::Int32, true)
+                .with_metadata(Metadata::new().with("a", "1").with("b", "1")),
+        ]
+        .into(),
+        vec![Arc::new(Int32Array::from(vec![Some(7), Some(8)]))],
+        None,
+    );
+    let expected_reconciled = DataType::List(Arc::new(
+        Field::new_list_field(reconciled_values.data_type().clone(), true)
+            .with_metadata(metadata.with("only_second", "2")),
+    ));
+    assert_eq!(
+        reconciled_df.schema().field(0).data_type(),
+        &expected_reconciled
+    );
+    let batches = reconciled_df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.data_type(), &expected_reconciled);
+    assert_eq!(list.values().as_ref(), &reconciled_values);
+    assert_eq!(list.value_offsets(), &[0, 2]);
+
+    let promoted_df = ctx
+        .sql("SELECT make_array($1, named_struct('v', CAST(8 AS BIGINT))) AS v")
+        .await?
+        .with_param_values(ParamValues::List(vec![first_struct]))?;
+    let promoted_values = StructArray::new(
+        vec![
+            Field::new("v", DataType::Int64, true)
+                .with_metadata(Metadata::new().with("a", "1")),
+        ]
+        .into(),
+        vec![Arc::new(Int64Array::from(vec![Some(7), Some(8)]))],
+        None,
+    );
+    let expected_promoted = DataType::List(Arc::new(
+        Field::new_list_field(promoted_values.data_type().clone(), true)
+            .with_metadata(Metadata::new().with("origin", "input")),
+    ));
+    assert_eq!(
+        promoted_df.schema().field(0).data_type(),
+        &expected_promoted
+    );
+    let batches = promoted_df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.data_type(), &expected_promoted);
+    assert_eq!(list.values().as_ref(), &promoted_values);
+    assert_eq!(list.value_offsets(), &[0, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_make_array_nested_field_metadata() -> Result<()> {
+    use arrow::array::StructArray;
+    use arrow::buffer::NullBuffer;
+    let ctx = SessionContext::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    for (origin, nullable, values) in [
+        ("a", false, vec![Some(1), Some(2)]),
+        ("b", true, vec![Some(3), None]),
+    ] {
+        let field = Field::new("v", DataType::Int32, nullable)
+            .with_metadata(HashMap::from([("origin".to_string(), origin.to_string())]));
+        columns.push(Arc::new(StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            None,
+        )));
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", columns[0].data_type().clone(), false),
+        Field::new("b", columns[1].data_type().clone(), false),
+    ]));
+    ctx.register_batch("t", RecordBatch::try_new(schema, columns)?)?;
+    for (args, origin, values, validity, offsets) in [
+        (
+            "a, b",
+            "a",
+            vec![Some(1), Some(3), Some(2), None],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "b, a",
+            "b",
+            vec![Some(3), Some(1), None, Some(2)],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "named_struct('v', a['v']), named_struct('v', b['v'])",
+            "a",
+            vec![Some(1), Some(3), Some(2), None],
+            None,
+            [0, 2, 4],
+        ),
+        (
+            "a, b, NULL",
+            "a",
+            vec![Some(1), Some(3), None, Some(2), None, None],
+            Some(vec![true, true, false, true, true, false]),
+            [0, 3, 6],
+        ),
+        (
+            "NULL, a, b",
+            "a",
+            vec![None, Some(1), Some(3), None, Some(2), None],
+            Some(vec![false, true, true, false, true, true]),
+            [0, 3, 6],
+        ),
+    ] {
+        let field = Field::new("v", DataType::Int32, true)
+            .with_metadata(HashMap::from([("origin".to_string(), origin.to_string())]));
+        let values = StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(Int32Array::from(values))],
+            validity.map(NullBuffer::from),
+        );
+        let expected = DataType::new_list(values.data_type().clone(), true);
+        assert_list_query(
+            &ctx,
+            &format!("SELECT make_array({args}) FROM t"),
+            &expected,
+            &values,
+            &offsets,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_coalesce_struct_field_metadata() -> Result<()> {
+    use arrow::array::{Int64Array, NullArray, StructArray};
+    use arrow::buffer::NullBuffer;
+    use datafusion::logical_expr::{Volatility, create_udf};
+
+    let ctx = SessionContext::new();
+    let first_ordinary = Metadata::new()
+        .with("origin", "first")
+        .with("only_first", "1");
+    let first_extension = first_ordinary
+        .clone()
+        .with("ARROW:extension:name", "example.id")
+        .with("ARROW:extension:metadata", "{}");
+    let second_ordinary = Metadata::new()
+        .with("origin", "second")
+        .with("only_second", "2");
+
+    let i32_ext: ArrayRef = Arc::new(StructArray::new(
+        vec![
+            Field::new("v", DataType::Int32, false)
+                .with_metadata(first_extension.clone()),
+        ]
+        .into(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        Some(NullBuffer::from(vec![true, false, false, false])),
+    ));
+    let i32_plain: ArrayRef = Arc::new(StructArray::new(
+        vec![
+            Field::new("v", DataType::Int32, true).with_metadata(second_ordinary.clone()),
+        ]
+        .into(),
+        vec![Arc::new(Int32Array::from(vec![
+            Some(10),
+            None,
+            Some(30),
+            Some(40),
+        ]))],
+        None,
+    ));
+    let i64_opt: ArrayRef = Arc::new(StructArray::new(
+        vec![
+            Field::new("v", DataType::Int64, true).with_metadata(second_ordinary.clone()),
+        ]
+        .into(),
+        vec![Arc::new(Int64Array::from(vec![
+            Some(100),
+            None,
+            Some(300),
+            Some(400),
+        ]))],
+        Some(NullBuffer::from(vec![false, true, true, false])),
+    ));
+    let null_child: ArrayRef = Arc::new(StructArray::new(
+        vec![
+            Field::new("v", DataType::Null, true).with_metadata(
+                Metadata::new()
+                    .with("ARROW:extension:name", "example.null")
+                    .with("origin", "ignored")
+                    .with("null_only", "ignored"),
+            ),
+        ]
+        .into(),
+        vec![Arc::new(NullArray::new(4))],
+        Some(NullBuffer::from(vec![false, false, true, false])),
+    ));
+
+    for (udf_name, data_type) in [
+        ("volatile_i32_ext", i32_ext.data_type().clone()),
+        ("volatile_i64_opt", i64_opt.data_type().clone()),
+        ("volatile_null_child", null_child.data_type().clone()),
+    ] {
+        ctx.register_udf(create_udf(
+            udf_name,
+            vec![data_type.clone()],
+            data_type,
+            Volatility::Volatile,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i32_ext", i32_ext.data_type().clone(), true),
+        Field::new("i32_plain", i32_plain.data_type().clone(), false),
+        Field::new("i64_opt", i64_opt.data_type().clone(), true),
+        Field::new("null_child", null_child.data_type().clone(), true),
+    ]));
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_new(schema, vec![i32_ext, i32_plain, i64_opt, null_child])?,
+    )?;
+
+    let cases = [
+        (
+            [
+                "SELECT coalesce(i32_ext, i32_plain) FROM t",
+                "SELECT coalesce(volatile_i32_ext(i32_ext), i32_plain) FROM t",
+            ],
+            false,
+            StructArray::new(
+                vec![
+                    Field::new("v", DataType::Int32, true)
+                        .with_metadata(first_extension.clone().with("only_second", "2")),
+                ]
+                .into(),
+                vec![Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(30),
+                    Some(40),
+                ]))],
+                None,
+            ),
+        ),
+        (
+            [
+                "SELECT coalesce(NULL, i32_ext, i64_opt) FROM t",
+                "SELECT coalesce(NULL, volatile_i32_ext(i32_ext), i64_opt) FROM t",
+            ],
+            true,
+            StructArray::new(
+                vec![
+                    Field::new("v", DataType::Int64, true)
+                        .with_metadata(first_ordinary.with("only_second", "2")),
+                ]
+                .into(),
+                vec![Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(300),
+                    None,
+                ]))],
+                Some(NullBuffer::from(vec![true, true, true, false])),
+            ),
+        ),
+        (
+            [
+                "SELECT coalesce(i64_opt, i32_ext) FROM t",
+                "SELECT coalesce(volatile_i64_opt(i64_opt), i32_ext) FROM t",
+            ],
+            true,
+            StructArray::new(
+                vec![
+                    Field::new("v", DataType::Int64, true)
+                        .with_metadata(second_ordinary.with("only_first", "1")),
+                ]
+                .into(),
+                vec![Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(300),
+                    None,
+                ]))],
+                Some(NullBuffer::from(vec![true, true, true, false])),
+            ),
+        ),
+        (
+            [
+                "SELECT coalesce(null_child, i32_ext) FROM t",
+                "SELECT coalesce(volatile_null_child(null_child), i32_ext) FROM t",
+            ],
+            true,
+            StructArray::new(
+                vec![
+                    Field::new("v", DataType::Int32, true).with_metadata(first_extension),
+                ]
+                .into(),
+                vec![Arc::new(Int32Array::from(vec![Some(1), None, None, None]))],
+                Some(NullBuffer::from(vec![true, false, true, false])),
+            ),
+        ),
+    ];
+
+    for (queries, expected_nullable, expected) in cases {
+        for sql in queries {
+            let df = ctx.sql(sql).await?;
+            assert_eq!(
+                df.schema().field(0).data_type(),
+                expected.data_type(),
+                "{sql}"
+            );
+            assert_eq!(
+                df.schema().field(0).is_nullable(),
+                expected_nullable,
+                "{sql}"
+            );
+            let batches = df.collect().await?;
+            let actual = batches[0].column(0).as_struct();
+            assert_eq!(actual.data_type(), expected.data_type(), "{sql}");
+            assert_eq!(actual.nulls(), expected.nulls(), "{sql}");
+            assert_eq!(actual, &expected, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reordered_struct_coercion_field_metadata() -> Result<()> {
+    use arrow::array::{Int64Array, StringArray, StructArray};
+    use arrow::buffer::NullBuffer;
+    use datafusion::logical_expr::{Volatility, create_udf};
+
+    let ctx = SessionContext::new();
+    let a_first = Metadata::new()
+        .with("ARROW:extension:name", "example.id")
+        .with("ARROW:extension:metadata", "{}")
+        .with("origin", "first")
+        .with("only_first", "1");
+    let a_second = Metadata::new()
+        .with("origin", "second")
+        .with("only_second", "2");
+    let b_left = Metadata::new()
+        .with("ARROW:extension:name", "example.label")
+        .with("ARROW:extension:metadata", "{}")
+        .with("label", "left");
+    let b_right = Metadata::new()
+        .with("ARROW:extension:name", "example.label")
+        .with("ARROW:extension:metadata", "{}")
+        .with("label", "right");
+
+    let inner_ab = StructArray::new(
+        vec![
+            Field::new("a", DataType::Int32, false).with_metadata(a_first),
+            Field::new("b", DataType::Utf8, true).with_metadata(b_left.clone()),
+        ]
+        .into(),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec![None, Some("unused")])),
+        ],
+        None,
+    );
+    let s_ab: ArrayRef = Arc::new(StructArray::new(
+        inner_ab.fields().clone(),
+        inner_ab.columns().to_vec(),
+        Some(NullBuffer::from(vec![true, false])),
+    ));
+    let s_ba: ArrayRef = Arc::new(StructArray::new(
+        vec![
+            Field::new("b", DataType::Utf8, false).with_metadata(b_right),
+            Field::new("a", DataType::Int64, true).with_metadata(a_second),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(Int64Array::from(vec![Some(30), None])),
+        ],
+        None,
+    ));
+    let nested_ab: ArrayRef = Arc::new(StructArray::new(
+        vec![Field::new("nested", inner_ab.data_type().clone(), false)].into(),
+        vec![Arc::new(inner_ab)],
+        Some(NullBuffer::from(vec![true, false])),
+    ));
+    let nested_ba: ArrayRef = Arc::new(StructArray::new(
+        vec![Field::new("nested", s_ba.data_type().clone(), true)].into(),
+        vec![Arc::clone(&s_ba)],
+        None,
+    ));
+
+    for (udf_name, data_type) in [
+        ("volatile_s_ab", s_ab.data_type().clone()),
+        ("volatile_nested_ab", nested_ab.data_type().clone()),
+    ] {
+        ctx.register_udf(create_udf(
+            udf_name,
+            vec![data_type.clone()],
+            data_type,
+            Volatility::Volatile,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s_ab", s_ab.data_type().clone(), true),
+        Field::new("s_ba", s_ba.data_type().clone(), false),
+        Field::new("nested_ab", nested_ab.data_type().clone(), true),
+        Field::new("nested_ba", nested_ba.data_type().clone(), false),
+    ]));
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_new(schema, vec![s_ab, s_ba, nested_ab, nested_ba])?,
+    )?;
+
+    let expected_a = Field::new("a", DataType::Int64, true).with_metadata(
+        Metadata::new()
+            .with("origin", "first")
+            .with("only_first", "1")
+            .with("only_second", "2"),
+    );
+    let expected_b = Field::new("b", DataType::Utf8, true).with_metadata(b_left);
+
+    let expected_top = StructArray::new(
+        vec![expected_b.clone(), expected_a.clone()].into(),
+        vec![
+            Arc::new(StringArray::from(vec![None, Some("y")])),
+            Arc::new(Int64Array::from(vec![Some(10), None])),
+        ],
+        None,
+    );
+    for sql in [
+        "SELECT coalesce(s_ab, s_ba) FROM t",
+        "SELECT coalesce(volatile_s_ab(s_ab), s_ba) FROM t",
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(
+            df.schema().field(0).data_type(),
+            expected_top.data_type(),
+            "{sql}"
+        );
+        assert!(!df.schema().field(0).is_nullable(), "{sql}");
+        let batches = df.collect().await?;
+        let actual = batches[0].column(0).as_struct();
+        assert_eq!(actual.data_type(), expected_top.data_type(), "{sql}");
+        assert_eq!(actual.null_count(), 0, "{sql}");
+        assert_eq!(actual, &expected_top, "{sql}");
+    }
+
+    // An enclosing ordered Struct keeps the first inner field order.
+    let expected_inner = StructArray::new(
+        vec![expected_a.clone(), expected_b.clone()].into(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(10), None])),
+            Arc::new(StringArray::from(vec![None, Some("y")])),
+        ],
+        None,
+    );
+    let expected_nested = StructArray::new(
+        vec![Field::new(
+            "nested",
+            expected_inner.data_type().clone(),
+            true,
+        )]
+        .into(),
+        vec![Arc::new(expected_inner)],
+        None,
+    );
+    for sql in [
+        "SELECT coalesce(nested_ab, nested_ba) FROM t",
+        "SELECT coalesce(volatile_nested_ab(nested_ab), nested_ba) FROM t",
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(
+            df.schema().field(0).data_type(),
+            expected_nested.data_type(),
+            "{sql}"
+        );
+        assert!(!df.schema().field(0).is_nullable(), "{sql}");
+        let batches = df.collect().await?;
+        let actual = batches[0].column(0).as_struct();
+        assert_eq!(actual.data_type(), expected_nested.data_type(), "{sql}");
+        assert_eq!(actual.null_count(), 0, "{sql}");
+        assert_eq!(actual, &expected_nested, "{sql}");
+    }
+
+    let expected_array_values = StructArray::new(
+        vec![expected_b, expected_a].into(),
+        vec![
+            Arc::new(StringArray::from(vec![None, Some("x"), None, Some("y")])),
+            Arc::new(Int64Array::from(vec![Some(10), Some(30), None, None])),
+        ],
+        Some(NullBuffer::from(vec![true, true, false, true])),
+    );
+    let expected_list_type =
+        DataType::new_list(expected_array_values.data_type().clone(), true);
+    let df = ctx.sql("SELECT make_array(s_ab, s_ba) FROM t").await?;
+    assert_eq!(df.schema().field(0).data_type(), &expected_list_type);
+    let batches = df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.data_type(), &expected_list_type);
+    assert_eq!(list.value_offsets(), &[0, 2, 4]);
+    assert_eq!(
+        list.values().as_struct().data_type(),
+        expected_array_values.data_type()
+    );
+    assert_eq!(list.values().as_ref(), &expected_array_values);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_struct_coercion_field_metadata_conflict() -> Result<()> {
+    let ctx = SessionContext::new();
+    let struct_field = |col_name: &str, ext_name: &str| {
+        let child = Field::new("v", DataType::Utf8, true)
+            .with_metadata(Metadata::new().with("ARROW:extension:name", ext_name));
+        Field::new(col_name, DataType::Struct(vec![child].into()), true)
+    };
+    let s1 = struct_field("s1", "example.first");
+    let s2 = struct_field("s2", "example.second");
+    let n1 = Field::new(
+        "n1",
+        DataType::Struct(vec![Field::new("nested", s1.data_type().clone(), true)].into()),
+        true,
+    );
+    let n2 = Field::new(
+        "n2",
+        DataType::Struct(vec![Field::new("nested", s2.data_type().clone(), true)].into()),
+        true,
+    );
+    ctx.register_batch(
+        "t",
+        RecordBatch::new_empty(Arc::new(Schema::new(vec![s1, s2, n1, n2]))),
+    )?;
+
+    for sql in [
+        "SELECT coalesce(s1, s2) FROM t",
+        "SELECT coalesce(NULL, s1, s2) FROM t",
+        "SELECT coalesce(n1, n2) FROM t",
+        "SELECT make_array(s1, s2) FROM t",
+        "SELECT make_array(n1, n2) FROM t",
+    ] {
+        let err = ctx.sql(sql).await.unwrap_err();
+        assert!(matches!(err, DataFusionError::Plan(_)), "{sql}: {err}");
+        for expected in [
+            "Cannot merge field metadata",
+            "example.first",
+            "example.second",
+        ] {
+            assert!(err.to_string().contains(expected), "{sql}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_conditional_functions_field_metadata() -> Result<()> {
+    let ctx = SessionContext::new();
+    let a_metadata = HashMap::from([
+        ("shared".to_string(), "a".to_string()),
+        ("only_a".to_string(), "a".to_string()),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("flag", DataType::Utf8, true).with_metadata(HashMap::from([(
+            "only_flag".to_string(),
+            "flag".to_string(),
+        )])),
+        Field::new("a", DataType::Utf8, true).with_metadata(a_metadata.clone()),
+        Field::new("b", DataType::Utf8, true).with_metadata(HashMap::from([
+            ("shared".to_string(), "b".to_string()),
+            ("only_b".to_string(), "b".to_string()),
+        ])),
+    ]));
+    ctx.register_batch("t", RecordBatch::new_empty(schema))?;
+
+    let merged = HashMap::from([
+        ("shared".to_string(), "a".to_string()),
+        ("only_a".to_string(), "a".to_string()),
+        ("only_b".to_string(), "b".to_string()),
+    ]);
+    // `df.schema()` is the schema of the plan as first built, before these
+    // functions are rewritten to CASE.
+    for (sql, expected) in [
+        ("SELECT coalesce(a, b) FROM t", &merged),
+        ("SELECT nvl(a, b) FROM t", &merged),
+        ("SELECT ifnull(a, b) FROM t", &merged),
+        ("SELECT nvl2(flag, a, b) FROM t", &merged),
+        ("SELECT coalesce(NULL, a) FROM t", &a_metadata),
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(df.schema().field(0).metadata(), expected, "{sql}");
+    }
+    Ok(())
+}
+
+/// An optimized plan with a materialized CTE whose scans read columns that
+/// are not a prefix of the body can be analyzed and optimized again.
+#[tokio::test]
+async fn materialized_cte_optimized_plan_plans_again() -> Result<()> {
+    let config =
+        SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql("CREATE TABLE t(a INT, b INT, c INT, d VARCHAR) AS VALUES (1, 2, 3, 'x'), (4, 5, 3, 'y')")
+        .await?
+        .collect()
+        .await?;
+    let sql = "WITH w AS MATERIALIZED (SELECT a, b, c, d FROM t) \
+               SELECT x.c, y.b FROM w x JOIN w y ON x.c = y.c ORDER BY y.b";
+    let expected = ctx.sql(sql).await?.collect().await?;
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let again = ctx.execute_logical_plan(plan).await?.collect().await?;
+    assert_eq!(
+        arrow::util::pretty::pretty_format_batches(&again)?.to_string(),
+        arrow::util::pretty::pretty_format_batches(&expected)?.to_string()
+    );
+    assert_snapshot!(arrow::util::pretty::pretty_format_batches(&again)?, @r"
+    +---+---+
+    | c | b |
+    +---+---+
+    | 3 | 2 |
+    | 3 | 2 |
+    | 3 | 5 |
+    | 3 | 5 |
+    +---+---+
+    ");
+    Ok(())
+}
+
+/// Regression test for https://github.com/apache/datafusion/issues/28294.
+///
+/// Many consecutive empty batches fed into `BoundedWindowAggExec` must not
+/// overflow the stack.
+#[tokio::test]
+async fn bounded_window_agg_many_empty_batches() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let empty = RecordBatch::new_empty(Arc::clone(&schema));
+    let non_empty = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ],
+    )?;
+
+    let mut batches = vec![empty; 50_000];
+    batches.push(non_empty);
+
+    let table =
+        MemTable::try_new(Arc::clone(&schema), vec![batches])?.with_sort_order(vec![
+            vec![col("k").sort(true, true), col("v").sort(true, true)],
+        ]);
+
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let sql = "SELECT k, v, COUNT(v) OVER (PARTITION BY k ORDER BY v) AS cnt FROM t";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_contains!(
+        displayable(plan.as_ref()).indent(false).to_string(),
+        "BoundedWindowAggExec"
+    );
+
+    // Disable Tokio cooperative budget preemption so `MemoryStream` yields
+    // consecutive `Ready` empty batches synchronously without returning `Pending`.
+    let results = tokio::task::coop::unconstrained(ctx.sql(sql).await?.collect()).await?;
+    assert_snapshot!(batches_to_sort_string(&results), @r"
+    +---+----+-----+
+    | k | v  | cnt |
+    +---+----+-----+
+    | 1 | 10 | 1   |
+    | 1 | 20 | 2   |
+    +---+----+-----+
+    ");
     Ok(())
 }

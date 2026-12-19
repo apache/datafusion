@@ -1,24 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Utility functions for expression simplification
 
 use datafusion_common::cse::NormalizeEq;
-use datafusion_common::utils::normalize_float_zero_scalar;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     Case, Expr, Like, Operator,
@@ -228,6 +214,17 @@ pub fn is_lit(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(_, _))
 }
 
+/// Returns true if `expr` is already simplified when no column guarantees
+/// apply.
+///
+/// Canonicalization, constant evaluation, algebraic simplification, and
+/// IN-list shortening never rewrite a bare [`Expr::Column`] or
+/// [`Expr::Literal`], so callers can skip schema building,
+/// [`super::ExprSimplifier`] setup, and tree rewrites for them.
+pub(super) fn is_trivially_simplified(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(_) | Expr::Literal(_, _))
+}
+
 /// Checks if `eq_expr` is `A = L1` and `ne_expr` is `A != L2` where L1 != L2.
 /// This pattern can be simplified to just `A = L1` since if A equals L1
 /// and L1 is different from L2, then A is automatically not equal to L2.
@@ -239,8 +236,7 @@ pub fn is_eq_and_ne_with_different_literal(eq_expr: &Expr, ne_expr: &Expr) -> bo
                 Expr::Literal(right_value, right_metadata),
             ) => {
                 left_metadata != right_metadata
-                    || normalize_float_zero_scalar(left_value.clone())
-                        != normalize_float_zero_scalar(right_value.clone())
+                    || left_value.clone().normalize() != right_value.clone().normalize()
             }
             _ => left != right,
         }
@@ -287,6 +283,23 @@ pub fn is_eq_and_ne_with_different_literal(eq_expr: &Expr, ne_expr: &Expr) -> bo
             false
         }
         _ => false,
+    }
+}
+
+/// Returns `(operand, literal)` when `expr` is `operand = literal` or `literal = operand`.
+pub(super) fn as_eq_literal(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => match (left.as_ref(), right.as_ref()) {
+            (operand, lit @ Expr::Literal(..)) | (lit @ Expr::Literal(..), operand) => {
+                Some((operand, lit))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`DiskManager`]: Manages files generated during query execution
 
@@ -30,7 +17,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use tempfile::{Builder, NamedTempFile, TempDir};
+use tempfile::{Builder, TempDir, TempPath};
 pub const DEFAULT_MAX_TEMP_DIRECTORY_SIZE: u64 = 100 * 1024 * 1024 * 1024; // 100GB
 pub const DEFAULT_MAX_SPILL_MERGE_FAN_IN: usize = 0;
 
@@ -114,44 +101,50 @@ impl DiskManagerBuilder {
 
     /// Create a DiskManager given the builder
     pub fn build(self) -> Result<DiskManager> {
+        let mode = self.mode.clone();
         match self.mode {
             DiskManagerMode::OsTmpDirectory => Ok(DiskManager {
                 local_dirs: Mutex::new(Some(vec![])),
+                conf_dirs: vec![],
                 max_temp_directory_size: AtomicU64::new(self.max_temp_directory_size),
                 max_spill_merge_fan_in: AtomicUsize::new(self.max_spill_merge_fan_in),
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: None,
+                mode,
             }),
-            DiskManagerMode::Directories(conf_dirs) => {
-                let local_dirs = create_local_dirs(&conf_dirs)?;
-                debug!(
-                    "Created local dirs {local_dirs:?} as DataFusion working directory"
-                );
-                Ok(DiskManager {
-                    local_dirs: Mutex::new(Some(local_dirs)),
-                    max_temp_directory_size: AtomicU64::new(self.max_temp_directory_size),
-                    max_spill_merge_fan_in: AtomicUsize::new(self.max_spill_merge_fan_in),
-                    used_disk_space: Arc::new(AtomicU64::new(0)),
-                    active_files_count: Arc::new(AtomicUsize::new(0)),
-                    factory: None,
-                })
-            }
+            DiskManagerMode::Directories(conf_dirs) => Ok(DiskManager {
+                // Created on the first `create_tmp_file`, as `OsTmpDirectory`
+                // already does, so building a `DiskManager` that never spills
+                // costs no directory syscalls.
+                local_dirs: Mutex::new(Some(vec![])),
+                conf_dirs,
+                max_temp_directory_size: AtomicU64::new(self.max_temp_directory_size),
+                max_spill_merge_fan_in: AtomicUsize::new(self.max_spill_merge_fan_in),
+                used_disk_space: Arc::new(AtomicU64::new(0)),
+                active_files_count: Arc::new(AtomicUsize::new(0)),
+                factory: None,
+                mode,
+            }),
             DiskManagerMode::Disabled => Ok(DiskManager {
                 local_dirs: Mutex::new(None),
+                conf_dirs: vec![],
                 max_temp_directory_size: AtomicU64::new(self.max_temp_directory_size),
                 max_spill_merge_fan_in: AtomicUsize::new(self.max_spill_merge_fan_in),
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: None,
+                mode,
             }),
             DiskManagerMode::Custom(factory) => Ok(DiskManager {
                 local_dirs: Mutex::new(None),
+                conf_dirs: vec![],
                 max_temp_directory_size: AtomicU64::new(self.max_temp_directory_size),
                 max_spill_merge_fan_in: AtomicUsize::new(self.max_spill_merge_fan_in),
                 used_disk_space: Arc::new(AtomicU64::new(0)),
                 active_files_count: Arc::new(AtomicUsize::new(0)),
                 factory: Some(factory),
+                mode,
             }),
         }
     }
@@ -195,6 +188,10 @@ pub struct DiskManager {
     /// If `Some(vec![])` a new OS specified temporary directory will be created
     /// If `None` an error will be returned (configured not to spill)
     local_dirs: Mutex<Option<Vec<Arc<TempDir>>>>,
+    /// Directories configured by [`DiskManagerMode::Directories`], whose working
+    /// directories are created on the first `create_tmp_file`. Empty in every
+    /// other mode, where an OS temporary directory is used instead.
+    conf_dirs: Vec<PathBuf>,
     /// The maximum amount of data (in bytes) stored inside the temporary directories.
     /// Default to 100GB. Stored as `AtomicU64` so it can be adjusted at runtime
     /// without requiring exclusive (`&mut`) access to the `DiskManager`.
@@ -209,6 +206,8 @@ pub struct DiskManager {
     active_files_count: Arc<AtomicUsize>,
     /// Factory
     factory: Option<Arc<dyn TempFileFactory>>,
+    /// The mode this disk manager was built with
+    mode: DiskManagerMode,
 }
 impl Debug for DiskManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -234,6 +233,18 @@ impl DiskManager {
     /// Creates a builder for [DiskManager]
     pub fn builder() -> DiskManagerBuilder {
         DiskManagerBuilder::default()
+    }
+
+    /// Returns a builder with this disk manager's mode and limits.
+    ///
+    /// The new disk manager does not share this one's temporary directories,
+    /// files or used disk space.
+    pub(crate) fn to_builder(&self) -> DiskManagerBuilder {
+        DiskManagerBuilder {
+            mode: self.mode.clone(),
+            max_temp_directory_size: self.max_temp_directory_size(),
+            max_spill_merge_fan_in: self.max_spill_merge_fan_in(),
+        }
     }
 
     /// Atomically set the max temp directory size at runtime.
@@ -354,17 +365,23 @@ impl DiskManager {
             )
         })?;
 
-        // Create a temporary directory if needed
+        // Create the working directories if needed
         if local_dirs.is_empty() {
-            let tempdir = tempfile::tempdir().map_err(DataFusionError::IoError)?;
+            if self.conf_dirs.is_empty() {
+                let tempdir = tempfile::tempdir().map_err(DataFusionError::IoError)?;
 
-            debug!(
-                "Created directory '{:?}' as DataFusion tempfile directory for {}",
-                tempdir.path().to_string_lossy(),
-                request_description,
-            );
+                debug!(
+                    "Created directory '{:?}' as DataFusion tempfile directory for {}",
+                    tempdir.path().to_string_lossy(),
+                    request_description,
+                );
 
-            local_dirs.push(Arc::new(tempdir));
+                local_dirs.push(Arc::new(tempdir));
+            } else {
+                let created = create_local_dirs(&self.conf_dirs)?;
+                debug!("Created local dirs {created:?} as DataFusion working directory");
+                local_dirs.extend(created);
+            }
         }
 
         let dir_index = rng().random_range(0..local_dirs.len());
@@ -375,16 +392,21 @@ impl DiskManager {
                 Builder::new()
                     .prefix(&escape_for_temp_file_name_prefix(request_description))
                     .tempfile_in(local_dirs[dir_index].as_ref())
-                    .map_err(DataFusionError::IoError)?,
+                    .map_err(DataFusionError::IoError)?
+                    .into_temp_path(),
             ),
-            current_file_disk_usage: Arc::new(AtomicU64::new(0)),
+            reservation: Arc::new(DiskReservation::new(Arc::clone(self))),
             disk_manager: Arc::clone(self),
         }))
     }
 }
 
-/// A wrapper around a [`NamedTempFile`] that also contains
+/// A wrapper around a temporary file path ([`TempPath`]) that also contains
 /// a reference to its parent temporary directory.
+///
+/// This type does not keep the file open. It holds no file descriptor, so
+/// the number of live spill files does not count against the process file
+/// limit. Only open writers and read streams hold descriptors.
 ///
 /// This type is Clone-able, allowing multiple references to the same underlying file.
 /// The file is deleted only when the last reference is dropped.
@@ -397,15 +419,14 @@ impl DiskManager {
 #[derive(Debug)]
 pub struct RefCountedTempFile {
     /// The reference to the directory in which temporary files are created to ensure
-    /// it is not cleaned up prior to the NamedTempFile
+    /// it is not cleaned up prior to the temporary file
     parent_temp_dir: Arc<TempDir>,
-    /// The underlying temporary file, wrapped in Arc to allow cloning
-    tempfile: Arc<NamedTempFile>,
-    /// Tracks the current disk usage of this temporary file.
-    ///
-    /// This is wrapped in `Arc<AtomicU64>` so that all clones share the same
-    /// disk usage tracking, preventing incorrect accounting when clones are dropped.
-    current_file_disk_usage: Arc<AtomicU64>,
+    /// The path of the underlying temporary file, wrapped in Arc to allow
+    /// cloning. Dropping the last reference deletes the file.
+    tempfile: Arc<TempPath>,
+    /// The quota this file holds. All clones and writers share it, and the
+    /// last one to drop returns the quota to the disk manager.
+    reservation: Arc<DiskReservation>,
     /// The disk manager that created and manages this temporary file
     disk_manager: Arc<DiskManager>,
 }
@@ -415,7 +436,7 @@ impl Clone for RefCountedTempFile {
         Self {
             parent_temp_dir: Arc::clone(&self.parent_temp_dir),
             tempfile: Arc::clone(&self.tempfile),
-            current_file_disk_usage: Arc::clone(&self.current_file_disk_usage),
+            reservation: Arc::clone(&self.reservation),
             disk_manager: Arc::clone(&self.disk_manager),
         }
     }
@@ -423,29 +444,18 @@ impl Clone for RefCountedTempFile {
 
 impl RefCountedTempFile {
     pub fn path(&self) -> &Path {
-        self.tempfile.path()
-    }
-
-    pub fn inner(&self) -> &NamedTempFile {
-        self.tempfile.as_ref()
-    }
-
-    fn current_disk_usage(&self) -> u64 {
-        self.current_file_disk_usage.load(Ordering::Relaxed)
+        &self.tempfile
     }
 }
 
-/// When the temporary file is dropped, subtract its disk usage from the disk manager's total
 impl Drop for RefCountedTempFile {
     fn drop(&mut self) {
         // Only subtract disk usage when this is the last reference to the file
         // Check if we're the last one by seeing if there's only one strong reference
         // left to the underlying tempfile (the one we're holding)
         if Arc::strong_count(&self.tempfile) == 1 {
-            let current_usage = self.current_file_disk_usage.load(Ordering::Relaxed);
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(current_usage, Ordering::Relaxed);
+            // A writer may outlive the file and still hold the reservation.
+            self.reservation.free();
             self.disk_manager
                 .active_files_count
                 .fetch_sub(1, Ordering::Relaxed);
@@ -470,10 +480,73 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
         .collect()
 }
 
+/// Disk quota held against a [`DiskManager`], in the style of
+/// `MemoryReservation`.
+///
+/// The reservation returns its whole size to the disk manager on drop.
+#[derive(Debug)]
+struct DiskReservation {
+    disk_manager: Arc<DiskManager>,
+    size: AtomicU64,
+}
+
+impl DiskReservation {
+    fn new(disk_manager: Arc<DiskManager>) -> Self {
+        Self {
+            disk_manager,
+            size: AtomicU64::new(0),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Grows the reservation by `n` bytes, or changes nothing and returns
+    /// an error if that exceeds `max_temp_directory_size`.
+    fn try_grow(&self, n: u64) -> std::io::Result<()> {
+        let used = &self.disk_manager.used_disk_space;
+        let limit = self.disk_manager.max_temp_directory_size();
+        if used.fetch_add(n, Ordering::Relaxed) + n > limit {
+            used.fetch_sub(n, Ordering::Relaxed);
+            return Err(std::io::Error::other(format!(
+                "The used disk space during the spilling process has exceeded the allowable limit of {}. \
+                        Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
+                human_readable_size(limit as usize)
+            )));
+        }
+        self.size.fetch_add(n, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Returns the whole reservation to the disk manager.
+    fn free(&self) {
+        let size = self.size.swap(0, Ordering::Relaxed);
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(size, Ordering::Relaxed);
+    }
+
+    /// Returns `n` bytes of the reservation to the disk manager.
+    fn shrink(&self, n: u64) {
+        self.size.fetch_sub(n, Ordering::Relaxed);
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        self.disk_manager
+            .used_disk_space
+            .fetch_sub(*self.size.get_mut(), Ordering::Relaxed);
+    }
+}
+
 pub struct FileSpillWriter {
     file: std::fs::File,
-    disk_manager: Arc<DiskManager>,
-    current_file_disk_usage: Arc<AtomicU64>,
+    reservation: Arc<DiskReservation>,
 }
 
 impl std::io::Write for FileSpillWriter {
@@ -482,33 +555,20 @@ impl std::io::Write for FileSpillWriter {
         if len == 0 {
             return Ok(0);
         }
-
-        let new_global = self
-            .disk_manager
-            .used_disk_space
-            .fetch_add(len, Ordering::Relaxed)
-            + len;
-
-        let limit = self.disk_manager.max_temp_directory_size();
-
-        if new_global > limit {
-            self.disk_manager
-                .used_disk_space
-                .fetch_sub(len, Ordering::Relaxed);
-
-            return Err(std::io::Error::other(format!(
-                "The used disk space during the spilling process has exceeded the allowable limit of {}. \
-                        Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
-                human_readable_size(limit as usize)
-            )));
+        self.reservation.try_grow(len)?;
+        // A single `write` reports how many bytes reached the file, so the
+        // rest can be returned. With `write_all`, a failure after a partial
+        // write hides that count.
+        match self.file.write(buf) {
+            Ok(written) => {
+                self.reservation.shrink(len - written as u64);
+                Ok(written)
+            }
+            Err(e) => {
+                self.reservation.shrink(len);
+                Err(e)
+            }
         }
-
-        self.file.write_all(buf).map_err(DataFusionError::IoError)?;
-
-        self.current_file_disk_usage
-            .fetch_add(len, Ordering::Relaxed);
-
-        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -525,11 +585,11 @@ impl SpillWriter for FileSpillWriter {
 
 impl SpillFile for RefCountedTempFile {
     fn path(&self) -> Option<&Path> {
-        Some(self.tempfile.path())
+        Some(&self.tempfile)
     }
 
     fn size(&self) -> Option<u64> {
-        Some(self.current_disk_usage())
+        Some(self.reservation.size())
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn read_stream(
@@ -574,15 +634,15 @@ impl SpillFile for RefCountedTempFile {
     }
 
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
-        let file = self
-            .tempfile
-            .as_file()
-            .try_clone()
+        // Append mode keeps the shared-offset behavior of several writers
+        // on one file.
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&*self.tempfile)
             .map_err(DataFusionError::IoError)?;
         Ok(Box::new(FileSpillWriter {
             file,
-            disk_manager: Arc::clone(&self.disk_manager),
-            current_file_disk_usage: Arc::clone(&self.current_file_disk_usage),
+            reservation: Arc::clone(&self.reservation),
         }))
     }
 }
@@ -717,6 +777,37 @@ mod tests {
             .with_mode(DiskManagerMode::Directories(vec![dir.path().to_path_buf()]))
             .build()
             .unwrap();
+    }
+
+    #[test]
+    fn test_directories_mode_creates_dirs_lazily() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+
+        let manager = Arc::new(
+            DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![root.clone()]))
+                .build()
+                .unwrap(),
+        );
+
+        // Nothing has spilled, so no working directory should exist yet.
+        let entries: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "expected no directories before the first spill, found {entries:?}"
+        );
+        assert!(manager.temp_dir_paths().is_empty());
+
+        // The first temporary file creates the working directory under the
+        // configured path.
+        let spill_file = manager.create_tmp_file("lazy dir test").unwrap();
+        let spill_path = spill_file.path().expect("spill file should have a path");
+        assert_path_in_dirs(spill_path, std::iter::once(root.as_path()));
+
+        let temp_dir_paths = manager.temp_dir_paths();
+        assert_eq!(temp_dir_paths.len(), 1);
+        assert!(temp_dir_paths[0].starts_with(&root));
     }
 
     /// Asserts that `file_path` is found anywhere in any of `dir` directories
@@ -1217,6 +1308,52 @@ mod tests {
         // After drop: used_disk_space must be zero (no leak)
         assert_eq!(dm.used_disk_space(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_over_limit_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(
+            DiskManagerBuilder::default()
+                .with_max_temp_directory_size(4)
+                .build()?,
+        );
+        let file = dm.create_tmp_file("test_over_limit_write")?;
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        assert!(std::io::Write::write(&mut writer, b"too long").is_err());
+        assert_eq!(dm.used_disk_space(), 2);
+        writer.write_all(b"ok")?;
+        assert_eq!(dm.used_disk_space(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_file_write_returns_reserved_quota() -> Result<()> {
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let file = dm.create_tmp_file("test_failed_write")?;
+
+        let mut writer = file.open_writer()?;
+        writer.write_all(b"ok")?;
+        drop(writer);
+        let usage_before = dm.used_disk_space();
+        assert_eq!(usage_before, 2);
+
+        // A read-only handle makes every write fail at the OS level.
+        let read_only = std::fs::File::open(file.path().unwrap())?;
+        let reservation = Arc::new(DiskReservation::new(Arc::clone(&dm)));
+        let mut writer = FileSpillWriter {
+            file: read_only,
+            reservation: Arc::clone(&reservation),
+        };
+        assert!(std::io::Write::write(&mut writer, b"this write fails").is_err());
+
+        assert_eq!(dm.used_disk_space(), usage_before);
+        assert_eq!(reservation.size(), 0);
+
+        drop(writer);
+        drop(file);
+        assert_eq!(dm.used_disk_space(), 0);
         Ok(())
     }
 

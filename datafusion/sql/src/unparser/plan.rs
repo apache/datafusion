@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::{
     Unparser,
@@ -204,9 +191,12 @@ impl Unparser<'_> {
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(_)
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_) => not_impl_err!("Unsupported plan: {plan:?}"),
+            LogicalPlan::MaterializedCte(_) => {
+                not_impl_err!("Unparsing a MATERIALIZED CTE is not supported: {plan:?}")
+            }
         }
     }
 
@@ -321,7 +311,7 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         fully_absorbed: bool,
     ) -> Result<bool> {
-        let mut exprs = p.expr.clone();
+        let mut exprs = self.projection_exprs_or_fallback(p);
 
         // If an Unnest node is found within the select, find and unproject the unnest column
         let flatten_alias = select.current_flatten_alias();
@@ -952,6 +942,29 @@ impl Unparser<'_> {
                         }),
                         columns,
                     );
+                }
+
+                // Without column references nothing in this SELECT carries a
+                // global aggregate, so absorbing it would return one row per
+                // input row instead of exactly one.
+                if p.expr.iter().all(|expr| expr.column_refs().is_empty())
+                    && find_agg_node_within_select(plan, true)
+                        .is_some_and(|agg| agg.group_expr.is_empty())
+                {
+                    self.derive_with_dialect_alias(
+                        "derived_projection",
+                        p.input.as_ref(),
+                        relation,
+                        false,
+                        vec![],
+                    )?;
+                    let items = self
+                        .projection_exprs_or_fallback(p)
+                        .iter()
+                        .map(|expr| self.select_item_to_sql(expr))
+                        .collect::<Result<Vec<_>>>()?;
+                    select.projection(items);
+                    return Ok(());
                 }
 
                 if let Some(scope) = Self::derived_input_scope(plan, select) {
@@ -2935,6 +2948,14 @@ impl Unparser<'_> {
             Vec::new()
         } else {
             vec![Expr::Literal(ScalarValue::Int64(Some(1)), None)]
+        }
+    }
+
+    fn projection_exprs_or_fallback(&self, p: &Projection) -> Vec<Expr> {
+        if p.expr.is_empty() {
+            self.empty_projection_fallback()
+        } else {
+            p.expr.clone()
         }
     }
 

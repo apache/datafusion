@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion_functions::string;
 use datafusion_functions_aggregate::sum::sum_udaf;
@@ -312,11 +299,22 @@ fn test_ambiguous_column_suggestion() -> Result<()> {
 
 #[test]
 fn test_invalid_function() -> Result<()> {
+    let query = "SELECT /*whole*/conca/*whole*/()";
+    let spans = get_spans(query);
+    let diag = do_query(query);
+    assert_snapshot!(diag.message, @"Invalid function 'conca'");
+    assert_snapshot!(diag.notes[0].message, @"Possible function 'concat'");
+    assert_eq!(diag.span, Some(spans["whole"]));
+    Ok(())
+}
+
+#[test]
+fn test_invalid_function_no_suggestion() -> Result<()> {
     let query = "SELECT /*whole*/concat_not_exist/*whole*/()";
     let spans = get_spans(query);
     let diag = do_query(query);
     assert_snapshot!(diag.message, @"Invalid function 'concat_not_exist'");
-    assert_snapshot!(diag.notes[0].message, @"Possible function 'concat'");
+    assert!(diag.notes.is_empty());
     assert_eq!(diag.span, Some(spans["whole"]));
     Ok(())
 }

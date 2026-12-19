@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Define a plan for unnesting values in columns that contain a list type.
 
@@ -477,12 +464,24 @@ impl UnnestExec {
             recursions: options
                 .recursions
                 .iter()
-                .map(|recursion| datafusion_common::RecursionUnnestOption {
-                    input_column: recursion.input_column.as_ref().unwrap().into(),
-                    output_column: recursion.output_column.as_ref().unwrap().into(),
-                    depth: recursion.depth as _,
+                .map(|recursion| {
+                    let input_column = recursion.input_column.as_ref().ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "UnnestExec is missing required field 'input_column' of an 'options.recursions' entry"
+                        )
+                    })?;
+                    let output_column = recursion.output_column.as_ref().ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "UnnestExec is missing required field 'output_column' of an 'options.recursions' entry"
+                        )
+                    })?;
+                    Ok(datafusion_common::RecursionUnnestOption {
+                        input_column: input_column.into(),
+                        output_column: output_column.into(),
+                        depth: recursion.depth as _,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>>>()?,
         };
 
         Ok(Arc::new(UnnestExec::new(
@@ -1227,7 +1226,7 @@ impl ListArrayType for FixedSizeListArray {
     }
 
     fn value_offsets(&self, row: usize) -> (i64, i64) {
-        let start = self.value_offset(row) as i64;
+        let start = self.value_offset_at(row) as i64;
         (start, start + self.value_length() as i64)
     }
 }

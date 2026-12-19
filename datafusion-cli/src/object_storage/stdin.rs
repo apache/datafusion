@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Exposes the process's standard input as a `stdin://` object store so that
 //! piped data (e.g. `cat data.csv | datafusion-cli`) can be queried via
@@ -21,6 +8,7 @@
 
 use std::io::{IsTerminal, Read};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use datafusion::common::exec_datafusion_err;
 use datafusion::config::ConfigFileType;
@@ -41,6 +29,30 @@ use url::Url;
 /// [`SessionConfig`]: datafusion::execution::context::SessionConfig
 #[derive(Debug)]
 pub struct StdinCarriesCommands;
+
+static STDIN_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Holds exclusive access to the process input until the reader finishes or is dropped.
+pub(crate) struct StdinReservation(());
+
+impl StdinReservation {
+    pub(crate) fn try_acquire() -> Result<Self> {
+        STDIN_IN_USE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| {
+                exec_datafusion_err!(
+                    "stdin is already in use; SQL commands and table data require exclusive access"
+                )
+            })?;
+        Ok(Self(()))
+    }
+}
+
+impl Drop for StdinReservation {
+    fn drop(&mut self) {
+        STDIN_IN_USE.store(false, Ordering::Release);
+    }
+}
 
 /// Filesystem paths that refer to the process's standard input.
 ///
@@ -81,7 +93,7 @@ impl StdinUtils {
     /// format. The name thereby also records which format stdin was consumed
     /// as: a later stdin-backed table declaring a different format resolves to
     /// a path the buffered store does not contain and is rejected by
-    /// [`Self::get_or_create`].
+    /// [`Self::register`].
     pub(crate) fn rewrite_location(
         location: &str,
         format: Option<&ConfigFileType>,
@@ -99,29 +111,45 @@ impl StdinUtils {
         format!("{}:///{object_name}", Self::SCHEME)
     }
 
-    /// Returns the object store backing the `stdin://` scheme, buffering all of
-    /// standard input when the store is first constructed and reusing that
-    /// buffer for any subsequent `stdin://` table created in the same session.
-    ///
-    /// stdin is a one-shot stream: it can only be read once. The object store
-    /// registry keys by scheme/authority, so every `stdin://` URL maps to the
-    /// same store. Without this guard, a second `CREATE EXTERNAL TABLE ...
-    /// LOCATION '/dev/stdin'` would re-read (now-EOF) stdin, build an empty
-    /// store, and overwrite the populated one, silently emptying the earlier
-    /// table. Reusing the already-registered store avoids that.
-    ///
-    /// A later stdin-backed table declaring a different `STORED AS` format
-    /// resolves to an object the store does not contain (the object name
-    /// records the format stdin was consumed as) and is rejected with a clear
-    /// error — both reading the buffer as another format and re-reading stdin
-    /// would be silently wrong.
-    pub(crate) async fn get_or_create(
+    /// Registers a buffer for stdin or validates the format of the existing buffer.
+    pub(crate) async fn register(
         state: &SessionState,
         url: &Url,
-    ) -> Result<Arc<dyn ObjectStore>> {
-        let Ok(existing) = state.runtime_env().object_store_registry.get_store(url)
-        else {
-            return Self::object_store(state, url).await;
+        register: impl FnOnce(Arc<dyn ObjectStore>),
+    ) -> Result<()> {
+        Self::register_with(state, url, Self::read_stdin, register).await
+    }
+
+    async fn register_with(
+        state: &SessionState,
+        url: &Url,
+        read: impl FnOnce() -> Result<Vec<u8>>,
+        register: impl FnOnce(Arc<dyn ObjectStore>),
+    ) -> Result<()> {
+        let registry = &state.runtime_env().object_store_registry;
+        let existing = if let Ok(existing) = registry.get_store(url) {
+            existing
+        } else {
+            if state
+                .config()
+                .get_extension::<StdinCarriesCommands>()
+                .is_some()
+            {
+                return Err(exec_datafusion_err!(
+                    "stdin is already being read for SQL commands, so it cannot \
+                     also supply table data; pass the query with -c/--command or \
+                     -f/--file so that stdin carries the data, e.g. \
+                     `cat data.csv | datafusion-cli -f query.sql`"
+                ));
+            }
+            let _reservation = StdinReservation::try_acquire()?;
+            // A previous reader may have registered the buffer since the first lookup.
+            if let Ok(existing) = registry.get_store(url) {
+                existing
+            } else {
+                register(Self::in_memory_object_store(url, read()?).await?);
+                return Ok(());
+            }
         };
 
         let path = ObjectStorePath::from_url_path(url.path())?;
@@ -140,34 +168,10 @@ impl StdinUtils {
                  STORED AS format"
             ));
         }
-        Ok(existing)
+        Ok(())
     }
 
-    /// Builds the object store backing the `stdin://` scheme by reading all of
-    /// standard input into memory.
-    ///
-    /// A pipe (e.g. `cat data.csv | datafusion-cli`) is not seekable and reports
-    /// a size of `0`, so it cannot be read directly by the file based formats
-    /// (CSV requires seeking, Parquet needs the footer at the end of the file).
-    /// Buffering the whole input up front sidesteps these limitations and lets
-    /// the data be read like any other object, including being scanned more than
-    /// once.
-    async fn object_store(
-        state: &SessionState,
-        url: &Url,
-    ) -> Result<Arc<dyn ObjectStore>> {
-        if state
-            .config()
-            .get_extension::<StdinCarriesCommands>()
-            .is_some()
-        {
-            return Err(exec_datafusion_err!(
-                "stdin is already being read for SQL commands, so it cannot \
-                 also supply table data; pass the query with -c/--command or \
-                 -f/--file so that stdin carries the data, e.g. \
-                 `cat data.csv | datafusion-cli -f query.sql`"
-            ));
-        }
+    fn read_stdin() -> Result<Vec<u8>> {
         if std::io::stdin().is_terminal() {
             return Err(exec_datafusion_err!(
                 "stdin is connected to a terminal, not piped data; pipe the \
@@ -180,7 +184,7 @@ impl StdinUtils {
             .lock()
             .read_to_end(&mut buffer)
             .map_err(|e| exec_datafusion_err!("Failed to read from stdin: {e}"))?;
-        Self::in_memory_object_store(url, buffer).await
+        Ok(buffer)
     }
 
     /// Stores `data` at the path referenced by `url` in a fresh [`InMemory`]
@@ -202,6 +206,49 @@ mod tests {
     use super::*;
 
     use datafusion::prelude::{SessionConfig, SessionContext};
+
+    static RESERVATION_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn overlapping_stdin_readers_are_rejected_until_cancellation() -> Result<()> {
+        use crate::{CliSession, CliSessionOptions};
+
+        let _test_guard = RESERVATION_TEST_LOCK.lock().await;
+
+        let mut reader = Box::pin(async {
+            let _reservation = StdinReservation::try_acquire().unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(futures::poll!(reader.as_mut()).is_pending());
+
+        let ctx = SessionContext::new();
+        let url = Url::parse("stdin:///stdin.csv").unwrap();
+        let data_result = StdinUtils::register(&ctx.state(), &url, |_| {
+            panic!("unexpected registration")
+        })
+        .await;
+        let commands_result = CliSession::new(ctx, CliSessionOptions::default())
+            .run()
+            .await;
+
+        drop(reader);
+        assert!(
+            data_result
+                .unwrap_err()
+                .to_string()
+                .contains("stdin is already in use")
+        );
+        assert!(
+            commands_result
+                .unwrap_err()
+                .to_string()
+                .contains("stdin is already in use")
+        );
+        drop(StdinReservation::try_acquire()?);
+        let _reservation = StdinReservation::try_acquire()?;
+        Ok(())
+    }
 
     #[test]
     fn rewrites_stdin_locations() {
@@ -265,31 +312,47 @@ mod tests {
 
     #[tokio::test]
     async fn reuses_buffered_stdin_store() -> Result<()> {
-        // stdin can only be read once, so a second `stdin://` table must reuse
-        // the store buffered by the first instead of re-reading (now-empty)
-        // stdin and overwriting it.
-        //
-        // The very first read happens inside `get_or_create` -> `object_store`,
-        // which consumes the real process stdin and so cannot be driven from a
-        // unit test. Seed the registry with the store that first read would have
-        // produced (as the first `CREATE EXTERNAL TABLE` does), then drive the
-        // lookup through `get_or_create` and assert it hands back that exact
-        // store rather than rebuilding it.
+        use futures::FutureExt;
+
+        let _test_guard = RESERVATION_TEST_LOCK.lock().await;
+
         let url = Url::parse("stdin:///stdin.csv").unwrap();
         let path = ObjectStorePath::from_url_path(url.path())?;
-        let buffered: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        buffered.put(&path, b"a\n1\n2\n".to_vec().into()).await?;
+        let first = SessionContext::new();
+        let second =
+            SessionContext::new_with_config_rt(SessionConfig::new(), first.runtime_env());
+        let state = first.state();
+        let second_state = second.state();
+        StdinUtils::register_with(
+            &state,
+            &url,
+            || Ok(b"a\n43\n".to_vec()),
+            |store| {
+                let err = StdinUtils::register_with(
+                    &second_state,
+                    &url,
+                    || panic!("the first reader still owns stdin"),
+                    |_| panic!("the competing reader must not register a store"),
+                )
+                .now_or_never()
+                .expect("a competing reader should fail immediately")
+                .unwrap_err();
+                assert!(err.to_string().contains("stdin is already in use"));
+                first.register_object_store(&url, store);
+            },
+        )
+        .await?;
 
-        let ctx = SessionContext::new();
-        ctx.register_object_store(&url, Arc::clone(&buffered));
-
-        let reused = StdinUtils::get_or_create(&ctx.state(), &url).await?;
-        assert!(
-            Arc::ptr_eq(&buffered, &reused),
-            "get_or_create must reuse the registered stdin store, not rebuild it"
-        );
+        StdinUtils::register_with(
+            &second_state,
+            &url,
+            || panic!("stdin must not be read again"),
+            |_| panic!("the registered buffer must not be replaced"),
+        )
+        .await?;
+        let reused = second.runtime_env().object_store_registry.get_store(&url)?;
         let bytes = reused.get(&path).await?.bytes().await?;
-        assert_eq!(bytes.as_ref(), b"a\n1\n2\n");
+        assert_eq!(bytes.as_ref(), b"a\n43\n");
         Ok(())
     }
 
@@ -307,10 +370,12 @@ mod tests {
         ctx.register_object_store(&csv_url, store);
 
         let json_url = Url::parse("stdin:///stdin.json").unwrap();
-        let err = StdinUtils::get_or_create(&ctx.state(), &json_url)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = StdinUtils::register(&ctx.state(), &json_url, |_| {
+            panic!("unexpected registration")
+        })
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("must declare the same STORED AS format")
                 && err.contains("stdin.csv"),
@@ -328,9 +393,11 @@ mod tests {
         let ctx = SessionContext::new_with_config(config);
 
         let url = Url::parse("stdin:///stdin.csv").unwrap();
-        let err = StdinUtils::get_or_create(&ctx.state(), &url)
-            .await
-            .unwrap_err();
+        let err = StdinUtils::register(&ctx.state(), &url, |_| {
+            panic!("unexpected registration")
+        })
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("SQL commands"),
             "unexpected error: {err}"

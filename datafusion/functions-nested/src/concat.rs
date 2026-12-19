@@ -1,25 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ScalarUDFImpl`] definitions for `array_append`, `array_prepend` and `array_concat` functions.
 
 use std::sync::Arc;
 
-use crate::make_array::make_array_inner;
+use crate::make_array::array_array_with_field;
 use crate::utils::{
     align_array_dimensions, check_datatypes, list_inner_field, list_type_with_element,
     make_scalar_function,
@@ -30,11 +17,12 @@ use arrow::array::{
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::Result;
+use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::utils::{
-    ListCoercion, base_type, coerced_type_with_base_type_only, offset_span_len,
+    base_type, coerced_fixed_size_list_to_list, offset_span_len,
 };
 use datafusion_common::{
+    Result,
     cast::as_generic_list_array,
     exec_err, internal_err, plan_err,
     utils::{list_ndims, take_function_args},
@@ -115,10 +103,10 @@ impl ScalarUDFImpl for ArrayAppend {
         let [array_field, element_field] =
             take_function_args(self.name(), args.arg_fields)?;
         let data_type = append_prepend_return_type(
-            array_field.data_type(),
-            element_field.data_type(),
-            element_field.is_nullable(),
-        );
+            array_field.as_ref(),
+            element_field.as_ref(),
+            false,
+        )?;
         Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
@@ -135,6 +123,10 @@ impl ScalarUDFImpl for ArrayAppend {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, true])
     }
 }
 
@@ -206,10 +198,10 @@ impl ScalarUDFImpl for ArrayPrepend {
         let [element_field, array_field] =
             take_function_args(self.name(), args.arg_fields)?;
         let data_type = append_prepend_return_type(
-            array_field.data_type(),
-            element_field.data_type(),
-            element_field.is_nullable(),
-        );
+            array_field.as_ref(),
+            element_field.as_ref(),
+            true,
+        )?;
         Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
@@ -226,6 +218,10 @@ impl ScalarUDFImpl for ArrayPrepend {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        Some(&[true, true])
     }
 }
 
@@ -292,45 +288,14 @@ impl ScalarUDFImpl for ArrayConcat {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let mut max_dims = 0;
-        let mut large_list = false;
-        let mut element_types = Vec::with_capacity(arg_types.len());
-        for arg_type in arg_types {
-            match arg_type {
-                DataType::Null | DataType::List(_) | DataType::FixedSizeList(..) => (),
-                DataType::LargeList(_) => large_list = true,
-                arg_type => {
-                    return plan_err!("{} does not support type {arg_type}", self.name());
-                }
-            }
-
-            max_dims = max_dims.max(list_ndims(arg_type));
-            element_types.push(base_type(arg_type))
-        }
-
-        if max_dims == 0 {
-            Ok(DataType::Null)
-        } else if let Some(mut return_type) = type_union_resolution(&element_types) {
-            for _ in 1..max_dims {
-                return_type = DataType::new_list(return_type, true)
-            }
-
-            if large_list {
-                Ok(DataType::new_large_list(return_type, true))
-            } else {
-                Ok(DataType::new_list(return_type, true))
-            }
-        } else {
-            plan_err!(
-                "Failed to unify argument types of {}: [{}]",
-                self.name(),
-                arg_types.iter().join(", ")
-            )
-        }
+        array_concat_return_type(self.name(), arg_types)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(array_concat_inner)(&args.args)
+        let return_type = args.return_field.data_type().clone();
+        make_scalar_function(|args: &[ArrayRef]| {
+            array_concat_with_return_type(args, &return_type)
+        })(&args.args)
     }
 
     fn aliases(&self) -> &[String] {
@@ -339,25 +304,19 @@ impl ScalarUDFImpl for ArrayConcat {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let return_type = self.return_type(arg_types)?;
-        let base_type = base_type(&return_type);
-        let coercion = Some(&ListCoercion::FixedSizedListToList);
-        // When the return type is a `LargeList`, the outer container of every
-        // input must be widened to `LargeList` as well. Otherwise
-        // `array_concat_inner` would later try to downcast a `List` argument
-        // to `GenericListArray<i64>` and fail.
-        let promote_to_large_list = matches!(return_type, DataType::LargeList(_));
-        let arg_types = arg_types.iter().map(|arg_type| {
-            let coerced =
-                coerced_type_with_base_type_only(arg_type, &base_type, coercion);
-            match coerced {
-                DataType::List(field) if promote_to_large_list => {
-                    DataType::LargeList(field)
-                }
-                other => other,
-            }
-        });
+        let return_ndims = list_ndims(&return_type);
 
-        Ok(arg_types.collect())
+        Ok(arg_types
+            .iter()
+            .map(|arg_type| {
+                let arg_ndims = list_ndims(arg_type);
+                if arg_ndims == 0 {
+                    return_type.clone()
+                } else {
+                    peel_list_type(&return_type, return_ndims - arg_ndims)
+                }
+            })
+            .collect())
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -365,18 +324,116 @@ impl ScalarUDFImpl for ArrayConcat {
     }
 }
 
+fn array_concat_return_type(name: &str, arg_types: &[DataType]) -> Result<DataType> {
+    let mut max_dims = 0;
+    let wrap_with_large_list = arg_types
+        .iter()
+        .any(|arg_type| matches!(arg_type, DataType::LargeList(_)));
+    let mut aligned_types = Vec::with_capacity(arg_types.len());
+
+    for arg_type in arg_types {
+        match arg_type {
+            DataType::Null
+            | DataType::List(_)
+            | DataType::FixedSizeList(..)
+            | DataType::LargeList(_) => (),
+            arg_type => {
+                return plan_err!("{name} does not support type {arg_type}");
+            }
+        }
+
+        max_dims = max_dims.max(list_ndims(arg_type));
+    }
+
+    if max_dims == 0 {
+        return Ok(DataType::Null);
+    }
+
+    if max_dims == 1 {
+        let element_types: Vec<DataType> = arg_types.iter().map(base_type).collect();
+        let Some(element_type) = type_union_resolution(&element_types) else {
+            return plan_err!(
+                "Failed to unify argument types of {name}: [{}]",
+                arg_types.iter().join(", ")
+            );
+        };
+        return Ok(if wrap_with_large_list {
+            DataType::new_large_list(element_type, true)
+        } else {
+            DataType::new_list(element_type, true)
+        });
+    }
+
+    for arg_type in arg_types {
+        aligned_types.push(align_type_dimensions(
+            arg_type,
+            max_dims,
+            wrap_with_large_list,
+        ));
+    }
+
+    if let Some(return_type) = type_union_resolution(&aligned_types) {
+        Ok(return_type)
+    } else {
+        plan_err!(
+            "Failed to unify argument types of {name}: [{}]",
+            arg_types.iter().join(", ")
+        )
+    }
+}
+
+fn align_type_dimensions(
+    data_type: &DataType,
+    max_dims: u64,
+    wrap_with_large_list: bool,
+) -> DataType {
+    let mut aligned_type = coerced_fixed_size_list_to_list(data_type);
+
+    for _ in list_ndims(data_type)..max_dims {
+        aligned_type = if wrap_with_large_list {
+            DataType::new_large_list(aligned_type, true)
+        } else {
+            DataType::new_list(aligned_type, true)
+        };
+    }
+
+    aligned_type
+}
+
+fn peel_list_type(data_type: &DataType, levels: u64) -> DataType {
+    let mut peeled_type = data_type.clone();
+
+    for _ in 0..levels {
+        peeled_type = match peeled_type {
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => field.data_type().clone(),
+            other => other,
+        };
+    }
+
+    peeled_type
+}
+
 pub fn array_concat_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
+    let arg_types: Vec<DataType> =
+        args.iter().map(|arg| arg.data_type().clone()).collect();
+    let return_type = array_concat_return_type("array_concat", &arg_types)?;
+    array_concat_with_return_type(args, &return_type)
+}
+
+fn array_concat_with_return_type(
+    args: &[ArrayRef],
+    return_type: &DataType,
+) -> Result<ArrayRef> {
     if args.is_empty() {
         return exec_err!("array_concat expects at least one argument");
     }
 
     let mut all_null = true;
-    let mut large_list = false;
     for arg in args {
-        match arg.data_type() {
-            DataType::Null => continue,
-            DataType::LargeList(_) => large_list = true,
-            _ => (),
+        if arg.data_type() == &DataType::Null {
+            continue;
         }
         if arg.null_count() < arg.len() {
             all_null = false;
@@ -384,51 +441,55 @@ pub fn array_concat_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     }
 
     if all_null {
-        // Return a null array with the same type as the first non-null-type argument
-        let return_type = args
-            .iter()
-            .map(|arg| arg.data_type())
-            .find_or_first(|d| !d.is_null())
-            .unwrap(); // Safe because args is non-empty
-
         Ok(arrow::array::make_array(ArrayData::new_null(
             return_type,
             args[0].len(),
         )))
-    } else if large_list {
-        concat_internal::<i64>(args, None)
     } else {
-        concat_internal::<i32>(args, None)
+        let field = list_inner_field("array_concat", return_type)?;
+        match return_type {
+            DataType::List(_) => concat_internal::<i32>(args, Some(&field), true),
+            DataType::LargeList(_) => concat_internal::<i64>(args, Some(&field), true),
+            arg_type => exec_err!("array_concat does not support type {arg_type}"),
+        }
     }
 }
 
 /// Return type shared by `array_append` and `array_prepend`: the input list
-/// type, except that its inner field is nullable whenever the appended or
-/// prepended element may be null.
+/// type with inner nullability widened when `element_field` is nullable and
+/// inner field metadata merged with `element_field`.
 fn append_prepend_return_type(
-    array_type: &DataType,
-    element_type: &DataType,
-    element_nullable: bool,
-) -> DataType {
-    if array_type.is_null() {
-        DataType::new_list(element_type.clone(), true)
+    array_field: &Field,
+    element_field: &Field,
+    element_first: bool,
+) -> Result<DataType> {
+    if array_field.data_type().is_null() {
+        let metadata = coerced_fields_metadata([element_field])?;
+        let element = metadata.add_to_field(Field::new_list_field(
+            element_field.data_type().clone(),
+            true,
+        ));
+        Ok(DataType::List(Arc::new(element)))
     } else {
-        list_type_with_element(array_type, element_nullable)
+        list_type_with_element(array_field.data_type(), element_field, element_first)
     }
 }
 
 /// Concatenates the list arrays in `args` row-wise.
 ///
-/// `field` is the list field the output must carry. `array_concat` passes `None`
-/// because its `return_type` derives a fresh field from the unified element
-/// types, which is what deriving the field from the aligned inputs reproduces.
-/// `array_append` / `array_prepend` promise their input's field verbatim and so
-/// must pass it in explicitly.
+/// `field` is the list field the output must carry. `array_concat` passes the
+/// inner field of its planned return type, and `array_append` / `array_prepend`
+/// pass their input's field. `None` derives the field from the aligned inputs.
+///
+/// `keep_null_rows` is passed to [`align_array_dimensions`]: `array_concat`
+/// skips a null argument, while `array_append` / `array_prepend` add a null
+/// element for it.
 fn concat_internal<O: OffsetSizeTrait>(
     args: &[ArrayRef],
     field: Option<&FieldRef>,
+    keep_null_rows: bool,
 ) -> Result<ArrayRef> {
-    let args = align_array_dimensions::<O>(args.to_vec())?;
+    let args = align_array_dimensions::<O>(args.to_vec(), keep_null_rows)?;
 
     let list_arrays = args
         .iter()
@@ -506,7 +567,10 @@ fn concat_internal<O: OffsetSizeTrait>(
 fn array_append_inner(args: &[ArrayRef], return_type: &DataType) -> Result<ArrayRef> {
     let [array, values] = take_function_args("array_append", args)?;
     match array.data_type() {
-        DataType::Null => make_array_inner(&[Arc::clone(values)]),
+        DataType::Null => array_array_with_field::<i32>(
+            std::slice::from_ref(values),
+            list_inner_field("array_append", return_type)?,
+        ),
         DataType::List(_) => general_append_and_prepend::<i32>(args, true, return_type),
         DataType::LargeList(_) => {
             general_append_and_prepend::<i64>(args, true, return_type)
@@ -518,7 +582,10 @@ fn array_append_inner(args: &[ArrayRef], return_type: &DataType) -> Result<Array
 fn array_prepend_inner(args: &[ArrayRef], return_type: &DataType) -> Result<ArrayRef> {
     let [values, array] = take_function_args("array_prepend", args)?;
     match array.data_type() {
-        DataType::Null => make_array_inner(&[Arc::clone(values)]),
+        DataType::Null => array_array_with_field::<i32>(
+            std::slice::from_ref(values),
+            list_inner_field("array_prepend", return_type)?,
+        ),
         DataType::List(_) => general_append_and_prepend::<i32>(args, false, return_type),
         DataType::LargeList(_) => {
             general_append_and_prepend::<i64>(args, false, return_type)
@@ -556,7 +623,7 @@ where
 
     let res = match list_array.value_type() {
         DataType::List(_) | DataType::LargeList(_) => {
-            concat_internal::<O>(args, Some(&field))?
+            concat_internal::<O>(args, Some(&field), false)?
         }
         _ => {
             return generic_append_and_prepend::<O>(

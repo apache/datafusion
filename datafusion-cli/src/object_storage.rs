@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod instrumented;
 pub(crate) mod stdin;
@@ -524,7 +511,22 @@ impl ConfigExtension for GcpOptions {
     const PREFIX: &'static str = "gcp";
 }
 
-pub(crate) async fn get_object_store(
+pub(crate) async fn register_object_store(
+    state: &SessionState,
+    scheme: &str,
+    url: &Url,
+    table_options: &TableOptions,
+    resolve_region: bool,
+    register: impl FnOnce(Arc<dyn ObjectStore>),
+) -> Result<(), DataFusionError> {
+    if scheme == stdin::StdinUtils::SCHEME {
+        return stdin::StdinUtils::register(state, url, register).await;
+    }
+    register(get_object_store(state, scheme, url, table_options, resolve_region).await?);
+    Ok(())
+}
+
+async fn get_object_store(
     state: &SessionState,
     scheme: &str,
     url: &Url,
@@ -575,9 +577,6 @@ pub(crate) async fn get_object_store(
                 .with_url(url.origin().ascii_serialization())
                 .build()?,
         ),
-        _ if scheme == stdin::StdinUtils::SCHEME => {
-            stdin::StdinUtils::get_or_create(state, url).await?
-        }
         _ => {
             // For other types, try to get from `object_store_registry`:
             state
