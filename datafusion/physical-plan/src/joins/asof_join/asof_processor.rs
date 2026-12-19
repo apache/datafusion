@@ -260,7 +260,7 @@ impl AsOfProcessor {
     /// Right
     /// 1    <- cursor before
     /// 3
-    /// 5    
+    /// 5
     ///      <- cursor after (`right.row == num_rows`)
     /// ```
     fn fast_forward_right(&mut self) -> Result<bool> {
