@@ -171,6 +171,9 @@ pub struct SelectBuilder {
     subquery_alias_depth: usize,
     /// Set once a `Join` is rendered into this SELECT.
     pub(super) inside_join_input: bool,
+    /// Set when a clause of this SELECT references a stacked `derived_limit`
+    /// relation through its alias.
+    pub(super) alias_derived_limit: bool,
 }
 
 /// Prefix used for auto-generated LATERAL FLATTEN table aliases.
@@ -438,6 +441,7 @@ impl SelectBuilder {
             flatten_table_aliases: Vec::new(),
             subquery_alias_depth: 0,
             inside_join_input: false,
+            alias_derived_limit: false,
         }
     }
 }

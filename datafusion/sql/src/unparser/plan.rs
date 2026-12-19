@@ -165,6 +165,10 @@ struct DerivedInputScope<'a> {
     /// The derived relation gets `alias` even when the dialect doesn't
     /// require derived table aliases.
     always_aliased: bool,
+    /// The derived relation gets `alias` when a clause over it has a
+    /// subquery, which could capture an outer reference whose qualifier
+    /// is stripped.
+    aliased_for_subqueries: bool,
 }
 
 impl Unparser<'_> {
@@ -493,6 +497,7 @@ impl Unparser<'_> {
                 schema: plan.schema().as_ref(),
                 skip_duplicate_names: false,
                 always_aliased: false,
+                aliased_for_subqueries: false,
             });
         }
 
@@ -521,6 +526,7 @@ impl Unparser<'_> {
                     schema: projection.input.schema().as_ref(),
                     skip_duplicate_names: false,
                     always_aliased: false,
+                    aliased_for_subqueries: false,
                 })
             }
             // when a filter references aliases from its input, we add a subquery around it to
@@ -531,6 +537,7 @@ impl Unparser<'_> {
                     schema: filter.input.schema().as_ref(),
                     skip_duplicate_names: false,
                     always_aliased: false,
+                    aliased_for_subqueries: false,
                 })
             }
             LogicalPlan::Filter(filter) => {
@@ -592,7 +599,8 @@ impl Unparser<'_> {
                 alias: "derived_limit",
                 schema: input.schema().as_ref(),
                 skip_duplicate_names: true,
-                always_aliased: true,
+                always_aliased: false,
+                aliased_for_subqueries: true,
             }),
             LogicalPlan::Filter(filter) => {
                 Self::find_stacked_limit_scope(filter.input.as_ref(), has_limit_or_offset)
@@ -618,7 +626,8 @@ impl Unparser<'_> {
                     alias: "derived_limit",
                     schema: scan.projected_schema.as_ref(),
                     skip_duplicate_names: true,
-                    always_aliased: true,
+                    always_aliased: false,
+                    aliased_for_subqueries: true,
                 })
             }
             _ => None,
@@ -787,14 +796,18 @@ impl Unparser<'_> {
         let Some(scope) = scope else {
             return Ok(expr);
         };
-        let aliased = scope.always_aliased || self.dialect.requires_derived_table_alias();
+        let aliased = scope.always_aliased
+            || self.dialect.requires_derived_table_alias()
+            || (scope.aliased_for_subqueries && Self::has_subquery(&expr));
         let duplicates = if scope.skip_duplicate_names {
             Self::duplicate_names(scope.schema)
         } else {
             HashSet::new()
         };
-        let expr = if scope.skip_duplicate_names && aliased {
+        if scope.skip_duplicate_names {
             Self::check_no_hidden_duplicate(&expr, scope, &duplicates)?;
+        }
+        let expr = if scope.skip_duplicate_names && aliased {
             Self::rebase_outer_references(expr, scope, &duplicates)?
         } else {
             expr
@@ -802,6 +815,7 @@ impl Unparser<'_> {
         if !duplicates.is_empty() {
             let scope = DerivedInputScope {
                 skip_duplicate_names: false,
+                always_aliased: aliased,
                 ..scope
             };
             return expr
@@ -823,6 +837,26 @@ impl Unparser<'_> {
         } else {
             Self::strip_column_qualifiers_for_schema(expr, scope.schema)
         }
+    }
+
+    fn has_subquery(expr: &Expr) -> bool {
+        expr.exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+                    | Expr::ScalarSubquery(_)
+            ))
+        })
+        .unwrap_or(true)
+    }
+
+    /// Whether the `derived_limit` relation of `scope` gets its alias for
+    /// `expr`, see [`DerivedInputScope::aliased_for_subqueries`].
+    fn aliases_derived_limit(scope: Option<DerivedInputScope<'_>>, expr: &Expr) -> bool {
+        scope.is_some_and(|scope| scope.aliased_for_subqueries)
+            && Self::has_subquery(expr)
     }
 
     fn contains_aggregate_before_relation(plan: &LogicalPlan) -> bool {
@@ -1101,6 +1135,7 @@ impl Unparser<'_> {
                 schema: window.input.schema().as_ref(),
                 skip_duplicate_names: true,
                 always_aliased: true,
+                aliased_for_subqueries: false,
             })
     }
 
@@ -1185,6 +1220,7 @@ impl Unparser<'_> {
                 schema: window.input.schema().as_ref(),
                 skip_duplicate_names,
                 always_aliased: true,
+                aliased_for_subqueries: false,
             },
         )?;
 
@@ -1617,6 +1653,9 @@ impl Unparser<'_> {
                 let derived_input_scope = stacked_limit_scope
                     .or(window_scope)
                     .or_else(|| Self::derived_input_scope(plan, select));
+                if Self::aliases_derived_limit(stacked_limit_scope, &filter.predicate) {
+                    select.alias_derived_limit = true;
+                }
                 // An Aggregate/Window below a derived stacked Limit belongs to
                 // that derived query, not to this SELECT; so does an Aggregate
                 // below a derived Window input.
@@ -1693,14 +1732,12 @@ impl Unparser<'_> {
                 // Limit can be top-level plan for derived table. An outer
                 // Limit may also have set LIMIT/OFFSET already; writing this
                 // Limit into the same query would overwrite it.
-                if !select.already_projected()
+                if select.alias_derived_limit
+                    && !select.already_projected()
                     && !select.inside_join_input
                     && !select.inside_subquery_alias()
                     && query.as_ref().is_some_and(|q| q.has_limit_or_offset())
                 {
-                    // Some dialects hide the qualifiers inside an unaliased
-                    // derived table, so `stacked_limit_scope` rebases clauses
-                    // onto this alias in every dialect.
                     return self.derive(
                         plan,
                         relation,
@@ -1785,6 +1822,11 @@ impl Unparser<'_> {
                         });
                 let derived_input_scope = stacked_limit_scope
                     .or_else(|| Self::derived_input_scope(plan, select));
+                if sort.expr.iter().any(|sort_expr| {
+                    Self::aliases_derived_limit(stacked_limit_scope, &sort_expr.expr)
+                }) {
+                    select.alias_derived_limit = true;
+                }
                 // An Aggregate below a derived stacked Limit belongs to that
                 // derived query, not to this SELECT.
                 let agg = if stacked_limit_scope.is_some() {

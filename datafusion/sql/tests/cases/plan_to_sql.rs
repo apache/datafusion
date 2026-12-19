@@ -4268,6 +4268,14 @@ fn stacked_limit_plans() -> Result<Vec<LogicalPlan>> {
             .limit(0, Some(1))?
             .filter(col("a").gt(lit(0)))?
             .build()?,
+        // The Postgres output still references `t` outside its scope, see
+        // https://github.com/apache/datafusion/issues/27426
+        scan()?
+            .limit(0, Some(3))?
+            .limit(0, Some(2))?
+            .aggregate(vec![col("a")], vec![count_udaf().call(vec![col("a")])])?
+            .limit(0, Some(1))?
+            .build()?,
     ])
 }
 
@@ -4280,17 +4288,18 @@ fn test_unparse_stacked_limits() -> Result<()> {
         .map(|plan| Ok(plan_to_sql(plan)?.to_string()))
         .collect::<Result<Vec<_>>>()?;
     assert_snapshot!(sqls.join("\n"), @r#"
-        SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit LIMIT 0
-        SELECT 7 FROM (SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit LIMIT 0)
-        SELECT * FROM (SELECT count(1) AS "count(Int32(1))" FROM t LIMIT 1) AS derived_limit LIMIT 0
-        SELECT * FROM (SELECT * FROM t LIMIT 2 OFFSET 1) AS derived_limit LIMIT 1
-        SELECT * FROM (SELECT * FROM t LIMIT 2) AS derived_limit LIMIT 1 OFFSET 1
-        SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit OFFSET 2
-        SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit ORDER BY derived_limit.a ASC NULLS FIRST LIMIT 0
-        SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit WHERE (derived_limit.a > 0) OFFSET 1
-        SELECT * FROM (SELECT * FROM t LIMIT 1) AS derived_limit ORDER BY derived_limit.a ASC NULLS FIRST LIMIT 0
-        SELECT * FROM (SELECT * FROM t LIMIT 2) AS derived_limit ORDER BY derived_limit.a ASC NULLS FIRST LIMIT 1
-        SELECT * FROM (SELECT * FROM t LIMIT 2) AS derived_limit WHERE (derived_limit.a > 0) LIMIT 1
+        SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0
+        SELECT 7 FROM (SELECT * FROM (SELECT * FROM t LIMIT 1) LIMIT 0)
+        SELECT * FROM (SELECT count(1) AS "count(Int32(1))" FROM t LIMIT 1) LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 2 OFFSET 1) LIMIT 1
+        SELECT * FROM (SELECT * FROM t LIMIT 2) LIMIT 1 OFFSET 1
+        SELECT * FROM (SELECT * FROM t LIMIT 1) OFFSET 2
+        SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 1) WHERE (a > 0) OFFSET 1
+        SELECT * FROM (SELECT * FROM t LIMIT 1) ORDER BY a ASC NULLS FIRST LIMIT 0
+        SELECT * FROM (SELECT * FROM t LIMIT 2) ORDER BY a ASC NULLS FIRST LIMIT 1
+        SELECT * FROM (SELECT * FROM t LIMIT 2) WHERE (a > 0) LIMIT 1
+        SELECT count(t.a), t.a FROM (SELECT * FROM (SELECT * FROM t LIMIT 3) LIMIT 2) GROUP BY t.a LIMIT 1
     "#);
     Ok(())
 }
@@ -4314,6 +4323,7 @@ fn test_unparse_stacked_limits_with_derived_table_alias() -> Result<()> {
     SELECT * FROM (SELECT * FROM "t" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 0
     SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS FIRST LIMIT 1
     SELECT * FROM (SELECT * FROM "t" LIMIT 2) AS "derived_limit" WHERE ("derived_limit"."a" > 0) LIMIT 1
+    SELECT count("t"."a"), "t"."a" FROM (SELECT * FROM (SELECT * FROM "t" LIMIT 3) AS "derived_limit" LIMIT 2) AS "derived_limit" GROUP BY "t"."a" LIMIT 1
     "#);
     Ok(())
 }
@@ -4558,9 +4568,9 @@ fn test_unparse_stacked_limits_duplicate_names() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     assert_snapshot!(sqls.join("\n"), @r#"
-        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) AS derived_limit ORDER BY derived_limit.b ASC NULLS FIRST LIMIT 5
+        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) ORDER BY b ASC NULLS FIRST LIMIT 5
         SELECT * FROM (SELECT "l"."a", "l"."b", "ra"."a", "ra"."c" FROM "l" LEFT OUTER JOIN "ra" ON "l"."a" = "ra"."a" LIMIT 3) AS "derived_limit" ORDER BY "derived_limit"."b" ASC NULLS FIRST LIMIT 5
-        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) AS derived_limit WHERE (derived_limit.c > 0) LIMIT 5
+        SELECT * FROM (SELECT l.a, l.b, ra.a, ra.c FROM l LEFT OUTER JOIN ra ON l.a = ra.a LIMIT 3) WHERE (c > 0) LIMIT 5
         SELECT * FROM (SELECT "l"."a", "l"."b", "ra"."a", "ra"."c" FROM "l" LEFT OUTER JOIN "ra" ON "l"."a" = "ra"."a" LIMIT 3) AS "derived_limit" WHERE ("derived_limit"."c" > 0) LIMIT 5
         This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
         This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
