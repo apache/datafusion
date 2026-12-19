@@ -134,6 +134,7 @@ use std::sync::Arc;
 
 use super::{DisplayAs, ExecutionPlanProperties, PlanProperties};
 use crate::aggregates::{
+    aggregate_argument::AggregateFilter,
     aggregate_stream::AggregateStream,
     clustered_final_stream::ClusteredFinalAggregateStream,
     clustered_partial_stream::ClusteredPartialAggregateStream,
@@ -850,6 +851,9 @@ enum AggregateKind {
         group_by: Arc<PhysicalGroupBy>,
         aggr_expr: Arc<[Arc<AggregateFunctionExpr>]>,
         filter_expr: Arc<[Option<Arc<dyn PhysicalExpr>>]>,
+        /// Empty if there are no filters or the input is partial state.
+        /// Otherwise each aggregate belongs to exactly one filter group.
+        filter_groups: Arc<[AggregateFilter]>,
     },
     /// `SELECT DISTINCT k FROM t LIMIT n`: eligible streams may stop after n groups.
     /// Other streams consume all input; the parent LIMIT enforces the row count.
@@ -1081,6 +1085,7 @@ impl AggregateExec {
             mode,
             kind: AggregateKind::General {
                 group_by,
+                filter_groups: AggregateFilter::plan(mode, &aggr_expr, &filter_expr),
                 aggr_expr: aggr_expr.into(),
                 filter_expr,
             },
@@ -1120,10 +1125,14 @@ impl AggregateExec {
     /// Clear a specialization. Keeping conservative unordered properties is
     /// valid for the ordinary hash implementation too.
     fn without_optimization(mut self) -> Self {
+        if matches!(self.kind, AggregateKind::General { .. }) {
+            return self;
+        }
         self.kind = AggregateKind::General {
             group_by: Arc::clone(self.group_by()),
             aggr_expr: self.clone_aggr_exprs(),
             filter_expr: self.clone_filter_exprs(),
+            filter_groups: Arc::default(),
         };
         self
     }
@@ -1252,6 +1261,13 @@ impl AggregateExec {
             AggregateKind::TopKMinMax { aggr_expr, .. } => {
                 Arc::from(std::slice::from_ref(aggr_expr))
             }
+        }
+    }
+
+    fn aggregate_filters(&self) -> Vec<AggregateFilter> {
+        match &self.kind {
+            AggregateKind::General { filter_groups, .. } => filter_groups.to_vec(),
+            _ => vec![],
         }
     }
 
@@ -3178,6 +3194,14 @@ pub fn get_finer_aggregate_exprs_requirement(
     Ok(requirement.map_or_else(Vec::new, |o| o.into_iter().map(Into::into).collect()))
 }
 
+fn raw_aggregate_expressions(agg: &AggregateFunctionExpr) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut args = agg.expressions();
+    // Include ORDER BY columns when selecting rows, e.g. both x and y
+    // for FIRST_VALUE(x ORDER BY y).
+    args.extend(agg.order_bys().iter().map(|item| Arc::clone(&item.expr)));
+    args
+}
+
 /// Returns physical expressions for arguments to evaluate against a batch.
 ///
 /// The expressions are different depending on `mode`:
@@ -3191,14 +3215,7 @@ pub fn aggregate_expressions(
     match mode.input_mode() {
         AggregateInputMode::Raw => Ok(aggr_expr
             .iter()
-            .map(|agg| {
-                let mut result = agg.expressions();
-                // Append ordering requirements to expressions' results. This
-                // way order sensitive aggregators can satisfy requirement
-                // themselves.
-                result.extend(agg.order_bys().iter().map(|item| Arc::clone(&item.expr)));
-                result
-            })
+            .map(|agg| raw_aggregate_expressions(agg))
             .collect()),
         AggregateInputMode::Partial => {
             // In merge mode, we build the merge expressions of the aggregation.

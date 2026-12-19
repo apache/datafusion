@@ -46,7 +46,7 @@ impl ClusteredAggregateTable<SingleMarker> {
             state_schema,
             &agg.group_clustering_mode,
             &agg.mode,
-            agg.filter_expr().to_vec(),
+            agg.aggregate_filters(),
             metrics,
         )
     }

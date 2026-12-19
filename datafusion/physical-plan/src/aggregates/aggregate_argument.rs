@@ -4,20 +4,25 @@
 
 //! Evaluation of aggregate function arguments against input batches.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
+use super::group_values::AggregateArgumentMetrics;
+use super::{AggregateInputMode, AggregateMode, raw_aggregate_expressions};
 use crate::PhysicalExpr;
 use arrow::array::{Array, ArrayRef, BooleanArray, NullArray, new_null_array};
-use arrow::compute::FilterBuilder;
+use arrow::compute::{FilterBuilder, FilterPredicate};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue, internal_err};
-use datafusion_expr::ColumnarValue;
+use datafusion_expr::{ColumnarValue, Volatility};
+use datafusion_physical_expr::DynamicFilterTracking;
+use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::Literal;
 use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_expr_common::utils::scatter;
+use indexmap::IndexMap;
 use itertools::Itertools;
 
 /// Largest literal array, in bytes, that an [`AggregateArgument`] keeps for
@@ -102,7 +107,7 @@ impl AggregateArgument {
     /// Evaluates the argument for the rows of `batch` where `selection` is
     /// true, returning one value per row of `batch`.
     ///
-    /// `selected` holds those rows, as returned by [`AggregateFilter::select`].
+    /// `selected` holds those rows, as returned by [`ColumnGroup::select`].
     /// Like [`PhysicalExpr::evaluate_selection`], the argument is evaluated
     /// only against them, so rejected rows cannot raise errors.
     ///
@@ -133,23 +138,24 @@ impl AggregateArgument {
     }
 }
 
-/// The `FILTER` clause of one aggregate function, such as `x > 0` in
-/// `SUM(y) FILTER (WHERE x > 0)`.
+/// Aggregates sharing a filter, e.g. `FILTER (WHERE x > 0)`:
 ///
-/// The arguments of the aggregate are evaluated only for the rows the filter
-/// selects, so those rows are copied out of each input batch first: evaluating
-/// the arguments for every row could raise errors for rejected rows, such as
-/// division by zero in `SUM(1 / x) FILTER (WHERE x <> 0)`.
-///
-/// Only the input columns that the arguments read are copied. A query may have
-/// many filtered aggregates over a wide input, and copying every column for
-/// every aggregate would dominate the cost of the aggregation.
-pub(in crate::aggregates) struct AggregateFilter {
-    predicate: Arc<dyn PhysicalExpr>,
-    /// Sorted indices of the input columns that the arguments read.
-    argument_columns: Vec<usize>,
-    /// The input schema last passed to [`Self::select`], and the schema of the
-    /// batches it returns for that input.
+/// * `SUM(y)` and `AVG(y)` share the compacted `y` column.
+/// * `MAX(z)` uses the same selection but compacts `z` separately.
+#[derive(Debug, Clone)]
+pub(super) struct AggregateFilter {
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    groups: Vec<ColumnGroup>,
+}
+
+/// Aggregates that can use the same compacted columns, including ORDER BY.
+#[derive(Debug, Clone)]
+struct ColumnGroup {
+    /// Original indices of the aggregates that read these columns.
+    indices: Arc<[usize]>,
+    /// Sorted indices of the input columns the arguments read.
+    argument_columns: Arc<[usize]>,
+    /// Input schema and the corresponding schema returned by [`Self::select`].
     selected_schema: Option<(SchemaRef, SchemaRef)>,
 }
 
@@ -158,6 +164,7 @@ pub(in crate::aggregates) struct AggregateFilter {
 /// When every row or no row is selected, such as when the predicate returns
 /// a scalar, neither a [`BooleanArray`] nor a copy of the selected rows is
 /// needed.
+#[derive(Clone)]
 pub(in crate::aggregates) enum AggregateSelection {
     /// Every row is selected.
     All,
@@ -168,26 +175,160 @@ pub(in crate::aggregates) enum AggregateSelection {
 }
 
 impl AggregateFilter {
-    pub(in crate::aggregates) fn new(
-        predicate: Arc<dyn PhysicalExpr>,
-        arguments: &[AggregateArgument],
-    ) -> Self {
-        let argument_columns = arguments
-            .iter()
-            .flat_map(|argument| collect_columns(argument.expr()))
-            .map(|column| column.index())
-            .sorted_unstable()
-            .dedup()
-            .collect();
-        Self {
-            predicate,
-            argument_columns,
-            selected_schema: None,
+    /// Group aggregates by FILTER, then by the columns they read.
+    /// Skip filtering when merging partial states or when no FILTER is present.
+    pub(super) fn plan(
+        mode: AggregateMode,
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        filters: &[Option<Arc<dyn PhysicalExpr>>],
+    ) -> Arc<[Self]> {
+        if mode.input_mode() == AggregateInputMode::Partial
+            || filters.iter().all(Option::is_none)
+        {
+            return Arc::default();
         }
+
+        let groups = Self::group_aggregates(aggregates, filters);
+        debug_assert!(
+            groups
+                .iter()
+                .flat_map(|filter| &filter.groups)
+                .flat_map(|group| group.indices.iter().copied())
+                .sorted_unstable()
+                .eq(0..aggregates.len()),
+            "filter groups must visit each aggregate exactly once"
+        );
+        groups
     }
 
-    pub(in crate::aggregates) fn predicate(&self) -> &Arc<dyn PhysicalExpr> {
-        &self.predicate
+    fn group_aggregates(
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        filters: &[Option<Arc<dyn PhysicalExpr>>],
+    ) -> Arc<[Self]> {
+        let mut plan = IndexMap::new();
+        for (index, (agg, filter)) in aggregates.iter().zip(filters).enumerate() {
+            let args = raw_aggregate_expressions(agg);
+
+            // Don't reorder aggregates around volatile or dynamic expressions.
+            if agg.fun().signature().volatility == Volatility::Volatile
+                || args.iter().any(is_volatile_or_dynamic)
+                || filter.as_ref().is_some_and(is_volatile_or_dynamic)
+            {
+                return Self::unshared(aggregates, filters);
+            }
+
+            let columns = if filter.is_some() {
+                argument_columns(&args)
+            } else {
+                vec![]
+            };
+            plan.entry(filter)
+                .or_insert_with(IndexMap::new)
+                .entry(columns)
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+
+        plan.into_iter()
+            .map(|(predicate, groups)| Self {
+                predicate: predicate.clone(),
+                groups: groups
+                    .into_iter()
+                    .map(|(columns, indices)| ColumnGroup {
+                        indices: indices.into(),
+                        argument_columns: columns.into(),
+                        selected_schema: None,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn unshared(
+        aggregates: &[Arc<AggregateFunctionExpr>],
+        filters: &[Option<Arc<dyn PhysicalExpr>>],
+    ) -> Arc<[Self]> {
+        aggregates
+            .iter()
+            .zip(filters)
+            .enumerate()
+            .map(|(index, (agg, filter))| Self {
+                predicate: filter.clone(),
+                groups: vec![ColumnGroup {
+                    indices: Arc::from([index]),
+                    argument_columns: argument_columns(&raw_aggregate_expressions(agg))
+                        .into(),
+                    selected_schema: None,
+                }],
+            })
+            .collect()
+    }
+
+    /// Visit aggregates in filter order, one compacted batch at a time.
+    /// If several aggregates fail, this can change which error is reported first.
+    ///
+    /// The first aggregate in each filter group records the filter time.
+    /// The first in each column group records the compaction time.
+    ///
+    /// * All rows selected: reuse the input batch.
+    /// * No rows selected: pass `None` so we skip argument evaluation.
+    /// * Otherwise: reuse the Arrow filter across column groups.
+    pub(super) fn for_each(
+        filters: &mut [Self],
+        batch: &RecordBatch,
+        metrics: &AggregateArgumentMetrics,
+        mut visit: impl FnMut(usize, &AggregateSelection, Option<&RecordBatch>) -> Result<()>,
+    ) -> Result<()> {
+        for filter in filters {
+            let first = filter.groups[0].indices[0];
+            let (selection, predicate) = metrics.time(first, || {
+                let selection = filter.evaluate(batch)?;
+                let predicate = match &selection {
+                    AggregateSelection::Rows(mask) => {
+                        Some(filter.build_predicate(batch, mask))
+                    }
+                    _ => None,
+                };
+                Ok::<_, datafusion_common::DataFusionError>((selection, predicate))
+            })?;
+
+            for group in &mut filter.groups {
+                let compacted;
+                let selected = match &predicate {
+                    Some(predicate) => {
+                        compacted = metrics
+                            .time(group.indices[0], || group.select(batch, predicate))?;
+                        Some(&compacted)
+                    }
+                    None if matches!(selection, AggregateSelection::All) => Some(batch),
+                    None => None,
+                };
+
+                for &index in group.indices.iter() {
+                    visit(index, &selection, selected)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn build_predicate(
+        &self,
+        batch: &RecordBatch,
+        mask: &BooleanArray,
+    ) -> FilterPredicate {
+        let mut columns = self.groups.iter().flat_map(|g| g.argument_columns.iter());
+        let mut builder = FilterBuilder::new(mask);
+        if let Some(&first) = columns.next()
+            && (columns.next().is_some()
+                || batch.schema_ref().fields().get(first).is_some_and(|field| {
+                    FilterBuilder::is_optimize_beneficial(field.data_type())
+                }))
+        {
+            builder = builder.optimize();
+        }
+        builder.build()
     }
 
     /// Evaluates the filter predicate for `batch` and returns the rows it
@@ -196,11 +337,11 @@ impl AggregateFilter {
     /// The predicate is evaluated for every batch, even if it returns a
     /// scalar: a runtime scalar, such as the result of a UDF, can change
     /// between batches.
-    pub(in crate::aggregates) fn evaluate(
-        &self,
-        batch: &RecordBatch,
-    ) -> Result<AggregateSelection> {
-        let selection = match self.predicate.evaluate(batch)? {
+    fn evaluate(&self, batch: &RecordBatch) -> Result<AggregateSelection> {
+        let Some(predicate) = &self.predicate else {
+            return Ok(AggregateSelection::All);
+        };
+        let selection = match predicate.evaluate(batch)? {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {
                 return Ok(AggregateSelection::All);
             }
@@ -219,63 +360,37 @@ impl AggregateFilter {
             AggregateSelection::Rows(selection.clone())
         })
     }
+}
 
-    /// Returns the rows of `batch` that `selection` selects, for evaluating
-    /// the arguments of the aggregate, or `None` if no row is selected.
-    ///
-    /// If every row is selected, `batch` itself is returned. Otherwise the
-    /// rows are copied by [`Self::select`].
-    pub(in crate::aggregates) fn selected_batch<'a>(
-        &mut self,
-        batch: &'a RecordBatch,
-        selection: &AggregateSelection,
-    ) -> Result<Option<Cow<'a, RecordBatch>>> {
-        Ok(match selection {
-            AggregateSelection::All => Some(Cow::Borrowed(batch)),
-            AggregateSelection::Empty => None,
-            AggregateSelection::Rows(selection) => {
-                Some(Cow::Owned(self.select(batch, selection)?))
-            }
-        })
-    }
+fn is_volatile_or_dynamic(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    is_volatile(expr) || DynamicFilterTracking::classify(expr).contains_dynamic_filter()
+}
 
-    /// Returns the rows of `batch` where `selection` is true, for evaluating
-    /// the arguments of the aggregate.
-    ///
-    /// Only the columns that the arguments read are copied. The other columns
-    /// are replaced by [`NullArray`]s, which hold no data, so the column
-    /// indices in the arguments remain valid. If every row is selected, the
-    /// input batch is shared without changing its schema or columns.
-    pub(in crate::aggregates) fn select(
+fn argument_columns(args: &[Arc<dyn PhysicalExpr>]) -> Vec<usize> {
+    args.iter()
+        .flat_map(collect_columns)
+        .map(|column| column.index())
+        .sorted_unstable()
+        .dedup()
+        .collect()
+}
+
+impl ColumnGroup {
+    /// Copy only the columns the arguments read. Use [`NullArray`]s for the
+    /// remaining columns so the original column indices stay valid.
+    fn select(
         &mut self,
         batch: &RecordBatch,
-        selection: &BooleanArray,
+        predicate: &FilterPredicate,
     ) -> Result<RecordBatch> {
-        // Nulls reject their rows, but `has_false` does not count them.
-        if selection.null_count() == 0 && !selection.has_false() {
-            return Ok(batch.clone());
-        }
         let schema = batch.schema_ref();
-        // As in `filter_record_batch`, optimizing the filter pays off only
-        // when it is applied to several arrays.
-        let optimize = match self.argument_columns.as_slice() {
-            [] => false,
-            [index] => schema.fields().get(*index).is_some_and(|field| {
-                FilterBuilder::is_optimize_beneficial(field.data_type())
-            }),
-            _ => true,
-        };
-        let mut builder = FilterBuilder::new(selection);
-        if optimize {
-            builder = builder.optimize();
-        }
-        let predicate = builder.build();
-
         let num_rows = predicate.count();
+
         // Every column the arguments do not read shares one placeholder.
         let placeholder: ArrayRef = Arc::new(NullArray::new(num_rows));
         let mut columns = vec![placeholder; batch.num_columns()];
-        for &index in &self.argument_columns {
+
+        for &index in self.argument_columns.iter() {
             let Some(column) = batch.columns().get(index) else {
                 return internal_err!(
                     "Aggregate argument references column {index}, but the input has {} columns",
@@ -430,6 +545,78 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_filters_reuse_rows_unless_volatile() -> Result<()> {
+        use datafusion_functions_aggregate::count::count_udaf;
+        use datafusion_physical_expr::ScalarFunctionExpr;
+        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+
+        let batch = batch(4);
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+
+        let count = |arg| {
+            AggregateExprBuilder::new(count_udaf(), vec![arg])
+                .schema(Arc::clone(&schema))
+                .alias("count")
+                .build()
+                .map(Arc::new)
+        };
+        let keep = || binary(Arc::clone(&a), Operator::Gt, lit(1), &schema);
+        let mut filters = [Some(keep()?), Some(lit(true)), Some(keep()?), Some(keep()?)];
+        let count_a = count(a)?;
+        let mut aggregates = vec![count_a; filters.len()];
+        aggregates[2] = count(lit(1))?;
+
+        let mut planned =
+            AggregateFilter::plan(AggregateMode::Single, &aggregates, &filters).to_vec();
+        let metrics = AggregateArgumentMetrics::new(
+            &crate::metrics::ExecutionPlanMetricsSet::new(),
+            0,
+            vec!["count"; filters.len()],
+        );
+        let mut order = Vec::new();
+        let mut values = Vec::new();
+
+        AggregateFilter::for_each(
+            &mut planned,
+            &batch,
+            &metrics,
+            |index, _, selected| {
+                order.push(index);
+                if matches!(index, 0 | 3) {
+                    values.push(Arc::clone(selected.unwrap().column(0)));
+                }
+                if index == 2 {
+                    assert_eq!(selected.unwrap().column(0).data_type(), &DataType::Null);
+                }
+                if index == 1 {
+                    assert!(Arc::ptr_eq(selected.unwrap().column(0), batch.column(0)));
+                }
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(order, [0, 3, 2, 1]);
+        assert!(Arc::ptr_eq(&values[0], &values[1]));
+
+        let random = ScalarFunctionExpr::try_new(
+            datafusion_functions::math::random(),
+            vec![],
+            &schema,
+            Default::default(),
+        )?;
+        let volatile = binary(Arc::new(random), Operator::Gt, lit(0.5), &schema)?;
+
+        filters[3] = Some(volatile);
+        let planned = AggregateFilter::plan(AggregateMode::Single, &aggregates, &filters);
+        assert_eq!(planned.len(), filters.len());
+        for (index, filter) in planned.iter().enumerate() {
+            assert_eq!(filter.groups[0].indices.as_ref(), &[index]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filter_selects_only_argument_columns() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, true),
@@ -456,8 +643,14 @@ mod tests {
             &schema,
         )?;
         let mut argument = AggregateArgument::try_new(expr, &schema)?;
-        let mut filter = AggregateFilter::new(lit(true), std::slice::from_ref(&argument));
-        let selected = filter.select(&batch, &selection)?;
+        let mut group = ColumnGroup {
+            indices: Arc::from([0]),
+            argument_columns: argument_columns(std::slice::from_ref(argument.expr()))
+                .into(),
+            selected_schema: None,
+        };
+        let predicate = FilterBuilder::new(&selection).build();
+        let selected = group.select(&batch, &predicate)?;
         assert_eq!(selected.num_rows(), 2);
         assert_eq!(selected.column(0), expected.column(0));
         assert_eq!(selected.column(2), expected.column(2));
@@ -470,24 +663,21 @@ mod tests {
         );
 
         // The schema of the selected rows is reused for later batches.
-        let next =
-            filter.select(&batch, &BooleanArray::from(vec![true, true, false, true]))?;
+        let next = group.select(
+            &batch,
+            &FilterBuilder::new(&BooleanArray::from(vec![true, true, false, true]))
+                .build(),
+        )?;
         assert_eq!(next.num_rows(), 3);
         assert!(Arc::ptr_eq(selected.schema_ref(), next.schema_ref()));
 
-        // Selecting every row shares the original arrays and schema.
-        let all = filter.select(&batch, &BooleanArray::from(vec![true; 4]))?;
-        assert!(Arc::ptr_eq(batch.schema_ref(), all.schema_ref()));
-        for (input, selected) in batch.columns().iter().zip(all.columns()) {
-            assert!(Arc::ptr_eq(input, selected));
-        }
-
         // `COUNT(*)` reads no columns.
-        let mut filter = AggregateFilter::new(
-            lit(true),
-            &[AggregateArgument::try_new(lit(1), &schema)?],
-        );
-        let selected = filter.select(&batch, &selection)?;
+        let mut count = ColumnGroup {
+            indices: Arc::from([0]),
+            argument_columns: argument_columns(&[lit(1)]).into(),
+            selected_schema: None,
+        };
+        let selected = count.select(&batch, &predicate)?;
         assert_eq!(selected.num_rows(), 2);
         assert!(
             selected
