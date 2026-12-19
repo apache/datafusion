@@ -328,7 +328,7 @@ pub struct CreateExternalCatalog {
 
 impl fmt::Display for CreateExternalCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CREATE EXTERNAL CATALOG ")?;
+        write!(f, "CREATE ")?;
         if self.or_replace {
             write!(f, "OR REPLACE ")?;
         }
@@ -2109,6 +2109,14 @@ mod tests {
         expect_parse_error(
             "CREATE UNBOUNDED EXTERNAL CATALOG c STORED AS ICEBERG",
             "UNBOUNDED is not supported for CREATE EXTERNAL CATALOG",
+        );
+
+        // Display round-trip
+        verified_stmt("CREATE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE OR REPLACE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE EXTERNAL CATALOG IF NOT EXISTS c STORED AS ICEBERG");
+        verified_stmt(
+            "CREATE EXTERNAL CATALOG c STORED AS ICEBERG LOCATION 's3://bucket/warehouse'",
         );
 
         Ok(())
