@@ -14,6 +14,7 @@ use datafusion_common::{DataFusionError, Result, not_impl_err};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_execution::proto::FunctionDecodeCtx;
 use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_physical_expr::expressions::{LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
@@ -239,18 +240,25 @@ pub fn parse_physical_expr_with_converter(
                 name,
                 args,
                 fun_definition,
+                fun_type_name,
                 return_type,
                 nullable,
                 return_field_name,
                 return_field_metadata,
             } = e;
-            let udf = match fun_definition {
-                Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
-                None => ctx
-                    .task_ctx()
-                    .udf(name.as_str())
-                    .or_else(|_| ctx.codec().try_decode_udf(name, &[]))?,
-            };
+            let udf =
+                match (fun_type_name, fun_definition) {
+                    (Some(type_name), payload) => FunctionDecodeCtx::new(
+                        name,
+                        ctx.task_ctx(),
+                    )
+                    .decode_scalar_udf(name, payload.as_deref(), Some(type_name))?,
+                    (None, Some(buf)) => ctx.codec().try_decode_udf(name, buf)?,
+                    (None, None) => ctx
+                        .task_ctx()
+                        .udf(name.as_str())
+                        .or_else(|_| ctx.codec().try_decode_udf(name, &[]))?,
+                };
             let scalar_fun_def = Arc::clone(&udf);
 
             let args = parse_physical_exprs(args, ctx, input_schema, proto_converter)?;
@@ -273,11 +281,19 @@ pub fn parse_physical_expr_with_converter(
             ))
         }
         ExprType::HigherOrderUdf(e) => {
-            let func = match &e.fun_definition {
-                Some(buf) => {
+            let func = match (&e.fun_type_name, &e.fun_definition) {
+                (Some(type_name), payload) => {
+                    FunctionDecodeCtx::new(&e.name, ctx.task_ctx())
+                        .decode_higher_order_udf(
+                            &e.name,
+                            payload.as_deref(),
+                            Some(type_name),
+                        )?
+                }
+                (None, Some(buf)) => {
                     ctx.codec().try_decode_higher_order_function(&e.name, buf)?
                 }
-                None => ctx
+                (None, None) => ctx
                     .task_ctx()
                     .higher_order_function(e.name.as_str())
                     .or_else(|_| {
