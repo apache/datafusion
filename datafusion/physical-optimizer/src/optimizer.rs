@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::aggregate_statistics::AggregateStatistics;
 use crate::combine_partial_final_agg::CombinePartialFinalAggregate;
+use crate::defer_aggregate_join_keys::DeferAggregateJoinKeys;
 use crate::eliminate_constant_join::EliminateConstantJoin;
 use crate::ensure_coop::EnsureCooperative;
 use crate::ensure_requirements::EnsureRequirements;
@@ -186,6 +187,7 @@ impl PhysicalOptimizerContext for ConfigOnlyContext<'_> {
 /// | `join_selection`               | [`JoinSelection`]                | Chooses the join implementation, build side, and partition mode.                              |
 /// | `LimitedDistinctAggregation`   | [`LimitedDistinctAggregation`]   | Pushes limit hints into grouped distinct-style aggregations.                                  |
 /// | `FilterPushdown`               | [`FilterPushdown`]               | Pushes static filters toward data sources (pre-optimization phase).                           |
+/// | `DeferAggregateJoinKeys`       | [`DeferAggregateJoinKeys`]       | Moves probe-side aggregate outputs from hash join keys to the join filter.                    |
 /// | `WindowTopN`                   | [`WindowTopN`]                   | Replaces row-number window and filter patterns with per-partition TopK.                       |
 /// | `EnsureRequirements`           | [`EnsureRequirements`]           | Inserts the repartitioning and sorting needed to meet distribution and ordering requirements. |
 /// | `CombinePartialFinalAggregate` | [`CombinePartialFinalAggregate`] | Merges adjacent partial and final aggregates.                                                 |
@@ -247,6 +249,9 @@ impl PhysicalOptimizer {
             // those are handled by the later `FilterPushdown` rule.
             // See `FilterPushdownPhase` for more details.
             Arc::new(FilterPushdown::new()),
+            // Runs after JoinSelection and static FilterPushdown (probe side
+            // finalized) and before EnsureRequirements and FilterPushdown(Post).
+            Arc::new(DeferAggregateJoinKeys::new()),
             // WindowTopN: replaces Filter(rn<=K) → Window(ROW_NUMBER) with
             // PartitionedTopKExec(fetch=K), which emits `rn` itself; the
             // window node is kept above it only when it has other window

@@ -229,6 +229,7 @@ physical_plan after EliminateConstantJoin SAME TEXT AS ABOVE
 physical_plan after join_selection SAME TEXT AS ABOVE
 physical_plan after LimitedDistinctAggregation SAME TEXT AS ABOVE
 physical_plan after FilterPushdown SAME TEXT AS ABOVE
+physical_plan after DeferAggregateJoinKeys SAME TEXT AS ABOVE
 physical_plan after WindowTopN SAME TEXT AS ABOVE
 physical_plan after EnsureRequirements SAME TEXT AS ABOVE
 physical_plan after CombinePartialFinalAggregate SAME TEXT AS ABOVE
@@ -430,6 +431,7 @@ physical_plan after EliminateConstantJoin SAME TEXT AS ABOVE
 physical_plan after join_selection SAME TEXT AS ABOVE
 physical_plan after LimitedDistinctAggregation SAME TEXT AS ABOVE
 physical_plan after FilterPushdown SAME TEXT AS ABOVE
+physical_plan after DeferAggregateJoinKeys SAME TEXT AS ABOVE
 physical_plan after WindowTopN SAME TEXT AS ABOVE
 physical_plan after EnsureRequirements SAME TEXT AS ABOVE
 physical_plan after CombinePartialFinalAggregate SAME TEXT AS ABOVE
@@ -476,6 +478,7 @@ physical_plan after EliminateConstantJoin SAME TEXT AS ABOVE
 physical_plan after join_selection SAME TEXT AS ABOVE
 physical_plan after LimitedDistinctAggregation SAME TEXT AS ABOVE
 physical_plan after FilterPushdown SAME TEXT AS ABOVE
+physical_plan after DeferAggregateJoinKeys SAME TEXT AS ABOVE
 physical_plan after WindowTopN SAME TEXT AS ABOVE
 physical_plan after EnsureRequirements SAME TEXT AS ABOVE
 physical_plan after CombinePartialFinalAggregate SAME TEXT AS ABOVE
@@ -736,6 +739,7 @@ physical_plan after EliminateConstantJoin SAME TEXT AS ABOVE
 physical_plan after join_selection SAME TEXT AS ABOVE
 physical_plan after LimitedDistinctAggregation SAME TEXT AS ABOVE
 physical_plan after FilterPushdown SAME TEXT AS ABOVE
+physical_plan after DeferAggregateJoinKeys SAME TEXT AS ABOVE
 physical_plan after WindowTopN SAME TEXT AS ABOVE
 physical_plan after EnsureRequirements SAME TEXT AS ABOVE
 physical_plan after CombinePartialFinalAggregate SAME TEXT AS ABOVE
