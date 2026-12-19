@@ -686,6 +686,34 @@ let functions = state.scalar_functions().clone();
 let builder = SessionStateBuilder::new_from_existing(state);
 ```
 
+### `ArrowOptions::alignment` is now a validated `ArrowIpcAlignment`
+
+`ArrowOptions::alignment` changed from `usize` to `ArrowIpcAlignment`, which
+only holds 8, 16, 32 or 64 ([#17498]). Other values in `'format.alignment'`
+are now rejected when the option is set (for example in `COPY ... OPTIONS` or
+`CREATE EXTERNAL TABLE ... OPTIONS`) instead of when an Arrow IPC file is
+written.
+
+**Who is affected:**
+
+- Code that reads or assigns `ArrowOptions::alignment` directly.
+- Code that sets the value through SQL options or `TableOptions::set` needs no
+  code changes, but invalid alignments are now rejected immediately.
+
+**Migration guide:**
+
+```rust,ignore
+// Before
+options.alignment = 32;
+let alignment: usize = options.alignment;
+
+// After
+options.alignment = ArrowIpcAlignment::try_new(32)?;
+let alignment: usize = options.alignment.get();
+```
+
+[#17498]: https://github.com/apache/datafusion/issues/17498
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

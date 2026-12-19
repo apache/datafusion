@@ -4037,6 +4037,67 @@ impl From<ArrowIpcCompression> for Option<CompressionType> {
     }
 }
 
+/// Byte alignment of the buffers in Arrow IPC files, used for
+/// [`ArrowOptions::alignment`]. One of 8, 16, 32 or 64.
+///
+/// ```
+/// use datafusion_common::config::ArrowIpcAlignment;
+///
+/// assert_eq!(ArrowIpcAlignment::try_new(32).unwrap().get(), 32);
+/// assert!(ArrowIpcAlignment::try_new(12).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrowIpcAlignment(usize);
+
+impl ArrowIpcAlignment {
+    /// Creates an [`ArrowIpcAlignment`], returning a configuration error if
+    /// `value` is not 8, 16, 32 or 64.
+    pub fn try_new(value: usize) -> Result<Self> {
+        match value {
+            8 | 16 | 32 | 64 => Ok(Self(value)),
+            _ => _config_err!(
+                "Invalid Arrow IPC alignment: {value}. Expected one of: 8, 16, 32, 64"
+            ),
+        }
+    }
+
+    /// Returns the alignment in bytes.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for ArrowIpcAlignment {
+    fn default() -> Self {
+        Self(64)
+    }
+}
+
+impl FromStr for ArrowIpcAlignment {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(default_config_transform(s)?)
+    }
+}
+
+impl Display for ArrowIpcAlignment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl ConfigField for ArrowIpcAlignment {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    fn set(&mut self, _: &str, value: &str) -> Result<()> {
+        *self = ArrowIpcAlignment::from_str(value)?;
+        Ok(())
+    }
+}
+
 config_namespace! {
     /// Options controlling Arrow IPC format
     pub struct ArrowOptions {
@@ -4048,7 +4109,7 @@ config_namespace! {
         pub compression_level: Option<i32>, default = None
         /// Byte alignment to pad buffers to when writing Arrow IPC files.
         /// Must be one of 8, 16, 32, or 64.
-        pub alignment: usize, default = 64
+        pub alignment: ArrowIpcAlignment, default = ArrowIpcAlignment::default()
     }
 }
 
@@ -4570,6 +4631,36 @@ mod tests {
         assert_eq!(table_config.csv.escape.unwrap() as char, '"');
         table_config.set("format.escape", "\'").unwrap();
         assert_eq!(table_config.csv.escape.unwrap() as char, '\'');
+    }
+
+    #[test]
+    fn arrow_ipc_alignment_table_option() {
+        let mut table_config = TableOptions::new();
+        table_config.set_config_format(ConfigFileType::ARROW);
+        assert_eq!(table_config.arrow.alignment.get(), 64);
+
+        for value in [8, 16, 32, 64] {
+            table_config
+                .set("format.alignment", &value.to_string())
+                .unwrap();
+            assert_eq!(table_config.arrow.alignment.get(), value);
+        }
+        table_config.set("format.alignment", "16").unwrap();
+
+        for value in ["0", "12", "128"] {
+            let err = table_config.set("format.alignment", value).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                format!(
+                    "Invalid Arrow IPC alignment: {value}. Expected one of: 8, 16, 32, 64"
+                )
+            );
+        }
+        for value in ["-8", "abc"] {
+            assert!(table_config.set("format.alignment", value).is_err());
+        }
+        // A rejected value leaves the previous one in place.
+        assert_eq!(table_config.arrow.alignment.get(), 16);
     }
 
     #[test]

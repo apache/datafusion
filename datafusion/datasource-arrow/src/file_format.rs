@@ -302,7 +302,7 @@ impl FileSink for ArrowFileSink {
             JoinSet::new();
 
         let ipc_options = IpcWriteOptions::try_new(
-            self.options.alignment,
+            self.options.alignment.get(),
             false,
             arrow_ipc::MetadataVersion::V5,
         )?
