@@ -890,34 +890,46 @@ impl PhysicalExpr for BinaryExpr {
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         let (l_order, l_range) = (children[0].sort_properties, &children[0].range);
         let (r_order, r_range) = (children[1].sort_properties, &children[1].range);
+        let arithmetic = |order| {
+            let range = self.evaluate_bounds(&[l_range, r_range])?;
+            Ok(ExprProperties {
+                sort_properties: self
+                    .arithmetic_sort_properties(order, l_range, r_range, &range),
+                range,
+                preserves_lex_ordering: false,
+                strictly_order_preserving: false,
+            })
+        };
         match self.op() {
-            Operator::Plus => {
-                let range = self.evaluate_bounds(&[l_range, r_range])?;
-                Ok(ExprProperties {
-                    sort_properties: self.arithmetic_sort_properties(
-                        l_order.add(&r_order),
-                        l_range,
-                        r_range,
-                        &range,
-                    ),
-                    range,
-                    preserves_lex_ordering: false,
-                    strictly_order_preserving: false,
-                })
-            }
-            Operator::Minus => {
-                let range = self.evaluate_bounds(&[l_range, r_range])?;
-                Ok(ExprProperties {
-                    sort_properties: self.arithmetic_sort_properties(
-                        l_order.sub(&r_order),
-                        l_range,
-                        r_range,
-                        &range,
-                    ),
-                    range,
-                    preserves_lex_ordering: false,
-                    strictly_order_preserving: false,
-                })
+            Operator::Plus => arithmetic(l_order.add(&r_order)),
+            Operator::Minus => arithmetic(l_order.sub(&r_order)),
+            Operator::Multiply
+                if l_range.data_type().is_integer()
+                    && r_range.data_type().is_integer() =>
+            {
+                let order = match (l_order, r_order) {
+                    (SortProperties::Singleton, SortProperties::Singleton) => {
+                        SortProperties::Singleton
+                    }
+                    (SortProperties::Singleton, order)
+                    | (order, SortProperties::Singleton) => {
+                        let factor = if l_order == SortProperties::Singleton {
+                            l_range
+                        } else {
+                            r_range
+                        };
+                        let zero = Interval::make_zero(&factor.data_type())?;
+                        if factor.gt(&zero)? == Interval::TRUE {
+                            order
+                        } else if factor.lt(&zero)? == Interval::TRUE {
+                            -order
+                        } else {
+                            SortProperties::Unordered
+                        }
+                    }
+                    _ => SortProperties::Unordered,
+                };
+                arithmetic(order)
             }
             Operator::Gt => Ok(ExprProperties {
                 sort_properties: l_order.gt_or_gteq(&r_order),
@@ -7160,7 +7172,10 @@ mod tests {
                         let left = Interval::make(Some(lo), Some(hi)).unwrap();
                         let right = Interval::make(Some(rlo), Some(rhi)).unwrap();
                         let bounds = expr.evaluate_bounds(&[&left, &right]).unwrap();
-                        if matches!(op, Operator::Plus | Operator::Minus) {
+                        if matches!(
+                            op,
+                            Operator::Plus | Operator::Minus | Operator::Multiply
+                        ) {
                             let children = [left.clone(), right.clone()].map(|range| {
                                 ExprProperties {
                                     range,
