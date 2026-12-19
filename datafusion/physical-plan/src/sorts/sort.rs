@@ -489,7 +489,15 @@ impl ExternalSorter {
             // workspace so another sorter can start while this stream is alive.
             self.merge_pool.release_unused();
             self.merge_reservation.free();
-            self.in_mem_sort_stream(true, true).await
+            // A merge of the runs takes their batches over, see `Self::sort_run`.
+            // What it releases covers what it reserves next, and the rest goes
+            // back to the execution pool as each batch leaves the sorter.
+            let hold = self.merge_pool.hold_releases();
+            let stream = self.in_mem_sort_stream(true, true).await?;
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream.inspect(move |_| hold.release_credit()),
+            )))
         }
     }
 
@@ -604,9 +612,9 @@ impl ExternalSorter {
             "in_mem_batches should be empty after constructing sorted stream"
         );
 
-        // Write each sorted batch as soon as the merge emits it, so the memory
-        // this sorter holds goes down while it spills. Each batch stays
-        // reserved while it is written.
+        // Write each sorted batch as soon as it is emitted, so the memory this
+        // sorter holds goes down while it spills. Each batch stays reserved
+        // while it is written.
         while let Some(batch) = sorted_stream.next().await {
             let batch = batch?;
             // The output is already sorted, so no sorted-copy budget is needed.
@@ -787,7 +795,7 @@ impl ExternalSorter {
             self.sort_run_streams(runs)?
         };
 
-        let merged = StreamingMergeBuilder::new()
+        StreamingMergeBuilder::new()
             .with_streams(streams)
             .with_schema(Arc::clone(&self.schema))
             .with_expressions(&self.expr.clone())
@@ -799,20 +807,7 @@ impl ExternalSorter {
             .with_batch_size(self.batch_size)
             .with_fetch(None)
             .with_reservation(self.merge_reservation.new_empty())
-            .build()?;
-        if !is_output_stream {
-            // The spilling caller holds releases, see
-            // `Self::try_sort_and_spill_in_mem_batches`
-            return Ok(merged);
-        }
-        // The runs hand their batches over, see `Self::sort_run`. What the merge
-        // releases covers what it reserves next, and the rest goes back to the
-        // execution pool as each batch leaves the sorter.
-        let hold = self.merge_pool.hold_releases();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
-            merged.inspect(move |_| hold.release_credit()),
-        )))
+            .build()
     }
 
     /// Whether [`Self::in_mem_sort_stream`] merges sorted runs of the buffered
@@ -1066,9 +1061,9 @@ impl ExternalSorter {
     /// until sorting finishes; `reservation` covers this run's sorting and output.
     ///
     /// With `hand_off`, the consumer is a merge whose reservations are children
-    /// of [`Self::merge_pool`], and the stream holds the pool's releases and
-    /// hands each batch's memory over to it instead of releasing it, so the
-    /// merge of runs needs no new memory for them, also when it spills them.
+    /// of [`Self::merge_pool`]. The stream holds the pool's releases and hands
+    /// each batch's memory over to it instead of releasing it, so the merge
+    /// needs no new memory for the batch.
     fn sort_run(
         &self,
         batch: RecordBatch,
@@ -1134,9 +1129,9 @@ impl ExternalSorter {
                 .map_err(Self::err_with_oom_context)?;
 
             // Each batch stays reserved until its consumer takes it, which then
-            // reserves the batch itself. A merge of this sorter's runs takes
-            // it over from the run. Otherwise return borrowed workspace first so
-            // the consumer can reuse it immediately. Both reservations also
+            // reserves the batch itself. Return borrowed workspace first so the
+            // consumer can reuse it immediately, then hand the rest over to a
+            // merge of this sorter's runs, or release it. Both reservations also
             // release on stream drop.
             let batches = sorted_batches.into_iter().map(move |batch| {
                 let size = get_record_batch_memory_size(&batch)

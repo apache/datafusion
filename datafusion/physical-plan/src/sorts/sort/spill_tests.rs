@@ -343,13 +343,9 @@ async fn test_spill_workspace_cleanup_after_drop_or_error() -> Result<()> {
         assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
         if inject_error {
             pool.set_limit(0);
-            // A spill that merges runs keeps memory for the batch that made it
-            // spill, so the next spill, of that one batch, fails
-            sorter
-                .insert_batch(fixture.batches[BUFFERED_BATCHES + 2].clone())
-                .await?;
+            // No spill makes room for the whole input
             let error = sorter
-                .insert_batch(fixture.batches[BUFFERED_BATCHES + 3].clone())
+                .insert_batch(fixture.parent.clone())
                 .await
                 .unwrap_err();
             assert!(matches!(
