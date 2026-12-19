@@ -4,7 +4,7 @@
 
 //! Tests tracking I/O events for TopK (`ORDER BY .. LIMIT`) queries.
 //!
-//! Both tests run `ORDER BY id DESC LIMIT 2`. `id` is sorted across row
+//! The tests that read this file run `ORDER BY id DESC LIMIT 2`. `id` is sorted across row
 //! groups, so sort pushdown reads the row groups in reverse order (largest
 //! `id` first) and the two matching rows are both in row group 2:
 //!
@@ -26,9 +26,10 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+use arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use bytes::Bytes;
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{ParquetReadOptions, SessionConfig};
 use insta::assert_snapshot;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -47,6 +48,50 @@ async fn test_topk_io_dynamic_filter() {
     // Note: in practice, the default 512 KiB metadata size hint would fetch
     // the page index of a small file like this along with the footer.
     assert_snapshot!(test.query("SELECT * FROM t ORDER BY id DESC LIMIT 2").await, @r"
+    --- Query: SELECT * FROM t ORDER BY id DESC LIMIT 2 (2 rows) ---
+    Request 1
+        Head (object size and metadata)
+    Request 2
+        Read Parquet footer (offsets 489..1396)
+    Request 3
+        Read ColumnIndex and OffsetIndex for columns 'id', 'val' (rg 0, 1, 2) (offsets 286..489)
+    Request 4
+        Read dictionary page and data page 0 for column 'id' (rg 2) (offsets 192..239)
+        Read dictionary page and data page 0 for column 'val' (rg 2) (offsets 239..286)
+    Produce batch (2 rows)
+    ");
+}
+
+/// Same as [`test_topk_io_dynamic_filter`], but the table schema declares `id`
+/// and `val` as nullable while the file stores them as REQUIRED.
+///
+/// The schema adapter then casts the REQUIRED file columns to the nullable
+/// table fields, and the TopK filter reaches the row group pruner as
+/// `CAST(id) IS NULL OR CAST(id) > 8`. Row groups 1 and 0 must still be pruned
+/// without being fetched. See
+/// <https://github.com/apache/datafusion/issues/27513>.
+#[tokio::test]
+async fn test_topk_io_dynamic_filter_nullable_table_schema() {
+    let table_schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("val", DataType::Int32, true),
+    ]);
+    let test = ParquetIoTest::new_with_options(
+        three_row_group_file(),
+        topk_config(true),
+        ParquetReadOptions::default().schema(&table_schema),
+    )
+    .await;
+
+    let (trace, batches) = test
+        .query_with_batches("SELECT * FROM t ORDER BY id DESC LIMIT 2")
+        .await;
+
+    // The rows come from the same execution as the trace below
+    assert_eq!(ids(&batches), vec![Some(9), Some(8)]);
+    // Only row group 2 has its data fetched. The page index (a metadata read)
+    // covers all three row groups, as in the control test.
+    assert_snapshot!(trace, @r"
     --- Query: SELECT * FROM t ORDER BY id DESC LIMIT 2 (2 rows) ---
     Request 1
         Head (object size and metadata)
@@ -89,12 +134,27 @@ async fn test_topk_io_no_dynamic_filter() {
 
 /// Returns a [`ParquetIoTest`] for the file described in the module docs
 async fn topk_test(dynamic_filter_pushdown: bool) -> ParquetIoTest {
+    ParquetIoTest::new(three_row_group_file(), topk_config(dynamic_filter_pushdown)).await
+}
+
+/// Returns a single-partition [`SessionConfig`] with TopK dynamic filter
+/// pushdown enabled or disabled
+fn topk_config(dynamic_filter_pushdown: bool) -> SessionConfig {
     let mut config = SessionConfig::new().with_target_partitions(1);
     config
         .options_mut()
         .optimizer
         .enable_topk_dynamic_filter_pushdown = dynamic_filter_pushdown;
-    ParquetIoTest::new(three_row_group_file(), config).await
+    config
+}
+
+/// Returns the values of the `id` (first) column of `batches`, with `None` for
+/// a null
+fn ids(batches: &[RecordBatch]) -> Vec<Option<i32>> {
+    batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().iter())
+        .collect()
 }
 
 /// Returns the Parquet file described in the module docs: three row groups of

@@ -229,11 +229,16 @@ query error DataFusion error: Execution error: map key must be unique, duplicate
 SELECT map(column5, column6) FROM duplicate_keys_table;
 
 # key is a nested type
-query error DataFusion error: Execution error: map key must be unique, duplicate key found: \[1, 2\]
+query error
 SELECT MAP([[1,2], [1,2]], [41, 33]);
+----
+DataFusion error: Execution error: map key must be unique, duplicate key found: [1, 2]
 
-query error DataFusion error: Execution error: map key must be unique, duplicate key found: \[\{1:1\}\]
+
+query error
 SELECT MAP([Map {1:'1'}, Map {1:'1'}, Map {2:'2'}], [41, 33, null]);
+----
+DataFusion error: Execution error: map key must be unique, duplicate key found: [{1:1}]
 
 
 query ?
@@ -251,13 +256,17 @@ SELECT MAP(arrow_cast(make_array('POST', 'HEAD', 'PATCH'), 'LargeList(Utf8)'), a
 ----
 {POST: 41, HEAD: 33, PATCH: 30}
 
+# Binary test: map with Binary keys
 query ?
 SELECT MAP(make_array(X'6162', X'6364'), make_array(1, 2));
 ----
 {6162: 1, 6364: 2}
 
-query error DataFusion error: Execution error: map key must be unique, duplicate key found: \[100, 117, 112\]
+query error
 SELECT MAP(make_array(X'647570', X'647570'), make_array(1, 2));
+----
+DataFusion error: Execution error: map key must be unique, duplicate key found: [100, 117, 112]
+
 
 # StringView test: map with StringView keys
 query ?
@@ -274,8 +283,11 @@ SELECT MAP(arrow_cast(make_array(X'6162', X'6364'), 'List(BinaryView)'), make_ar
 ----
 {6162: 1, 6364: 2}
 
-query error DataFusion error: Execution error: map key must be unique, duplicate key found: \[100, 117, 112\]
+query error
 SELECT MAP(arrow_cast(make_array(X'647570', X'647570'), 'List(BinaryView)'), make_array(1, 2));
+----
+DataFusion error: Execution error: map key must be unique, duplicate key found: [100, 117, 112]
+
 
 statement ok
 create table t as values
@@ -1342,6 +1354,28 @@ SELECT m, arrow_field(m)['data_type']
 FROM map_metadata_output;
 ----
 {00010203040506070809000102030506: 1, 00010203040506070809000102030507: NULL} Map("entries": non-null Struct("key": non-null FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}, "value": Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"}), unsorted)
+
+query ?T?T
+SELECT map_keys(m), arrow_field(map_keys(m))['data_type'],
+       map_values(m), arrow_field(map_values(m))['data_type']
+FROM map_metadata_output;
+----
+[00010203040506070809000102030506, 00010203040506070809000102030507] List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}) [1, NULL] List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})
+
+# Materialize both results to check the runtime item fields.
+statement ok
+CREATE TABLE map_accessors_metadata_output AS
+SELECT map_keys(m) AS keys, map_values(m) AS vals FROM map_metadata_output;
+
+query ?T?T
+SELECT keys, arrow_field(keys)['data_type'],
+       vals, arrow_field(vals)['data_type']
+FROM map_accessors_metadata_output;
+----
+[00010203040506070809000102030506, 00010203040506070809000102030507] List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"}) [1, NULL] List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})
+
+statement ok
+DROP TABLE map_accessors_metadata_output;
 
 # Empty maps retain the types and metadata of their input lists.
 query ?T
