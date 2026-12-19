@@ -76,6 +76,7 @@ use datafusion_physical_plan::expressions::col;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::SortMergeJoinExec;
 use datafusion_physical_plan::joins::utils::JoinOn;
+use datafusion_physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -7391,6 +7392,174 @@ fn offset_keeps_a_window_on_its_merge() -> Result<()> {
           SortPreservingMergeExec: [c@2 DESC]
             DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     "#);
+    Ok(())
+}
+
+/// A merge on the side of a join whose order the join keeps stays below a
+/// limit above the join.
+#[test]
+fn local_limit_keeps_a_merge_below_a_join() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let on = vec![(col("a", &schema())?, col("a", &schema())?)];
+    let join = Arc::new(
+        HashJoinExecBuilder::new(parquet_exec(), merge, on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .build()?,
+    );
+    let limit = Arc::new(LocalLimitExec::new(join, 2));
+    let plan = sort_exec(ordered_by("c", false)?, limit);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      LocalLimitExec: fetch=2
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// Both sides of a partitioned join keep their partitions when an offset
+/// above the join reads a merge on one side.
+#[test]
+fn offset_keeps_the_partitions_of_a_partitioned_join() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let on = vec![(col("a", &schema())?, col("a", &schema())?)];
+    let join = hash_join_exec(parquet_exec(), merge, &on, &JoinType::Inner);
+    let offset = Arc::new(GlobalLimitExec::new(join, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// A partitioned join whose sides are already partitioned by key keeps the
+/// same partitions on both sides below a limit.
+#[test]
+fn local_limit_keeps_both_sides_of_a_partitioned_join() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let key = vec![col("a", &schema())?];
+    let left = Arc::new(RepartitionExec::try_new(
+        parquet_exec(),
+        Partitioning::Hash(key.clone(), 10),
+    )?);
+    let right = Arc::new(
+        RepartitionExec::try_new(merge, Partitioning::Hash(key, 10))?
+            .with_preserve_order(),
+    );
+    let on = vec![(col("a", &schema())?, col("a", &schema())?)];
+    let join = hash_join_exec(left, right, &on, &JoinType::Inner);
+    let limit = Arc::new(LocalLimitExec::new(join, 2));
+    let plan = sort_exec(ordered_by("c", false)?, limit);
+
+    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r"
+    SortPreservingMergeExec: [c@2 ASC]
+      SortExec: expr=[c@2 ASC], preserve_partitioning=[true]
+        LocalLimitExec: fetch=2
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=1
+              DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+            RepartitionExec: partitioning=Hash([a@0], 10), input_partitions=1, maintains_sort_order=true
+              SortPreservingMergeExec: [c@2 DESC]
+                DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// The merges below a union stay below a limit above the union.
+#[test]
+fn local_limit_keeps_the_merges_below_a_union() -> Result<()> {
+    let merge = || -> Result<_> {
+        Ok(sort_preserving_merge_exec(
+            ordered_by("c", true)?,
+            parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+        ))
+    };
+    let limit = Arc::new(LocalLimitExec::new(union_exec(vec![merge()?, merge()?]), 2));
+    let plan = sort_exec(ordered_by("c", false)?, limit);
+
+    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r"
+    SortPreservingMergeExec: [c@2 ASC]
+      SortExec: expr=[c@2 ASC], preserve_partitioning=[true]
+        LocalLimitExec: fetch=2
+          UnionExec
+            SortPreservingMergeExec: [c@2 DESC]
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+            SortPreservingMergeExec: [c@2 DESC]
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// An operator with a fetch is a limit too: the merge below it stays, and it
+/// is not split into more partitions.
+#[test]
+fn fetch_keeps_the_order_of_its_input() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let predicate = Arc::new(BinaryExpr::new(
+        col("a", &schema())?,
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+    ));
+    let filter = FilterExec::try_new(predicate, merge)?
+        .with_fetch(Some(3))
+        .expect("a filter takes a fetch");
+    let plan = sort_exec(ordered_by("c", false)?, filter);
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      FilterExec: a@0 > 0, fetch=3
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// Removing a distribution operator can leave a limit as the node to
+/// optimize. Its input still keeps its partitions.
+#[test]
+fn local_limit_keeps_its_partitions_below_a_removed_operator() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let repartition = Arc::new(RepartitionExec::try_new(
+        merge,
+        Partitioning::RoundRobinBatch(4),
+    )?);
+    let limit = Arc::new(LocalLimitExec::new(repartition, 1));
+    let plan = Arc::new(CoalescePartitionsExec::new(limit));
+
+    let mut config = test_suite_default_config_options();
+    config.optimizer.repartition_file_scans = true;
+    config.execution.target_partitions = 2;
+    let plan = EnsureRequirements::new().optimize(plan, &config)?;
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(true), @r"
+    LocalLimitExec: fetch=1
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+        SortPreservingMergeExec: [c@2 DESC]
+          DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
     Ok(())
 }
 

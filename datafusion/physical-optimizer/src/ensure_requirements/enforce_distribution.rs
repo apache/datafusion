@@ -1080,52 +1080,39 @@ fn is_dist_changing(plan: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// The top-down step before [`ensure_distribution_with_stats`]: marks, in
 /// [`DistributionContext::data`], the nodes whose rows a limit depends on.
-/// When the input of a limit reaches a merge through nodes that keep the order
-/// of their single input, such as projections, the mark goes down to that
-/// merge. [`ensure_distribution_with_stats`] keeps the marked nodes as they
-/// are and does not split them into more partitions.
+/// When an input of a limit, or of an operator with a fetch, reaches a merge
+/// through nodes that keep the order of that input, such as projections, the
+/// mark goes down to that merge. [`ensure_distribution_with_stats`] does not
+/// remove the marked nodes, and does not split them into more partitions for
+/// parallelism.
 ///
 /// The bottom-up step reads a node's mark before it sets the flags of the
 /// node's children, so the two uses of `data` do not overlap.
 pub(crate) fn mark_limit_inputs(
     mut dist_context: DistributionContext,
 ) -> Result<Transformed<DistributionContext>> {
-    let marks = limit_input_marks(&dist_context);
+    let marks = limit_input_marks(&dist_context.plan, dist_context.data);
     for (child, marked) in dist_context.children.iter_mut().zip(marks) {
         child.data = marked;
     }
     Ok(Transformed::no(dist_context))
 }
 
-/// The marks of [`mark_limit_inputs`] for the children of `dist_context`.
-fn limit_input_marks(dist_context: &DistributionContext) -> Vec<bool> {
-    let plan = &dist_context.plan;
-    let passes_mark = if is_limit(plan) {
-        reaches_merge(plan.children()[0])
-    } else {
-        dist_context.data && !is_sort_preserving_merge(plan)
-    };
-    plan.maintains_input_order()
-        .into_iter()
-        .map(|maintains| passes_mark && maintains)
+/// The marks of [`mark_limit_inputs`] for the children of `plan`, which is
+/// itself `marked` or not.
+fn limit_input_marks(plan: &Arc<dyn ExecutionPlan>, marked: bool) -> Vec<bool> {
+    let passes_mark = !is_sort_preserving_merge(plan)
+        && (marked || is_limit(plan) || plan.fetch().is_some());
+    izip!(plan.children(), plan.maintains_input_order())
+        .map(|(child, maintains)| passes_mark && maintains && reaches_merge(child))
         .collect()
 }
 
-/// Whether `plan` is a merge, or reaches one through nodes that keep the
-/// order of their single input.
-fn reaches_merge(mut plan: &Arc<dyn ExecutionPlan>) -> bool {
-    loop {
-        if is_sort_preserving_merge(plan) {
-            return true;
-        }
-        match (
-            plan.children().as_slice(),
-            plan.maintains_input_order().as_slice(),
-        ) {
-            ([child], [true]) => plan = child,
-            _ => return false,
-        }
-    }
+/// Whether `plan` is a merge, or keeps the order of a child that reaches one.
+fn reaches_merge(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    is_sort_preserving_merge(plan)
+        || izip!(plan.children(), plan.maintains_input_order())
+            .any(|(child, maintains)| maintains && reaches_merge(child))
 }
 
 /// Updates the [`DistributionContext`] if preserving ordering while changing partitioning is not helpful or desirable.
@@ -1202,10 +1189,6 @@ struct RepartitionRequirementStatus {
     roundrobin_beneficial_stats: bool,
     /// Designates whether hash partitioning is necessary.
     hash_necessary: bool,
-    /// A limit above depends on the rows of the child in their partitions
-    /// (see [`mark_limit_inputs`]): it is repartitioned only when its
-    /// partitioning does not satisfy the requirement.
-    keeps_partitioning: bool,
 }
 
 /// Per-child state while enforcing a parent's distribution requirements.
@@ -1422,7 +1405,6 @@ fn get_repartition_requirement_status(
                 roundrobin_beneficial,
                 roundrobin_beneficial_stats,
                 hash_necessary: is_hash && multi_partitions,
-                keeps_partitioning: false,
             },
         ));
     }
@@ -1785,7 +1767,7 @@ pub fn ensure_distribution_with_stats(
     // `data`. A limit above a marked node depends on its rows, so it stays as
     // it is.
     let marked = dist_context.data;
-    let marked_children = limit_input_marks(&dist_context);
+    let marked_children = limit_input_marks(&dist_context.plan, marked);
     let dist_context = update_children(dist_context, &marked_children)?;
 
     if dist_context.plan.children().is_empty() {
@@ -1820,6 +1802,8 @@ pub fn ensure_distribution_with_stats(
         data,
         children,
     } = remove_dist_changing_operators(dist_context, marked);
+    // The removal can leave a limit as `plan`, so the marks are taken again.
+    let marked_children = limit_input_marks(&plan, marked);
 
     if let Some(exec) = plan.downcast_ref::<WindowAggExec>() {
         if let Some(updated_window) = get_best_fitting_window(
@@ -1895,13 +1879,13 @@ pub fn ensure_distribution_with_stats(
         stats_ctx,
     )?;
     // A limit reads the rows of a marked child in their partitions, so the
-    // child is not split into more of them. A removed node is not marked, so
-    // neither are its children, and the marks still match `children`.
+    // child is not split into more of them for parallelism. Both sides of a
+    // partitioned join must keep the same partitions.
+    let keep_partitions = marked_children.contains(&true);
     for (status, &marked) in repartition_status_flags.iter_mut().zip(&marked_children) {
-        if marked {
+        if marked || (keep_partitions && is_partitioned_join) {
             status.roundrobin_beneficial = false;
             status.roundrobin_beneficial_stats = false;
-            status.keeps_partitioning = true;
         }
     }
     // This loop iterates over all the children to:
@@ -1933,7 +1917,6 @@ pub fn ensure_distribution_with_stats(
                 requirement,
                 roundrobin_beneficial_stats,
                 hash_necessary,
-                keeps_partitioning,
                 ..
             } = status;
 
@@ -1980,15 +1963,12 @@ pub fn ensure_distribution_with_stats(
                             },
                         );
                     let should_add_repartition = hash_necessary
-                        && if keeps_partitioning {
-                            !partitioning_satisfied
-                        } else {
-                            policy.needs_hash_repartition(
-                                partitioning_satisfied,
-                                child_partitions,
-                                target_partitions,
-                            )
-                        };
+                        && !(keep_partitions && partitioning_satisfied)
+                        && policy.needs_hash_repartition(
+                            partitioning_satisfied,
+                            child_partitions,
+                            target_partitions,
+                        );
 
                     // See https://github.com/apache/datafusion/issues/18341#issuecomment-3503238325 for background
                     // Enforce unmet requirements, or increase parallelism when beneficial.
@@ -2280,7 +2260,6 @@ mod tests {
             roundrobin_beneficial: true,
             roundrobin_beneficial_stats: true,
             hash_necessary: true,
-            keeps_partitioning: false,
         }
     }
 
