@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use datafusion_common::ColumnStatisticsMap;
 use insta::assert_snapshot;
 use std::sync::Arc;
 use std::{
@@ -72,7 +73,7 @@ fn empty_statistics() -> Statistics {
     Statistics {
         num_rows: Precision::Absent,
         total_byte_size: Precision::Absent,
-        column_statistics: vec![ColumnStatistics::new_unknown()],
+        column_statistics: vec![ColumnStatistics::new_unknown()].into(),
     }
 }
 
@@ -101,7 +102,7 @@ fn small_statistics() -> Statistics {
     Statistics {
         num_rows: Precision::Inexact(threshold_num_rows / 128),
         total_byte_size: Precision::Inexact(threshold_byte_size / 128),
-        column_statistics: vec![ColumnStatistics::new_unknown()],
+        column_statistics: vec![ColumnStatistics::new_unknown()].into(),
     }
 }
 
@@ -111,7 +112,7 @@ fn big_statistics() -> Statistics {
     Statistics {
         num_rows: Precision::Inexact(threshold_num_rows * 2),
         total_byte_size: Precision::Inexact(threshold_byte_size * 2),
-        column_statistics: vec![ColumnStatistics::new_unknown()],
+        column_statistics: vec![ColumnStatistics::new_unknown()].into(),
     }
 }
 
@@ -121,7 +122,7 @@ fn bigger_statistics() -> Statistics {
     Statistics {
         num_rows: Precision::Inexact(threshold_num_rows * 4),
         total_byte_size: Precision::Inexact(threshold_byte_size * 4),
-        column_statistics: vec![ColumnStatistics::new_unknown()],
+        column_statistics: vec![ColumnStatistics::new_unknown()].into(),
     }
 }
 
@@ -147,7 +148,7 @@ fn create_column_stats(
     min: Option<u64>,
     max: Option<u64>,
     distinct_count: Option<usize>,
-) -> Vec<ColumnStatistics> {
+) -> ColumnStatisticsMap {
     vec![ColumnStatistics {
         distinct_count: distinct_count
             .map(Precision::Inexact)
@@ -160,6 +161,7 @@ fn create_column_stats(
             .unwrap_or(Precision::Absent),
         ..Default::default()
     }]
+    .into()
 }
 
 /// Create join filter for NLJoinExec with expression `big_col > small_col`

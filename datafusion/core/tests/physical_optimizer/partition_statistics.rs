@@ -155,7 +155,7 @@ mod test {
         Statistics {
             num_rows: Precision::Exact(num_rows),
             total_byte_size: Precision::Exact(total_byte_size),
-            column_statistics: column_stats,
+            column_statistics: column_stats.into(),
         }
     }
 
@@ -410,7 +410,8 @@ mod test {
                     distinct_count: Precision::Exact(0),
                     byte_size: Precision::Exact(0),
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*full_statistics, expected_full_statistic);
 
@@ -443,7 +444,8 @@ mod test {
                     distinct_count: Precision::Exact(0),
                     byte_size: Precision::Exact(0),
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*statistics[0], expected_partition_statistic);
         assert_eq!(*statistics[1], expected_partition_statistic);
@@ -540,7 +542,8 @@ mod test {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*stats[0], expected_stats);
         assert_eq!(*stats[1], expected_stats);
@@ -618,7 +621,8 @@ mod test {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
         let expected_statistic_partition_2 = Statistics {
             num_rows: Precision::Exact(8),
@@ -652,7 +656,8 @@ mod test {
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Absent,
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*statistics[0], expected_statistic_partition_1);
         assert_eq!(*statistics[1], expected_statistic_partition_2);
@@ -898,7 +903,8 @@ mod test {
                     .with_min_value(Precision::Inexact(ScalarValue::Int32(Some(4))))
                     .with_max_value(Precision::Inexact(ScalarValue::Int32(Some(5)))),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(*p0_statistics, expected_p0_statistics);
@@ -919,7 +925,8 @@ mod test {
                     .with_min_value(Precision::Inexact(ScalarValue::Int32(Some(2))))
                     .with_max_value(Precision::Inexact(ScalarValue::Int32(Some(3)))),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
 
         let p1_statistics = StatisticsContext::new().compute(
@@ -999,7 +1006,8 @@ mod test {
                 },
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(
@@ -1076,7 +1084,7 @@ mod test {
         let expect_partial_stat = Statistics {
             num_rows: Precision::Exact(1),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown()],
+            column_statistics: vec![ColumnStatistics::new_unknown()].into(),
         };
         assert_eq!(
             expect_partial_stat,
@@ -1096,7 +1104,7 @@ mod test {
         let expect_partial_overall_stat = Statistics {
             num_rows: Precision::Exact(2),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown()],
+            column_statistics: vec![ColumnStatistics::new_unknown()].into(),
         };
         assert_eq!(
             expect_partial_overall_stat,
@@ -1131,7 +1139,7 @@ mod test {
         let expect_stat = Statistics {
             num_rows: Precision::Exact(1),
             total_byte_size: Precision::Absent,
-            column_statistics: vec![ColumnStatistics::new_unknown()],
+            column_statistics: vec![ColumnStatistics::new_unknown()].into(),
         };
 
         assert_eq!(
@@ -1215,7 +1223,8 @@ mod test {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
 
         // All partitions should have the same statistics
@@ -1341,7 +1350,8 @@ mod test {
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown(),
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*stats[0], expected_stats);
         assert_eq!(*stats[1], expected_stats);
@@ -1425,7 +1435,8 @@ mod test {
                     byte_size: Precision::Exact(8),
                 },
                 ColumnStatistics::new_unknown(), // window column
-            ],
+            ]
+            .into(),
         };
 
         let expected_statistic_partition_2 = Statistics {
@@ -1453,7 +1464,8 @@ mod test {
                     byte_size: Precision::Exact(8),
                 },
                 ColumnStatistics::new_unknown(), // window column
-            ],
+            ]
+            .into(),
         };
 
         assert_eq!(*statistics[0], expected_statistic_partition_1);
@@ -1636,7 +1648,8 @@ mod test {
                     distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Exact(8),
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*statistics[0], expected_p0_statistics);
 
@@ -1715,7 +1728,8 @@ mod test {
                     distinct_count: Precision::Inexact(2),
                     byte_size: Precision::Exact(8),
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*statistics[0], expected_p0_statistics);
 
@@ -1794,7 +1808,8 @@ mod test {
                     distinct_count: Precision::Inexact(4),
                     byte_size: Precision::Exact(16),
                 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(*statistics[0], expected_p0_statistics);
         Ok(())

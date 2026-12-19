@@ -460,7 +460,8 @@ async fn test_count_distinct_optimization() -> Result<()> {
                     ..Default::default()
                 },
                 ColumnStatistics::default(),
-            ],
+            ]
+            .into(),
         };
 
         let config = FileScanConfigBuilder::new(
@@ -750,7 +751,8 @@ async fn test_sum_from_statistics() -> Result<()> {
                     sum_value: case.sum_value_b,
                     ..Default::default()
                 },
-            ],
+            ]
+            .into(),
         };
 
         let config = FileScanConfigBuilder::new(

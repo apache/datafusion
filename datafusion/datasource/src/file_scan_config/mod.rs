@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    ColumnStatisticsMap, Constraint, Constraints, Result, ScalarValue, SplitPoint,
     Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
@@ -951,17 +951,15 @@ impl DataSource for FileScanConfig {
                 .map(|p| p.column_indices())
                 .filter(|indices| indices.len() < col_stats.len())
                 .map(|indices| {
-                    let mut stats =
-                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
-                    for idx in indices {
-                        if let Some(stat) = col_stats.get(idx) {
-                            stats[idx] = stat.clone();
-                        }
-                    }
-                    stats
+                    ColumnStatisticsMap::from_entries(
+                        col_stats.len(),
+                        indices
+                            .into_iter()
+                            .filter_map(|idx| Some((idx, col_stats.get(idx)?.clone()))),
+                    )
                 });
             eq_properties = eq_properties
-                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
+                .with_column_statistics(projected_stats.as_ref().unwrap_or(col_stats));
         }
 
         // Only a filter that the source applies exactly gives valid equivalences.
@@ -2257,7 +2255,8 @@ mod tests {
                                 })
                                 .unwrap_or_default()
                         })
-                        .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()
+                        .into(),
                 });
                 PartitionedFile::new_from_meta(object_meta)
                     .with_partition_values(vec![ScalarValue::from(file.date)])
@@ -2504,7 +2503,8 @@ mod tests {
                 ColumnStatistics::new_unknown()
                     .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
                     .with_max_value(Precision::Exact(ScalarValue::from(3_i64))),
-            ],
+            ]
+            .into(),
             ..Statistics::new_unknown(&schema)
         };
         let default_factory: Arc<dyn PhysicalExprAdapterFactory> =
@@ -2987,7 +2987,8 @@ mod tests {
                     null_count: Precision::Exact(15),
                     ..ColumnStatistics::new_unknown()
                 },
-            ],
+            ]
+            .into(),
         };
 
         // Create a file group with statistics
@@ -3449,7 +3450,8 @@ mod tests {
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ))
     }
@@ -4298,7 +4300,8 @@ mod tests {
                     min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
                     max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
                     ..Default::default()
-                }],
+                }]
+                .into(),
             },
         ))
     }
@@ -4380,7 +4383,8 @@ mod tests {
                         column_statistics: vec![ColumnStatistics {
                             null_count: Precision::Exact(num_rows),
                             ..Default::default()
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     }),
                 );

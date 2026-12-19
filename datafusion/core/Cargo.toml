@@ -306,6 +306,11 @@ name = "sql_planner"
 
 [[bench]]
 harness = false
+name = "wide_table_statistics"
+required-features = ["parquet"]
+
+[[bench]]
+harness = false
 name = "sql_planner_extended"
 
 [[bench]]

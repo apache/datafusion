@@ -1255,7 +1255,8 @@ mod tests {
                 sum_value: Precision::Exact(ScalarValue::Int64(Some(6))),
                 distinct_count: Precision::Exact(3),
                 byte_size: Precision::Exact(12),
-            }],
+            }]
+            .into(),
         };
         let stats_inner =
             Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])?);

@@ -664,7 +664,7 @@ fn statistics_follow_left_preserving_contract() -> Result<()> {
     let left_stats = Arc::new(Statistics {
         num_rows: Precision::Exact(7),
         total_byte_size: Precision::Exact(128),
-        column_statistics: left_column_statistics.clone(),
+        column_statistics: left_column_statistics.clone().into(),
     });
     let right_stats = Arc::new(Statistics::new_unknown(&exec.right.schema()));
     let stats =
@@ -673,8 +673,8 @@ fn statistics_follow_left_preserving_contract() -> Result<()> {
     assert_eq!(stats.total_byte_size, Precision::Absent);
     assert_eq!(stats.column_statistics.len(), 4);
     assert_eq!(
-        &stats.column_statistics[..3],
-        left_column_statistics.as_slice()
+        stats.column_statistics.iter().take(3).collect::<Vec<_>>(),
+        left_column_statistics.iter().collect::<Vec<_>>()
     );
     assert_eq!(stats.column_statistics[3], ColumnStatistics::new_unknown());
     assert_eq!(

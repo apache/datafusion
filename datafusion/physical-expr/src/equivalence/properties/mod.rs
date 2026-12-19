@@ -37,7 +37,8 @@ use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::stats::Precision;
 use datafusion_common::{
-    ColumnStatistics, Constraint, Constraints, HashMap, HashSet, Result, plan_err,
+    ColumnStatistics, ColumnStatisticsMap, Constraint, Constraints, HashMap, HashSet,
+    Result, plan_err,
 };
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
@@ -572,14 +573,14 @@ impl EquivalenceProperties {
     /// These are bounds on non-null values, not evidence of ordering or constants.
     pub fn with_column_statistics(
         mut self,
-        column_statistics: &[ColumnStatistics],
+        column_statistics: &ColumnStatisticsMap,
     ) -> Self {
+        let fields = self.schema.fields();
         let ranges = column_statistics
-            .iter()
-            .zip(self.schema.fields())
-            .enumerate()
-            .filter_map(|(index, (statistics, field))| {
-                integer_range(field.data_type(), statistics).map(|range| (index, range))
+            .iter_known()
+            .filter_map(|(index, statistics)| {
+                integer_range(fields.get(index)?.data_type(), statistics)
+                    .map(|range| (index, range))
             })
             .collect::<ColumnRanges>();
         self.column_ranges = (!ranges.is_empty()).then(|| Arc::new(ranges));
@@ -2303,7 +2304,9 @@ mod tests {
                 null_count: Precision::Exact(1),
                 ..ColumnStatistics::new_unknown()
             };
-            let properties = properties.clone().with_column_statistics(&[statistics]);
+            let properties = properties
+                .clone()
+                .with_column_statistics(&vec![statistics].into());
             assert_eq!(
                 properties.ordering_satisfy(required.clone())?,
                 expected,

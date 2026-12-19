@@ -1832,14 +1832,14 @@ mod tests {
                 vec![PhysicalSortExpr::new_default(col(name, &schema).unwrap())]
             }),
         )
-        .with_column_statistics(&[
+        .with_column_statistics(&datafusion_common::ColumnStatisticsMap::from(vec![
             ColumnStatistics {
                 min_value: Precision::Exact(bounds.lower().clone()),
                 max_value: Precision::Exact(bounds.upper().clone()),
                 ..ColumnStatistics::new_unknown()
             },
             ColumnStatistics::new_unknown(),
-        ]);
+        ]));
         let (mapping, seen) = probe_mapping(
             vec![
                 (col("a", &schema)?, 0, false),

@@ -878,7 +878,8 @@ mod tests {
             properties.add_ordering([sort(&k), sort(&a)]);
             let required = [sort(&k), sort(&a_plus_one)];
             assert!(!properties.ordering_satisfy(required.clone())?);
-            let properties = properties.with_column_statistics(&statistics);
+            let properties =
+                properties.with_column_statistics(&statistics.into_iter().collect());
             assert_eq!(properties.ordering_satisfy(required)?, max == 3);
         }
         Ok(())

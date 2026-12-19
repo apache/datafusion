@@ -791,11 +791,17 @@ impl From<&Precision<ScalarValue>> for protobuf::Precision {
 
 impl From<&Statistics> for protobuf::Statistics {
     fn from(s: &Statistics) -> protobuf::Statistics {
-        let column_stats = s.column_statistics.iter().map(|s| s.into()).collect();
+        let (column_stats_indices, column_stats) = s
+            .column_statistics
+            .iter_known()
+            .map(|(i, c)| (i as u64, protobuf::ColumnStats::from(c)))
+            .unzip();
         protobuf::Statistics {
             num_rows: Some(protobuf::Precision::from(&s.num_rows)),
             total_byte_size: Some(protobuf::Precision::from(&s.total_byte_size)),
             column_stats,
+            column_count: Some(s.column_statistics.len() as u64),
+            column_stats_indices,
         }
     }
 }

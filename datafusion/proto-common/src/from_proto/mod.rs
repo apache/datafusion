@@ -23,8 +23,8 @@ use arrow::ipc::{
 };
 
 use datafusion_common::{
-    Column, ColumnStatistics, Constraint, Constraints, DFSchema, DFSchemaRef,
-    DataFusionError, JoinSide, ScalarValue, Statistics, TableReference,
+    Column, ColumnStatistics, ColumnStatisticsMap, Constraint, Constraints, DFSchema,
+    DFSchemaRef, DataFusionError, JoinSide, ScalarValue, Statistics, TableReference,
     arrow_datafusion_err,
     config::{
         CsvOptions, JsonOptions, MaxRowGroupBytes, ParquetCdcOptions,
@@ -975,10 +975,41 @@ impl TryFrom<&protobuf::Statistics> for Statistics {
             } else {
                 Precision::Absent
             },
-            // No column statistic (None) is encoded with empty array
-            column_statistics: s.column_stats.iter().map(|s| s.into()).collect(),
+            column_statistics: column_statistics_from_proto(s)?,
         })
     }
+}
+
+fn column_statistics_from_proto(
+    s: &protobuf::Statistics,
+) -> datafusion_common::Result<ColumnStatisticsMap, Error> {
+    let columns = s.column_stats.iter().map(ColumnStatistics::from);
+    let Some(count) = s.column_count else {
+        return Ok(columns.collect());
+    };
+    let count = usize::try_from(count)
+        .map_err(|_| Error::General(format!("column count {count} is too large")))?;
+    if s.column_stats_indices.len() != s.column_stats.len() {
+        return Err(Error::General(format!(
+            "{} column statistics but {} column indices",
+            s.column_stats.len(),
+            s.column_stats_indices.len()
+        )));
+    }
+    if !s.column_stats_indices.is_sorted_by(|a, b| a < b)
+        || s.column_stats_indices
+            .last()
+            .is_some_and(|&i| i >= count as u64)
+    {
+        return Err(Error::General(format!(
+            "column indices must increase and be below {count}"
+        )));
+    }
+    let indices = s.column_stats_indices.iter().map(|&i| i as usize);
+    Ok(ColumnStatisticsMap::from_entries(
+        count,
+        indices.zip(columns),
+    ))
 }
 
 impl From<protobuf::CompressionTypeVariant> for CompressionTypeVariant {
@@ -2177,5 +2208,72 @@ mod tests {
                 .strip_backtrace(),
             "Error during planning: CsvOptions: missing required field 'quote'"
         );
+    }
+
+    mod statistics {
+        use crate::protobuf_common as protobuf;
+        use datafusion_common::stats::Precision;
+        use datafusion_common::{ColumnStatistics, ColumnStatisticsMap, Statistics};
+
+        fn col(n: usize) -> ColumnStatistics {
+            ColumnStatistics::new_unknown().with_null_count(Precision::Exact(n))
+        }
+
+        fn stats(columns: ColumnStatisticsMap) -> Statistics {
+            Statistics {
+                num_rows: Precision::Exact(10),
+                total_byte_size: Precision::Absent,
+                column_statistics: columns,
+            }
+        }
+
+        #[test]
+        fn sparse_round_trip() {
+            let original = stats(ColumnStatisticsMap::from_entries(
+                100_000,
+                [(3, col(3)), (99_999, col(9))],
+            ));
+            let encoded = protobuf::Statistics::from(&original);
+            assert_eq!(encoded.column_count, Some(100_000));
+            assert_eq!(encoded.column_stats_indices, vec![3, 99_999]);
+            assert_eq!(encoded.column_stats.len(), 2);
+            assert_eq!(Statistics::try_from(&encoded).unwrap(), original);
+        }
+
+        #[test]
+        fn dense_messages_still_decode() {
+            let dense = protobuf::Statistics {
+                column_stats: vec![
+                    (&col(1)).into(),
+                    (&ColumnStatistics::new_unknown()).into(),
+                ],
+                ..Default::default()
+            };
+            let decoded = Statistics::try_from(&dense).unwrap();
+            assert_eq!(
+                decoded.column_statistics.to_vec(),
+                vec![col(1), ColumnStatistics::new_unknown()]
+            );
+        }
+
+        #[test]
+        fn invalid_indices_are_errors() {
+            let base = protobuf::Statistics::from(&stats(
+                ColumnStatisticsMap::from_entries(4, [(1, col(1)), (2, col(2))]),
+            ));
+            let cases = [
+                ("out of bounds", vec![1, 4]),
+                ("not increasing", vec![2, 1]),
+                ("repeated", vec![1, 1]),
+                ("wrong length", vec![1]),
+            ];
+            for (name, indices) in cases {
+                let message = protobuf::Statistics {
+                    column_stats_indices: indices,
+                    ..base.clone()
+                };
+                assert!(Statistics::try_from(&message).is_err(), "{name}");
+            }
+        }
     }
 }

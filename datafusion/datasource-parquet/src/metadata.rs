@@ -747,7 +747,9 @@ impl<'a> DFParquetMetadata<'a> {
                 column_byte_sizes: &mut column_byte_sizes,
                 distinct_counts_array: &mut distinct_counts_array,
             };
-            accumulators.build_column_statistics(logical_file_schema)
+            accumulators
+                .build_column_statistics(logical_file_schema)
+                .into()
         } else {
             // Record column sizes
             logical_file_schema
