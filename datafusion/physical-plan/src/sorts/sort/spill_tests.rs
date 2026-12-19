@@ -1807,6 +1807,8 @@ fn headroom_sort_exec(
 /// written batch with what the merge releases, so the spill needs no memory
 /// from the pool. The sorter returns the rest as it writes, except what the
 /// incoming batch needs, and ends up holding that and its merge workspace.
+/// The incoming batch stays counted, so a later batch that shares its buffers
+/// reserves only its sorted copy.
 async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     let fixture = fixture()?;
     let pool = AdjustablePool::new(fixture.capacity);
@@ -1818,10 +1820,12 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
 
     let buffered = sorter.reservation.size();
     pool.take_freed(true);
-    let incoming = &fixture.batches[BUFFERED_BATCHES];
+    let shared = &fixture.batches[BUFFERED_BATCHES];
+    let half = shared.num_rows() / 2;
+    let incoming = shared.slice(0, half);
     sorter.insert_batch(incoming.clone()).await?;
     assert!(sorter.spilled_before());
-    let incoming_bytes = get_reserved_bytes_for_record_batch(incoming)?;
+    let incoming_bytes = get_reserved_bytes_for_record_batch(&incoming)?;
     assert_eq!(sorter.reservation.size(), incoming_bytes);
     assert_eq!(pool.reserved(), MERGE_BYTES + incoming_bytes);
     let (denied, last_release) = {
@@ -1836,6 +1840,11 @@ async fn check_spill_while_another_consumer_takes_freed_memory() -> Result<()> {
     );
 
     pool.take_freed(false);
+    let rest = shared.slice(half, shared.num_rows() - half);
+    let sorted_copy = rest.get_sliced_size()?;
+    sorter.insert_batch(rest).await?;
+    assert_eq!(sorter.reservation.size(), incoming_bytes + sorted_copy);
+
     let stream = sorter.sort().await?;
     drop(sorter);
     let batches: Vec<RecordBatch> = stream.try_collect().await?;
