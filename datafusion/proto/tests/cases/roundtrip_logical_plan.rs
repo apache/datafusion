@@ -4382,3 +4382,19 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
     Ok(())
 }
+
+// Regression test for #26144: unnest + struct field access in CASE under aggregate.
+#[tokio::test]
+async fn roundtrip_unnest_struct_field_case_aggregate_26144() -> Result<()> {
+    let ctx = SessionContext::new();
+    let sql = "\
+        WITH t AS (SELECT 'm1' AS id, [named_struct('name', 'Subject', 'value', 'Hello')] AS headers), \
+             hdr AS (SELECT id, unnest(headers) AS h FROM t) \
+        SELECT id, MAX(CASE WHEN lower(hdr.h['name']) = 'subject' THEN hdr.h['value'] END) AS subject \
+        FROM hdr GROUP BY id";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(plan.schema(), logical_round_trip.schema());
+    Ok(())
+}
