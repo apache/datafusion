@@ -97,7 +97,7 @@ pub async fn main() -> ExitCode {
         }
     };
     // Pass the executable name along with the datafusion cli args.
-    let mut cli_args_input: Vec<OsString> = vec![
+    let mut cli_args_input = vec![
         std::env::args_os()
             .next()
             .unwrap_or_else(|| "cli-custom-udf".into()),
