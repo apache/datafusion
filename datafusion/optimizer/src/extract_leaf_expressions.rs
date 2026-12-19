@@ -3788,17 +3788,17 @@ mod tests {
         // `EliminateOuterJoin` finishes before extraction, so the opaque
         // `leaf_udf(c.user, 't') IS NOT NULL` keeps the Left Join intact.
         insta::assert_snapshot!(format!("{optimized}"), @r#"
-        Projection: __datafusion_extracted_1 AS leaf_udf(p.user,Utf8("a")), count(Int32(1))
-          Aggregate: groupBy=[[__datafusion_extracted_1]], aggr=[[count(Int32(1))]]
-            Projection: __datafusion_extracted_1
-              Filter: __datafusion_extracted_2 IS NOT NULL
-                Projection: __datafusion_extracted_2, __datafusion_extracted_1
+        Projection: p.__datafusion_extracted_2 AS leaf_udf(p.user,Utf8("a")), count(Int32(1))
+          Aggregate: groupBy=[[p.__datafusion_extracted_2]], aggr=[[count(Int32(1))]]
+            Projection: p.__datafusion_extracted_2
+              Filter: c.__datafusion_extracted_1 IS NOT NULL
+                Projection: p.__datafusion_extracted_2, c.__datafusion_extracted_1
                   Left Join: p.id = c.id
                     SubqueryAlias: p
-                      Projection: test.id, leaf_udf(test.user, Utf8("a")) AS __datafusion_extracted_1
+                      Projection: test.id, leaf_udf(test.user, Utf8("a")) AS __datafusion_extracted_2
                         TableScan: test projection=[id, user]
                     SubqueryAlias: c
-                      Projection: right.id, leaf_udf(right.user, Utf8("t")) AS __datafusion_extracted_2
+                      Projection: right.id, leaf_udf(right.user, Utf8("t")) AS __datafusion_extracted_1
                         TableScan: right projection=[id, user]
         "#);
         Ok(())

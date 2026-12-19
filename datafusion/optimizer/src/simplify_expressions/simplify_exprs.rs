@@ -20,7 +20,7 @@ use super::utils::is_trivially_simplified;
 use crate::optimizer::ApplyOrder;
 use crate::simplify_expressions::linear_aggregates::rewrite_multiple_linear_aggregates;
 use crate::utils::{NamePreserver, merge_into_schema};
-use crate::{OptimizerConfig, OptimizerPhase, OptimizerRule};
+use crate::{OptimizerConfig, OptimizerRule};
 
 /// Optimizer Pass that simplifies [`LogicalPlan`]s by rewriting
 /// [`Expr`]`s evaluating constants and applying algebraic
@@ -53,40 +53,6 @@ impl OptimizerRule for SimplifyExpressions {
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
         Self::optimize_internal(plan, config)
-    }
-}
-
-/// Runs [`SimplifyExpressions`] in [`OptimizerPhase::Finalize`].
-///
-/// Leaf pushdown moves an expression into the projection that computes its
-/// input. This can create an expression that simplifies, such as
-/// `get_field(named_struct('a', x, 'b', y), 'b')`. This rule must run before
-/// `CommonSubexprEliminate`, which can hide the `named_struct` behind a column.
-///
-/// This is a separate type because a new field in [`SimplifyExpressions`] would
-/// break code that constructs it with a struct literal.
-#[derive(Debug)]
-pub(crate) struct FinalizeSimplifyExpressions;
-
-impl OptimizerRule for FinalizeSimplifyExpressions {
-    fn name(&self) -> &str {
-        "simplify_expressions"
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
-    }
-
-    fn phase(&self) -> OptimizerPhase {
-        OptimizerPhase::Finalize
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
-        SimplifyExpressions::optimize_internal(plan, config)
     }
 }
 
