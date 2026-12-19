@@ -496,6 +496,7 @@ pub(crate) fn date_part_to_sql(
                     null_treatment: None,
                     over: None,
                     within_group: vec![],
+                    keep: None,
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                 })));

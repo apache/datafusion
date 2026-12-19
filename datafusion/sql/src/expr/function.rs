@@ -122,8 +122,13 @@ impl FunctionArgs {
             filter,
             mut null_treatment,
             within_group,
+            keep,
             ..
         } = function;
+
+        if let Some(keep) = keep {
+            return not_impl_err!("Calling {name}: {keep} is not supported");
+        }
 
         // Handle no argument form (aka `current_time`  as opposed to `current_time()`)
         let FunctionArguments::List(args) = args else {

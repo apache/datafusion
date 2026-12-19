@@ -158,10 +158,11 @@ impl Unparser<'_> {
                     .iter()
                     .map(|e| self.expr_to_sql_inner(e))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(ast::Expr::InList {
+                Ok(ast::Expr::In {
                     expr: Box::new(self.expr_to_sql_inner(expr)?),
-                    list: list_expr,
+                    target: ast::InTarget::List(list_expr),
                     negated: *negated,
+                    global: false,
                 })
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
@@ -300,6 +301,7 @@ impl Unparser<'_> {
                         units,
                         start_bound,
                         end_bound: Some(end_bound),
+                        exclusion: None,
                     })
                 } else {
                     None
@@ -334,6 +336,7 @@ impl Unparser<'_> {
                     null_treatment: null_treatment.map(null_treatment_to_sql),
                     over,
                     within_group: vec![],
+                    keep: None,
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                 }))
@@ -448,6 +451,7 @@ impl Unparser<'_> {
                     null_treatment: null_treatment.map(null_treatment_to_sql),
                     over: None,
                     within_group,
+                    keep: None,
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                 }))
@@ -470,10 +474,11 @@ impl Unparser<'_> {
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
                 };
-                Ok(ast::Expr::InSubquery {
+                Ok(ast::Expr::In {
                     expr: inexpr,
-                    subquery: sub_query,
+                    target: ast::InTarget::Subquery(sub_query),
                     negated: insubq.negated,
+                    global: false,
                 })
             }
             Expr::SetComparison(set_cmp) => {
@@ -512,12 +517,14 @@ impl Unparser<'_> {
                     negated: *negated,
                 })
             }
-            Expr::IsNull(expr) => {
-                Ok(ast::Expr::IsNull(Box::new(self.expr_to_sql_inner(expr)?)))
-            }
-            Expr::IsNotNull(expr) => Ok(ast::Expr::IsNotNull(Box::new(
-                self.expr_to_sql_inner(expr)?,
-            ))),
+            Expr::IsNull(expr) => Ok(ast::Expr::IsNull {
+                expr: Box::new(self.expr_to_sql_inner(expr)?),
+                syntax: ast::IsNullSyntax::IsNull,
+            }),
+            Expr::IsNotNull(expr) => Ok(ast::Expr::IsNotNull {
+                expr: Box::new(self.expr_to_sql_inner(expr)?),
+                syntax: ast::IsNotNullSyntax::IsNotNull,
+            }),
             Expr::IsTrue(expr) => {
                 Ok(ast::Expr::IsTrue(Box::new(self.expr_to_sql_inner(expr)?)))
             }
@@ -683,6 +690,7 @@ impl Unparser<'_> {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            keep: None,
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
         }))
@@ -1042,12 +1050,14 @@ impl Unparser<'_> {
             ast::Expr::IsNotFalse(expr) => ast::Expr::IsNotFalse(Box::new(
                 self.remove_unnecessary_nesting(*expr, left_op, IS),
             )),
-            ast::Expr::IsNull(expr) => ast::Expr::IsNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
-            )),
-            ast::Expr::IsNotNull(expr) => ast::Expr::IsNotNull(Box::new(
-                self.remove_unnecessary_nesting(*expr, left_op, IS),
-            )),
+            ast::Expr::IsNull { expr, syntax } => ast::Expr::IsNull {
+                expr: Box::new(self.remove_unnecessary_nesting(*expr, left_op, IS)),
+                syntax,
+            },
+            ast::Expr::IsNotNull { expr, syntax } => ast::Expr::IsNotNull {
+                expr: Box::new(self.remove_unnecessary_nesting(*expr, left_op, IS)),
+                syntax,
+            },
             ast::Expr::IsUnknown(expr) => ast::Expr::IsUnknown(Box::new(
                 self.remove_unnecessary_nesting(*expr, left_op, IS),
             )),
@@ -1851,6 +1861,7 @@ impl Unparser<'_> {
             null_treatment: None,
             over: None,
             within_group: vec![],
+            keep: None,
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
         }))
@@ -4228,7 +4239,7 @@ mod tests {
                 match tz {
                     Some(tz) => ast::DataType::Custom(
                         ObjectName::from(vec![Ident::new("TIMESTAMPTZ")]),
-                        vec![tz.to_string()],
+                        vec![ast::TypeModifier::Identifier(Ident::new(tz.to_string()))],
                     ),
                     None => ast::DataType::Timestamp(None, TimezoneInfo::None),
                 }
