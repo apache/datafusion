@@ -75,14 +75,10 @@ impl ObjectStoreUrl {
         self.as_ref()
     }
 
-    /// Returns a copy of this [`ObjectStoreUrl`] with any username and
-    /// password removed, mirroring how [`DefaultObjectStoreRegistry`] ignores
-    /// credentials when selecting a store.
-    pub(crate) fn without_credentials(&self) -> Self {
+    /// Returns a copy of this [`ObjectStoreUrl`] without a password, mirroring
+    /// how [`DefaultObjectStoreRegistry`] selects a store.
+    pub(crate) fn without_password(&self) -> Self {
         let mut url = self.url.clone();
-        // These only fail for URLs that cannot have credentials, in which
-        // case there is nothing to remove.
-        let _ = url.set_username("");
         let _ = url.set_password(None);
         Self { url }
     }
@@ -231,9 +227,9 @@ impl DefaultObjectStoreRegistry {
 }
 
 ///
-/// Stores are registered based on the scheme, host and port of the provided URL
-/// with a [`LocalFileSystem::new`] automatically registered for `file://` (if the
-/// target arch is not `wasm32`).
+/// Stores are registered based on the scheme, username, host and port of the
+/// provided URL with a [`LocalFileSystem::new`] automatically registered for
+/// `file://` (if the target arch is not `wasm32`).
 ///
 /// For example:
 ///
@@ -286,13 +282,17 @@ impl ObjectStoreRegistry for DefaultObjectStoreRegistry {
 }
 
 /// Get the key of a url for object store registration.
-/// The credential info will be removed
+/// Usernames can identify storage namespaces (such as ABFS containers).
+/// Passwords are excluded because registry keys may appear in debug output.
 fn get_url_key(url: &Url) -> String {
-    format!(
-        "{}://{}",
-        url.scheme(),
-        &url[url::Position::BeforeHost..url::Position::AfterPort],
-    )
+    let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    let scheme = url.scheme();
+    let username = url.username();
+    if username.is_empty() {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{username}@{host}")
+    }
 }
 
 #[cfg(test)]
@@ -363,9 +363,9 @@ mod tests {
     #[test]
     fn test_object_store_url_without_credentials() {
         let url = ObjectStoreUrl::parse("s3://username:password@host:123").unwrap();
-        assert_eq!(url.without_credentials().as_str(), "s3://host:123/");
+        assert_eq!(url.without_password().as_str(), "s3://username@host:123/");
         let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
-        assert_eq!(url.without_credentials(), url);
+        assert_eq!(url.without_password(), url);
     }
 
     #[test]
@@ -380,6 +380,54 @@ mod tests {
 
         let url = ObjectStoreUrl::parse("s3://username:password@host:123").unwrap();
         let key = get_url_key(&url.url);
-        assert_eq!(key.as_str(), "s3://host:123");
+        assert_eq!(key.as_str(), "s3://username@host:123");
+
+        let url = Url::parse("https://:password@host:123/path?query#fragment").unwrap();
+        assert_eq!(get_url_key(&url), "https://host:123");
+    }
+
+    #[test]
+    fn test_register_stores_with_distinct_usernames() {
+        for scheme in ["abfs", "abfss", "custom"] {
+            let registry = DefaultObjectStoreRegistry::new();
+            let url_a =
+                Url::parse(&format!("{scheme}://a@account.dfs.core.windows.net/"))
+                    .unwrap();
+            let url_b =
+                Url::parse(&format!("{scheme}://b@account.dfs.core.windows.net/"))
+                    .unwrap();
+            let store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let store_b: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+            let mut file_url = url_a.join("data.parquet").unwrap();
+            file_url.set_password(Some("secret")).unwrap();
+            assert!(
+                registry
+                    .register_store(&file_url, Arc::clone(&store_a))
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .register_store(&url_b, Arc::clone(&store_b))
+                    .is_none()
+            );
+            assert!(Arc::ptr_eq(&registry.get_store(&url_a).unwrap(), &store_a));
+            assert!(Arc::ptr_eq(&registry.get_store(&url_b).unwrap(), &store_b));
+
+            assert!(Arc::ptr_eq(
+                &registry.get_store(&file_url).unwrap(),
+                &store_a
+            ));
+            assert_eq!(
+                registry.get_store_url(&store_a).unwrap().as_str(),
+                url_a.as_str()
+            );
+            assert!(Arc::ptr_eq(
+                &registry.deregister_store(&file_url).unwrap(),
+                &store_a
+            ));
+            assert!(registry.get_store(&url_a).is_err());
+            assert!(Arc::ptr_eq(&registry.get_store(&url_b).unwrap(), &store_b));
+        }
     }
 }
