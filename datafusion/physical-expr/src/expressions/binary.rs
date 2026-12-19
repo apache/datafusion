@@ -7170,7 +7170,10 @@ mod tests {
                         let left = Interval::make(Some(lo), Some(hi)).unwrap();
                         let right = Interval::make(Some(rlo), Some(rhi)).unwrap();
                         let bounds = expr.evaluate_bounds(&[&left, &right]).unwrap();
-                        if matches!(op, Operator::Plus | Operator::Minus) {
+                        if matches!(
+                            op,
+                            Operator::Plus | Operator::Minus | Operator::Multiply
+                        ) {
                             let children = [left.clone(), right.clone()].map(|range| {
                                 ExprProperties {
                                     range,
