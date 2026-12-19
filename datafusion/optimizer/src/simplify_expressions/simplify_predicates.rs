@@ -15,14 +15,14 @@
 //! `false` so that later rules can prune the plan they filter.
 
 use super::utils::{is_false, is_null};
-use datafusion_common::{Column, DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
 };
 use datafusion_expr::{BinaryExpr, Expr, Operator, lit};
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 const MAX_DISJUNCTION_WORK: usize = 4096;
 const MAX_DISJUNCTION_DEPTH: usize = 32;
@@ -82,7 +82,7 @@ fn simplify_with_context(
 
     let context = assumptions
         .iter()
-        .chain(predicates.iter().filter(|expr| is_column_comparison(expr)))
+        .chain(predicates.iter().filter(|expr| is_expr_comparison(expr)))
         .cloned()
         .collect();
     let context = simplify_conjunction(context)?;
@@ -144,13 +144,29 @@ fn simplify_disjunction(
     Ok(disjunction(branches).unwrap_or_else(|| lit(false)))
 }
 
-fn is_column_comparison(expr: &Expr) -> bool {
+fn is_groupable_expr(expr: &Expr) -> bool {
+    expr.as_literal().is_none()
+        && !expr.is_volatile()
+        && !expr
+            .exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                        | Expr::ScalarSubquery(_)
+                ))
+            })
+            .unwrap_or(true)
+}
+
+fn is_expr_comparison(expr: &Expr) -> bool {
     matches!(expr,
         Expr::BinaryExpr(BinaryExpr { left, op, right })
             if matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt
                 | Operator::LtEq | Operator::Gt | Operator::GtEq)
-            && ((matches!(left.as_ref(), Expr::Column(_)) && right.as_literal().is_some())
-                || (matches!(right.as_ref(), Expr::Column(_)) && left.as_literal().is_some()))
+            && ((is_groupable_expr(left.as_ref()) && right.as_literal().is_some())
+                || (is_groupable_expr(right.as_ref()) && left.as_literal().is_some()))
     )
 }
 
@@ -160,11 +176,11 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         return Ok(predicates);
     }
 
-    // A column's simplified comparisons take the place of its first comparison. Only
+    // An expression's simplified comparisons take the place of its first comparison. Only
     // its later comparisons move ahead of other conjuncts, and the simplified ones are
     // at least as strict as those they replace, so no conjunct runs on more rows.
     let mut groups: Vec<Vec<Expr>> = Vec::with_capacity(predicates.len());
-    let mut column_groups: BTreeMap<Column, usize> = BTreeMap::new();
+    let mut expr_groups: IndexMap<Expr, usize> = IndexMap::new();
 
     for pred in predicates {
         match pred {
@@ -184,30 +200,28 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
                         .or_else(|| left.as_literal())
                         .is_some_and(|literal| !literal.data_type().is_nested()) =>
             {
-                if let (Some(col), Some(_)) =
-                    (extract_column_from_expr(&left), right.as_literal())
-                {
+                if is_groupable_expr(&left) && right.as_literal().is_some() {
+                    let key = (*left).clone();
                     let mut right = right;
                     normalize_literal(right.as_mut());
-                    push_column_predicate(
-                        &mut column_groups,
+                    push_expr_predicate(
+                        &mut expr_groups,
                         &mut groups,
-                        col,
+                        key,
                         Expr::BinaryExpr(BinaryExpr { left, op, right }),
                     );
-                } else if let (Some(_), Some(col), Some(swapped_op)) = (
-                    left.as_literal(),
-                    extract_column_from_expr(&right),
-                    op.swap(),
-                ) {
+                } else if let (Some(_), true, Some(swapped_op)) =
+                    (left.as_literal(), is_groupable_expr(&right), op.swap())
+                {
                     // Put the literal on the right so that predicates differing only in
                     // operand order compare equal below
+                    let key = (*right).clone();
                     let mut left = left;
                     normalize_literal(left.as_mut());
-                    push_column_predicate(
-                        &mut column_groups,
+                    push_expr_predicate(
+                        &mut expr_groups,
                         &mut groups,
-                        col,
+                        key,
                         Expr::BinaryExpr(BinaryExpr {
                             left: right,
                             op: swapped_op,
@@ -222,10 +236,10 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         }
     }
 
-    // Process each column's predicates to remove redundancies
-    for i in column_groups.into_values() {
+    // Process each expression's predicates to remove redundancies
+    for i in expr_groups.into_values() {
         let preds = std::mem::take(&mut groups[i]);
-        // Literals of one column that cannot be ordered against each other carry no
+        // Literals of one expression that cannot be ordered against each other carry no
         // information we can use, so keep the predicates as they were written
         let simplified = match simplify_column_predicates(preds.clone()) {
             Ok(simplified) => simplified,
@@ -240,13 +254,13 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
     Ok(groups.into_iter().flatten().collect())
 }
 
-fn push_column_predicate(
-    column_groups: &mut BTreeMap<Column, usize>,
+fn push_expr_predicate(
+    expr_groups: &mut IndexMap<Expr, usize>,
     groups: &mut Vec<Vec<Expr>>,
-    col: Column,
+    key: Expr,
     predicate: Expr,
 ) {
-    let i = *column_groups.entry(col).or_insert_with(|| {
+    let i = *expr_groups.entry(key).or_insert_with(|| {
         groups.push(vec![]);
         groups.len() - 1
     });
@@ -491,23 +505,6 @@ fn find_most_restrictive_predicate(
     Ok(Some(predicates[most_restrictive_idx].clone()))
 }
 
-/// Extracts a column reference from an expression, if present.
-///
-/// This function checks if the given expression is a column reference or contains one,
-/// such as within a cast operation. It returns the `Column` if found.
-///
-/// # Arguments
-/// * `expr` - A reference to an `Expr` to inspect for a column reference.
-///
-/// # Returns
-/// An `Option<Column>` containing the column reference if found, otherwise `None`.
-fn extract_column_from_expr(expr: &Expr) -> Option<Column> {
-    match expr {
-        Expr::Column(col) => Some(col.clone()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,14 +578,17 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_column_ignores_cast() {
-        // Test that extract_column_from_expr does not extract columns from cast expressions
-        let cast_expr = cast(col("a"), DataType::Utf8);
-        assert_eq!(extract_column_from_expr(&cast_expr), None);
+    fn test_simplify_predicates_merges_identical_cast_exprs() {
+        // CAST(x AS Float64) > 5.0 AND CAST(x AS Float64) > 6.0
+        // should simplify to CAST(x AS Float64) > 6.0 without requiring CSE.
+        let cast_x = cast(col("x"), DataType::Float64);
+        let predicates = vec![
+            cast_x.clone().gt(lit(5.0f64)),
+            cast_x.clone().gt(lit(6.0f64)),
+        ];
 
-        // Test that it still extracts from direct column references
-        let col_expr = col("a");
-        assert_eq!(extract_column_from_expr(&col_expr), Some(Column::from("a")));
+        let result = simplify_predicates(predicates).unwrap();
+        assert_eq!(result, vec![cast_x.gt(lit(6.0f64))]);
     }
 
     #[test]
