@@ -836,7 +836,6 @@ fn split_join_requirements(
         // All requirements can be re-routed to left child directly.
         JoinType::LeftAnti | JoinType::LeftSemi => (indices, RequiredIndices::new()),
         // All requirements can be re-routed to right side directly.
-        // No need to change index, join schema is right child schema.
         JoinType::RightSemi | JoinType::RightAnti => (RequiredIndices::new(), indices),
     }
 }
