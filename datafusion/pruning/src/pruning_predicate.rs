@@ -1174,11 +1174,14 @@ impl<S> RequiredColumns<S> {
         K: Clone,
         S: PartialEq + From<StandardStatistic<K>>,
     {
-        let standard = match stat_type {
+        let standard = match &stat_type {
             StatisticsType::Min => StandardStatistic::Min(key.clone()),
             StatisticsType::Max => StandardStatistic::Max(key.clone()),
             StatisticsType::NullCount => StandardStatistic::NullCount(key.clone()),
             StatisticsType::RowCount => StandardStatistic::RowCount,
+            StatisticsType::Contained(values) => {
+                StandardStatistic::Contained(key.clone(), Arc::clone(values))
+            }
         };
         let stat = S::from(standard);
         let (idx, need_to_insert) = match self.find_stat_column(&stat) {
@@ -1193,11 +1196,27 @@ impl<S> RequiredColumns<S> {
         let stat_column_name = if !need_to_insert {
             self.columns[idx].field.name().clone()
         } else {
-            match stat_type {
+            match &stat_type {
                 StatisticsType::Min => format!("{column_name}_min"),
                 StatisticsType::Max => format!("{column_name}_max"),
                 StatisticsType::NullCount => format!("{column_name}_null_count"),
                 StatisticsType::RowCount => "row_count".to_string(),
+                StatisticsType::Contained(_) => {
+                    let prefix = format!("{column_name}_contained");
+                    let count = self
+                        .columns
+                        .iter()
+                        .filter(|s| {
+                            s.expr.as_ref() == Some(stats_expr)
+                                && s.field.name().starts_with(&prefix)
+                        })
+                        .count();
+                    if count == 0 {
+                        prefix
+                    } else {
+                        format!("{prefix}_{count}")
+                    }
+                }
             }
         };
 
@@ -1273,6 +1292,26 @@ impl<S> RequiredColumns<S> {
     {
         self.stat_column_expr(stats_expr, column_expr, field, StatisticsType::RowCount)
     }
+
+    /// Creates a boolean column reference that checks [`PruningStatistics::contained`]
+    /// for `values` on `stats_expr`.
+    fn contained_column_expr<K>(
+        &mut self,
+        stats_expr: StatisticsExpr<'_, K>,
+        values: HashSet<ScalarValue>,
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        K: Clone,
+        S: PartialEq + From<StandardStatistic<K>>,
+    {
+        let field = Field::new("", DataType::Boolean, true);
+        self.stat_column_expr(
+            stats_expr,
+            stats_expr.0,
+            &field,
+            StatisticsType::Contained(Arc::new(values)),
+        )
+    }
 }
 
 /// An expression with statistics, and the key of those statistics.
@@ -1289,6 +1328,9 @@ impl From<Vec<(phys_expr::Column, StatisticsType, Field)>> for RequiredColumns {
                     StatisticsType::Max => StandardStatistic::Max(key),
                     StatisticsType::NullCount => StandardStatistic::NullCount(key),
                     StatisticsType::RowCount => StandardStatistic::RowCount,
+                    StatisticsType::Contained(values) => {
+                        StandardStatistic::Contained(key, values)
+                    }
                 };
                 RequiredStatistic {
                     stat,
@@ -1510,6 +1552,24 @@ impl<'a, K: Clone, S: PartialEq + From<StandardStatistic<K>>>
             &column_expr,
             row_count_field,
         )
+    }
+
+    /// Returns a containment column expression when comparing the resolved
+    /// expression directly to a non-null literal.
+    fn contained_column_expr(&mut self) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        if !self.column_expr.eq(&self.stats_expr) {
+            return Ok(None);
+        }
+        let Some(lit) = self.scalar_expr.downcast_ref::<phys_expr::Literal>() else {
+            return Ok(None);
+        };
+        if lit.value().is_null() {
+            return Ok(None);
+        }
+        let values = HashSet::from([lit.value().clone()]);
+        self.required_columns
+            .contained_column_expr((&self.stats_expr, &self.key), values)
+            .map(Some)
     }
 }
 
@@ -1939,12 +1999,17 @@ fn build_compact_in_list_expr<R: StatisticsResolver>(
         )?)
     };
     let mut contains_null = false;
+    let mut contained_values = (membership == SetMembership::In)
+        .then(|| HashSet::with_capacity(in_list.list().len()));
     for expr in in_list.list() {
         let literal = expr.downcast_ref::<phys_expr::Literal>()?;
         let value = unwrap_scalar(literal.value());
         if value.is_null() {
             contains_null = true;
         } else {
+            if let Some(values) = &mut contained_values {
+                values.insert(literal.value().clone());
+            }
             match &mut domain {
                 CompactInListDomain::String(values) => {
                     values.push(unpack_string(value)?.to_owned());
@@ -1987,11 +2052,19 @@ fn build_compact_in_list_expr<R: StatisticsResolver>(
     if contains_null {
         properties.has_filter_semantics_only = true;
     }
-    Some(Arc::new(phys_expr::BinaryExpr::new(
+    let mut pruning_expr = Arc::new(phys_expr::BinaryExpr::new(
         non_null,
         Operator::And,
         may_match,
-    )))
+    )) as PhysicalExprRef;
+    if let Some(values) = contained_values
+        && !values.is_empty()
+        && let Ok(contained) =
+            required_columns.contained_column_expr((column, &key), values)
+    {
+        pruning_expr = and_expr(pruning_expr, contained);
+    }
+    Some(pruning_expr)
 }
 
 /// Default maximum number of entries in an `IN (...)` list eligible for
@@ -2506,7 +2579,7 @@ fn build_eq_statistics_expr<K: Clone, S: PartialEq + From<StandardStatistic<K>>>
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
-    Ok(and_expr(
+    let eq_expr = and_expr(
         binary_expr(
             min_column_expr,
             Operator::LtEq,
@@ -2517,7 +2590,12 @@ fn build_eq_statistics_expr<K: Clone, S: PartialEq + From<StandardStatistic<K>>>
             Operator::LtEq,
             max_column_expr,
         ),
-    ))
+    );
+    if let Some(contained) = expr_builder.contained_column_expr()? {
+        Ok(and_expr(eq_expr, contained))
+    } else {
+        Ok(eq_expr)
+    }
 }
 
 fn build_ne_statistics_expr<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
@@ -2838,12 +2916,13 @@ fn wrap_null_count_check_expr<K: Clone, S: PartialEq + From<StandardStatistic<K>
     ))
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StatisticsType {
     Min,
     Max,
     NullCount,
     RowCount,
+    Contained(Arc<HashSet<ScalarValue>>),
 }
 
 #[cfg(test)]
@@ -3273,7 +3352,7 @@ mod tests {
             .unwrap();
         // note pruning expression refers to row_count twice
         assert_eq!(
-            "c1_null_count@2 != row_count@3 AND c1_min@0 <= 100 AND 100 <= c1_max@1 AND c2_null_count@6 != row_count@3 AND c2_min@4 <= 200 AND 200 <= c2_max@5",
+            "c1_null_count@3 != row_count@4 AND c1_min@0 <= 100 AND 100 <= c1_max@1 AND c1_contained@2 AND c2_null_count@8 != row_count@4 AND c2_min@5 <= 200 AND 200 <= c2_max@6 AND c2_contained@7",
             p.predicate_expr.to_string()
         );
 
@@ -3654,8 +3733,7 @@ mod tests {
     #[test]
     fn row_group_predicate_eq() -> Result<()> {
         let schema = Schema::new(vec![Field::new("c1", DataType::Int32, false)]);
-        let expected_expr =
-            "c1_null_count@2 != row_count@3 AND c1_min@0 <= 1 AND 1 <= c1_max@1";
+        let expected_expr = "c1_null_count@3 != row_count@4 AND c1_min@0 <= 1 AND 1 <= c1_max@1 AND c1_contained@2";
 
         // test column on the left
         let expr = col("c1").eq(lit(1));
@@ -4028,7 +4106,7 @@ mod tests {
         let expr = col("c1")
             .lt(lit(1))
             .and(col("c2").eq(lit(2)).or(col("c2").eq(lit(3))));
-        let expected_expr = "c1_null_count@1 != row_count@2 AND c1_min@0 < 1 AND (c2_null_count@5 != row_count@2 AND c2_min@3 <= 2 AND 2 <= c2_max@4 OR c2_null_count@5 != row_count@2 AND c2_min@3 <= 3 AND 3 <= c2_max@4)";
+        let expected_expr = "c1_null_count@1 != row_count@2 AND c1_min@0 < 1 AND (c2_null_count@6 != row_count@2 AND c2_min@3 <= 2 AND 2 <= c2_max@4 AND c2_contained@5 OR c2_null_count@6 != row_count@2 AND c2_min@3 <= 3 AND 3 <= c2_max@4 AND c2_contained_1@7)";
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut required_columns);
         assert_eq!(predicate_expr.to_string(), expected_expr);
@@ -4082,10 +4160,21 @@ mod tests {
                 c2_max_field.with_nullable(true) // could be nullable if stats are not present
             )
         );
+        // c2 = 2 should add c2_contained
+        assert_eq!(
+            required_columns.columns[5],
+            (
+                phys_expr::Column::new("c2", 1),
+                StatisticsType::Contained(Arc::new(HashSet::from([ScalarValue::from(
+                    2
+                )]))),
+                Field::new("c2_contained", DataType::Boolean, true)
+            )
+        );
         // c2 = 2 should add c2_null_count
         let c2_null_count_field = Field::new("c2_null_count", DataType::UInt64, false);
         assert_eq!(
-            required_columns.columns[5],
+            required_columns.columns[6],
             (
                 phys_expr::Column::new("c2", 1),
                 StatisticsType::NullCount,
@@ -4102,8 +4191,18 @@ mod tests {
                 row_count_field.with_nullable(true) // could be nullable if stats are not present
             )
         );
-        // c2 = 3 shouldn't add any new statistics fields
-        assert_eq!(required_columns.columns.len(), 6);
+        // c2 = 3 should add c2_contained_1
+        assert_eq!(
+            required_columns.columns[7],
+            (
+                phys_expr::Column::new("c2", 1),
+                StatisticsType::Contained(Arc::new(HashSet::from([ScalarValue::from(
+                    3
+                )]))),
+                Field::new("c2_contained_1", DataType::Boolean, true)
+            )
+        );
+        assert_eq!(required_columns.columns.len(), 8);
 
         Ok(())
     }
@@ -4120,7 +4219,7 @@ mod tests {
             vec![lit(1), lit(2), lit(3)],
             false,
         ));
-        let expected_expr = "c1_null_count@2 != row_count@3 AND c1_min@0 <= 1 AND 1 <= c1_max@1 OR c1_null_count@2 != row_count@3 AND c1_min@0 <= 2 AND 2 <= c1_max@1 OR c1_null_count@2 != row_count@3 AND c1_min@0 <= 3 AND 3 <= c1_max@1";
+        let expected_expr = "c1_null_count@3 != row_count@4 AND c1_min@0 <= 1 AND 1 <= c1_max@1 AND c1_contained@2 OR c1_null_count@3 != row_count@4 AND c1_min@0 <= 2 AND 2 <= c1_max@1 AND c1_contained_1@5 OR c1_null_count@3 != row_count@4 AND c1_min@0 <= 3 AND 3 <= c1_max@1 AND c1_contained_2@6";
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut RequiredColumns::new());
         assert_eq!(predicate_expr.to_string(), expected_expr);
@@ -4202,7 +4301,7 @@ mod tests {
         // test c1 in(1, 2) and c2 BETWEEN 4 AND 5
         let expr3 = expr1.and(expr2);
 
-        let expected_expr = "(c1_null_count@2 != row_count@3 AND c1_min@0 <= 1 AND 1 <= c1_max@1 OR c1_null_count@2 != row_count@3 AND c1_min@0 <= 2 AND 2 <= c1_max@1) AND c2_null_count@5 != row_count@3 AND c2_max@4 >= 4 AND c2_null_count@5 != row_count@3 AND c2_min@6 <= 5";
+        let expected_expr = "(c1_null_count@3 != row_count@4 AND c1_min@0 <= 1 AND 1 <= c1_max@1 AND c1_contained@2 OR c1_null_count@3 != row_count@4 AND c1_min@0 <= 2 AND 2 <= c1_max@1 AND c1_contained_1@5) AND c2_null_count@7 != row_count@4 AND c2_max@6 >= 4 AND c2_null_count@7 != row_count@4 AND c2_min@8 <= 5";
         let predicate_expr =
             test_build_predicate_expression(&expr3, &schema, &mut RequiredColumns::new());
         assert_eq!(predicate_expr.to_string(), expected_expr);
@@ -4562,7 +4661,10 @@ mod tests {
                     expected,
                     "type={data_type:?}, negated={negated}"
                 );
-                assert_eq!(predicate.required_columns.columns.len(), 4);
+                assert_eq!(
+                    predicate.required_columns.columns.len(),
+                    if negated { 4 } else { 5 }
+                );
             }
         }
         Ok(())
@@ -4837,13 +4939,13 @@ mod tests {
                 assert_eq!(names, HashSet::from(["c1"]));
                 if count > MAX_IN_LIST_SIZE {
                     // The expression and statistics schema do not grow with the domain.
-                    assert_eq!(predicate.required_columns.columns.len(), 4);
+                    assert_eq!(predicate.required_columns.columns.len(), 5);
                     let mut nodes = 0;
                     predicate.predicate_expr().apply(|_| {
                         nodes += 1;
                         Ok(TreeNodeRecursion::Continue)
                     })?;
-                    assert_eq!(nodes, 7);
+                    assert_eq!(nodes, 9);
                 }
             }
         }
@@ -5818,8 +5920,7 @@ mod tests {
         let expr = col("c1").eq(lit(ScalarValue::Utf8(Some("test".to_string()))));
         let predicate_expr =
             test_build_predicate_expression(&expr, &schema, &mut RequiredColumns::new());
-        let expected_expr =
-            "c1_null_count@2 != row_count@3 AND c1_min@0 <= test AND test <= c1_max@1";
+        let expected_expr = "c1_null_count@3 != row_count@4 AND c1_min@0 <= test AND test <= c1_max@1 AND c1_contained@2";
         assert_eq!(predicate_expr.to_string(), expected_expr);
 
         // Test with column cast to a dictionary with different key type
@@ -5870,8 +5971,7 @@ mod tests {
             ),
             false,
         )]);
-        let expected_expr =
-            "c1_null_count@2 != row_count@3 AND c1_min@0 <= test AND test <= c1_max@1";
+        let expected_expr = "c1_null_count@3 != row_count@4 AND c1_min@0 <= test AND test <= c1_max@1 AND c1_contained@2";
 
         // Test with a simple literal
         let expr = col("c1").eq(lit(ScalarValue::Utf8(Some("test".to_string()))));
@@ -7772,10 +7872,8 @@ mod tests {
             col("s1").eq(lit("foo")).and(col("s1").eq(lit("bar"))),
             &schema,
             &statistics,
-            // logically this predicate can't possibly be true (the column can't
-            // take on both values) but we could rule it out if the stats tell
-            // us that both values are not present
-            &[true, true, true, true, true, true, true, true, true],
+            // rule out containers where either foo or bar is known not to be present
+            &[true, false, true, false, false, false, true, false, true],
         );
 
         // s1 = 'foo' OR s1 = 'bar'
@@ -7783,8 +7881,9 @@ mod tests {
             col("s1").eq(lit("foo")).or(col("s1").eq(lit("bar"))),
             &schema,
             &statistics,
-            // can rule out containers that we know contain neither foo nor bar
-            &[true, true, true, true, true, true, false, false, false],
+            // rule out containers that we know contain neither foo nor bar
+            // (container 4 via individual contained checks; 6, 7, 8 via literal guarantee)
+            &[true, true, true, true, false, true, false, false, false],
         );
 
         // s1 = 'foo' OR s1 = 'baz'
@@ -7941,8 +8040,8 @@ mod tests {
             expr,
             &schema,
             &statistics,
-            //  can't rule out any container (would need to prove that s1 != foo AND s2 != bar)
-            &[true, true, true, true, true, true, true, true, true],
+            // rule out container 4 where s1 does not contain 'foo' AND s2 does not contain 'bar'
+            &[true, true, true, true, false, true, true, true, true],
         );
 
         // s1 = 'foo' AND s2 != 'bar'
@@ -8099,10 +8198,114 @@ mod tests {
             col("i").eq(lit(0)).or(col("s").eq(lit("foo"))),
             &schema,
             &statistics,
-            // in theory could rule out containers if we had min/max values for
-            // s as well. But in this case we don't so we can't rule out anything
-            &[true, true, true, true, true, true, true, true, true],
+            // rule out container 4 where 0 is outside i's min/max range AND s does not contain 'foo'
+            &[true, true, true, true, false, true, true, true, true],
         );
+
+        // s = 'foo' OR i > 100 (bloom on s combined with range on i)
+        prune_with_expr(
+            col("s").eq(lit("foo")).or(col("i").gt(lit(100))),
+            &schema,
+            &statistics,
+            // Containers 3 and 4 have max(i) <= 20 (so i > 100 is false) and s excludes 'foo'.
+            // Container 5 has unknown i bounds so cannot be pruned.
+            &[true, true, true, false, false, true, true, true, true],
+        );
+    }
+
+    #[test]
+    fn prune_with_contained_and_range_same_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let statistics = TestStatistics::new()
+            .with(
+                "a",
+                ContainerStats::new_utf8(
+                    [Some("a000"), Some("a000"), Some("a000")],
+                    [Some("a999"), Some("a999"), Some("z999")],
+                )
+                .with_null_counts([Some(0); 3])
+                .with_row_counts([Some(10); 3]),
+            )
+            .with_contained(
+                "a",
+                [ScalarValue::from("a500")],
+                [Some(false), None, Some(false)],
+            );
+
+        // a = 'a500' OR a > 'm000'
+        // Container 0: bloom excludes 'a500' AND max 'a999' excludes > 'm000' -> pruned
+        // Container 1: bloom unknown -> kept
+        // Container 2: max 'z999' does not exclude > 'm000' -> kept
+        let expr = col("a").eq(lit("a500")).or(col("a").gt(lit("m000")));
+        let physical = logical2physical(&expr, &schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(physical)
+            .unwrap();
+        assert_eq!(
+            predicate
+                .required_statistics()
+                .filter_map(|stat| match stat {
+                    StandardStatistic::Contained(key, _) => Some(key),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![&Column::from_name("a")]
+        );
+        assert_eq!(predicate.prune(&statistics).unwrap(), [false, true, true]);
+    }
+
+    #[test]
+    fn prune_with_compact_in_list_and_or_contained() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let values: Vec<ScalarValue> = (0..25)
+            .map(|i| ScalarValue::from(format!("a{i:03}")))
+            .collect();
+        let statistics = TestStatistics::new()
+            .with(
+                "a",
+                ContainerStats::new_utf8(
+                    [Some("a000"), Some("a000")],
+                    [Some("a999"), Some("a999")],
+                )
+                .with_null_counts([Some(0); 2])
+                .with_row_counts([Some(10); 2]),
+            )
+            .with(
+                "b",
+                ContainerStats::new_utf8(
+                    [Some("b000"), Some("b000")],
+                    [Some("b999"), Some("b999")],
+                )
+                .with_null_counts([Some(0); 2])
+                .with_row_counts([Some(10); 2]),
+            )
+            .with_contained("a", values.clone(), [Some(false), None])
+            .with_contained("b", [ScalarValue::from("b500")], [Some(false), Some(false)]);
+
+        let expr = col("a")
+            .in_list(values.into_iter().map(lit).collect(), false)
+            .or(col("b").eq(lit("b500")));
+        let physical = logical2physical(&expr, &schema);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .with_max_in_list_size(100)
+            .try_build(physical)
+            .unwrap();
+        assert_eq!(
+            predicate
+                .required_statistics()
+                .filter_map(|stat| match stat {
+                    StandardStatistic::Contained(key, _) => Some(key),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![&Column::from_name("a"), &Column::from_name("b")]
+        );
+        assert_eq!(predicate.prune(&statistics).unwrap(), [false, true]);
     }
 
     #[test]
@@ -8283,13 +8486,16 @@ mod tests {
             &self,
             (column, statistics_type, field): &(phys_expr::Column, StatisticsType, Field),
         ) -> bool {
-            let matches_type = matches!(
-                (&self.stat, statistics_type),
+            let matches_type = match (&self.stat, statistics_type) {
                 (StandardStatistic::Min(_), StatisticsType::Min)
-                    | (StandardStatistic::Max(_), StatisticsType::Max)
-                    | (StandardStatistic::NullCount(_), StatisticsType::NullCount)
-                    | (StandardStatistic::RowCount, StatisticsType::RowCount)
-            );
+                | (StandardStatistic::Max(_), StatisticsType::Max)
+                | (StandardStatistic::NullCount(_), StatisticsType::NullCount)
+                | (StandardStatistic::RowCount, StatisticsType::RowCount) => true,
+                (StandardStatistic::Contained(_, a), StatisticsType::Contained(b)) => {
+                    a == b
+                }
+                _ => false,
+            };
             self.expr
                 .as_ref()
                 .and_then(|e| e.downcast_ref::<phys_expr::Column>())
@@ -8363,8 +8569,7 @@ mod tests {
             &schema,
             &mut RequiredColumns::new(),
         );
-        let expected =
-            "c1_null_count@2 != row_count@3 AND c1_min@0 <= a AND a <= c1_max@1";
+        let expected = "c1_null_count@3 != row_count@4 AND c1_min@0 <= a AND a <= c1_max@1 AND c1_contained@2";
         assert_eq!(res.to_string(), expected);
     }
 
