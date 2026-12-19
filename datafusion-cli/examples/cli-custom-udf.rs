@@ -9,11 +9,13 @@
 //! $ cargo run --example cli-custom-udf -- --datafusion-cli-start --command "select hello(1);" --datafusion-cli-end
 //! ```
 
+use arrow::array::Array;
+use arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use arrow::datatypes::DataType;
 use clap::{CommandFactory, FromArgMatches, Parser};
-use datafusion::arrow::array::{ArrayRef, StringArray};
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionContext;
+use datafusion::scalar::ScalarValue;
 use datafusion_cli::CliArgs;
 use datafusion_common::cast::as_string_array;
 use mimalloc::MiMalloc;
@@ -63,11 +65,14 @@ pub async fn main() -> ExitCode {
             assert_eq!(args.len(), 1);
             let args = ColumnarValue::values_to_arrays(args)?;
             let vals = as_string_array(&args[0])?;
-            let array = vals
-                .iter()
-                .map(|v| v.map(|v| format!("hello {v}")))
-                .collect::<StringArray>();
-            Ok(ColumnarValue::from(Arc::new(array) as ArrayRef))
+            let hello =
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some("hello ".to_string())))
+                    .into_array(vals.len())?;
+
+            Ok(ColumnarValue::from(concat_elements_dyn(
+                hello.as_ref(),
+                vals,
+            )?))
         }),
     );
 
