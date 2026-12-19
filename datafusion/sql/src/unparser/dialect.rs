@@ -39,6 +39,17 @@ pub trait Dialect: Send + Sync {
     /// Return the character used to quote identifiers.
     fn identifier_quote_style(&self, _identifier: &str) -> Option<char>;
 
+    /// The unbounded `LIMIT` expression to emit when an `OFFSET` has no limit.
+    /// Dialects that allow a standalone `OFFSET` return `None`.
+    ///
+    /// ```
+    /// use datafusion_sql::unparser::dialect::{Dialect, SqliteDialect};
+    /// assert_eq!(SqliteDialect {}.unbounded_limit().unwrap().to_string(), "-1");
+    /// ```
+    fn unbounded_limit(&self) -> Option<ast::Expr> {
+        None
+    }
+
     /// Whether array literals should be rendered with the `ARRAY[...]` keyword.
     fn use_array_keyword_for_array_literals(&self) -> bool {
         false
@@ -636,6 +647,13 @@ impl Dialect for DuckDBDialect {
 pub struct MySqlDialect {}
 
 impl Dialect for MySqlDialect {
+    fn unbounded_limit(&self) -> Option<ast::Expr> {
+        Some(ast::Expr::value(ast::Value::Number(
+            u64::MAX.to_string(),
+            false,
+        )))
+    }
+
     fn supports_qualify(&self) -> bool {
         false
     }
@@ -745,6 +763,10 @@ impl Dialect for MySqlDialect {
 pub struct SqliteDialect {}
 
 impl Dialect for SqliteDialect {
+    fn unbounded_limit(&self) -> Option<ast::Expr> {
+        Some(ast::Expr::value(ast::Value::Number("-1".into(), false)))
+    }
+
     fn supports_qualify(&self) -> bool {
         false
     }
