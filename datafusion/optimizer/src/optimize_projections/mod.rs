@@ -3134,4 +3134,36 @@ mod tests {
             optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
         Ok(optimized_plan)
     }
+
+    #[test]
+    fn deep_projection_chain_respects_merge_bloat_cap() -> Result<()> {
+        // 15 stacked single-use computed projections: each layer adds a small
+        // expression. Without MAX_PROJECTION_MERGE_BLOAT, merging collapses
+        // large expression trees into one huge projection expression.
+        let mut builder = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a").alias("x0")])?;
+        for i in 1..=15 {
+            let prev = format!("x{}", i - 1);
+            let cur = format!("x{i}");
+            let step = (0..5).fold(col(&prev), |acc, j| acc + lit(j as u32));
+            builder = builder.project(vec![step.alias(&cur)])?;
+        }
+        let plan = builder.build()?;
+        let optimized = optimize(plan)?;
+
+        let mut max_expr_nodes = 0usize;
+        optimized.apply(|node| {
+            if let LogicalPlan::Projection(p) = node {
+                for e in &p.expr {
+                    max_expr_nodes = max_expr_nodes.max(super::expr_node_count(e));
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            max_expr_nodes <= super::MAX_PROJECTION_MERGE_BLOAT + 32,
+            "projection expression blew up to {max_expr_nodes} nodes"
+        );
+        Ok(())
+    }
 }
