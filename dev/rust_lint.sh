@@ -124,6 +124,8 @@ declare -a READONLY_STEPS=(
   "ci/scripts/check_asf_yaml_status_checks.py|false"
   "ci/scripts/check_rust_workflow_skips.py|false"
   "ci/scripts/test_rust_workflow_skips.py|false"
+  "ci/scripts/check_bench_sh_dispatch.py|false"
+  "ci/scripts/test_bench_sh_dispatch.py|false"
   "ci/scripts/test_fork_ci_status.cjs|false"
   "ci/scripts/test_cancel_merge_queue_runs.cjs|false"
   "ci/scripts/test_release_version_labeler.cjs|false"
