@@ -436,7 +436,7 @@ impl PiecewiseMergeJoinExec {
             streamed.equivalence_properties().clone(),
             &join_type,
             schema,
-            &Self::maintains_input_order(join_type),
+            &Self::maintains_input_order_for(join_type),
             Some(Self::probe_side(&join_type)),
             // `PiecewiseMergeJoin`'s `on` is a range predicate (e.g. `l < r`),
             // not an equijoin key. Passing it here would register a false
@@ -457,10 +457,7 @@ impl PiecewiseMergeJoinExec {
         ))
     }
 
-    // TODO: Add input order. Now they're all `false` indicating it will not maintain the input order.
-    // However, for certain join types the order is maintained. This can be updated in the future after
-    // more testing.
-    fn maintains_input_order(join_type: JoinType) -> Vec<bool> {
+    fn maintains_input_order_for(join_type: JoinType) -> Vec<bool> {
         match join_type {
             // One output batch per streamed batch, in arrival order, with rows only ever
             // *removed* by a filter (`RightSemi`/`RightAnti`) or left in place with a `mark`
@@ -529,6 +526,10 @@ impl ExecutionPlan for PiecewiseMergeJoinExec {
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        Self::maintains_input_order_for(self.join_type)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
