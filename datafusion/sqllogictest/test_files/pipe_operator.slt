@@ -296,6 +296,58 @@ SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)
 ----
 2.5 2
 
+# A repeated grouping item in AGGREGATE pipe is one group key
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS s GROUP BY a, a
+----
+1 30
+2 30
+
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS s GROUP BY a, t.a
+----
+1 30
+2 30
+
+query II rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS s GROUP BY a AS x, a AS x
+|> SELECT x, s
+----
+1 30
+2 30
+
+query III rowsort
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS s GROUP BY a AS x, a AS y
+----
+1 1 30
+2 2 30
+
+query II
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS s GROUP BY a, a DESC
+----
+2 30
+1 30
+
+# AGGREGATE pipe keeps the case of its aliases
+query II
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS Total GROUP BY a AS Key
+|> SELECT "Key", "Total"
+|> ORDER BY "Key"
+----
+1 30
+2 30
+
+query error DataFusion error: Schema error: No field named total\. Did you mean '"Total"'\?
+SELECT * FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, v)
+|> AGGREGATE sum(v) AS Total GROUP BY a AS Key
+|> WHERE Total > 10
+
 # Window functions aren't allowed in AGGREGATE pipe
 statement error DataFusion error: Error during planning: Window function calls are not allowed in \|> AGGREGATE
 SELECT * FROM (VALUES (1, 10), (2, 20)) AS t(k, v)

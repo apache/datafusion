@@ -14,9 +14,10 @@ use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, ExprWithAlias, ExprWithAliasAndOrderBy, LimitClause, ObjectName,
-    Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query,
-    SelectInto, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, Value,
+    Expr as SQLExpr, ExprWithAlias, ExprWithAliasAndOrderBy, Ident, LimitClause,
+    ObjectName, Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
+    PipeOperator, Query, SelectInto, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, Value,
 };
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
@@ -331,34 +332,43 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         group_by_expr: Vec<ExprWithAliasAndOrderBy>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        // Grouping by position keeps each grouping item an expression, as pipe
-        // syntax requires: a SELECT reads an integer literal in GROUP BY as an
-        // ordinal, but here `GROUP BY 2` groups by the constant 2
-        let group_by = (1..=group_by_expr.len())
-            .map(|position| SQLExpr::value(Value::Number(position.to_string(), false)))
-            .collect();
         let mut projection = vec![];
         let mut order_by = vec![];
-        for (index, item) in group_by_expr
-            .into_iter()
-            .chain(full_table_exprs)
-            .enumerate()
-        {
+        let mut grouping_items = vec![];
+        for item in group_by_expr {
             let ExprWithAliasAndOrderBy {
                 expr: ExprWithAlias { expr, alias },
                 order_by: options,
             } = item;
-            if options.sort.is_some() || options.nulls_first.is_some() {
-                order_by.push(OrderByExpr {
-                    expr: SQLExpr::value(Value::Number((index + 1).to_string(), false)),
-                    options,
-                    with_fill: None,
-                });
-            }
-            projection.push(match alias {
-                Some(alias) => SelectItem::ExprWithAlias { expr, alias },
-                None => SelectItem::UnnamedExpr(expr),
-            });
+            let key = (
+                self.sql_to_expr(
+                    expr.clone(),
+                    plan.schema(),
+                    &mut planner_context.clone(),
+                )?,
+                alias.as_ref().map(|alias| alias.value.clone()),
+            );
+            let position = match grouping_items.iter().position(|item| *item == key) {
+                Some(index) => index + 1,
+                None => {
+                    grouping_items.push(key);
+                    projection.push(pipe_select_item(expr, alias));
+                    projection.len()
+                }
+            };
+            push_pipe_order_by(&mut order_by, position, options);
+        }
+        // Grouping by position keeps each grouping item an expression, as pipe
+        // syntax requires: a SELECT reads an integer literal in GROUP BY as an
+        // ordinal, but here `GROUP BY 2` groups by the constant 2
+        let group_by = (1..=projection.len()).map(position_expr).collect();
+        for item in full_table_exprs {
+            let ExprWithAliasAndOrderBy {
+                expr: ExprWithAlias { expr, alias },
+                order_by: options,
+            } = item;
+            projection.push(pipe_select_item(expr, alias));
+            push_pipe_order_by(&mut order_by, projection.len(), options);
         }
         self.select_parts_to_plan(
             plan,
@@ -441,4 +451,34 @@ pub(crate) fn to_order_by_exprs_with_select(
         return to_order_by_exprs(order_by, 0);
     };
     to_order_by_exprs(order_by, select_exprs.len())
+}
+
+fn position_expr(position: usize) -> SQLExpr {
+    SQLExpr::value(Value::Number(position.to_string(), false))
+}
+
+fn push_pipe_order_by(
+    order_by: &mut Vec<OrderByExpr>,
+    position: usize,
+    options: OrderByOptions,
+) {
+    if options.sort.is_some() || options.nulls_first.is_some() {
+        order_by.push(OrderByExpr {
+            expr: position_expr(position),
+            options,
+            with_fill: None,
+        });
+    }
+}
+
+/// Quoting the alias keeps its case: `|> AGGREGATE` names its output columns
+/// exactly as written, unlike a SELECT, which normalizes unquoted aliases
+fn pipe_select_item(expr: SQLExpr, alias: Option<Ident>) -> SelectItem {
+    match alias {
+        Some(alias) => SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::with_quote('"', alias.value),
+        },
+        None => SelectItem::UnnamedExpr(expr),
+    }
 }
