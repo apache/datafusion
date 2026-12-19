@@ -34,13 +34,14 @@ use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
 };
-use datafusion::prelude::{ParquetReadOptions, SessionContext, lit};
+use datafusion::prelude::{ParquetReadOptions, SessionContext, col, lit};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, LogicalPlanBuilder};
 use datafusion_sql::unparser::dialect::{
-    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
+    BigQueryDialect, DefaultDialect, Dialect, DuckDBDialect, MySqlDialect,
+    PostgreSqlDialect,
 };
 use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
@@ -933,6 +934,218 @@ async fn optimized_filter_after_projection() -> Result<()> {
         "SELECT * FROM (SELECT `t`.`a`, rand() AS `x` FROM `t`) AS `derived_projection` WHERE (`x` > CAST(`derived_projection`.`a` AS DOUBLE))"
     );
 
+    Ok(())
+}
+
+/// Unparsed stacked `Limit` nodes must return the same rows as the plan:
+/// an inner Limit (directly or through Sort/Filter) must not overwrite the
+/// outer LIMIT/OFFSET.
+#[tokio::test]
+async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (a int) as values (1), (5), (11)")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("create table e (a int)").await?.collect().await?;
+
+    type BuildPlan = fn(LogicalPlanBuilder) -> Result<LogicalPlanBuilder>;
+    // (plan, expected rows on `t`, expected rows on `e`)
+    let cases: [(BuildPlan, usize, usize); 12] = [
+        (|b| b.limit(0, Some(1))?.limit(0, Some(0)), 0, 0),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .limit(0, Some(0))?
+                    .project(vec![lit(7)])
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+                    .limit(0, Some(1))?
+                    .limit(0, Some(0))
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+                    .limit(0, Some(1))?
+                    .limit(0, Some(0))?
+                    .project(vec![lit(7)])
+            },
+            0,
+            0,
+        ),
+        (|b| b.limit(1, Some(2))?.limit(0, Some(1)), 1, 0),
+        (|b| b.limit(0, Some(2))?.limit(1, Some(1)), 1, 0),
+        (|b| b.limit(0, Some(1))?.limit(2, None), 0, 0),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .sort(vec![col("a").sort(true, true)])?
+                    .limit(0, Some(0))
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .filter(col("a").gt(lit(0)))?
+                    .limit(1, None)
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(1))?
+                    .sort_with_limit(vec![col("a").sort(true, true)], Some(0))
+            },
+            0,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(2))?
+                    .limit(0, Some(1))?
+                    .sort(vec![col("a").sort(true, true)])
+            },
+            1,
+            0,
+        ),
+        (
+            |b| {
+                b.limit(0, Some(2))?
+                    .limit(0, Some(1))?
+                    .filter(col("a").gt(lit(0)))
+            },
+            1,
+            0,
+        ),
+    ];
+
+    for (build, expected_t, expected_e) in cases {
+        for (table, expected) in [("t", expected_t), ("e", expected_e)] {
+            let scan = ctx.table(table).await?.into_unoptimized_plan();
+            let plan = build(LogicalPlanBuilder::from(scan))?.build()?;
+            let sql = plan_to_sql(&plan)?.to_string();
+            let plan_rows = ctx.execute_logical_plan(plan).await?.count().await?;
+            let sql_rows = ctx.sql(&sql).await?.count().await?;
+            assert_eq!(plan_rows, expected, "plan rows on {table}: {sql}");
+            assert_eq!(sql_rows, expected, "SQL rows on {table}: {sql}");
+        }
+    }
+    Ok(())
+}
+
+/// `PushDownLimit` copies one `LIMIT` into scans and join inputs. The unparsed
+/// SQL must still run and return the plan's columns and row count.
+#[tokio::test]
+async fn unparse_optimized_limits() -> Result<()> {
+    let ctx = SessionContext::new();
+    for table in [
+        "create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)",
+        "create table r (x int, c int) as values (1, 100), (5, 200), (5, 201)",
+        "create table s (y int, d int) as values (1, 7), (5, 8), (11, 9)",
+        "create table ra (a int, c int) as values (1, 100), (5, 200), (7, 300)",
+    ] {
+        ctx.sql(table).await?.collect().await?;
+    }
+    let default: &dyn Dialect = &DefaultDialect {};
+    let postgres: &dyn Dialect = &PostgreSqlDialect {};
+
+    for sql in [
+        "select * from l limit 1 offset 1",
+        "select * from l left join r on l.a = r.x limit 2",
+        "select * from l right join r on l.a = r.x limit 2",
+        "select * from l cross join r limit 2",
+        "select * from l left join r on l.a = r.x left join s on l.a = s.y limit 2",
+        "select * from (select * from (select * from l limit 3) where a > 5) \
+         left join r on a = x limit 5",
+        "select * from (select a, sum(b) from l group by a limit 3) order by 2 limit 5",
+        "select * from (select * from l left join ra on l.a = ra.a limit 3) \
+         order by b limit 5",
+        "select a, b from l union all select x, c from r limit 2",
+    ] {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let expected = (
+            plan.schema().fields().len(),
+            ctx.execute_logical_plan(plan.clone())
+                .await?
+                .count()
+                .await?,
+        );
+        for dialect in [default, postgres] {
+            let unparsed = Unparser::new(dialect).plan_to_sql(&plan)?.to_string();
+            let df = ctx
+                .sql(&unparsed)
+                .await
+                .map_err(|e| e.context(format!("{sql}: {unparsed}")))?;
+            let actual = (df.schema().fields().len(), df.count().await?);
+            assert_eq!(actual, expected, "{sql}: {unparsed}");
+        }
+    }
+    Ok(())
+}
+
+/// `GROUP BY` and `DISTINCT` refer to the table inside the limited subquery.
+/// The default dialect leaves that subquery unaliased; dialects that alias it
+/// are tracked in <https://github.com/apache/datafusion/issues/27426>.
+#[tokio::test]
+async fn unparse_optimized_aggregate_over_limit() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)")
+        .await?
+        .collect()
+        .await?;
+    for (sql, expected) in [
+        (
+            "select b, count(*) from (select * from l limit 2) group by b",
+            2,
+        ),
+        (
+            "select distinct a from (select * from l limit 1 offset 1)",
+            1,
+        ),
+        ("select max(a) from (select * from l limit 5)", 1),
+    ] {
+        let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+        let unparsed = plan_to_sql(&plan)?.to_string();
+        let actual = ctx.sql(&unparsed).await?.count().await?;
+        assert_eq!(actual, expected, "{sql}: {unparsed}");
+    }
+    Ok(())
+}
+
+/// A nested set operation with a different quantifier keeps its grouping.
+#[tokio::test]
+async fn unparse_nested_union_grouping() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)")
+        .await?
+        .collect()
+        .await?;
+    for (sql, expected) in [
+        (
+            "select a from l union (select a from l union all select a from l)",
+            3,
+        ),
+        (
+            "select a from l union all (select a from l union select a from l)",
+            6,
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.into_unoptimized_plan();
+        let unparsed = plan_to_sql(&plan)?.to_string();
+        let actual = ctx.sql(&unparsed).await?.count().await?;
+        assert_eq!(actual, expected, "{sql}: {unparsed}");
+    }
     Ok(())
 }
 
