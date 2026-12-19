@@ -81,6 +81,20 @@ pub trait OptimizerRule: Debug {
         None
     }
 
+    /// Which phase of optimization this rule runs in.
+    ///
+    /// Rules in [`OptimizerPhase::Main`] run inside the `max_passes`
+    /// fixed-point loop (simplification, decorrelation, pushdown). Rules in
+    /// [`OptimizerPhase::Finalize`] run once after `Main` converges, for
+    /// hoisting and lowering passes whose goals oppose `Main` inlining rules.
+    ///
+    /// `Finalize` is a convergence and lowering boundary, not a correctness
+    /// crutch: rules must remain valid in any order, and all rules stay on the
+    /// single [`OptimizerRule`] trait and rule list.
+    fn phase(&self) -> OptimizerPhase {
+        OptimizerPhase::Main
+    }
+
     /// Try to rewrite `plan` to an optimized form, returning [`Transformed::yes`]
     /// if the plan was rewritten and [`Transformed::no`] if it was not.
     ///
@@ -288,6 +302,27 @@ pub enum ApplyOrder {
     TopDown,
     /// Apply the rule to the node after its inputs
     BottomUp,
+}
+
+/// Specifies which phase of [`Optimizer::optimize`] runs an [`OptimizerRule`].
+///
+/// This is a convergence and lowering boundary rather than a correctness
+/// requirement: rules must remain valid in any order, and all rules stay on
+/// the single [`OptimizerRule`] trait and rule list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptimizerPhase {
+    /// Runs inside the `max_passes` fixed-point loop (simplification,
+    /// decorrelation, pushdown).
+    #[default]
+    Main,
+    /// Runs once in registration order after [`OptimizerPhase::Main`]
+    /// converges, followed by a single `optimize_projections` cleanup pass if
+    /// any `Finalize` rule transformed the plan.
+    ///
+    /// Use this for hoisting or lowering passes (such as CSE and leaf
+    /// extraction) whose goals oppose `Main` inlining rules and would
+    /// otherwise oscillate across passes.
+    Finalize,
 }
 
 impl Default for Optimizer {
@@ -621,6 +656,119 @@ fn plan_has_subqueries(plan: &LogicalPlan) -> bool {
 }
 
 impl Optimizer {
+    /// Applies a single optimizer rule to `plan`, checking invariants and
+    /// invoking `observer`. Returns `(updated_plan, transformed)`.
+    fn apply_rule<F>(
+        rule: &dyn OptimizerRule,
+        mut plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+        options: &ConfigOptions,
+        has_subqueries: &mut bool,
+        pass_label: &str,
+        observer: &mut F,
+    ) -> Result<(LogicalPlan, bool)>
+    where
+        F: FnMut(&LogicalPlan, &dyn OptimizerRule),
+    {
+        // If skipping failed rules, copy plan before attempting to rewrite
+        // as rewriting is destructive
+        let prev_plan = options.optimizer.skip_failed_rules.then(|| plan.clone());
+        let starting_schema = Arc::clone(plan.schema());
+
+        let result = match rule.apply_order() {
+            // optimizer handles recursion
+            Some(apply_order) => {
+                if *has_subqueries {
+                    // Plans with subqueries need the full
+                    // rewrite_with_subqueries traversal to
+                    // recurse into subquery plans.
+                    plan.rewrite_with_subqueries(&mut Rewriter::new(
+                        apply_order,
+                        rule,
+                        config,
+                    ))
+                } else {
+                    // No subqueries: use in-place rewriting
+                    // with Arc::make_mut for zero-cost CoW on
+                    // children, avoiding Arc unwrap/rewrap.
+                    //
+                    // On error `plan` is left in an unspecified
+                    // state (see `rewrite_plan_in_place`); the result
+                    // handling below discards it, restoring `prev_plan`
+                    // when `skip_failed_rules` is set or propagating
+                    // the error otherwise.
+                    rewrite_plan_in_place(&mut plan, apply_order, rule, config).map(
+                        |transformed| {
+                            Transformed::new_transformed(
+                                std::mem::take(&mut plan),
+                                transformed,
+                            )
+                        },
+                    )
+                }
+            }
+            // rule handles recursion itself
+            None => rule.rewrite(plan, config),
+        }
+        .and_then(|tnr| {
+            // run optimizer invariant checks, per optimizer rule applied
+            assert_valid_optimization(&tnr.data, &starting_schema).map_err(|e| {
+                e.context(format!(
+                    "Check optimizer-specific invariants after optimizer rule: {}",
+                    rule.name()
+                ))
+            })?;
+
+            // run LP invariant checks only in debug mode for performance reasons
+            #[cfg(debug_assertions)]
+            tnr.data
+                .check_invariants(InvariantLevel::Executable)
+                .map_err(|e| {
+                    e.context(format!(
+                        "Invalid (non-executable) plan after Optimizer rule: {}",
+                        rule.name()
+                    ))
+                })?;
+
+            Ok(tnr)
+        });
+
+        match (result, prev_plan) {
+            (
+                Ok(Transformed {
+                    data, transformed, ..
+                }),
+                _,
+            ) => {
+                observer(&data, rule);
+                if transformed {
+                    *has_subqueries = plan_has_subqueries(&data);
+                    log_plan(rule.name(), &data);
+                } else {
+                    debug!(
+                        "Plan unchanged by optimizer rule '{}' ({pass_label})",
+                        rule.name(),
+                    );
+                }
+                Ok((data, transformed))
+            }
+            (Err(e), Some(orig_plan)) => {
+                // Note to future readers: if you see this warning it signals a
+                // bug in the DataFusion optimizer. Please consider filing a ticket
+                // https://github.com/apache/datafusion
+                warn!(
+                    "Skipping optimizer rule '{}' due to unexpected error: {}",
+                    rule.name(),
+                    e
+                );
+                Ok((orig_plan, false))
+            }
+            (Err(e), None) => {
+                Err(e.context(format!("Optimizer rule '{}' failed", rule.name())))
+            }
+        }
+    }
+
     /// Optimizes the logical plan by applying optimizer rules, and
     /// invoking observer function after each call
     pub fn optimize<F>(
@@ -654,116 +802,23 @@ impl Optimizer {
             // path; that path refreshes parent schemas after child schemas
             // change.
             let mut has_subqueries = plan_has_subqueries(&new_plan);
+            let pass_label = format!("pass {i}");
 
-            for rule in &self.rules {
-                // If skipping failed rules, copy plan before attempting to rewrite
-                // as rewriting is destructive
-                let prev_plan = options
-                    .optimizer
-                    .skip_failed_rules
-                    .then(|| new_plan.clone());
-
-                let starting_schema = Arc::clone(new_plan.schema());
-
-                let result = match rule.apply_order() {
-                    // optimizer handles recursion
-                    Some(apply_order) => {
-                        if has_subqueries {
-                            // Plans with subqueries need the full
-                            // rewrite_with_subqueries traversal to
-                            // recurse into subquery plans.
-                            new_plan.rewrite_with_subqueries(
-                                &mut Rewriter::new(
-                                    apply_order,
-                                    rule.as_ref(),
-                                    config,
-                                ),
-                            )
-                        } else {
-                            // No subqueries: use in-place rewriting
-                            // with Arc::make_mut for zero-cost CoW on
-                            // children, avoiding Arc unwrap/rewrap.
-                            //
-                            // On error `new_plan` is left in an unspecified
-                            // state (see `rewrite_plan_in_place`); the result
-                            // handling below discards it, restoring `prev_plan`
-                            // when `skip_failed_rules` is set or propagating
-                            // the error otherwise.
-                            rewrite_plan_in_place(
-                                &mut new_plan,
-                                apply_order,
-                                rule.as_ref(),
-                                config,
-                            )
-                            .map(|transformed| {
-                                Transformed::new_transformed(
-                                    std::mem::take(&mut new_plan),
-                                    transformed,
-                                )
-                            })
-                        }
-                    }
-                    // rule handles recursion itself
-                    None => {
-                        rule.rewrite(new_plan, config)
-                    },
-                }
-                .and_then(|tnr| {
-                    // run checks optimizer invariant checks, per optimizer rule applied
-                    assert_valid_optimization(&tnr.data, &starting_schema)
-                        .map_err(|e| e.context(format!("Check optimizer-specific invariants after optimizer rule: {}", rule.name())))?;
-
-                    // run LP invariant checks only in debug mode for performance reasons
-                    #[cfg(debug_assertions)]
-                    tnr.data.check_invariants(InvariantLevel::Executable)
-                        .map_err(|e| e.context(format!("Invalid (non-executable) plan after Optimizer rule: {}", rule.name())))?;
-
-                    Ok(tnr)
-                });
-
-                // Handle results
-                match (result, prev_plan) {
-                    // OptimizerRule was successful
-                    (
-                        Ok(Transformed {
-                            data, transformed, ..
-                        }),
-                        _,
-                    ) => {
-                        new_plan = data;
-                        observer(&new_plan, rule.as_ref());
-                        if transformed {
-                            has_subqueries = plan_has_subqueries(&new_plan);
-                            log_plan(rule.name(), &new_plan);
-                        } else {
-                            debug!(
-                                "Plan unchanged by optimizer rule '{}' (pass {})",
-                                rule.name(),
-                                i
-                            );
-                        }
-                    }
-                    // OptimizerRule was unsuccessful, but skipped failed rules is on
-                    // so use the previous plan
-                    (Err(e), Some(orig_plan)) => {
-                        // Note to future readers: if you see this warning it signals a
-                        // bug in the DataFusion optimizer. Please consider filing a ticket
-                        // https://github.com/apache/datafusion
-                        warn!(
-                            "Skipping optimizer rule '{}' due to unexpected error: {}",
-                            rule.name(),
-                            e
-                        );
-                        new_plan = orig_plan;
-                    }
-                    // OptimizerRule was unsuccessful, but skipped failed rules is off, return error
-                    (Err(e), None) => {
-                        return Err(e.context(format!(
-                            "Optimizer rule '{}' failed",
-                            rule.name()
-                        )));
-                    }
-                }
+            for rule in self
+                .rules
+                .iter()
+                .filter(|r| r.phase() == OptimizerPhase::Main)
+            {
+                let (updated, _) = Self::apply_rule(
+                    rule.as_ref(),
+                    new_plan,
+                    config,
+                    &options,
+                    &mut has_subqueries,
+                    &pass_label,
+                    &mut observer,
+                )?;
+                new_plan = updated;
             }
             log_plan(&format!("Optimized plan (pass {i})"), &new_plan);
 
@@ -776,6 +831,49 @@ impl Optimizer {
                 break;
             }
             i += 1;
+        }
+
+        // Run Finalize rules once in registration order after the main
+        // fixed-point loop finishes.
+        if options.optimizer.max_passes > 0 {
+            let mut has_subqueries = plan_has_subqueries(&new_plan);
+            let mut finalize_changed = false;
+
+            for rule in self
+                .rules
+                .iter()
+                .filter(|r| r.phase() == OptimizerPhase::Finalize)
+            {
+                let (updated, transformed) = Self::apply_rule(
+                    rule.as_ref(),
+                    new_plan,
+                    config,
+                    &options,
+                    &mut has_subqueries,
+                    "finalize",
+                    &mut observer,
+                )?;
+                new_plan = updated;
+                finalize_changed |= transformed;
+            }
+
+            if finalize_changed
+                && let Some(opt_proj) = self
+                    .rules
+                    .iter()
+                    .find(|r| r.name() == "optimize_projections")
+            {
+                let (updated, _) = Self::apply_rule(
+                    opt_proj.as_ref(),
+                    new_plan,
+                    config,
+                    &options,
+                    &mut has_subqueries,
+                    "finalize cleanup",
+                    &mut observer,
+                )?;
+                new_plan = updated;
+            }
         }
 
         // verify that the optimizer passes only mutated what was permitted.
