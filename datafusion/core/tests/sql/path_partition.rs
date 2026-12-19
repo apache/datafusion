@@ -864,7 +864,7 @@ async fn partition_filter_on_optimized_plan_prunes_files() -> Result<()> {
     assert_snapshot!(logical.display_indent(), @r#"
     Projection: __datafusion_extracted_2 AS a, t.day
       Filter: __datafusion_extracted_1 != Utf8("q")
-        Projection: get_field(t.s, Utf8("b")) AS __datafusion_extracted_1, t.day, get_field(t.s, Utf8("a")) AS __datafusion_extracted_2
+        Projection: t.day, get_field(t.s, Utf8("b")) AS __datafusion_extracted_1, get_field(t.s, Utf8("a")) AS __datafusion_extracted_2
           TableScan: t projection=[s, day], full_filters=[t.day = Dictionary(UInt16, Utf8("2025-01-03"))], partial_filters=[get_field(t.s, Utf8("b")) != Utf8("q")]
     "#);
 

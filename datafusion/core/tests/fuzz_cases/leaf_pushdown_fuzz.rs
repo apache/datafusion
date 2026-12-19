@@ -49,17 +49,17 @@ use tempfile::TempDir;
 /// A computed column with the same name as its input (`-a AS a`) is dropped when
 /// a filter, limit or aggregate is above it.
 /// <https://github.com/apache/datafusion/issues/25414>
-const INCLUDE_SAME_NAME_ALIAS_SHAPES: bool = false;
+const INCLUDE_SAME_NAME_ALIAS_SHAPES: bool = true;
 
 /// A sub-query projection that swaps two column names (`b AS a, a AS b`) under
 /// a struct field read gives an "ambiguous" planning error.
 /// <https://github.com/apache/datafusion/issues/25446>
-const INCLUDE_SWAP_ALIAS_SHAPES: bool = false;
+const INCLUDE_SWAP_ALIAS_SHAPES: bool = true;
 
 /// A `UNION ALL` branch with a provably false predicate over a CTE gives an
 /// "ambiguous" planning error.
 /// <https://github.com/apache/datafusion/pull/25412>
-const INCLUDE_FALSE_BRANCH_UNION_SHAPES: bool = false;
+const INCLUDE_FALSE_BRANCH_UNION_SHAPES: bool = true;
 
 /// Cases of the short run. Keep this low: the whole test must stay in a few
 /// seconds.

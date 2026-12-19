@@ -1356,4 +1356,28 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn avoids_collision_with_user_extracted_alias_25449() -> Result<()> {
+        // #25449 shape: user alias literally named `__datafusion_extracted_1`.
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(get_field_like(col("user"), "status").gt(lit(0u32)))?
+            .project(vec![
+                col("id").alias("__datafusion_extracted_1"),
+                get_field_like(col("user"), "status"),
+            ])?
+            .build()?;
+
+        let optimized = optimize(plan)?;
+        let display = optimized.display_indent().to_string();
+        assert!(
+            display.contains("__datafusion_extracted_2"),
+            "alias generator must advance past user alias __datafusion_extracted_1:\n{display}"
+        );
+        assert!(
+            display.contains("test.id AS __datafusion_extracted_1"),
+            "user alias must remain intact:\n{display}"
+        );
+        Ok(())
+    }
 }
