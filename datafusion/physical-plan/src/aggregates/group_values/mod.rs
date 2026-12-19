@@ -240,12 +240,13 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        ArrayRef, AsArray, BooleanArray, Int32Array, StringArray, StringViewArray,
+        ArrayRef, AsArray, BooleanArray, DictionaryArray, Int32Array, StringArray,
+        StringViewArray,
     };
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_expr::{EmitTo, GroupSelection};
 
-    use super::new_group_values;
+    use super::{MISSING_GROUP, new_group_values};
     use crate::aggregates::order::GroupClustering;
 
     #[test]
@@ -395,5 +396,41 @@ mod tests {
             group_values.intern(&[input], &mut groups).unwrap();
             assert_eq!(groups, vec![3]);
         }
+    }
+
+    #[test]
+    fn single_dictionary_group_values_support_lookup() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let mut group_values = new_group_values(schema, &GroupClustering::None).unwrap();
+        assert!(group_values.supports_lookup());
+
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let input: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), Some(1), Some(0), None]),
+            Arc::clone(&values),
+        ));
+        let mut groups = vec![];
+        group_values.intern(&[input], &mut groups).unwrap();
+        assert_eq!(groups, vec![0, 1, 0, 2]);
+
+        let probe: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(1), Some(2), None, Some(0)]),
+            values,
+        ));
+        group_values.lookup(&[probe], &mut groups).unwrap();
+        assert_eq!(groups, vec![1, MISSING_GROUP, 2, 0]);
+        assert_eq!(group_values.len(), 3);
+
+        let reordered: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), Some(1), None]),
+            Arc::new(StringArray::from(vec!["b", "missing"])),
+        ));
+        group_values.lookup(&[reordered], &mut groups).unwrap();
+        assert_eq!(groups, vec![1, MISSING_GROUP, 2]);
+        assert_eq!(group_values.len(), 3);
     }
 }

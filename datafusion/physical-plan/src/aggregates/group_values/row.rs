@@ -519,9 +519,13 @@ fn deduplicate_dictionary<K: ArrowDictionaryKeyType>(
     let mut unique_rows = HashMap::<Box<[u8]>, K::Native>::new();
     let mut unique_indices = Vec::new();
     let mut keys = Vec::with_capacity(values.len());
+    let logical_nulls = values.logical_nulls();
 
     for index in 0..values.len() {
-        if values.is_null(index) {
+        if logical_nulls
+            .as_ref()
+            .is_some_and(|nulls| nulls.is_null(index))
+        {
             keys.push(None);
             continue;
         }
@@ -557,7 +561,7 @@ fn deduplicate_dictionary<K: ArrowDictionaryKeyType>(
 mod tests {
     use super::*;
     use arrow::array::{
-        AsArray, BooleanArray, Int8Array, Int32Array, ListArray, StringArray,
+        AsArray, BooleanArray, Int8Array, Int32Array, ListArray, RunArray, StringArray,
     };
     use arrow::buffer::NullBuffer;
     use arrow::datatypes::Fields;
@@ -739,6 +743,42 @@ mod tests {
             flags.nulls(),
             Some(&NullBuffer::from_iter((0..200).map(|index| index % 3 != 2)))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_run_end_dictionary_logical_null_does_not_consume_key() -> Result<()> {
+        let run_ends = Int32Array::from_iter_values(1..=128);
+        let run_values = Int32Array::from_iter_values(0..128);
+        let run_values: ArrayRef =
+            Arc::new(RunArray::<Int32Type>::try_new(&run_ends, &run_values)?);
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(
+            Int8Array::from_iter((0..=i8::MAX).map(Some).chain(std::iter::once(None))),
+            run_values,
+        ));
+        let fields = Fields::from(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", dictionary.data_type().clone(), true),
+        ]);
+        let values: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..129)), dictionary],
+            None,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "group",
+            DataType::Struct(fields),
+            false,
+        )]));
+        let mut group_values = GroupValuesRows::try_new(schema)?;
+        let mut groups = vec![];
+
+        group_values.intern(&[Arc::clone(&values)], &mut groups)?;
+
+        assert_eq!(groups, (0..129).collect::<Vec<_>>());
+        let emitted = group_values.emit(EmitTo::All)?;
+        emitted[0].to_data().validate_full()?;
+        assert_eq!(emitted[0].to_data(), values.to_data());
         Ok(())
     }
 

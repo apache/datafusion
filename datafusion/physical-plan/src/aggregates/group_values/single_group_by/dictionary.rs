@@ -22,7 +22,7 @@ use hashbrown::{HashMap, HashSet};
 use crate::aggregates::group_values::dictionary::{is_cached, key_type_fits};
 use crate::aggregates::group_values::row::encode_array_if_necessary;
 use crate::aggregates::group_values::{
-    GroupValues, new_group_values as new_inner_group_values,
+    GroupValues, MISSING_GROUP, new_group_values as new_inner_group_values,
 };
 use crate::aggregates::order::GroupClustering;
 
@@ -477,6 +477,118 @@ impl<K: ArrowDictionaryKeyType + Send + Sync> GroupValues for GroupValuesDiction
                 .all(|&group| group != PENDING && group & PENDING_VALUE_BIT == 0)
         );
         self.check_key_overflow()
+    }
+
+    fn lookup(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        assert_eq!(cols.len(), 1);
+        let dictionary = cols[0].as_dictionary::<K>();
+        let values = dictionary.values();
+        let keys = dictionary.keys();
+        self.sync_cache(values, keys.len() - keys.null_count());
+
+        groups.clear();
+        groups.resize(dictionary.len(), MISSING_GROUP);
+        let mut pending = vec![];
+        let raw_keys = keys.values();
+        let nulls = keys.nulls();
+        for (row, group) in groups.iter_mut().enumerate() {
+            if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+                *group = self.null_group.unwrap_or(MISSING_GROUP);
+                continue;
+            }
+            let value_index = raw_keys[row].as_usize();
+            *group = self.group_or_queue(value_index, &mut pending);
+        }
+
+        if !pending.is_empty() {
+            let referenced_indices: Int64Array = pending
+                .iter()
+                .map(|pending| match pending {
+                    PendingValue::Value(value_index) => *value_index as i64,
+                    PendingValue::NullKey => {
+                        unreachable!("lookup does not queue null keys")
+                    }
+                })
+                .collect();
+            let referenced_values = match take(values.as_ref(), &referenced_indices, None)
+            {
+                Ok(values) => values,
+                Err(error) => {
+                    self.reset_pending(&pending);
+                    return Err(error.into());
+                }
+            };
+            let referenced_nulls = referenced_values.logical_nulls();
+            let non_null_indices = (0..referenced_values.len())
+                .filter(|&index| {
+                    !referenced_nulls
+                        .as_ref()
+                        .is_some_and(|nulls| nulls.is_null(index))
+                })
+                .collect::<Vec<_>>();
+            let mut inner_groups = vec![];
+            if !non_null_indices.is_empty() {
+                let non_null_values = if non_null_indices.len() == referenced_values.len()
+                {
+                    Arc::clone(&referenced_values)
+                } else {
+                    let indices = Int64Array::from_iter_values(
+                        non_null_indices.iter().map(|&index| index as i64),
+                    );
+                    match take(referenced_values.as_ref(), &indices, None) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            self.reset_pending(&pending);
+                            return Err(error.into());
+                        }
+                    }
+                };
+                if let Err(error) =
+                    self.values.lookup(&[non_null_values], &mut inner_groups)
+                {
+                    self.reset_pending(&pending);
+                    return Err(error);
+                }
+            }
+
+            let mut inner_index = 0;
+            for (pending_index, pending_value) in pending.iter().enumerate() {
+                let PendingValue::Value(value_index) = pending_value else {
+                    unreachable!("lookup does not queue null keys")
+                };
+                let is_null = referenced_nulls
+                    .as_ref()
+                    .is_some_and(|nulls| nulls.is_null(pending_index));
+                let group = if is_null {
+                    self.null_group.unwrap_or(MISSING_GROUP)
+                } else {
+                    let inner_group = inner_groups[inner_index];
+                    inner_index += 1;
+                    if inner_group == MISSING_GROUP {
+                        MISSING_GROUP
+                    } else {
+                        self.group_from_inner(inner_group)
+                    }
+                };
+                if group == MISSING_GROUP {
+                    self.value_to_group.reset(*value_index);
+                } else {
+                    self.value_to_group.insert(*value_index, group);
+                }
+            }
+
+            for group in groups.iter_mut() {
+                if *group != MISSING_GROUP && *group & PENDING_VALUE_BIT != 0 {
+                    let value_index = *group & !PENDING_VALUE_BIT;
+                    *group = self.value_to_group.get(value_index);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_lookup(&self) -> bool {
+        self.values.supports_lookup()
     }
 
     fn size(&self) -> usize {
