@@ -5844,4 +5844,142 @@ mod tests {
         "
         )
     }
+
+    #[test]
+    fn split_projection_skips_when_all_outputs_referenced() -> Result<()> {
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("x")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // No unreferenced output -> no split; Filter stays directly above Projection.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: x = UInt32(0)"));
+        assert!(lines[1].trim_start().starts_with("Projection: "));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_skips_when_unreferenced_outputs_are_bare_columns() -> Result<()> {
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("x"), col("b"), col("c")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // Unreferenced outputs are bare columns -> fixed-point guard skips splitting.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: x = UInt32(0)"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_skips_on_unqualified_name_shadowing() -> Result<()> {
+        // Lower projection computes an expression aliased as `b`, which shadows
+        // the input column `test.b` needed by the unreferenced expression `b + c`.
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("b").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![computed.alias("b"), (col("b") + col("c")).alias("y")])?
+            .filter(or_chain)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        let lines: Vec<&str> = display.lines().collect();
+        // Name shadowing guard falls back safely to keeping Filter above Projection.
+        assert_eq!(lines.len(), 3, "unexpected split:\n{display}");
+        assert!(lines[0].starts_with("Filter: b = UInt32(0)"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_projection_mixes_pushable_bloated_and_volatile_conjuncts() -> Result<()> {
+        use datafusion_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+            Volatility,
+        };
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct VolatileUdf {
+            sig: Signature,
+        }
+        impl ScalarUDFImpl for VolatileUdf {
+            fn name(&self) -> &str {
+                "vol_udf"
+            }
+            fn signature(&self) -> &Signature {
+                &self.sig
+            }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                Ok(DataType::UInt32)
+            }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                unreachable!()
+            }
+        }
+        let vol = ScalarUDF::new_from_impl(VolatileUdf {
+            sig: Signature::exact(vec![DataType::UInt32], Volatility::Volatile),
+        });
+
+        let computed = (0..10).fold(col("a"), |acc, i| acc + lit(i as u32));
+        let or_chain = (0..10)
+            .map(|i| col("x").eq(lit(i as u32)))
+            .reduce(or)
+            .unwrap();
+        let predicate = col("c")
+            .gt(lit(5u32))
+            .and(or_chain)
+            .and(col("v").gt(lit(0u32)));
+
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                computed.alias("x"),
+                (col("b") * lit(2u32)).alias("y"),
+                col("c"),
+                vol.call(vec![col("a")]).alias("v"),
+            ])?
+            .filter(predicate)?
+            .build()?;
+
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let display = optimized.display_indent().to_string();
+        // Volatile conjunct stays above upper Projection; bloated OR-chain splits
+        // between upper and lower Projection; small `c > 5` pushes down to TableScan.
+        assert!(
+            display.contains("Filter: v > UInt32(0)"),
+            "volatile conjunct must remain above upper projection:\n{display}"
+        );
+        assert!(
+            display.contains("Filter: x = UInt32(0)"),
+            "bloated OR-chain must sit between split projections:\n{display}"
+        );
+        assert!(
+            display.contains("full_filters=[test.c > UInt32(5)]"),
+            "small pushable conjunct must reach TableScan:\n{display}"
+        );
+        Ok(())
+    }
 }
