@@ -516,19 +516,44 @@ impl RowGroupAccessPlanFilter {
 
     /// Evaluates whether the currently loaded Bloom filters prune the specified row group.
     ///
-    /// If the predicate evaluates to `false` on the loaded bloom filters, the row group is marked
-    /// as skipped in the access plan, the `row_groups_pruned_bloom_filter` metric is incremented,
-    /// and `true` is returned to indicate early rejection (allowing callers to skip loading
+    /// When `metadata` is `Some`, the evaluation combines row-group min/max/null-count
+    /// statistics with the loaded Bloom filters so disjunctions whose branches rely on
+    /// different statistics can prune together.
+    ///
+    /// If the predicate evaluates to `false`, the row group is marked as skipped in the
+    /// access plan, the `row_groups_pruned_bloom_filter` metric is incremented, and
+    /// `true` is returned to indicate early rejection (allowing callers to skip loading
     /// remaining column filters).
     pub(crate) fn prune_row_group_with_bloom_filters(
         &mut self,
         idx: usize,
         predicate: &ParquetPruningPredicate,
         bloom_filters: &BloomFilterStatistics,
+        metadata: Option<&ParquetMetaData>,
         metrics: &ParquetFileMetrics,
     ) -> bool {
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
-        match predicate.predicate().prune(bloom_filters) {
+        let result = match metadata {
+            Some(metadata) => {
+                let file_metadata = metadata.file_metadata();
+                let column_orders = file_metadata.column_orders().map(Vec::as_slice);
+                let missing_null_counts_as_zero =
+                    missing_null_counts_are_zero(file_metadata);
+                let combined = CombinedRowGroupStatistics {
+                    row_group: RowGroupPruningStatistics {
+                        parquet_schema: file_metadata.schema_descr(),
+                        column_orders,
+                        row_group_metadatas: vec![metadata.row_group(idx)],
+                        arrow_schema: predicate.predicate().schema(),
+                        missing_null_counts_as_zero,
+                    },
+                    bloom_filters,
+                };
+                predicate.predicate().prune(&combined)
+            }
+            None => predicate.predicate().prune(bloom_filters),
+        };
+        match result {
             Ok(values) if !values[0] => {
                 metrics.row_groups_pruned_bloom_filter.add_pruned(1);
                 self.access_plan.skip(idx);
@@ -650,6 +675,43 @@ impl PruningStatistics<ParquetStatisticsKey> for RowGroupPruningStatistics<'_> {
         _values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
         None
+    }
+}
+
+/// Combines row-group statistics with loaded Bloom filters for a single row group
+/// so a predicate can prune across branches that need different statistics.
+struct CombinedRowGroupStatistics<'a> {
+    row_group: RowGroupPruningStatistics<'a>,
+    bloom_filters: &'a BloomFilterStatistics,
+}
+
+impl PruningStatistics<ParquetStatisticsKey> for CombinedRowGroupStatistics<'_> {
+    fn min_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        self.row_group.min_values(key)
+    }
+
+    fn max_values(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        self.row_group.max_values(key)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.row_group.num_containers()
+    }
+
+    fn null_counts(&self, key: &ParquetStatisticsKey) -> Option<ArrayRef> {
+        self.row_group.null_counts(key)
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        self.row_group.row_counts()
+    }
+
+    fn contained(
+        &self,
+        key: &ParquetStatisticsKey,
+        values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        self.bloom_filters.contained(key, values)
     }
 }
 
