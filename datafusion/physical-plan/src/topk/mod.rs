@@ -15,7 +15,11 @@ use datafusion_expr::{ColumnarValue, Operator};
 use std::borrow::Borrow;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, VecDeque},
+    sync::Arc,
+};
 
 use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
@@ -25,6 +29,7 @@ use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use arrow::error::ArrowError;
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{
     HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
@@ -1363,7 +1368,8 @@ impl RecordBatchStore {
     /// Amortized O(1) per admitted row: one pass over the live slots, and it
     /// cannot recur until the store has taken on another `live_slots` rows.
     ///
-    /// Rows are rewritten into `batch_size` chunks, not one batch: an entry is
+    /// Rows are rewritten into `batch_size` chunks (shorter where
+    /// [`interleave_fitting`] splits one), not one batch: an entry is
     /// released only when its last slot is evicted, so a single batch of every
     /// live row would free nothing until every partition has churned.
     ///
@@ -1425,17 +1431,19 @@ impl RecordBatchStore {
                 "two slots must not share a store row"
             );
 
-            let mut chunks: Vec<(RecordBatch, usize)> =
+            let mut chunks: Vec<RecordBatch> =
                 Vec::with_capacity(coords.len().div_ceil(batch_size));
             let mut remap = vec![usize::MAX; old.len()];
             for chunk in coords.chunks(batch_size) {
-                chunks
-                    .push((interleave_referenced(&old, chunk, &mut remap)?, chunk.len()));
+                interleave_fitting(&old, chunk, &mut remap, &mut chunks)?;
             }
             chunks
         };
 
+        // A chunk split to fit a dictionary key holds fewer than `batch_size`
+        // rows, so the slots are counted off chunk by chunk.
         let mut moved_to = 0usize;
+        let (mut chunk_idx, mut row) = (0usize, 0usize);
         for partition in partitions.values_mut() {
             partition.repoint(|at| {
                 #[cfg(debug_assertions)]
@@ -1445,17 +1453,23 @@ impl RecordBatchStore {
                 );
                 #[cfg(not(debug_assertions))]
                 let _ = at;
+                if row == chunks[chunk_idx].num_rows() {
+                    chunk_idx += 1;
+                    row = 0;
+                }
                 let new_place = StoreRef {
-                    batch_id: first_id + (moved_to / batch_size) as u32,
-                    row: (moved_to % batch_size) as u32,
+                    batch_id: first_id + chunk_idx as u32,
+                    row: row as u32,
                 };
+                row += 1;
                 moved_to += 1;
                 new_place
             });
         }
         debug_assert_eq!(moved_to, live_slots, "repoint must visit every slot");
         self.clear();
-        for (chunk_idx, (batch, uses)) in chunks.into_iter().enumerate() {
+        for (chunk_idx, batch) in chunks.into_iter().enumerate() {
+            let uses = batch.num_rows();
             let mut entry = self.register(batch);
             debug_assert_eq!(
                 entry.id,
@@ -1486,7 +1500,7 @@ fn interleave_referenced<B: Borrow<RecordBatch>>(
     batches: &[B],
     indices: &[(usize, usize)],
     remap: &mut [usize],
-) -> Result<RecordBatch> {
+) -> Result<RecordBatch, ArrowError> {
     debug_assert_eq!(remap.len(), batches.len());
     let mut used: Vec<usize> = Vec::new();
     let local: Vec<(usize, usize)> = indices
@@ -1504,7 +1518,36 @@ fn interleave_referenced<B: Borrow<RecordBatch>>(
     for pos in used {
         remap[pos] = usize::MAX;
     }
-    Ok(batch?)
+    batch
+}
+
+/// [`interleave_referenced`], split into as many batches as it takes for each
+/// to fit its dictionary key types, appended to `out` in `indices` order.
+///
+/// Rows interleaved out of batches whose dictionaries differ get one merged
+/// dictionary of every value they reference, which a narrow key type cannot
+/// always address: an `Int8` key addresses 128 values, and rows of two
+/// batches can reference more. Where the kernel rejects a chunk for that,
+/// each half is interleaved on its own. A single row always fits, since its
+/// value comes out of one batch whose key type already addressed it, so the
+/// split ends. A chunk that fits costs one [`interleave_referenced`], as
+/// before.
+fn interleave_fitting<B: Borrow<RecordBatch>>(
+    batches: &[B],
+    indices: &[(usize, usize)],
+    remap: &mut [usize],
+    out: &mut Vec<RecordBatch>,
+) -> Result<()> {
+    match interleave_referenced(batches, indices, remap) {
+        Ok(batch) => out.push(batch),
+        Err(ArrowError::DictionaryKeyOverflowError) if indices.len() > 1 => {
+            let (front, back) = indices.split_at(indices.len() / 2);
+            interleave_fitting(batches, front, remap, out)?;
+            interleave_fitting(batches, back, remap, out)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 /// A partition's retained rows as [`RecordBatchStore`] coordinates: what
@@ -2470,6 +2513,11 @@ struct EmitState {
     ranks: Vec<u64>,
     /// Scratch for [`interleave_referenced`], one entry per batch.
     remap: Vec<usize>,
+    /// What [`interleave_fitting`] built for the current chunk: one batch,
+    /// unless the chunk was split to fit a dictionary key.
+    parts: Vec<RecordBatch>,
+    /// Finished parts of a split chunk not yet returned, one per poll.
+    pending: VecDeque<RecordBatch>,
 }
 
 impl EmitState {
@@ -2533,6 +2581,8 @@ impl EmitState {
             slots,
             indices,
             ranks,
+            parts: Vec::with_capacity(1),
+            pending: VecDeque::new(),
         };
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -2546,6 +2596,9 @@ impl EmitState {
     /// Build the next chunk, or `None` once every retained row has been
     /// emitted.
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if let Some(batch) = self.pending.pop_front() {
+            return Ok(Some(batch));
+        }
         let _timer = self.metrics.baseline.elapsed_compute().timer();
 
         self.indices.clear();
@@ -2570,14 +2623,37 @@ impl EmitState {
                 self.ranks.push(rank);
             }
         }
-        self.reservation.shrink(self.slots.take_freed()?);
+        // Most chunks free nothing (every `Collect` chunk, and every `Lazy`
+        // chunk that ends inside a partition), so skip the pool call for them.
+        let freed = self.slots.take_freed()?;
+        if freed > 0 {
+            self.reservation.shrink(freed);
+        }
         if self.indices.is_empty() {
             return Ok(None);
         }
 
-        let batch = interleave_referenced(&self.batches, &self.indices, &mut self.remap)?;
-        let ranks = self.emit_ranks.then(|| self.ranks.iter().copied());
-        finish_chunk(batch, ranks, &self.output_schema, &self.metrics).map(Some)
+        interleave_fitting(
+            &self.batches,
+            &self.indices,
+            &mut self.remap,
+            &mut self.parts,
+        )?;
+        let mut start = 0;
+        for part in self.parts.drain(..) {
+            let end = start + part.num_rows();
+            let ranks = self
+                .emit_ranks
+                .then(|| self.ranks[start..end].iter().copied());
+            self.pending.push_back(finish_chunk(
+                part,
+                ranks,
+                &self.output_schema,
+                &self.metrics,
+            )?);
+            start = end;
+        }
+        Ok(self.pending.pop_front())
     }
 }
 
@@ -3082,7 +3158,9 @@ mod tests {
         AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
         StringDictionaryBuilder,
     };
-    use arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema, UInt64Type};
+    use arrow::datatypes::{
+        DataType, Field, Int8Type, Int32Type, Int64Type, Schema, UInt64Type,
+    };
     use arrow_schema::SortOptions;
     use datafusion_common::utils::memory::RecordBatchMemoryCounter;
     use datafusion_common::{DataFusionError, assert_batches_eq, exec_datafusion_err};
@@ -8666,6 +8744,198 @@ mod tests {
             let dr = b.column(2).as_primitive::<UInt64Type>();
             assert!(dr.values().iter().all(|&r| r == 1));
         }
+        Ok(())
+    }
+
+    /// `(pk Int32, ob Int32, val Dictionary<Int8, Utf8>)`. An `Int8` key
+    /// addresses 128 values, so a chunk interleaved out of batches whose
+    /// dictionaries differ can reference more values than its key can address.
+    fn int8_dict_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("ob", DataType::Int32, false),
+            Field::new(
+                "val",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ]))
+    }
+
+    fn int8_dict_batch(
+        schema: &SchemaRef,
+        rows: &[(i32, i32, String)],
+    ) -> Result<RecordBatch> {
+        let mut val = StringDictionaryBuilder::<Int8Type>::new();
+        for (_, _, v) in rows {
+            val.append_value(v);
+        }
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(val.finish()),
+            ],
+        )?)
+    }
+
+    /// A state built by `ctor` over [`int8_dict_schema`], partitioned by `pk`,
+    /// ordered by `ob ASC`, with `batch_size` 256, emitting its ranking value
+    /// as a fourth column.
+    fn build_int8_dict_state<T>(ctor: StateCtor<T>, k: usize) -> Result<(SchemaRef, T)> {
+        let schema = int8_dict_schema();
+        let pk_expr = col("pk", schema.as_ref())?;
+        let pk_sort_expr = PhysicalSortExpr {
+            expr: Arc::clone(&pk_expr),
+            options: SortOptions::default(),
+        };
+        let ob_sort_expr = PhysicalSortExpr {
+            expr: col("ob", schema.as_ref())?,
+            options: SortOptions::default(),
+        };
+        let rk: FieldRef = Arc::new(Field::new("rk", DataType::UInt64, false));
+        let state = ctor(
+            0,
+            &schema,
+            vec![pk_expr],
+            build_sort_fields(&[pk_sort_expr], &schema)?,
+            LexOrdering::from([ob_sort_expr]),
+            k,
+            256,
+            &Arc::new(RuntimeEnv::default()),
+            &ExecutionPlanMetricsSet::new(),
+            Some(partitioned_topk_output_schema(&schema, Some(&rk))),
+        )?;
+        Ok((schema, state))
+    }
+
+    /// Every output row of `stream` as `(pk, ob, val, ranking value)`, after
+    /// checking each chunk fits `batch_size` and kept the payload's type.
+    async fn collect_int8_dict_rows(
+        stream: SendableRecordBatchStream,
+    ) -> Result<Vec<(i32, i32, String, u64)>> {
+        let batches: Vec<RecordBatch> = stream.try_collect().await?;
+        let mut rows = vec![];
+        for batch in &batches {
+            assert!(batch.num_rows() <= 256);
+            assert_eq!(
+                batch.schema().field(2).data_type(),
+                int8_dict_schema().field(2).data_type()
+            );
+            let pk = batch.column(0).as_primitive::<Int32Type>();
+            let ob = batch.column(1).as_primitive::<Int32Type>();
+            let val = arrow::compute::cast(batch.column(2), &DataType::Utf8)?;
+            let val = val.as_string::<i32>();
+            let rk = batch.column(3).as_primitive::<UInt64Type>();
+            for i in 0..batch.num_rows() {
+                rows.push((
+                    pk.value(i),
+                    ob.value(i),
+                    val.value(i).to_string(),
+                    rk.value(i),
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Compaction and emit interleave rows from many store batches into one
+    /// chunk. With an `Int8` dictionary payload whose batches hold disjoint
+    /// values, the chunk can reference more values than an `Int8` key
+    /// addresses (`DictionaryKeyOverflowError`), so it must be split rather
+    /// than fail the query.
+    ///
+    /// Each batch is one partition with its own 96 values, so any 256-row
+    /// chunk of two partitions' 128 survivors references 192: every compaction
+    /// chunk and every output chunk overflows, whatever order the partitions
+    /// are walked in. Each batch's 128 fillers and the 128 rows that evict
+    /// them are stored along with its 128 survivors, so the store compacts.
+    /// Partition 0 keeps 100 rows, so split halves do not line up with
+    /// partition boundaries and carry different ranking values.
+    macro_rules! int8_dict_overflow_splits_chunks {
+        ($name:ident, $ctor:expr) => {
+            #[tokio::test]
+            async fn $name() -> Result<()> {
+                const PARTITIONS: i32 = 6;
+                let len = |p: i32| if p == 0 { 100 } else { 128 };
+                let (schema, mut state) = build_int8_dict_state($ctor, 128)?;
+                for p in 0..PARTITIONS {
+                    let bases = if p == 0 { vec![0] } else { vec![2000, 1000, 0] };
+                    let rows: Vec<_> = bases
+                        .into_iter()
+                        .flat_map(|base| {
+                            (0..len(p))
+                                .map(move |j| (p, base + j, format!("p{p}_{}", j % 96)))
+                        })
+                        .collect();
+                    state.insert_batch(&int8_dict_batch(&schema, &rows)?)?;
+                }
+                // Ids beyond one per input batch went to compacted chunks.
+                assert!(
+                    state.core.store.next_id > PARTITIONS as u32,
+                    "the store never compacted"
+                );
+
+                let got = collect_int8_dict_rows(state.emit()?).await?;
+                let want: Vec<_> = (0..PARTITIONS)
+                    .flat_map(|p| {
+                        (0..len(p)).map(move |j| {
+                            (p, j, format!("p{p}_{}", j % 96), j as u64 + 1)
+                        })
+                    })
+                    .collect();
+                assert_eq!(got, want);
+                Ok(())
+            }
+        };
+    }
+    int8_dict_overflow_splits_chunks!(
+        test_partitioned_topk_int8_dict_overflow_splits_chunks,
+        PartitionedTopK::try_new
+    );
+    int8_dict_overflow_splits_chunks!(
+        test_partitioned_topk_rank_int8_dict_overflow_splits_chunks,
+        PartitionedTopKRank::try_new
+    );
+    int8_dict_overflow_splits_chunks!(
+        test_partitioned_topk_dense_rank_int8_dict_overflow_splits_chunks,
+        PartitionedTopKDenseRank::try_new
+    );
+
+    /// The back-to-front walk visits a batch's ties in reverse, which decides
+    /// which tied rows land in the first output chunk. Here forward order
+    /// would put 96 distinct values in that chunk and reverse order puts 144,
+    /// more than an `Int8` key addresses, so the chunk must be split rather
+    /// than fail the query. Every stored row is live, so nothing compacts.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_reverse_walk_splits_overflowing_chunk()
+    -> Result<()> {
+        let (schema, mut state) =
+            build_int8_dict_state(PartitionedTopKDenseRank::try_new, 1)?;
+        let first: Vec<_> = (0..128).map(|j| (1, 0, format!("v{}", j % 96))).collect();
+        // The last two rows fall within partition 3, so the batch is walked
+        // back to front.
+        let mut second: Vec<_> = (0..254)
+            .map(|j| {
+                let v = if j < 128 { j % 48 } else { 96 + (j - 128) % 48 };
+                (2, 0, format!("v{v}"))
+            })
+            .collect();
+        second.extend([(3, 1, "x".to_string()), (3, 0, "y".to_string())]);
+        state.insert_batch(&int8_dict_batch(&schema, &first)?)?;
+        state.insert_batch(&int8_dict_batch(&schema, &second)?)?;
+
+        let mut got = collect_int8_dict_rows(state.emit()?).await?;
+        let mut want: Vec<_> = first
+            .into_iter()
+            .chain(second.into_iter().take(254))
+            .chain([(3, 0, "y".to_string())])
+            .map(|(p, o, v)| (p, o, v, 1))
+            .collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
         Ok(())
     }
 }
