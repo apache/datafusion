@@ -582,3 +582,9 @@ query I
 SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE r_bad.b IN (1, 2, 3, 4, 25 / r_bad.b) AND l_one.a < r_bad.c);
 ----
 1
+
+# case 80: not rewritten: a TRY_CAST that fails, on a date out of range for a string
+query I
+SELECT count(*) FROM l_one WHERE EXISTS (SELECT 1 FROM r_bad WHERE TRY_CAST(r_bad.d AS VARCHAR) <> '' AND l_one.a < r_bad.c);
+----
+1

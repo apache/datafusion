@@ -11,7 +11,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result, internal_err};
-use datafusion_expr::expr::{Alias, Cast, InList, TryCast};
+use datafusion_expr::expr::{Alias, Cast, InList};
 use datafusion_expr::expr_fn::{is_not_true, is_true, scalar_subquery};
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
@@ -62,9 +62,8 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// evaluates the predicate on every row of `l`. An expression that fails on some
 /// row (`10 / r.b` with a zero `b`) would then fail a query the join completes,
 /// so the filter and the plan of `r` may only use expressions that cannot fail
-/// (columns, literals, comparisons, `IN` lists, `AND`/`OR`/`NOT`, `IS` tests,
-/// `TRY_CAST` and widening casts), and `r` only scans, filters, projections and
-/// aliases. This covers the expressions the rewrite evaluates, not reading `r`
+/// (columns, literals, comparisons, `IN` lists, `AND`/`OR`/`NOT`, `IS` tests
+/// and widening casts), and `r` only scans, filters, projections and aliases. This covers the expressions the rewrite evaluates, not reading `r`
 /// itself: a scan that fails on a row the join never reached, such as a
 /// malformed line in a file, still fails the rewritten query. Nor may `r` read
 /// the work table of a recursive CTE, which changes on every iteration while
@@ -376,8 +375,7 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
         | Expr::IsUnknown(expr)
         | Expr::IsNotTrue(expr)
         | Expr::IsNotFalse(expr)
-        | Expr::IsNotUnknown(expr)
-        | Expr::TryCast(TryCast { expr, .. }) => cannot_fail(expr, schema),
+        | Expr::IsNotUnknown(expr) => cannot_fail(expr, schema),
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             matches!(
                 op,
@@ -406,7 +404,10 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
         // Arithmetic and functions can fail on some values (`10 / 0`), and
         // nothing tells which functions cannot. Subqueries run plans of their
         // own, and an outer reference would make the new subquery correlated.
-        Expr::ScalarVariable(..)
+        // `TRY_CAST` still fails on some values, such as an out-of-range date
+        // cast to a string.
+        Expr::TryCast(..)
+        | Expr::ScalarVariable(..)
         | Expr::Like(..)
         | Expr::SimilarTo(..)
         | Expr::Negative(..)
@@ -480,7 +481,7 @@ mod tests {
     use datafusion_expr::logical_plan::builder::table_scan_with_filters;
     use datafusion_expr::{
         Accumulator, AggregateUDF, AggregateUDFImpl, ScalarUDF, Signature, Volatility,
-        cast, col, lit, out_ref_col, table_scan,
+        cast, col, lit, out_ref_col, table_scan, try_cast,
     };
     use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
 
@@ -858,7 +859,9 @@ mod tests {
             lt.clone().and(
                 (lit(10u32) / col("r.b")).in_list(vec![lit(1u32), lit(2u32)], false),
             ),
-            lt.and(col("r.b").in_list(vec![lit(1u32), lit(10u32) / col("r.b")], false)),
+            lt.clone()
+                .and(col("r.b").in_list(vec![lit(1u32), lit(10u32) / col("r.b")], false)),
+            lt.and(try_cast(col("r.b"), DataType::Utf8).not_eq(lit(""))),
         ] {
             assert_unchanged(join(JoinType::LeftSemi, filter)?)?;
         }
