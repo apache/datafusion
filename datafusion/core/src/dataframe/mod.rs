@@ -296,7 +296,6 @@ fn alias_aggregate_exprs(
     let exprs = normalize_cols(exprs, plan)?;
     let mut used = HashSet::new();
     // Arrow buffer memory accounting does not affect expression equality or hashing.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
     let mut rewrite_map = HashMap::new();
     let mut aliased = Vec::with_capacity(exprs.len());
     for expr in exprs {
@@ -318,7 +317,6 @@ fn alias_aggregate_exprs(
 
 /// Replace aggregate subexpressions with columns produced by the Aggregate node.
 // Arrow buffer memory accounting does not affect expression equality or hashing.
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)]
 fn rewrite_select_aggs(
     expr_list: Vec<SelectExpr>,
     input: &LogicalPlan,
@@ -1398,6 +1396,43 @@ impl DataFrame {
     ///     "+---+---+---+",
     /// ];
     /// # assert_batches_sorted_eq!(expected, &df.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Output order
+    ///
+    /// The rows of the returned `DataFrame` are in this order, but operations
+    /// applied to it afterwards, such as [`select`](Self::select) or
+    /// [`filter`](Self::filter), may run on several partitions in parallel and
+    /// return the rows in a different order. When the result must be ordered,
+    /// call `sort` last. The optimizer removes an earlier sort that a later
+    /// sort makes unnecessary, so sorting again at the end does not sort the
+    /// data twice.
+    ///
+    /// ```
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::assert_batches_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let df = ctx
+    ///     .read_csv("tests/data/example_long.csv", CsvReadOptions::new())
+    ///     .await?;
+    /// let df = df
+    ///     .select(vec![col("a"), (col("a") + lit(1)).alias("a_plus_one")])?
+    ///     .sort(vec![col("a").sort(false, true)])?;
+    /// let expected = vec![
+    ///     "+---+------------+",
+    ///     "| a | a_plus_one |",
+    ///     "+---+------------+",
+    ///     "| 7 | 8          |",
+    ///     "| 4 | 5          |",
+    ///     "| 1 | 2          |",
+    ///     "+---+------------+",
+    /// ];
+    /// assert_batches_eq!(expected, &df.collect().await?);
     /// # Ok(())
     /// # }
     /// ```

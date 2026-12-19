@@ -730,33 +730,46 @@ impl ExprSchemable for Expr {
     /// expression to the target [arrow::datatypes::DataType].
     fn cast_to(self, cast_to_type: &DataType, schema: &dyn ExprSchema) -> Result<Expr> {
         let this_type = self.get_type(schema)?;
-        if this_type == *cast_to_type {
-            return Ok(self);
+        cast_to_with_type(self, &this_type, cast_to_type)
+    }
+}
+
+/// Like [`ExprSchemable::cast_to`], but uses the caller-supplied `this_type`
+/// instead of looking it up from a schema.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn cast_to_with_type(
+    expr: Expr,
+    this_type: &DataType,
+    cast_to_type: &DataType,
+) -> Result<Expr> {
+    if this_type == cast_to_type {
+        return Ok(expr);
+    }
+
+    // Special handling for struct-to-struct casts with name-based field matching
+    let can_cast = match (this_type, cast_to_type) {
+        (DataType::Struct(_), DataType::Struct(_)) => {
+            // Always allow struct-to-struct casts; field matching happens at runtime
+            true
         }
+        _ => can_cast_types(this_type, cast_to_type),
+    };
 
-        // TODO(kszucs): Most of the operations do not validate the type correctness
-        // like all of the binary expressions below. Perhaps Expr should track the
-        // type of the expression?
-
-        // Special handling for struct-to-struct casts with name-based field matching
-        let can_cast = match (&this_type, cast_to_type) {
-            (DataType::Struct(_), DataType::Struct(_)) => {
-                // Always allow struct-to-struct casts; field matching happens at runtime
-                true
+    if can_cast {
+        match expr {
+            Expr::ScalarSubquery(subquery) => {
+                Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
             }
-            _ => can_cast_types(&this_type, cast_to_type),
-        };
-
-        if can_cast {
-            match self {
-                Expr::ScalarSubquery(subquery) => {
-                    Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
-                }
-                _ => Ok(Expr::Cast(Cast::new(Box::new(self), cast_to_type.clone()))),
-            }
-        } else {
-            plan_err!("Cannot automatically convert {this_type} to {cast_to_type}")
+            _ => Ok(Expr::Cast(Cast::new(Box::new(expr), cast_to_type.clone()))),
         }
+    } else {
+        plan_err!("Cannot automatically convert {this_type} to {cast_to_type}")
     }
 }
 
