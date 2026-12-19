@@ -10404,4 +10404,89 @@ mod tests {
 
         Ok(())
     }
+
+    /// A `Final` above a `PartialReduce` reads the state of a reversed
+    /// `nth_value` correctly (#27458).
+    #[tokio::test]
+    async fn final_over_partial_reduce_follows_reversed_partial() -> Result<()> {
+        use crate::execution_plan::replace_children_if_necessary;
+        use datafusion_functions_aggregate::nth_value::nth_value_udaf;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 20, 10])),
+                Arc::new(Int64Array::from(vec![3, 2, 1])),
+            ],
+        )?;
+        let input_sorted_by_b = |descending: bool| -> Result<Arc<dyn ExecutionPlan>> {
+            let ordering = LexOrdering::new([PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(descending, false),
+            )])
+            .unwrap();
+            let input = TestMemoryExec::try_new(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering])?;
+            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(input))))
+        };
+        // nth_value(a, 2 ORDER BY b ASC)
+        let aggr = vec![Arc::new(
+            AggregateExprBuilder::new(
+                nth_value_udaf(),
+                vec![col("a", &schema)?, lit(2i64)],
+            )
+            .order_by(vec![PhysicalSortExpr::new(
+                col("b", &schema)?,
+                SortOptions::new(false, false),
+            )])
+            .schema(Arc::clone(&schema))
+            .alias("nth")
+            .build()?,
+        )];
+        let group_by = PhysicalGroupBy::new_single(vec![]);
+        let new_agg =
+            |mode, input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+                let group_by = if mode == AggregateMode::Partial {
+                    group_by.clone()
+                } else {
+                    group_by.as_final()
+                };
+                Ok(Arc::new(AggregateExec::try_new(
+                    mode,
+                    group_by,
+                    aggr.clone(),
+                    vec![None],
+                    input,
+                    Arc::clone(&schema),
+                )?))
+            };
+        let partial = new_agg(AggregateMode::Partial, input_sorted_by_b(false)?)?;
+        let reduce = new_agg(AggregateMode::PartialReduce, Arc::clone(&partial))?;
+        let final_agg = new_agg(AggregateMode::Final, Arc::clone(&reduce))?;
+
+        // Rebuild bottom-up over input sorted by `b DESC`, as an optimizer
+        // rule that swaps a join below the aggregate does.
+        let partial =
+            replace_children_if_necessary(partial, vec![input_sorted_by_b(true)?])?;
+        let reduce = replace_children_if_necessary(reduce, vec![partial])?;
+        let final_agg = replace_children_if_necessary(final_agg, vec![reduce])?;
+
+        let batches = crate::collect(final_agg, Arc::new(TaskContext::default())).await?;
+        assert_snapshot!(batches_to_string(&batches), @r"
+        +-----+
+        | nth |
+        +-----+
+        | 20  |
+        +-----+
+        ");
+        Ok(())
+    }
 }
