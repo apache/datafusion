@@ -639,3 +639,173 @@ async fn group_by_ree_dict_column() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn partial_cache_flush_sql_clustered_and_repeated_chunks() -> Result<()> {
+    use arrow::array::{Array, Int64Array, as_primitive_array};
+    use arrow::datatypes::Int64Type;
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_physical_plan::aggregates::{AggregateExec, AggregateMode};
+    use datafusion_physical_plan::collect;
+    use std::collections::BTreeMap;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let config = SessionConfig::new().with_target_partitions(2);
+    let ctx = SessionContext::new_with_config(config);
+
+    // 1. Clustered high-cardinality input across 2 partitions with NULL keys.
+    let batch_rows = 4096;
+    let mut expected: BTreeMap<Option<i64>, (i64, i64, i64, i64)> = BTreeMap::new();
+    let mut partitions = Vec::new();
+    for part in 0..2 {
+        let mut batches = Vec::new();
+        for b in 0..6 {
+            let base = (part * 6 + b) * batch_rows;
+            let mut ks = Vec::with_capacity(batch_rows);
+            let mut vs = Vec::with_capacity(batch_rows);
+            for r in base..(base + batch_rows) {
+                let g = (r / 4) as i64;
+                let k = if g % 509 == 0 { None } else { Some(g) };
+                let v = (g % 29) + (r as i64 % 4) + 1;
+                expected
+                    .entry(k)
+                    .and_modify(|(s, c, mn, mx)| {
+                        *s += v;
+                        *c += 1;
+                        *mn = (*mn).min(v);
+                        *mx = (*mx).max(v);
+                    })
+                    .or_insert((v, 1, v, v));
+                ks.push(k);
+                vs.push(v);
+            }
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?);
+        }
+        partitions.push(batches);
+    }
+    ctx.register_table(
+        "clustered_t",
+        Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?),
+    )?;
+
+    let plan = ctx
+        .sql("SELECT k, SUM(v) AS s, COUNT(v) AS c, MIN(v) AS mn, MAX(v) AS mx FROM clustered_t GROUP BY k")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let output = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let mut cache_flushes = 0;
+    plan.apply(|node| {
+        if let Some(agg) = node.downcast_ref::<AggregateExec>()
+            && agg.mode() == &AggregateMode::Partial
+        {
+            cache_flushes += agg
+                .metrics()
+                .and_then(|m| m.sum_by_name("cache_flush_count"))
+                .map_or(0, |m| m.as_usize());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        cache_flushes >= 2,
+        "expected partial SQL execution to trigger cache flushes, got {cache_flushes}"
+    );
+    for batch in &output {
+        let ks = as_primitive_array::<Int64Type>(batch.column(0));
+        let ss = as_primitive_array::<Int64Type>(batch.column(1));
+        let cs = as_primitive_array::<Int64Type>(batch.column(2));
+        let mns = as_primitive_array::<Int64Type>(batch.column(3));
+        let mxs = as_primitive_array::<Int64Type>(batch.column(4));
+        for row in 0..batch.num_rows() {
+            let k = (!ks.is_null(row)).then(|| ks.value(row));
+            assert_eq!(
+                (ss.value(row), cs.value(row), mns.value(row), mxs.value(row)),
+                expected.remove(&k).unwrap()
+            );
+        }
+    }
+    assert!(expected.is_empty());
+
+    // 2. Repeated sorted chunks across 2 partitions: overlap tracker grows
+    //    the partial flush threshold and caps emitted rows at a constant
+    //    overhead independent of the chunk count.
+    let keys_per_chunk = 16_384;
+    let num_chunks = 8;
+    let mut rep_expected: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut rep_partitions = Vec::new();
+    for part in 0..2 {
+        let mut batches = Vec::new();
+        for chunk in 0..num_chunks {
+            let mut ks = Vec::with_capacity(keys_per_chunk * 4);
+            let mut vs = Vec::with_capacity(keys_per_chunk * 4);
+            for k in 0..keys_per_chunk {
+                let key = k as i64;
+                for r in 0..4 {
+                    let v = (key % 13) + (chunk as i64) + (part as i64) + r + 1;
+                    *rep_expected.entry(key).or_insert(0) += v;
+                    ks.push(key);
+                    vs.push(v);
+                }
+            }
+            for start in (0..ks.len()).step_by(8192) {
+                let end = (start + 8192).min(ks.len());
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ks[start..end].to_vec())),
+                        Arc::new(Int64Array::from(vs[start..end].to_vec())),
+                    ],
+                )?);
+            }
+        }
+        rep_partitions.push(batches);
+    }
+    ctx.register_table(
+        "repeated_t",
+        Arc::new(MemTable::try_new(schema, rep_partitions)?),
+    )?;
+
+    let rep_plan = ctx
+        .sql("SELECT k, SUM(v) AS s FROM repeated_t GROUP BY k")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rep_output = collect(Arc::clone(&rep_plan), ctx.task_ctx()).await?;
+    let mut partial_out_rows = 0;
+    rep_plan.apply(|node| {
+        if let Some(agg) = node.downcast_ref::<AggregateExec>()
+            && agg.mode() == &AggregateMode::Partial
+        {
+            partial_out_rows += agg.metrics().and_then(|m| m.output_rows()).unwrap_or(0);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    // Each partition sees 8 chunks of 16,384 keys (8x naive); cumulative
+    // overlap detection grows 4,096 -> 16,384 -> 65,536 and caps partial
+    // output at ~3.25x per partition regardless of chunk count.
+    assert!(
+        partial_out_rows <= keys_per_chunk * 2 * 4,
+        "repeated sorted chunks amplified too much: {partial_out_rows}"
+    );
+    for batch in &rep_output {
+        let ks = as_primitive_array::<Int64Type>(batch.column(0));
+        let ss = as_primitive_array::<Int64Type>(batch.column(1));
+        for row in 0..batch.num_rows() {
+            let k = ks.value(row);
+            assert_eq!(ss.value(row), rep_expected.remove(&k).unwrap());
+        }
+    }
+    assert!(rep_expected.is_empty());
+
+    Ok(())
+}
