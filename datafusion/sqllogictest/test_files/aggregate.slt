@@ -10915,6 +10915,14 @@ FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
 ----
 1 500
 
+# The 10th row is in another partition than the first, so a reversed nth_value
+# must keep each value paired with its ORDER BY key in the partial state.
+query TT
+SELECT nth_value(lv_r.x, 10 ORDER BY lv_r.ts), nth_value(lv_r.x, 10 ORDER BY lv_r.ts DESC)
+FROM lv_r JOIN lv_l ON lv_l.k = lv_r.ts;
+----
+10 491
+
 statement ok
 DROP TABLE lv_r;
 
