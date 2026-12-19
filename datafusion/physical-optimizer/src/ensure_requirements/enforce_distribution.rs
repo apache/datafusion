@@ -1053,33 +1053,37 @@ fn add_merge_on_top(input: DistributionContext) -> DistributionContext {
 /// boundary so neither its limit nor an ordered merge's TopK selection is
 /// moved across another operator.
 ///
-/// When `marked`, a limit depends on the order of `distribution_context`
-/// (see [`mark_limit_inputs`]): the removal also stops at the merge that
-/// provides that order, and keeps it.
+/// When `marked`, a limit depends on `distribution_context` (see
+/// [`mark_limit_inputs`]): nothing is removed, so the order and the
+/// partitions the limit reads stay as they are. A removed operator is never
+/// marked, so the removal does not reach a marked one below it either.
 fn remove_dist_changing_operators(
     mut distribution_context: DistributionContext,
-    mut marked: bool,
+    marked: bool,
 ) -> DistributionContext {
+    if marked {
+        return distribution_context;
+    }
     while distribution_context.plan.fetch().is_none()
-        && (is_repartition(&distribution_context.plan)
-            || is_coalesce_partitions(&distribution_context.plan)
-            || is_sort_preserving_merge(&distribution_context.plan))
+        && is_dist_changing(&distribution_context.plan)
     {
-        if marked && is_sort_preserving_merge(&distribution_context.plan) {
-            break;
-        }
-        marked &= distribution_context.plan.maintains_input_order()[0];
         // All of the above operators have a single child.
         distribution_context = distribution_context.children.swap_remove(0);
     }
     distribution_context
 }
 
+/// Whether `plan` only changes the distribution of its input.
+fn is_dist_changing(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    is_repartition(plan) || is_coalesce_partitions(plan) || is_sort_preserving_merge(plan)
+}
+
 /// The top-down step before [`ensure_distribution_with_stats`]: marks, in
-/// [`DistributionContext::data`], the nodes whose order a limit depends on.
-/// The mark passes through nodes that maintain the order of their input, such
-/// as projections, and stops at a merge, which
-/// [`ensure_distribution_with_stats`] then keeps.
+/// [`DistributionContext::data`], the nodes whose rows a limit depends on.
+/// When the input of a limit reaches a merge through nodes that keep the order
+/// of their single input, such as projections, the mark goes down to that
+/// merge. [`ensure_distribution_with_stats`] keeps the marked nodes as they
+/// are and does not split them into more partitions.
 ///
 /// The bottom-up step reads a node's mark before it sets the flags of the
 /// node's children, so the two uses of `data` do not overlap.
@@ -1087,37 +1091,37 @@ pub(crate) fn mark_limit_inputs(
     mut dist_context: DistributionContext,
 ) -> Result<Transformed<DistributionContext>> {
     let marks = limit_input_marks(&dist_context);
-    if marks.contains(&true) {
-        for (child, marked) in dist_context.children.iter_mut().zip(marks) {
-            child.data = marked;
-        }
+    for (child, marked) in dist_context.children.iter_mut().zip(marks) {
+        child.data = marked;
     }
     Ok(Transformed::no(dist_context))
 }
 
-/// For each child of `dist_context`, whether a limit above depends on its
-/// order: the node is a limit, or is marked and is not a merge, and it keeps
-/// the order of that child.
+/// The marks of [`mark_limit_inputs`] for the children of `dist_context`.
 fn limit_input_marks(dist_context: &DistributionContext) -> Vec<bool> {
     let plan = &dist_context.plan;
-    let passes_mark =
-        is_limit(plan) || (dist_context.data && !is_sort_preserving_merge(plan));
+    let passes_mark = if is_limit(plan) {
+        reaches_merge(plan.children()[0])
+    } else {
+        dist_context.data && !is_sort_preserving_merge(plan)
+    };
     plan.maintains_input_order()
         .into_iter()
         .map(|maintains| passes_mark && maintains)
         .collect()
 }
 
-/// Whether `plan` is a merge without a fetch, or reaches one through nodes
-/// that keep the order of their single input.
-fn ends_in_merge(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let mut plan = plan;
+/// Whether `plan` is a merge, or reaches one through nodes that keep the
+/// order of their single input.
+fn reaches_merge(mut plan: &Arc<dyn ExecutionPlan>) -> bool {
     loop {
         if is_sort_preserving_merge(plan) {
-            return plan.fetch().is_none();
+            return true;
         }
-        let children = plan.children();
-        match (children.as_slice(), plan.maintains_input_order().as_slice()) {
+        match (
+            plan.children().as_slice(),
+            plan.maintains_input_order().as_slice(),
+        ) {
             ([child], [true]) => plan = child,
             _ => return false,
         }
@@ -1773,11 +1777,10 @@ pub fn ensure_distribution_with_stats(
     stats_ctx: &StatisticsContext,
 ) -> Result<Transformed<DistributionContext>> {
     // The marks of `mark_limit_inputs`, read before `update_children` reuses
-    // `data`. A marked merge decides which rows a limit above it keeps, so it
-    // stays, with the columns it merges by.
+    // `data`. A limit above a marked node depends on its rows, so it stays as
+    // it is.
     let marked = dist_context.data;
     let marked_children = limit_input_marks(&dist_context);
-    let original_plan = Arc::clone(&dist_context.plan);
     let dist_context = update_children(dist_context, &marked_children)?;
 
     if dist_context.plan.children().is_empty() {
@@ -1886,19 +1889,13 @@ pub fn ensure_distribution_with_stats(
         should_use_estimates,
         stats_ctx,
     )?;
-    // A merge kept for a limit is not split again above it: more partitions
-    // would interleave the merged rows. The marks describe this node's own
-    // children, so they do not apply when the node itself was removed above.
-    if Arc::ptr_eq(&plan, &original_plan) {
-        for ((status, child), marked) in repartition_status_flags
-            .iter_mut()
-            .zip(&children)
-            .zip(&marked_children)
-        {
-            if *marked && ends_in_merge(&child.plan) {
-                status.roundrobin_beneficial = false;
-                status.roundrobin_beneficial_stats = false;
-            }
+    // A limit reads the rows of a marked child in their order, so the child is
+    // not split into more partitions. A removed node is not marked, so neither
+    // are its children, and the marks still match `children`.
+    for (status, &marked) in repartition_status_flags.iter_mut().zip(&marked_children) {
+        if marked {
+            status.roundrobin_beneficial = false;
+            status.roundrobin_beneficial_stats = false;
         }
     }
     // This loop iterates over all the children to:
@@ -2209,9 +2206,9 @@ fn update_children(
     marked_children: &[bool],
 ) -> Result<DistributionContext> {
     for (child_context, marked) in dist_context.children.iter_mut().zip(marked_children) {
-        // A merge a limit depends on is not tracked, so an ancestor does not
-        // replace it. Other merges below the limit still are.
-        if *marked && is_sort_preserving_merge(&child_context.plan) {
+        // A distribution operator a limit depends on is not tracked, so an
+        // ancestor does not replace it. Other ones below the limit still are.
+        if *marked && is_dist_changing(&child_context.plan) {
             child_context.data = false;
             continue;
         }
