@@ -343,16 +343,24 @@ impl Unparser<'_> {
                 expr,
                 pattern,
                 escape_char,
-                case_insensitive: _,
-            }) => Ok(ast::Expr::Like {
-                negated: *negated,
-                expr: Box::new(self.expr_to_sql_inner(expr)?),
-                pattern: Box::new(self.expr_to_sql_inner(pattern)?),
-                escape_char: escape_char.map(|c| {
-                    Box::new(ast::Expr::Value(SingleQuotedString(c.to_string()).into()))
-                }),
-                any: false,
-            }),
+                case_insensitive,
+            }) => {
+                if *case_insensitive {
+                    return not_impl_err!(
+                        "Unsupported expression: case-insensitive SIMILAR TO has no SQL syntax"
+                    );
+                }
+                Ok(ast::Expr::SimilarTo {
+                    negated: *negated,
+                    expr: Box::new(self.expr_to_sql_inner(expr)?),
+                    pattern: Box::new(self.expr_to_sql_inner(pattern)?),
+                    escape_char: escape_char.map(|c| {
+                        Box::new(ast::Expr::Value(
+                            SingleQuotedString(c.to_string()).into(),
+                        ))
+                    }),
+                })
+            }
             Expr::Like(Like {
                 negated,
                 expr,
@@ -1113,6 +1121,7 @@ impl Unparser<'_> {
             BinaryOperator::BitwiseXor => Ok(Operator::BitwiseXor),
             BinaryOperator::PGBitwiseShiftRight => Ok(Operator::BitwiseShiftRight),
             BinaryOperator::PGBitwiseShiftLeft => Ok(Operator::BitwiseShiftLeft),
+            BinaryOperator::PGOverlap => Ok(Operator::Overlap),
             BinaryOperator::StringConcat => Ok(Operator::StringConcat),
             BinaryOperator::AtArrow => Ok(Operator::AtArrow),
             BinaryOperator::ArrowAt => Ok(Operator::ArrowAt),
@@ -1163,6 +1172,7 @@ impl Unparser<'_> {
             Operator::BitwiseXor => Ok(BinaryOperator::BitwiseXor),
             Operator::BitwiseShiftRight => Ok(BinaryOperator::PGBitwiseShiftRight),
             Operator::BitwiseShiftLeft => Ok(BinaryOperator::PGBitwiseShiftLeft),
+            Operator::Overlap => Ok(BinaryOperator::PGOverlap),
             Operator::StringConcat => Ok(BinaryOperator::StringConcat),
             Operator::AtArrow => Ok(BinaryOperator::AtArrow),
             Operator::ArrowAt => Ok(BinaryOperator::ArrowAt),
@@ -2195,9 +2205,19 @@ mod tests {
                     expr: Box::new(col("a")),
                     pattern: Box::new(lit("foo")),
                     escape_char: Some('o'),
-                    case_insensitive: true,
+                    case_insensitive: false,
                 }),
-                r#"a LIKE 'foo' ESCAPE 'o'"#,
+                r#"a SIMILAR TO 'foo' ESCAPE 'o'"#,
+            ),
+            (
+                Expr::SimilarTo(Like {
+                    negated: true,
+                    expr: Box::new(col("a")),
+                    pattern: Box::new(lit("foo")),
+                    escape_char: None,
+                    case_insensitive: false,
+                }),
+                r#"a NOT SIMILAR TO 'foo'"#,
             ),
             (
                 Expr::Literal(ScalarValue::Date64(Some(0)), None),
@@ -2561,6 +2581,14 @@ mod tests {
                     right: Box::new(col("b")),
                 }),
                 "(a @> b)",
+            ),
+            (
+                Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(col("a")),
+                    op: Operator::Overlap,
+                    right: Box::new(col("b")),
+                }),
+                "(a && b)",
             ),
         ];
 
@@ -3278,6 +3306,26 @@ mod tests {
     }
 
     #[test]
+    fn postgres_integer_casts() -> Result<()> {
+        let unparser = Unparser::new(&PostgreSqlDialect {});
+        for (data_type, expected) in [
+            (Int8, "CAST(\"a\" AS SMALLINT)"),
+            (DataType::Int16, "CAST(\"a\" AS SMALLINT)"),
+            (DataType::Int32, "CAST(\"a\" AS INTEGER)"),
+            (DataType::Int64, "CAST(\"a\" AS BIGINT)"),
+            (DataType::UInt8, "CAST(\"a\" AS SMALLINT)"),
+            (DataType::UInt16, "CAST(\"a\" AS INTEGER)"),
+            (DataType::UInt32, "CAST(\"a\" AS BIGINT)"),
+            (DataType::UInt64, "CAST(\"a\" AS BIGINT)"),
+        ] {
+            let expr = Expr::Cast(Cast::new(Box::new(col("a")), data_type));
+            let ast = unparser.expr_to_sql(&expr)?;
+            assert_eq!(format!("{ast}"), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn default_and_custom_dialect_integer_casts() -> Result<()> {
         let custom_dialect = CustomDialectBuilder::new()
             .with_int8_cast_dtype(ast::DataType::SmallInt(None))
@@ -3688,6 +3736,25 @@ mod tests {
             let error = expr_to_sql(&expr).expect_err("unsupported CASE child");
             assert!(error.to_string().contains("Unsupported scalar"));
         }
+    }
+
+    #[test]
+    fn case_insensitive_similar_to_is_not_supported() {
+        let expr = Expr::SimilarTo(Like {
+            negated: false,
+            expr: Box::new(col("a")),
+            pattern: Box::new(lit("foo")),
+            escape_char: None,
+            case_insensitive: true,
+        });
+
+        let error = expr_to_sql(&expr).expect_err("case-insensitive SIMILAR TO");
+        assert!(
+            error
+                .to_string()
+                .contains("case-insensitive SIMILAR TO has no SQL syntax"),
+            "{error}"
+        );
     }
 
     #[test]

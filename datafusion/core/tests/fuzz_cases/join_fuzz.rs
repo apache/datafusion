@@ -770,6 +770,97 @@ async fn test_full_join_1k_low_cardinality_filtered() {
     }
 }
 
+// In the tests below, the left (build) side holds 1000 distinct join keys and every
+// right (probe) key is one of them, so each probe row matches exactly one build row.
+// The hash join's probe indices then form runs of the probe batch, which it slices
+// instead of copying when a run covers at least half of the batch.
+
+#[tokio::test]
+async fn test_inner_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Inner,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_left_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Left,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Right,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_full_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::Full,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_semi_join_1k_unique_build_keys() {
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 1000, right_extra),
+            JoinType::RightSemi,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn test_right_anti_join_1k_unique_build_keys() {
+    // Half of the probe keys have no build row. The keys are sorted, so those rows are
+    // the tail of the probe input, and the anti join's output is a run.
+    for (left_extra, right_extra) in [(true, true), (false, true), (true, false)] {
+        JoinFuzzTestCase::new(
+            make_staggered_batches_i32_unique_keys(1000, left_extra),
+            make_staggered_batches_i32_matching_unique_keys(1000, 2000, right_extra),
+            JoinType::RightAnti,
+            None,
+        )
+        .run_test(&[HjSmj, NljHj], false)
+        .await
+    }
+}
+
 type JoinFilterBuilder = Box<dyn Fn(Arc<Schema>, Arc<Schema>) -> JoinFilter>;
 
 struct JoinFuzzTestCase {
@@ -1030,8 +1121,15 @@ impl JoinFuzzTestCase {
         let mut nlj_formatted_sorted: Vec<&str> = nlj_formatted.trim().lines().collect();
         nlj_formatted_sorted.sort_unstable();
 
-        for batch_size in self.batch_sizes {
-            let session_config = SessionConfig::new().with_batch_size(*batch_size);
+        // Exercise both hash join implementations with the same inputs and batch sizes.
+        for (batch_size, enable_migration_hash_join) in
+            self.batch_sizes.iter().cartesian_product([true, false])
+        {
+            let mut session_config = SessionConfig::new().with_batch_size(*batch_size);
+            session_config
+                .options_mut()
+                .execution
+                .enable_migration_hash_join = enable_migration_hash_join;
             let ctx = SessionContext::new_with_config(session_config);
             let task_ctx = ctx.task_ctx();
 
@@ -1065,7 +1163,9 @@ impl JoinFuzzTestCase {
                 let fuzz_debug = "fuzz_test_debug";
                 std::fs::remove_dir_all(fuzz_debug).unwrap_or(());
                 std::fs::create_dir_all(fuzz_debug).unwrap();
-                let out_dir_name = &format!("{fuzz_debug}/batch_size_{batch_size}");
+                let out_dir_name = &format!(
+                    "{fuzz_debug}/batch_size_{batch_size}_enable_migration_hash_join_{enable_migration_hash_join}"
+                );
                 println!(
                     "Test result data mismatch found. HJ rows {hj_rows}, SMJ rows {smj_rows}, NLJ rows {nlj_rows}"
                 );
@@ -1128,7 +1228,7 @@ impl JoinFuzzTestCase {
 
             if join_tests.contains(&NljHj) {
                 let err_msg_rowcnt = format!(
-                    "NestedLoopJoinExec and HashJoinExec produced different row counts, batch_size: {batch_size}"
+                    "NestedLoopJoinExec and HashJoinExec produced different row counts, batch_size: {batch_size}, enable_migration_hash_join: {enable_migration_hash_join}"
                 );
                 assert_eq!(nlj_rows, hj_rows, "{}", err_msg_rowcnt.as_str());
                 if nlj_rows == 0 && hj_rows == 0 {
@@ -1137,7 +1237,7 @@ impl JoinFuzzTestCase {
                 }
 
                 let err_msg_contents = format!(
-                    "NestedLoopJoinExec and HashJoinExec produced different results, batch_size: {batch_size}"
+                    "NestedLoopJoinExec and HashJoinExec produced different results, batch_size: {batch_size}, enable_migration_hash_join: {enable_migration_hash_join}"
                 );
                 // row level compare if any of joins returns the result
                 // the reason is different formatting when there is no rows
@@ -1157,12 +1257,12 @@ impl JoinFuzzTestCase {
 
             if join_tests.contains(&HjSmj) {
                 let err_msg_row_cnt = format!(
-                    "HashJoinExec and SortMergeJoinExec produced different row counts, batch_size: {batch_size}"
+                    "HashJoinExec and SortMergeJoinExec produced different row counts, batch_size: {batch_size}, enable_migration_hash_join: {enable_migration_hash_join}"
                 );
                 assert_eq!(hj_rows, smj_rows, "{}", err_msg_row_cnt.as_str());
 
                 let err_msg_contents = format!(
-                    "SortMergeJoinExec and HashJoinExec produced different results, batch_size: {batch_size}"
+                    "SortMergeJoinExec and HashJoinExec produced different results, batch_size: {batch_size}, enable_migration_hash_join: {enable_migration_hash_join}"
                 );
                 // row level compare if any of joins returns the result
                 // the reason is different formatting when there is no rows
@@ -1513,20 +1613,60 @@ fn make_staggered_batches_i32_with_key_range(
     with_extra_column: bool,
 ) -> Vec<RecordBatch> {
     let mut rng = rand::rng();
-    let mut input12: Vec<(i32, i32)> = vec![(0, 0); len];
+    let keys = (0..len)
+        .map(|_| {
+            (
+                rng.random_range(0..key_range),
+                rng.random_range(0..key_range),
+            )
+        })
+        .collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Like [`make_staggered_batches_i32`], but with the `len` distinct join keys
+/// `(i / 100, i % 100)` for `i` in `0..len`
+fn make_staggered_batches_i32_unique_keys(
+    len: usize,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let keys = (0..len as i32).map(|i| (i / 100, i % 100)).collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Like [`make_staggered_batches_i32`], but with each join key `(i / 100, i % 100)` for a
+/// random `i` in `0..key_count`, the keys of [`make_staggered_batches_i32_unique_keys`]:
+/// against its `len` keys, those with `i < len` match once and the rest have no match
+fn make_staggered_batches_i32_matching_unique_keys(
+    len: usize,
+    key_count: usize,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let mut rng = rand::rng();
+    let keys = (0..len)
+        .map(|_| {
+            let i = rng.random_range(0..key_count as i32);
+            (i / 100, i % 100)
+        })
+        .collect();
+    make_staggered_batches_i32_with_keys(keys, with_extra_column)
+}
+
+/// Randomly sized record batches with the join keys `keys`, sorted, in 'a' and 'b',
+/// and random int32 columns 'x' and, if `with_extra_column`, 'y'
+fn make_staggered_batches_i32_with_keys(
+    mut keys: Vec<(i32, i32)>,
+    with_extra_column: bool,
+) -> Vec<RecordBatch> {
+    let mut rng = rand::rng();
+    let len = keys.len();
     let mut input3: Vec<i32> = vec![0; len];
     let mut input4: Vec<i32> = vec![0; len];
-    for v in &mut input12 {
-        *v = (
-            rng.random_range(0..key_range),
-            rng.random_range(0..key_range),
-        );
-    }
     rng.fill(&mut input3[..]);
     rng.fill(&mut input4[..]);
-    input12.sort_unstable();
-    let input1 = Int32Array::from_iter_values(input12.clone().into_iter().map(|k| k.0));
-    let input2 = Int32Array::from_iter_values(input12.clone().into_iter().map(|k| k.1));
+    keys.sort_unstable();
+    let input1 = Int32Array::from_iter_values(keys.iter().map(|k| k.0));
+    let input2 = Int32Array::from_iter_values(keys.iter().map(|k| k.1));
     let input3 = Int32Array::from_iter(input3.into_iter().map(|v| {
         // ~10% NULLs in filter column to exercise NULL filter handling
         if rng.random_range(0..10) == 0 {
