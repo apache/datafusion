@@ -1272,6 +1272,30 @@ FROM distinct_pct_nulls ORDER BY id;
 statement ok
 DROP TABLE distinct_pct_nulls;
 
+# Issue #25266: percentile_cont does not round the interpolation weight for floats
+query RR
+SELECT percentile_cont(x, 2.5e-7), percentile_cont(2.5e-7) WITHIN GROUP (ORDER BY x)
+FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE))) AS t(x);
+----
+0.0000005 0.0000005
+
+# Issue #25267: percentile_cont does not overflow for finite Float64 extremes
+query RRR
+SELECT percentile_cont(x, 0.5), percentile_cont(0.5) WITHIN GROUP (ORDER BY x), median(x)
+FROM (VALUES (CAST(-1.7976931348623157e308 AS DOUBLE)), (CAST(1.7976931348623157e308 AS DOUBLE))) AS t(x);
+----
+0 0 0
+
+query IR
+SELECT id, percentile_cont(x, 0.5) OVER (
+    ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+)
+FROM (VALUES (1, CAST(-1.7976931348623157e308 AS DOUBLE)), (2, CAST(1.7976931348623157e308 AS DOUBLE))) AS t(id, x)
+ORDER BY id;
+----
+1 0
+2 0
+
 # percentile_cont for shorter floats
 
 query RT
@@ -3954,6 +3978,76 @@ NULL Decimal128(14, 4)
 statement ok
 drop table t;
 
+# avg_decimal_rounds_half_away_from_zero
+# https://github.com/apache/datafusion/issues/27688
+statement ok
+create table t (g int, c1 decimal(10, 2), c2 decimal(50, 2)) as values
+  (1, 1, 1), (1, 2, 2), (1, 2, 2),
+  (2, -1, -1), (2, -2, -2), (2, -2, -2),
+  (3, 1, 1), (3, 1, 1), (3, 2, 2);
+
+query RT
+select avg(c1), arrow_typeof(avg(c1)) from t where g = 1;
+----
+1.666667 Decimal128(14, 6)
+
+query RT
+select avg(c2), arrow_typeof(avg(c2)) from t where g = 1;
+----
+1.666667 Decimal256(54, 6)
+
+query IRR
+select g, avg(c1), avg(c2) from t group by g order by g;
+----
+1 1.666667 1.666667
+2 -1.666667 -1.666667
+3 1.333333 1.333333
+
+# 0.08 / 3 with the duplicate removed, 0.10 / 4 without
+statement ok
+create table d (g int, c1 decimal(10, 2), c2 decimal(50, 2)) as values
+  (1, 0.01, 0.01), (1, 0.02, 0.02), (1, 0.02, 0.02), (1, 0.05, 0.05),
+  (2, -0.01, -0.01), (2, -0.02, -0.02), (2, -0.02, -0.02), (2, -0.05, -0.05);
+
+query RR
+select avg(distinct c1), avg(distinct c2) from d where g = 1;
+----
+0.026667 0.026667
+
+query IRR
+select g, avg(distinct c1), avg(distinct c2) from d group by g order by g;
+----
+1 0.026667 0.026667
+2 -0.026667 -0.026667
+
+statement ok
+drop table d;
+
+# a remainder of exactly one half: 1 / 32 = 0.03125
+query RR
+select avg(cast(case when value = 1 then 1 else 0 end as decimal(10, 0))),
+       avg(cast(case when value = 1 then -1 else 0 end as decimal(10, 0)))
+from generate_series(1, 32);
+----
+0.0313 -0.0313
+
+# sliding window frame, which retracts rows
+query IRR
+select g, c1, avg(c1) over (order by g, c1 rows between 2 preceding and current row) from t order by g, c1;
+----
+1 1.00 1.000000
+1 2.00 1.500000
+1 2.00 1.666667
+2 -2.00 0.666667
+2 -2.00 -0.666667
+2 -1.00 -1.666667
+3 1.00 -0.666667
+3 1.00 0.333333
+3 2.00 1.333333
+
+statement ok
+drop table t;
+
 # avg_i32
 statement ok
 create table t (c1 int) as values (1), (2), (3), (4), (5);
@@ -4827,7 +4921,7 @@ SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test
 query R
 SELECT percentile_cont(0.05) WITHIN GROUP (ORDER BY c3 DESC) FROM aggregate_test_100
 ----
-118.099998
+118.1
 
 # Test with GROUP BY
 query TR
@@ -4845,7 +4939,7 @@ SELECT c1, percentile_cont(0.95) WITHIN GROUP (ORDER BY c3) FROM aggregate_test_
 a 65
 b 68
 c 118
-d 123.299998
+d 123.3
 e 112
 
 # Test with NULLs
@@ -5067,7 +5161,7 @@ SELECT percentile_cont(0.6) WITHIN GROUP (ORDER BY v DESC) FROM (VALUES (1), (2)
 query R
 SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v) FROM (VALUES (10), (20), (30), (40), (50)) as t (v)
 ----
-21.99999
+22
 
 # Show 0.7 descending (should be same as 0.3 ascending)
 query R
@@ -5351,8 +5445,8 @@ FROM (VALUES (arrow_cast(-999999999, 'Decimal32(9, 0)')), (arrow_cast(999999999,
 ----
 0 Decimal32(9, 0)
 
-# A fraction lower than `1 / den` returns zero numerator, so the interpolation
-# floors to the lower value
+# A fraction lower than `0.5 / den` rounds to a zero numerator, so the
+# interpolation returns the lower value
 query RT
 SELECT percentile_cont(0.0000001) WITHIN GROUP (ORDER BY v), arrow_typeof(percentile_cont(0.0000001) WITHIN GROUP (ORDER BY v))
 FROM (VALUES (arrow_cast(10.00, 'Decimal64(18, 2)')), (arrow_cast(20.00, 'Decimal64(18, 2)'))) as t (v)
@@ -5432,6 +5526,126 @@ SELECT percentile_cont(0.00009) WITHIN GROUP (ORDER BY v)
 FROM (VALUES (0), (999999999)) as t (v);
 ----
 89999.99991
+
+# The interpolation weight is computed in f64 and must not be truncated to just below
+# its intended value: for p = 0.3 and 5 rows the index is 0.3 * 4 = 1.2, but
+# 1.2 - 1 = 0.19999999999999996 in f64. The exact answer is 22 (DOUBLE gives 22),
+# not 21.99 / 21.9 / 21.
+statement ok
+CREATE TABLE t_pct_weight AS SELECT
+    column1 AS g,
+    column2 AS f,
+    arrow_cast(column2, 'Decimal32(9, 2)') AS d32,
+    arrow_cast(column2, 'Decimal64(18, 2)') AS d64,
+    arrow_cast(column2, 'Decimal128(10, 2)') AS d2,
+    arrow_cast(column2, 'Decimal128(10, 1)') AS d1,
+    arrow_cast(column2, 'Decimal128(10, 0)') AS d0,
+    arrow_cast(column2, 'Decimal256(40, 2)') AS d256
+FROM (VALUES
+    (1, 10.0), (1, 20.0), (1, 30.0), (1, 40.0), (1, 50.0),
+    (2, -50.0), (2, -40.0), (2, -30.0), (2, -20.0), (2, -10.0));
+
+query RRRRRRR
+SELECT
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY f),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d32),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d64),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d1),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d0),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d256)
+FROM t_pct_weight WHERE g = 1
+----
+22 22.00 22.00 22.00 22.0 22 22.00
+
+query RRRR
+SELECT
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2 DESC),
+    percentile_cont(0.1) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.9) WITHIN GROUP (ORDER BY d2)
+FROM t_pct_weight WHERE g = 1
+----
+38.00 38.00 14.00 46.00
+
+# Grouped (groups accumulator), including negative values
+query IRRRRR
+SELECT g,
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY f),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d2),
+    percentile_cont(0.7) WITHIN GROUP (ORDER BY d0),
+    percentile_cont(0.3) WITHIN GROUP (ORDER BY d256)
+FROM t_pct_weight GROUP BY g ORDER BY g
+----
+1 22 22.00 38.00 38 22.00
+2 -38 -38.00 -22.00 -22 -38.00
+
+# DISTINCT accumulator
+query R
+SELECT percentile_cont(DISTINCT d2, 0.3) FROM t_pct_weight WHERE g = 1
+----
+22.00
+
+# Window functions, with growing and sliding frames
+query RRRR
+SELECT f,
+    percentile_cont(d2, 0.3) OVER (ORDER BY f ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+    percentile_cont(d2, 0.3) OVER (ORDER BY f ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+    percentile_cont(d2, 0.7) OVER (ORDER BY f ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+FROM t_pct_weight ORDER BY f
+----
+-50 -50.00 -50.00 -36.00
+-40 -47.00 -47.00 -29.00
+-30 -44.00 -44.00 -22.00
+-20 -41.00 -41.00 -12.00
+-10 -38.00 -38.00 6.00
+10 -35.00 -28.00 18.00
+20 -32.00 -18.00 28.00
+30 -29.00 -6.00 38.00
+40 -26.00 12.00 41.00
+50 -23.00 22.00 44.00
+
+statement ok
+DROP TABLE t_pct_weight;
+
+# The error of a truncated weight grows with `upper - lower`: 10^10 * 0.199999
+# would be off by 10000 units
+query R
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)
+FROM (SELECT arrow_cast(column1, 'Decimal128(18, 0)') AS v
+      FROM (VALUES (0), (0), (10000000000), (10000000000), (10000000000)))
+----
+2000000000
+
+# A result that is not representable at the input scale is truncated toward zero,
+# for negative values too, so negating the input negates the result
+query RRRR
+SELECT median(v), median(-v), percentile_cont(0.25) WITHIN GROUP (ORDER BY v), percentile_cont(0.75) WITHIN GROUP (ORDER BY -v)
+FROM (VALUES (arrow_cast(1.01, 'Decimal128(10, 2)')), (arrow_cast(1.02, 'Decimal128(10, 2)'))) as t (v)
+----
+1.01 -1.01 1.01 -1.01
+
+# When `upper - lower` overflows i128, the interpolation is split into two
+# additive parts; it uses the same weight and truncation as the other path
+query R
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v)
+FROM (VALUES
+    (arrow_cast('-99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('-99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)')),
+    (arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38,0)'))) as t (v)
+----
+-59999999999999999999999999999999999999
+
+query RR
+SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v), percentile_cont(0.7) WITHIN GROUP (ORDER BY v)
+FROM (VALUES
+    (arrow_cast('-99999999999999999999999999999999999.99', 'Decimal128(38,2)')),
+    (arrow_cast('99999999999999999999999999999999999.99', 'Decimal128(38,2)'))) as t (v)
+----
+-39999999999999999999999999999999999.99 39999999999999999999999999999999999.99
 
 
 # variance_single_value

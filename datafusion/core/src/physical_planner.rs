@@ -455,7 +455,6 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
         let mut subqueries = IndexSet::new();
         plan.apply(|node| {
@@ -2756,7 +2755,6 @@ fn zero_rows_affected_exec(schema: Arc<Schema>) -> Result<Arc<dyn ExecutionPlan>
 /// A vector of unqualified filter expressions that can be passed to the TableProvider for execution.
 /// Returns an empty vector if no applicable filters are found.
 ///
-#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Arc with interior mutability but is intentionally used as hash key
 fn extract_dml_filters(
     input: &Arc<LogicalPlan>,
     target: &TableReference,

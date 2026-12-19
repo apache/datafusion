@@ -28,6 +28,7 @@ SELECT interval '1 hour' * 3.5
 DataFusion error: Arrow error: Invalid argument error: Invalid interval arithmetic operation: Interval(MonthDayNano) * Float64
 
 
+
 query error Invalid interval arithmetic operation: Interval\(MonthDayNano\) \* Interval\(MonthDayNano\)
 SELECT 3.5 * interval '1 hour'
 

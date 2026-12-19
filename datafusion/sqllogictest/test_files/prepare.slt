@@ -709,3 +709,35 @@ EXECUTE union_coercion(1);
 
 statement ok
 DEALLOCATE union_coercion;
+
+statement ok
+PREPARE bench_stmt(BIGINT) AS
+SELECT value FROM (
+    SELECT id + $1 AS value, unused
+    FROM (VALUES (7, 100), (31, 200), (83, 300)) AS t(id, unused)
+) AS t WHERE value > 12;
+
+query I rowsort
+EXECUTE bench_stmt(5);
+----
+36
+88
+
+statement ok
+DEALLOCATE bench_stmt;
+
+statement ok
+PREPARE bench_stmt AS
+SELECT value FROM (
+    SELECT id + 5 AS value, unused
+    FROM (VALUES (7, 100), (31, 200), (83, 300)) AS t(id, unused)
+) AS t WHERE value > 12;
+
+query I rowsort
+EXECUTE bench_stmt;
+----
+36
+88
+
+statement ok
+DEALLOCATE bench_stmt;

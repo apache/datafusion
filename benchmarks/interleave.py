@@ -5,11 +5,14 @@
 
 """Run a baseline and a branch benchmark with interleaved iterations.
 
-Both commands are `dfbench` invocations that accept `--lockstep-in` and
+Both commands are `benchmark_runner` invocations that accept `--lockstep-in` and
 `--lockstep-out`. This script starts both processes, then for each query it
 alternates single iterations between them, in ABBA order:
 
     pair 0: A B    pair 1: B A    pair 2: A B ...
+
+Before the first pair, each side runs one warm-up iteration, B then A. Neither
+side uses its time. With B first, the first A also follows an iteration of A.
 
 It stops a query only after an even number of pairs, so both sides have the same
 number of iterations. An iteration that follows one of the same side can be
@@ -36,8 +39,8 @@ Each process writes its own results file (pass `-o` in each command), so
 Example:
 
     ./interleave.py --iterations 3 --max-time 30 \\
-        --baseline "../base/target/release/dfbench sort-pushdown ... -o base.json" \\
-        --branch "../target/release/dfbench sort-pushdown ... -o branch.json"
+        --baseline "../base/target/release/benchmark_runner tpch ... -o base.json" \\
+        --branch "../target/release/benchmark_runner tpch ... -o branch.json"
 """
 
 import argparse
@@ -100,7 +103,7 @@ class Side:
 
     def open(self):
         # A blocking open of a FIFO waits forever if the process exits
-        # first (for example a `dfbench` that rejects `--lockstep-in`). So
+        # first (for example a `benchmark_runner` that rejects `--lockstep-in`). So
         # open both without blocking, and poll for the first byte.
         reader = os.open(self.from_proc_path, os.O_RDONLY | os.O_NONBLOCK)
         self.reader = os.fdopen(reader, "r")
@@ -179,6 +182,10 @@ def run_query(args, a, b, query, states):
     spent = 0.0
     pairs = 0
     active = [side for side in (a, b) if states[side.name] == "ready"]
+    # B first, so that A in pair 0 also follows an iteration of A.
+    for side in (b, a):
+        if side in active and side.run_one() is None:
+            active.remove(side)
     while len(active) == 2 and not should_stop(args, pairs, spent, ratios):
         order = (a, b) if pairs % 2 == 0 else (b, a)
         for side in order:
@@ -196,8 +203,7 @@ def run_query(args, a, b, query, states):
         # file, so the remaining side runs at least one.
         for side in list(active):
             if not times[side.name]:
-                elapsed = side.run_one()
-                if elapsed is None:
+                if side.run_one() is None:
                     active.remove(side)
     for side in active:
         side.stop()

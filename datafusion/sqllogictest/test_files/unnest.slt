@@ -96,6 +96,7 @@ select * from unnest(null);
 DataFusion error: This feature is not implemented: unnest() does not support null yet
 
 
+
 ## Unnest empty array in select list
 query ?
 select unnest([]);
@@ -307,6 +308,7 @@ select * from unnest(1);
 DataFusion error: Error during planning: unnest() can only be applied to array, struct and null
 
 
+
 ## Unnest empty expression in select list
 query error
 select unnest();
@@ -319,6 +321,7 @@ query error
 select * from unnest();
 ----
 DataFusion error: SQL error: ParserError("Expected: an expression, found: ) at Line: 1, Column: 22")
+
 
 
 ## Unnest multiple expressions in select list. This form is only allowed in a query's FROM clause.
@@ -533,8 +536,13 @@ select unnest(column2) from nested_unnest_table;
 a b [10, 20]
 x y [30, 40, 50]
 
-query error DataFusion error: type_coercion\ncaused by\nThis feature is not implemented: Unnest should be rewritten to LogicalPlan::Unnest before type coercion
+query error
 select sum(unnest(generate_series(1,10)));
+----
+DataFusion error: type_coercion
+caused by
+This feature is not implemented: Unnest should be rewritten to LogicalPlan::Unnest before type coercion
+
 
 query error DataFusion error: Internal error: Assertion failed: struct_allowed: unnest on struct can only be applied at the root level of select expression
 select arrow_typeof(unnest(column5)) from unnest_table;
@@ -1595,6 +1603,7 @@ SELECT id, unnest_outer(xs) AS unwrapped FROM int_lists WHERE id = 2;
 
 statement error DataFusion error: Error during planning: Cannot mix `unnest\(\.\.\.\)` with `unnest_outer\(\.\.\.\)` in the same SELECT
 SELECT unnest(xs), unnest_outer(xs) FROM int_lists;
+
 
 ## Chained `unnest` → `unnest_outer` via subquery.
 ## `unnest(xs)` (inner) drops NULL and empty outer rows, then
