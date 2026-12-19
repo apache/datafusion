@@ -26,6 +26,27 @@ use crate::optimizer::{ApplyOrder, OptimizerConfig, OptimizerPhase, OptimizerRul
 
 const EXTRACTED_PREFIX: &str = "__datafusion_extracted";
 
+/// Returns true if `exprs` are the expressions of a *pure extraction
+/// projection*: every expression is either `Alias(__datafusion_extracted*, ...)`
+/// or a bare `Column`, and there is at least one extraction alias.
+///
+/// [`PushDownFilter`](crate::push_down_filter::PushDownFilter) uses this
+/// predicate to keep a filter above an extraction projection directly over a
+/// `TableScan` when an already-optimized plan is re-optimized.
+pub(crate) fn is_pure_extraction_projection(exprs: &[Expr]) -> bool {
+    let mut has_extraction = false;
+    for expr in exprs {
+        match expr {
+            Expr::Alias(alias) if alias.name.starts_with(EXTRACTED_PREFIX) => {
+                has_extraction = true;
+            }
+            Expr::Column(_) => {}
+            _ => return false,
+        }
+    }
+    has_extraction
+}
+
 /// Pushes [`ExpressionPlacement::MoveTowardsLeafNodes`] expressions (such as
 /// `get_field`, `variant_get`, or custom leaf UDFs) directly to their source
 /// [`LogicalPlan::TableScan`] using schema-index lineage tracking.
