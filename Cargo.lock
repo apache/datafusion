@@ -2323,6 +2323,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.4",
  "regex",
+ "regex-automata",
  "sha2",
  "tokio",
  "uuid",
