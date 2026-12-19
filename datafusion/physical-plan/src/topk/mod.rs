@@ -2490,14 +2490,6 @@ struct EmitState {
     /// Whether each chunk gets the ranking column.
     emit_ranks: bool,
     metrics: TopKMetrics,
-    /// Covers the pinned batches, what `slots` holds, and the chunk scratch
-    /// for as long as they are held.
-    ///
-    /// Carried here rather than dropped at the end of `emit` so the bytes stay
-    /// accounted for until the stream is, and released by this struct's drop.
-    /// The store's batches are pinned until the last chunk, so only what
-    /// [`EmitSource::take_freed`] reports is handed back as chunks are emitted.
-    reservation: MemoryReservation,
     batch_size: usize,
     /// The store's batches, positionally indexed by `positions`.
     batches: Vec<RecordBatch>,
@@ -2518,6 +2510,18 @@ struct EmitState {
     parts: Vec<RecordBatch>,
     /// Finished parts of a split chunk not yet returned, one per poll.
     pending: VecDeque<RecordBatch>,
+    /// Covers the pinned batches, what `slots` holds, and the chunk scratch
+    /// for as long as they are held.
+    ///
+    /// Carried here rather than dropped at the end of `emit` so the bytes stay
+    /// accounted for until the stream is, and released by this struct's drop.
+    /// The store's batches are pinned until the last chunk, so only what
+    /// [`EmitSource::take_freed`] reports is handed back as chunks are emitted.
+    ///
+    /// Declared last so it drops last: fields drop in declaration order,
+    /// and releasing it before `batches` and `slots` are freed would
+    /// briefly leave their bytes unaccounted.
+    reservation: MemoryReservation,
 }
 
 impl EmitState {
@@ -3155,8 +3159,8 @@ mod tests {
     use crate::metrics::MetricValue;
     use crate::spill::get_record_batch_memory_size;
     use arrow::array::{
-        AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
-        StringDictionaryBuilder,
+        ArrayAccessor, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array,
+        StringArray, StringDictionaryBuilder,
     };
     use arrow::datatypes::{
         DataType, Field, Int8Type, Int32Type, Int64Type, Schema, UInt64Type,
@@ -8936,6 +8940,139 @@ mod tests {
         got.sort();
         want.sort();
         assert_eq!(got, want);
+        Ok(())
+    }
+
+    /// `DENSE_RANK` with `K = k` over `(pk, val, s)`, `s` an `Int8`-keyed
+    /// dictionary, emitting the rank column in `batch_size` 256 chunks.
+    fn build_dense_rank_int8_dictionary(
+        k: usize,
+    ) -> Result<(SchemaRef, PartitionedTopKDenseRank)> {
+        let dict =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let mut fields = vec![
+            Field::new("pk", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+            Field::new("s", dict, false),
+        ];
+        let schema = Arc::new(Schema::new(fields.clone()));
+        fields.push(Field::new("rank", DataType::UInt64, false));
+        let pk_expr: Arc<dyn PhysicalExpr> = col("pk", schema.as_ref())?;
+        let sort_expr = |name: &str| -> Result<PhysicalSortExpr> {
+            Ok(PhysicalSortExpr {
+                expr: col(name, schema.as_ref())?,
+                options: SortOptions::default(),
+            })
+        };
+        let state = PartitionedTopKDenseRank::try_new(
+            0,
+            &schema,
+            vec![pk_expr],
+            build_sort_fields(&[sort_expr("pk")?], &schema)?,
+            LexOrdering::from([sort_expr("val")?]),
+            k,
+            256,
+            &Arc::new(RuntimeEnv::default()),
+            &ExecutionPlanMetricsSet::new(),
+            Some(Arc::new(Schema::new(fields))),
+        )?;
+        Ok((schema, state))
+    }
+
+    /// One batch of `(pk, val, n)` rows, `n` spelled out in `s`.
+    fn int8_dictionary_batch(
+        schema: &SchemaRef,
+        rows: impl IntoIterator<Item = (i32, i32, i32)>,
+    ) -> Result<RecordBatch> {
+        let (mut pks, mut vals) = (vec![], vec![]);
+        let mut s = StringDictionaryBuilder::<Int8Type>::new();
+        for (pk, val, n) in rows {
+            pks.push(pk);
+            vals.push(val);
+            s.append(n.to_string())?;
+        }
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int32Array::from(pks)),
+                Arc::new(Int32Array::from(vals)),
+                Arc::new(s.finish()),
+            ],
+        )?)
+    }
+
+    /// The emitted `(pk, n, rank)` rows, in output order.
+    async fn int8_dictionary_rows(
+        stream: SendableRecordBatchStream,
+    ) -> Result<Vec<(i32, i32, u64)>> {
+        let mut rows = vec![];
+        for batch in stream.try_collect::<Vec<_>>().await? {
+            let pks = batch.column(0).as_primitive::<Int32Type>();
+            let s = batch.column(2).as_dictionary::<Int8Type>();
+            let s = s.downcast_dict::<StringArray>().unwrap();
+            let ranks = batch.column(3).as_primitive::<UInt64Type>();
+            for i in 0..batch.num_rows() {
+                rows.push((pks.value(i), s.value(i).parse().unwrap(), ranks.value(i)));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Compaction puts rows of two batches in one chunk, and their 200 distinct
+    /// strings do not fit an `Int8` key although each batch's 100 do.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_compact_splits_dictionary_overflow()
+    -> Result<()> {
+        let (schema, mut state) = build_dense_rank_int8_dictionary(1)?;
+        // 400 rows tied in partition 1, so any 256 of them in a row hold more
+        // than 128 distinct strings.
+        for base in [0, 100] {
+            let rows = (0..200).map(|i| (1, 0, base + i % 100));
+            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
+        }
+        // Each batch's one row of partition 1 pins its 255 rows of partition 2,
+        // which the last batch evicts, so the store compacts.
+        for _ in 0..4 {
+            let rows = (0..256).map(|i| if i == 255 { (1, 0, 0) } else { (2, 1, 0) });
+            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
+        }
+        state.insert_batch(&int8_dictionary_batch(&schema, [(2, 0, 7)])?)?;
+        assert_eq!(state.core.store.total_rows, 405, "the store must compact");
+        assert_store_matches_slots(
+            &state.core.store,
+            state.core.live_slots,
+            &dense_rank_slots(&state),
+            "split chunks",
+        );
+
+        let expected: Vec<_> = (0..200)
+            .map(|i| i % 100)
+            .chain((0..200).map(|i| 100 + i % 100))
+            .chain([0; 4])
+            .map(|n| (1, n, 1))
+            .chain([(2, 7, 1)])
+            .collect();
+        assert_eq!(int8_dictionary_rows(state.emit()?).await?, expected);
+        Ok(())
+    }
+
+    /// The first output chunk spans two groups whose strings do not fit one
+    /// `Int8` dictionary, so it is emitted in parts, each with its own ranks.
+    #[tokio::test]
+    async fn test_partitioned_topk_dense_rank_emit_splits_dictionary_overflow()
+    -> Result<()> {
+        let (schema, mut state) = build_dense_rank_int8_dictionary(2)?;
+        for val in [0, 1] {
+            let rows = (0..200).map(|i| (1, val, val * 100 + i % 100));
+            state.insert_batch(&int8_dictionary_batch(&schema, rows)?)?;
+        }
+        let expected: Vec<_> = [0, 1]
+            .into_iter()
+            .flat_map(|val| {
+                (0..200).map(move |i| (1, val * 100 + i % 100, val as u64 + 1))
+            })
+            .collect();
+        assert_eq!(int8_dictionary_rows(state.emit()?).await?, expected);
         Ok(())
     }
 }
