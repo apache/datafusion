@@ -563,6 +563,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <li><p><a class="reference internal" href="#op-re-match-i">~* (regex case-insensitive match)</a></p></li>
 <li><p><a class="reference internal" href="#op-re-not-match">!~ (not regex match)</a></p></li>
 <li><p><a class="reference internal" href="#op-re-not-match-i">!~* (not regex case-insensitive match)</a></p></li>
+<li><p><a class="reference internal" href="#op-rlike">RLIKE (regex match, alias REGEXP)</a></p></li>
 </ul>
 <section id="op-eq">
 <span id="id6"></span><h3><code class="docutils literal notranslate"><span class="pre">=</span></code><a class="headerlink" href="#op-eq" title="Link to this heading">#</a></h3>
@@ -741,6 +742,18 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 <span class="o">+</span><span class="c1">---------------------------------------------------+</span>
 <span class="o">|</span><span class="w"> </span><span class="k">true</span><span class="w">                                              </span><span class="o">|</span>
 <span class="o">+</span><span class="c1">---------------------------------------------------+</span>
+</pre></div>
+</div>
+</section>
+<section id="op-rlike">
+<span id="rlike"></span><h3><code class="docutils literal notranslate"><span class="pre">RLIKE</span></code><a class="headerlink" href="#op-rlike" title="Link to this heading">#</a></h3>
+<p>Regex Match, the same as <code class="docutils literal notranslate"><span class="pre">~</span></code>. <code class="docutils literal notranslate"><span class="pre">REGEXP</span></code> is an alias, and <code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">RLIKE</span></code> and <code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">REGEXP</span></code> negate it.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="o">&gt;</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="s1">&#39;datafusion&#39;</span><span class="w"> </span><span class="n">RLIKE</span><span class="w"> </span><span class="s1">&#39;^datafusion(-cli)*&#39;</span><span class="p">;</span>
+<span class="o">+</span><span class="c1">------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="n">regexp_like</span><span class="p">(</span><span class="n">Utf8</span><span class="p">(</span><span class="ss">&quot;datafusion&quot;</span><span class="p">),</span><span class="n">Utf8</span><span class="p">(</span><span class="ss">&quot;^datafusion(-cli)*&quot;</span><span class="p">))</span><span class="w"> </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">------------------------------------------------------------+</span>
+<span class="o">|</span><span class="w"> </span><span class="k">true</span><span class="w">                                                       </span><span class="o">|</span>
+<span class="o">+</span><span class="c1">------------------------------------------------------------+</span>
 </pre></div>
 </div>
 </section>
@@ -1216,6 +1229,7 @@ bar
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-re-match-i"><code class="docutils literal notranslate"><span class="pre">~*</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-re-not-match"><code class="docutils literal notranslate"><span class="pre">!~</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-re-not-match-i"><code class="docutils literal notranslate"><span class="pre">!~*</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#op-rlike"><code class="docutils literal notranslate"><span class="pre">RLIKE</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id17"><code class="docutils literal notranslate"><span class="pre">~~</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id18"><code class="docutils literal notranslate"><span class="pre">~~*</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id19"><code class="docutils literal notranslate"><span class="pre">!~~</span></code></a></li>

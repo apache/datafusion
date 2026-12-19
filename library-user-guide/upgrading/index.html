@@ -991,6 +991,19 @@ types:</p>
 </pre></div>
 </div>
 </section>
+<section id="decimal-avg-rounds-instead-of-truncating">
+<h3>Decimal <code class="docutils literal notranslate"><span class="pre">avg</span></code> rounds instead of truncating<a class="headerlink" href="#decimal-avg-rounds-instead-of-truncating" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">avg</span></code> over decimals now rounds its result to the output scale, half away from
+zero, instead of truncating it (<a class="reference external" href="https://github.com/apache/datafusion/pull/27786">#27786</a>). Update expected results that relied
+on truncation. Only the last digit of an inexact average changes.</p>
+<div class="highlight-txt notranslate"><div class="highlight"><pre><span></span>SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2)))) AS t(x);
+-- Before
+1.666666
+-- After
+1.666667
+</pre></div>
+</div>
+</section>
 </section>
 <section id="past-upgrade-guides">
 <h2>Past Upgrade Guides<a class="headerlink" href="#past-upgrade-guides" title="Link to this heading">#</a></h2>
@@ -1085,6 +1098,7 @@ types:</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datasource-filesource-and-datasink-serialize-only-their-own-state"><code class="docutils literal notranslate"><span class="pre">DataSource</span></code>, <code class="docutils literal notranslate"><span class="pre">FileSource</span></code> and <code class="docutils literal notranslate"><span class="pre">DataSink</span></code> serialize only their own state</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#typecoercionrewriter-no-longer-implements-treenoderewriter"><code class="docutils literal notranslate"><span class="pre">TypeCoercionRewriter</span></code> no longer implements <code class="docutils literal notranslate"><span class="pre">TreeNodeRewriter</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#array-constructors-reject-conflicting-arrow-extension-types">Array constructors reject conflicting Arrow extension types</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-avg-rounds-instead-of-truncating">Decimal <code class="docutils literal notranslate"><span class="pre">avg</span></code> rounds instead of truncating</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#past-upgrade-guides">Past Upgrade Guides</a></li>
