@@ -11,12 +11,12 @@ use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result, internal_err};
-use datafusion_expr::expr::{Alias, Cast, TryCast};
+use datafusion_expr::expr::{Alias, Cast, InList, TryCast};
 use datafusion_expr::expr_fn::{is_not_true, is_true, scalar_subquery};
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder,
-    Operator, Projection,
+    Operator, Projection, TableType,
 };
 use datafusion_physical_expr::expressions::CastExpr;
 
@@ -62,11 +62,13 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// evaluates the predicate on every row of `l`. An expression that fails on some
 /// row (`10 / r.b` with a zero `b`) would then fail a query the join completes,
 /// so the filter and the plan of `r` may only use expressions that cannot fail
-/// (columns, literals, comparisons, `AND`/`OR`/`NOT`, `IS` tests, `TRY_CAST` and
-/// widening casts), and `r` only scans, filters, projections and aliases. This
-/// covers the expressions the rewrite evaluates, not reading `r` itself: a scan
-/// that fails on a row the join never reached, such as a malformed line in a
-/// file, still fails the rewritten query.
+/// (columns, literals, comparisons, `IN` lists, `AND`/`OR`/`NOT`, `IS` tests,
+/// `TRY_CAST` and widening casts), and `r` only scans, filters, projections and
+/// aliases. This covers the expressions the rewrite evaluates, not reading `r`
+/// itself: a scan that fails on a row the join never reached, such as a
+/// malformed line in a file, still fails the rewritten query. Nor may `r` read
+/// the work table of a recursive CTE, which changes on every iteration while
+/// the rewrite evaluates `r` once.
 ///
 /// The join filter is split on `AND`:
 /// - Conjuncts that reference no column of `r` decide nothing about `r`, so
@@ -87,6 +89,12 @@ use datafusion_physical_expr::expressions::CastExpr;
 /// Keys that `min`/`max` order differently from the comparison (nested types),
 /// that would coerce to another type (Dictionary, RunEndEncoded), or that can
 /// hold NaN (floats) are not rewritten.
+///
+/// `min`/`max` may be answered from statistics, so the rewrite is only as right
+/// as they are. The statistics of a Hive partition column still count a
+/// partition whose files are empty, which can make `EXISTS` return rows the
+/// join would not (<https://github.com/apache/datafusion/issues/27456>). The
+/// rule cannot tell a partition column from any other.
 ///
 /// With `P` the rewritten predicate, the join becomes:
 /// - `LeftSemi`: `Filter(P)`
@@ -386,6 +394,9 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
             ) && cannot_fail(left, schema)
                 && cannot_fail(right, schema)
         }
+        Expr::InList(InList { expr, list, .. }) => {
+            cannot_fail(expr, schema) && list.iter().all(|e| cannot_fail(e, schema))
+        }
         // A widening cast maps every value of its input.
         Expr::Cast(Cast { expr, field }) => {
             expr.get_type(schema)
@@ -404,7 +415,6 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
         | Expr::ScalarFunction(..)
         | Expr::AggregateFunction(..)
         | Expr::WindowFunction(..)
-        | Expr::InList(..)
         | Expr::Exists(..)
         | Expr::InSubquery(..)
         | Expr::SetComparison(..)
@@ -425,6 +435,13 @@ fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
 fn plan_expressions_cannot_fail(plan: &LogicalPlan) -> Result<bool> {
     let may_fail = plan.exists(|node| {
         let allowed = match node {
+            // The work table of a recursive CTE changes on every iteration, but
+            // the scalar subquery this rule creates runs once, before the first.
+            LogicalPlan::TableScan(scan)
+                if scan.source.table_type() == TableType::Temporary =>
+            {
+                false
+            }
             LogicalPlan::TableScan(scan) if scan.filters.is_empty() => true,
             // Pushed-down filters are typed against the whole table, and may
             // read columns the scan does not project.
@@ -658,6 +675,21 @@ mod tests {
     }
 
     #[test]
+    fn in_list_that_cannot_fail_is_kept() -> Result<()> {
+        let in_list = col("r.b").in_list(vec![lit(1u32), lit(2u32)], false);
+        let filter = col("l.a").lt(col("r.a")).and(in_list);
+        insta::assert_snapshot!(rewrite(join(JoinType::LeftSemi, filter)?)?.data, @"
+        Filter: l.a < (<subquery>)
+          Subquery:
+            Aggregate: groupBy=[[]], aggr=[[max(r.a)]]
+              Filter: r.b IN ([UInt32(1), UInt32(2)])
+                TableScan: r
+          TableScan: l
+        ");
+        Ok(())
+    }
+
+    #[test]
     fn widening_casts_are_kept() -> Result<()> {
         let filter =
             cast(col("l.a"), DataType::UInt64).lt(cast(col("r.a"), DataType::UInt64));
@@ -822,7 +854,11 @@ mod tests {
             col("l.a").lt(col("r.a") / col("r.b")),
             cast(col("l.a"), DataType::UInt8).lt(cast(col("r.a"), DataType::UInt8)),
             (col("l.b") / lit(2u32)).eq(lit(0u32)).and(lt.clone()),
-            lt.and((lit(10u32) / col("r.b")).gt(lit(0u32))),
+            lt.clone().and((lit(10u32) / col("r.b")).gt(lit(0u32))),
+            lt.clone().and(
+                (lit(10u32) / col("r.b")).in_list(vec![lit(1u32), lit(2u32)], false),
+            ),
+            lt.and(col("r.b").in_list(vec![lit(1u32), lit(10u32) / col("r.b")], false)),
         ] {
             assert_unchanged(join(JoinType::LeftSemi, filter)?)?;
         }
