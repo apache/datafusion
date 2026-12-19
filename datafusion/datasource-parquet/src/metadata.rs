@@ -175,17 +175,31 @@ pub(crate) fn has_untrusted_min_max_order(
                 != Some(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)))
 }
 
-/// Whether any row group provides byte-array bounds in the deprecated signed
-/// order, or the column's logical order is undefined.
-pub(crate) fn has_untrusted_byte_array_stats<'a>(
+/// Whether any row group provides bounds in the deprecated signed order
+/// for a column whose logical order is unsigned, or a byte-array column's
+/// logical order is undefined.
+///
+/// The deprecated Parquet `min`/`max` fields were chosen by signed
+/// comparison. That is wrong for byte arrays and for unsigned integers
+/// (UINT_32/UINT_64 values crossing the sign bit sort before small
+/// positives), so those bounds must not be trusted. UINT_8/UINT_16 are
+/// included conservatively: their values never cross the sign bit, but
+/// they report the same unsigned sort order.
+pub(crate) fn has_untrusted_deprecated_stats<'a>(
     parquet_schema: &SchemaDescriptor,
     parquet_column_index: Option<usize>,
     row_groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
 ) -> bool {
     parquet_column_index.is_some_and(|index| {
         let column = parquet_schema.column(index);
-        requires_unsigned_byte_array_order(&column)
-            && (column.sort_order() != SortOrder::UNSIGNED
+        let byte_array = requires_unsigned_byte_array_order(&column);
+        let unsigned_integer = column.sort_order() == SortOrder::UNSIGNED
+            && matches!(
+                column.physical_type(),
+                PhysicalType::INT32 | PhysicalType::INT64
+            );
+        (byte_array || unsigned_integer)
+            && ((byte_array && column.sort_order() != SortOrder::UNSIGNED)
                 || row_groups.into_iter().any(|group| {
                     group.column(index).statistics().is_some_and(|stats| {
                         stats.is_min_max_deprecated()
@@ -702,7 +716,7 @@ impl<'a> DFParquetMetadata<'a> {
                                     file_metadata.column_orders().map(Vec::as_slice),
                                     index,
                                 )
-                            }) || has_untrusted_byte_array_stats(
+                            }) || has_untrusted_deprecated_stats(
                                 file_metadata.schema_descr(),
                                 parquet_index,
                                 row_groups_metadata,
