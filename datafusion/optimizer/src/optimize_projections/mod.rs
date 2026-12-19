@@ -605,6 +605,25 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
     })
 }
 
+/// Maximum AST node bloat permitted when merging consecutive `Projection`s.
+const MAX_PROJECTION_MERGE_BLOAT: usize = 100;
+
+fn expr_node_count(expr: &Expr) -> usize {
+    let mut count = 0usize;
+    let _ = expr.apply(|_| {
+        count += 1;
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    });
+    count
+}
+
+fn unalias_ref(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
 fn merge_consecutive_projections_one_level(
     proj: Projection,
 ) -> Result<Transformed<Projection>> {
@@ -618,22 +637,60 @@ fn merge_consecutive_projections_one_level(
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
     };
 
-    // Count usages (referrals) of each projection expression in its input fields:
-    let mut column_referral_map = HashMap::<&Column, usize>::new();
-    for expr in &expr {
-        expr.add_column_ref_counts(&mut column_referral_map);
-    }
+    let should_skip_merge = {
+        let mut column_referral_map = HashMap::<&Column, usize>::new();
+        for expr in &expr {
+            expr.add_column_ref_counts(&mut column_referral_map);
+        }
 
-    // If an expression is non-trivial (KeepInPlace) and appears more than once, do not merge
-    // them as consecutive projections will benefit from a compute-once approach.
-    // For details, see: https://github.com/apache/datafusion/issues/8296
-    if column_referral_map.into_iter().any(|(col, usage)| {
-        usage > 1
-            && !prev_projection.expr[prev_projection.schema.index_of_column(col).unwrap()]
-                .placement()
-                .should_push_to_leaves()
-    }) {
-        // no change
+        let mut total_added_nodes = 0usize;
+        let mut has_non_leaf_inlined = false;
+        let mut skip = false;
+        for (col, usage) in column_referral_map {
+            let prev_expr = &prev_projection.expr
+                [prev_projection.schema.index_of_column(col).unwrap()];
+            if usage > 1 && !prev_expr.placement().should_push_to_leaves() {
+                skip = true;
+                break;
+            }
+            let inner = unalias_ref(prev_expr);
+            let size = expr_node_count(inner);
+            if size > 1 {
+                has_non_leaf_inlined = true;
+                total_added_nodes =
+                    total_added_nodes.saturating_add(usage.saturating_mul(size - 1));
+                if total_added_nodes > MAX_PROJECTION_MERGE_BLOAT {
+                    skip = true;
+                    break;
+                }
+            }
+        }
+        if !skip && has_non_leaf_inlined {
+            for e in &expr {
+                let mut refs = HashMap::<&Column, usize>::new();
+                e.add_column_ref_counts(&mut refs);
+                let mut added_to_e = 0usize;
+                for (col, usage) in refs {
+                    let prev_expr = &prev_projection.expr
+                        [prev_projection.schema.index_of_column(col).unwrap()];
+                    let size = expr_node_count(unalias_ref(prev_expr));
+                    if size > 1 {
+                        added_to_e =
+                            added_to_e.saturating_add(usage.saturating_mul(size - 1));
+                    }
+                }
+                if added_to_e > 0
+                    && expr_node_count(unalias_ref(e)).saturating_add(added_to_e)
+                        > MAX_PROJECTION_MERGE_BLOAT
+                {
+                    skip = true;
+                    break;
+                }
+            }
+        }
+        skip
+    };
+    if should_skip_merge {
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
     }
 

@@ -531,6 +531,33 @@ impl ExecutionPlan for ProjectionExec {
             // expression evaluates it independently, so the filter would test
             // a different value than the one the projection outputs.
             if let Some(reassigned) = remapper.try_remap(&filter)? {
+                const MAX_PHYSICAL_PROJECTION_INLINING_BLOAT: usize = 100;
+                let mut added_nodes = 0usize;
+                let mut exceeds_bloat = false;
+                let _ = reassigned.apply(|node| {
+                    if let Some(col) = node.downcast_ref::<Column>() {
+                        let proj_expr = &self.expr()[col.index()].expr;
+                        let mut size = 0usize;
+                        let _ = proj_expr.apply(|_| {
+                            size += 1;
+                            if size > MAX_PHYSICAL_PROJECTION_INLINING_BLOAT + 1 {
+                                Ok(TreeNodeRecursion::Stop)
+                            } else {
+                                Ok(TreeNodeRecursion::Continue)
+                            }
+                        });
+                        added_nodes = added_nodes.saturating_add(size.saturating_sub(1));
+                        if added_nodes > MAX_PHYSICAL_PROJECTION_INLINING_BLOAT {
+                            exceeds_bloat = true;
+                            return Ok(TreeNodeRecursion::Stop);
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                });
+                if exceeds_bloat {
+                    child_parent_filters.push(PushedDownPredicate::unsupported(filter));
+                    continue;
+                }
                 let rewritten = self.projection_expr().unproject_expr(&reassigned)?;
                 if is_volatile(&rewritten) {
                     child_parent_filters.push(PushedDownPredicate::unsupported(filter));
