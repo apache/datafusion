@@ -3,8 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::{
-    ExternalSorter, SortExec, get_reserved_bytes_for_record_batch,
-    get_reserved_bytes_for_record_batch_size, sort_batch, sort_batch_chunked,
+    ExternalSorter, SortExec, get_reserved_bytes_for_next_record_batch,
+    get_reserved_bytes_for_record_batch, get_reserved_bytes_for_record_batch_size,
+    sort_batch, sort_batch_chunked, try_concat_batches_with_reservation,
 };
 use crate::ExecutionPlan;
 use crate::metrics::ExecutionPlanMetricsSet;
@@ -13,12 +14,13 @@ use crate::spill::spill_manager::GetSlicedSize;
 use crate::test::TestMemoryExec;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
-    Int32Array, Int64Array, StringArray, StringViewArray,
+    Int32Array, Int64Array, StringArray, StringViewArray, record_batch,
 };
 use arrow::compute::{SortOptions, cast, concat_batches};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
@@ -413,6 +415,454 @@ async fn test_concat_sort_releases_unused_merge_workspace() -> Result<()> {
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     assert_eq!(concat_batches(&schema, &output)?, expected);
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_small_batch_spill_preserves_merge_workspace_after_limit_decreases()
+-> Result<()> {
+    let batches = [
+        record_batch!(("key", Int64, [4, 2]))?,
+        record_batch!(("key", Int64, [3, 1]))?,
+    ];
+    let schema = batches[0].schema();
+    let input_bytes = batches
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .sum::<Result<usize>>()?;
+    let options = ExecutionOptions::default();
+    assert!(input_bytes < options.sort_in_place_threshold_bytes);
+    let pool = AdjustablePool::new(MERGE_BYTES + input_bytes);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        [PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "key", 0,
+        )))]
+        .into(),
+        options.batch_size.get(),
+        MERGE_BYTES,
+        options.sort_in_place_threshold_bytes,
+        options.spill_compression,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    // Existing workspace remains usable while spilling, but cannot be reacquired
+    // if `in_mem_sort_stream` were to call `merge_pool.release_unused()`.
+    pool.set_limit(MERGE_BYTES - 1);
+    sorter.sort_and_spill_in_mem_batches().await?;
+    assert_eq!(pool.reserved(), MERGE_BYTES);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    assert_eq!(
+        concat_batches(&schema, &output)?,
+        record_batch!(("key", Int64, [1, 2, 3, 4]))?
+    );
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_small_batch_spill_falls_back_when_concat_cannot_grow() -> Result<()> {
+    let (batches, ordering) = aliased_batches()?;
+    let schema = batches[0].schema();
+    let input_bytes = batches
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .sum::<Result<usize>>()?;
+    let concatenated = concat_batches(&schema, &batches)?;
+    assert!(get_reserved_bytes_for_record_batch(&concatenated)? > input_bytes);
+    let expected = sort_batch(&concatenated, &ordering, None)?;
+    let pool = AdjustablePool::new(input_bytes + MERGE_BYTES);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering,
+        256,
+        MERGE_BYTES,
+        usize::MAX, // Enter in-place concat branch and fall back to merge.
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    assert_eq!(pool.reserved(), pool.capacity);
+    sorter.sort_and_spill_in_mem_batches().await?;
+    assert!(pool.state.lock().unwrap().denied > 0);
+    assert_eq!(pool.reserved(), MERGE_BYTES);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+/// Zero-copy slices of one parent batch should estimate temporary concatenation
+/// copy size from `get_sliced_size()`, not by multiplying the full parent buffer
+/// capacity by the number of slices.
+#[tokio::test]
+async fn test_in_mem_sort_zero_copy_slices_concat_succeeds() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    let total_rows = 4096usize;
+    let slice_count = 8usize;
+    let slice_rows = total_rows / slice_count;
+    let parent = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(
+            (0..total_rows as i32).rev(),
+        ))],
+    )?;
+    let batches: Vec<RecordBatch> = (0..slice_count)
+        .map(|i| parent.slice(i * slice_rows, slice_rows))
+        .collect();
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+    let expected = sort_batch(&parent, &ordering, None)?;
+
+    let mut counter = RecordBatchMemoryCounter::new();
+    let buffered_bytes: usize = batches
+        .iter()
+        .map(|b| get_reserved_bytes_for_next_record_batch(b, Some(&mut counter)))
+        .sum::<Result<usize>>()?;
+    let sliced_sum: usize = batches
+        .iter()
+        .map(RecordBatch::get_sliced_size)
+        .sum::<Result<usize>>()?;
+    let parent_sum: usize = batches.iter().map(get_record_batch_memory_size).sum();
+    let concat_bytes =
+        get_reserved_bytes_for_record_batch(&concat_batches(&schema, &batches)?)?;
+    // Pool fits `buffered_bytes + sliced_sum`, but is far smaller than
+    // `buffered_bytes + parent_sum`.
+    let pool_capacity = buffered_bytes + sliced_sum;
+    assert!(pool_capacity < buffered_bytes + parent_sum);
+
+    let pool = AdjustablePool::new(pool_capacity);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering,
+        256,
+        0,
+        usize::MAX,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    let stream = sorter.sort().await?;
+    assert_eq!(pool.state.lock().unwrap().denied, 0);
+    assert_eq!(pool.reserved(), concat_bytes);
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+/// Shared helper: 6 clones of a descending Int32 batch under a tight
+/// `AdjustablePool` that rejects optional concatenation while permitting
+/// multi-batch in-memory merge with zero spills and zero unchecked growth.
+async fn run_shared_buffer_concat_oom_fallback_case(
+    threshold_from_buffered: impl FnOnce(usize) -> usize,
+) -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    let rows_per_batch = 1024usize;
+    let base = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(
+            (0..rows_per_batch as i32).rev(),
+        ))],
+    )?;
+    let batches = vec![base; 6];
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+
+    let mut counter = RecordBatchMemoryCounter::new();
+    let buffered_bytes: usize = batches
+        .iter()
+        .map(|b| get_reserved_bytes_for_next_record_batch(b, Some(&mut counter)))
+        .sum::<Result<usize>>()?;
+    let concat_bytes =
+        get_reserved_bytes_for_record_batch(&concat_batches(&schema, &batches)?)?;
+    let single_batch_bytes = get_record_batch_memory_size(&batches[0]);
+    let pool_size = buffered_bytes + single_batch_bytes * 2;
+    assert!(concat_bytes > pool_size);
+
+    let pool = AdjustablePool::new(pool_size);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering,
+        256,
+        single_batch_bytes / 2,
+        threshold_from_buffered(buffered_bytes),
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    let stream = sorter.sort().await?;
+    assert_eq!(sorter.spill_count(), 0);
+    assert!(pool.state.lock().unwrap().denied > 0);
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_mem_sort_in_place_concat_oom_falls_back() -> Result<()> {
+    run_shared_buffer_concat_oom_fallback_case(|buffered| buffered * 2).await
+}
+
+#[tokio::test]
+async fn test_in_mem_sort_coalesce_runs_oom_falls_back() -> Result<()> {
+    run_shared_buffer_concat_oom_fallback_case(|buffered| buffered / 2).await
+}
+
+/// Dropping a coalesced group must release its non-shared reservation
+/// immediately so subsequent groups still fit in a tight pool, while keeping
+/// shared parent buffers reserved until the last referencing group drops.
+#[tokio::test]
+async fn test_coalesce_runs_releases_dropped_group_reservation_across_groups()
+-> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+
+    // Case 1: 4 independent groups of 2 batches each; pool only has headroom
+    // for one group's temporary copy at a time.
+    let batches: Vec<RecordBatch> = (0..8)
+        .map(|g| {
+            let start = g * 1024;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from_iter_values(
+                    (start..start + 1024).rev(),
+                ))],
+            )
+            .map_err(Into::into)
+        })
+        .collect::<Result<_>>()?;
+    let single_reserved = get_reserved_bytes_for_record_batch(&batches[0])?;
+    let single_sliced = batches[0].get_sliced_size()?;
+    let group_reserved = single_reserved * 2;
+    let group_copy = single_sliced * 2;
+    let total_buffered = single_reserved * batches.len();
+    let pool = AdjustablePool::new(total_buffered + group_copy);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        256,
+        0,
+        group_reserved,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in batches {
+        sorter.insert_batch(batch).await?;
+    }
+
+    let buffered = std::mem::take(&mut sorter.in_mem_batches);
+    let runs = sorter.coalesce_in_mem_batches_into_runs(buffered)?;
+    assert_eq!(
+        runs.len(),
+        4,
+        "all 4 groups should coalesce once earlier groups release their reservation"
+    );
+    assert_eq!(pool.state.lock().unwrap().denied, 0);
+    let expected_runs_bytes: usize = runs
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .sum::<Result<usize>>()?;
+    assert_eq!(sorter.used(), expected_runs_bytes);
+    drop(runs);
+    drop(sorter);
+    assert_released(&pool, &runtime).await;
+
+    // Case 2: 4 zero-copy slices of one parent split into 2 groups; the shared
+    // parent buffer stays reserved across group 1 and is released after group 2.
+    let parent = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values((0..4096i32).rev()))],
+    )?;
+    let slices: Vec<RecordBatch> = (0..4).map(|i| parent.slice(i * 1024, 1024)).collect();
+    let mut counter = RecordBatchMemoryCounter::new();
+    let first_group_bytes: usize = slices[..2]
+        .iter()
+        .map(|b| get_reserved_bytes_for_next_record_batch(b, Some(&mut counter)))
+        .sum::<Result<usize>>()?;
+    let second_group_bytes: usize = slices[2..]
+        .iter()
+        .map(|b| get_reserved_bytes_for_next_record_batch(b, Some(&mut counter)))
+        .sum::<Result<usize>>()?;
+    let total_sliced_buffered = first_group_bytes + second_group_bytes;
+    let slice_group_copy: usize = slices[..2]
+        .iter()
+        .map(RecordBatch::get_sliced_size)
+        .sum::<Result<usize>>()?;
+    // Peak occurs during group 2: group 1's merged run + shared parent + group 2's
+    // sliced budget + group 2's temporary copy.
+    let shared_pool = AdjustablePool::new(total_sliced_buffered + slice_group_copy * 3);
+    let shared_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&shared_pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut shared_sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering,
+        256,
+        0,
+        first_group_bytes,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&shared_runtime),
+    )?;
+    for slice in slices {
+        shared_sorter.insert_batch(slice).await?;
+    }
+    let buffered = std::mem::take(&mut shared_sorter.in_mem_batches);
+    let runs = shared_sorter.coalesce_in_mem_batches_into_runs(buffered)?;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(shared_pool.state.lock().unwrap().denied, 0);
+    let expected_shared_runs_bytes: usize = runs
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .sum::<Result<usize>>()?;
+    assert_eq!(shared_sorter.used(), expected_shared_runs_bytes);
+    // Peak while group 1 was merged must have retained the shared parent still
+    // referenced by group 2, so peak strictly exceeds the final footprint.
+    assert!(shared_pool.state.lock().unwrap().peak > expected_shared_runs_bytes);
+    drop(runs);
+    drop(shared_sorter);
+    assert_released(&shared_pool, &shared_runtime).await;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FailingTryGrowPool {
+    fail_on_call: usize,
+    wrapped_oom: bool,
+    state: Mutex<(usize, usize)>,
+}
+
+impl FailingTryGrowPool {
+    fn new(fail_on_call: usize, wrapped_oom: bool) -> Arc<Self> {
+        Arc::new(Self {
+            fail_on_call,
+            wrapped_oom,
+            state: Mutex::new((0, 0)),
+        })
+    }
+}
+
+impl Display for FailingTryGrowPool {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FailingTryGrowPool")
+    }
+}
+
+impl MemoryPool for FailingTryGrowPool {
+    fn name(&self) -> &str {
+        "FailingTryGrowPool"
+    }
+
+    fn grow(&self, _: &MemoryReservation, additional: usize) {
+        self.state.lock().unwrap().0 += additional;
+    }
+
+    fn shrink(&self, _: &MemoryReservation, shrink: usize) {
+        self.state.lock().unwrap().0 -= shrink;
+    }
+
+    fn try_grow(&self, _: &MemoryReservation, additional: usize) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        if state.1 == self.fail_on_call {
+            return if self.wrapped_oom {
+                Err(DataFusionError::ResourcesExhausted("pool full".into())
+                    .context("wrapped oom"))
+            } else {
+                Err(DataFusionError::Internal("unexpected pool error".into()))
+            };
+        }
+        state.0 += additional;
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.state.lock().unwrap().0
+    }
+}
+
+#[test]
+fn test_try_concat_batches_handles_wrapped_oom_and_propagates_non_oom() -> Result<()> {
+    let batches = [
+        record_batch!(("a", Int32, [1, 2]))?,
+        record_batch!(("a", Int32, [3, 4]))?,
+    ];
+    let schema = batches[0].schema();
+
+    for (fail_on_call, wrapped_oom) in [(1, true), (2, true), (1, false), (2, false)] {
+        let pool = FailingTryGrowPool::new(fail_on_call, wrapped_oom);
+        let mut reservation = MemoryConsumer::new("test")
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        reservation.grow(100);
+
+        let res = try_concat_batches_with_reservation(
+            &schema,
+            &batches,
+            &mut reservation,
+            |merged| {
+                // Force a second `try_grow` inside `try_resize` when testing call #2.
+                Ok(get_reserved_bytes_for_record_batch(merged)? + 10_000)
+            },
+        );
+        if wrapped_oom {
+            assert!(res?.is_none());
+        } else {
+            assert!(matches!(res.unwrap_err(), DataFusionError::Internal(_)));
+        }
+        assert_eq!(reservation.size(), 100);
+        assert_eq!(pool.reserved(), 100);
+    }
+
     Ok(())
 }
 
