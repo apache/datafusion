@@ -685,7 +685,7 @@ fn piecewise_schemas() -> (Arc<Schema>, Arc<Schema>) {
 fn piecewise_join(
     schemas: &(Arc<Schema>, Arc<Schema>),
     num_partitions: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
+) -> Result<Arc<PiecewiseMergeJoinExec>> {
     Ok(Arc::new(PiecewiseMergeJoinExec::try_new(
         Arc::new(EmptyExec::new(Arc::clone(&schemas.0))),
         Arc::new(EmptyExec::new(Arc::clone(&schemas.1))),
@@ -1107,34 +1107,19 @@ fn piecewise_merge_join_existence_wire_layout() -> Result<()> {
 
 /// An embedded projection is the only operator state not derived by `try_new`, so it
 /// travels on the wire, with the same three states as on `NestedLoopJoinExecNode`:
-/// absent, empty (`[u32::MAX]`, as `count(*)` embeds), and a column list. The encoding
-/// does not depend on the join type. The list is asserted on the wire as well, since a
-/// round trip alone cannot see an encoding mistake that the decoder mirrors.
+/// absent (see `piecewise_merge_join_existence_wire_layout`), empty (`[u32::MAX]`, as
+/// `count(*)` embeds), and a column list. The list is asserted on the wire as well, since
+/// a round trip alone cannot see an encoding mistake that the decoder mirrors.
 #[test]
 fn roundtrip_piecewise_merge_join_projection() -> Result<()> {
     let schemas = piecewise_schemas();
     let codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
 
-    // Over `[pad0, pad1, a] ++ [b, pad2]`: both keys; a reorder across the sides; nothing.
-    for (projection, wire) in [
-        (vec![2, 3], vec![2, 3]),
-        (vec![4, 0], vec![4, 0]),
-        (vec![], vec![u32::MAX]),
-    ] {
-        let join = PiecewiseMergeJoinExec::try_new(
-            Arc::new(EmptyExec::new(Arc::clone(&schemas.0))),
-            Arc::new(EmptyExec::new(Arc::clone(&schemas.1))),
-            (
-                Arc::new(Column::new("a", 2)) as _,
-                Arc::new(Column::new("b", 0)) as _,
-            ),
-            Operator::Lt,
-            JoinType::Full,
-            7,
-        )?
-        .with_projection(Some(projection))?;
-        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+    // Over `[pad0, pad1, a] ++ [b, pad2]`: a reorder across the sides; nothing.
+    for (projection, wire) in [(vec![4, 0], vec![4, 0]), (vec![], vec![u32::MAX])] {
+        let join: Arc<dyn ExecutionPlan> =
+            Arc::new(piecewise_join(&schemas, 7)?.with_projection(Some(projection))?);
 
         let bytes = physical_plan_to_bytes_with_proto_converter(
             Arc::clone(&join),

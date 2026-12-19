@@ -5,10 +5,11 @@
 use arrow::array::Array;
 use arrow::{
     array::{ArrayRef, RecordBatch},
-    compute::{concat, concat_batches},
+    compute::concat,
 };
 use arrow_schema::{SchemaRef, SortOptions};
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     JoinSide, Result, internal_datafusion_err, internal_err, not_impl_err, project_schema,
 };
@@ -43,7 +44,10 @@ use crate::joins::piecewise_merge_join::existence_join::{
 };
 use crate::joins::piecewise_merge_join::right_existence_join::RightExistencePWMJStream;
 use crate::joins::piecewise_merge_join::utils::is_right_existence_join;
-use crate::joins::utils::{asymmetric_join_output_partitioning, is_existence_join};
+use crate::joins::utils::{
+    JoinProjectionSplit, asymmetric_join_output_partitioning, concat_build_batches,
+    is_existence_join,
+};
 use crate::metrics::MetricsSet;
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
 use crate::{
@@ -1137,28 +1141,20 @@ impl JoinProjection {
         join_schema: &SchemaRef,
         streamed_schema: &SchemaRef,
     ) -> Result<Self> {
+        // The buffered side is the join schema's left side
         let num_buffered = join_schema.fields().len() - streamed_schema.fields().len();
-
-        // Sorted, `kept` is also the order the stream builds columns in: the kept
-        // buffered columns, then the kept streamed ones.
-        let mut kept = indices.to_vec();
-        kept.sort_unstable();
-        kept.dedup();
-        let reorder: Option<Vec<usize>> = (kept[..] != indices[..]).then(|| {
-            indices
-                .iter()
-                .map(|i| kept.partition_point(|k| k < i))
-                .collect()
-        });
-        let split = kept.partition_point(|&i| i < num_buffered);
-        let streamed_columns: Vec<usize> =
-            kept.drain(split..).map(|i| i - num_buffered).collect();
+        let JoinProjectionSplit {
+            left_columns: buffered_columns,
+            right_columns: streamed_columns,
+            reorder,
+            ..
+        } = JoinProjectionSplit::new(&indices, num_buffered);
 
         Ok(Self {
             streamed_schema: Arc::new(streamed_schema.project(&streamed_columns)?),
             reorder,
             indices,
-            buffered_columns: kept,
+            buffered_columns,
             streamed_columns,
         })
     }
@@ -1176,7 +1172,7 @@ async fn build_buffered_data(
 
     // Combine batches and record number of rows
     let initial = (Vec::new(), metrics, reservation);
-    let (batches, metrics, reservation) = buffered
+    let (mut batches, metrics, mut reservation) = buffered
         .try_fold(initial, |mut acc, batch| async {
             let batch_size = get_record_batch_memory_size(&batch);
             acc.2.try_grow(batch_size)?;
@@ -1189,7 +1185,16 @@ async fn build_buffered_data(
         })
         .await?;
 
-    let single_batch = concat_batches(&schema, batches.iter())?;
+    // The reservation holds only the inputs so far, and the copy is reserved before
+    // it is made.
+    let inputs_reserved = reservation.size();
+    let single_batch = concat_build_batches(
+        &schema,
+        &mut batches,
+        inputs_reserved,
+        &mut reservation,
+        &metrics,
+    )?;
     drop(batches);
 
     // Evaluate physical expression on the buffered side.
@@ -1203,9 +1208,11 @@ async fn build_buffered_data(
     };
 
     // The input batches and the unkept columns are gone, so the reservation and the
-    // metric come down to what the join holds from here on: the batch and its keys.
-    let size_estimation = get_record_batch_memory_size(&single_batch)
-        + buffered_values.get_array_memory_size();
+    // metric come down to what the join holds from here on: the batch and its keys. A
+    // key that is a plain column shares buffers with the batch, which are counted once.
+    let mut counter = RecordBatchMemoryCounter::new();
+    let size_estimation = counter.count_batch(&single_batch)
+        + counter.count_array(buffered_values.as_ref());
     reservation.try_resize(size_estimation)?;
     metrics.build_mem_used.set(size_estimation);
 

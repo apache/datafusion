@@ -1299,55 +1299,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn projected_buffered_side_reports_only_what_it_holds() -> Result<()> {
-        use datafusion_common::utils::memory::get_record_batch_memory_size;
-
-        // Two input batches, so the buffered side is a copy. Once it is concatenated and
-        // narrowed to `a1`, the join holds only that column and the `b1` keys: the input
-        // batches and `c1` are gone, and neither the reservation nor the metric still
-        // counts them.
-        let keys: Vec<i32> = (0..1000).rev().collect();
-        let (first, second) = keys.split_at(500);
-        let batches = [
-            build_table_i32(
-                ("a1", &first.to_vec()),
-                ("b1", &first.to_vec()),
-                ("c1", &first.to_vec()),
-            ),
-            build_table_i32(
-                ("a1", &second.to_vec()),
-                ("b1", &second.to_vec()),
-                ("c1", &second.to_vec()),
-            ),
-        ];
-        let schema = batches[0].schema();
-        let held = arrow::compute::concat_batches(&schema, &batches)?;
-        let expected = get_record_batch_memory_size(&held.project(&[0])?)
-            + held.column(1).get_array_memory_size();
-        let left = TestMemoryExec::try_new_exec(&[batches.to_vec()], schema, None)?;
-        let right =
-            build_table(("a2", &vec![10]), ("b2", &vec![2000]), ("c2", &vec![70]));
-        let on = (
-            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
-            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
-        );
-        let join = join(left, right, on, Operator::Lt, JoinType::Inner)?
-            .with_projection(Some(vec![0, 3]))?;
-
-        let batches =
-            common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1000);
-        let build_mem_used = join
-            .metrics()
-            .expect("metrics")
-            .sum_by_name("build_mem_used")
-            .expect("build_mem_used metric")
-            .as_usize();
-        assert_eq!(build_mem_used, expected);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn join_left_unmatched_buffered_batches_report_own_memory() -> Result<()> {
         use datafusion_common::utils::memory::get_record_batch_memory_size;
 

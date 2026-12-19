@@ -21,7 +21,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::expressions::BinaryExpr;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
@@ -29,10 +29,9 @@ use datafusion::physical_plan::joins::{
     SortMergeJoinExec,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, common};
+use datafusion::physical_plan::{collect, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{NullEquality, ScalarValue};
-use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -1998,15 +1997,6 @@ async fn pwmj_collect_id_pairs(
     task_ctx: Arc<TaskContext>,
     payload: &DataType,
 ) -> Vec<(Option<i32>, Option<i32>)> {
-    let streams = (0..plan.output_partitioning().partition_count())
-        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)).unwrap())
-        .collect::<Vec<_>>();
-    let per_partition =
-        futures::future::join_all(streams.into_iter().map(|stream| {
-            SpawnedTask::spawn(async move { common::collect(stream).await })
-        }))
-        .await;
-
     let id_column = |batch: &RecordBatch, col: usize| {
         batch
             .column(col)
@@ -2017,24 +2007,27 @@ async fn pwmj_collect_id_pairs(
     };
 
     let mut pairs = Vec::new();
-    for batches in per_partition {
-        for batch in batches.unwrap().unwrap() {
-            let left = id_column(&batch, 0);
-            pwmj_check_payload(&batch, 0, 2, payload);
-            // Left is (id, k, p), so the right side's `id` follows it -- when there is one.
-            let right = (batch.num_columns() > 3).then(|| {
-                pwmj_check_payload(&batch, 3, 5, payload);
-                id_column(&batch, 3)
-            });
-            for row in 0..batch.num_rows() {
-                pairs.push((
-                    left.is_valid(row).then(|| left.value(row)),
-                    right
-                        .as_ref()
-                        .filter(|r| r.is_valid(row))
-                        .map(|r| r.value(row)),
-                ));
-            }
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let left = id_column(&batch, 0);
+        pwmj_check_payload(&batch, 0, 2, payload);
+        // Left is (id, k, p), so the right side's `id` follows it -- when there is one.
+        let right = (batch.num_columns() > 3).then(|| {
+            pwmj_check_payload(&batch, 3, 5, payload);
+            id_column(&batch, 3)
+        });
+        for row in 0..batch.num_rows() {
+            pairs.push((
+                left.is_valid(row).then(|| left.value(row)),
+                right
+                    .as_ref()
+                    .filter(|r| r.is_valid(row))
+                    .map(|r| r.value(row)),
+            ));
         }
     }
     pairs.sort_unstable();
@@ -2050,34 +2043,28 @@ async fn pwmj_collect_mark_pairs(
     task_ctx: Arc<TaskContext>,
     payload: &DataType,
 ) -> Vec<(i32, bool)> {
-    let streams = (0..plan.output_partitioning().partition_count())
-        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)).unwrap())
-        .collect::<Vec<_>>();
-    let per_partition =
-        futures::future::join_all(streams.into_iter().map(|stream| {
-            SpawnedTask::spawn(async move { common::collect(stream).await })
-        }))
-        .await;
-
     let mut pairs = Vec::new();
-    for batches in per_partition {
-        for batch in batches.unwrap().unwrap() {
-            let id = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            pwmj_check_payload(&batch, 0, 2, payload);
-            // `mark` is always the last column: it is appended after either side's own
-            // columns (see `build_join_schema`).
-            let mark = batch
-                .column(batch.num_columns() - 1)
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                pairs.push((id.value(row), mark.value(row)));
-            }
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let id = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        pwmj_check_payload(&batch, 0, 2, payload);
+        // `mark` is always the last column: it is appended after either side's own
+        // columns (see `build_join_schema`).
+        let mark = batch
+            .column(batch.num_columns() - 1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            pairs.push((id.value(row), mark.value(row)));
         }
     }
     pairs.sort_unstable();
@@ -2195,6 +2182,12 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
 
         for op in ops {
             for join_type in join_types {
+                let context = format!(
+                    "key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
+                     nparts={nparts} buffered_nparts={buffered_nparts} projection={projection:?} \
+                     left_keys={left_keys:?} right_keys={right_keys:?}",
+                    std::any::type_name::<K>(),
+                );
                 // Fanned out only for the right existence joins, whose buffered side is
                 // folded one partition per task and then combined -- a reduction the
                 // single-partition shape below never reaches.
@@ -2246,14 +2239,7 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                     )
                     .await;
 
-                    assert_eq!(
-                        got,
-                        want,
-                        "mismatch key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
-                         nparts={nparts} buffered_nparts={buffered_nparts} \
-                         left_keys={left_keys:?} right_keys={right_keys:?}",
-                        std::any::type_name::<K>(),
-                    );
+                    assert_eq!(got, want, "mismatch {context}");
                     continue;
                 }
 
@@ -2288,14 +2274,7 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                 )
                 .await;
 
-                assert_eq!(
-                    got,
-                    want,
-                    "mismatch key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
-                     nparts={nparts} buffered_nparts={buffered_nparts} \
-                     left_keys={left_keys:?} right_keys={right_keys:?}",
-                    std::any::type_name::<K>(),
-                );
+                assert_eq!(got, want, "mismatch {context}");
 
                 if !matches!(
                     join_type,
@@ -2323,12 +2302,6 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                     join_type,
                     Some(projection.clone()),
                 );
-                let context = format!(
-                    "key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
-                     nparts={nparts} projection={projection:?} \
-                     left_keys={left_keys:?} right_keys={right_keys:?}",
-                    std::any::type_name::<K>(),
-                );
                 assert_eq!(got.schema(), want.schema(), "schema mismatch {context}");
                 assert_eq!(
                     pwmj_collect_rows(got, Arc::clone(task_ctx)).await,
@@ -2348,32 +2321,26 @@ async fn pwmj_collect_rows(
     plan: Arc<dyn ExecutionPlan>,
     task_ctx: Arc<TaskContext>,
 ) -> Vec<String> {
-    let streams = (0..plan.output_partitioning().partition_count())
-        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)).unwrap())
-        .collect::<Vec<_>>();
-    let per_partition =
-        futures::future::join_all(streams.into_iter().map(|stream| {
-            SpawnedTask::spawn(async move { common::collect(stream).await })
-        }))
-        .await;
-
     let options = FormatOptions::default().with_null("NULL");
     let mut rows = Vec::new();
-    for batches in per_partition {
-        for batch in batches.unwrap().unwrap() {
-            let formatters = batch
-                .columns()
-                .iter()
-                .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).unwrap())
-                .collect::<Vec<_>>();
-            for row in 0..batch.num_rows() {
-                rows.push(
-                    formatters
-                        .iter()
-                        .map(|f| f.value(row).to_string())
-                        .join("|"),
-                );
-            }
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let formatters = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).unwrap())
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            rows.push(
+                formatters
+                    .iter()
+                    .map(|f| f.value(row).to_string())
+                    .join("|"),
+            );
         }
     }
     rows.sort_unstable();
