@@ -1141,7 +1141,7 @@ async fn parquet_recursive_projection_pushdown() -> Result<()> {
           ProjectionExec: expr=[CAST(id@0 AS Int64;N) as id, CAST(1 AS Int64;N) as level]
             FilterExec: id@0 = 1
               RepartitionExec: partitioning=RoundRobinBatch(NUM_CORES), input_partitions=1
-                DataSourceExec: file_groups={1 group: [[TMP_DIR/hierarchy.parquet]]}, projection=[id], file_type=parquet, predicate=id@0 = 1, pruning_predicate=id_null_count@2 != row_count@3 AND id_min@0 <= 1 AND 1 <= id_max@1, required_guarantees=[id in (1)]
+                DataSourceExec: file_groups={1 group: [[TMP_DIR/hierarchy.parquet]]}, projection=[id], file_type=parquet, predicate=id@0 = 1, pruning_predicate=id_null_count@3 != row_count@4 AND id_min@0 <= 1 AND 1 <= id_max@1 AND id_contained@2, required_guarantees=[id in (1)]
         CoalescePartitionsExec
           ProjectionExec: expr=[id@0 + 1 as id, level@1 + 1 as level]
             FilterExec: id@0 < 10
