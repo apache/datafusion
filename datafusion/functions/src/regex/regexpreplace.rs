@@ -1546,6 +1546,25 @@ mod tests {
         assert_eq!(res_view.value(2), "short_NEW_VALUE");
         assert_eq!(res_view.value(3), "");
         assert!(res_view.is_null(4));
+
+        // 5. Unmatched optional capture group 1 in the direct-extraction fast
+        // path returns `""` (not a slice of the input) and drops input buffers.
+        let optional_group = StringViewArray::from(vec![
+            "prefix/very_long_tail_that_lives_in_a_buffer",
+            "prefix-opt/another_very_long_tail_in_a_buffer",
+        ]);
+        assert!(!optional_group.data_buffers().is_empty());
+        let res = regexp_replace_static_pattern_replace::<i32>(&[
+            Arc::new(optional_group),
+            Arc::new(StringViewArray::from(vec![r"^prefix(?:-([^/]+))?/.*$"])),
+            Arc::new(StringViewArray::from(vec![r"\1"])),
+        ])
+        .unwrap();
+        res.to_data().validate_full().unwrap();
+        let res_view = res.as_string_view();
+        assert_eq!(res_view.value(0), "");
+        assert_eq!(res_view.value(1), "opt");
+        assert!(res_view.data_buffers().is_empty());
     }
 
     #[test]

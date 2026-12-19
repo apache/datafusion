@@ -241,7 +241,14 @@ fn specialize(
     scalar_arguments: &[Option<&ScalarValue>],
 ) -> Arc<ScalarUDF> {
     match fun.with_scalar_args(ScalarArgs::new(scalar_arguments)) {
-        Some(specialized) => Arc::new(specialized),
+        Some(specialized) => {
+            debug_assert_eq!(specialized.name(), fun.name());
+            debug_assert_eq!(
+                (specialized.inner().as_ref() as &dyn std::any::Any).type_id(),
+                (fun.inner().as_ref() as &dyn std::any::Any).type_id(),
+            );
+            Arc::new(specialized)
+        }
         None => fun,
     }
 }
