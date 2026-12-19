@@ -46,21 +46,20 @@
 //! ```
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, DynComparator, make_comparator};
-use arrow::buffer::NullBuffer;
-use arrow::compute::{SortOptions, filter, filter_record_batch};
+use arrow::array::{DynComparator, make_comparator};
+use arrow::compute::SortOptions;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
-    JoinSide, NullEquality, Result, assert_or_internal_err, float_semantics, internal_err,
+    JoinSide, NullEquality, Result, assert_or_internal_err, internal_err,
 };
 use datafusion_expr::Operator;
-use datafusion_physical_expr::PhysicalExprRef;
 
-use super::AsOfMatchExpr;
+use super::input::EvaluatedBatch;
 use super::output::AsOfOutput;
-use crate::joins::utils::{ColumnIndex, JoinKeyComparator, matchable_join_keys};
+use crate::joins::utils::{ColumnIndex, JoinKeyComparator};
 
 pub(super) enum JoinStep {
     NeedInput(JoinSide),
@@ -125,19 +124,17 @@ pub(super) struct AsOfProcessor {
 
 impl AsOfProcessor {
     pub(super) fn new(
-        left_keys: Vec<PhysicalExprRef>,
-        right_keys: Vec<PhysicalExprRef>,
-        match_condition: AsOfMatchExpr,
+        num_keys: usize,
+        op: Operator,
         schema: SchemaRef,
         column_indices: Vec<ColumnIndex>,
         batch_size: usize,
     ) -> Self {
-        let comparisons = Comparisons::new(left_keys.len());
         Self {
-            left: Cursor::new(JoinSide::Left, left_keys, match_condition.left),
-            right: Cursor::new(JoinSide::Right, right_keys, match_condition.right),
-            op: match_condition.op,
-            comparisons,
+            left: Cursor::new(JoinSide::Left),
+            right: Cursor::new(JoinSide::Right),
+            op,
+            comparisons: Comparisons::new(num_keys),
             right_matches: Vec::new(),
             output: AsOfOutput::new(schema, column_indices, batch_size),
         }
@@ -169,11 +166,11 @@ impl AsOfProcessor {
         })
     }
 
-    /// Accept a requested batch, or EOF, only after that side's batch is drained.
+    /// Accept the next evaluated batch, or EOF, after draining the requested side.
     pub(super) fn push_batch(
         &mut self,
         side: JoinSide,
-        batch: Option<RecordBatch>,
+        batch: Option<Arc<EvaluatedBatch>>,
     ) -> Result<()> {
         // Buffered matches index the batches being replaced.
         debug_assert!(self.right_matches.is_empty());
@@ -404,7 +401,7 @@ impl AsOfProcessor {
         let right = if self.matches_before_cursor() {
             self.right.batch_before()
         } else {
-            self.right.batch.as_ref()
+            self.right.batch.as_deref()
         };
         // Every left row before the cursor has a match, buffered or already output.
         let left_start = self.left.row - self.right_matches.len();
@@ -419,63 +416,31 @@ impl AsOfProcessor {
     }
 }
 
-struct EvaluatedBatch {
-    id: usize,
-    payload: RecordBatch,
-    keys: Vec<ArrayRef>,
-    match_key: ArrayRef,
-    /// Combined logical validity of equality keys and the match key. Always
-    /// `None` on the right side, which drops rows with a null key on load.
-    matchable: Option<NullBuffer>,
-}
-
-impl EvaluatedBatch {
-    fn num_rows(&self) -> usize {
-        self.payload.num_rows()
-    }
-
-    fn is_matchable(&self, row: usize) -> bool {
-        self.matchable
-            .as_ref()
-            .is_none_or(|valid| valid.is_valid(row))
-    }
-}
-
 /// One input's loaded batches and its position in them.
 struct Cursor {
     side: JoinSide,
-    key_exprs: Vec<PhysicalExprRef>,
-    match_expr: PhysicalExprRef,
     /// Stays loaded after it is exhausted, until a non-empty batch replaces it.
-    batch: Option<EvaluatedBatch>,
+    batch: Option<Arc<EvaluatedBatch>>,
     /// Right side only: the batch before `batch`, it's needed when the match is the
     /// last row of previous batch.
-    prev_batch: Option<EvaluatedBatch>,
+    prev_batch: Option<Arc<EvaluatedBatch>>,
     /// Indexes `batch`.
     row: usize,
     eof: bool,
-    next_batch_id: usize,
 }
 
 impl Cursor {
-    fn new(
-        side: JoinSide,
-        key_exprs: Vec<PhysicalExprRef>,
-        match_expr: PhysicalExprRef,
-    ) -> Self {
+    fn new(side: JoinSide) -> Self {
         Self {
             side,
-            key_exprs,
-            match_expr,
             batch: None,
             prev_batch: None,
             row: 0,
             eof: false,
-            next_batch_id: 0,
         }
     }
 
-    fn push_batch(&mut self, batch: Option<RecordBatch>) -> Result<()> {
+    fn push_batch(&mut self, batch: Option<Arc<EvaluatedBatch>>) -> Result<()> {
         assert_or_internal_err!(
             self.current_batch_exhausted() && !self.eof,
             "ASOF input must be exhausted before loading another batch"
@@ -484,64 +449,13 @@ impl Cursor {
             self.eof = true;
             return Ok(());
         };
-        // A batch without rows leaves the cursor at the end of the loaded one.
-        let Some(batch) = self.evaluate_batch(batch)? else {
-            return Ok(());
-        };
+        debug_assert!(batch.num_rows() > 0);
         let exhausted = self.batch.replace(batch);
         if self.side == JoinSide::Right {
             self.prev_batch = exhausted;
         }
         self.row = 0;
         Ok(())
-    }
-
-    /// Evaluates the key expressions, or returns `None` if no row remains.
-    ///
-    /// For right side, nulls will get filtered at this step.
-    fn evaluate_batch(
-        &mut self,
-        mut payload: RecordBatch,
-    ) -> Result<Option<EvaluatedBatch>> {
-        if payload.num_rows() == 0 {
-            return Ok(None);
-        }
-        let mut keys = self
-            .key_exprs
-            .iter()
-            .map(|expr| expr.evaluate(&payload)?.into_array(payload.num_rows()))
-            .collect::<Result<Vec<_>>>()?;
-        let match_key = self
-            .match_expr
-            .evaluate(&payload)?
-            .into_array(payload.num_rows())?;
-        // SQL treats signed zero as equal, unlike Arrow's ordering comparator.
-        keys.push(float_semantics::normalize(match_key));
-        let mut matchable = matchable_join_keys(&keys, NullEquality::NullEqualsNothing);
-        if self.side == JoinSide::Right
-            && let Some(valid) = matchable.take()
-        {
-            // A right row with a null key matches nothing. Dropping it makes the
-            // row before the cursor always a comparable row.
-            let valid = BooleanArray::new(valid.into_inner(), None);
-            payload = filter_record_batch(&payload, &valid)?;
-            if payload.num_rows() == 0 {
-                return Ok(None);
-            }
-            for key in &mut keys {
-                *key = filter(key, &valid)?;
-            }
-        }
-        let match_key = keys.pop().expect("the match key was pushed last");
-        let batch = EvaluatedBatch {
-            id: self.next_batch_id,
-            payload,
-            keys,
-            match_key,
-            matchable,
-        };
-        self.next_batch_id += 1;
-        Ok(Some(batch))
     }
 
     fn current_batch_exhausted(&self) -> bool {
@@ -551,15 +465,17 @@ impl Cursor {
     }
 
     fn batch(&self) -> &EvaluatedBatch {
-        self.batch.as_ref().expect("ASOF cursor has a loaded batch")
+        self.batch
+            .as_deref()
+            .expect("ASOF cursor has a loaded batch")
     }
 
     /// The batch that holds the row before the cursor.
     fn batch_before(&self) -> Option<&EvaluatedBatch> {
         if self.row > 0 {
-            self.batch.as_ref()
+            self.batch.as_deref()
         } else {
-            self.prev_batch.as_ref()
+            self.prev_batch.as_deref()
         }
     }
 
@@ -571,7 +487,7 @@ impl Cursor {
             let last = batch.num_rows() - 1;
             Some((batch, self.row.checked_sub(1).unwrap_or(last)))
         } else {
-            let batch = self.batch.as_ref()?;
+            let batch = self.batch.as_deref()?;
             (self.row < batch.num_rows()).then_some((batch, self.row))
         }
     }
@@ -689,16 +605,19 @@ impl Comparisons {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
-    use arrow::array::{AsArray, Int32Array};
+    use arrow::array::{ArrayRef, AsArray, Int32Array};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
-    use datafusion_physical_expr::expressions::Column;
 
-    fn batch(ts: &[i32]) -> Option<RecordBatch> {
+    fn batch(id: usize, ts: &[i32]) -> Option<Arc<EvaluatedBatch>> {
         let ts: ArrayRef = Arc::new(Int32Array::from(ts.to_vec()));
-        Some(RecordBatch::try_from_iter([("ts", ts)]).unwrap())
+        Some(Arc::new(EvaluatedBatch {
+            id,
+            payload: RecordBatch::try_from_iter([("ts", Arc::clone(&ts))]).unwrap(),
+            keys: vec![],
+            match_key: ts,
+            matchable: None,
+        }))
     }
 
     /// Renders a step the way the [`AsOfProcessor`] docs write it.
@@ -717,7 +636,6 @@ mod tests {
     /// Replays the example in the [`AsOfProcessor`] docs.
     #[test]
     fn processor_example() -> Result<()> {
-        let ts = || -> PhysicalExprRef { Arc::new(Column::new("ts", 0)) };
         let schema = Arc::new(Schema::new(vec![
             Field::new("left_ts", DataType::Int32, false),
             Field::new("right_ts", DataType::Int32, true),
@@ -726,26 +644,20 @@ mod tests {
             .map(|side| ColumnIndex { index: 0, side })
             .to_vec();
         // `left.ts >= right.ts`, no equality keys, `batch_size = 2`.
-        let mut processor = AsOfProcessor::new(
-            vec![],
-            vec![],
-            AsOfMatchExpr::new(ts(), Operator::GtEq, ts()),
-            schema,
-            column_indices,
-            2,
-        );
+        let mut processor =
+            AsOfProcessor::new(0, Operator::GtEq, schema, column_indices, 2);
 
         assert_eq!(step(&mut processor)?, "NeedInput(Left)");
-        processor.push_batch(JoinSide::Left, batch(&[4, 7]))?;
+        processor.push_batch(JoinSide::Left, batch(0, &[4, 7]))?;
         assert_eq!(step(&mut processor)?, "NeedInput(Right)");
-        processor.push_batch(JoinSide::Right, batch(&[2, 6]))?;
+        processor.push_batch(JoinSide::Right, batch(0, &[2, 6]))?;
         // (4, 2) is buffered; 7 is unresolved.
         assert_eq!(step(&mut processor)?, "NeedInput(Right)");
-        processor.push_batch(JoinSide::Right, batch(&[9]))?;
+        processor.push_batch(JoinSide::Right, batch(1, &[9]))?;
         assert_eq!(step(&mut processor)?, "Output([(4, 2), (7, 6)])");
         assert_eq!(step(&mut processor)?, "NeedInput(Left)");
 
-        processor.push_batch(JoinSide::Left, batch(&[10]))?;
+        processor.push_batch(JoinSide::Left, batch(1, &[10]))?;
         assert_eq!(step(&mut processor)?, "NeedInput(Right)");
         processor.push_batch(JoinSide::Right, None)?;
         // (10, 9) is buffered.

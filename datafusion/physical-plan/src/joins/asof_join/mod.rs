@@ -13,9 +13,8 @@
 //! left.ts <= right.ts  => smallest eligible right.ts
 //! ```
 //!
-//! The right input is collected and shared by all output partitions. The left
-//! input remains partitioned, and each partition performs an independent
-//! monotonic scan over the ordered right input.
+//! The right input is evaluated once and shared by all output partitions.
+//! Each left partition scans the evaluated right batches independently.
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`] requires a single right
 //! partition but leaves the left distribution unrestricted.
@@ -50,6 +49,7 @@ pub use exec::{AsOfJoinExec, AsOfMatchExpr};
 
 mod asof_processor;
 mod exec;
+mod input;
 mod output;
 mod stream;
 

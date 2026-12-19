@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::sync::Arc;
-
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{JoinSide, internal_err};
 use datafusion_execution::async_try_stream;
@@ -14,12 +12,11 @@ use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, Gauge, MetricBuil
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 use super::asof_processor::{AsOfProcessor, JoinStep};
-use super::exec::BroadcastRightInput;
+use super::input::EvaluatedBatchStream;
 
-#[derive(Clone)]
 pub(super) struct AsOfJoinMetrics {
     /// Standard output-row and elapsed-compute metrics.
-    baseline: BaselineMetrics,
+    pub(super) baseline: BaselineMetrics,
     /// Peak bytes retained for the shared right input.
     ///
     /// `peak_memory_usage` records this as `MetricValue::PeakMemoryUsage`; `Gauge`
@@ -40,11 +37,9 @@ impl AsOfJoinMetrics {
 /// Supplies input and observes output for one partition's synchronous processor.
 pub(super) struct AsOfJoinStream {
     pub(super) schema: SchemaRef,
-    pub(super) left: SendableRecordBatchStream,
-    pub(super) right: SendableRecordBatchStream,
+    pub(super) left: EvaluatedBatchStream,
+    pub(super) right: EvaluatedBatchStream,
     pub(super) processor: AsOfProcessor,
-    /// Retains the shared right batches and their memory reservation.
-    pub(super) _right_input: Arc<BroadcastRightInput>,
     pub(super) metrics: AsOfJoinMetrics,
 }
 
@@ -55,14 +50,13 @@ impl AsOfJoinStream {
             mut left,
             mut right,
             mut processor,
-            _right_input: right_input,
             metrics,
         } = self;
-        let baseline = metrics.baseline.clone();
+        let elapsed_compute = metrics.baseline.elapsed_compute().clone();
         let stream = async_try_stream(|mut emitter| async move {
             loop {
                 let step = {
-                    let _timer = metrics.baseline.elapsed_compute().timer();
+                    let _timer = elapsed_compute.timer();
                     processor.next_output_batch()?
                 };
                 match step {
@@ -76,17 +70,16 @@ impl AsOfJoinStream {
                                 );
                             }
                         };
-                        let _timer = metrics.baseline.elapsed_compute().timer();
+                        let _timer = elapsed_compute.timer();
                         processor.push_batch(side, batch)?;
                     }
                     JoinStep::Output(batch) => emitter.emit(batch).await,
                     JoinStep::Finished => break,
                 }
             }
-            drop(right_input);
             Ok(())
         });
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, baseline, None))
+        Box::pin(ObservedStream::new(stream, metrics.baseline, None))
     }
 }
