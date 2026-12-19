@@ -373,7 +373,7 @@ async fn comparison_directions_without_equality_keys() -> Result<()> {
     ");
 
     let successor =
-        exec_without_equality_keys(vec![7, 4, 1], vec![6, 4, 2], Operator::Lt)?;
+        exec_without_equality_keys(vec![1, 4, 7], vec![2, 4, 6], Operator::Lt)?;
     let successor = collect(successor, Arc::new(TaskContext::default())).await?;
     assert_snapshot!(batches_to_sort_string(&successor), @r"
     +----+-------+
