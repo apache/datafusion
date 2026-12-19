@@ -18,6 +18,9 @@ pub struct QueryBuilder {
     limit: Option<ast::Expr>,
     limit_by: Vec<ast::Expr>,
     offset: Option<ast::Offset>,
+    offset_writes: usize,
+    offset_scope_lost: bool,
+    distinct_offset_scope: bool,
     fetch: Option<ast::Fetch>,
     locks: Vec<ast::LockClause>,
     for_clause: Option<ast::ForClause>,
@@ -51,7 +54,23 @@ impl QueryBuilder {
     }
     pub fn offset(&mut self, value: Option<ast::Offset>) -> &mut Self {
         self.offset = value;
+        self.offset_writes += 1;
         self
+    }
+    pub(crate) fn offset_writes(&self) -> usize {
+        self.offset_writes
+    }
+    pub(crate) fn mark_offset_scope_lost(&mut self) {
+        self.offset_scope_lost = true;
+    }
+    pub(crate) fn offset_scope_lost(&self) -> bool {
+        self.offset_scope_lost || self.offset_writes > 1
+    }
+    pub(crate) fn mark_distinct_offset_scope(&mut self) {
+        self.distinct_offset_scope = true;
+    }
+    pub(crate) fn has_distinct_offset_scope(&self) -> bool {
+        self.distinct_offset_scope
     }
     pub fn fetch(&mut self, value: Option<ast::Fetch>) -> &mut Self {
         self.fetch = value;
@@ -109,6 +128,9 @@ impl QueryBuilder {
             limit: Default::default(),
             limit_by: Default::default(),
             offset: Default::default(),
+            offset_writes: 0,
+            offset_scope_lost: false,
+            distinct_offset_scope: false,
             fetch: Default::default(),
             locks: Default::default(),
             for_clause: Default::default(),

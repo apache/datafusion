@@ -28,9 +28,10 @@ use datafusion_functions_window::rank::rank_udwf;
 use datafusion_functions_window::row_number::row_number_udwf;
 use datafusion_sql::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_sql::unparser::dialect::{
-    BigQueryDialect, CustomDialectBuilder, DefaultDialect as UnparserDefaultDialect,
-    DefaultDialect, Dialect as UnparserDialect, MySqlDialect as UnparserMySqlDialect,
-    PostgreSqlDialect as UnparserPostgreSqlDialect, SnowflakeDialect, SqliteDialect,
+    BigQueryDialect, CustomDialect, CustomDialectBuilder,
+    DefaultDialect as UnparserDefaultDialect, DefaultDialect, Dialect as UnparserDialect,
+    MySqlDialect as UnparserMySqlDialect, PostgreSqlDialect as UnparserPostgreSqlDialect,
+    SnowflakeDialect, SqliteDialect,
 };
 use datafusion_sql::unparser::{Unparser, expr_to_sql, plan_to_sql};
 use insta::assert_snapshot;
@@ -2491,6 +2492,11 @@ fn offset_without_limit_dialects() -> Result<()> {
     let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     let scan = table_scan(Some("t"), &schema, None)?;
     let offset = scan.clone().limit(5, None)?.build()?;
+    let sorted = scan
+        .clone()
+        .sort(vec![col("t.id").sort(true, true)])?
+        .limit(3, None)?
+        .build()?;
     let limited = scan.limit(5, Some(0))?.build()?;
 
     let nested = LogicalPlanBuilder::from(offset.clone())
@@ -2498,15 +2504,27 @@ fn offset_without_limit_dialects() -> Result<()> {
         .limit(0, Some(1))?
         .build()?;
     assert_snapshot!(plan_to_sql(&offset)?, @"SELECT * FROM t OFFSET 5");
-    for (unparser, limit) in [
-        (Unparser::new(&SqliteDialect {}), "-1"),
+    for (unparser, limit, nulls) in [
+        (Unparser::new(&SqliteDialect {}), "-1", " NULLS FIRST"),
         (
             Unparser::new(&UnparserMySqlDialect {}),
             "18446744073709551615",
+            "",
+        ),
+        (
+            Unparser::new(&BigQueryDialect {}),
+            "9223372036854775807",
+            " NULLS FIRST",
         ),
     ] {
         let inner = format!("SELECT * FROM `t` LIMIT {limit} OFFSET 5");
         assert_eq!(unparser.plan_to_sql(&offset)?.to_string(), inner);
+        assert_eq!(
+            unparser.plan_to_sql(&sorted)?.to_string(),
+            format!(
+                "SELECT * FROM `t` ORDER BY `t`.`id` ASC{nulls} LIMIT {limit} OFFSET 3"
+            )
+        );
         assert_eq!(
             unparser.plan_to_sql(&nested)?.to_string(),
             format!("SELECT * FROM ({inner}) AS `sub` LIMIT 1")
@@ -2516,6 +2534,253 @@ fn offset_without_limit_dialects() -> Result<()> {
             "SELECT * FROM `t` LIMIT 0 OFFSET 5"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn custom_dialect_unbounded_limit() -> Result<()> {
+    use sqlparser::ast::{Expr, Value};
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let scan = table_scan(Some("t"), &schema, None)?;
+    let offset = scan.clone().limit(3, None)?.build()?;
+    for dialect in [
+        CustomDialect::default(),
+        CustomDialectBuilder::new().build(),
+    ] {
+        let sql = Unparser::new(&dialect).plan_to_sql(&offset)?;
+        assert_eq!(sql.to_string(), "SELECT * FROM t OFFSET 3");
+    }
+
+    let dialect = CustomDialectBuilder::new()
+        .with_unbounded_limit(Expr::value(Value::Number("-1".into(), false)))
+        .build();
+    let unparser = Unparser::new(&dialect);
+    assert_snapshot!(unparser.plan_to_sql(&offset)?, @"SELECT * FROM t LIMIT -1 OFFSET 3");
+    let limited = scan.clone().limit(3, Some(2))?.build()?;
+    assert_snapshot!(unparser.plan_to_sql(&limited)?, @"SELECT * FROM t LIMIT 2 OFFSET 3");
+    assert_snapshot!(unparser.plan_to_sql(&scan.build()?)?, @"SELECT * FROM t");
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_keeps_offset_below_distinct() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let offset = table_scan(Some("t"), &schema, None)?.limit(1, None)?;
+    let scan = TableScanBuilder::new("t", table_source(&schema))
+        .with_skip(Some(1))
+        .build()?;
+    let distinct = offset.distinct()?;
+    let sorted = distinct.clone().sort(vec![col("t.id").sort(true, true)])?;
+    let zero_scan = TableScanBuilder::new("t", table_source(&schema))
+        .with_skip(Some(0))
+        .build()?;
+    let no_offset = LogicalPlanBuilder::from(LogicalPlan::TableScan(zero_scan))
+        .distinct()?
+        .build()?;
+    for (unparser, limit, alias, order) in [
+        (
+            Unparser::new(&SqliteDialect {}),
+            "-1",
+            "",
+            "`id` ASC NULLS FIRST",
+        ),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            "18446744073709551615",
+            " AS `derived_limit`",
+            "`derived_limit`.`id` ASC",
+        ),
+        (
+            Unparser::new(&BigQueryDialect {}),
+            "9223372036854775807",
+            "",
+            "`id` ASC NULLS FIRST",
+        ),
+    ] {
+        assert_eq!(
+            unparser.plan_to_sql(&no_offset)?.to_string(),
+            "SELECT DISTINCT * FROM `t`"
+        );
+        let expected = format!(
+            "SELECT DISTINCT * FROM (SELECT * FROM `t` LIMIT {limit} OFFSET 1){alias}"
+        );
+        for plan in [
+            distinct.clone().build()?,
+            LogicalPlanBuilder::from(LogicalPlan::TableScan(scan.clone()))
+                .distinct()?
+                .build()?,
+        ] {
+            assert_eq!(unparser.plan_to_sql(&plan)?.to_string(), expected);
+        }
+        assert_eq!(
+            unparser.plan_to_sql(&sorted.clone().build()?)?.to_string(),
+            format!("{expected} ORDER BY {order}")
+        );
+    }
+    let offset_after_distinct = table_scan(Some("t"), &schema, None)?
+        .distinct()?
+        .limit(1, None)?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&offset_after_distinct)?.to_string(),
+        "SELECT DISTINCT * FROM t OFFSET 1"
+    );
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_does_not_hide_duplicate_distinct_input_names() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let left_key = Column::new(Some(TableReference::bare("l")), "id");
+    for name in ["id", "ID"] {
+        let right_schema = Schema::new(vec![Field::new(name, DataType::Int32, false)]);
+        let right = table_scan(Some("r"), &right_schema, None)?.build()?;
+        let right_key = Column::new(Some(TableReference::bare("r")), name);
+        let plan = table_scan(Some("l"), &schema, None)?
+            .join(
+                right,
+                datafusion_expr::JoinType::Inner,
+                (vec![left_key.clone()], vec![right_key.clone()]),
+                None,
+            )?
+            .limit(1, None)?
+            .distinct()?
+            .sort(vec![Expr::Column(right_key.clone()).sort(true, true)])?
+            .build()?;
+        assert!(plan.schema().has_column(&left_key));
+        assert!(plan.schema().has_column(&right_key));
+        for unparser in [
+            Unparser::new(&SqliteDialect {}),
+            Unparser::new(&UnparserMySqlDialect {}),
+            Unparser::new(&BigQueryDialect {}),
+        ] {
+            let err = unparser.plan_to_sql(&plan).unwrap_err();
+            assert_contains!(err.to_string(), "OFFSET outside its original query scope");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_does_not_make_escaped_offsets_executable() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let left = table_scan(Some("l"), &schema, None)?;
+    let right = table_scan(Some("r"), &schema, None)?.build()?;
+    let offset = left.clone().limit(2, None)?;
+    let union_with_operand_offset = offset.clone().union(right.clone())?.build()?;
+    let no_op_union = left.clone().limit(0, None)?.union(right.clone())?.build()?;
+    let union_with_global_offset = left.union(right)?.limit(2, None)?.build()?;
+    let filtered = offset.clone().filter(col("l.id").gt(lit(1)))?.build()?;
+    let sorted = offset.sort(vec![col("l.id").sort(true, true)])?.build()?;
+    let distinct_aggregate = table_scan(Some("l"), &schema, None)?
+        .aggregate(Vec::<Expr>::new(), vec![max(col("l.id")).alias("largest")])?
+        .limit(1, None)?
+        .distinct()?
+        .sort(vec![col("largest").sort(true, true)])?
+        .build()?;
+    for (unparser, limit) in [
+        (Unparser::new(&SqliteDialect {}), "-1"),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            "18446744073709551615",
+        ),
+        (Unparser::new(&BigQueryDialect {}), "9223372036854775807"),
+    ] {
+        for plan in [
+            &union_with_operand_offset,
+            &filtered,
+            &sorted,
+            &distinct_aggregate,
+        ] {
+            let error = unparser.plan_to_sql(plan).unwrap_err();
+            assert_contains!(
+                error.to_string(),
+                "OFFSET outside its original query scope"
+            );
+        }
+        assert_eq!(
+            unparser.plan_to_sql(&no_op_union)?.to_string(),
+            "SELECT * FROM `l` UNION ALL SELECT * FROM `r`"
+        );
+        assert_eq!(
+            unparser.plan_to_sql(&union_with_global_offset)?.to_string(),
+            format!(
+                "SELECT * FROM `l` UNION ALL SELECT * FROM `r` LIMIT {limit} OFFSET 2"
+            ),
+        );
+    }
+    assert_eq!(
+        plan_to_sql(&union_with_global_offset)?.to_string(),
+        "SELECT * FROM l UNION ALL SELECT * FROM r OFFSET 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_requires_scoped_window_offset() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let scan = TableScanBuilder::new("t", table_source(&schema))
+        .with_skip(Some(2))
+        .build()?;
+    let window_expr = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(count_udaf()),
+        params: WindowFunctionParams {
+            args: vec![col("t.id")],
+            partition_by: vec![],
+            order_by: vec![],
+            window_frame: WindowFrame::new(None),
+            null_treatment: None,
+            distinct: false,
+            filter: None,
+        },
+    }))
+    .alias("count_after_offset");
+    let pushed = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+        .window(vec![window_expr.clone()])?
+        .build()?;
+    let scoped = table_scan(Some("t"), &schema, None)?
+        .limit(2, None)?
+        .window(vec![window_expr])?
+        .build()?;
+    for (unparser, limit) in [
+        (Unparser::new(&SqliteDialect {}), "-1"),
+        (
+            Unparser::new(&UnparserMySqlDialect {}),
+            "18446744073709551615",
+        ),
+        (Unparser::new(&BigQueryDialect {}), "9223372036854775807"),
+    ] {
+        let error = unparser.plan_to_sql(&pushed).unwrap_err();
+        assert_contains!(error.to_string(), "OFFSET outside its original query scope");
+        let sql = unparser.plan_to_sql(&scoped)?.to_string();
+        assert_contains!(sql.as_str(), "`derived_window_input`.`id`");
+        assert!(
+            sql.ends_with(&format!(
+                "FROM (SELECT * FROM `t` LIMIT {limit} OFFSET 2) AS `derived_window_input`"
+            )),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unbounded_limit_does_not_capture_outer_distinct_references() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let outer = Expr::OuterReferenceColumn(
+        Arc::new(Field::new("id", DataType::Int32, false)),
+        Column::new(Some(TableReference::bare("derived_limit")), "id"),
+    );
+    let correlated = table_scan(Some("t"), &schema, None)?
+        .limit(1, None)?
+        .distinct()?
+        .filter(col("t.id").eq(outer))?
+        .build()?;
+    let unparser = Unparser::new(&UnparserMySqlDialect {});
+    let err = unparser.plan_to_sql(&correlated).unwrap_err();
+    assert_contains!(err.to_string(), "OFFSET below correlated DISTINCT");
+    assert!(plan_to_sql(&correlated).is_ok());
     Ok(())
 }
 

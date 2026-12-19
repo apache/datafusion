@@ -845,6 +845,14 @@ impl Dialect for SqliteDialect {
 pub struct BigQueryDialect {}
 
 impl Dialect for BigQueryDialect {
+    fn unbounded_limit(&self) -> Option<ast::Expr> {
+        // GoogleSQL requires a non-negative INT64 count before OFFSET.
+        Some(ast::Expr::value(ast::Value::Number(
+            i64::MAX.to_string(),
+            false,
+        )))
+    }
+
     fn supports_nested_arrays(&self) -> bool {
         false
     }
@@ -997,6 +1005,7 @@ impl Dialect for SnowflakeDialect {
 
 pub struct CustomDialect {
     identifier_quote_style: Option<char>,
+    unbounded_limit: Option<Box<ast::Expr>>,
     supports_nulls_first_in_sort: bool,
     use_timestamp_for_date64: bool,
     interval_style: IntervalStyle,
@@ -1031,6 +1040,7 @@ impl Default for CustomDialect {
     fn default() -> Self {
         Self {
             identifier_quote_style: None,
+            unbounded_limit: None,
             supports_nulls_first_in_sort: true,
             use_timestamp_for_date64: false,
             interval_style: IntervalStyle::SQLStandard,
@@ -1067,6 +1077,10 @@ impl Default for CustomDialect {
 }
 
 impl Dialect for CustomDialect {
+    fn unbounded_limit(&self) -> Option<ast::Expr> {
+        self.unbounded_limit.as_deref().cloned()
+    }
+
     fn supports_nested_arrays(&self) -> bool {
         self.supports_nested_arrays
     }
@@ -1226,6 +1240,7 @@ impl Dialect for CustomDialect {
 /// ```
 pub struct CustomDialectBuilder {
     identifier_quote_style: Option<char>,
+    unbounded_limit: Option<Box<ast::Expr>>,
     supports_nulls_first_in_sort: bool,
     use_timestamp_for_date64: bool,
     interval_style: IntervalStyle,
@@ -1266,6 +1281,7 @@ impl CustomDialectBuilder {
     pub fn new() -> Self {
         Self {
             identifier_quote_style: None,
+            unbounded_limit: None,
             supports_nulls_first_in_sort: true,
             use_timestamp_for_date64: false,
             interval_style: IntervalStyle::PostgresVerbose,
@@ -1303,6 +1319,7 @@ impl CustomDialectBuilder {
     pub fn build(self) -> CustomDialect {
         CustomDialect {
             identifier_quote_style: self.identifier_quote_style,
+            unbounded_limit: self.unbounded_limit,
             supports_nulls_first_in_sort: self.supports_nulls_first_in_sort,
             use_timestamp_for_date64: self.use_timestamp_for_date64,
             interval_style: self.interval_style,
@@ -1338,6 +1355,24 @@ impl CustomDialectBuilder {
     /// Customize the dialect with a specific identifier quote style, e.g. '`', '"'
     pub fn with_identifier_quote_style(mut self, identifier_quote_style: char) -> Self {
         self.identifier_quote_style = Some(identifier_quote_style);
+        self
+    }
+
+    /// Set the `LIMIT` expression used for an `OFFSET` without an explicit limit.
+    /// By default, the dialect emits a standalone `OFFSET`.
+    ///
+    /// ```
+    /// use datafusion_sql::unparser::dialect::{CustomDialectBuilder, Dialect};
+    /// use sqlparser::ast::{Expr, Value};
+    ///
+    /// let limit = Expr::value(Value::Number("-1".into(), false));
+    /// let dialect = CustomDialectBuilder::new()
+    ///     .with_unbounded_limit(limit.clone())
+    ///     .build();
+    /// assert_eq!(dialect.unbounded_limit(), Some(limit));
+    /// ```
+    pub fn with_unbounded_limit(mut self, limit: ast::Expr) -> Self {
+        self.unbounded_limit = Some(Box::new(limit));
         self
     }
 

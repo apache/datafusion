@@ -248,7 +248,22 @@ impl Unparser<'_> {
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
 
-        let mut query = query_builder.unwrap().body(Box::new(body)).build()?;
+        let mut query_builder = query_builder.unwrap();
+        if query_builder.has_distinct_offset_scope() {
+            let has_outer_ref = plan.apply_with_subqueries(|node| {
+                Ok(if node.contains_outer_reference() {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })? == TreeNodeRecursion::Stop;
+            if has_outer_ref {
+                return not_impl_err!(
+                    "Cannot add a query boundary for OFFSET below correlated DISTINCT"
+                );
+            }
+        }
+        let mut query = query_builder.body(Box::new(body)).build()?;
         if let Some(ast::LimitClause::LimitOffset {
             limit,
             offset: Some(_),
@@ -256,8 +271,14 @@ impl Unparser<'_> {
         }) = &mut query.limit_clause
             && limit.is_none()
             && query.fetch.is_none()
+            && let Some(unbounded_limit) = self.dialect.unbounded_limit()
         {
-            *limit = self.dialect.unbounded_limit();
+            if query_builder.offset_scope_lost() {
+                return not_impl_err!(
+                    "Cannot add LIMIT to OFFSET outside its original query scope"
+                );
+            }
+            *limit = Some(unbounded_limit);
         }
 
         Ok(ast::Statement::Query(Box::new(query)))
@@ -478,6 +499,7 @@ impl Unparser<'_> {
     }
 
     fn derived_input_scope<'a>(
+        &self,
         plan: &'a LogicalPlan,
         select: &SelectBuilder,
     ) -> Option<DerivedInputScope<'a>> {
@@ -529,16 +551,24 @@ impl Unparser<'_> {
                 })
             }
             LogicalPlan::Filter(filter) => {
-                Self::derived_input_scope(filter.input.as_ref(), select)
+                self.derived_input_scope(filter.input.as_ref(), select)
+            }
+            LogicalPlan::Distinct(Distinct::All(input))
+                if self.distinct_needs_offset_subquery(input) =>
+            {
+                Some(DerivedInputScope {
+                    alias: "derived_limit",
+                    schema: input.schema().as_ref(),
+                })
             }
             LogicalPlan::Limit(limit) => {
-                Self::derived_input_scope(limit.input.as_ref(), select)
+                self.derived_input_scope(limit.input.as_ref(), select)
             }
             LogicalPlan::Sort(sort) => {
-                Self::derived_input_scope(sort.input.as_ref(), select)
+                self.derived_input_scope(sort.input.as_ref(), select)
             }
             LogicalPlan::Repartition(repartition) => {
-                Self::derived_input_scope(repartition.input.as_ref(), select)
+                self.derived_input_scope(repartition.input.as_ref(), select)
             }
             _ => None,
         }
@@ -843,8 +873,66 @@ impl Unparser<'_> {
         }
     }
 
+    fn distinct_needs_offset_subquery(&self, input: &LogicalPlan) -> bool {
+        let offset_only = match input {
+            LogicalPlan::Limit(limit) => limit.skip.is_some() && limit.fetch.is_none(),
+            LogicalPlan::TableScan(scan) => {
+                scan.skip.is_some_and(|skip| skip > 0) && scan.fetch.is_none()
+            }
+            _ => false,
+        };
+        // The outer clauses must not unproject aggregate/window expressions
+        // through a derived subquery they do not recognize.
+        offset_only
+            && self.dialect.unbounded_limit().is_some()
+            && find_agg_node_within_select(input, false).is_none()
+            && find_window_nodes_within_select(input, None, false).is_none()
+            && {
+                // A derived table hides the original qualifiers. Names that
+                // differ only by case can also collide in the target dialect.
+                let mut names = HashSet::new();
+                input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .all(|field| names.insert(field.name().to_lowercase()))
+            }
+    }
+
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn select_to_sql_recursively(
+        &self,
+        plan: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        // These operators must not absorb pagination from an input into their
+        // own query. Leave existing output alone where no sentinel is needed,
+        // but do not turn an out-of-scope OFFSET into executable SQL.
+        let tracks_offset_scope = matches!(
+            plan,
+            LogicalPlan::Union(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::Filter(_)
+                | LogicalPlan::Sort(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::AsOfJoin(_)
+                | LogicalPlan::Aggregate(_)
+                | LogicalPlan::Window(_)
+        );
+        let offset_writes = query.as_ref().map_or(0, QueryBuilder::offset_writes);
+        self.select_to_sql_recursively_inner(plan, query, select, relation)?;
+        if tracks_offset_scope
+            && let Some(query) = query.as_mut()
+            && query.offset_writes() != offset_writes
+        {
+            query.mark_offset_scope_lost();
+        }
+        Ok(())
+    }
+
+    fn select_to_sql_recursively_inner(
         &self,
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
@@ -977,7 +1065,7 @@ impl Unparser<'_> {
                     return Ok(());
                 }
 
-                if let Some(scope) = Self::derived_input_scope(plan, select) {
+                if let Some(scope) = self.derived_input_scope(plan, select) {
                     // The input is about to enter a new SQL scope. Preserve that
                     // boundary explicitly and make the outer expressions resolve
                     // against the relation that will actually be visible there.
@@ -1239,7 +1327,7 @@ impl Unparser<'_> {
                 self.select_to_sql_recursively(cur, query, select, relation)
             }
             LogicalPlan::Filter(filter) => {
-                let derived_input_scope = Self::derived_input_scope(plan, select);
+                let derived_input_scope = self.derived_input_scope(plan, select);
                 let window = find_window_nodes_within_select(
                     plan,
                     None,
@@ -1360,7 +1448,7 @@ impl Unparser<'_> {
                     ))));
                 }
 
-                let derived_input_scope = Self::derived_input_scope(plan, select);
+                let derived_input_scope = self.derived_input_scope(plan, select);
                 let agg = find_agg_node_within_select(plan, select.already_projected());
                 // unproject sort expressions
                 let sort_exprs: Vec<SortExpr> = sort
@@ -1489,6 +1577,20 @@ impl Unparser<'_> {
                     }
                 };
                 select.distinct(Some(select_distinct));
+                if matches!(distinct, Distinct::All(_))
+                    && self.distinct_needs_offset_subquery(input)
+                {
+                    if let Some(query) = query.as_mut() {
+                        query.mark_distinct_offset_scope();
+                    }
+                    return self.derive_with_dialect_alias(
+                        "derived_limit",
+                        input,
+                        relation,
+                        false,
+                        vec![],
+                    );
+                }
                 self.select_to_sql_recursively(input, query, select, relation)
             }
             LogicalPlan::Join(join) => {
