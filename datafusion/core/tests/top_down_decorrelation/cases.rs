@@ -17,6 +17,7 @@ pub(super) enum Shape {
     GuardedSetCount,
     GuardedScalar,
     NotInLeftJoin,
+    NotInDerivedTable,
     ScalarSlice,
     CountElseExists,
     ScalarElseExists,
@@ -176,6 +177,23 @@ impl Inputs {
                         input: Box::new(selected),
                     },
                 )
+            }
+            Shape::NotInDerivedTable => {
+                // Use the two-column table on the right. The derived table
+                // names its first output c0, hiding the original filter key.
+                let candidates = select(
+                    outer,
+                    Some(on_key(Comparison::NullSafeEqual)),
+                    vec![Expr::int_col(0, 1)],
+                );
+                let projected = select(candidates, None, vec![Expr::int_col(0, 0)]);
+                let predicate = Expr::Quantified {
+                    comparison: Comparison::NotEqual,
+                    value: Box::new(Expr::int_col(0, 0)),
+                    quantifier: Quantifier::All,
+                    input: Box::new(projected),
+                };
+                select(inner, Some(predicate), vec![Expr::int_col(0, 0)])
             }
             Shape::ScalarSlice => {
                 let slice = Relation::Slice {

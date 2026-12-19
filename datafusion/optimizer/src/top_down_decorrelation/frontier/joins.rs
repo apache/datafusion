@@ -548,7 +548,7 @@ fn join_visible(
     }
 }
 
-fn private_keys(
+pub(super) fn private_keys(
     left: &RewrittenSubtree,
     right: &RewrittenSubtree,
     slots: &BTreeMap<Binding, usize>,

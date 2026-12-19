@@ -1173,11 +1173,23 @@ statement ok
 CREATE TABLE l(id INT, v INT) AS VALUES (1, 10), (2, 20);
 
 # lateral_with_derived_table_alias
-# Expected result:
-# 1 10
-# 2 20
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Schema error: No field named l\.id
 SELECT o.k, s.v FROM o, LATERAL (SELECT l2.v FROM (SELECT * FROM l WHERE l.id = o.k) AS l2) AS s ORDER BY o.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT o.k, s.v FROM o, LATERAL (SELECT l2.v FROM (SELECT * FROM l WHERE l.id = o.k) AS l2) AS s ORDER BY o.k;
+----
+1 10
+2 20
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE o;
@@ -1576,13 +1588,9 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 
 # exists_derived_table_redefines_correlated_column
-# Expected result:
-# 1
-# 1
-# 2
-# 2
-# 3
-# NULL
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error
 SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x);
 ----
@@ -1591,25 +1599,84 @@ caused by
 Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
 
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x);
+----
+1
+1
+2
+2
+3
+NULL
+
+# The membership test uses b, while the filter still uses the original c.
+query II
+SELECT t1.a, t1.b FROM t1
+WHERE t1.b IN (SELECT b AS c FROM t2 WHERE t2.c = t1.c);
+----
+NULL 2
+
+# Both sides expose a. A generated relation alias must not collide with
+# the caller's alias and turn the value comparison into a = a.
+query I
+SELECT __datafusion_binding_1.a FROM t1 AS __datafusion_binding_1
+WHERE __datafusion_binding_1.a IN (
+    SELECT x.a FROM (SELECT a, b AS c FROM t2 WHERE t2.c = __datafusion_binding_1.c) x
+);
+----
+2
+
+# For c=3 the only candidate is NULL. For c=4 there are no candidates.
+query I rowsort
+SELECT t1.a FROM t1
+WHERE t1.a NOT IN (
+    SELECT x.a FROM (SELECT a, b AS c FROM t2 WHERE t2.c = t1.c) x
+);
+----
+1
+1
+1
+3
+4
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # lateral_derived_table_redefines_correlated_column
-# Expected result:
-# 1 2
-# 1 2
-# 1 3
-# 1 3
-# 2 2
-# 2 3
-# 2 NULL
-# 3 1
-# 3 2
-# NULL 1
-# NULL 2
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error
 SELECT t1.a, s.x FROM t1 CROSS JOIN LATERAL (SELECT x.a AS x FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) s;
 ----
 DataFusion error: Optimizer rule 'decorrelate_lateral_join' failed
 caused by
 Schema error: Schema contains qualified field name t2.c and unqualified field name c which would be ambiguous
+
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT t1.a, s.x FROM t1 CROSS JOIN LATERAL (SELECT x.a AS x FROM (SELECT a, b + 1 AS c FROM t2 WHERE t2.c = t1.c) x) s;
+----
+1 2
+1 2
+1 3
+1 3
+2 2
+2 3
+2 NULL
+3 1
+3 2
+NULL 1
+NULL 2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 
 # exists_with_rollup

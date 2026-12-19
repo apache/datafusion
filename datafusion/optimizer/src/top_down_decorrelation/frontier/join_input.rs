@@ -2,9 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+//! Carry correlated filter inputs through projections for ordinary and ASOF joins.
+
 use super::*;
 use datafusion_expr::{AsOfBoundShape, AsOfMatch, when};
 use indexmap::IndexSet;
+
+#[derive(Clone, Copy)]
+enum InputKind {
+    Join,
+    AsOf(JoinSide),
+}
 
 pub(super) enum AsOfInput {
     Direct(RewrittenSubtree),
@@ -14,9 +22,9 @@ pub(super) enum AsOfInput {
 
 struct DirectInput {
     plan: Arc<LogicalPlan>,
-    keys: Vec<Comparison>,
-    bounds: Vec<Comparison>,
-    guard: Option<Expr>,
+    lineage: Lineage,
+    comparisons: Vec<Comparison>,
+    filter: Option<Expr>,
 }
 
 struct FlatInput<'a> {
@@ -32,9 +40,17 @@ enum Layer<'a> {
 
 enum Predicate<'a> {
     Local(&'a Expr),
-    Guard(&'a Expr),
+    JoinFilter(&'a Expr),
     Comparison(&'a Expr, Operator, &'a Expr),
     DomainOnly,
+}
+
+struct JoinFilter<'a> {
+    operator: OperatorId,
+    expr: &'a Expr,
+    // The same name can refer to different columns in successive projections.
+    // Resolve each reference where the filter occurs, before crossing an alias.
+    columns: BTreeMap<&'a Column, Expr>,
 }
 
 struct Comparison {
@@ -82,23 +98,32 @@ impl Lineage {
     }
 }
 
-fn asof_total(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    Totality::DirectAsOf.check(expr, schema)
+impl InputKind {
+    fn total(self, expr: &Expr, schema: &DFSchema) -> Result<bool> {
+        match self {
+            Self::Join => total(expr, schema, true),
+            Self::AsOf(_) => Totality::DirectAsOf.check(expr, schema),
+        }
+    }
 }
 
 fn classify_predicate<'a>(
     predicate: &'a Expr,
     schema: &DFSchema,
-    side: JoinSide,
+    kind: InputKind,
 ) -> Result<Option<Predicate<'a>>> {
     if !predicate.contains_outer() {
-        return Ok(asof_total(predicate, schema)?.then_some(Predicate::Local(predicate)));
+        return Ok(kind
+            .total(predicate, schema)?
+            .then_some(Predicate::Local(predicate)));
     }
-    if side != JoinSide::Right {
+    if matches!(kind, InputKind::AsOf(side) if side != JoinSide::Right) {
         return Ok(None);
     }
-    if !predicate.any_column_refs() {
-        return Ok(asof_total(predicate, schema)?.then_some(Predicate::Guard(predicate)));
+    if matches!(kind, InputKind::Join) || !predicate.any_column_refs() {
+        return Ok(kind
+            .total(predicate, schema)?
+            .then_some(Predicate::JoinFilter(predicate)));
     }
     let Expr::BinaryExpr(expr) = predicate else {
         return Ok(None);
@@ -128,8 +153,8 @@ fn classify_predicate<'a>(
         }
         Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
             AsOfJoin::supports_bound(&left_type, &right_type)
-                && asof_total(left, schema)?
-                && asof_total(right, schema)?
+                && kind.total(left, schema)?
+                && kind.total(right, schema)?
         }
         _ => false,
     };
@@ -140,7 +165,7 @@ fn classify_predicate<'a>(
 // relation can replay. Keep the latter decision independent of the former.
 fn flat_input(
     mut plan: &Arc<LogicalPlan>,
-    side: JoinSide,
+    kind: InputKind,
 ) -> Result<Option<FlatInput<'_>>> {
     let mut path = vec![];
     let mut requires_direct = false;
@@ -153,10 +178,11 @@ fn flat_input(
             LogicalPlan::Projection(projection) => {
                 let schema = projection.input.schema();
                 for expr in &projection.expr {
-                    if expr.contains_outer() || !asof_total(expr, schema)? {
+                    if expr.contains_outer() || !kind.total(expr, schema)? {
                         return Ok(None);
                     }
-                    requires_direct |= !Totality::AsOfDomain.check(expr, schema)?;
+                    requires_direct |= matches!(kind, InputKind::AsOf(_))
+                        && !Totality::AsOfDomain.check(expr, schema)?;
                 }
                 path.push(Layer::Project(plan));
                 plan = &projection.input;
@@ -165,9 +191,10 @@ fn flat_input(
                 let schema = filter.input.schema();
                 let mut predicates = vec![];
                 for expr in split_conjunction(&filter.predicate) {
-                    let domain = Totality::AsOfDomain.check(expr, schema)?;
-                    requires_direct |= !domain;
-                    predicates.push(match classify_predicate(expr, schema, side)? {
+                    let domain = matches!(kind, InputKind::AsOf(_))
+                        && Totality::AsOfDomain.check(expr, schema)?;
+                    requires_direct |= matches!(kind, InputKind::AsOf(_)) && !domain;
+                    predicates.push(match classify_predicate(expr, schema, kind)? {
                         Some(predicate) => predicate,
                         None if domain => Predicate::DomainOnly,
                         None => return Ok(None),
@@ -187,8 +214,8 @@ fn flat_input(
             {
                 break;
             }
-            // Neither a keyed domain nor a direct search may move filters
-            // across row selection such as LIMIT or window ranking.
+            // Moving a correlation test above LIMIT or window ranking would
+            // select rows once for the whole input instead of per binding.
             _ => return Ok(None),
         }
     }
@@ -199,11 +226,75 @@ fn flat_input(
     }))
 }
 
-pub(super) fn can_defer_input(plan: &Arc<LogicalPlan>, side: JoinSide) -> Result<bool> {
-    Ok(flat_input(plan, side)?.is_some_and(|input| input.requires_direct))
+pub(super) fn can_defer_asof_input(
+    plan: &Arc<LogicalPlan>,
+    side: JoinSide,
+) -> Result<bool> {
+    Ok(flat_input(plan, InputKind::AsOf(side))?
+        .is_some_and(|input| input.requires_direct))
 }
 
 impl Frontier<'_> {
+    pub(super) fn predicate_input(
+        &mut self,
+        left: &RewrittenSubtree,
+        id: usize,
+    ) -> Result<Option<(RewrittenSubtree, Expr)>> {
+        let dependency = &self.index.dependencies[id];
+        if filter_mapping(&dependency.right) != FilterMapping::Rebound {
+            return Ok(None);
+        }
+        let alias = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::clone(&dependency.right),
+            self.name(),
+        )?);
+        self.filter_input(left, id, &alias)
+    }
+
+    fn filter_input(
+        &mut self,
+        left: &RewrittenSubtree,
+        id: usize,
+        right: &LogicalPlan,
+    ) -> Result<Option<(RewrittenSubtree, Expr)>> {
+        let dependency = &self.index.dependencies[id];
+        if dependency.accesses.is_empty() {
+            return Ok(None);
+        }
+        let Some(input) = flat_input(&dependency.right, InputKind::Join)? else {
+            return Ok(None);
+        };
+        let Some(input) = self.direct_input(id, &input, left, right)? else {
+            return Ok(None);
+        };
+        let right = checked(right, Arc::unwrap_or_clone(input.plan), BTreeMap::new())?;
+        Ok(input.filter.map(|filter| (right, filter)))
+    }
+
+    pub(super) fn direct_lateral_join(
+        &mut self,
+        original: &LogicalPlan,
+        join: &Join,
+        left: &RewrittenSubtree,
+        id: usize,
+    ) -> Result<Option<RewrittenSubtree>> {
+        let Some((right, filter)) = self.filter_input(left, id, &join.right)? else {
+            return Ok(None);
+        };
+        // Keep both conditions inside the join so a failed match still pads
+        // the left row. ExtractEquijoinPredicate chooses keys and NULL equality.
+        let joined = self.direct_join(
+            Arc::clone(&left.plan),
+            Arc::clone(&right.plan),
+            join.join_type,
+            join.on.clone(),
+            conjunction(std::iter::once(filter).chain(join.filter.clone())),
+            join.null_equality,
+        )?;
+        self.join_output(original, join.join_type, left, &right, joined)
+            .map(Some)
+    }
+
     pub(super) fn asof_input(
         &mut self,
         original: &LogicalPlan,
@@ -212,13 +303,13 @@ impl Frontier<'_> {
         id: usize,
     ) -> Result<AsOfInput> {
         let dependency = &self.index.dependencies[id];
-        let right = flat_input(&dependency.right, JoinSide::Right)?;
+        let right = flat_input(&dependency.right, InputKind::AsOf(JoinSide::Right))?;
         let mut input = AsOfInput::Domain;
         if !dependency.accesses.is_empty()
             && let Some(path) = &right
         {
             input = if let Some(candidate) =
-                self.direct_asof_input(id, path, left, join)?
+                self.direct_input(id, path, left, &join.right)?
                 && let Some(result) = self.direct_asof(original, join, left, candidate)?
             {
                 AsOfInput::Direct(result)
@@ -227,7 +318,7 @@ impl Frontier<'_> {
             };
         }
         if (right.is_some_and(|input| input.requires_direct)
-            || can_defer_input(&join.left, JoinSide::Left)?)
+            || can_defer_asof_input(&join.left, JoinSide::Left)?)
             && (!matches!(input, AsOfInput::Direct(_)) || dependency.parent.is_some())
         {
             return unsupported_lateral_asof();
@@ -235,15 +326,14 @@ impl Frontier<'_> {
         Ok(input)
     }
 
-    fn asof_left(
+    fn bind_left_operand(
         &self,
-        expr: &Expr,
+        expr: Expr,
         operator: OperatorId,
         owner: Evaluation,
         left: &RewrittenSubtree,
     ) -> Result<Option<Expr>> {
         let bound = expr
-            .clone()
             .transform_up(|expr| {
                 if let Expr::OuterReferenceColumn(field, column) = &expr {
                     let binding = self.binding(operator, field, column)?;
@@ -262,11 +352,12 @@ impl Frontier<'_> {
         Ok((!bound.contains_outer()).then_some(bound))
     }
 
-    fn project_asof_operands<'b>(
+    fn project_join_operands<'b>(
         &mut self,
         mut plan: Arc<LogicalPlan>,
         lineage: &mut Lineage,
         layer: Option<&LogicalPlan>,
+        other: &DFSchema,
         operands: impl Iterator<Item = &'b mut Expr>,
     ) -> Result<Arc<LogicalPlan>> {
         let projection = match layer {
@@ -307,7 +398,22 @@ impl Frontier<'_> {
                     .map(Expr::Column)
                     .collect(),
             };
-            expressions.extend(extra.into_iter().map(|expr| expr.alias(self.name())));
+            expressions.extend(extra.into_iter().map(|expr| {
+                // A plain column can pass through a scan without a physical
+                // rename. Keep it private if either side already uses its name.
+                if let Expr::Column(c) = &expr
+                    && !needs_column_alias(c, |name| {
+                        other.has_column_with_unqualified_name(name)
+                            || layer.is_some_and(|node| {
+                                node.schema().has_column_with_unqualified_name(name)
+                            })
+                    })
+                {
+                    expr
+                } else {
+                    expr.alias(self.name())
+                }
+            }));
             plan = Arc::new(LogicalPlan::Projection(Projection::try_new(
                 expressions,
                 plan,
@@ -322,12 +428,12 @@ impl Frontier<'_> {
         Ok(plan)
     }
 
-    fn direct_asof_input(
+    fn direct_input(
         &mut self,
         id: usize,
         input: &FlatInput<'_>,
         left: &RewrittenSubtree,
-        join: &AsOfJoin,
+        right: &LogicalPlan,
     ) -> Result<Option<DirectInput>> {
         if self.join_applies.contains(&id) {
             return Ok(None);
@@ -345,9 +451,8 @@ impl Frontier<'_> {
         let owner = self.index.dependencies[id].owner;
         let mut plan = Arc::clone(input.source);
         let mut lineage = Lineage::new(plan.schema());
-        let mut keys = vec![];
-        let mut bounds = vec![];
-        let mut guards = vec![];
+        let mut comparisons = vec![];
+        let mut filters = vec![];
         for (layer, operator) in input.path.iter().zip(operators).rev() {
             plan = match layer {
                 Layer::Filter(predicates) => {
@@ -358,32 +463,32 @@ impl Frontier<'_> {
                                 local.push(expr.clone());
                                 continue;
                             }
-                            Predicate::Guard(expr) => {
-                                let Some(guard) =
-                                    self.asof_left(expr, operator, owner, left)?
-                                else {
-                                    return Ok(None);
-                                };
-                                guards.push(guard);
+                            Predicate::JoinFilter(expr) => {
+                                let columns = expr
+                                    .column_refs()
+                                    .into_iter()
+                                    .map(|c| (c, Expr::Column(c.clone())))
+                                    .collect();
+                                filters.push(JoinFilter {
+                                    operator,
+                                    expr,
+                                    columns,
+                                });
                                 continue;
                             }
                             Predicate::Comparison(outer, op, right) => (outer, op, right),
                             Predicate::DomainOnly => return Ok(None),
                         };
-                        let Some(left) = self.asof_left(outer, operator, owner, left)?
+                        let Some(left) =
+                            self.bind_left_operand(outer.clone(), operator, owner, left)?
                         else {
                             return Ok(None);
                         };
-                        let comparison = Comparison {
+                        comparisons.push(Comparison {
                             left,
                             op,
                             right: right.clone(),
-                        };
-                        if comparison.op == Operator::Eq {
-                            keys.push(comparison);
-                        } else {
-                            bounds.push(comparison);
-                        }
+                        });
                     }
                     if let Some(predicate) = conjunction(local) {
                         Arc::new(LogicalPlan::Filter(Filter::try_new(predicate, plan)?))
@@ -391,23 +496,76 @@ impl Frontier<'_> {
                         plan
                     }
                 }
-                Layer::Project(node) => self.project_asof_operands(
+                Layer::Project(node) => self.project_join_operands(
                     plan,
                     &mut lineage,
                     Some(node),
-                    keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
+                    left.plan.schema(),
+                    comparisons
+                        .iter_mut()
+                        .map(|c| &mut c.right)
+                        .chain(filters.iter_mut().flat_map(|f| f.columns.values_mut())),
                 )?,
             };
         }
-        if keys.is_empty() && bounds.is_empty() && guards.is_empty() {
+        if comparisons.is_empty() && filters.is_empty() {
             return Ok(None);
         }
-        let plan = self.project_asof_operands(
+        let plan = self.project_join_operands(
             plan,
             &mut lineage,
-            Some(&join.right),
-            keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
+            Some(right),
+            left.plan.schema(),
+            comparisons
+                .iter_mut()
+                .map(|c| &mut c.right)
+                .chain(filters.iter_mut().flat_map(|f| f.columns.values_mut())),
         )?;
+        let mut predicates = vec![];
+        for filter in filters {
+            let expr = filter
+                .expr
+                .clone()
+                .transform_up(|expr| {
+                    if let Expr::Column(column) = &expr {
+                        return Ok(Transformed::yes(filter.columns[column].clone()));
+                    }
+                    Ok(Transformed::no(expr))
+                })
+                .data()?;
+            let Some(predicate) =
+                self.bind_left_operand(expr, filter.operator, owner, left)?
+            else {
+                return Ok(None);
+            };
+            predicates.push(predicate);
+        }
+        Ok(Some(DirectInput {
+            plan,
+            lineage,
+            comparisons,
+            filter: conjunction(predicates),
+        }))
+    }
+
+    fn direct_asof(
+        &mut self,
+        original: &LogicalPlan,
+        join: &AsOfJoin,
+        left: &RewrittenSubtree,
+        input: DirectInput,
+    ) -> Result<Option<RewrittenSubtree>> {
+        if !left.output.representatives.is_empty() {
+            return Ok(None);
+        }
+        let DirectInput {
+            plan,
+            mut lineage,
+            comparisons,
+            filter: guard,
+        } = input;
+        let (mut keys, mut bounds): (Vec<_>, Vec<_>) =
+            comparisons.into_iter().partition(|c| c.op == Operator::Eq);
         // Bound comparisons may share a slot. USING must retain the
         // particular name chosen by the caller, even among equal aliases.
         for key in &mut keys {
@@ -438,30 +596,6 @@ impl Frontier<'_> {
                 right: column_at(plan.schema(), slot),
             });
         }
-        Ok(Some(DirectInput {
-            plan,
-            keys,
-            bounds,
-            guard: conjunction(guards),
-        }))
-    }
-
-    fn direct_asof(
-        &mut self,
-        original: &LogicalPlan,
-        join: &AsOfJoin,
-        left: &RewrittenSubtree,
-        input: DirectInput,
-    ) -> Result<Option<RewrittenSubtree>> {
-        if !left.output.representatives.is_empty() {
-            return Ok(None);
-        }
-        let DirectInput {
-            plan,
-            mut keys,
-            mut bounds,
-            guard,
-        } = input;
         let right = checked(&join.right, Arc::unwrap_or_clone(plan), BTreeMap::new())?;
         let mut left = RewrittenSubtree {
             plan: Arc::clone(&left.plan),
@@ -490,10 +624,11 @@ impl Frontier<'_> {
             }
         }
         let mut lineage = Lineage::new(left.plan.schema());
-        left.plan = self.project_asof_operands(
+        left.plan = self.project_join_operands(
             left.plan,
             &mut lineage,
             None,
+            right.plan.schema(),
             keys.iter_mut()
                 .chain(&mut bounds)
                 .map(|c| &mut c.left)

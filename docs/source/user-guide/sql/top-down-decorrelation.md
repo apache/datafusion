@@ -183,6 +183,51 @@ With `ON l.k = r.k` in place of `USING (k)`, the unqualified `k` is
 ambiguous. The planner reports the ambiguity even when the outer query
 has a single column named `k`.
 
+## Following a join key through a rename
+
+A `LATERAL` subquery can use a column from the table to its left.
+Here the filter compares `u.a` with `t.a`. The subquery returns the
+matching key under a new name, `xa`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT t.a, l.xa
+FROM (VALUES (1), (1), (2), (3)) AS t(a)
+CROSS JOIN LATERAL (
+  SELECT x.a AS xa
+  FROM (
+    SELECT u.a, u.b
+    FROM (VALUES (1, 10), (1, 11), (3, 30)) AS u(a, b)
+    WHERE u.a = t.a
+  ) AS x
+) AS l
+ORDER BY t.a, l.xa;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+Each of the two rows with `t.a = 1` matches both rows with `u.a = 1`.
+The result contains four copies of `(1, 1)` and one `(3, 3)`.
+There is no match for `2`.
+
+The optimizer can move the comparison into an inner join. It follows
+the value of `u.a` through `x.a` to `l.xa`, so the join condition is
+`t.a = l.xa`. Both inputs already supply the values the join needs.
+There is no need to collect distinct bindings first.
+
+Change `x.a AS xa` to `x.b AS xa`. The result now contains two copies
+each of `(1, 10)` and `(1, 11)`, and one `(3, 30)`. Comparing `t.a` to
+`l.xa` would lose every match. DataFusion carries `x.a` in a separate
+column for the join and leaves it out of the result.
+
+Keep `x.b AS xa` and add `ORDER BY x.b DESC LIMIT 1` immediately
+after `) AS x`. Now the filter must run **before the limit**. Each
+request for `1` gets `11`, and the request for `3` gets `30`. Applying
+the limit to all of `u` first would keep only `30` and lose both
+matches for `1`. DataFusion keeps the limit
+[per binding](#independent-subqueries-in-a-select-list).
+
 ## Outer references inside LATERAL
 
 A lateral query can refer to an enclosing query even if it reads no

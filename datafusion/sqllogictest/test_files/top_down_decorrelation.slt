@@ -326,6 +326,30 @@ CROSS JOIN LATERAL (VALUES (o.k), (o.k + 1)) AS r(v);
 NULL NULL
 NULL NULL
 
+# The two filters read different values named a. The first one matches
+# NULLs, the second does not. The ON condition can still reject a pair.
+query II
+SELECT o.id, s.v
+FROM (VALUES (1,1,2,0), (2,1,1,15), (3,NULL,1,39), (4,1,NULL,15), (5,2,1,25))
+    AS o(id,a,b,threshold)
+LEFT JOIN LATERAL (
+    SELECT y.z AS v
+    FROM (
+        SELECT i.b AS a, i.z
+        FROM (VALUES (1,1,10), (1,2,20), (NULL,1,40), (1,NULL,50), (2,1,30))
+            AS i(a,b,z)
+        WHERE i.a IS NOT DISTINCT FROM o.a
+    ) AS y
+    WHERE y.a = o.b
+) AS s ON s.v > o.threshold
+ORDER BY o.id;
+----
+1 20
+2 NULL
+3 40
+4 NULL
+5 30
+
 query IB
 SELECT o.k, 1 NOT IN (
     SELECT i.v FROM (VALUES (1, NULL), (2, 1)) AS i(k, v) WHERE i.k = o.k

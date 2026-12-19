@@ -715,6 +715,9 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Chained lateral with outer ref in SELECT
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error OuterReferenceColumn
 SELECT i1.i, sub1.j, sub2.k
 FROM integers i1,
@@ -723,9 +726,7 @@ FROM integers i1,
 ORDER BY i1.i;
 
 # --- LEFT JOIN LATERAL with outer ref in SELECT ---
-# These fail because outer references in the SELECT list (not WHERE)
-# cannot be decorrelated yet, not because LEFT lateral is unsupported.
-# LEFT lateral with outer refs only in WHERE works — see Section 3.
+# The existing rule only pulls outer references out of filters.
 
 # LEFT JOIN with outer ref in SELECT expression
 statement error OuterReferenceColumn
@@ -747,6 +748,57 @@ SELECT i1.i, sub.b
 FROM integers i1
 LEFT JOIN LATERAL (SELECT i1.i + 1 AS b) sub ON (i1.i = sub.b)
 ORDER BY i1.i;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query III
+SELECT i1.i, sub1.j, sub2.k
+FROM integers i1,
+  LATERAL (SELECT i1.i * 2 AS j) sub1,
+  LATERAL (SELECT sub1.j + 1 AS k) sub2
+ORDER BY i1.i;
+----
+1 2 3
+2 4 5
+3 6 7
+NULL NULL NULL
+
+query II
+SELECT i1.i, sub.b
+FROM integers i1
+LEFT JOIN LATERAL (SELECT i1.i AS b WHERE i1.i IN (1, 3)) sub ON (i1.i = sub.b)
+ORDER BY i1.i;
+----
+1 1
+2 NULL
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b
+FROM integers i1
+LEFT JOIN LATERAL (SELECT i1.i AS b) sub ON (i1.i = sub.b)
+ORDER BY i1.i;
+----
+1 1
+2 2
+3 3
+NULL NULL
+
+query II
+SELECT i1.i, sub.b
+FROM integers i1
+LEFT JOIN LATERAL (SELECT i1.i + 1 AS b) sub ON (i1.i = sub.b)
+ORDER BY i1.i;
+----
+1 NULL
+2 NULL
+3 NULL
+NULL NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # --- HAVING in lateral subquery ---
 # https://github.com/apache/datafusion/issues/21198

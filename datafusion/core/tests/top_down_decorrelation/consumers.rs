@@ -910,6 +910,68 @@ async fn unused_exists_payload_keeps_surviving_lexical_captures() -> DFResult<()
 }
 
 #[tokio::test]
+async fn lateral_join_keys_survive_aliases_and_hidden_columns() -> DFResult<()> {
+    let ctx = enabled()?;
+    run(&ctx, "CREATE TABLE t AS VALUES (1), (1), (2), (3), (NULL)").await?;
+    run(
+        &ctx,
+        "CREATE TABLE u AS SELECT * FROM (VALUES
+        (1, 101), (1, 102), (3, 303), (NULL, 404)) u(a, b)",
+    )
+    .await?;
+
+    for projection in [
+        "x.a AS xa, x.b AS payload",
+        "x.b AS payload, x.a AS xa",
+        "x.b AS payload",
+        "x.b AS payload, x.b AS a",
+    ] {
+        let sql = format!(
+            "SELECT t.a, l.payload
+            FROM t AS t(a) CROSS JOIN LATERAL (
+                SELECT {projection}
+                FROM (SELECT * FROM u WHERE u.a = t.a) x
+            ) l"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        let mut joins = 0;
+        plan.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                joins += 1;
+                assert_eq!(join.join_type, JoinType::Inner);
+                assert_eq!(join.on.len(), 1, "{}", plan.display_indent());
+                assert_eq!(join.on[0].0, col("t.a"));
+            }
+            assert!(
+                !matches!(
+                    node,
+                    LogicalPlan::MaterializedCte(_) | LogicalPlan::Subquery(_)
+                ),
+                "{}",
+                plan.display_indent()
+            );
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(joins, 1);
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+---------+",
+                "| a | payload |",
+                "+---+---------+",
+                "| 1 | 101     |",
+                "| 1 | 101     |",
+                "| 1 | 102     |",
+                "| 1 | 102     |",
+                "| 3 | 303     |",
+                "+---+---------+",
+            ],
+            &run(&ctx, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn left_lateral_pads_each_unmatched_outer_occurrence() -> DFResult<()> {
     let ctx = enabled()?;
     let sql = "SELECT o.k, r.v FROM (VALUES (1), (1), (2), (NULL)) o(k)
@@ -919,7 +981,7 @@ async fn left_lateral_pads_each_unmatched_outer_occurrence() -> DFResult<()> {
         ) r ON TRUE";
     let plan = analyzed(&ctx, sql).await?;
     assert!(
-        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        !plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
         "{}",
         plan.display_indent()
     );
@@ -938,6 +1000,37 @@ async fn left_lateral_pads_each_unmatched_outer_occurrence() -> DFResult<()> {
             "+---+----+"
         ],
         &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_limit_stays_inside_each_binding() -> DFResult<()> {
+    let ctx = enabled()?;
+    // Rejecting the largest match in ON must not expose the runner-up.
+    let sql = "SELECT o.k, r.v FROM (VALUES (1), (1), (2), (NULL)) o(k)
+        LEFT JOIN LATERAL (
+            SELECT i.v FROM (VALUES (1, 10), (1, 20), (2, 5)) i(k,v)
+            WHERE i.k = o.k ORDER BY i.v DESC LIMIT 1
+        ) r ON r.v < 20";
+    let plan = analyzed(&ctx, sql).await?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "|   |   |",
+            "| 1 |   |",
+            "| 1 |   |",
+            "| 2 | 5 |",
+            "+---+---+",
+        ],
+        &run(&ctx, sql).await?
     );
     Ok(())
 }
@@ -1915,6 +2008,21 @@ async fn check_reconstructed_rows(
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn projected_alias_can_spell_a_qualified_filter_column() -> DFResult<()> {
+    let ctx = membership_tables().await?;
+    // "i.g" is the candidate id. The filter still compares the original groups.
+    let sql = r#"SELECT o.grp FROM probes o(probe, grp)
+        WHERE o.probe < ALL (
+            SELECT i.id AS "i.g" FROM candidates i WHERE i.g = o.grp
+        )"#;
+    datafusion::assert_batches_eq!(
+        ["+-----+", "| grp |", "+-----+", "| 30  |", "+-----+"],
+        &run(&ctx, sql).await?
+    );
+    check_reconstructed_rows(&ctx, ctx.sql(sql).await?).await
 }
 
 #[tokio::test]

@@ -25,9 +25,9 @@ use super::*;
 use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
 pub(super) mod aggregate;
-mod asof;
 mod consumers;
 pub(super) mod equality;
+mod join_input;
 mod joins;
 pub(super) mod ordered;
 pub(super) mod sets;
@@ -55,7 +55,7 @@ pub(super) fn rewrite(
         return demand::lower_dependents(sharing::inline_correlated_ctes(plan)?);
     }
     let plan = Arc::new(plan);
-    let mut domain_scans = false;
+    let mut allow_scans = false;
     let mut admissible = Vec::with_capacity(index.dependencies.len());
     // Every sibling must be total, which rules out a second scalar.
     let mut grouped_operand = None;
@@ -115,18 +115,26 @@ pub(super) fn rewrite(
         }
         let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
             && dep.usage.context == ExprContext::Guarded;
-        // Simple lateral filters can use a direct join without collecting
-        // the distinct bindings first.
-        domain_scans |= dep.nested_capture
+        let mapping = if has_domain
+            && matches!(dep.consumer, Consumer::Exists { .. } | Consumer::Mark(_))
+        {
+            filter_mapping(&dep.right)
+        } else {
+            FilterMapping::Unchanged
+        };
+        let projected_filter =
+            mapping == FilterMapping::Rebound && !dep.usage.context.guarded();
+        allow_scans |= dep.nested_capture
             || aggregate
             || set
             || join
             || ordered
             || shared
             || guarded_exists
-            || has_domain
-                && matches!(&dep.consumer, Consumer::Mark(mark)
-                    if computed_mark_values_overlap_correlation(&dep.right, mark));
+            || projected_filter
+            || mapping == FilterMapping::Computed
+                && matches!(dep.consumer, Consumer::Mark(_))
+            || matches!(dep.consumer, Consumer::Apply(_)) && has_domain;
         shared_dependency |= shared;
         ordered_dependency |= ordered;
         if join
@@ -140,7 +148,7 @@ pub(super) fn rewrite(
         {
             if let Some(output) = output_projection(&plan, index, dep) {
                 let expr = unalias(&output.expr[dep.usage.root]);
-                domain_scans |=
+                allow_scans |=
                     has_domain && needs_shared_mark_input(expr, &item.input_schema)?;
             } else if reads_provider(&dep.right)? {
                 admissible.push(false);
@@ -150,6 +158,7 @@ pub(super) fn rewrite(
         admissible.push(match &dep.consumer {
             Consumer::Exists { negated } => {
                 !negated
+                    || projected_filter
                     || dep.nested_capture
                     || aggregate
                     || set
@@ -179,7 +188,7 @@ pub(super) fn rewrite(
         });
     }
     let context = RewriteContext {
-        scans: if domain_scans {
+        scans: if allow_scans {
             ScanMode::Single
         } else {
             ScanMode::None
@@ -697,55 +706,79 @@ fn total_comparison<'a>(
     Ok(true)
 }
 
-// The native membership join can carry a computed comparison value and a
-// separate correlation key. When they need different values from the same
-// input slot, keep the computation and correlation in their original order.
-fn computed_mark_values_overlap_correlation(
-    mut plan: &LogicalPlan,
-    mark: &consumer::Mark,
-) -> bool {
-    let mut slots = (0..mark.left.len())
-        .map(|slot| (slot, false))
-        .collect::<BTreeSet<_>>();
-    while !slots.is_empty() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterMapping {
+    Unchanged,
+    // A comparison and a correlated filter need different values of one
+    // input. Keep both values available to the membership comparison.
+    Computed,
+    // A new scope or a shadowing output makes the old column name unsafe.
+    Rebound,
+}
+
+// A projection checks expression names before a table alias drops qualifiers.
+// Either "i.k" or "k" can therefore hide the column i.k. Neither name proves
+// that the projected field still carries its value.
+fn needs_column_alias(column: &Column, occupied: impl Fn(&str) -> bool) -> bool {
+    occupied(&column.name) || column.relation.is_some() && occupied(&column.flat_name())
+}
+
+fn filter_mapping(mut plan: &LogicalPlan) -> FilterMapping {
+    let mut mapping = FilterMapping::Unchanged;
+    let mut computed = BTreeSet::new();
+    let mut aliases = HashSet::new();
+    let mut requalified = false;
+    loop {
         match plan {
             LogicalPlan::Projection(projection) => {
                 let schema = projection.input.schema();
-                slots = slots
-                    .into_iter()
-                    .filter_map(|(slot, computed)| {
-                        projection.expr.get(slot).map(|expr| {
-                            (expr, computed || !matches!(unalias(expr), Expr::Column(_)))
-                        })
-                    })
-                    .flat_map(|(expr, computed)| {
-                        expr.column_refs().into_iter().filter_map(move |column| {
-                            schema
-                                .maybe_index_of_column(column)
-                                .map(|slot| (slot, computed))
-                        })
-                    })
-                    .collect();
+                let mut inputs = BTreeSet::new();
+                for (slot, expr) in projection.expr.iter().enumerate() {
+                    if let Expr::Alias(alias) = expr {
+                        aliases.insert(alias.name.as_str());
+                    }
+                    if computed.contains(&slot)
+                        || !matches!(unalias(expr), Expr::Column(_))
+                    {
+                        inputs.extend(
+                            expr.column_refs().into_iter().filter_map(|column| {
+                                schema.maybe_index_of_column(column)
+                            }),
+                        );
+                    }
+                }
+                computed = inputs;
                 plan = &projection.input;
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                requalified = true;
+                plan = &alias.input;
             }
             LogicalPlan::Filter(filter) => {
                 let schema = filter.input.schema();
-                if split_conjunction(&filter.predicate)
+                for column in split_conjunction(&filter.predicate)
                     .into_iter()
                     .filter(|expr| expr.contains_outer())
                     .flat_map(Expr::column_refs)
-                    .filter_map(|column| schema.maybe_index_of_column(column))
-                    .any(|slot| slots.contains(&(slot, true)))
                 {
-                    return true;
+                    if requalified
+                        || !aliases.is_empty()
+                            && needs_column_alias(column, |name| aliases.contains(name))
+                    {
+                        return FilterMapping::Rebound;
+                    }
+                    if schema
+                        .maybe_index_of_column(column)
+                        .is_some_and(|slot| computed.contains(&slot))
+                    {
+                        mapping = FilterMapping::Computed;
+                    }
                 }
                 plan = &filter.input;
             }
-            LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
-            _ => break,
+            _ => return mapping,
         }
     }
-    false
 }
 
 /// A single scan can fail on its first read. Only an in-memory snapshot
@@ -990,10 +1023,9 @@ fn can_use_frontier(
                         || !match consumer {
                             Consumer::Exists { .. } => true,
                             Consumer::Mark(mark) => {
-                                (computed_mark_values_overlap_correlation(
-                                    &subquery.subquery,
-                                    &mark,
-                                ) || has_aggregate(&subquery.subquery)?
+                                (filter_mapping(&subquery.subquery)
+                                    != FilterMapping::Unchanged
+                                    || has_aggregate(&subquery.subquery)?
                                     || joins::has_join(&subquery.subquery)?
                                     || ordered::has_ordered(&subquery.subquery)?)
                                     && supports_mark(
@@ -1034,10 +1066,8 @@ fn can_use_frontier(
         {
             let subquery = lateral_subquery(&join.right).expect("matched lateral join");
             return Ok(matches!(join.join_type, JoinType::Inner | JoinType::Left)
-                && join.on.is_empty()
-                && join.filter.as_ref().is_none_or(|filter| {
-                    matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
-                })
+                && join.join_constraint == JoinConstraint::On
+                && joins::supports_join(join, false, context.total())?
                 && can_use_frontier(&join.left, mode, false, context.total())?
                 && can_use_frontier(
                     &subquery.subquery,
@@ -1072,7 +1102,7 @@ fn can_use_frontier(
                             ..context.total()
                         },
                     )? || context.defer_asof_inputs
-                        && asof::can_defer_input(plan, side)?)
+                        && join_input::can_defer_asof_input(plan, side)?)
                 };
                 return Ok(dependencies
                     && operand(&join.left, JoinSide::Left)?
@@ -1497,12 +1527,14 @@ impl<'a> Frontier<'a> {
             .collect();
         let mut names = HashSet::new();
         plan.apply_with_subqueries(|node| {
-            names.extend(
-                node.schema()
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().clone()),
-            );
+            // Generated names serve as both field names and relation aliases.
+            // Reusing a qualifier can turn a comparison into a self-comparison.
+            for (qualifier, field) in node.schema().iter() {
+                names.insert(field.name().clone());
+                if let Some(relation) = qualifier {
+                    names.insert(relation.table().to_owned());
+                }
+            }
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(Self {
@@ -1633,7 +1665,11 @@ impl<'a> Frontier<'a> {
                 }
                 if let Some(owners) = self.owners.get(&operator).cloned() {
                     for dependency in owners {
-                        if matches!(
+                        if let Some(joined) =
+                            self.direct_predicate_join(&result, dependency)?
+                        {
+                            result.plan = Arc::new(joined);
+                        } else if matches!(
                             self.index.dependencies[dependency].consumer,
                             Consumer::Exists { .. }
                         ) {

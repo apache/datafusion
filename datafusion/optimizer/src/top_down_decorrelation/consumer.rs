@@ -34,11 +34,12 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    // UNKNOWN alone doesn't decide the result until input ends.
+    // A TRUE witness decides ANY. A FALSE comparison decides ALL. Preserve
+    // UNKNOWN until the caller knows whether the result is used as a filter.
     pub(super) fn decisive(&self, comparison: Expr) -> (Expr, bool) {
         match self.quantifier {
-            SetQuantifier::Any => (Expr::IsTrue(Box::new(comparison)), !self.negated),
-            SetQuantifier::All => (Expr::IsFalse(Box::new(comparison)), self.negated),
+            SetQuantifier::Any => (comparison, !self.negated),
+            SetQuantifier::All => (Expr::Not(Box::new(comparison)), self.negated),
         }
     }
 }

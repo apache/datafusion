@@ -153,6 +153,7 @@ async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<
         Shape::GuardedSetCount,
         Shape::GuardedScalar,
         Shape::NotInLeftJoin,
+        Shape::NotInDerivedTable,
         Shape::ScalarSlice,
         Shape::CountElseExists,
         Shape::ScalarElseExists,

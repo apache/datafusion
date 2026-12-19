@@ -342,22 +342,13 @@ impl Frontier<'_> {
                 Expr::Column(Column::from_name(name))
             });
         let payload = self.name();
-        let mut right = Arc::new(LogicalPlan::Aggregate(Aggregate::try_new(
+        let right = Arc::new(LogicalPlan::Aggregate(Aggregate::try_new(
             input,
             groups,
             vec![expr.clone().alias(&payload)],
         )?));
-        let mut materialized = Vec::new();
-        let mut outer = left.plan;
-        if outer.min_rows() == 0 {
-            let owner =
-                MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(outer));
-            outer = Arc::new(LogicalPlan::from(owner.scan()));
-            right = require_request(&outer, right)?;
-            materialized.push(owner);
-        }
-        let joined = consumers::consumer_join(
-            outer,
+        let joined = self.direct_join(
+            left.plan,
             right,
             JoinType::Left,
             vec![],
@@ -368,7 +359,7 @@ impl Frontier<'_> {
             grouped_value(Expr::Column(Column::from_name(payload)), empty, marker)?;
         Ok((
             RewrittenSubtree {
-                plan: Arc::new(consumers::with_materialized(joined, materialized)?),
+                plan: Arc::new(joined),
                 output: left.output,
             },
             project_scalar(value, scan.projections)?,

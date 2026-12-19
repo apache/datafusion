@@ -1577,6 +1577,40 @@ async fn dependent_count_filters_before_grouping() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn lateral_filter_reads_the_provider_only_for_requested_rows() -> DFResult<()> {
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    let requests = RecordBatch::try_from_iter([(
+        "k",
+        Arc::new(Int64Array::from(vec![1, 1, 3, 5])) as _,
+    )])?;
+    ctx.register_batch("requests", requests)?;
+    for (condition, predicate, expected) in [
+        ("o.k = 2", "i.v = o.k", 0),
+        ("o.k = 2", "i.v < o.k", 0),
+        ("o.k > 0", "i.v = o.k", 3),
+        ("o.k > 0", "i.v < o.k", 3),
+    ] {
+        let sql = format!(
+            "SELECT count(r.ts)
+             FROM (SELECT * FROM requests o WHERE {condition}) o
+             LEFT JOIN LATERAL (
+                 SELECT x.ts FROM (SELECT * FROM obs i WHERE {predicate}) x
+             ) r ON true"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(first_column(&batches)?, [expected]);
+        let observations = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(
+            observations.iter().filter(|&&op| op == "read").count(),
+            usize::from(expected != 0),
+            "{observations:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn grouped_scalar_reads_the_provider_only_when_needed() -> DFResult<()> {
     use datafusion::logical_expr::LogicalPlan;
 

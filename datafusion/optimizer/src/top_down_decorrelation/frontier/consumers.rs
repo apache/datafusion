@@ -33,9 +33,9 @@ pub(super) fn with_materialized(
     Ok(plan)
 }
 
-fn check_exists_output(input: &DFSchema, joined: &LogicalPlan) -> Result<()> {
+fn check_predicate_output(input: &DFSchema, joined: &LogicalPlan) -> Result<()> {
     if !input.iter().eq(joined.schema().iter()) {
-        return internal_err!("EXISTS changed its input schema");
+        return internal_err!("subquery filter changed its input schema");
     }
     Ok(())
 }
@@ -69,6 +69,30 @@ fn add_asof_domain_keys(
 }
 
 impl Frontier<'_> {
+    // A physical join can read either input first. When the inner scan can
+    // fail, share the outer rows with a presence check so an empty request
+    // never starts that scan. No distinct binding relation is needed.
+    pub(super) fn direct_join(
+        &mut self,
+        mut left: Arc<LogicalPlan>,
+        mut right: Arc<LogicalPlan>,
+        kind: JoinType,
+        on: Vec<(Expr, Expr)>,
+        filter: Option<Expr>,
+        null_equality: NullEquality,
+    ) -> Result<LogicalPlan> {
+        let mut materialized = vec![];
+        if left.min_rows() == 0 && reads_provider(&right)? {
+            let owner =
+                MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(left));
+            left = Arc::new(LogicalPlan::from(owner.scan()));
+            right = require_request(&left, right)?;
+            materialized.push(owner);
+        }
+        let joined = consumer_join(left, right, kind, on, filter, null_equality)?;
+        with_materialized(joined, materialized)
+    }
+
     fn binding_slots(
         &mut self,
         left: &RewrittenSubtree,
@@ -171,6 +195,50 @@ impl Frontier<'_> {
         })
     }
 
+    pub(super) fn direct_predicate_join(
+        &mut self,
+        left: &RewrittenSubtree,
+        id: usize,
+    ) -> Result<Option<LogicalPlan>> {
+        let dependency = &self.index.dependencies[id];
+        let Some((right, correlation)) = self.predicate_input(left, id)? else {
+            return Ok(None);
+        };
+        let (keep_matches, predicate) = match &dependency.consumer {
+            Consumer::Exists { negated } => (!negated, correlation),
+            Consumer::Mark(mark) => {
+                let comparison =
+                    self.mark_comparison(mark, dependency.owner.operator, left, &right)?;
+                let (decisive, keep) = mark.decisive(comparison);
+                // WHERE rejects UNKNOWN. A semi join only needs a TRUE match,
+                // while an anti join must also exclude unknown comparisons.
+                let test = if keep {
+                    decisive
+                } else {
+                    decisive.is_not_false()
+                };
+                (keep, correlation.and(test))
+            }
+            _ => return Ok(None),
+        };
+        self.binding_slots(left, id)?;
+        let kind = if keep_matches {
+            JoinType::LeftSemi
+        } else {
+            JoinType::LeftAnti
+        };
+        let joined = self.direct_join(
+            Arc::clone(&left.plan),
+            right.plan,
+            kind,
+            vec![],
+            Some(predicate),
+            NullEquality::NullEqualsNothing,
+        )?;
+        check_predicate_output(left.plan.schema(), &joined)?;
+        Ok(Some(joined))
+    }
+
     pub(super) fn exists(
         &mut self,
         left: RewrittenSubtree,
@@ -196,7 +264,7 @@ impl Frontier<'_> {
                 None,
                 NullEquality::NullEqualsNothing,
             )?;
-            check_exists_output(&input_schema, &joined)?;
+            check_predicate_output(&input_schema, &joined)?;
             return Ok(RewrittenSubtree {
                 plan: Arc::new(joined),
                 output,
@@ -220,7 +288,7 @@ impl Frontier<'_> {
             null_equality,
         )?;
         let joined = with_materialized(joined, inputs.materialized)?;
-        check_exists_output(&input_schema, &joined)?;
+        check_predicate_output(&input_schema, &joined)?;
         Ok(RewrittenSubtree {
             plan: Arc::new(joined),
             output,
@@ -275,20 +343,33 @@ impl Frontier<'_> {
                 value,
             ));
         }
-        let inputs = self.dependent_inputs(left.plan, id, slots)?;
         let (plan, value) = match &dependency.consumer {
             Consumer::Exists { negated } => {
-                let null_equality = inputs.null_equality();
-                let right = alias_right(inputs.right, self.name())?;
-                let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
-                let joined = consumer_join(
-                    inputs.left,
-                    right.plan,
-                    JoinType::LeftMark,
-                    on,
-                    None,
-                    null_equality,
-                )?;
+                let joined =
+                    if let Some((right, filter)) = self.predicate_input(&left, id)? {
+                        self.direct_join(
+                            left.plan,
+                            right.plan,
+                            JoinType::LeftMark,
+                            vec![],
+                            Some(filter),
+                            NullEquality::NullEqualsNothing,
+                        )?
+                    } else {
+                        let inputs = self.dependent_inputs(left.plan, id, slots)?;
+                        let null_equality = inputs.null_equality();
+                        let right = alias_right(inputs.right, self.name())?;
+                        let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
+                        let joined = consumer_join(
+                            inputs.left,
+                            right.plan,
+                            JoinType::LeftMark,
+                            on,
+                            None,
+                            null_equality,
+                        )?;
+                        with_materialized(joined, inputs.materialized)?
+                    };
                 let value =
                     column_at(joined.schema(), joined.schema().fields().len() - 1);
                 let value = if *negated {
@@ -296,9 +377,10 @@ impl Frontier<'_> {
                 } else {
                     value
                 };
-                (with_materialized(joined, inputs.materialized)?, value)
+                (joined, value)
             }
             Consumer::Single { at_most_one: true } => {
+                let inputs = self.dependent_inputs(left.plan, id, slots)?;
                 let null_equality = inputs.null_equality();
                 let right = alias_right(inputs.right, self.name())?;
                 let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
@@ -316,6 +398,7 @@ impl Frontier<'_> {
                 (with_materialized(joined, inputs.materialized)?, value)
             }
             Consumer::Mark(mark) => {
+                let inputs = self.dependent_inputs(left.plan, id, slots)?;
                 self.mark(inputs, mark, dependency.owner.operator, &left.output)?
             }
             _ => return internal_err!("missing admitted projected consumer"),
@@ -327,6 +410,29 @@ impl Frontier<'_> {
             },
             value,
         ))
+    }
+
+    fn mark_comparison(
+        &self,
+        mark: &Mark,
+        operator: OperatorId,
+        left: &RewrittenSubtree,
+        right: &RewrittenSubtree,
+    ) -> Result<Expr> {
+        let clauses = mark
+            .left
+            .iter()
+            .enumerate()
+            .map(|(slot, arg)| {
+                Ok(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(self.bind(arg, operator, left)?),
+                    mark.comparison,
+                    Box::new(column_at(right.plan.schema(), right.output.visible[slot])),
+                )))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        conjunction(clauses)
+            .ok_or_else(|| internal_datafusion_err!("missing comparison operands"))
     }
 
     fn mark(
@@ -387,36 +493,20 @@ impl Frontier<'_> {
             output: left_output.clone(),
         };
 
-        let comparison = |this: &Self, right: &RewrittenSubtree| {
-            let clauses = mark
-                .left
-                .iter()
-                .enumerate()
-                .map(|(slot, arg)| {
-                    Ok(Expr::BinaryExpr(BinaryExpr::new(
-                        Box::new(this.bind(arg, operator, &left)?),
-                        mark.comparison,
-                        Box::new(column_at(
-                            right.plan.schema(),
-                            right.output.visible[slot],
-                        )),
-                    )))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            conjunction(clauses)
-                .ok_or_else(|| internal_datafusion_err!("missing comparison operands"))
-        };
         // The binding key is matched null-safely. The separate SQL comparison
         // can be UNKNOWN, even when both inputs belong to the same binding.
-        let (decisive, value) = mark.decisive(comparison(self, &first)?);
-        let unknown = Expr::IsNull(Box::new(comparison(self, &second)?));
+        let (decisive, value) =
+            mark.decisive(self.mark_comparison(mark, operator, &left, &first)?);
+        let unknown = self
+            .mark_comparison(mark, operator, &left, &second)?
+            .is_null();
         let on = binding_keys(&left.plan, &first, &inputs.slots)?;
         let found = consumer_join(
             left.plan,
             first.plan,
             JoinType::LeftMark,
             on,
-            Some(decisive),
+            Some(decisive.is_true()),
             null_equality,
         )?;
         let found_column = column_at(found.schema(), found.schema().fields().len() - 1);
@@ -458,14 +548,19 @@ impl Frontier<'_> {
         let mut slots = self.binding_slots(&left, id)?;
         let dependency = &self.index.dependencies[id];
         let mut keys = vec![];
+        if let LogicalPlan::Join(join) = original
+            && let Some(result) = self.direct_lateral_join(original, join, &left, id)?
+        {
+            return Ok(result);
+        }
         if let LogicalPlan::AsOfJoin(join) = original {
             match self.asof_input(original, join, &left, id)? {
-                asof::AsOfInput::Direct(result) => return Ok(result),
-                asof::AsOfInput::KeyedDomain => {
+                join_input::AsOfInput::Direct(result) => return Ok(result),
+                join_input::AsOfInput::KeyedDomain => {
                     keys =
                         add_asof_domain_keys(join, dependency, &left.output, &mut slots)?;
                 }
-                asof::AsOfInput::Domain => {}
+                join_input::AsOfInput::Domain => {}
             }
         }
         let mut inputs = self.dependent_inputs(left.plan, id, slots)?;
@@ -507,13 +602,24 @@ impl Frontier<'_> {
                 Some(&inputs.slots),
             )?,
             LogicalPlan::Join(join) => {
-                let on = binding_keys(&left.plan, &right, &inputs.slots)?;
+                let null_equality = if join.on.is_empty() {
+                    null_equality
+                } else {
+                    join.null_equality
+                };
+                let mut on = join.on.clone();
+                on.extend(joins::private_keys(
+                    &left,
+                    &right,
+                    &inputs.slots,
+                    null_equality,
+                )?);
                 let joined = consumer_join(
                     Arc::clone(&left.plan),
                     Arc::clone(&right.plan),
                     join.join_type,
                     on,
-                    None,
+                    join.filter.clone(),
                     null_equality,
                 )?;
                 self.join_output(original, join.join_type, &left, &right, joined)?
