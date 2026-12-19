@@ -539,7 +539,7 @@ fn byte_array_order_guard_follows_parquet_type_not_arrow_representation() {
             missing_null_counts_as_zero: false,
         };
         let column = ParquetStatisticsResolver::new(&schema, metadata.schema_descr())
-            .resolve(
+            .key(
                 &(Arc::new(datafusion_physical_expr::expressions::Column::new("s", 0))
                     as _),
             )
