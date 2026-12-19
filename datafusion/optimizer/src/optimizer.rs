@@ -281,9 +281,9 @@ impl OptimizerConfig for OptimizerContext {
 /// | `eliminate_aggregate_distinct`            | [`EliminateAggregateDistinct`]   | Drops `DISTINCT` from aggregates it cannot affect, such as `min` and `max`.                                                      |
 /// | `single_distinct_aggregation_to_group_by` | [`SingleDistinctToGroupBy`]      | Rewrites single-column `DISTINCT` aggregates into two-stage `GROUP BY` plans.                                                    |
 /// | `eliminate_group_by_constant`             | [`EliminateGroupByConstant`]     | Removes constant expressions from `GROUP BY`.                                                                                    |
-/// | `common_sub_expression_eliminate`         | [`CommonSubexprEliminate`]       | Computes repeated subexpressions once.                                                                                           |
 /// | `extract_leaf_expressions`                | [`ExtractLeafExpressions`]       | Moves cheap leaf expressions closer to the sources.                                                                              |
 /// | `push_down_leaf_projections`              | [`PushDownLeafProjections`]      | Pushes the projections created by leaf extraction toward the sources.                                                            |
+/// | `common_sub_expression_eliminate`         | [`CommonSubexprEliminate`]       | Computes repeated subexpressions once.                                                                                           |
 /// | `optimize_projections`                    | [`OptimizeProjections`]          | Prunes unused columns and redundant projections.                                                                                 |
 /// | `replace_filter_top1`                     | [`ReplaceFilterTop1`]            | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
 #[derive(Clone, Debug)]
@@ -369,9 +369,9 @@ impl Optimizer {
             // The previous optimizations added expressions and projections,
             // that might benefit from the following rules
             Arc::new(EliminateGroupByConstant::new()),
-            Arc::new(CommonSubexprEliminate::new()),
             Arc::new(ExtractLeafExpressions::new()),
             Arc::new(PushDownLeafProjections::new()),
+            Arc::new(CommonSubexprEliminate::new()),
             Arc::new(OptimizeProjections::new()),
             Arc::new(ReplaceFilterTop1::new()),
         ];
@@ -1384,5 +1384,66 @@ mod tests {
                 Projection::try_new(exprs, Arc::clone(&projection.input))?,
             )))
         }
+    }
+
+    #[test]
+    fn finalize_cse_filter_no_alias_churn() -> Result<()> {
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(
+            crate::test::udfs::PlacementTestUDF::new()
+                .with_placement(datafusion_expr::ExpressionPlacement::KeepInPlace),
+        );
+        let call = udf.call(vec![col("a")]);
+        let predicate = call.clone().eq(lit(100u32)).or(call.eq(lit(200u32)));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .limit(0, Some(100))?
+            .filter(predicate)?
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+
+        let optimizer = Optimizer::new();
+        let ctx = OptimizerContext::new();
+        let optimized = optimizer.optimize(plan, &ctx, observe)?;
+        let display = optimized.display_indent().to_string();
+
+        assert_eq!(
+            display.matches("keep_in_place_udf(").count(),
+            1,
+            "expected keep_in_place_udf to be evaluated once:\n{display}"
+        );
+        assert!(
+            display.contains("__common_expr_1") && !display.contains("__common_expr_2"),
+            "unexpected __common_expr alias churn:\n{display}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_cse_and_leaf_extraction_25329_no_duplication() -> Result<()> {
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(
+            crate::test::udfs::PlacementTestUDF::new()
+                .with_placement(datafusion_expr::ExpressionPlacement::KeepInPlace),
+        );
+        let call = udf.call(vec![col("a")]);
+        let case_expr = datafusion_expr::when(
+            call.clone().is_not_null(),
+            crate::test::udfs::get_field_like(call, "name"),
+        )
+        .end()?;
+
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![case_expr.alias("res")])?
+            .build()?;
+
+        let optimizer = Optimizer::new();
+        let ctx = OptimizerContext::new();
+        let optimized = optimizer.optimize(plan, &ctx, observe)?;
+        let display = optimized.display_indent().to_string();
+
+        assert_eq!(
+            display.matches("keep_in_place_udf(").count(),
+            1,
+            "expected keep_in_place_udf to be evaluated once:\n{display}"
+        );
+        Ok(())
     }
 }
