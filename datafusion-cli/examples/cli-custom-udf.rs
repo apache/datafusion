@@ -17,6 +17,8 @@ use datafusion::prelude::SessionContext;
 use datafusion_cli::CliArgs;
 use datafusion_common::cast::as_string_array;
 use mimalloc::MiMalloc;
+use std::ffi::OsString;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 #[global_allocator]
@@ -41,15 +43,17 @@ struct CustomArgs {
     register_hello: bool,
 }
 
-/// In this example we want to reuse the datafusion-cli binary argument, then extend the `SessionContext` with custom udf.
+/// Reuses the datafusion-cli arguments, extending the `SessionContext` with custom udf.
 ///
-/// 1. Declares a `hello`` udf function.
+/// 1. Declares a `hello` udf function.
 /// 2. Handle argument parsing.
 /// 3. Construct a `CliSession`
 /// 4. Registers the udf function with the `SessionContext` so the user can input `select hello(1)` at the prompt.
-/// 5. Runs the cli using [`dataframe_cli::CliSession::run`], printing any errors then exits.
+/// 5. Runs the cli using [datafusion_cli::CliSession::run], printing any errors then exits.
 #[tokio::main]
-pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn main() -> ExitCode {
+    env_logger::init();
+
     let hello_udf = create_udf(
         "hello",
         vec![DataType::Utf8],
@@ -57,8 +61,8 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Volatility::Immutable,
         Arc::new(|args: &[ColumnarValue]| {
             assert_eq!(args.len(), 1);
-            let args = ColumnarValue::values_to_arrays(args).unwrap();
-            let vals = as_string_array(&args[0]).expect("cast failed");
+            let args = ColumnarValue::values_to_arrays(args)?;
+            let vals = as_string_array(&args[0])?;
             let array = vals
                 .iter()
                 .map(|v| v.map(|v| format!("hello {v}")))
@@ -80,18 +84,36 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let matches = CustomArgs::command()
         .after_help(cli_args_help)
         .get_matches();
-    let args = CustomArgs::from_arg_matches(&matches)?;
+    let args = match CustomArgs::from_arg_matches(&matches) {
+        Ok(args) => args,
+        Err(e) => {
+            println!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Pass the executable name along with the datafusion cli args.
-    let mut cli_args_input = vec![std::env::args().next().unwrap()];
+    let mut cli_args_input: Vec<OsString> = vec![
+        std::env::args_os()
+            .next()
+            .unwrap_or_else(|| "cli-custom-udf".into()),
+    ];
     if let Some(datafusion_args) = args.datafusion_cli_start {
-        cli_args_input.extend(datafusion_args);
+        cli_args_input.extend(datafusion_args.iter().map(OsString::from));
     }
-    let cli_args = CliArgs::try_parse_from(cli_args_input)?;
-    let mut cli_session = cli_args.into_session()?;
-    let ctx: &SessionContext = cli_session.session_context_mut();
-    if args.register_hello {
-        ctx.register_udf(hello_udf);
+    let cli_args = CliArgs::try_parse_from(cli_args_input).unwrap_or_else(|e| e.exit());
+    let result = match cli_args.into_session() {
+        Ok(mut cli_session) => {
+            let ctx: &SessionContext = cli_session.session_context_mut();
+            if args.register_hello {
+                ctx.register_udf(hello_udf);
+            }
+            cli_session.run().await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        println!("Error: {e}");
+        return ExitCode::FAILURE;
     }
-    cli_session.run().await?;
-    Ok(())
+    ExitCode::SUCCESS
 }
