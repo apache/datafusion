@@ -3191,5 +3191,36 @@ ORDER BY s['a'];
 20
 30
 
+query TT
+EXPLAIN SELECT s['a'] FROM (
+    SELECT s FROM t_union_mixed
+    UNION ALL
+    SELECT named_struct('a', 20, 'b', 'y') AS s
+) u
+WHERE s['a'] >= 15
+ORDER BY s['a'];
+----
+logical_plan
+01)Sort: u.s[a] ASC NULLS LAST
+02)--Projection: get_field(u.s, Utf8("a"))
+03)----SubqueryAlias: u
+04)------Union
+05)--------Projection: CAST(t_union_mixed.s AS Struct("a": Int64, "b": Utf8View)) AS s
+06)----------Filter: get_field(CAST(t_union_mixed.s AS Struct("a": Int64, "b": Utf8View)), Utf8("a")) >= Int64(15)
+07)------------TableScan: t_union_mixed projection=[s]
+08)--------Projection: Struct({a:20,b:y}) AS s
+09)----------EmptyRelation: rows=1
+physical_plan
+01)SortPreservingMergeExec: [u.s[a]@0 ASC NULLS LAST]
+02)--SortExec: expr=[u.s[a]@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[get_field(s@0, a) as u.s[a]]
+04)------UnionExec
+05)--------ProjectionExec: expr=[CAST(s@0 AS Struct("a": Int64, "b": Utf8View)) as s]
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------FilterExec: get_field(CAST(s@0 AS Struct("a": Int64, "b": Utf8View)), a) >= 15
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+09)--------ProjectionExec: expr=[CAST({a:20,b:y} AS Struct("a": Int64, "b": Utf8View);N) as s]
+10)----------PlaceholderRowExec
+
 statement ok
 DROP TABLE t_union_mixed;
