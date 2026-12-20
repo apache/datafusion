@@ -12,7 +12,7 @@ use super::work_table::{ReservedBatches, WorkTable};
 use crate::aggregates::group_values::{GroupValues, new_group_values};
 use crate::aggregates::order::GroupClustering;
 use crate::common::project_plan_to_schema;
-use crate::execution_plan::{Boundedness, EmissionType, reset_plan_states};
+use crate::execution_plan::{Boundedness, EmissionType};
 use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
 };
@@ -56,8 +56,6 @@ use futures::{Stream, StreamExt, ready};
 pub struct RecursiveQueryExec {
     /// Name of the query handler
     name: String,
-    /// The working table of cte
-    work_table: Arc<WorkTable>,
     /// The base part (static term)
     static_term: Arc<dyn ExecutionPlan>,
     /// The dynamic part (recursive term)
@@ -79,11 +77,12 @@ impl RecursiveQueryExec {
         recursive_term: Arc<dyn ExecutionPlan>,
         is_distinct: bool,
     ) -> Result<Self> {
-        // Each recursive query needs its own work table
+        // Validate recursive references before execution.
         let work_table = Arc::new(WorkTable::new(name.clone()));
-        // Use the same work table for both the WorkTableExec and the recursive term
         let static_term = project_plan_to_schema(static_term, &output_schema)?;
-        let recursive_term = assign_work_table(recursive_term, &work_table)?;
+        let recursive_term = recursive_term
+            .transform_down(bind_work_table(&work_table))
+            .data()?;
         let recursive_term = project_plan_to_schema(recursive_term, &output_schema)?;
         let cache = Self::compute_properties(output_schema);
         Ok(RecursiveQueryExec {
@@ -91,7 +90,6 @@ impl RecursiveQueryExec {
             static_term,
             recursive_term,
             is_distinct,
-            work_table,
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
@@ -212,7 +210,7 @@ impl ExecutionPlan for RecursiveQueryExec {
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
         Ok(Box::pin(RecursiveQueryStream::new(
             context,
-            Arc::clone(&self.work_table),
+            self.name.clone(),
             Arc::clone(&self.recursive_term),
             static_stream,
             self.is_distinct,
@@ -267,8 +265,8 @@ impl DisplayAs for RecursiveQueryExec {
 struct RecursiveQueryStream {
     /// The context to be used for managing handlers & executing new tasks
     task_context: Arc<TaskContext>,
-    /// The working table state, representing the self referencing cte table
-    work_table: Arc<WorkTable>,
+    /// The name of the recursive CTE.
+    name: String,
     /// The dynamic part (recursive term) as is (without being executed)
     recursive_term: Arc<dyn ExecutionPlan>,
     /// The static part (static term) as a stream. If the processing of this
@@ -296,7 +294,7 @@ impl RecursiveQueryStream {
     /// Create a new recursive query stream
     fn new(
         task_context: Arc<TaskContext>,
-        work_table: Arc<WorkTable>,
+        name: String,
         recursive_term: Arc<dyn ExecutionPlan>,
         static_stream: SendableRecordBatchStream,
         is_distinct: bool,
@@ -310,7 +308,7 @@ impl RecursiveQueryStream {
             .transpose()?;
         Ok(Self {
             task_context,
-            work_table,
+            name,
             recursive_term,
             static_stream: Some(static_stream),
             recursive_stream: None,
@@ -361,47 +359,50 @@ impl RecursiveQueryStream {
             return Poll::Ready(None);
         }
 
-        // Update the work table with the current buffer
         let reserved_batches = ReservedBatches::new(
             std::mem::take(&mut self.buffer),
             self.reservation.take(),
         );
         self.buffer_memory = RecordBatchMemoryCounter::new();
-        self.work_table.update(reserved_batches);
+        // A task cancelled by a `LIMIT` can still read its iteration's work table.
+        let work_table = Arc::new(WorkTable::new(self.name.clone()));
+        work_table.update(reserved_batches);
 
         // We always execute (and re-execute iteratively) the first partition.
         // Downstream plans should not expect any partitioning.
         let partition = 0;
 
-        let recursive_plan = reset_plan_states(Arc::clone(&self.recursive_term))?;
+        let recursive_plan = Arc::clone(&self.recursive_term)
+            .transform_down_up(bind_work_table(&work_table), |plan| {
+                Ok(Transformed::yes(plan.reset_state()?))
+            })
+            .data()?;
         self.recursive_stream =
             Some(recursive_plan.execute(partition, Arc::clone(&self.task_context))?);
         self.poll_next(cx)
     }
 }
 
-fn assign_work_table(
-    plan: Arc<dyn ExecutionPlan>,
+fn bind_work_table(
     work_table: &Arc<WorkTable>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut work_table_refs = 0;
-    plan.transform_down(|plan| {
+) -> impl FnMut(Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> + '_
+{
+    let mut assigned = false;
+    move |plan| {
         if let Some(new_plan) =
             plan.with_new_state(Arc::clone(work_table) as Arc<dyn Any + Send + Sync>)
         {
-            if work_table_refs > 0 {
-                not_impl_err!(
+            if assigned {
+                return not_impl_err!(
                     "Multiple recursive references to the same CTE are not supported"
-                )
-            } else {
-                work_table_refs += 1;
-                Ok(Transformed::yes(new_plan))
+                );
             }
+            assigned = true;
+            Ok(Transformed::yes(new_plan))
         } else {
             Ok(Transformed::no(plan))
         }
-    })
-    .data()
+    }
 }
 
 impl Stream for RecursiveQueryStream {
@@ -516,9 +517,12 @@ mod tests {
     use crate::collect;
     use crate::empty::EmptyExec;
     use crate::filter::FilterExec;
+    use crate::memory::MemoryStream;
     use crate::projection::ProjectionExec;
     use crate::test::TestMemoryExec;
     use crate::work_table::WorkTableExec;
+
+    use std::sync::Mutex;
 
     use arrow::array::{ArrayRef, Int64Array, NullArray, StringViewArray};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -689,6 +693,126 @@ mod tests {
         assert_eq!(rows, 16);
         // one array object per batch, no buffers
         assert_eq!(peak, 16 * size_of::<NullArray>());
+        Ok(())
+    }
+
+    type DeferredReads = Arc<Mutex<Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>>>;
+
+    /// Emits one row on the first iteration and defers every work-table read.
+    #[derive(Debug)]
+    struct DeferredReadExec {
+        input: Arc<dyn ExecutionPlan>,
+        row: RecordBatch,
+        deferred: DeferredReads,
+    }
+
+    impl DisplayAs for DeferredReadExec {
+        fn fmt_as(
+            &self,
+            _t: DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            f.write_str(self.name())
+        }
+    }
+
+    impl ExecutionPlan for DeferredReadExec {
+        fn name(&self) -> &'static str {
+            "DeferredReadExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn replace_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+            _: ReplaceChildrenOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                input: children.swap_remove(0),
+                row: self.row.clone(),
+                deferred: Arc::clone(&self.deferred),
+            }))
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            let mut deferred = self.deferred.lock().unwrap();
+            deferred.push((Arc::clone(&self.input), context));
+            let batches = if deferred.len() == 1 {
+                vec![self.row.clone()]
+            } else {
+                vec![]
+            };
+            Ok(Box::pin(MemoryStream::try_new(
+                batches,
+                self.schema(),
+                None,
+            )?))
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_query_iteration_reads_its_own_work_table() -> Result<()> {
+        let batch = |n: i64| {
+            let column: ArrayRef = Arc::new(Int64Array::from(vec![n]));
+            RecordBatch::try_from_iter([("n", column)])
+        };
+        let expected = [batch(0)?, batch(1)?];
+        let schema = expected[0].schema();
+        let static_term = TestMemoryExec::try_new_exec(
+            &[vec![expected[0].clone()]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let deferred = Arc::new(Mutex::new(vec![]));
+        let recursive_term = Arc::new(DeferredReadExec {
+            input: Arc::new(WorkTableExec::new("t".into(), Arc::clone(&schema), None)?),
+            row: expected[1].clone(),
+            deferred: Arc::clone(&deferred),
+        });
+        let exec = Arc::new(RecursiveQueryExec::try_new(
+            "t".into(),
+            schema,
+            static_term,
+            recursive_term,
+            false,
+        )?);
+        let output = collect(exec, Arc::new(TaskContext::default())).await?;
+        assert_eq!(output, expected);
+
+        // The first iteration reads its work table after the second iteration started.
+        let deferred = std::mem::take(&mut *deferred.lock().unwrap());
+        assert_eq!(deferred.len(), expected.len());
+        for ((input, context), batch) in deferred.into_iter().zip(expected).rev() {
+            assert_eq!(collect(input, context).await?, [batch]);
+        }
         Ok(())
     }
 }
