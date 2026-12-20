@@ -872,6 +872,9 @@ impl SessionContext {
                 exec_err!("'IF NOT EXISTS' cannot coexist with 'REPLACE'")
             }
             (_, _, false) => {
+                // Cached file lists are keyed by the name a table was created
+                // with, so a renamed table can have left some under this name
+                self.invalidate_caches(&cmd.name, TableType::Base)?;
                 let table_provider: Arc<dyn TableProvider> =
                     self.create_custom_table(cmd).await?;
                 self.register_table(cmd.name.clone(), table_provider)?;

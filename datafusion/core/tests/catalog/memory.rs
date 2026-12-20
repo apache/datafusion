@@ -12,8 +12,10 @@ use datafusion::prelude::SessionContext;
 use datafusion_catalog::memory::*;
 use datafusion_catalog::{SchemaProvider, TableProvider};
 use datafusion_common::test_util::batches_to_string;
+use futures::executor::block_on;
 use insta::assert_snapshot;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 #[test]
 fn memory_catalog_dereg_nonempty_schema() {
@@ -176,4 +178,85 @@ async fn test_schema_register_listing_table() {
     | 1  | false    |
     +----+----------+
     ");
+}
+
+fn empty_table() -> Arc<dyn TableProvider> {
+    Arc::new(EmptyTable::new(Arc::new(Schema::empty())))
+}
+
+/// Runs `a` and `b` at the same time on a schema that holds the table `t`, many
+/// times. Passes their results and the schema's sorted table names to `check`.
+fn race_on_schema<A: Send, B: Send>(
+    a: impl Fn(&MemorySchemaProvider) -> A + Sync,
+    b: impl Fn(&MemorySchemaProvider) -> B,
+    check: impl Fn(A, B, Vec<String>),
+) {
+    for _ in 0..1000 {
+        let schema = MemorySchemaProvider::new();
+        schema.register_table("t".into(), empty_table()).unwrap();
+        let start = Barrier::new(2);
+        let (a_result, b_result) = thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                a(&schema)
+            });
+            start.wait();
+            let b_result = b(&schema);
+            (a.join().unwrap(), b_result)
+        });
+        let mut names = schema.table_names().unwrap();
+        names.sort();
+        check(a_result, b_result, names);
+    }
+}
+
+#[test]
+fn memory_schema_rename_races_with_create() {
+    let state = SessionContext::new().state();
+    race_on_schema(
+        |schema| block_on(schema.rename_table(&state, "t", "u")).is_ok(),
+        |schema| schema.register_table("u".into(), empty_table()).is_ok(),
+        |renamed, created, names| {
+            let expected = if renamed { vec!["u"] } else { vec!["t", "u"] };
+            assert_eq!((created, names), (!renamed, to_strings(&expected)));
+        },
+    );
+}
+
+#[test]
+fn memory_schema_rename_races_with_rename() {
+    let state = SessionContext::new().state();
+    race_on_schema(
+        |schema| block_on(schema.rename_table(&state, "t", "u")).is_ok(),
+        |schema| block_on(schema.rename_table(&state, "t", "v")).is_ok(),
+        |to_u, to_v, names| {
+            let expected = if to_u { "u" } else { "v" };
+            assert_eq!((to_v, names), (!to_u, to_strings(&[expected])));
+        },
+    );
+}
+
+/// A concurrent lookup finds the table under its old or its new name
+#[test]
+fn memory_schema_rename_keeps_the_table_visible() {
+    let state = SessionContext::new().state();
+    race_on_schema(
+        |schema| {
+            // Once `u` exists, the rename is past the point this test checks
+            while !schema.table_exist("u").unwrap() {
+                if !schema.table_exist("t").unwrap() {
+                    return schema.table_exist("u").unwrap();
+                }
+            }
+            true
+        },
+        |schema| block_on(schema.rename_table(&state, "t", "u")).unwrap(),
+        |always_found, (), names| {
+            assert_eq!((always_found, names), (true, to_strings(&["u"])));
+        },
+    );
+}
+
+fn to_strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
 }

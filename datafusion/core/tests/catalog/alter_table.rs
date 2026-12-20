@@ -14,7 +14,9 @@ use datafusion::datasource::MemTable;
 use datafusion::logical_expr::{TableChange, lit};
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::memory::MemorySchemaProvider;
+use datafusion_common::test_util::batches_to_string;
 use datafusion_common::{Result, exec_err};
+use tempfile::TempDir;
 
 /// A call DataFusion made to [`RecordingSchema`]
 #[derive(Debug, PartialEq)]
@@ -272,4 +274,46 @@ async fn url_table_schema_forwards_hooks() {
             },
         ]
     );
+}
+
+/// A new external table lists its files again, although an earlier table of the
+/// same name and location left its file list in the cache
+#[tokio::test]
+async fn recreated_external_table_lists_new_files() -> Result<()> {
+    let ways_to_free_the_name: [&[&str]; 3] = [
+        &["ALTER TABLE t RENAME TO u"],
+        // Reading `u` caches its file list under `t` again
+        &[
+            "ALTER TABLE t RENAME TO u",
+            "SELECT * FROM u",
+            "DROP TABLE u",
+        ],
+        // The cache keys the names `t` and `public.t` differently
+        &["DROP TABLE public.t"],
+    ];
+    let mut rows = vec![];
+    for statements in ways_to_free_the_name {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("1.csv"), "a\n1\n")?;
+        let ctx = SessionContext::new();
+        let create = format!(
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '{}/' \
+             OPTIONS ('format.has_header' 'true')",
+            dir.path().display()
+        );
+        run(&ctx, &create).await?;
+        run(&ctx, "SELECT * FROM t").await?;
+
+        for sql in statements {
+            run(&ctx, sql).await?;
+        }
+        std::fs::write(dir.path().join("2.csv"), "a\n2\n")?;
+        run(&ctx, &create).await?;
+
+        let batches = ctx.sql("SELECT a FROM t ORDER BY a").await?;
+        rows.push(batches_to_string(&batches.collect().await?));
+    }
+    let rows_of_both_files = "+---+\n| a |\n+---+\n| 1 |\n| 2 |\n+---+";
+    assert_eq!(rows, [rows_of_both_files; 3]);
+    Ok(())
 }
