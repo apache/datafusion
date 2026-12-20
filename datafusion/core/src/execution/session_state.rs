@@ -1315,8 +1315,6 @@ impl SessionStateBuilder {
     /// be cloned from `existing`. If the default
     /// catalog exists in existing session state, the new session state will not
     /// create default catalog and schema.
-    ///
-    /// The existing functions keep the names and aliases they are registered under.
     pub fn new_from_existing(existing: SessionState) -> Self {
         let default_catalog_exist = existing
             .catalog_list()
@@ -1622,8 +1620,7 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the [`ScalarUDF`]s, each registered under its name and aliases. Replaces any
-    /// functions already set, including those from [`Self::new_from_existing`].
+    /// Set the [`ScalarUDF`]s, replacing any already set
     pub fn with_scalar_functions(
         mut self,
         scalar_functions: Vec<Arc<ScalarUDF>>,
@@ -1638,8 +1635,7 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the [`HigherOrderUDF`]s, each registered under its name and aliases. Replaces any
-    /// functions already set, including those from [`Self::new_from_existing`].
+    /// Set the [`HigherOrderUDF`]s, replacing any already set
     pub fn with_higher_order_functions(
         mut self,
         higher_order_functions: Vec<Arc<HigherOrderUDF>>,
@@ -1654,8 +1650,7 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the [`AggregateUDF`]s, each registered under its name and aliases. Replaces any
-    /// functions already set, including those from [`Self::new_from_existing`].
+    /// Set the [`AggregateUDF`]s, replacing any already set
     pub fn with_aggregate_functions(
         mut self,
         aggregate_functions: Vec<Arc<AggregateUDF>>,
@@ -1670,8 +1665,7 @@ impl SessionStateBuilder {
         self
     }
 
-    /// Set the [`WindowUDF`]s, each registered under its name and aliases. Replaces any
-    /// functions already set, including those from [`Self::new_from_existing`].
+    /// Set the [`WindowUDF`]s, replacing any already set
     pub fn with_window_functions(
         mut self,
         window_functions: Vec<Arc<WindowUDF>>,
@@ -2942,11 +2936,8 @@ mod tests {
     #[test]
     fn test_from_existing_preserves_registries() -> Result<()> {
         let mut state = SessionStateBuilder::new().with_default_features().build();
-        // `postgres_to_char` claims the builtin `to_char` name as an alias, so the override must survive
         state.register_udf(simple_udf("postgres_to_char", ["to_char"]))?;
-        // These builtins stay registered under their aliases. Registering the functions again
-        // in `HashMap` order would let some of them take their names back, so override several
-        // to make that all but certain to be caught.
+        // These builtins have aliases, so they stay registered after their names are overridden
         for name in [
             "btrim",
             "character_length",
@@ -2983,14 +2974,13 @@ mod tests {
         assert_eq!(functions.len(), 2);
         assert_eq!(functions["my_udf"], functions["my_alias"]);
 
-        // Functions inherited from an existing state are returned too
         let mut builder = SessionStateBuilder::new_from_existing(builder.build());
         assert_eq!(builder.scalar_functions().as_ref(), Some(&functions));
     }
 
     #[test]
     fn test_from_existing_refreshes_config_dependent_udf() {
-        // `now()` specializes to the session time zone, so a new config must re-specialize the inherited one
+        // `now()` depends on the session time zone
         let state = SessionStateBuilder::new().with_default_features().build();
         let config =
             SessionConfig::new().set_str("datafusion.execution.time_zone", "+09:00");
@@ -3002,7 +2992,6 @@ mod tests {
             rebuilt.scalar_functions()["now"],
             state.scalar_functions()["now"]
         );
-        // The alias is re-specialized too
         assert_eq!(
             rebuilt.scalar_functions()["now"],
             rebuilt.scalar_functions()["current_timestamp"]
@@ -3014,7 +3003,6 @@ mod tests {
         let mut base = SessionStateBuilder::new().build();
         base.register_udf(simple_udf("inherited_only", Vec::<&str>::new()))?;
 
-        // Setting scalar functions after `new_from_existing` replaces the inherited registry, not extends it.
         let rebuilt = SessionStateBuilder::new_from_existing(base)
             .with_scalar_functions(vec![simple_udf("added", Vec::<&str>::new())])
             .build();
