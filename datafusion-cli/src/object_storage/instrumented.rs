@@ -771,7 +771,7 @@ impl InstrumentedObjectStoreRegistry {
     }
 
     pub fn with_profile_mode(self, mode: InstrumentedObjectStoreMode) -> Self {
-        self.instrument_mode.store(mode as u8, Ordering::Relaxed);
+        self.set_instrument_mode(mode);
         self
     }
 
@@ -793,6 +793,21 @@ impl InstrumentedObjectStoreRegistry {
         for s in self.stores.read().iter() {
             s.set_instrument_mode(mode)
         }
+        if mode != InstrumentedObjectStoreMode::Disabled {
+            self.instrument_local_store();
+        }
+    }
+
+    /// The default `file://` store is created by [`DefaultObjectStoreRegistry::new`]
+    /// rather than registered through [`Self::register_store`], so it is not
+    /// instrumented and queries that read local files directly (for example
+    /// `SELECT * FROM 'data.csv'`) would not be profiled. Register it again
+    /// through this registry so it is wrapped. This is a no-op once it is.
+    fn instrument_local_store(&self) {
+        let url = ObjectStoreUrl::local_filesystem();
+        if let Ok(store) = self.inner.get_store(url.as_ref()) {
+            self.register_store(url.as_ref(), store);
+        }
     }
 }
 
@@ -802,6 +817,19 @@ impl ObjectStoreRegistry for InstrumentedObjectStoreRegistry {
         url: &Url,
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
+        // `store` may already be one of ours: the CLI registers the store it got
+        // back from `get_store` again for every `CREATE EXTERNAL TABLE` or `COPY`,
+        // and the local store is wrapped up front when profiling is enabled.
+        // Wrapping it again would record each request once per wrapper.
+        let already_instrumented = self
+            .stores
+            .read()
+            .iter()
+            .any(|s| std::ptr::addr_eq(Arc::as_ptr(s), Arc::as_ptr(&store)));
+        if already_instrumented {
+            return self.inner.register_store(url, store);
+        }
+
         let mode = self.instrument_mode.load(Ordering::Relaxed);
         let instrumented =
             Arc::new(InstrumentedObjectStore::new(store, AtomicU8::new(mode)));
@@ -883,7 +911,35 @@ mod tests {
 
         let fetched = reg.get_store(&url);
         assert!(fetched.is_ok());
+        // the default local store plus the in-memory store
+        assert_eq!(reg.stores().len(), 2);
+    }
+
+    #[test]
+    fn instrumented_registry_local_store() {
+        let local = ObjectStoreUrl::local_filesystem();
+
+        let reg = InstrumentedObjectStoreRegistry::new()
+            .with_profile_mode(InstrumentedObjectStoreMode::Disabled);
+        assert!(reg.stores().is_empty());
+
+        reg.set_instrument_mode(InstrumentedObjectStoreMode::Summary);
         assert_eq!(reg.stores().len(), 1);
+        let instrumented = reg.get_store(local.as_ref()).unwrap();
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&instrumented),
+            Arc::as_ptr(&reg.stores()[0])
+        ));
+
+        // Registering the instrumented store again, as `CREATE EXTERNAL TABLE`
+        // and `COPY` do, or changing the mode again must not wrap it twice
+        reg.register_store(local.as_ref(), Arc::clone(&instrumented));
+        reg.set_instrument_mode(InstrumentedObjectStoreMode::Trace);
+        assert_eq!(reg.stores().len(), 1);
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&reg.get_store(local.as_ref()).unwrap()),
+            Arc::as_ptr(&instrumented)
+        ));
     }
 
     // Returns an `InstrumentedObjectStore` with some data loaded for testing and the path to

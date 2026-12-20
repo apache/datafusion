@@ -1,0 +1,86 @@
+---
+source: datafusion-cli/tests/cli_integration.rs
+info:
+  program: datafusion-cli
+  args:
+    - "--object-store-profiling"
+    - summary
+  stdin: "\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\nCREATE EXTERNAL TABLE t1 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nCREATE EXTERNAL TABLE t2 STORED AS CSV LOCATION '../datafusion/core/tests/data/cars.csv' OPTIONS ('has_header' 'TRUE');\nSELECT count(*) FROM '../datafusion/core/tests/data/cars.csv';\n"
+---
+success: true
+exit_code: 0
+----- stdout -----
+[CLI_VERSION]
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Summary, inner: LocalFileSystem(file:///)
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 2     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 2012 B    | 2     |
+| Head       | duration | ...NORMALIZED...| 4     |
+| Head      | size     |           |           |           |           | 4     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+0 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Summary, inner: LocalFileSystem(file:///)
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 1     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 1006 B    | 1     |
+| Head       | duration | ...NORMALIZED...| 3     |
+| Head      | size     |           |           |           |           | 3     |
+| List       | duration | ...NORMALIZED...| 2     |
+| List      | size     |           |           |           |           | 2     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+0 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Summary, inner: LocalFileSystem(file:///)
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 1     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 1006 B    | 1     |
+| Head       | duration | ...NORMALIZED...| 3     |
+| Head      | size     |           |           |           |           | 3     |
+| List       | duration | ...NORMALIZED...| 2     |
+| List      | size     |           |           |           |           | 2     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
++----------+
+| count(*) |
++----------+
+| 25       |
++----------+
+1 row(s) fetched. 
+[ELAPSED]
+
+Object Store Profiling
+Instrumented Object Store: instrument_mode: Summary, inner: LocalFileSystem(file:///)
+Summaries:
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Operation | Metric   | min       | max       | avg       | sum       | count |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+| Get        | duration | ...NORMALIZED...| 2     |
+| Get       | size     | 1006 B    | 1006 B    | 1006 B    | 2012 B    | 2     |
+| Head       | duration | ...NORMALIZED...| 4     |
+| Head      | size     |           |           |           |           | 4     |
++-----------+----------+-----------+-----------+-----------+-----------+-------+
+\q
+
+----- stderr -----
