@@ -55,6 +55,10 @@ use datafusion_physical_plan::joins::{
     PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::materialized_cte::{
+    DecodedMaterializedCteBuffers, MaterializedCteBuffer, MaterializedCteExec,
+    MaterializedCteScanExec,
+};
 use datafusion_physical_plan::memory::LazyMemoryExec;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -1035,11 +1039,19 @@ mod tests {
 /// This bundles the stable per-call inputs for deserialization and the
 /// per-scope `ScalarSubqueryResults` handle needed while reconstructing
 /// `ScalarSubqueryExpr` nodes inside a `ScalarSubqueryExec` input plan.
+///
+/// It also holds the buffers that bind each decoded `MaterializedCteScanExec`
+/// to the decoded `MaterializedCteExec` with the same id. Create one root
+/// context for one plan and pass it (or a context derived from it) to every
+/// nested decode call. A scan that is decoded with a different root context
+/// than its `MaterializedCteExec` is not bound to it, and fails when it is
+/// executed.
 #[derive(Clone)]
 pub struct PhysicalPlanDecodeContext<'a> {
     task_ctx: &'a TaskContext,
     codec: &'a dyn PhysicalExtensionCodec,
     scalar_subquery_results: Option<ScalarSubqueryResults>,
+    materialized_cte_buffers: Arc<DecodedMaterializedCteBuffers>,
 }
 
 impl<'a> PhysicalPlanDecodeContext<'a> {
@@ -1049,6 +1061,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx,
             codec,
             scalar_subquery_results: None,
+            materialized_cte_buffers: Arc::default(),
         }
     }
 
@@ -1078,6 +1091,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx: self.task_ctx,
             codec: self.codec,
             scalar_subquery_results: Some(scalar_subquery_results),
+            materialized_cte_buffers: Arc::clone(&self.materialized_cte_buffers),
         }
     }
 }
@@ -1317,6 +1331,12 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::PiecewiseMergeJoin(_) => {
                 PiecewiseMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::MaterializedCte(_) => {
+                MaterializedCteExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::MaterializedCteScan(_) => {
+                MaterializedCteScanExec::try_from_proto(self.node(), &decode_ctx)
             }
         }
     }
@@ -1660,9 +1680,10 @@ pub trait PhysicalProtoConverterExtension {
 }
 
 /// DataEncoderTuple captures the position of the encoder
-/// in the codec list that was used to encode the data and actual encoded data
+/// in the codec list that was used to encode the data and actual encoded data.
+/// Both composed codecs write it, so their payloads share one layout.
 #[derive(Clone, PartialEq, prost::Message)]
-struct DataEncoderTuple {
+pub(crate) struct DataEncoderTuple {
     /// The position of encoder used to encode data
     /// (to be used for decoding)
     #[prost(uint32, tag = 1)]
@@ -1798,6 +1819,51 @@ impl PhysicalProtoConverterExtension for DeduplicatingDeserializer {
 /// [`DynamicFilterPhysicalExpr`] are pushed down, it is important to preserve
 /// referential integrity).
 ///
+/// Because of this, a serialize and decode round trip with this converter
+/// makes a deep copy of a plan that can run at the same time as other copies.
+///
+/// # Example: copying a plan to run it more than once concurrently
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion::physical_plan::collect;
+/// # use datafusion::prelude::*;
+/// # use datafusion_common::Result;
+/// # use datafusion_proto::bytes::{
+/// #     physical_plan_from_bytes_with_proto_converter,
+/// #     physical_plan_to_bytes_with_proto_converter,
+/// # };
+/// # use datafusion_proto::physical_plan::{
+/// #     DeduplicatingProtoConverter, DefaultPhysicalExtensionCodec,
+/// # };
+/// # #[tokio::main]
+/// # async fn main() -> Result<()> {
+/// let ctx = SessionContext::new();
+/// let plan = ctx
+///     .sql("SELECT a FROM (VALUES (3), (1), (2)) t(a) ORDER BY a LIMIT 1")
+///     .await?
+///     .create_physical_plan()
+///     .await?;
+///
+/// let codec = DefaultPhysicalExtensionCodec {};
+/// let converter = DeduplicatingProtoConverter {};
+/// let bytes =
+///     physical_plan_to_bytes_with_proto_converter(Arc::clone(&plan), &codec, &converter)?;
+/// let task_ctx = ctx.task_ctx();
+/// let copy = || {
+///     physical_plan_from_bytes_with_proto_converter(&bytes, &task_ctx, &codec, &converter)
+/// };
+///
+/// // Each copy has its own state, such as its dynamic filters, so the copies
+/// // can run at the same time
+/// let (first, second) = (copy()?, copy()?);
+/// let (first, second) = tokio::try_join!(
+///     collect(first, ctx.task_ctx()),
+///     collect(second, ctx.task_ctx()),
+/// )?;
+/// assert_eq!(first, second);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// [`DynamicFilterPhysicalExpr`]: https://docs.rs/datafusion-physical-expr/latest/datafusion_physical_expr/expressions/struct.DynamicFilterPhysicalExpr.html
 #[derive(Debug, Default, Clone, Copy)]
@@ -1885,7 +1951,7 @@ impl ComposedPhysicalExtensionCodec {
         mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut data = vec![];
-        let mut last_err = None;
+        let mut errors = vec![];
         let mut encoder_position = None;
 
         // find the encoder
@@ -1895,16 +1961,32 @@ impl ComposedPhysicalExtensionCodec {
                     encoder_position = Some(position as u32);
                     break;
                 }
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(err),
             }
         }
 
         let encoder_position = encoder_position.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                DataFusionError::NotImplemented(
+            let Some(last_error) = errors.pop() else {
+                return DataFusionError::NotImplemented(
                     "Empty list of composed codecs".to_owned(),
-                )
-            })
+                );
+            };
+            if errors.is_empty() {
+                return last_error;
+            }
+
+            let failures = errors
+                .iter()
+                .enumerate()
+                .map(|(position, err)| {
+                    format!("codec {position}: {}", err.strip_backtrace())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            last_error.context(format!(
+                "None of the {} composed codecs could encode the input\n{failures}",
+                errors.len() + 1
+            ))
         })?;
 
         // encode with encoder position
@@ -2113,6 +2195,16 @@ impl ExecutionPlanDecode for ConverterPlanDecoder<'_, '_> {
                 .udwf(name)
                 .or_else(|_| self.ctx.codec().try_decode_udwf(name, &[])),
         }
+    }
+
+    // The buffers live in the root decode context, so a scan and its
+    // `MaterializedCteExec` get the same buffer wherever they are in the plan.
+    fn materialized_cte_buffer(
+        &self,
+        encoded_id: u64,
+        name: &str,
+    ) -> Result<Arc<MaterializedCteBuffer>> {
+        Ok(self.ctx.materialized_cte_buffers.buffer(encoded_id, name))
     }
 }
 

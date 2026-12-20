@@ -132,7 +132,11 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// Independent concurrent executions of the same physical plan are currently
 /// unsupported. Cloning the plan's [`Arc`] shares its mutable state. For
 /// example, a scan could discard matching rows if another execution updates
-/// its dynamic filter. [#19351] tracks support for independent execution.
+/// its dynamic filter. [#19351] and [#28003] track support for independent
+/// execution.
+///
+/// Until then, [`DeduplicatingProtoConverter`] can be used to make a runnable
+/// deep copy of a plan.
 ///
 /// # Examples
 ///
@@ -150,6 +154,8 @@ use futures::stream::{StreamExt, TryStreamExt};
 /// [dynamic filters]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/
 /// [limitations]: reset_plan_states#limitations
 /// [#19351]: https://github.com/apache/datafusion/issues/19351
+/// [#28003]: https://github.com/apache/datafusion/issues/28003
+/// [`DeduplicatingProtoConverter`]: https://docs.rs/datafusion-proto/latest/datafusion_proto/physical_plan/struct.DeduplicatingProtoConverter.html
 /// [`datafusion-examples`]: https://github.com/apache/datafusion/tree/main/datafusion-examples
 /// [`memory_pool_execution_plan.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/execution_monitoring/memory_pool_execution_plan.rs
 pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
@@ -1075,6 +1081,11 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     ///
     /// For transparent nodes (that preserve ordering), implement this to delegate to
     /// children and wrap the result with a new instance of this node.
+    ///
+    /// An `Exact` answer may have a different number of output partitions than this
+    /// node, as long as every partition is in the requested order. A caller must be
+    /// prepared for that, for example by merging the partitions where it needs a
+    /// single ordered stream. An `Inexact` answer keeps this node's partitioning.
     ///
     /// Default implementation returns `Unsupported`.
     fn try_pushdown_sort(
