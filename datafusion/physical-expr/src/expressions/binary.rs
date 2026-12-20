@@ -571,62 +571,77 @@ where
     }
 }
 
-impl PhysicalExpr for BinaryExpr {
-    fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
-        BinaryTypeCoercer::new(
-            &self.left.data_type(input_schema)?,
-            &self.op,
-            &self.right.data_type(input_schema)?,
-        )
-        .get_result_type()
-    }
-
-    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
-        match self.op {
-            Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => Ok(false),
-            _ => {
-                Ok(self.left.nullable(input_schema)?
-                    || self.right.nullable(input_schema)?)
-            }
-        }
-    }
-
-    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+impl BinaryExpr {
+    /// Evaluates a binary expression with the retry policy inherited
+    /// from its enclosing Boolean expression.
+    fn evaluate_with_boolean_mode(
+        &self,
+        batch: &RecordBatch,
+        mode: BooleanEvaluationMode,
+    ) -> Result<ColumnarValue> {
         use arrow::compute::kernels::numeric::*;
 
         if self.op == Operator::And {
-            return self.evaluate_conjunction(batch);
+            return self.evaluate_conjunction(batch, mode);
         }
 
         // Evaluate left-hand side expression.
-        let lhs = self.left.evaluate(batch)?;
+        let lhs = if self.op == Operator::Or && mode != BooleanEvaluationMode::Normal {
+            evaluate_boolean_child(&self.left, batch, mode, || false)?
+        } else {
+            self.left.evaluate(batch)?
+        };
 
         // Check if we can apply short-circuit evaluation.
         if self.op == Operator::Or {
-            match check_short_circuit_for_or(&lhs, self.right_is_volatile()) {
+            match check_short_circuit_for_or(
+                &lhs,
+                self.right_is_volatile() || mode == BooleanEvaluationMode::Repair,
+            ) {
                 ShortCircuitStrategy::None => {}
                 ShortCircuitStrategy::ReturnLeft => return Ok(lhs),
                 ShortCircuitStrategy::ReturnRight => {
-                    let rhs = self.right.evaluate(batch)?;
+                    let rhs = evaluate_boolean_child(&self.right, batch, mode, || false)?;
                     return Ok(rhs);
                 }
                 ShortCircuitStrategy::PreSelection { mask, fill_value } => {
-                    return self.evaluate_pre_selection(batch, lhs, &mask, fill_value);
+                    return self
+                        .evaluate_pre_selection(batch, lhs, &mask, fill_value, mode);
                 }
             }
         }
 
-        let rhs = match self.right.evaluate(batch) {
+        let rhs = if self.op == Operator::Or {
+            evaluate_boolean_child(&self.right, batch, mode, || {
+                matches!(
+                    &lhs,
+                    ColumnarValue::Array(array)
+                        if as_boolean_array(array)
+                            .is_ok_and(|array| array.has_true())
+                )
+            })
+        } else {
+            self.right.evaluate(batch)
+        };
+
+        let rhs = match rhs {
             Ok(rhs) => rhs,
             // A deterministic RHS may fail on rows the LHS already decided
             // (e.g. `x = 0 OR 1 / x > 1`), so retry on the undecided rows only.
-            Err(e) if self.op == Operator::Or => {
+            Err(e)
+                if self.op == Operator::Or && mode == BooleanEvaluationMode::Normal =>
+            {
                 // Treating the RHS as volatile gives `PreSelection` exactly
                 // when some rows are decided and some are not.
                 return match check_short_circuit_for_or(&lhs, true) {
-                    ShortCircuitStrategy::PreSelection { mask, fill_value } => {
-                        self.evaluate_pre_selection(batch, lhs, &mask, fill_value)
-                    }
+                    ShortCircuitStrategy::PreSelection { mask, fill_value } => self
+                        .evaluate_pre_selection(
+                            batch,
+                            lhs,
+                            &mask,
+                            fill_value,
+                            BooleanEvaluationMode::Repair,
+                        ),
                     _ => Err(e),
                 };
             }
@@ -704,6 +719,31 @@ impl PhysicalExpr for BinaryExpr {
         );
         self.evaluate_with_resolved_args(left, &left_data_type, right, &right_data_type)
             .map(ColumnarValue::Array)
+    }
+}
+
+impl PhysicalExpr for BinaryExpr {
+    fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+        BinaryTypeCoercer::new(
+            &self.left.data_type(input_schema)?,
+            &self.op,
+            &self.right.data_type(input_schema)?,
+        )
+        .get_result_type()
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        match self.op {
+            Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => Ok(false),
+            _ => {
+                Ok(self.left.nullable(input_schema)?
+                    || self.right.nullable(input_schema)?)
+            }
+        }
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.evaluate_with_boolean_mode(batch, BooleanEvaluationMode::Normal)
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -1223,11 +1263,13 @@ impl BinaryExpr {
         lhs: ColumnarValue,
         mask: &BooleanArray,
         fill_value: bool,
+        mode: BooleanEvaluationMode,
     ) -> Result<ColumnarValue> {
         // Use `filter_record_batch` directly because `evaluate_selection`
         // scatters the RHS back to the original batch length.
         let selection_batch = filter_record_batch(batch, mask)?;
-        let right_ret = self.right.evaluate(&selection_batch)?;
+        let right_ret =
+            evaluate_boolean_child(&self.right, &selection_batch, mode, || false)?;
 
         match &right_ret {
             ColumnarValue::Array(array) => {
@@ -1286,7 +1328,15 @@ impl BinaryExpr {
     /// of original rows remain and it may be costly or fail. Otherwise the
     /// conjunct runs without filtering, and if that fails it is retried on the
     /// undecided rows only. `NULL` rows stay for a later `false`.
-    fn evaluate_conjunction(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+    ///
+    /// When an enclosing Boolean expression can retry, propagate errors
+    /// instead of retrying locally. During repair, preselect undecided
+    /// rows before evaluating each remaining conjunct.
+    fn evaluate_conjunction(
+        &self,
+        batch: &RecordBatch,
+        mode: BooleanEvaluationMode,
+    ) -> Result<ColumnarValue> {
         // Keep each filter mask for the final scatter.
         let mut selections = vec![];
         let mut input = Cow::Borrowed(batch);
@@ -1296,25 +1346,45 @@ impl BinaryExpr {
         let mut evaluate = |conjunct: &Arc<dyn PhysicalExpr>,
                             is_volatile: bool|
          -> Result<bool> {
-            if let Some(undecided) = rows_to_filter_before(
-                conjunct,
-                is_volatile,
-                &result,
-                batch.schema_ref(),
-                batch.num_rows(),
-            ) {
+            let undecided = if mode == BooleanEvaluationMode::Repair {
+                undecided_rows(&result)
+            } else {
+                rows_to_filter_before(
+                    conjunct,
+                    is_volatile,
+                    &result,
+                    batch.schema_ref(),
+                    batch.num_rows(),
+                )
+            };
+
+            if let Some(undecided) = undecided {
                 select_rows(undecided, &mut result, &mut input, &mut selections)?;
             }
 
-            let value = match conjunct.evaluate(&input) {
+            let value = match evaluate_boolean_child(conjunct, &input, mode, || {
+                matches!(
+                    &result,
+                    ColumnarValue::Array(array)
+                        if array.as_boolean().has_false()
+                )
+            }) {
                 Ok(value) => value,
                 // A deterministic conjunct may fail on rows an earlier conjunct
                 // already decided (e.g. `x != 0 AND 1 / x > 1`), so retry on the
                 // undecided rows only.
+                Err(e) if mode != BooleanEvaluationMode::Normal => {
+                    return Err(e);
+                }
                 Err(e) => match undecided_rows(&result) {
                     Some(undecided) => {
                         select_rows(undecided, &mut result, &mut input, &mut selections)?;
-                        conjunct.evaluate(&input)?
+                        evaluate_boolean_child(
+                            conjunct,
+                            &input,
+                            BooleanEvaluationMode::Repair,
+                            || false,
+                        )?
                     }
                     None => return Err(e),
                 },
@@ -1333,6 +1403,44 @@ impl BinaryExpr {
             .rev()
             .try_fold(result, |result, selection| unfilter(selection, result))
     }
+}
+
+/// Controls retries within a nested Boolean expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BooleanEvaluationMode {
+    /// Use the usual speculative evaluation and preselection heuristics.
+    Normal,
+    /// An enclosing Boolean expression can retry on its undecided rows.
+    /// Propagate errors instead of stacking retries at this level.
+    DeferRetries,
+    /// Evaluation after a failed speculative attempt. Preselect undecided
+    /// rows throughout the nested Boolean expression before evaluating
+    /// its remaining operands.
+    Repair,
+}
+
+/// Propagate retry state into nested AND/OR expressions. Other
+/// physical expressions retain their existing evaluation behavior.
+fn evaluate_boolean_child(
+    expr: &Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+    mode: BooleanEvaluationMode,
+    has_decided_rows: impl FnOnce() -> bool,
+) -> Result<ColumnarValue> {
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && matches!(binary.op, Operator::And | Operator::Or)
+    {
+        let child_mode = if mode == BooleanEvaluationMode::Normal && has_decided_rows() {
+            BooleanEvaluationMode::DeferRetries
+        } else {
+            mode
+        };
+
+        if child_mode != BooleanEvaluationMode::Normal {
+            return binary.evaluate_with_boolean_mode(batch, child_mode);
+        }
+    }
+    expr.evaluate(batch)
 }
 
 enum ShortCircuitStrategy {
@@ -7906,6 +8014,164 @@ mod tests {
         //    for example having `x == 0` OR `1 / x > 0.1`
         // -------------------------------------------------------------------
 
+        /// Constructs either alternating Boolean shape, optionally using
+        /// explicit null checks and placing the inner expression on the left.
+        fn alternating_expr(
+            outer_and: bool,
+            inner_on_left: bool,
+            explicit_null_guards: bool,
+            probe: Arc<dyn PhysicalExpr>,
+        ) -> Arc<dyn PhysicalExpr> {
+            let null_check = |op| -> Arc<dyn PhysicalExpr> {
+                Arc::new(BinaryExpr::new(
+                    col("col_1", &schema()).unwrap(),
+                    op,
+                    lit(ScalarValue::Float32(None)),
+                ))
+            };
+
+            let (middle_guard, inner_guard) = if outer_and {
+                (col_1_lt(0.1), col_1_gt_eq(0.2))
+            } else {
+                (col_1_gt_eq(0.1), col_1_lt(0.2))
+            };
+
+            let (middle_guard, inner_guard) = if explicit_null_guards {
+                if outer_and {
+                    (
+                        and(middle_guard, null_check(Operator::IsDistinctFrom)),
+                        or(inner_guard, null_check(Operator::IsNotDistinctFrom)),
+                    )
+                } else {
+                    (
+                        or(middle_guard, null_check(Operator::IsNotDistinctFrom)),
+                        and(inner_guard, null_check(Operator::IsDistinctFrom)),
+                    )
+                }
+            } else {
+                (middle_guard, inner_guard)
+            };
+
+            let inner = if outer_and {
+                and(inner_guard, probe)
+            } else {
+                or(inner_guard, probe)
+            };
+
+            let (left, right) = if inner_on_left {
+                (inner, middle_guard)
+            } else {
+                (middle_guard, inner)
+            };
+
+            if outer_and {
+                and(col_1_lt(0.75), or(left, right))
+            } else {
+                or(col_1_gt_eq(0.75), and(left, right))
+            }
+        }
+
+        #[test]
+        fn alternating_boolean_retries_and_correctness() {
+            for batch in [batch(), batch_with_nulls()] {
+                for outer_and in [true, false] {
+                    for inner_on_left in [true, false] {
+                        for explicit_null_guards in [true, false] {
+                            for null_output in [None, Some(false), Some(true)] {
+                                for (mode, needed, attempts) in [
+                                    (Mode::FailOnUnneeded, 0.0..0.75, 2),
+                                    (Mode::FailOnUnneeded, 0.2..1.0, 2),
+                                    (Mode::FailOnUnneeded, 0.2..0.75, 2),
+                                    (Mode::Infallible, 0.2..0.75, 1),
+                                    (Mode::Volatile, 0.2..0.75, 1),
+                                ] {
+                                    let probe = Probe::with_null_output(
+                                        mode,
+                                        needed.clone(),
+                                        null_output,
+                                    );
+
+                                    let expr = alternating_expr(
+                                        outer_and,
+                                        inner_on_left,
+                                        explicit_null_guards,
+                                        Arc::clone(&probe) as _,
+                                    );
+
+                                    let result = evaluate(&expr, &batch).unwrap();
+
+                                    let expected: BooleanArray = col_1(&batch)
+                                        .iter()
+                                        .map(|v| match v {
+                                            None if explicit_null_guards
+                                                && null_output == Some(!outer_and) =>
+                                            {
+                                                null_output
+                                            }
+                                            None => None,
+                                            Some(v) if v >= 0.75 => Some(!outer_and),
+                                            Some(v) if v < 0.1 => Some(outer_and),
+                                            Some(v) if v < 0.2 => Some(!outer_and),
+                                            Some(v) => probe_value(v),
+                                        })
+                                        .collect();
+
+                                    let context = format!(
+                                        "outer_and={outer_and}, inner_on_left={inner_on_left}, explicit_null_guards={explicit_null_guards}, mode={mode:?}, needed={needed:?}, null_output={null_output:?}"
+                                    );
+
+                                    assert_eq!(result, expected, "{context}");
+                                    assert_eq!(probe.calls.load(Relaxed), 1, "{context}");
+                                    assert_eq!(
+                                        probe.attempts.load(Relaxed),
+                                        attempts,
+                                        "{context}"
+                                    );
+
+                                    if matches!(mode, Mode::Volatile) {
+                                        assert_eq!(
+                                            probe.rows.load(Relaxed),
+                                            needed_rows(&batch, 0.2..0.75),
+                                            "{context}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn alternating_boolean_required_error() {
+            for batch in [batch(), batch_with_nulls()] {
+                for outer_and in [true, false] {
+                    for inner_on_left in [true, false] {
+                        for explicit_null_guards in [true, false] {
+                            // Rows in 0.5..0.75 require evaluation but fail.
+                            let probe = Probe::new(Mode::FailOnUnneeded, 0.2..0.5);
+
+                            let expr = alternating_expr(
+                                outer_and,
+                                inner_on_left,
+                                explicit_null_guards,
+                                probe,
+                            );
+
+                            let err = evaluate(&expr, &batch)
+                                .expect_err("required probe rows must produce an error");
+
+                            assert!(
+                                err.to_string().contains("probe evaluated on"),
+                                "{err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn and_failing_rhs_returns_correct_result() {
             let batch = batch();
@@ -8342,6 +8608,8 @@ mod tests {
             null_output: Option<bool>,
             /// number of successful `evaluate` calls
             calls: AtomicUsize,
+            /// Total `evaluate` calls, including failed attempts.
+            attempts: AtomicUsize,
             /// total rows across successful `evaluate` calls
             rows: AtomicUsize,
         }
@@ -8362,6 +8630,7 @@ mod tests {
                     needed,
                     null_output,
                     calls: AtomicUsize::new(0),
+                    attempts: AtomicUsize::new(0),
                     rows: AtomicUsize::new(0),
                 })
             }
@@ -8377,6 +8646,7 @@ mod tests {
             }
 
             fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+                self.attempts.fetch_add(1, Relaxed);
                 let input = self.input.evaluate(batch)?.into_array(batch.num_rows())?;
                 let input = input.as_primitive::<Float32Type>();
                 let unneeded = input

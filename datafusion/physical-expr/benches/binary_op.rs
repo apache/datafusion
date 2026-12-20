@@ -587,8 +587,95 @@ fn benchmark_disjunction_chain(c: &mut Criterion) {
     }
 }
 
+/// Alternating AND/OR expressions with fallible and infallible operands.
+fn benchmark_alternating_boolean(c: &mut Criterion) {
+    const NUM_ROWS: usize = 8192;
+
+    let binary =
+        |op,
+         left: Arc<dyn PhysicalExpr>,
+         right: Arc<dyn PhysicalExpr>|
+         -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(left, op, right)) };
+
+    let literal = |value| -> Arc<dyn PhysicalExpr> {
+        Arc::new(Literal::new(ScalarValue::Int64(Some(value))))
+    };
+
+    let guard = |op, value| binary(op, Arc::new(Column::new("v", 0)), literal(value));
+
+    for mode in ["fallible", "no_error", "cheap"] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new("x", DataType::Int64, false),
+        ]));
+
+        let values: Vec<i64> =
+            (0..NUM_ROWS).map(|i| ((i * 7919) % 1000) as i64).collect();
+
+        let divisors: Vec<i64> = values
+            .iter()
+            .map(|&v| {
+                if mode == "fallible" && v >= 750 {
+                    0
+                } else {
+                    1 + v % 20
+                }
+            })
+            .collect();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(values)),
+                Arc::new(Int64Array::from(divisors)),
+            ],
+        )
+        .unwrap();
+
+        let x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 1));
+
+        let value = if mode == "cheap" {
+            x
+        } else {
+            binary(Operator::Divide, literal(10), x)
+        };
+
+        let leaf = binary(Operator::Gt, value, literal(1));
+
+        let and_or_and = binary(
+            Operator::And,
+            guard(Operator::Lt, 750),
+            binary(
+                Operator::Or,
+                guard(Operator::Lt, 100),
+                binary(Operator::And, guard(Operator::GtEq, 200), Arc::clone(&leaf)),
+            ),
+        );
+
+        let or_and_or = binary(
+            Operator::Or,
+            guard(Operator::GtEq, 750),
+            binary(
+                Operator::And,
+                guard(Operator::GtEq, 100),
+                binary(Operator::Or, guard(Operator::Lt, 200), leaf),
+            ),
+        );
+
+        for (shape, expr) in [("and_or_and", and_or_and), ("or_and_or", or_and_or)] {
+            // Ensure the expression succeeds before measuring it.
+            expr.evaluate(&batch).unwrap();
+
+            c.bench_function(&format!("alternating_boolean/{mode}/{shape}"), |b| {
+                b.iter(|| black_box(expr.evaluate(black_box(&batch)).unwrap()))
+            });
+        }
+    }
+}
+
 criterion_group!(
     benches,
+    benchmark_alternating_boolean,
     benchmark_binary_op_in_short_circuit,
     benchmark_conjunction,
     benchmark_disjunction_chain,
