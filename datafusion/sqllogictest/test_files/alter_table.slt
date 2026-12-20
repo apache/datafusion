@@ -73,6 +73,30 @@ ALTER TABLE IF EXISTS missing RENAME TO other;
 statement error DataFusion error: Execution error: ALTER TABLE can't change view 'v'
 ALTER TABLE v RENAME TO w;
 
+# In a catalog that isn't the default, a new name without a catalog stays in it
+statement ok
+CREATE DATABASE c2;
+
+statement ok
+CREATE SCHEMA c2.s;
+
+statement ok
+CREATE TABLE c2.s.t (a INT) AS VALUES (3);
+
+statement ok
+ALTER TABLE c2.s.t RENAME TO s.renamed;
+
+query I
+SELECT * FROM c2.s.renamed;
+----
+3
+
+statement error DataFusion error: This feature is not implemented: Renaming table 'c2.s.renamed' to 'datafusion.s.t' in another schema is not supported
+ALTER TABLE c2.s.renamed RENAME TO datafusion.s.t;
+
+statement ok
+DROP TABLE c2.s.renamed;
+
 ## Column and property changes
 
 statement error DataFusion error: This feature is not implemented: ALTER TABLE is not supported for table 't'

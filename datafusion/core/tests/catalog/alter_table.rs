@@ -5,13 +5,14 @@
 //! Tests that `ALTER TABLE` reaches the schema provider's `alter_table` and
 //! `rename_table` with the changes DataFusion checked.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field, Schema};
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, Session, TableProvider};
 use datafusion::datasource::MemTable;
-use datafusion::logical_expr::{TableChange, lit};
+use datafusion::logical_expr::{TableChange, TableType, lit};
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_common::test_util::batches_to_string;
@@ -39,6 +40,8 @@ enum Call {
 struct RecordingSchema {
     inner: MemorySchemaProvider,
     calls: Mutex<Vec<Call>>,
+    /// How many times a table was loaded with `table`
+    loads: AtomicUsize,
 }
 
 impl RecordingSchema {
@@ -54,10 +57,15 @@ impl SchemaProvider for RecordingSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
         if name == "broken" {
             return exec_err!("lookup of '{name}' failed");
         }
         self.inner.table(name).await
+    }
+
+    async fn table_type(&self, name: &str) -> Result<Option<TableType>> {
+        self.inner.table_type(name).await
     }
 
     fn register_table(
@@ -227,6 +235,29 @@ async fn rename_table_is_called() {
         new_name: new_name.to_string(),
     };
     assert_eq!(schema.take_calls(), vec![rename("u"), rename("v")]);
+}
+
+/// A rename needs only the table's type, which a catalog can look up without
+/// loading the table. Planning the statement loads it, so this counts the loads
+/// of the execution alone.
+#[tokio::test]
+async fn rename_table_does_not_load_the_table() -> Result<()> {
+    let (ctx, schema) = ctx_with_recording_schema();
+    let plan = ctx
+        .state()
+        .create_logical_plan("ALTER TABLE remote.t RENAME TO u")
+        .await?;
+    schema.loads.store(0, Ordering::Relaxed);
+    ctx.execute_logical_plan(plan).await?.collect().await?;
+
+    let rename = Call::Rename {
+        session_id: ctx.session_id(),
+        table: "t".to_string(),
+        new_name: "u".to_string(),
+    };
+    assert_eq!(schema.take_calls(), vec![rename]);
+    assert_eq!(schema.loads.load(Ordering::Relaxed), 0);
+    Ok(())
 }
 
 #[tokio::test]

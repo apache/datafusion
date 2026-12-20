@@ -14,12 +14,13 @@ use std::{
 use crate::expr::{Exists, InSubquery, SetComparison, Sort};
 #[cfg(not(feature = "sql"))]
 use crate::sql::Ident;
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Constraints, DFSchema, DFSchemaRef, Result, SchemaReference, TableReference, plan_err,
+    Constraints, DFSchema, DFSchemaRef, Result, SchemaReference, TableReference,
+    exec_err, plan_err,
 };
 #[cfg(feature = "sql")]
 use sqlparser::ast::Ident;
@@ -798,6 +799,67 @@ pub struct AlterTable {
     pub schema: DFSchemaRef,
 }
 
+impl AlterTable {
+    /// Checks the changes against `schema`, the table's current schema, applying
+    /// them in order. Returns the changes to make, without those that
+    /// `IF EXISTS` or `IF NOT EXISTS` make no-ops.
+    ///
+    /// Returns an error if a change drops, renames or alters a column that
+    /// doesn't exist, or adds or renames to one that does.
+    pub fn check_changes(&self, schema: &Schema) -> Result<Vec<TableChange>> {
+        let table = &self.name;
+        let position = |columns: &[&str], name: &str| -> Result<usize> {
+            match columns.iter().position(|column| *column == name) {
+                Some(position) => Ok(position),
+                None => exec_err!("Column '{name}' doesn't exist in table '{table}'"),
+            }
+        };
+        let ensure_new = |columns: &[&str], name: &str| -> Result<()> {
+            if columns.contains(&name) {
+                return exec_err!("Column '{name}' already exists in table '{table}'");
+            }
+            Ok(())
+        };
+
+        let mut columns: Vec<&str> =
+            schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let mut checked = Vec::with_capacity(self.changes.len());
+        for change in &self.changes {
+            match change {
+                TableChange::AddColumn {
+                    field,
+                    if_not_exists: true,
+                    ..
+                } if columns.contains(&field.name().as_str()) => continue,
+                TableChange::AddColumn { field, .. } => {
+                    ensure_new(&columns, field.name())?;
+                    columns.push(field.name());
+                }
+                TableChange::DropColumn {
+                    name,
+                    if_exists: true,
+                } if !columns.contains(&name.as_str()) => continue,
+                TableChange::DropColumn { name, .. } => {
+                    columns.remove(position(&columns, name)?);
+                }
+                TableChange::RenameColumn { name, new_name } => {
+                    ensure_new(&columns, new_name)?;
+                    let position = position(&columns, name)?;
+                    columns[position] = new_name;
+                }
+                TableChange::SetColumnType { name, .. }
+                | TableChange::SetColumnNullable { name, .. }
+                | TableChange::SetColumnDefault { name, .. } => {
+                    position(&columns, name)?;
+                }
+                TableChange::SetProperties { .. } => {}
+            }
+            checked.push(change.clone());
+        }
+        Ok(checked)
+    }
+}
+
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
 impl PartialOrd for AlterTable {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -994,7 +1056,8 @@ fn quote_string(s: &str) -> String {
 /// Renames a table: `ALTER TABLE <name> RENAME TO <new_name>`.
 ///
 /// DataFusion executes it by calling `SchemaProvider::rename_table` on the
-/// schema that holds the table. Both names must be in the same schema.
+/// schema that holds the table. Both names must be in the same schema; a new
+/// name without a catalog or schema uses those of the table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenameTable {
     /// The table to rename

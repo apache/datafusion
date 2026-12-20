@@ -379,8 +379,8 @@ then makes the changes, and decides which it supports, such as which type
 changes. DataFusion's in-memory catalog can rename tables, but can't change
 their columns or properties.
 
-`RENAME TO` can't move a table to another schema. An unqualified new name is
-in the table's schema.
+`RENAME TO` can't move a table to another schema. A new name without a catalog
+or schema uses those of the table.
 
 ```sql
 CREATE TABLE users AS VALUES(1,2),(2,3);

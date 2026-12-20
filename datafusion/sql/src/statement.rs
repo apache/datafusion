@@ -1728,32 +1728,30 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             "ADD COLUMN with FIRST or AFTER is not supported"
                         );
                     }
-                    if let Some(option) = column_def.options.iter().find(|o| {
-                        !matches!(
-                            o.option,
-                            ast::ColumnOption::Null
-                                | ast::ColumnOption::NotNull
-                                | ast::ColumnOption::Default(_)
-                                | ast::ColumnOption::Comment(_)
-                        )
-                    }) {
-                        return not_impl_err!(
-                            "ADD COLUMN with column option {option} is not supported"
-                        );
+                    let mut default = None;
+                    let mut comment = None;
+                    for option in &column_def.options {
+                        match &option.option {
+                            ast::ColumnOption::Null | ast::ColumnOption::NotNull => {}
+                            ast::ColumnOption::Default(expr) => {
+                                default = Some(self.column_default_to_expr(
+                                    expr.clone(),
+                                    planner_context,
+                                )?);
+                            }
+                            ast::ColumnOption::Comment(text) => {
+                                comment = Some(text.clone());
+                            }
+                            _ => {
+                                return not_impl_err!(
+                                    "ADD COLUMN with column option {option} is not supported"
+                                );
+                            }
+                        }
                     }
-                    let comment =
-                        column_def.options.iter().find_map(|o| match &o.option {
-                            ast::ColumnOption::Comment(comment) => Some(comment.clone()),
-                            _ => None,
-                        });
-                    let column_def = vec![column_def];
-                    let default = self
-                        .build_column_defaults(&column_def, planner_context)?
-                        .pop()
-                        .map(|(_, default)| default);
-                    let field = Arc::clone(&self.build_schema(column_def)?.fields()[0]);
+                    let schema = self.build_schema(vec![column_def])?;
                     changes.push(TableChange::AddColumn {
-                        field,
+                        field: Arc::clone(&schema.fields()[0]),
                         default,
                         comment,
                         if_not_exists,
@@ -1785,61 +1783,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     new_name: self.ident_normalizer.normalize(new_column_name),
                 }),
                 ast::AlterTableOperation::AlterColumn { column_name, op } => {
-                    let name = self.ident_normalizer.normalize(column_name);
-                    changes.push(match op {
-                        ast::AlterColumnOperation::SetNotNull => {
-                            TableChange::SetColumnNullable {
-                                name,
-                                nullable: false,
-                            }
-                        }
-                        ast::AlterColumnOperation::DropNotNull => {
-                            TableChange::SetColumnNullable {
-                                name,
-                                nullable: true,
-                            }
-                        }
-                        ast::AlterColumnOperation::SetDefault { value } => {
-                            TableChange::SetColumnDefault {
-                                name,
-                                default: Some(
-                                    self.column_default_to_expr(value, planner_context)?,
-                                ),
-                            }
-                        }
-                        ast::AlterColumnOperation::DropDefault => {
-                            TableChange::SetColumnDefault {
-                                name,
-                                default: None,
-                            }
-                        }
-                        ast::AlterColumnOperation::SetDataType {
-                            data_type,
-                            using,
-                            had_set: _,
-                        } => {
-                            if using.is_some() {
-                                return not_impl_err!(
-                                    "ALTER COLUMN ... TYPE ... USING is not supported"
-                                );
-                            }
-                            let field = self.convert_data_type_to_field(&data_type)?;
-                            if !field.metadata().is_empty() {
-                                return not_impl_err!(
-                                    "ALTER COLUMN ... TYPE {data_type} is not supported: the type has field metadata"
-                                );
-                            }
-                            TableChange::SetColumnType {
-                                name,
-                                data_type: field.data_type().clone(),
-                            }
-                        }
-                        op @ ast::AlterColumnOperation::AddGenerated { .. } => {
-                            return not_impl_err!(
-                                "ALTER COLUMN ... {op} is not supported"
-                            );
-                        }
-                    });
+                    changes.push(self.alter_column_to_change(
+                        column_name,
+                        op,
+                        planner_context,
+                    )?);
                 }
                 ast::AlterTableOperation::SetTblProperties { table_properties } => {
                     changes.push(TableChange::SetProperties {
@@ -1864,6 +1812,53 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             changes,
             schema,
         })))
+    }
+
+    fn alter_column_to_change(
+        &self,
+        column_name: Ident,
+        op: ast::AlterColumnOperation,
+        planner_context: &mut PlannerContext,
+    ) -> Result<TableChange> {
+        let name = self.ident_normalizer.normalize(column_name);
+        Ok(match op {
+            ast::AlterColumnOperation::SetNotNull => TableChange::SetColumnNullable {
+                name,
+                nullable: false,
+            },
+            ast::AlterColumnOperation::DropNotNull => TableChange::SetColumnNullable {
+                name,
+                nullable: true,
+            },
+            ast::AlterColumnOperation::SetDefault { value } => {
+                TableChange::SetColumnDefault {
+                    name,
+                    default: Some(self.column_default_to_expr(value, planner_context)?),
+                }
+            }
+            ast::AlterColumnOperation::DropDefault => TableChange::SetColumnDefault {
+                name,
+                default: None,
+            },
+            ast::AlterColumnOperation::SetDataType { using: Some(_), .. } => {
+                return not_impl_err!("ALTER COLUMN ... TYPE ... USING is not supported");
+            }
+            ast::AlterColumnOperation::SetDataType { data_type, .. } => {
+                let field = self.convert_data_type_to_field(&data_type)?;
+                if !field.metadata().is_empty() {
+                    return not_impl_err!(
+                        "ALTER COLUMN ... TYPE {data_type} is not supported: the type has field metadata"
+                    );
+                }
+                TableChange::SetColumnType {
+                    name,
+                    data_type: field.data_type().clone(),
+                }
+            }
+            op @ ast::AlterColumnOperation::AddGenerated { .. } => {
+                return not_impl_err!("ALTER COLUMN ... {op} is not supported");
+            }
+        })
     }
 
     fn get_delete_target(
