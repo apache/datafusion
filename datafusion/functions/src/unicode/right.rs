@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::unicode::common::{
-    RightSlicer, cast_unsigned_count, general_left_right, string_count_signature,
-};
+use crate::unicode::common::{RightSlicer, general_left_right, string_count_signature};
 use crate::utils::make_scalar_function;
 use arrow::datatypes::DataType;
 use datafusion_common::Result;
@@ -66,8 +64,7 @@ impl ScalarUDFImpl for RightFunc {
     /// right('abcde', 2) = 'de'
     /// right('abcde', -2) = 'cde'
     /// The implementation uses UTF-8 code points as characters
-    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        cast_unsigned_count(&mut args.args[1])?;
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = &args.args;
         match args[0].data_type() {
             DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
