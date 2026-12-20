@@ -5,6 +5,7 @@
 use core::fmt;
 use std::ops::ControlFlow;
 
+use datafusion_common::Column;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     self, LimitClause, OrderByKind, SelectFlavor, visit_expressions_mut,
@@ -174,6 +175,9 @@ pub struct SelectBuilder {
     /// Set when a clause of this SELECT references a stacked `derived_limit`
     /// relation through its alias.
     pub(super) alias_derived_limit: bool,
+    /// An outer reference in a clause of this SELECT that the stacked
+    /// `derived_limit` relation would capture if it gets its alias.
+    pub(super) derived_limit_capture: Option<Column>,
 }
 
 /// Prefix used for auto-generated LATERAL FLATTEN table aliases.
@@ -442,6 +446,7 @@ impl SelectBuilder {
             subquery_alias_depth: 0,
             inside_join_input: false,
             alias_derived_limit: false,
+            derived_limit_capture: None,
         }
     }
 }

@@ -845,29 +845,44 @@ impl Unparser<'_> {
 
     /// An outer reference to an enclosing relation that has the same name as
     /// the derived input's alias would resolve to the derived input instead.
-    /// `bound` is as in [`Self::rebase_subqueries`].
     fn check_no_captured_outer_reference(
         expr: &Expr,
         scope: DerivedInputScope<'_>,
-        bound: &HashSet<TableReference>,
     ) -> Result<()> {
-        expr.apply(|e| {
+        match Self::captured_outer_reference(expr, scope, &HashSet::new()) {
+            Some(column) => Self::captured_outer_reference_err(&column, scope.alias),
+            None => Ok(()),
+        }
+    }
+
+    fn captured_outer_reference_err(column: &Column, alias: &str) -> Result<()> {
+        not_impl_err!(
+            "Unsupported outer reference {column}: derived relation {alias} would capture it"
+        )
+    }
+
+    /// The first outer reference in `expr` that the derived input of `scope`
+    /// would capture. `bound` is as in [`Self::rebase_subqueries`].
+    fn captured_outer_reference(
+        expr: &Expr,
+        scope: DerivedInputScope<'_>,
+        bound: &HashSet<TableReference>,
+    ) -> Option<Column> {
+        let mut captured = None;
+        let _ = expr.apply(|e| {
             match e {
                 Expr::OuterReferenceColumn(_, column)
                     if column.relation.as_ref().is_some_and(|q| {
                         q.table() == scope.alias && !bound.contains(q)
                     }) && !scope.schema.has_column(column) =>
                 {
-                    return not_impl_err!(
-                        "Unsupported outer reference {column}: derived relation {} would capture it",
-                        scope.alias
-                    );
+                    captured = Some(column.clone());
                 }
                 Expr::Exists(Exists { subquery, .. })
                 | Expr::InSubquery(InSubquery { subquery, .. })
                 | Expr::SetComparison(SetComparison { subquery, .. })
                 | Expr::ScalarSubquery(subquery) => {
-                    subquery.subquery.apply(|plan| {
+                    let _ = subquery.subquery.apply(|plan| {
                         let mut inner_bound = bound.clone();
                         for input in plan.inputs() {
                             inner_bound.extend(
@@ -875,16 +890,41 @@ impl Unparser<'_> {
                             );
                         }
                         plan.apply_expressions(|e| {
-                            Self::check_no_captured_outer_reference(e, scope, &inner_bound)
-                                .map(|_| TreeNodeRecursion::Continue)
+                            captured =
+                                Self::captured_outer_reference(e, scope, &inner_bound);
+                            Ok(if captured.is_some() {
+                                TreeNodeRecursion::Stop
+                            } else {
+                                TreeNodeRecursion::Continue
+                            })
                         })
-                    })?;
+                    });
                 }
                 _ => {}
             }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .map(|_| ())
+            Ok(if captured.is_some() {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+        captured
+    }
+
+    /// The Limit arm aliases a stacked `derived_limit` relation when any clause
+    /// of the SELECT has a subquery, so a clause without one must not leave an
+    /// outer reference that the alias would capture.
+    fn record_derived_limit_capture(
+        scope: Option<DerivedInputScope<'_>>,
+        expr: &Expr,
+        select: &mut SelectBuilder,
+    ) {
+        if let Some(scope) = scope.filter(|scope| scope.aliased_for_subqueries)
+            && select.derived_limit_capture.is_none()
+        {
+            select.derived_limit_capture =
+                Self::captured_outer_reference(expr, scope, &HashSet::new());
+        }
     }
 
     fn rebase_derived_input_expr(
@@ -899,7 +939,7 @@ impl Unparser<'_> {
             || self.dialect.requires_derived_table_alias()
             || (scope.aliased_for_subqueries && Self::has_subquery(&expr));
         if aliased {
-            Self::check_no_captured_outer_reference(&expr, scope, &HashSet::new())?;
+            Self::check_no_captured_outer_reference(&expr, scope)?;
         }
         let duplicates = if scope.skip_duplicate_names {
             Self::duplicate_names(scope.schema)
@@ -1807,6 +1847,11 @@ impl Unparser<'_> {
                 if Self::aliases_derived_limit(stacked_limit_scope, &filter.predicate) {
                     select.alias_derived_limit = true;
                 }
+                Self::record_derived_limit_capture(
+                    stacked_limit_scope,
+                    &filter.predicate,
+                    select,
+                );
                 // An Aggregate/Window below a derived stacked Limit belongs to
                 // that derived query, not to this SELECT; so does an Aggregate
                 // below a derived Window input.
@@ -1889,6 +1934,12 @@ impl Unparser<'_> {
                     && !select.inside_subquery_alias()
                     && query.as_ref().is_some_and(|q| q.has_limit_or_offset())
                 {
+                    if let Some(column) = &select.derived_limit_capture {
+                        return Self::captured_outer_reference_err(
+                            column,
+                            "derived_limit",
+                        );
+                    }
                     return self.derive(
                         plan,
                         relation,
@@ -1977,6 +2028,13 @@ impl Unparser<'_> {
                     Self::aliases_derived_limit(stacked_limit_scope, &sort_expr.expr)
                 }) {
                     select.alias_derived_limit = true;
+                }
+                for sort_expr in &sort.expr {
+                    Self::record_derived_limit_capture(
+                        stacked_limit_scope,
+                        &sort_expr.expr,
+                        select,
+                    );
                 }
                 // An Aggregate below a derived stacked Limit belongs to that
                 // derived query, not to this SELECT.

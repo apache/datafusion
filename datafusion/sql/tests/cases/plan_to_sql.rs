@@ -4917,6 +4917,41 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
             .filter(col("r.a").eq(outer_derived_limit()))?
             .project(vec![lit(1)])?
             .limit(0, Some(2))?,
+        // A subquery in one clause aliases the derived relation for the
+        // clause with the outer reference too.
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(col("r.a").eq(outer_derived_limit()))?
+            .sort(vec![
+                scalar_subquery(Arc::new(
+                    table_scan(Some("e"), &schema, None)?
+                        .project(vec![col("e.a")])?
+                        .build()?,
+                ))
+                .sort(true, true),
+            ])?
+            .limit(0, Some(2))?,
+        table_scan(Some("r"), &schema, None)?
+            .limit(0, Some(3))?
+            .filter(exists(Arc::new(
+                table_scan(Some("e"), &schema, None)?.build()?,
+            )))?
+            .sort(vec![outer_derived_limit().sort(true, true)])?
+            .limit(0, Some(2))?,
     ];
     let unparsers = [
         Unparser::default(),
@@ -4961,6 +4996,14 @@ fn test_unparse_stacked_limits_correlated_subquery() -> Result<()> {
         SELECT * FROM (SELECT * FROM r LIMIT 3) AS derived_limit WHERE EXISTS (SELECT * FROM t AS derived_limit WHERE EXISTS (SELECT * FROM e WHERE (e.a = derived_limit.a))) LIMIT 2
         SELECT * FROM (SELECT * FROM "r" LIMIT 3) AS "derived_limit" WHERE EXISTS (SELECT * FROM "t" AS "derived_limit" WHERE EXISTS (SELECT * FROM "e" WHERE ("e"."a" = "derived_limit"."a"))) LIMIT 2
         SELECT 1 FROM (SELECT * FROM r LIMIT 3) WHERE (a = derived_limit.a) LIMIT 2
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
+        This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
         This feature is not implemented: Unsupported outer reference derived_limit.a: derived relation derived_limit would capture it
     "#);
     Ok(())
