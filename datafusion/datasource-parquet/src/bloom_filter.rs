@@ -147,6 +147,10 @@ impl BloomFilterStatistics {
             ScalarValue::Int32(Some(v)) => sbbf.check(v),
             ScalarValue::UInt64(Some(v)) => sbbf.check(v),
             ScalarValue::UInt32(Some(v)) => sbbf.check(v),
+            ScalarValue::Int8(Some(v)) => sbbf.check(&(*v as i32)),
+            ScalarValue::Int16(Some(v)) => sbbf.check(&(*v as i32)),
+            ScalarValue::UInt8(Some(v)) => sbbf.check(&(*v as i32)),
+            ScalarValue::UInt16(Some(v)) => sbbf.check(&(*v as i32)),
             ScalarValue::Decimal128(Some(v), p, s) => match parquet_type {
                 Type::INT32 => {
                     //https://github.com/apache/parquet-format/blob/eb4b31c1d64a01088d02a2f9aefc6c17c54cc6fc/Encodings.md?plain=1#L35-L42
@@ -312,7 +316,7 @@ mod tests {
     use crate::test_util::ExpectedPruning;
     use crate::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccessPlanFilter};
 
-    use arrow::array::Decimal128Array;
+    use arrow::array::{Decimal128Array, Int8Array, Int16Array, UInt8Array, UInt16Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use bytes::{BufMut, BytesMut};
     use datafusion_common::Result;
@@ -572,6 +576,124 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_pruning_predicate_int8() {
+        assert_bloom_keeps_row_group(
+            "int8.parquet",
+            Field::new("c", DataType::Int8, true),
+            Arc::new(Int8Array::from(vec![1i8, 2, 3, 4, 5, 6])),
+            col("c").eq(lit(5i8)),
+            vec![2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_pruning_predicate_int16() {
+        assert_bloom_keeps_row_group(
+            "int16.parquet",
+            Field::new("c", DataType::Int16, true),
+            Arc::new(Int16Array::from(vec![1i16, 2, 3, 4, 5, 6])),
+            col("c").eq(lit(5i16)),
+            vec![2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_pruning_predicate_uint8() {
+        assert_bloom_keeps_row_group(
+            "uint8.parquet",
+            Field::new("c", DataType::UInt8, true),
+            Arc::new(UInt8Array::from(vec![1u8, 2, 3, 250, 251, 252])),
+            col("c").eq(lit(252u8)),
+            vec![2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_pruning_predicate_uint16() {
+        assert_bloom_keeps_row_group(
+            "uint16.parquet",
+            Field::new("c", DataType::UInt16, true),
+            Arc::new(UInt16Array::from(vec![1u16, 2, 3, 4, 5, 6])),
+            col("c").eq(lit(5u16)),
+            vec![2],
+        )
+        .await;
+    }
+
+    // Scenario::Int / UInt fixtures never write i8::MIN/MAX, u8::MAX, or u16 > 255.
+    // These files have statistics disabled so Bloom is the only pruning.
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_pruning_predicate_narrow_int_extremes() {
+        assert_bloom_keeps_row_group(
+            "int8-extremes.parquet",
+            Field::new("c", DataType::Int8, true),
+            Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, 1, 126, i8::MAX])),
+            col("c").eq(lit(i8::MIN)),
+            vec![0],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "int8-extremes-max.parquet",
+            Field::new("c", DataType::Int8, true),
+            Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, 1, 126, i8::MAX])),
+            col("c").eq(lit(i8::MAX)),
+            vec![2],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "int8-absent.parquet",
+            Field::new("c", DataType::Int8, true),
+            Arc::new(Int8Array::from(vec![i8::MIN, -1, 0, 1, 126, i8::MAX])),
+            col("c").eq(lit(50i8)),
+            vec![],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "int16-extremes.parquet",
+            Field::new("c", DataType::Int16, true),
+            Arc::new(Int16Array::from(vec![i16::MIN, -1, 0, 1, 32766, i16::MAX])),
+            col("c").eq(lit(i16::MIN)),
+            vec![0],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "uint8-extremes.parquet",
+            Field::new("c", DataType::UInt8, true),
+            Arc::new(UInt8Array::from(vec![0u8, 1, 127, 128, 254, u8::MAX])),
+            col("c").eq(lit(u8::MAX)),
+            vec![2],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "uint8-over-i8-max.parquet",
+            Field::new("c", DataType::UInt8, true),
+            Arc::new(UInt8Array::from(vec![0u8, 1, 127, 128, 254, u8::MAX])),
+            col("c").eq(lit(128u8)),
+            vec![1],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "uint16-extremes.parquet",
+            Field::new("c", DataType::UInt16, true),
+            Arc::new(UInt16Array::from(vec![0u16, 1, 255, 256, 40000, u16::MAX])),
+            col("c").eq(lit(u16::MAX)),
+            vec![2],
+        )
+        .await;
+        assert_bloom_keeps_row_group(
+            "uint16-over-u8-max.parquet",
+            Field::new("c", DataType::UInt16, true),
+            Arc::new(UInt16Array::from(vec![0u16, 1, 255, 256, 40000, u16::MAX])),
+            col("c").eq(lit(256u16)),
+            vec![1],
+        )
+        .await;
+    }
+
     struct BloomFilterTest {
         file_name: String,
         schema: Schema,
@@ -661,6 +783,52 @@ mod tests {
 
             post_pruning_row_groups.assert(&pruned_row_groups);
         }
+    }
+
+    async fn assert_bloom_keeps_row_group(
+        file_name: &str,
+        field: Field,
+        array: ArrayRef,
+        expr: Expr,
+        expected_row_groups: Vec<usize>,
+    ) {
+        let data_type = field.data_type().clone();
+        let schema = Schema::new(vec![field]);
+        let data = parquet_array_with_bloom_filter(schema.clone(), array);
+        let expr = logical2physical(&expr, &schema);
+        let pruning_predicate = build_test_pruning_predicate(expr, schema);
+
+        let pruned_row_groups = test_row_group_bloom_filter_pruning_predicate(
+            file_name,
+            data,
+            &pruning_predicate,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            pruned_row_groups.access_plan().row_group_indexes(),
+            expected_row_groups,
+            "{data_type}"
+        );
+    }
+
+    fn parquet_array_with_bloom_filter(schema: Schema, array: ArrayRef) -> bytes::Bytes {
+        let schema = Arc::new(schema);
+        let batch =
+            arrow::array::RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .set_bloom_filter_enabled(true)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let mut out = BytesMut::new().writer();
+        {
+            let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        out.into_inner().freeze()
     }
 
     fn parquet_decimal128_with_bloom_filter(
