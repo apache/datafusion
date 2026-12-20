@@ -36,6 +36,10 @@ pub(crate) use metrics::{
     GroupByMetrics, aggregate_sub_metrics,
 };
 
+/// Group id that [`GroupValues::lookup`] writes for a row whose key is not
+/// stored. It is never a valid group id, because group ids are dense from 0.
+pub const MISSING_GROUP: usize = usize::MAX;
+
 /// Stores the group values during hash aggregation.
 ///
 /// # Background
@@ -84,6 +88,23 @@ pub trait GroupValues: Send {
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
 
+    /// Calculates the group id for each input row of `cols` like
+    /// [`Self::intern`], but never stores a new key.
+    ///
+    /// A row whose key is not stored gets [`MISSING_GROUP`]. The stored keys,
+    /// their group ids and [`Self::len`] are unchanged.
+    ///
+    /// The default returns a not implemented error. Check
+    /// [`Self::supports_lookup`] before calling.
+    fn lookup(&mut self, _cols: &[ArrayRef], _groups: &mut Vec<usize>) -> Result<()> {
+        not_impl_err!("GroupValues::lookup is not implemented")
+    }
+
+    /// Returns `true` if [`Self::lookup`] is implemented.
+    fn supports_lookup(&self) -> bool {
+        false
+    }
+
     /// Returns the number of bytes of memory used by this [`GroupValues`].
     ///
     /// May be expensive; check the implementation before calling on hot paths.
@@ -120,6 +141,16 @@ pub trait GroupValues: Send {
 
     /// Clear the contents and shrink the capacity to the size of the batch (free up memory usage)
     fn clear_shrink(&mut self, num_rows: usize);
+
+    /// Keeps the stored groups but releases capacity they do not need, such as
+    /// hash table slots and per-batch scratch buffers, so that [`Self::size`]
+    /// reflects the stored groups. For example, after [`EmitTo::First`] removes
+    /// most groups, the hash table may keep the slots it grew for them.
+    ///
+    /// The default does nothing.
+    ///
+    /// [`EmitTo::First`]: datafusion_expr::EmitTo::First
+    fn shrink_to_fit(&mut self) {}
 }
 
 /// Return a specialized implementation of [`GroupValues`] for the given schema.

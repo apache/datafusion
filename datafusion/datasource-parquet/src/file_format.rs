@@ -21,6 +21,7 @@ pub use crate::schema_coercion::{
 pub use crate::sink::ParquetSink;
 
 use arrow::datatypes::{DataType, FieldRef, Fields, Metadata, Schema, SchemaRef};
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
@@ -38,10 +39,13 @@ use datafusion_common::{
     DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, Result, internal_datafusion_err,
     internal_err, not_impl_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::write::get_writer_schema;
+use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
@@ -49,6 +53,7 @@ use datafusion_session::Session;
 
 use crate::metadata::{DFParquetMetadata, lex_ordering_to_sorting_columns};
 use crate::reader::CachedParquetFileReaderFactory;
+use crate::schema_coercion::{demote_dictionary_columns, dictionary_reads_enabled};
 use crate::source::ParquetSource;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -242,7 +247,8 @@ impl ParquetFormat {
 }
 
 /// Clears all metadata (Schema level and field level) on an iterator
-/// of Schemas
+/// of Schemas, except for the extension type of the fields, which is part
+/// of the type of a field.
 fn clear_metadata(
     schemas: impl IntoIterator<Item = Schema>,
 ) -> impl Iterator<Item = Schema> {
@@ -251,7 +257,16 @@ fn clear_metadata(
             .fields()
             .iter()
             .map(|field| {
-                field.as_ref().clone().with_metadata(Metadata::new()) // clear meta
+                let metadata = field
+                    .metadata()
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.as_str() == EXTENSION_TYPE_NAME_KEY
+                            || key.as_str() == EXTENSION_TYPE_METADATA_KEY
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Metadata>();
+                field.as_ref().clone().with_metadata(metadata)
             })
             .collect::<Fields>();
         Schema::new(fields)
@@ -388,6 +403,49 @@ async fn get_file_decryption_properties(
     Ok(None)
 }
 
+/// Returns the session's [`FileMetadataCache`] together with the URL under
+/// which `store` is registered in the session's object store registry.
+///
+/// [`FileFormat`] methods such as [`FileFormat::infer_schema`] are only given
+/// the [`ObjectStore`], but the [`FileMetadataCache`] key needs the store's
+/// URL. Callers such as `ListingTable` obtain `store` from the registry, so
+/// the registry can map it back. If it cannot, `None` is returned and the
+/// cache is not used for that call.
+fn file_metadata_cache(
+    state: &dyn Session,
+    store: &Arc<dyn ObjectStore>,
+) -> Option<(Arc<FileMetadataCache>, ObjectStoreUrl)> {
+    let runtime_env = state.runtime_env();
+    let url = runtime_env.object_store_registry.get_store_url(store)?;
+    Some((runtime_env.cache_manager.get_file_metadata_cache(), url))
+}
+
+/// Fetch the footer of `object` and compute its statistics and ordering for
+/// [`ParquetFormat::infer_stats_and_ordering`].
+async fn fetch_stats_and_ordering(
+    store: &dyn ObjectStore,
+    object: &ObjectMeta,
+    metadata_size_hint: Option<usize>,
+    file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
+    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
+    table_schema: &SchemaRef,
+) -> Result<datafusion_datasource::file_format::FileMeta> {
+    let metadata = DFParquetMetadata::new(store, object)
+        .with_metadata_size_hint(metadata_size_hint)
+        .with_decryption_properties(file_decryption_properties)
+        .with_file_metadata_cache(file_metadata_cache)
+        .fetch_metadata()
+        .await?;
+    let statistics =
+        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
+    let ordering =
+        crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
+    Ok(
+        datafusion_datasource::file_format::FileMeta::new(statistics)
+            .with_ordering(ordering),
+    )
+}
+
 #[async_trait]
 impl FileFormat for ParquetFormat {
     fn get_ext(&self) -> String {
@@ -422,9 +480,14 @@ impl FileFormat for ParquetFormat {
             .coerce_int96_tz
             .as_ref()
             .map(|tz| Arc::<str>::from(tz.as_str()));
+        let dictionary_read_max_distinct_values =
+            self.options.global.dictionary_read_max_distinct_values;
+        let dictionary_reads_are_enabled = dictionary_reads_enabled(
+            self.options.global.enable_rle_to_dictionary,
+            dictionary_read_max_distinct_values,
+        );
 
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
+        let file_metadata_cache = file_metadata_cache(state, store);
 
         let mut schemas: Vec<_> = futures::stream::iter(objects)
             .map(|object| async {
@@ -437,11 +500,14 @@ impl FileFormat for ParquetFormat {
                 let meta = DFParquetMetadata::new(store.as_ref(), object)
                     .with_metadata_size_hint(self.metadata_size_hint())
                     .with_decryption_properties(file_decryption_properties)
-                    .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+                    .with_file_metadata_cache(file_metadata_cache.clone())
                     .with_coerce_int96(coerce_int96)
                     .with_coerce_int96_tz(coerce_int96_tz.clone())
                     .with_enable_rle_to_dictionary(
                         self.options.global.enable_rle_to_dictionary,
+                    )
+                    .with_dictionary_read_max_distinct_values(
+                        dictionary_read_max_distinct_values,
                     );
                 let result = meta.fetch_schema_with_location().await?;
                 Ok::<_, DataFusionError>(result)
@@ -481,7 +547,30 @@ impl FileFormat for ParquetFormat {
         // Normalize dict-promoted schemas before merging so mixed dict/plain files merge cleanly.
         let mut schemas: Vec<Schema> =
             schemas.into_iter().map(|(_, schema)| schema).collect();
-        if self.options.global.enable_rle_to_dictionary {
+        if dictionary_reads_are_enabled {
+            if dictionary_read_max_distinct_values.is_some() {
+                let (dictionary_columns, plain_columns) = schemas
+                    .iter()
+                    .flat_map(|schema| schema.fields())
+                    .fold((HashSet::new(), HashSet::new()), |mut columns, field| {
+                        match field.data_type() {
+                            DataType::Dictionary(_, _) => &mut columns.0,
+                            _ => &mut columns.1,
+                        }
+                        .insert(field.name().clone());
+                        columns
+                    });
+                let mixed: HashSet<String> = dictionary_columns
+                    .intersection(&plain_columns)
+                    .cloned()
+                    .collect();
+                schemas = schemas
+                    .into_iter()
+                    .map(|schema| {
+                        demote_dictionary_columns(&schema, &mixed).unwrap_or(schema)
+                    })
+                    .collect();
+            }
             schemas = crate::schema_coercion::uniform_dict_schemas(schemas);
         }
 
@@ -519,12 +608,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_statistics(&table_schema)
             .await
     }
@@ -539,12 +626,10 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
         let metadata = DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(self.metadata_size_hint())
             .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
+            .with_file_metadata_cache(file_metadata_cache(state, store))
             .fetch_metadata()
             .await?;
         crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)
@@ -560,24 +645,43 @@ impl FileFormat for ParquetFormat {
         let file_decryption_properties =
             get_file_decryption_properties(state, &self.options, &object.location)
                 .await?;
-        let file_metadata_cache =
-            state.runtime_env().cache_manager.get_file_metadata_cache();
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(self.metadata_size_hint())
-            .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(Some(file_metadata_cache))
-            .fetch_metadata()
-            .await?;
-        let statistics = DFParquetMetadata::statistics_from_parquet_metadata(
-            &metadata,
-            &table_schema,
-        )?;
-        let ordering =
-            crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)?;
-        Ok(
-            datafusion_datasource::file_format::FileMeta::new(statistics)
-                .with_ordering(ordering),
-        )
+        let file_metadata_cache = file_metadata_cache(state, store);
+        let metadata_size_hint = self.metadata_size_hint();
+
+        // Decoding the footer and converting its statistics is CPU bound and
+        // grows with the number of columns. Callers such as `ListingTable` run
+        // this for many files concurrently from a single planning task, so run
+        // it in its own task to spread that work over the runtime's threads
+        // instead of decoding every file on the thread polling the planner.
+        // As in `spawn_buffered`, only spawn from a multi-thread tokio runtime.
+        let store = Arc::clone(store);
+        let object = object.clone();
+        let fetch = async move {
+            fetch_stats_and_ordering(
+                store.as_ref(),
+                &object,
+                metadata_size_hint,
+                file_decryption_properties,
+                file_metadata_cache,
+                &table_schema,
+            )
+            .await
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                SpawnedTask::spawn(fetch)
+                    .join_unwind()
+                    .await
+                    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+            }
+            // Otherwise do the work on this task, where the caller polls it
+            // together with the other files (for example in `ListingTable`'s
+            // `buffer_unordered`).
+            _ => fetch.await,
+        }
     }
 
     async fn create_physical_plan(
@@ -603,8 +707,11 @@ impl FileFormat for ParquetFormat {
         let store = state
             .runtime_env()
             .object_store(conf.object_store_url.clone())?;
-        let cached_parquet_read_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let cached_parquet_read_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            store,
+            conf.object_store_url.clone(),
+            metadata_cache,
+        ));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
 
         if let Some(metadata_size_hint) = metadata_size_hint {
@@ -651,7 +758,11 @@ impl FileFormat for ParquetFormat {
 
         let sink = Arc::new(
             ParquetSink::new(conf, self.options.clone())
-                .with_sorting_columns(sorting_columns),
+                .with_sorting_columns(sorting_columns)
+                // Nothing on this path reads `ParquetSink::written`, and keeping
+                // every file's metadata would grow memory with the number of
+                // files a statement writes.
+                .with_retain_written_metadata(false),
         );
 
         Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)) as _)
@@ -754,6 +865,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             pushdown_filters: global_options.global.pushdown_filters,
             reorder_filters: global_options.global.reorder_filters,
             force_filter_selections: global_options.global.force_filter_selections,
+            enable_exact_reverse_scan: global_options.global.enable_exact_reverse_scan,
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,
             write_batch_size: global_options.global.write_batch_size as u64,
             writer_version: global_options.global.writer_version.to_string(),
@@ -761,6 +873,10 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
                 parquet_options::CompressionOpt::Compression(compression.to_string())
             }),
             enable_rle_to_dictionary: global_options.global.enable_rle_to_dictionary,
+            dictionary_read_max_distinct_values: global_options
+                .global
+                .dictionary_read_max_distinct_values
+                .map(|max_distinct_values| max_distinct_values as u64),
             dictionary_enabled_opt: global_options.global.dictionary_enabled.map(|enabled| {
                 parquet_options::DictionaryEnabledOpt::DictionaryEnabled(enabled)
             }),

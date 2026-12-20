@@ -1069,12 +1069,14 @@ FROM (SELECT arrow_cast(column1, 'Timestamp(Nanosecond, Some("Africa/Monrovia"))
 28 28500 28500000 28500000000
 NULL NULL NULL NULL
 
-# timestamps outside the range arrow represents are NULL, like the other parts
+# The second is computed directly from the stored value (i64::MAX % 60 = 7). The
+# sub-second parts of a timestamp outside the range arrow represents are NULL,
+# like the other parts.
 query IIII
 SELECT extract(second from ts), extract(millisecond from ts), extract(microsecond from ts), extract(nanosecond from ts)
 FROM (VALUES (arrow_cast(9223372036854775807, 'Timestamp(Second, None)')), (NULL)) AS t(ts)
 ----
-NULL NULL NULL NULL
+7 NULL NULL NULL
 NULL NULL NULL NULL
 
 # test_extract_interval
@@ -1109,17 +1111,29 @@ SELECT extract(month from arrow_cast('20 months', 'Interval(YearMonth)'))
 ----
 8
 
-query error DataFusion error: Arrow error: Compute error: YearISO does not support: Interval\(YearMonth\)
+query error
 SELECT extract(isoyear from arrow_cast('10 years', 'Interval(YearMonth)'))
+----
+DataFusion error: Arrow error: Compute error: YearISO does not support: Interval(YearMonth)
 
-query error DataFusion error: Arrow error: Compute error: Year does not support: Interval\(DayTime\)
+
+query error
 SELECT extract(year from arrow_cast('10 days', 'Interval(DayTime)'))
+----
+DataFusion error: Arrow error: Compute error: Year does not support: Interval(DayTime)
 
-query error DataFusion error: Arrow error: Compute error: YearISO does not support: Interval\(DayTime\)
+
+query error
 SELECT extract(isoyear from arrow_cast('10 days', 'Interval(DayTime)'))
+----
+DataFusion error: Arrow error: Compute error: YearISO does not support: Interval(DayTime)
 
-query error DataFusion error: Arrow error: Compute error: Month does not support: Interval\(DayTime\)
+
+query error
 SELECT extract(month from arrow_cast('10 days', 'Interval(DayTime)'))
+----
+DataFusion error: Arrow error: Compute error: Month does not support: Interval(DayTime)
+
 
 query I
 SELECT extract(day from arrow_cast('10 days', 'Interval(DayTime)'))
@@ -1206,6 +1220,37 @@ query R
 SELECT extract(epoch from interval '1 month')
 ----
 2592000
+
+# whole years count as 365.25 days, leftover months as 30 days (PostgreSQL, DuckDB)
+query R
+SELECT extract(epoch from interval '11 months')
+----
+28512000
+
+query R
+SELECT extract(epoch from interval '1 year')
+----
+31557600
+
+query R
+SELECT extract(epoch from interval '14 months')
+----
+36741600
+
+query R
+SELECT extract(epoch from interval '-14 months')
+----
+-36741600
+
+query R
+SELECT extract(epoch from interval '1 year 1 day')
+----
+31644000
+
+query R
+SELECT extract(epoch from arrow_cast('1 year', 'Interval(YearMonth)'))
+----
+31557600
 
 query R
 SELECT extract(epoch from arrow_cast('3 days', 'Interval(DayTime)'))
@@ -1369,8 +1414,11 @@ SELECT date_part('microseconds', interval '1 hour'),
 ----
 0 0 0
 
-query error DataFusion error: Arrow error: Compute error: Nanosecond does not support: Interval\(YearMonth\)
+query error
 SELECT extract(nanosecond from arrow_cast('10 months', 'Interval(YearMonth)'))
+----
+DataFusion error: Arrow error: Compute error: Nanosecond does not support: Interval(YearMonth)
+
 
 # test_extract_duration
 
@@ -1486,14 +1534,23 @@ SELECT extract(day from arrow_cast(864000, 'Duration(Second)'))
 ----
 10
 
-query error DataFusion error: Arrow error: Compute error: Month does not support: Duration\(s\)
+query error
 SELECT extract(month from arrow_cast(864000, 'Duration(Second)'))
+----
+DataFusion error: Arrow error: Compute error: Month does not support: Duration(s)
 
-query error DataFusion error: Arrow error: Compute error: Year does not support: Duration\(s\)
+
+query error
 SELECT extract(year from arrow_cast(864000, 'Duration(Second)'))
+----
+DataFusion error: Arrow error: Compute error: Year does not support: Duration(s)
 
-query error DataFusion error: Arrow error: Compute error: YearISO does not support: Duration\(s\)
+
+query error
 SELECT extract(isoyear from arrow_cast(864000, 'Duration(Second)'))
+----
+DataFusion error: Arrow error: Compute error: YearISO does not support: Duration(s)
+
 
 query I
 SELECT extract(day from arrow_cast(NULL, 'Duration(Second)'))
@@ -1603,7 +1660,7 @@ NULL
 # Non-null inputs can give NULL results, so the result is nullable.
 # Reproducers from https://github.com/apache/datafusion/issues/26685
 query I
-SELECT extract(second from ts) FROM (VALUES (arrow_cast(9223372036854775807, 'Timestamp(Second, None)'))) AS t(ts)
+SELECT extract(millisecond from ts) FROM (VALUES (arrow_cast(9223372036854775807, 'Timestamp(Second, None)'))) AS t(ts)
 ----
 NULL
 
@@ -2513,14 +2570,22 @@ statement ok
 DROP TABLE tz_offsets;
 
 # These parts are only defined for timestamps that carry a timezone
-query error DataFusion error: Execution error: Date part 'timezone' is not supported for timezone\-naive timestamps, got Timestamp\(ns\)
+query error
 SELECT date_part('timezone', TIMESTAMP '2024-07-01T12:00:00')
+----
+DataFusion error: Execution error: Date part 'timezone' is not supported for timezone-naive timestamps, got Timestamp(ns)
 
-query error DataFusion error: Execution error: Date part 'timezone_hour' is not supported for timezone\-naive timestamps, got Timestamp\(ns\)
+
+query error
 SELECT EXTRACT(TIMEZONE_HOUR FROM TIMESTAMP '2024-07-01T12:00:00')
+----
+DataFusion error: Execution error: Date part 'timezone_hour' is not supported for timezone-naive timestamps, got Timestamp(ns)
+
 
 query error DataFusion error: Execution error: Date part 'timezone' is only supported for timestamps with a timezone, got Date32
 SELECT date_part('timezone', DATE '2024-07-01')
 
-query error DataFusion error: Execution error: Date part 'timezone_minute' is only supported for timestamps with a timezone, got Interval\(MonthDayNano\)
+query error
 SELECT date_part('timezone_minute', INTERVAL '1' DAY)
+----
+DataFusion error: Execution error: Date part 'timezone_minute' is only supported for timestamps with a timezone, got Interval(MonthDayNano)

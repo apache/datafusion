@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+-->
+
 # ClickBench queries
 
 This directory contains queries for the ClickBench benchmark https://benchmark.clickhouse.com/
@@ -252,7 +258,7 @@ skip RowFilter evaluation when Parquet row group statistics prove that all rows
 in a row group satisfy the string predicate. The output-side aggregation is
 intentionally lightweight so the scan-time filter evaluation cost remains
 visible. Run this query with Parquet filter pushdown enabled, for example
-`dfbench clickbench --pushdown --query 13`.
+`DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true benchmark_runner clickbench --query 13`.
 
 ```sql
 SELECT SUM("CounterID") AS counter_id_sum

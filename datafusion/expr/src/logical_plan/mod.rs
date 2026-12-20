@@ -10,6 +10,7 @@ mod extension;
 pub(crate) mod invariants;
 pub mod materialized_cte;
 pub use invariants::{InvariantLevel, assert_expected_schema, check_subquery_expr};
+pub mod information_schema;
 mod plan;
 mod statement;
 pub mod tree_node;
@@ -30,10 +31,10 @@ pub use dml::{
     WriteOp,
 };
 pub use plan::{
-    Aggregate, Analyze, AsOfJoin, AsOfMatch, ColumnUnnestList, DescribeTable, Distinct,
-    DistinctOn, EmptyRelation, Explain, ExplainOption, Extension, FetchType, Filter,
-    Join, JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning, PlanType,
-    Projection, RangePartitioning, RecursiveQuery, Repartition, SkipType, Sort,
+    Aggregate, Analyze, AsOfJoin, AsOfMatch, ColumnUnnestList, Distinct, DistinctOn,
+    EmptyRelation, Explain, ExplainOption, Extension, FetchType, Filter, Join,
+    JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning, PlanType, Projection,
+    RangePartitioning, RecursiveQuery, Repartition, Show, ShowKind, SkipType, Sort,
     StringifiedPlan, Subquery, SubqueryAlias, TableScan, TableScanBuilder,
     ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
 };
@@ -49,5 +50,6 @@ pub use display::display_schema;
 
 pub use extension::{UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 pub use materialized_cte::{
-    MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
+    MaterializedCte, MaterializedCteBuilder, MaterializedCteId, MaterializedCtePlan,
+    MaterializedCteScan, renumber_materialized_ctes,
 };

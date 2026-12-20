@@ -20,8 +20,8 @@ use crate::expr_rewriter::{
 use crate::logical_plan::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, Distinct, DistinctOn, EmptyRelation,
     Explain, Filter, Join, JoinConstraint, JoinType, Limit, LogicalPlan, Partitioning,
-    PlanType, Prepare, Projection, Repartition, Sort, SubqueryAlias, TableScanBuilder,
-    Union, Unnest, Values, Window,
+    PlanType, Prepare, Projection, Repartition, Show, ShowKind, Sort, SubqueryAlias,
+    TableScanBuilder, Union, Unnest, Values, Window,
 };
 use crate::select_expr::SelectExpr;
 use crate::utils::{
@@ -37,6 +37,7 @@ use crate::{
 };
 
 use super::dml::InsertOp;
+use crate::logical_plan::information_schema::ColumnsDetail;
 use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
@@ -48,6 +49,7 @@ use datafusion_common::{
     get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
     plan_err,
 };
+use datafusion_expr_common::casts::is_lossless_decimal_cast;
 use datafusion_expr_common::type_coercion::binary::{
     type_union_coercion, type_union_resolution,
 };
@@ -129,40 +131,8 @@ fn recursive_type_can_be_coerced(from: &DataType, into: &DataType) -> bool {
         )
         | (DataType::Int64 | DataType::UInt64, DataType::Float64) => false,
         (from, into) if from.is_decimal() && into.is_floating() => false,
-        (from, into) if into.is_decimal() => {
-            if from.is_floating() {
-                return false;
-            }
-            let Some((into_precision, into_scale)) = decimal_precision_scale(into) else {
-                return false;
-            };
-            let from_precision_scale = match from {
-                DataType::Int8 | DataType::UInt8 => Some((3, 0)),
-                DataType::Int16 | DataType::UInt16 => Some((5, 0)),
-                DataType::Int32 | DataType::UInt32 => Some((10, 0)),
-                DataType::Int64 => Some((19, 0)),
-                DataType::UInt64 => Some((20, 0)),
-                _ => decimal_precision_scale(from),
-            };
-            let Some((from_precision, from_scale)) = from_precision_scale else {
-                return false;
-            };
-            into_scale >= from_scale
-                && into_precision - into_scale >= from_precision - from_scale
-        }
+        (from, into) if into.is_decimal() => is_lossless_decimal_cast(from, into),
         _ => true,
-    }
-}
-
-fn decimal_precision_scale(data_type: &DataType) -> Option<(i16, i16)> {
-    match data_type {
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => {
-            Some((*precision as i16, *scale as i16))
-        }
-        _ => None,
     }
 }
 
@@ -249,6 +219,63 @@ impl LogicalPlanBuilder {
             produce_one_row,
             schema: DFSchemaRef::new(DFSchema::empty()),
         }))
+    }
+
+    /// Create a `DESCRIBE <query>` plan, where `schema` is the output schema of the query.
+    pub fn describe(schema: Arc<Schema>) -> Result<Self> {
+        Self::show(
+            ShowKind::Describe { schema },
+            crate::information_schema::columns_schema(ColumnsDetail::Describe),
+        )
+    }
+
+    /// Create a `SHOW TABLES` plan.
+    pub fn show_tables() -> Result<Self> {
+        Self::show(ShowKind::Tables, crate::information_schema::tables_schema())
+    }
+
+    /// Create a `DESCRIBE <table>` or `SHOW [FULL|EXTENDED] COLUMNS FROM <table>` plan.
+    pub fn show_columns(
+        table_ref: TableReference,
+        detail: ColumnsDetail,
+    ) -> Result<Self> {
+        Self::show(
+            ShowKind::Columns { table_ref, detail },
+            crate::information_schema::columns_schema(detail),
+        )
+    }
+
+    /// Create a `SHOW CREATE TABLE <table>` plan.
+    pub fn show_create_table(table_ref: TableReference) -> Result<Self> {
+        Self::show(
+            ShowKind::CreateTable { table_ref },
+            crate::information_schema::views_schema(),
+        )
+    }
+
+    /// Create a `SHOW <variable>` / `SHOW ALL` plan. `name` is `None` for
+    /// `SHOW ALL`.
+    pub fn show_variables(name: Option<String>, verbose: bool) -> Result<Self> {
+        Self::show(
+            ShowKind::Variables { name, verbose },
+            crate::information_schema::df_settings_schema(verbose),
+        )
+    }
+
+    /// Create a `SHOW FUNCTIONS [LIKE <pattern>]` plan.
+    pub fn show_functions(filter: Option<String>) -> Result<Self> {
+        Self::show(
+            ShowKind::Functions { filter },
+            crate::information_schema::show_functions_schema(),
+        )
+    }
+
+    /// Shared helper for the `SHOW`-class factory methods above.
+    fn show(kind: ShowKind, output_schema: Schema) -> Result<Self> {
+        Ok(Self::new(LogicalPlan::Show(Show {
+            kind,
+            output_schema: Arc::new(DFSchema::try_from(output_schema)?),
+        })))
     }
 
     /// Convert a regular plan into a recursive query.
@@ -371,7 +398,6 @@ impl LogicalPlanBuilder {
         let mut fields = ValuesFields::new();
         for j in 0..n_cols {
             let field_type = schema.field(j).data_type();
-            let field_nullable = schema.field(j).is_nullable();
             for row in values.iter() {
                 let value = &row[j];
                 let data_type = value.get_type(schema)?;
@@ -386,7 +412,13 @@ impl LogicalPlanBuilder {
                     );
                 }
             }
-            fields.push(field_type.to_owned(), field_nullable);
+            let field = schema.field(j);
+
+            fields.push_with_metadata(
+                field_type.clone(),
+                field.is_nullable(),
+                Some(FieldMetadata::new_from_field(field)),
+            );
         }
 
         Self::infer_inner(values, fields, schema)
@@ -699,8 +731,10 @@ impl LogicalPlanBuilder {
             .map(Self::new)
     }
 
-    /// Apply a projection, aliasing non-Column/non-Alias expressions to
-    /// match the field names from the provided schema.
+    /// Apply a projection, aliasing non-Column expressions and colliding
+    /// aliases to match the field names from the provided schema. Unique
+    /// aliases are preserved so downstream clauses (`GROUP BY`, `HAVING`,
+    /// `QUALIFY`, `DISTINCT ON`, `ORDER BY`) can still resolve them.
     pub fn project_with_validation_and_schema(
         self,
         expr: impl IntoIterator<Item = impl Into<SelectExpr>>,
@@ -1377,7 +1411,7 @@ impl LogicalPlanBuilder {
             schema: DFSchemaRef::new(join_schema),
             null_equality,
             null_aware,
-            null_aware_value_keys: 1,
+            null_aware_value_keys: 0,
         })))
     }
 
@@ -1777,10 +1811,6 @@ impl ValuesFields {
         Self::default()
     }
 
-    pub fn push(&mut self, data_type: DataType, nullable: bool) {
-        self.push_with_metadata(data_type, nullable, None);
-    }
-
     pub fn push_with_metadata(
         &mut self,
         data_type: DataType,
@@ -2130,8 +2160,8 @@ pub fn validate_unique_names<'a>(
 
 /// Union two [`LogicalPlan`]s.
 ///
-/// Constructs the UNION plan, but does not perform type-coercion. Therefore the
-/// subtree expressions will not be properly typed until the optimizer pass.
+/// Infers common output types, but does not insert casts into the inputs.
+/// The analyzer must still resolve input expressions and insert any required casts.
 ///
 /// If a properly typed UNION plan is needed, refer to [`TypeCoercionRewriter::coerce_union`]
 /// or alternatively, merge the union input schema using [`coerce_union_schema`] and
@@ -2222,12 +2252,66 @@ fn project_with_validation(
         );
     }
 
-    // When inside a set expression, alias non-Column/non-Alias expressions
-    // to match the left side's field names, avoiding duplicate name errors.
+    // When inside a set expression, disambiguate duplicate output names against
+    // the left side's schema while preserving unique user aliases so clauses
+    // like GROUP BY / HAVING / QUALIFY / DISTINCT ON can still resolve them.
     if let Some(schema) = &schema {
-        for (expr, field) in projected_expr.iter_mut().zip(schema.fields()) {
-            if !matches!(expr, Expr::Column(_) | Expr::Alias(_)) {
-                *expr = std::mem::take(expr).alias(field.name());
+        let output_name = |expr: &Expr| match expr {
+            Expr::Column(c) => c.name.clone(),
+            Expr::Alias(a) => a.name.clone(),
+            _ => expr.schema_name().to_string(),
+        };
+        let mut name_counts: HashMap<String, usize> =
+            HashMap::with_capacity(projected_expr.len());
+        for expr in &projected_expr {
+            *name_counts.entry(output_name(expr)).or_default() += 1;
+        }
+        let mut reserved: HashSet<String> = projected_expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::Column(c) => Some(c.name.clone()),
+                Expr::Alias(a) if name_counts[&a.name] == 1 => Some(a.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let next_unique_name =
+            |base: &str, idx: usize, reserved: &mut HashSet<String>| {
+                let candidate = if !reserved.contains(base) {
+                    base.to_string()
+                } else {
+                    let mut name = format!("{base}_{idx}");
+                    while reserved.contains(&name) {
+                        name.push('_');
+                    }
+                    name
+                };
+                reserved.insert(candidate.clone());
+                candidate
+            };
+
+        for (i, (expr, field)) in
+            projected_expr.iter_mut().zip(schema.fields()).enumerate()
+        {
+            match expr {
+                Expr::Column(_) => {}
+                Expr::Alias(alias) => {
+                    if name_counts[&alias.name] > 1 {
+                        alias.name = next_unique_name(field.name(), i, &mut reserved);
+                    }
+                }
+                _ => {
+                    let current = output_name(expr);
+                    let is_dup = name_counts[&current] > 1;
+                    if !reserved.contains(field.name())
+                        || is_dup
+                        || reserved.contains(&current)
+                    {
+                        let name = next_unique_name(field.name(), i, &mut reserved);
+                        *expr = std::mem::take(expr).alias(name);
+                    } else {
+                        reserved.insert(current);
+                    }
+                }
             }
         }
     }
@@ -2402,7 +2486,6 @@ pub fn wrap_projection_for_join_if_necessary(
             .into_iter()
             .map(Expr::Column)
             .collect::<Vec<_>>();
-        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // Expr contains Arc with interior mutability but is intentionally used as hash key
         let join_key_items = alias_join_keys
             .iter()
