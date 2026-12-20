@@ -64,11 +64,30 @@ ALTER TABLE t RENAME TO s.t;
 statement error DataFusion error: Execution error: The table v already exists
 ALTER TABLE t RENAME TO v;
 
+statement error DataFusion error: Execution error: The table t already exists
+ALTER TABLE t RENAME TO t;
+
+query IT rowsort
+SELECT * FROM t;
+----
+1 x
+2 y
+
 statement error DataFusion error: Execution error: Table 'missing' doesn't exist.
 ALTER TABLE missing RENAME TO other;
 
 statement ok
 ALTER TABLE IF EXISTS missing RENAME TO other;
+
+# `IF EXISTS` also covers a schema or catalog that doesn't exist
+statement ok
+ALTER TABLE IF EXISTS missing.t RENAME TO other;
+
+statement ok
+ALTER TABLE IF EXISTS missing.s.t RENAME TO other;
+
+statement error DataFusion error: Execution error: Table 'missing.t' doesn't exist.
+ALTER TABLE missing.t RENAME TO other;
 
 statement error DataFusion error: Execution error: ALTER TABLE can't change view 'v'
 ALTER TABLE v RENAME TO w;
@@ -135,6 +154,9 @@ ALTER TABLE t DROP COLUMN IF EXISTS missing, ADD COLUMN IF NOT EXISTS a BIGINT;
 
 statement ok
 ALTER TABLE IF EXISTS missing ADD COLUMN c INT;
+
+statement ok
+ALTER TABLE IF EXISTS missing.s.t ADD COLUMN c INT;
 
 statement error DataFusion error: Execution error: Table 'missing' doesn't exist.
 ALTER TABLE missing ADD COLUMN c INT;

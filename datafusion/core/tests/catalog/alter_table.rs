@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, Session, TableProvider};
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::{TableChange, TableType, lit};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SQLOptions, SessionContext};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_common::test_util::batches_to_string;
 use datafusion_common::{Result, exec_err};
@@ -109,6 +109,25 @@ impl SchemaProvider for RecordingSchema {
     }
 }
 
+/// An empty schema that implements only the required methods
+#[derive(Debug)]
+struct SchemaWithoutHooks;
+
+#[async_trait]
+impl SchemaProvider for SchemaWithoutHooks {
+    fn table_names(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        Ok(None)
+    }
+
+    fn table_exist(&self, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 /// A context whose schema `remote` is a [`RecordingSchema`] holding the
 /// table `t (a INT, b VARCHAR)`
 fn ctx_with_recording_schema() -> (SessionContext, Arc<RecordingSchema>) {
@@ -137,8 +156,26 @@ async fn run(ctx: &SessionContext, sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// The call that makes `changes` to the table `t`
+fn alter_t(ctx: &SessionContext, changes: Vec<TableChange>) -> Call {
+    Call::Alter {
+        session_id: ctx.session_id(),
+        table: "t".to_string(),
+        changes,
+    }
+}
+
+/// The call that renames the table `t`
+fn rename_t(ctx: &SessionContext, new_name: &str) -> Call {
+    Call::Rename {
+        session_id: ctx.session_id(),
+        table: "t".to_string(),
+        new_name: new_name.to_string(),
+    }
+}
+
 #[tokio::test]
-async fn alter_table_receives_checked_changes() {
+async fn alter_table_receives_checked_changes() -> Result<()> {
     let (ctx, schema) = ctx_with_recording_schema();
     run(
         &ctx,
@@ -153,14 +190,12 @@ async fn alter_table_receives_checked_changes() {
             ADD COLUMN IF NOT EXISTS a INT, \
             SET TBLPROPERTIES ('write.format.default' = 'parquet')",
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         schema.take_calls(),
-        vec![Call::Alter {
-            session_id: ctx.session_id(),
-            table: "t".to_string(),
-            changes: vec![
+        vec![alter_t(
+            &ctx,
+            vec![
                 TableChange::AddColumn {
                     field: Arc::new(Field::new("c", DataType::Int64, false)),
                     default: Some(lit(7i64)),
@@ -197,44 +232,39 @@ async fn alter_table_receives_checked_changes() {
                     )],
                 },
             ],
-        }]
+        )]
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn alter_table_without_changes_left_is_not_called() {
+async fn alter_table_without_changes_left_is_not_called() -> Result<()> {
     let (ctx, schema) = ctx_with_recording_schema();
     run(
         &ctx,
         "ALTER TABLE remote.t DROP COLUMN IF EXISTS missing, ADD COLUMN IF NOT EXISTS a INT",
     )
-    .await
-    .unwrap();
+    .await?;
     run(
         &ctx,
         "ALTER TABLE IF EXISTS remote.missing ADD COLUMN c INT",
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(schema.take_calls(), vec![]);
+    Ok(())
 }
 
 #[tokio::test]
-async fn rename_table_is_called() {
+async fn rename_table_is_called() -> Result<()> {
     let (ctx, schema) = ctx_with_recording_schema();
-    run(&ctx, "ALTER TABLE remote.t RENAME TO u").await.unwrap();
-    run(&ctx, "ALTER TABLE datafusion.remote.t RENAME TO remote.v")
-        .await
-        .unwrap();
-    run(&ctx, "ALTER TABLE IF EXISTS remote.missing RENAME TO w")
-        .await
-        .unwrap();
-    let rename = |new_name: &str| Call::Rename {
-        session_id: ctx.session_id(),
-        table: "t".to_string(),
-        new_name: new_name.to_string(),
-    };
-    assert_eq!(schema.take_calls(), vec![rename("u"), rename("v")]);
+    run(&ctx, "ALTER TABLE remote.t RENAME TO u").await?;
+    run(&ctx, "ALTER TABLE datafusion.remote.t RENAME TO remote.v").await?;
+    run(&ctx, "ALTER TABLE IF EXISTS remote.missing RENAME TO w").await?;
+    assert_eq!(
+        schema.take_calls(),
+        vec![rename_t(&ctx, "u"), rename_t(&ctx, "v")]
+    );
+    Ok(())
 }
 
 /// A rename needs only the table's type, which a catalog can look up without
@@ -250,12 +280,7 @@ async fn rename_table_does_not_load_the_table() -> Result<()> {
     schema.loads.store(0, Ordering::Relaxed);
     ctx.execute_logical_plan(plan).await?.collect().await?;
 
-    let rename = Call::Rename {
-        session_id: ctx.session_id(),
-        table: "t".to_string(),
-        new_name: "u".to_string(),
-    };
-    assert_eq!(schema.take_calls(), vec![rename]);
+    assert_eq!(schema.take_calls(), vec![rename_t(&ctx, "u")]);
     assert_eq!(schema.loads.load(Ordering::Relaxed), 0);
     Ok(())
 }
@@ -280,29 +305,65 @@ async fn alter_table_reports_lookup_failure() {
 
 /// `enable_url_table` wraps every schema; the wrapper forwards the hooks
 #[tokio::test]
-async fn url_table_schema_forwards_hooks() {
+async fn url_table_schema_forwards_hooks() -> Result<()> {
     let (ctx, schema) = ctx_with_recording_schema();
     let ctx = ctx.enable_url_table();
-    run(&ctx, "ALTER TABLE remote.t DROP COLUMN b")
-        .await
-        .unwrap();
-    run(&ctx, "ALTER TABLE remote.t RENAME TO u").await.unwrap();
+    run(&ctx, "ALTER TABLE remote.t DROP COLUMN b").await?;
+    run(&ctx, "ALTER TABLE remote.t RENAME TO u").await?;
     assert_eq!(
         schema.take_calls(),
         vec![
-            Call::Alter {
-                session_id: ctx.session_id(),
-                table: "t".to_string(),
-                changes: vec![TableChange::DropColumn {
+            alter_t(
+                &ctx,
+                vec![TableChange::DropColumn {
                     name: "b".to_string(),
                     if_exists: false,
                 }],
-            },
-            Call::Rename {
-                session_id: ctx.session_id(),
-                table: "t".to_string(),
-                new_name: "u".to_string(),
-            },
+            ),
+            rename_t(&ctx, "u"),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_needs_ddl_to_be_allowed() {
+    let (ctx, schema) = ctx_with_recording_schema();
+    let options = SQLOptions::new().with_allow_ddl(false);
+    let mut errors = vec![];
+    for sql in [
+        "ALTER TABLE remote.t DROP COLUMN b",
+        "ALTER TABLE remote.t RENAME TO u",
+    ] {
+        let result = ctx.sql_with_options(sql, options).await;
+        errors.push(result.unwrap_err().strip_backtrace());
+    }
+    assert_eq!(
+        errors,
+        [
+            "Error during planning: DDL not supported: AlterTable",
+            "Error during planning: DDL not supported: RenameTable",
+        ]
+    );
+    assert_eq!(schema.take_calls(), vec![]);
+}
+
+/// A schema that implements neither hook rejects both statements
+#[tokio::test]
+async fn schema_without_hooks_returns_not_implemented() {
+    let state = SessionContext::new().state();
+    let schema = SchemaWithoutHooks;
+    let drop_b = TableChange::DropColumn {
+        name: "b".to_string(),
+        if_exists: false,
+    };
+    let alter = schema.alter_table(&state, "t", &[drop_b]).await;
+    let rename = schema.rename_table(&state, "t", "u").await;
+    assert_eq!(
+        [alter, rename].map(|result| result.unwrap_err().strip_backtrace()),
+        [
+            "This feature is not implemented: ALTER TABLE is not supported for table 't'",
+            "This feature is not implemented: Renaming table 't' to 'u' is not supported",
         ]
     );
 }

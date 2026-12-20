@@ -579,12 +579,16 @@ fn plan_alter_table() {
         @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[DROP COLUMN IF EXISTS a, DROP COLUMN b]"#
     );
     assert_snapshot!(
-        plan(r#"ALTER TABLE person RENAME COLUMN First_Name TO "Given""#),
-        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[RENAME COLUMN first_name TO Given]"#
+        plan_or_error("ALTER TABLE person DROP COLUMN a, b", &SnowflakeDialect {}),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[DROP COLUMN a, DROP COLUMN b]"#
     );
     assert_snapshot!(
-        plan("ALTER TABLE person ALTER COLUMN age SET DATA TYPE BIGINT, ALTER age TYPE DOUBLE"),
-        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET DATA TYPE Int64, ALTER COLUMN age SET DATA TYPE Float64]"#
+        plan(r#"ALTER TABLE person RENAME COLUMN First_Name TO Given_Name, RENAME COLUMN "A" TO "B""#),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[RENAME COLUMN first_name TO given_name, RENAME COLUMN A TO B]"#
+    );
+    assert_snapshot!(
+        plan(r#"ALTER TABLE person ALTER COLUMN Age SET DATA TYPE BIGINT, ALTER "Age" TYPE DOUBLE"#),
+        @r#"AlterTable: Bare { table: "person" } if exists:=false changes:=[ALTER COLUMN age SET DATA TYPE Int64, ALTER COLUMN Age SET DATA TYPE Float64]"#
     );
     assert_snapshot!(
         plan("ALTER TABLE person ALTER COLUMN age SET NOT NULL, ALTER COLUMN age DROP NOT NULL"),
@@ -606,6 +610,10 @@ fn plan_alter_table_rename() {
     assert_snapshot!(
         plan("ALTER TABLE s.person RENAME TO People"),
         @r#"RenameTable: Partial { schema: "s", table: "person" } to Bare { table: "people" } if exists:=false"#
+    );
+    assert_snapshot!(
+        plan("ALTER TABLE person RENAME AS people"),
+        @r#"RenameTable: Bare { table: "person" } to Bare { table: "people" } if exists:=false"#
     );
     assert_snapshot!(
         plan("ALTER TABLE IF EXISTS person RENAME TO c.s.people"),
@@ -660,6 +668,10 @@ fn plan_alter_table_unsupported() {
         @"Error during planning: TBLPROPERTIES sets 'k' more than once"
     );
     assert_snapshot!(
+        plan("ALTER TABLE person SET TBLPROPERTIES (HEAP)"),
+        @"This feature is not implemented: Unsupported TBLPROPERTIES option: HEAP"
+    );
+    assert_snapshot!(
         plan("ALTER TABLE ONLY person ADD COLUMN x INT"),
         @"This feature is not implemented: ALTER TABLE ONLY is not supported"
     );
@@ -684,6 +696,14 @@ fn plan_alter_table_unsupported() {
             &SnowflakeDialect {}
         ),
         @"This feature is not implemented: ALTER ICEBERG TABLE is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error("ALTER DYNAMIC TABLE person REFRESH", &SnowflakeDialect {}),
+        @"This feature is not implemented: ALTER DYNAMIC TABLE is not supported"
+    );
+    assert_snapshot!(
+        plan_or_error("ALTER EXTERNAL TABLE person REFRESH", &SnowflakeDialect {}),
+        @"This feature is not implemented: ALTER EXTERNAL TABLE is not supported"
     );
     assert_snapshot!(
         plan_or_error(

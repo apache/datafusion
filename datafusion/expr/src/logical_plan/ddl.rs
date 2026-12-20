@@ -1509,7 +1509,10 @@ impl PartialOrd for CreateIndex {
 
 #[cfg(test)]
 mod test {
-    use super::{CreateFunction, CreateFunctionBody, OperateFunctionArg};
+    use super::{
+        AlterTable, CreateFunction, CreateFunctionBody, OperateFunctionArg, RenameTable,
+        TableChange,
+    };
     use crate::expr_fn::placeholder;
     use crate::{
         CreateCatalog, CreateExternalCatalog, DdlStatement, DropCatalog, DropView, Expr,
@@ -1596,6 +1599,61 @@ mod test {
         });
 
         assert_eq!(drop_view.partial_cmp(&catalog), Some(Ordering::Greater));
+    }
+
+    /// Each pair differs in one field, so ignoring a field fails a comparison
+    #[test]
+    fn alter_and_rename_table_order_by_every_field() {
+        let alter = |name: &str, if_exists, column: &str| AlterTable {
+            name: TableReference::from(name),
+            if_exists,
+            changes: vec![TableChange::DropColumn {
+                name: column.to_string(),
+                if_exists: false,
+            }],
+            schema: DFSchemaRef::new(DFSchema::empty()),
+        };
+        let base = alter("a", false, "a");
+        assert_eq!(
+            [
+                alter("a", false, "a"),
+                alter("b", false, "a"),
+                alter("a", true, "a"),
+                alter("a", false, "b"),
+            ]
+            .map(|other| base.partial_cmp(&other)),
+            [
+                Ordering::Equal,
+                Ordering::Less,
+                Ordering::Less,
+                Ordering::Less
+            ]
+            .map(Some)
+        );
+
+        let rename = |name: &str, new_name: &str, if_exists| RenameTable {
+            name: TableReference::from(name),
+            new_name: TableReference::from(new_name),
+            if_exists,
+            schema: DFSchemaRef::new(DFSchema::empty()),
+        };
+        let base = rename("a", "a", false);
+        assert_eq!(
+            [
+                rename("a", "a", false),
+                rename("b", "a", false),
+                rename("a", "b", false),
+                rename("a", "a", true),
+            ]
+            .map(|other| base.partial_cmp(&other)),
+            [
+                Ordering::Equal,
+                Ordering::Less,
+                Ordering::Less,
+                Ordering::Less
+            ]
+            .map(Some)
+        );
     }
 
     #[test]
