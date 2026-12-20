@@ -5033,6 +5033,39 @@ fn repartition_does_not_destroy_sort_more_complex() -> Result<()> {
 }
 
 #[test]
+fn projection_can_increase_parallelism_when_it_drops_grouping() -> Result<()> {
+    use datafusion_physical_expr::GroupedPartitioning;
+
+    let schema = schema();
+    let key = col("c", &schema)?;
+    let groups = GroupedPartitioning::try_new(
+        vec![Arc::clone(&key)],
+        "test:modulo:2".into(),
+        vec![vec![0], vec![1]],
+    )?;
+    let scan = parquet_exec_with_output_partitioning(Partitioning::Grouped(groups));
+    let project = |exprs: Vec<ProjectionExpr>| {
+        let plan = ProjectionExec::try_new(exprs, scan.clone())?;
+        ensure_distribution_helper(Arc::new(plan), 32, false)
+    };
+    let sum = BinaryExpr::new(col("a", &schema)?, Operator::Plus, col("b", &schema)?);
+    let sum = ProjectionExpr::new(Arc::new(sum), "sum");
+
+    let kept = project(vec![sum.clone(), ProjectionExpr::new(key, "k")])?;
+    assert!(matches!(
+        kept.output_partitioning(),
+        Partitioning::Grouped(_)
+    ));
+
+    let dropped = project(vec![sum])?;
+    assert_eq!(
+        dropped.output_partitioning(),
+        &Partitioning::RoundRobinBatch(32)
+    );
+    Ok(())
+}
+
+#[test]
 fn repartition_transitively_with_projection() -> Result<()> {
     let schema = schema();
     let proj_exprs = vec![ProjectionExpr {

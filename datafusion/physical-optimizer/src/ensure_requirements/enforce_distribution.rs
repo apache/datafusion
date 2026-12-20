@@ -1984,16 +1984,14 @@ pub fn ensure_distribution_with_stats(
                     }
                 }
                 Distribution::UnspecifiedDistribution => {
-                    // Keep source groups reusable by downstream joins at the cost
-                    // of optional round-robin parallelism for this operator.
-                    if policy.add_roundrobin
-                        && !matches!(
-                            child.plan.output_partitioning(),
-                            Partitioning::Grouped(_)
-                        )
-                    {
-                        // Add round-robin repartitioning on top of the operator
-                        // to increase parallelism.
+                    // A downstream join can reuse the groups only if this operator
+                    // passes the layout through, possibly under different key names.
+                    let preserves_groups = matches!(
+                        (child.plan.output_partitioning(), plan.output_partitioning()),
+                        (Partitioning::Grouped(input), Partitioning::Grouped(output))
+                            if input.compatible_layout(output)
+                    );
+                    if policy.add_roundrobin && !preserves_groups {
                         child = add_roundrobin_on_top(child, target_partitions)?;
                     }
                 }
