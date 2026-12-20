@@ -126,6 +126,49 @@ A 2 NULL
 B NULL NULL
 B 5 6
 
+# The broadcast join retains four right batches of 1024 BIGINTs (32 KiB total).
+statement ok
+SET datafusion.execution.batch_size = 1024;
+
+query TT
+EXPLAIN ANALYZE
+SELECT r.value
+FROM generate_series(4096, 4096) l
+ASOF JOIN generate_series(1, 4096) r
+MATCH_CONDITION (l.value >= r.value);
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=32.0 KB<slt:ignore>
+
+# The computed equality and match keys each add 32 KiB to the right payload.
+query TT
+EXPLAIN ANALYZE
+SELECT r.value
+FROM generate_series(4096, 4096) l
+ASOF JOIN generate_series(1, 4096) r
+MATCH_CONDITION (l.value >= r.value + 1)
+ON l.value % 2 = r.value % 2;
+----
+Plan with Metrics
+<slt:ignore>AsOfJoinExec: <slt:ignore>build_mem_used=96.0 KB<slt:ignore>
+
+# The first join must keep 64 KiB (values and DOUBLE keys) reserved while
+# streaming, leaving too little room for the second join's 32 KiB.
+statement ok
+SET datafusion.runtime.memory_limit = '80K';
+
+statement error Resources exhausted: .*AsOfJoinInput
+SELECT r.value, s.value
+FROM generate_series(1, 4096) l
+ASOF JOIN generate_series(1, 4096) r MATCH_CONDITION (l.value >= r.value::DOUBLE)
+ASOF JOIN generate_series(1, 4096) s MATCH_CONDITION (l.value >= s.value);
+
+statement ok
+RESET datafusion.runtime.memory_limit;
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema;
+
 statement ok
 RESET datafusion.execution.batch_size;
 
