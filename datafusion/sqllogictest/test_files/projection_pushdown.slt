@@ -3172,3 +3172,24 @@ physical_plan
 
 statement ok
 DROP TABLE t_25447;
+
+# Mixed-branch UNION ALL: one branch reads struct `s` from a table scan while
+# the other constructs `s` via `named_struct(...)`. Leaf pushdown must fall
+# back cleanly without error.
+statement ok
+CREATE TABLE t_union_mixed(s STRUCT<a INT, b VARCHAR>) AS VALUES ({a: 10, b: 'x'}), ({a: 30, b: 'z'});
+
+query I
+SELECT s['a'] FROM (
+    SELECT s FROM t_union_mixed
+    UNION ALL
+    SELECT named_struct('a', 20, 'b', 'y') AS s
+) u
+WHERE s['a'] >= 15
+ORDER BY s['a'];
+----
+20
+30
+
+statement ok
+DROP TABLE t_union_mixed;
