@@ -166,7 +166,7 @@ NULL
 1
 1
 1
-1
+0
 
 query I
 SELECT regexp_count(str, pattern, start, flags) from regexp_test_data;
@@ -286,7 +286,7 @@ NULL
 1
 1
 1
-1
+0
 
 query I
 SELECT regexp_count(str, pattern, start, flags) from t_stringview;
@@ -409,3 +409,61 @@ drop table t_stringview;
 
 statement ok
 drop table empty_table;
+
+# Anchors and word boundaries are evaluated against the whole string, not
+# against the substring starting at the start position. Starting the search
+# at position 2 does not make position 2 the start of the string.
+query I
+SELECT regexp_count('abc', '^b', 2);
+----
+0
+
+query I
+SELECT regexp_count('abc', '^a', 1);
+----
+1
+
+query I
+SELECT regexp_count('abc', '\Ab', 2);
+----
+0
+
+query I
+SELECT regexp_count('eschew', '\bchew\b', 3);
+----
+0
+
+query I
+SELECT regexp_count('a chew', '\bchew\b', 3);
+----
+1
+
+query I
+SELECT regexp_count('abc', '^b', 2, 'm');
+----
+0
+
+# A match may still start exactly at the start position, and empty matches
+# at and after the start position are still counted.
+query I
+SELECT regexp_count('aaa', 'aa', 2);
+----
+1
+
+query I
+SELECT regexp_count('ab', '', 2);
+----
+2
+
+# The context before the start position is visible in the other direction
+# too: there is no word boundary before "chew" in "eschew", and with the m
+# flag ^ still matches at the start of a line at or after the start position.
+query I
+SELECT regexp_count('eschew', '\Bchew', 3);
+----
+1
+
+query I
+SELECT regexp_count(concat('a', chr(10), 'b'), '^b', 3, 'm');
+----
+1

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use crate::regex::{compile_regex, start_to_byte_offset};
+use crate::regex::{captures_at, compile_regex, matches_at, start_to_byte_offset};
 
 #[user_doc(
     doc_section(label = "Regular Expression Functions"),
@@ -381,30 +381,26 @@ fn get_index(
     let Some(byte_start_offset) = start_to_byte_offset(value, start) else {
         return Ok(0);
     };
-    let search_slice = &value[byte_start_offset..];
 
     // `n` is 1-based, `nth` is 0-based.
     let nth = (n - 1) as usize;
 
     // A subexpression, when requested, is located within the N-th match.
+    // The search runs against the whole string (see `matches_at`) so that
+    // anchors and word boundaries keep their context.
     let match_start = if subexpr > 0 {
-        pattern
-            .captures_iter(search_slice)
+        captures_at(pattern, value, byte_start_offset)
             .nth(nth)
             .and_then(|captures| captures.get(subexpr as usize))
             .map(|matched| matched.start())
     } else {
-        pattern
-            .find_iter(search_slice)
+        matches_at(pattern, value, byte_start_offset)
             .nth(nth)
             .map(|matched| matched.start())
     };
 
-    // Convert the byte offset within `search_slice` back to a 1-based character
-    // offset within `value`.
-    Ok(match_start.map_or(0, |offset| {
-        value[..byte_start_offset + offset].chars().count() as i64 + 1
-    }))
+    // Convert the byte offset within `value` to a 1-based character offset.
+    Ok(match_start.map_or(0, |offset| value[..offset].chars().count() as i64 + 1))
 }
 
 #[cfg(test)]
