@@ -297,7 +297,7 @@ impl IndexTableProvider {
         // The PruningPredicate's guarantees must all be satisfied in order for
         // the predicate to possibly evaluate to true.
         let guarantees = pruning_predicate.literal_guarantees();
-        let Some(constants) = self.value_constants(guarantees) else {
+        let Some(constants) = self.value_constants(&guarantees) else {
             return Ok(self.indexed_file.scan_all_plan());
         };
 

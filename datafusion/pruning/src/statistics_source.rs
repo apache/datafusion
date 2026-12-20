@@ -2,12 +2,90 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion_common::Column;
+use arrow::array::ArrayRef;
+use datafusion_common::pruning::PruningStatistics;
+use datafusion_common::{Column, ScalarValue};
 use datafusion_physical_expr::expressions as phys_expr;
 use datafusion_physical_plan::PhysicalExpr;
+
+use crate::RequiredColumns;
+
+/// A standard container-level statistic requested by [`PruningPredicate`](crate::PruningPredicate)
+/// from a [`PruningStatistics`] source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandardStatistic<K = Column> {
+    /// Conservative lower bound of all non-null values of `K` in each container.
+    Min(K),
+    /// Conservative upper bound of all non-null values of `K` in each container.
+    Max(K),
+    /// Number of null values of `K` in each container.
+    NullCount(K),
+    /// Total number of rows in each container.
+    RowCount,
+    /// Value containment check for `K` against a set of literals (for example,
+    /// a Parquet Bloom filter).
+    Contained(K, Arc<HashSet<ScalarValue>>),
+}
+
+impl<K> StandardStatistic<K> {
+    /// Returns the expression key that this statistic describes, or `None` for
+    /// container-level statistics such as [`Self::RowCount`].
+    pub fn key(&self) -> Option<&K> {
+        match self {
+            Self::Min(key)
+            | Self::Max(key)
+            | Self::NullCount(key)
+            | Self::Contained(key, _) => Some(key),
+            Self::RowCount => None,
+        }
+    }
+}
+
+/// Provides container-level statistics arrays for a [`PruningPredicate<S>`](crate::PruningPredicate).
+///
+/// Every [`PruningStatistics<K>`] automatically implements
+/// `StatisticsProvider<StandardStatistic<K>>`. Custom sources with their own
+/// statistic descriptor `S` can implement this trait directly.
+pub trait StatisticsProvider<S> {
+    /// Returns the number of containers being pruned.
+    fn container_count(&self) -> usize;
+
+    /// Returns an array with one entry per container for `stat`, or `None` if
+    /// the statistic is not available.
+    fn statistic(&self, stat: &S) -> Option<ArrayRef>;
+}
+
+impl<K, T: PruningStatistics<K> + ?Sized> StatisticsProvider<StandardStatistic<K>> for T {
+    fn container_count(&self) -> usize {
+        PruningStatistics::<K>::num_containers(self)
+    }
+
+    fn statistic(&self, stat: &StandardStatistic<K>) -> Option<ArrayRef> {
+        match stat {
+            StandardStatistic::Min(key) => self.min_values(key),
+            StandardStatistic::Max(key) => self.max_values(key),
+            StandardStatistic::NullCount(key) => self.null_counts(key),
+            StandardStatistic::RowCount => self.row_counts(),
+            StandardStatistic::Contained(key, values) => self
+                .contained(key, values)
+                .map(|arr| Arc::new(arr) as ArrayRef),
+        }
+    }
+}
+
+/// How a custom predicate rewrite from [`StatisticsResolver::resolve_predicate`]
+/// combines with the built-in pruning rewrite for that node.
+#[derive(Debug, Clone)]
+pub enum PredicateRewrite {
+    /// Replace the pruning expression for this node and skip the built-in rewrite.
+    Replace(Arc<dyn PhysicalExpr>),
+    /// Combine this pruning expression with the built-in rewrite using `AND`.
+    And(Arc<dyn PhysicalExpr>),
+}
 
 /// Decides which expressions of a predicate have statistics, and names the
 /// statistics of each one with a key.
@@ -18,7 +96,7 @@ use datafusion_physical_plan::PhysicalExpr;
 /// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) calls
 /// [`Self::resolve`] while it builds a
 /// [`PruningPredicate`](crate::PruningPredicate). The predicate stores each
-/// key, and passes it back to the [`PruningStatistics`](crate::PruningStatistics) when it
+/// key, and passes it back to the [`PruningStatistics`] when it
 /// prunes. So the source does not inspect expressions.
 ///
 /// | Resolver           | Key        | Expressions with statistics |
@@ -34,7 +112,11 @@ use datafusion_physical_plan::PhysicalExpr;
 /// that reads a column without a key.
 pub trait StatisticsResolver {
     /// Names the statistics of one expression.
-    type Key: Clone + Debug;
+    type Key: Clone + Debug + PartialEq;
+
+    /// The statistic descriptor stored in [`PruningPredicate<Self::Stat>`](crate::PruningPredicate)
+    /// and passed back to [`StatisticsProvider<Self::Stat>`] during pruning.
+    type Stat: Clone + Debug + PartialEq + From<StandardStatistic<Self::Key>>;
 
     /// Returns the key of `expr` if the statistics source has statistics
     /// for the values of `expr`.
@@ -46,26 +128,46 @@ pub trait StatisticsResolver {
     /// cheap to reject an expression. The source may still return `None` for
     /// a key, and then nothing is pruned for it.
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key>;
+
+    /// Optional hook to rewrite a boolean predicate node using source-defined
+    /// statistics registered in `required_columns`.
+    fn resolve_predicate(
+        &self,
+        _expr: &Arc<dyn PhysicalExpr>,
+        _required_columns: &mut RequiredColumns<Self::Stat>,
+    ) -> Option<PredicateRewrite> {
+        None
+    }
 }
 
 impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
     type Key = R::Key;
+    type Stat = R::Stat;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
         (**self).resolve(expr)
+    }
+
+    fn resolve_predicate(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        required_columns: &mut RequiredColumns<Self::Stat>,
+    ) -> Option<PredicateRewrite> {
+        (**self).resolve_predicate(expr, required_columns)
     }
 }
 
 /// The default [`StatisticsResolver`]: every column has statistics, and no
 /// other expression has.
 ///
-/// The key is the [`Column`] that [`PruningStatistics`](crate::PruningStatistics) takes. It holds
+/// The key is the [`Column`] that [`PruningStatistics`] takes. It holds
 /// the name of the column, and no relation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnResolver;
 
 impl StatisticsResolver for ColumnResolver {
     type Key = Column;
+    type Stat = StandardStatistic<Column>;
 
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
         expr.downcast_ref::<phys_expr::Column>()
@@ -139,6 +241,7 @@ mod tests {
 
     impl StatisticsResolver for SumResolver {
         type Key = Sum;
+        type Stat = StandardStatistic<Sum>;
 
         fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Sum> {
             expr.downcast_ref::<phys_expr::BinaryExpr>()
@@ -229,7 +332,9 @@ mod tests {
     }
 
     /// A predicate that reads the statistics of sums.
-    fn sum_predicate(expr: Arc<dyn PhysicalExpr>) -> PruningPredicate<Sum> {
+    fn sum_predicate(
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> PruningPredicate<StandardStatistic<Sum>> {
         PruningPredicateBuilder::new()
             .with_file_schema(sum_schema())
             .with_resolver(SumResolver)
@@ -249,7 +354,13 @@ mod tests {
         assert_eq!(predicate.prune(&SumStats).unwrap(), [false, false]);
         let required = predicate.required_columns();
         assert!(required.exprs().all(|expr| expr == &sum()));
-        assert_eq!(required.keys().collect::<Vec<_>>(), [&Sum; 3]);
+        assert_eq!(
+            required
+                .statistics()
+                .filter_map(StandardStatistic::key)
+                .collect::<Vec<_>>(),
+            [&Sum; 2]
+        );
 
         // By default only columns have statistics, and `a + b` is not one.
         let predicate = column_predicate(expr);
@@ -270,8 +381,12 @@ mod tests {
             "a@0 + b@1_null_count@1 != row_count@2 AND a@0 + b@1_min@0 <= 5 OR a@0 + b@1_null_count@1 > 0"
         );
         assert_eq!(
-            inverse.required_columns().keys().collect::<Vec<_>>(),
-            [&Sum; 3]
+            inverse
+                .required_columns()
+                .statistics()
+                .filter_map(StandardStatistic::key)
+                .collect::<Vec<_>>(),
+            [&Sum; 2]
         );
     }
 
@@ -329,7 +444,8 @@ mod tests {
             binary(sum(), Operator::Eq, lit(15)),
         );
         let predicate = sum_predicate(expr);
-        let [guarantee] = predicate.literal_guarantees() else {
+        let guarantees = predicate.literal_guarantees();
+        let [guarantee] = guarantees.as_slice() else {
             panic!("expected one guarantee");
         };
         assert_eq!(guarantee.key, Sum);
@@ -439,7 +555,8 @@ mod tests {
         // The bounds keep the first container for `a = 3`. `contained` rules
         // out the second container.
         let predicate = column_predicate(binary(col("a", 1), Operator::Eq, lit(3)));
-        let [guarantee] = predicate.literal_guarantees() else {
+        let guarantees = predicate.literal_guarantees();
+        let [guarantee] = guarantees.as_slice() else {
             panic!("expected one guarantee");
         };
         assert_eq!(guarantee.key, Column::from_name("a"));

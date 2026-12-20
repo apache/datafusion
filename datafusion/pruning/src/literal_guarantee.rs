@@ -721,6 +721,7 @@ mod test {
 
     impl StatisticsResolver for NegativeResolver {
         type Key = String;
+        type Stat = crate::StandardStatistic<String>;
 
         fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
             expr.is::<datafusion_physical_expr::expressions::NegativeExpr>()
