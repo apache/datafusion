@@ -84,6 +84,8 @@ use crate::spill::spill_manager::SpillManager;
 /// NestedLoopJoinExec is a build-probe join operator designed for joins that
 /// do not have equijoin keys in their `ON` clause.
 ///
+/// See the [join output schema](JoinType#output-schema) before projection.
+///
 /// # Execution Flow
 ///
 /// ```text
@@ -495,8 +497,7 @@ impl NestedLoopJoinExec {
         ))
         .build()?;
 
-        // For Semi/Anti joins, swap result will produce same output schema,
-        // no need to wrap them into additional projection
+        // Semi, anti, and mark joins keep their column order after a swap.
         let plan: Arc<dyn ExecutionPlan> = if matches!(
             self.join_type(),
             JoinType::LeftSemi

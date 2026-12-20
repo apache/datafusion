@@ -24,8 +24,8 @@
 //!
 //! For `Left*` join types, left is outer and right is inner.
 //! For `Right*` join types, right is outer and left is inner.
-//! The output schema always equals the outer side's schema (for semi/anti)
-//! or the outer side's schema plus a boolean mark column (for mark joins).
+//! Only the outer side contributes input fields to the
+//! [join output schema](JoinType#output-schema).
 //!
 //! # Algorithm
 //!
@@ -243,7 +243,7 @@ pub(crate) struct BitwiseSortMergeJoinStream {
     // implements, "outer" is the driving loop and "inner" is probed for
     // matches. The existing MaterializingSortMergeJoinStream calls these "streamed"
     // and "buffered" respectively. For Left* joins, outer=left; for
-    // Right* joins, outer=right. Output schema equals the outer side.
+    // Right* joins, outer=right.
     outer: SendableRecordBatchStream,
     inner: SendableRecordBatchStream,
 
