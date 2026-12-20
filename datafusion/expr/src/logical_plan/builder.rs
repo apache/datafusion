@@ -435,6 +435,15 @@ impl LogicalPlanBuilder {
             let mut nullable = false;
             for (i, row) in values.iter().enumerate() {
                 let value = &row[j];
+                if !nullable && value.nullable(&schema)? {
+                    nullable = true;
+                }
+                let data_type = value.get_type(&schema)?;
+                // An untyped NULL makes no claim about the column's type or
+                // metadata: `infer_inner` casts it to the inferred field type.
+                if data_type == DataType::Null {
+                    continue;
+                }
                 let metadata = value.metadata(&schema)?;
                 if let Some(ref cm) = common_metadata {
                     if &metadata != cm {
@@ -445,14 +454,7 @@ impl LogicalPlanBuilder {
                         );
                     }
                 } else {
-                    common_metadata = Some(metadata.clone());
-                }
-                if !nullable && value.nullable(&schema)? {
-                    nullable = true;
-                }
-                let data_type = value.get_type(&schema)?;
-                if data_type == DataType::Null {
-                    continue;
+                    common_metadata = Some(metadata);
                 }
 
                 if let Some(prev_type) = common_type {
@@ -489,11 +491,17 @@ impl LogicalPlanBuilder {
         let fields = fields.into_fields();
         // wrap cast if data type is not same as common type.
         for row in &mut values {
-            for (j, field_type) in fields.iter().map(|f| f.data_type()).enumerate() {
-                if let Expr::Literal(ScalarValue::Null, metadata) = &row[j] {
+            for (j, field) in fields.iter().enumerate() {
+                let field_type = field.data_type();
+                if let Expr::Literal(ScalarValue::Null, _) = &row[j] {
+                    // The plan is inferred again on parameter substitution and
+                    // proto decoding, and the rewritten NULL is no longer
+                    // `DataType::Null` by then, so it has to carry the column's
+                    // metadata to keep the next inference consistent.
+                    let metadata = FieldMetadata::new_from_field(field);
                     row[j] = Expr::Literal(
                         ScalarValue::try_from(field_type)?,
-                        metadata.clone(),
+                        (!metadata.is_empty()).then_some(metadata),
                     );
                 } else {
                     row[j] = std::mem::take(&mut row[j]).cast_to(field_type, schema)?;
@@ -3522,6 +3530,34 @@ mod tests {
         ])?
         .build()?;
         assert_eq!(*values.schema().field(0).metadata(), metadata.to_hashmap());
+
+        // An untyped NULL adopts the column's type and metadata in either row
+        // order; it makes no metadata claim of its own.
+        for values in [
+            vec![
+                vec![lit(ScalarValue::Null)],
+                vec![lit_with_metadata(1, Some(metadata.clone()))],
+            ],
+            vec![
+                vec![lit_with_metadata(1, Some(metadata.clone()))],
+                vec![lit(ScalarValue::Null)],
+            ],
+        ] {
+            let values = LogicalPlanBuilder::values(values)?.build()?;
+            assert_eq!(*values.schema().field(0).metadata(), metadata.to_hashmap());
+            assert!(values.schema().field(0).is_nullable());
+        }
+
+        // A typed value without metadata is not promoted to the extension type:
+        // the storage type matching is not enough to know the value is valid
+        // for that type (e.g. an arbitrary Int8 next to `arrow.bool8`).
+        assert!(
+            LogicalPlanBuilder::values(vec![
+                vec![lit(1)],
+                vec![lit_with_metadata(2, Some(metadata.clone()))],
+            ])
+            .is_err()
+        );
 
         // Do not allow VALUES with different metadata mixed together
         let metadata2: HashMap<String, String> =
