@@ -1181,3 +1181,38 @@ async fn test_tpch_unparser_roundtrip() {
     set_stack_allocation_size(8 * 1024 * 1024);
     run_roundtrip_tests("TPC-H", tpch_queries(), tpch_test_context).await;
 }
+
+#[tokio::test]
+async fn test_limit_zero_empty_relation_unparser_roundtrip() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table l (a int, b int) as values (1, 10), (5, 20), (11, 30)")
+        .await?
+        .collect()
+        .await?;
+
+    let plan = ctx
+        .sql("select * from l limit 0")
+        .await?
+        .into_optimized_plan()?;
+    let unparsed = Unparser::new(&DefaultDialect {})
+        .plan_to_sql(&plan)?
+        .to_string();
+    assert_eq!(
+        unparsed,
+        "SELECT CAST(NULL AS INTEGER) AS a, CAST(NULL AS INTEGER) AS b WHERE false"
+    );
+
+    let df = ctx.sql(&unparsed).await?;
+    let schema = df.schema().clone();
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(schema.field(0).name(), "a");
+    assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+    assert_eq!(schema.field(1).name(), "b");
+    assert_eq!(schema.field(1).data_type(), &DataType::Int32);
+
+    let batches = df.collect().await?;
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 0);
+
+    Ok(())
+}

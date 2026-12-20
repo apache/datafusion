@@ -4976,3 +4976,300 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }
+
+#[test]
+fn test_empty_relation_produce_no_rows() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let dfschema = Arc::new(DFSchema::try_from_qualified_schema("t", &schema)?);
+    let plan = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: dfschema,
+    });
+
+    let state = MockSessionState::default();
+    let context = MockContextProvider { state };
+    let sql_to_rel = SqlToRel::new(&context);
+
+    // DefaultDialect
+    let default_stmt = Unparser::new(&UnparserDefaultDialect {}).plan_to_sql(&plan)?;
+    assert_eq!(
+        default_stmt.to_string(),
+        "SELECT CAST(NULL AS INTEGER) AS a, CAST(NULL AS INTEGER) AS b WHERE false"
+    );
+    let roundtrip = sql_to_rel.sql_statement_to_plan(default_stmt)?;
+    assert!(matches!(
+        &roundtrip,
+        LogicalPlan::Projection(p)
+            if matches!(
+                p.input.as_ref(),
+                LogicalPlan::Filter(f)
+                    if matches!(
+                        f.predicate,
+                        Expr::Literal(
+                            datafusion_common::ScalarValue::Boolean(Some(false)),
+                            _
+                        )
+                    )
+            )
+    ));
+    assert_eq!(roundtrip.schema().fields().len(), 2);
+    assert_eq!(roundtrip.schema().field(0).name(), "a");
+    assert_eq!(roundtrip.schema().field(0).data_type(), &DataType::Int32);
+    assert_eq!(roundtrip.schema().field(1).name(), "b");
+    assert_eq!(roundtrip.schema().field(1).data_type(), &DataType::Int32);
+    // SQL CAST(NULL AS INT) produces nullable, unqualified columns even when
+    // the original EmptyRelation field was non-nullable or qualified.
+    assert!(roundtrip.schema().field(0).is_nullable());
+    assert!(roundtrip.schema().qualified_field(0).0.is_none());
+
+    // PostgreSqlDialect
+    let pg_stmt = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_eq!(
+        pg_stmt.to_string(),
+        r#"SELECT CAST(NULL AS INTEGER) AS "a", CAST(NULL AS INTEGER) AS "b" WHERE false"#
+    );
+    let pg_roundtrip = sql_to_rel.sql_statement_to_plan(pg_stmt)?;
+    assert_eq!(pg_roundtrip.schema().fields().len(), 2);
+    assert_eq!(pg_roundtrip.schema().field(0).data_type(), &DataType::Int32);
+    assert_eq!(pg_roundtrip.schema().field(1).data_type(), &DataType::Int32);
+
+    // Existing produce_one_row=true behavior remains unchanged
+    let one_row = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: true,
+        schema: Arc::new(DFSchema::empty()),
+    });
+    let one_row_proj = project(one_row, vec![lit(1).alias("a")])?;
+    assert_eq!(plan_to_sql(&one_row_proj)?.to_string(), "SELECT 1 AS a");
+
+    Ok(())
+}
+
+#[test]
+fn test_empty_relation_produce_no_rows_nested_and_edge_cases() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("MixedCase", DataType::Int32, true),
+        Field::new("a b", DataType::Utf8, true),
+        Field::new("n", DataType::Null, true),
+    ]);
+    let dfschema = Arc::new(DFSchema::try_from(schema)?);
+    let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: dfschema,
+    });
+
+    // Identifier quoting + Null DataType
+    let quoted_sql = plan_to_sql(&empty)?.to_string();
+    assert_eq!(
+        quoted_sql,
+        r#"SELECT CAST(NULL AS INTEGER) AS "MixedCase", CAST(NULL AS VARCHAR) AS "a b", NULL AS n WHERE false"#
+    );
+
+    // Nested Projection above produce_one_row=false wraps empty relation in a derived subquery
+    let mixed_case = Expr::Column(Column::new_unqualified("MixedCase"));
+    let proj = project(
+        empty.clone(),
+        vec![(mixed_case.clone() + lit(1)).alias("c")],
+    )?;
+    assert_eq!(
+        plan_to_sql(&proj)?.to_string(),
+        r#"SELECT ("MixedCase" + 1) AS c FROM (SELECT CAST(NULL AS INTEGER) AS "MixedCase", CAST(NULL AS VARCHAR) AS "a b", NULL AS n WHERE false)"#
+    );
+
+    // PostgreSqlDialect requires derived table alias
+    let pg_proj = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&proj)?;
+    assert_eq!(
+        pg_proj.to_string(),
+        r#"SELECT ("MixedCase" + 1) AS "c" FROM (SELECT CAST(NULL AS INTEGER) AS "MixedCase", CAST(NULL AS VARCHAR) AS "a b", NULL AS "n" WHERE false) AS "derived_empty""#
+    );
+
+    // Filter above produce_one_row=false wraps empty relation so predicate references resolve
+    let filtered = LogicalPlanBuilder::from(empty.clone())
+        .filter(mixed_case.gt(lit(0)))?
+        .build()?;
+    assert_eq!(
+        plan_to_sql(&filtered)?.to_string(),
+        r#"SELECT * FROM (SELECT CAST(NULL AS INTEGER) AS "MixedCase", CAST(NULL AS VARCHAR) AS "a b", NULL AS n WHERE false) WHERE ("MixedCase" > 0)"#
+    );
+
+    // Empty schema: DefaultDialect errors cleanly, PostgreSqlDialect uses empty SELECT list
+    let empty_schema_plan = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::empty()),
+    });
+    assert!(
+        Unparser::new(&UnparserDefaultDialect {})
+            .plan_to_sql(&empty_schema_plan)
+            .is_err()
+    );
+    assert_eq!(
+        Unparser::new(&UnparserPostgreSqlDialect {})
+            .plan_to_sql(&empty_schema_plan)?
+            .to_string(),
+        "SELECT WHERE false"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_empty_relation_produce_no_rows_adversarial() -> Result<()> {
+    let state = MockSessionState::default();
+    let context = MockContextProvider { state };
+    let sql_to_rel = SqlToRel::new(&context);
+
+    // 1. Qualified columns in nested Projection, Filter, and SubqueryAlias
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let qualified_schema = Arc::new(DFSchema::try_from_qualified_schema("l", &schema)?);
+    let qualified_empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: qualified_schema,
+    });
+
+    let qual_proj = project(
+        qualified_empty.clone(),
+        vec![col("l.a").alias("a"), col("l.b").alias("b")],
+    )?;
+    let default_proj_stmt =
+        Unparser::new(&UnparserDefaultDialect {}).plan_to_sql(&qual_proj)?;
+    assert_eq!(
+        default_proj_stmt.to_string(),
+        "SELECT a AS a, b AS b FROM (SELECT CAST(NULL AS INTEGER) AS a, CAST(NULL AS INTEGER) AS b WHERE false)"
+    );
+    let replanned = sql_to_rel.sql_statement_to_plan(default_proj_stmt)?;
+    assert_eq!(replanned.schema().fields().len(), 2);
+
+    let pg_proj_stmt =
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&qual_proj)?;
+    assert_eq!(
+        pg_proj_stmt.to_string(),
+        r#"SELECT "derived_empty"."a" AS "a", "derived_empty"."b" AS "b" FROM (SELECT CAST(NULL AS INTEGER) AS "a", CAST(NULL AS INTEGER) AS "b" WHERE false) AS "derived_empty""#
+    );
+    let pg_replanned = sql_to_rel.sql_statement_to_plan(pg_proj_stmt)?;
+    assert_eq!(pg_replanned.schema().fields().len(), 2);
+
+    let qual_filter = LogicalPlanBuilder::from(qualified_empty.clone())
+        .filter(col("l.a").gt(lit(0)))?
+        .build()?;
+    let pg_filter_stmt =
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&qual_filter)?;
+    assert_eq!(
+        pg_filter_stmt.to_string(),
+        r#"SELECT * FROM (SELECT CAST(NULL AS INTEGER) AS "a", CAST(NULL AS INTEGER) AS "b" WHERE false) AS "derived_empty" WHERE ("derived_empty"."a" > 0)"#
+    );
+    let pg_filter_replanned = sql_to_rel.sql_statement_to_plan(pg_filter_stmt)?;
+    assert_eq!(pg_filter_replanned.schema().fields().len(), 2);
+
+    let aliased = LogicalPlanBuilder::from(qualified_empty)
+        .alias("s")?
+        .build()?;
+    let aliased_stmt =
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&aliased)?;
+    assert_eq!(
+        aliased_stmt.to_string(),
+        r#"SELECT * FROM (SELECT CAST(NULL AS INTEGER) AS "a", CAST(NULL AS INTEGER) AS "b" WHERE false) AS "s""#
+    );
+    let aliased_replanned = sql_to_rel.sql_statement_to_plan(aliased_stmt)?;
+    assert_eq!(aliased_replanned.schema().fields().len(), 2);
+
+    // 2. Duplicate column names (e.g. from a join with t1.a and t2.a) in standalone EmptyRelation
+    let dup_schema = DFSchema::new_with_metadata(
+        vec![
+            (
+                Some("t1".into()),
+                Arc::new(Field::new("a", DataType::Int32, true)),
+            ),
+            (
+                Some("t2".into()),
+                Arc::new(Field::new("a", DataType::Int32, true)),
+            ),
+        ],
+        std::collections::HashMap::new(),
+    )?;
+    let dup_empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(dup_schema),
+    });
+    let dup_stmt = plan_to_sql(&dup_empty)?;
+    assert_eq!(
+        dup_stmt.to_string(),
+        "SELECT CAST(NULL AS INTEGER) AS a, CAST(NULL AS INTEGER) AS a WHERE false"
+    );
+    let dup_replanned = sql_to_rel.sql_statement_to_plan(dup_stmt);
+    assert!(dup_replanned.is_err());
+
+    // 2b. Supported Arrow types round-trip with identical DataType
+    let typed_fields = vec![
+        Field::new("c_bool", DataType::Boolean, true),
+        Field::new("c_i8", DataType::Int8, true),
+        Field::new("c_i16", DataType::Int16, true),
+        Field::new("c_i32", DataType::Int32, true),
+        Field::new("c_i64", DataType::Int64, true),
+        Field::new("c_u8", DataType::UInt8, true),
+        Field::new("c_u16", DataType::UInt16, true),
+        Field::new("c_u32", DataType::UInt32, true),
+        Field::new("c_u64", DataType::UInt64, true),
+        Field::new("c_f32", DataType::Float32, true),
+        Field::new("c_f64", DataType::Float64, true),
+        Field::new("c_utf8view", DataType::Utf8View, true),
+        Field::new("c_date32", DataType::Date32, true),
+        Field::new("c_dec", DataType::Decimal128(10, 2), true),
+    ];
+    let typed_empty = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::try_from(Schema::new(typed_fields.clone()))?),
+    });
+    let typed_stmt = plan_to_sql(&typed_empty)?;
+    let typed_replanned = sql_to_rel.sql_statement_to_plan(typed_stmt)?;
+    for (idx, expected_field) in typed_fields.iter().enumerate() {
+        assert_eq!(
+            typed_replanned.schema().field(idx).data_type(),
+            expected_field.data_type(),
+            "type mismatch for {}",
+            expected_field.name()
+        );
+    }
+
+    // 3. Unsupported Arrow types (Binary, BinaryView, Float16) error explicitly
+    for unsupported_dt in [DataType::Binary, DataType::BinaryView, DataType::Float16] {
+        let unsupported_schema = Schema::new(vec![Field::new("x", unsupported_dt, true)]);
+        let unsupported_plan = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(unsupported_schema)?),
+        });
+        assert!(plan_to_sql(&unsupported_plan).is_err());
+    }
+
+    // 4. Empty schema across additional dialects
+    let empty_schema_plan = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::empty()),
+    });
+    assert!(
+        Unparser::new(&UnparserMySqlDialect {})
+            .plan_to_sql(&empty_schema_plan)
+            .is_err()
+    );
+    assert!(
+        Unparser::new(&datafusion_sql::unparser::dialect::DuckDBDialect::new())
+            .plan_to_sql(&empty_schema_plan)
+            .is_err()
+    );
+    assert!(
+        Unparser::new(&SqliteDialect {})
+            .plan_to_sql(&empty_schema_plan)
+            .is_err()
+    );
+    assert!(
+        Unparser::new(&BigQueryDialect {})
+            .plan_to_sql(&empty_schema_plan)
+            .is_err()
+    );
+
+    Ok(())
+}
