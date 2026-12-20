@@ -6,13 +6,10 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, StructArray};
+use arrow::array::{ArrayRef, StructArray};
 use arrow::datatypes::{Field, FieldRef, Fields};
 use arrow_schema::DataType;
-use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::Result;
-
-use crate::byte_view::compact_view_array;
 
 pub(super) fn build_struct_fields(data_types: &[DataType]) -> Result<Fields> {
     data_types
@@ -54,81 +51,17 @@ pub(super) fn build_struct_inlist_values(
                 .collect::<Vec<_>>(),
         )?;
 
-        // Compact each column so 1-row `ScalarValue::Struct` slices built by
-        // `InListExpr::try_new_from_array` do not pin concatenated build-side
-        // view buffers or unused dictionary values across pruning passes.
+        // Build field references with proper Arc wrapping
         let arrays_with_fields: Vec<(FieldRef, ArrayRef)> = fields
             .iter()
             .cloned()
-            .zip(join_key_arrays.iter())
-            .map(|(field, arr)| Ok((field, compact_inlist_column(arr)?)))
-            .collect::<Result<Vec<_>>>()?;
+            .zip(join_key_arrays.iter().cloned())
+            .collect();
 
         Arc::new(StructArray::from(arrays_with_fields))
     };
 
     Ok(Some(source_array))
-}
-
-/// Compacts a multi-column `StructArray` `IN` list after concatenating
-/// per-partition lists so shared view buffers and unused dictionary values are
-/// not retained per entry.
-pub(super) fn compact_struct_inlist_array(array: &ArrayRef) -> Result<ArrayRef> {
-    let Some(struct_array) = array.as_struct_opt() else {
-        return Ok(Arc::clone(array));
-    };
-
-    let mut mutated = false;
-    let mut compacted_columns = Vec::with_capacity(struct_array.num_columns());
-    for col in struct_array.columns() {
-        let compacted = compact_inlist_column(col)?;
-        mutated |= !Arc::ptr_eq(&compacted, col);
-        compacted_columns.push(compacted);
-    }
-
-    if !mutated {
-        return Ok(Arc::clone(array));
-    }
-
-    Ok(Arc::new(StructArray::try_new(
-        struct_array.fields().clone(),
-        compacted_columns,
-        struct_array.nulls().cloned(),
-    )?))
-}
-
-fn compact_inlist_column(array: &ArrayRef) -> Result<ArrayRef> {
-    match array.data_type() {
-        DataType::Utf8View => Ok(match compact_view_array(array.as_string_view(), 0) {
-            Some(compacted) => Arc::new(compacted) as ArrayRef,
-            None => Arc::clone(array),
-        }),
-        DataType::BinaryView => Ok(match compact_view_array(array.as_binary_view(), 0) {
-            Some(compacted) => Arc::new(compacted) as ArrayRef,
-            None => Arc::clone(array),
-        }),
-        DataType::Dictionary(_, _) => {
-            let dictionary = array.as_any_dictionary();
-            let gc_holder = (dictionary.values().len() > dictionary.len())
-                .then(|| garbage_collect_any_dictionary(dictionary))
-                .transpose()?;
-            let active = gc_holder
-                .as_ref()
-                .map(|arr| arr.as_any_dictionary())
-                .unwrap_or(dictionary);
-            let shrunk =
-                gc_holder.is_some() && active.values().len() < dictionary.values().len();
-            let compacted_values = compact_inlist_column(active.values())?;
-            let values_mutated = !Arc::ptr_eq(&compacted_values, active.values());
-            if !shrunk && !values_mutated {
-                return Ok(Arc::clone(array));
-            }
-            #[expect(clippy::disallowed_methods)]
-            Ok(active.with_values(compacted_values))
-        }
-        DataType::Struct(_) => compact_struct_inlist_array(array),
-        _ => Ok(Arc::clone(array)),
-    }
 }
 
 #[cfg(test)]
@@ -208,183 +141,5 @@ mod tests {
 
         assert_eq!(result.len(), 3);
         assert_eq!(result.data_type(), dict_array.data_type());
-    }
-
-    fn concat_cast_utf8_views(batches: &[Vec<&str>]) -> ArrayRef {
-        let arrays: Vec<ArrayRef> = batches
-            .iter()
-            .map(|batch| {
-                let s = Arc::new(StringArray::from(batch.clone())) as ArrayRef;
-                arrow::compute::cast(&s, &DataType::Utf8View).unwrap()
-            })
-            .collect();
-        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-        arrow::compute::concat(&refs).unwrap()
-    }
-
-    #[test]
-    fn test_build_multi_column_inlist_compacts_inline_utf8_view() {
-        let batches: Vec<Vec<&str>> = (0..10).map(|_| vec!["k0001", "k0002"]).collect();
-        let view_array = concat_cast_utf8_views(&batches);
-        assert_eq!(view_array.as_string_view().data_buffers().len(), 10);
-
-        let int_array = Arc::new(Int32Array::from_iter_values(0..view_array.len() as i32))
-            as ArrayRef;
-        let result = build_struct_inlist_values(&[view_array, int_array])
-            .unwrap()
-            .unwrap();
-
-        let struct_arr = result.as_struct();
-        let compacted_view = struct_arr.column(0).as_string_view();
-        assert!(compacted_view.data_buffers().is_empty());
-        assert_eq!(compacted_view.len(), 20);
-        assert_eq!(compacted_view.value(0), "k0001");
-        assert_eq!(compacted_view.value(19), "k0002");
-    }
-
-    #[test]
-    fn test_build_multi_column_inlist_compacts_long_utf8_view() {
-        let owned: Vec<Vec<String>> = (0..10)
-            .map(|i| {
-                vec![
-                    format!("long-key-value-{i:04}-a"),
-                    format!("long-key-value-{i:04}-b"),
-                ]
-            })
-            .collect();
-        let slices: Vec<Vec<&str>> = owned
-            .iter()
-            .map(|v| v.iter().map(String::as_str).collect())
-            .collect();
-        let view_array = concat_cast_utf8_views(&slices);
-        assert_eq!(view_array.as_string_view().data_buffers().len(), 10);
-
-        let int_array = Arc::new(Int32Array::from_iter_values(0..view_array.len() as i32))
-            as ArrayRef;
-        let result = build_struct_inlist_values(&[Arc::clone(&view_array), int_array])
-            .unwrap()
-            .unwrap();
-
-        let struct_arr = result.as_struct();
-        let compacted_view = struct_arr.column(0).as_string_view();
-        assert_eq!(compacted_view.data_buffers().len(), 1);
-        assert_eq!(compacted_view.len(), view_array.len());
-        assert_eq!(compacted_view.value(0), "long-key-value-0000-a");
-        assert_eq!(compacted_view.value(19), "long-key-value-0009-b");
-    }
-
-    #[test]
-    fn test_build_multi_column_inlist_compacts_binary_view() {
-        use arrow::array::BinaryArray;
-
-        let inline_arrays: Vec<ArrayRef> = (0..5)
-            .map(|_| {
-                let b = Arc::new(BinaryArray::from_vec(vec![b"abc", b"def"])) as ArrayRef;
-                arrow::compute::cast(&b, &DataType::BinaryView).unwrap()
-            })
-            .collect();
-        let inline_refs: Vec<&dyn Array> =
-            inline_arrays.iter().map(|a| a.as_ref()).collect();
-        let inline_view = arrow::compute::concat(&inline_refs).unwrap();
-        assert_eq!(inline_view.as_binary_view().data_buffers().len(), 5);
-
-        let int_array =
-            Arc::new(Int32Array::from_iter_values(0..inline_view.len() as i32))
-                as ArrayRef;
-        let result = build_struct_inlist_values(&[inline_view, int_array])
-            .unwrap()
-            .unwrap();
-        assert!(
-            result
-                .as_struct()
-                .column(0)
-                .as_binary_view()
-                .data_buffers()
-                .is_empty()
-        );
-
-        let long_arrays: Vec<ArrayRef> = (0..5)
-            .map(|i| {
-                let s1 = format!("long-binary-payload-{i:04}");
-                let s2 = format!("long-binary-other---{i:04}");
-                let b =
-                    Arc::new(BinaryArray::from_vec(vec![s1.as_bytes(), s2.as_bytes()]))
-                        as ArrayRef;
-                arrow::compute::cast(&b, &DataType::BinaryView).unwrap()
-            })
-            .collect();
-        let long_refs: Vec<&dyn Array> = long_arrays.iter().map(|a| a.as_ref()).collect();
-        let long_view = arrow::compute::concat(&long_refs).unwrap();
-        assert_eq!(long_view.as_binary_view().data_buffers().len(), 5);
-
-        let int_array =
-            Arc::new(Int32Array::from_iter_values(0..long_view.len() as i32)) as ArrayRef;
-        let result = build_struct_inlist_values(&[long_view, int_array])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            result
-                .as_struct()
-                .column(0)
-                .as_binary_view()
-                .data_buffers()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn test_build_multi_column_inlist_preserves_shared_bytes_views() {
-        // 20 rows sharing a single 29-byte string in buffer 0 (`total_buffer_bytes_used` = 580 > 29),
-        // concatenated with an unused second buffer (via slice). Compaction must drop the
-        // unused buffer without calling `gc()`, which would duplicate the 29 bytes 20 times.
-        let single = concat_cast_utf8_views(&[vec!["shared-long-string-0123456789"]]);
-        let shared =
-            arrow::compute::take(&single, &Int32Array::from(vec![0; 20]), None).unwrap();
-        let extra = concat_cast_utf8_views(&[vec!["unused-long-string-0123456789"]]);
-        let combined =
-            arrow::compute::concat(&[shared.as_ref(), extra.as_ref()]).unwrap();
-        let sliced = combined.slice(0, 20);
-        assert_eq!(sliced.as_string_view().data_buffers().len(), 2);
-
-        let int_array = Arc::new(Int32Array::from_iter_values(0..20)) as ArrayRef;
-        let result = build_struct_inlist_values(&[sliced, int_array])
-            .unwrap()
-            .unwrap();
-
-        let compacted = result.as_struct().column(0).as_string_view();
-        assert_eq!(compacted.data_buffers().len(), 1);
-        assert_eq!(compacted.data_buffers()[0].len(), 29);
-    }
-
-    #[test]
-    fn test_build_multi_column_inlist_compacts_dictionary_of_utf8_view() {
-        let batches: Vec<Vec<&str>> = (0..5)
-            .map(|i| match i {
-                0 => vec!["long-dict-value-0000", "long-dict-value-0001"],
-                1 => vec!["long-dict-value-0002", "long-dict-value-0003"],
-                2 => vec!["long-dict-value-0004", "long-dict-value-0005"],
-                3 => vec!["long-dict-value-0006", "long-dict-value-0007"],
-                _ => vec!["long-dict-value-0008", "long-dict-value-0009"],
-            })
-            .collect();
-        let values = concat_cast_utf8_views(&batches);
-        assert_eq!(values.as_string_view().data_buffers().len(), 5);
-
-        let keys = Int32Array::from(vec![0, 5]);
-        let dict_array = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
-        let int_array = Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef;
-
-        let result = build_struct_inlist_values(&[dict_array, int_array])
-            .unwrap()
-            .unwrap();
-
-        let struct_arr = result.as_struct();
-        let compacted_dict = struct_arr.column(0).as_any_dictionary();
-        assert_eq!(compacted_dict.values().len(), 2);
-        let compacted_values = compacted_dict.values().as_string_view();
-        assert_eq!(compacted_values.data_buffers().len(), 1);
-        assert_eq!(compacted_values.value(0), "long-dict-value-0000");
-        assert_eq!(compacted_values.value(1), "long-dict-value-0005");
     }
 }

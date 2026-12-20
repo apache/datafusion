@@ -124,45 +124,67 @@ pub(crate) fn referenced_buffers<T: ByteViewType>(
     (!referenced.is_unchanged()).then(|| referenced.apply())
 }
 
-/// Determines whether `array` should be garbage-collected via `gc()`, given
-/// `data_size` (the bytes of the buffers its views reference) and
-/// `min_buffer_size`.
+/// Packs an array with multiple data buffers into a single contiguous buffer
+/// and shifts non-inline view offsets, without duplicating bytes shared by
+/// multiple views. Returns `None` if `array` already has at most one data
+/// buffer or if combined buffer bytes exceed `u32::MAX`.
 ///
-/// Arrow's `gc()` always allocates new compact buffers, so it is skipped when
-/// `data_size <= min_buffer_size`, or when `total_buffer_bytes_used() >= data_size`
-/// (views that share bytes would otherwise duplicate them once per row).
-pub(crate) fn should_gc_view_array<T: ByteViewType>(
+/// Assumes unreferenced/duplicate buffers were already stripped (e.g., via
+/// `spill::gc_array`).
+pub(crate) fn merge_view_buffers<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
-    data_size: usize,
-    min_buffer_size: usize,
-) -> bool {
-    data_size > min_buffer_size && array.total_buffer_bytes_used() < data_size
-}
-
-/// Compacts the data buffers of `array`, or returns `None` if no compaction is
-/// needed.
-///
-/// First reduces the buffer list to referenced buffers ([`ReferencedBuffers`]).
-/// Runs `gc()` when [`should_gc_view_array`] holds, or when multiple buffers
-/// remain and views do not share bytes (`total_buffer_bytes_used() <= kept_size`).
-pub(crate) fn compact_view_array<T: ByteViewType>(
-    array: &GenericByteViewArray<T>,
-    min_gc_bytes: usize,
 ) -> Option<GenericByteViewArray<T>> {
-    if array.data_buffers().is_empty() {
+    let buffers = array.data_buffers();
+    if buffers.len() <= 1 {
         return None;
     }
 
-    let referenced = ReferencedBuffers::of(array);
-    let kept = referenced.kept();
-    let kept_size: usize = kept.iter().map(|b| b.len()).sum();
-    if should_gc_view_array(array, kept_size, min_gc_bytes)
-        || (kept.len() > 1 && array.total_buffer_bytes_used() <= kept_size)
-    {
-        return Some(array.gc());
-    }
-    if referenced.is_unchanged() {
+    let total_len = buffers
+        .iter()
+        .try_fold(0usize, |acc, b| acc.checked_add(b.len()))?;
+    if u32::try_from(total_len).is_err() {
         return None;
     }
-    Some(referenced.apply())
+
+    let mut buffer_offsets = Vec::with_capacity(buffers.len());
+    let mut merged = Vec::with_capacity(total_len);
+    for buf in buffers.iter() {
+        buffer_offsets.push(merged.len() as u32);
+        merged.extend_from_slice(buf.as_slice());
+    }
+
+    let views: Vec<u128> = array
+        .views()
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            if !is_referenced(array, index, raw) {
+                return if (*raw as u32) <= MAX_INLINE_VIEW_LEN {
+                    *raw
+                } else {
+                    0
+                };
+            }
+            let view = ByteView::from(*raw);
+            ByteView {
+                buffer_index: 0,
+                offset: view.offset + buffer_offsets[view.buffer_index as usize],
+                ..view
+            }
+            .as_u128()
+        })
+        .collect();
+    let views = ScalarBuffer::from(views);
+    let merged_buffers: Arc<[Buffer]> = vec![Buffer::from_vec(merged)].into();
+
+    #[cfg(debug_assertions)]
+    T::validate(&views, &merged_buffers).expect("merged views stay valid");
+
+    // SAFETY: every non-null, non-inline view keeps its length and prefix and
+    // points to the same bytes at `buffer_offsets[old_idx] + old_offset` in the
+    // single merged buffer; inline views are unchanged and non-inline null views
+    // are zeroed. The null buffer is the array's own, of the same length.
+    Some(unsafe {
+        GenericByteViewArray::new_unchecked(views, merged_buffers, array.nulls().cloned())
+    })
 }

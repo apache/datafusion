@@ -41,6 +41,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_ipc::{CompressionType, root_as_message};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 
+use crate::byte_view::ReferencedBuffers;
 use datafusion_common::config::SpillCompression;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::RecordBatchStream;
@@ -905,37 +906,27 @@ fn gc_arrays_of_columns(
 
 /// Compacts the view arrays in `array`, and its dictionary arrays if
 /// `dictionaries` is set. Also returns whether anything was compacted.
-fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
+pub(crate) fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
     match array.data_type() {
         DataType::Utf8View => {
             let string_view = array
                 .as_any()
                 .downcast_ref::<StringViewArray>()
                 .expect("Utf8View array should downcast to StringViewArray");
-            Ok(
-                match crate::byte_view::compact_view_array(
-                    string_view,
-                    MIN_BUFFER_SIZE_FOR_GC,
-                ) {
-                    Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
-                    None => (Arc::clone(array), false),
-                },
-            )
+            Ok(match compact_view_array(string_view) {
+                Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
+                None => (Arc::clone(array), false),
+            })
         }
         DataType::BinaryView => {
             let binary_view = array
                 .as_any()
                 .downcast_ref::<BinaryViewArray>()
                 .expect("BinaryView array should downcast to BinaryViewArray");
-            Ok(
-                match crate::byte_view::compact_view_array(
-                    binary_view,
-                    MIN_BUFFER_SIZE_FOR_GC,
-                ) {
-                    Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
-                    None => (Arc::clone(array), false),
-                },
-            )
+            Ok(match compact_view_array(binary_view) {
+                Some(compacted) => (Arc::new(compacted) as ArrayRef, true),
+                None => (Arc::clone(array), false),
+            })
         }
         DataType::Dictionary(_, _) if dictionaries => {
             let dictionary = array.as_any_dictionary();
@@ -965,7 +956,41 @@ fn gc_array(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, bool)> {
     }
 }
 
-const MIN_BUFFER_SIZE_FOR_GC: usize = 10 * 1024; // 10KB threshold
+/// Compacts a view array before spilling, or returns `None` to spill it as is.
+///
+/// The IPC writer writes every data buffer of an array in full, once per
+/// entry, and `gc()` copies the bytes of every view separately. Neither
+/// handles views that share bytes, as the views of a dictionary-encoded
+/// Parquet column do: after `concat` the dictionary is listed once per input
+/// batch, and `gc()` copies it once per row
+/// (<https://github.com/apache/datafusion/issues/23564>).
+///
+/// The array is first reduced to the buffers its views reference, each once
+/// ([`ReferencedBuffers`]). `gc()` then runs if it writes less than those
+/// buffers hold, or if several buffers remain and the views share no bytes,
+/// since each buffer read back from the spill is a slice of one IPC message
+/// and is charged for all of it. It runs on the original array so that the
+/// views are rewritten at most once.
+fn compact_view_array<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+) -> Option<GenericByteViewArray<T>> {
+    if array.data_buffers().is_empty() {
+        return None;
+    }
+
+    let referenced = ReferencedBuffers::of(array);
+    let kept = referenced.kept();
+    let kept_size: usize = kept.iter().map(|b| b.len()).sum();
+    if should_gc_view_array(array, kept_size)
+        || (kept.len() > 1 && array.total_buffer_bytes_used() <= kept_size)
+    {
+        return Some(array.gc());
+    }
+    if referenced.is_unchanged() {
+        return None;
+    }
+    Some(referenced.apply())
+}
 
 /// Returns, for each entry of `buffers`, its index in a list without repeated
 /// entries of the same buffer, and that list.
@@ -1032,19 +1057,23 @@ fn gc_array_children(array: &ArrayRef, dictionaries: bool) -> Result<(ArrayRef, 
     Ok((make_array(rebuilt), true))
 }
 
-#[cfg(test)]
-fn compact_view_array<T: ByteViewType>(
-    array: &GenericByteViewArray<T>,
-) -> Option<GenericByteViewArray<T>> {
-    crate::byte_view::compact_view_array(array, MIN_BUFFER_SIZE_FOR_GC)
-}
-
-#[cfg(test)]
+/// Determines whether a view array should be garbage collected before spilling,
+/// given `data_size`, the bytes of the data buffers its views reference
+/// ([`ReferencedBuffers`]).
+///
+/// Arrow's `gc()` always allocates new compact buffers (it is never a no-op), so
+/// it is skipped when the data buffers are small. It is also skipped when it
+/// would write more than the data buffers hold: `gc()` copies the bytes of
+/// every view separately, so views that share bytes each get their own copy.
+/// Both sizes come from the views and buffer lengths, without reading values.
 fn should_gc_view_array<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
     data_size: usize,
 ) -> bool {
-    crate::byte_view::should_gc_view_array(array, data_size, MIN_BUFFER_SIZE_FOR_GC)
+    const MIN_BUFFER_SIZE_FOR_GC: usize = 10 * 1024; // 10KB threshold
+
+    // `total_buffer_bytes_used` is the size of the data buffer `gc()` writes
+    data_size > MIN_BUFFER_SIZE_FOR_GC && array.total_buffer_bytes_used() < data_size
 }
 
 #[cfg(test)]
