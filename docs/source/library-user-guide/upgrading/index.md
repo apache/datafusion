@@ -60,6 +60,16 @@ construct the `ParquetSink` yourself instead and don't call
 
 [#27027]: https://github.com/apache/datafusion/pull/27027
 
+### Handle source-defined groups in physical partitioning
+
+Exhaustive matches on `datafusion_physical_expr::Partitioning` now need a
+`Grouped` arm ([#26875]).
+If your engine cannot represent source groups, map `Partitioning::Grouped(g)`
+to `Partitioning::UnknownPartitioning(g.partition_count())`. Routing rows with
+DataFusion's native hash function can send matching keys to different partitions.
+
+[#26875]: https://github.com/apache/datafusion/pull/26875
+
 ### Range partitioning accepts equal split points
 
 `datafusion_common::validate_range_split_points` and `RangePartitioning`
