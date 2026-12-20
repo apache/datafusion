@@ -4879,6 +4879,26 @@ fn test_unparse_stacked_limits_projected_aggregate() -> Result<()> {
     Ok(())
 }
 
+/// Outer clauses refer to the columns of a Projection below a stacked Limit
+/// by name, even when the Projection also has aliased expressions.
+#[test]
+fn test_unparse_stacked_limits_projected_aggregate_with_alias() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![col("sum(t.b)"), col("t.a"), lit(7).alias("k")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let sql = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
+    assert_snapshot!(sql, @r#"SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a", 7 AS "k" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5"#);
+    Ok(())
+}
+
 /// A scan fetch copied from the Limit above it by `PushDownLimit` adds no
 /// derived table, but a smaller scan fetch still does.
 #[test]

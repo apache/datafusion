@@ -38,6 +38,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionContext, col, lit};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
+use datafusion_common::cast::as_int32_array;
 use datafusion_expr::{Expr, LogicalPlanBuilder};
 use datafusion_sql::unparser::dialect::{
     BigQueryDialect, DefaultDialect, Dialect, DuckDBDialect, MySqlDialect,
@@ -950,10 +951,16 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
     ctx.sql("create table e (a int)").await?.collect().await?;
 
     type BuildPlan = fn(LogicalPlanBuilder) -> Result<LogicalPlanBuilder>;
-    // (plan, expected rows on `t`, expected rows on `e`)
-    let cases: [(BuildPlan, usize, usize); 12] = [
-        (|b| b.limit(0, Some(1))?.limit(0, Some(0)), 0, 0),
+    // (label, plan, expected rows on `t`, expected rows on `e`)
+    let cases: [(&str, BuildPlan, usize, usize); 12] = [
         (
+            "outer_zero_over_limit",
+            |b| b.limit(0, Some(1))?.limit(0, Some(0)),
+            0,
+            0,
+        ),
+        (
+            "outer_zero_under_projection",
             |b| {
                 b.limit(0, Some(1))?
                     .limit(0, Some(0))?
@@ -963,6 +970,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "outer_zero_over_global_count",
             |b| {
                 b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
                     .limit(0, Some(1))?
@@ -972,6 +980,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "outer_zero_over_global_count_under_projection",
             |b| {
                 b.aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
                     .limit(0, Some(1))?
@@ -981,10 +990,26 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
             0,
         ),
-        (|b| b.limit(1, Some(2))?.limit(0, Some(1)), 1, 0),
-        (|b| b.limit(0, Some(2))?.limit(1, Some(1)), 1, 0),
-        (|b| b.limit(0, Some(1))?.limit(2, None), 0, 0),
         (
+            "outer_fetch_over_inner_offset",
+            |b| b.limit(1, Some(2))?.limit(0, Some(1)),
+            1,
+            0,
+        ),
+        (
+            "outer_offset_within_inner_fetch",
+            |b| b.limit(0, Some(2))?.limit(1, Some(1)),
+            1,
+            0,
+        ),
+        (
+            "outer_offset_exhausts_inner",
+            |b| b.limit(0, Some(1))?.limit(2, None),
+            0,
+            0,
+        ),
+        (
+            "outer_zero_through_sort",
             |b| {
                 b.limit(0, Some(1))?
                     .sort(vec![col("a").sort(true, true)])?
@@ -994,6 +1019,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "outer_offset_through_filter_exhausts_inner",
             |b| {
                 b.limit(0, Some(1))?
                     .filter(col("a").gt(lit(0)))?
@@ -1003,6 +1029,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "sort_fetch_zero_over_limit",
             |b| {
                 b.limit(0, Some(1))?
                     .sort_with_limit(vec![col("a").sort(true, true)], Some(0))
@@ -1011,6 +1038,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "sort_over_stacked_limits",
             |b| {
                 b.limit(0, Some(2))?
                     .limit(0, Some(1))?
@@ -1020,6 +1048,7 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
             0,
         ),
         (
+            "filter_over_stacked_limits",
             |b| {
                 b.limit(0, Some(2))?
                     .limit(0, Some(1))?
@@ -1030,17 +1059,50 @@ async fn unparse_stacked_limits_preserves_row_count() -> Result<()> {
         ),
     ];
 
-    for (build, expected_t, expected_e) in cases {
+    for (label, build, expected_t, expected_e) in cases {
         for (table, expected) in [("t", expected_t), ("e", expected_e)] {
             let scan = ctx.table(table).await?.into_unoptimized_plan();
             let plan = build(LogicalPlanBuilder::from(scan))?.build()?;
             let sql = plan_to_sql(&plan)?.to_string();
             let plan_rows = ctx.execute_logical_plan(plan).await?.count().await?;
             let sql_rows = ctx.sql(&sql).await?.count().await?;
-            assert_eq!(plan_rows, expected, "plan rows on {table}: {sql}");
-            assert_eq!(sql_rows, expected, "SQL rows on {table}: {sql}");
+            assert_eq!(plan_rows, expected, "{label}: plan rows on {table}: {sql}");
+            assert_eq!(sql_rows, expected, "{label}: SQL rows on {table}: {sql}");
         }
     }
+    Ok(())
+}
+
+/// An OFFSET over sorted stacked `Limit` nodes must keep the same row, not
+/// just the same row count.
+#[tokio::test]
+async fn unparse_stacked_limits_ordered_offset_values() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (a int) as values (11), (1), (5)")
+        .await?
+        .collect()
+        .await?;
+
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let plan = LogicalPlanBuilder::from(scan)
+        .sort(vec![col("a").sort(true, true)])?
+        .limit(0, Some(2))?
+        .sort(vec![col("a").sort(true, true)])?
+        .limit(1, Some(1))?
+        .build()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+
+    let values = |batches: Vec<RecordBatch>| -> Result<Vec<Option<i32>>> {
+        let mut values = vec![];
+        for batch in &batches {
+            values.extend(as_int32_array(batch.column(0))?.iter());
+        }
+        Ok(values)
+    };
+    let plan_values = values(ctx.execute_logical_plan(plan).await?.collect().await?)?;
+    let sql_values = values(ctx.sql(&sql).await?.collect().await?)?;
+    assert_eq!(plan_values, vec![Some(5)], "plan values: {sql}");
+    assert_eq!(sql_values, vec![Some(5)], "SQL values: {sql}");
     Ok(())
 }
 

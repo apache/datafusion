@@ -991,7 +991,10 @@ impl Unparser<'_> {
             // is that of the SELECT list in the Aggregate arm.
             if below_limit
                 && let LogicalPlan::Projection(projection) = input
-                && projection.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+                && projection
+                    .expr
+                    .iter()
+                    .all(|e| matches!(e, Expr::Column(_) | Expr::Alias(_)))
             {
                 derived_builder.projection_names(
                     projection
