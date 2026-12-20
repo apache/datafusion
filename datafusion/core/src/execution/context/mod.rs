@@ -303,7 +303,8 @@ impl SessionContext {
         Self::new_with_config(SessionConfig::new())
     }
 
-    /// Finds any [`ListingSchemaProvider`]s and instructs them to reload tables from "disk"
+    /// Refreshes all registered schema providers using
+    /// [`SchemaProvider::refresh`](crate::catalog::SchemaProvider::refresh).
     pub async fn refresh_catalogs(&self) -> Result<()> {
         let cat_names = self.catalog_names().clone();
         for cat_name in cat_names.iter() {
