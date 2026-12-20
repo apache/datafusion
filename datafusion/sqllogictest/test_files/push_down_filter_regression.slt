@@ -769,6 +769,26 @@ logical_plan
 04)------Filter: column1 = Int64(1)
 05)--------Values: (Int64(1)), (Int64(1)), (Int64(2))
 
+# Regression for #28512: in an OR join condition with a volatile branch, the
+# filter derived for `x` would evaluate random() again below the join, so it is
+# not pushed. The filter derived for `y` has no volatile call and is still pushed.
+query TT
+EXPLAIN SELECT count(*) FROM (VALUES (1, 1.5)) AS x(a, b) JOIN (VALUES (1, 1)) AS y(a, n)
+ON x.a = y.a AND ((random() + x.b < 0.5 + x.b AND y.n > 0) OR (x.a < 0 AND y.n < 0));
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: x.a = y.a Filter: random() + x.b < Float64(0.5) + x.b AND y.n > Int64(0) OR x.a < Int64(0) AND y.n < Int64(0)
+05)--------SubqueryAlias: x
+06)----------Projection: column1 AS a, column2 AS b
+07)------------Values: (Int64(1), Float64(1.5))
+08)--------SubqueryAlias: y
+09)----------Projection: column1 AS a, column2 AS n
+10)------------Filter: column2 > Int64(0) OR column2 < Int64(0)
+11)--------------Values: (Int64(1), Int64(1))
+
 # Window filter pushdown over expression PARTITION BY keys.
 #
 # A predicate that reads only the partition keys is constant within a partition,
