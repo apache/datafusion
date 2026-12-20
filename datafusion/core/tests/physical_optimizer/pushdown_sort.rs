@@ -1007,6 +1007,30 @@ fn test_sort_pushdown_rejects_cast_inside_sort_expression() -> Result<()> {
 }
 
 #[test]
+fn test_sort_pushdown_rejects_cast_over_computed_expression() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+    let b_plus_one = expressions::binary(
+        expressions::col("b", &schema)?,
+        datafusion_expr::Operator::Plus,
+        expressions::lit(1i32),
+        &schema,
+    )?;
+    let cast = expressions::cast(b_plus_one, &schema, DataType::Int64)?;
+    let projection = projection_exec(
+        vec![(cast, "x".to_owned())],
+        Arc::new(TestScan::new(schema, vec![])),
+    )?;
+
+    // Evaluating a volatile expression in both the scan and the projection
+    // could sort by different values than the projection returns.
+    assert!(matches!(
+        projection.try_pushdown_sort(&[sort_expr_named("x", 0)])?,
+        SortOrderPushdownResult::Unsupported
+    ));
+    Ok(())
+}
+
+#[test]
 fn test_sort_pushdown_through_projection() {
     // Sort pushes through both projection and coalesce batches
     let schema = schema();
