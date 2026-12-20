@@ -4,7 +4,8 @@
 
 use crate::logical_plan::MaterializedCtePlan;
 use datafusion_common::{
-    DFSchemaRef, Result, assert_or_internal_err, plan_err,
+    Column, DFSchemaRef, Result, assert_or_internal_err,
+    get_target_functional_dependencies, plan_err,
     tree_node::{TreeNode, TreeNodeRecursion},
 };
 
@@ -388,13 +389,33 @@ fn check_aggregation_in_scalar_subquery(
     }
     if !agg.group_expr.is_empty() {
         let correlated_exprs = get_correlated_expressions(inner_plan)?;
-        let inner_subquery_cols =
-            collect_subquery_cols(&correlated_exprs, agg.input.schema())?;
-        let mut group_columns =
-            agg.group_expr.iter().flat_map(|group| group.column_refs());
+        let input_schema = agg.input.schema();
+        let inner_subquery_cols = collect_subquery_cols(&correlated_exprs, input_schema)?;
+        let group_columns = agg
+            .group_expr
+            .iter()
+            .flat_map(|group| group.column_refs())
+            .collect::<Vec<_>>();
 
-        if !group_columns.all(|group| inner_subquery_cols.contains(group)) {
-            // Group BY columns must be a subset of columns in the correlated expressions
+        // A column determined by the correlated GROUP BY columns does not add
+        // groups, e.g. a column added by `add_group_by_exprs_from_dependencies`
+        let correlated_group_indices = group_columns
+            .iter()
+            .filter(|col| inner_subquery_cols.contains(*col))
+            .map(|col| input_schema.maybe_index_of_column(col))
+            .collect::<Vec<_>>();
+        let determined_indices =
+            get_target_functional_dependencies(input_schema, &correlated_group_indices)
+                .unwrap_or_default();
+
+        let is_allowed = |col: &Column| {
+            inner_subquery_cols.contains(col)
+                || input_schema
+                    .maybe_index_of_column(col)
+                    .is_some_and(|idx| determined_indices.contains(&idx))
+        };
+        if !group_columns.into_iter().all(is_allowed) {
+            // GROUP BY columns must be correlated columns or determined by them
             return plan_err!(
                 "A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns"
             );
