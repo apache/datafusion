@@ -4440,6 +4440,29 @@ fn test_unparse_stacked_limits_scope_through_nodes() -> Result<()> {
     Ok(())
 }
 
+/// A `Distinct` above stacked limits stays in the derived limit's scope, so an
+/// outer sort key resolves against `derived_limit`.
+#[test]
+fn test_unparse_stacked_limits_distinct_scope() -> Result<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let plan = table_scan(Some("x"), &schema, None)?
+        .limit(0, Some(1))?
+        .limit(0, Some(1))?
+        .distinct()?
+        .sort(vec![col("x.a").sort(true, false)])?
+        .build()?;
+    let sqls = [
+        Unparser::new(&UnparserDefaultDialect {}).plan_to_sql(&plan)?,
+        Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?,
+    ]
+    .map(|sql| sql.to_string());
+    assert_snapshot!(sqls.join("\n"), @r#"
+    SELECT DISTINCT * FROM (SELECT * FROM x LIMIT 1) ORDER BY a ASC NULLS LAST LIMIT 1
+    SELECT DISTINCT * FROM (SELECT * FROM "x" LIMIT 1) AS "derived_limit" ORDER BY "derived_limit"."a" ASC NULLS LAST LIMIT 1
+    "#);
+    Ok(())
+}
+
 fn unparse_or_error(unparser: &Unparser, plan: &LogicalPlan) -> String {
     unparser
         .plan_to_sql(plan)
