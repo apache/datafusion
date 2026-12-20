@@ -1679,6 +1679,66 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .not(),
                 )
             }
+            // CASE
+            //  WHEN <expr> = 'a' THEN A
+            //  WHEN <expr> = 'b' THEN B,
+            //  ...
+            //  ELSE C,
+            // END
+            //
+            // If `<expr>` is immutable, can be turned into:
+            //
+            // CASE <expr>
+            //   WHEN 'a' THEN A
+            //   WHEN 'b' THEN B
+            //   ...
+            //   ELSE C
+            // END
+            Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr,
+            }) if when_then_expr.len() >= 2
+                && let Some((head, _)) =
+                    when_then_expr.first().and_then(|(e, _)| as_eq_literal(e))
+                && !head.is_volatile()
+                && when_then_expr.iter().skip(1).all(|(when, _)| {
+                    as_eq_literal(when).is_some_and(|(when, _)| when == head)
+                }) =>
+            {
+                let mut head = None;
+                let mut new_when_then = Vec::with_capacity(when_then_expr.len());
+
+                for (when, then) in when_then_expr {
+                    let (op, lit) = match *when {
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&right) => (left, right),
+                        Expr::BinaryExpr(BinaryExpr {
+                            left,
+                            op: Eq,
+                            right,
+                        }) if is_lit(&left) => (right, left),
+                        _ => {
+                            return internal_err!(
+                                "Verified that every `when` matches is `op` = `lit`"
+                            );
+                        }
+                    };
+
+                    head.get_or_insert(op);
+                    new_when_then.push((lit, then));
+                }
+
+                Transformed::yes(Expr::Case(Case {
+                    expr: head,
+                    when_then_expr: new_when_then,
+                    else_expr,
+                }))
+            }
+
             Expr::ScalarFunction(ScalarFunction { func: udf, args }) => {
                 match udf.simplify(args, info)? {
                     ExprSimplifyResult::Original(args) => {
@@ -2534,6 +2594,7 @@ mod tests {
         interval_arithmetic::Interval,
         *,
     };
+    use datafusion_functions::string::{lower::LowerFunc, uuid::UuidFunc};
     use datafusion_functions_window_common::field::WindowUDFFieldArgs;
     use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
     use datafusion_physical_expr::PhysicalExpr;
@@ -4793,6 +4854,71 @@ mod tests {
     }
 
     #[test]
+    fn simplify_expr_case_when_repeated_when() {
+        // Non volatile function
+        // CASE
+        //  lower(C1) == 'a' THEN A
+        //  lower(C1) == 'b' THEN B
+        //  lower(C1) == 'c' THEN C
+        //  ELSE D
+        // DONE
+        // ->
+        // CASE lower(C1)
+        //  'a' THEN A
+        //  'b' THEN B
+        //  'c' THEN C
+        //  ELSE D
+        // DONE
+
+        let lower = |e: Expr| -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(LowerFunc::default())),
+                args: vec![e],
+            })
+        };
+        assert_eq!(
+            simplify(Expr::Case(Case::new(
+                None,
+                vec![
+                    (Box::new(lower(col("c1")).eq(lit("a"))), Box::new(lit("A"))),
+                    (Box::new(lower(col("c1")).eq(lit("b"))), Box::new(lit("B"))),
+                    (Box::new(lower(col("c1")).eq(lit("c"))), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))),
+            Expr::Case(Case::new(
+                Some(Box::new(lower(col("c1")))),
+                vec![
+                    (Box::new(lit("a")), Box::new(lit("A"))),
+                    (Box::new(lit("b")), Box::new(lit("B"))),
+                    (Box::new(lit("c")), Box::new(lit("C"))),
+                ],
+                Some(Box::new(lit("D"))),
+            ))
+        );
+
+        // volatile expression does not get simplified
+        let uuid = || -> Expr {
+            Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(ScalarUDF::new_from_impl(UuidFunc::default())),
+                args: vec![],
+            })
+        };
+
+        let input = Expr::Case(Case::new(
+            None,
+            vec![
+                (Box::new(uuid().eq(lit("a"))), Box::new(lit("A"))),
+                (Box::new(uuid().eq(lit("b"))), Box::new(lit("B"))),
+                (Box::new(uuid().eq(lit("c"))), Box::new(lit("C"))),
+            ],
+            Some(Box::new(lit("D"))),
+        ));
+
+        assert_eq!(simplify(input.clone()), input);
+    }
+
+    #[test]
     fn simplify_expr_bool_or() {
         // col || true is always true
         assert_eq!(simplify(col("c2").or(lit(true))), lit(true),);
@@ -5071,10 +5197,10 @@ mod tests {
         assert_eq!(simplify(expr.clone()), expr);
     }
 
-    fn assert_inlist_simplification_result(
+    fn assert_simplification_preserves_results(
         expr: Expr,
         batch: &RecordBatch,
-        expected: Vec<bool>,
+        expected: impl Into<BooleanArray>,
     ) -> Result<()> {
         let schema = batch.schema().to_dfschema_ref()?;
         let simplifier = ExprSimplifier::new(
@@ -5097,8 +5223,21 @@ mod tests {
         };
         let original_result = evaluate(&original)?;
         let actual = evaluate(&simplified)?;
-        assert_eq!(original_result.as_ref(), actual.as_ref());
-        assert_eq!(actual.as_boolean(), &BooleanArray::from(expected));
+
+        assert_eq!(
+            original_result.as_ref(),
+            actual.as_ref(),
+            "Original expression: {original:?}\n\\
+             Simplified expression: {simplified:?}\n\\
+             Input schema: {schema:?}"
+        );
+
+        assert_eq!(
+            actual.as_boolean(),
+            &expected.into(),
+            "Original expression: {original:?}\n\\
+             Input schema: {schema:?}"
+        );
         Ok(())
     }
 
@@ -5134,7 +5273,7 @@ mod tests {
             (left(false).or(right(false)), vec![true, true, true]),
             (left(true).and(right(true)), vec![false, false, false]),
         ] {
-            assert_inlist_simplification_result(expr, &batch, expected)?;
+            assert_simplification_preserves_results(expr, &batch, expected)?;
         }
 
         // Coercion must precede structural comparison of mixed integer literals.
@@ -5144,7 +5283,76 @@ mod tests {
                 vec![lit(1i64), lit(3i64), lit(12i64), lit(13i64)],
                 false,
             ));
-        assert_inlist_simplification_result(expr, &batch, vec![true, false, false])
+        assert_simplification_preserves_results(expr, &batch, vec![true, false, false])
+    }
+
+    #[test]
+    fn simplify_signed_zero_conjunctions_preserve_results() -> Result<()> {
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            let values = arrow::compute::cast(
+                &Float64Array::from(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(1.5),
+                    Some(-1.5),
+                    None,
+                    Some(f64::NAN),
+                ]),
+                &data_type,
+            )?;
+            let schema = Arc::new(Schema::new(vec![Field::new("f", data_type, true)]));
+            let batch = RecordBatch::try_new(schema, vec![values])?;
+            let zero = |value: f64| {
+                ScalarValue::Float64(Some(value))
+                    .cast_to(batch.schema().field(0).data_type())
+                    .map(lit)
+            };
+            let (pos, neg) = (zero(0.0)?, zero(-0.0)?);
+            let f = col("f");
+            // NULL input gives NULL, NaN is not equal to zero
+            let true_for_zeros = vec![
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            let false_unless_null = vec![
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                Some(false),
+            ];
+            for (a, b) in [(pos.clone(), neg.clone()), (neg, pos)] {
+                let eq = |lit: &Expr| f.clone().eq(lit.clone());
+                let ne = |lit: &Expr| f.clone().not_eq(lit.clone());
+                let in_list =
+                    |lit: &Expr, negated| f.clone().in_list(vec![lit.clone()], negated);
+                for (expr, expected) in [
+                    (eq(&a).and(eq(&b)), &true_for_zeros),
+                    (eq(&a).and(ne(&b)), &false_unless_null),
+                    (ne(&b).and(eq(&a)), &false_unless_null),
+                    (
+                        in_list(&a, false).and(in_list(&b, true)),
+                        &false_unless_null,
+                    ),
+                    (
+                        in_list(&b, true).and(in_list(&a, false)),
+                        &false_unless_null,
+                    ),
+                ] {
+                    assert_simplification_preserves_results(
+                        expr,
+                        &batch,
+                        expected.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

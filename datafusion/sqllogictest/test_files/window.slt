@@ -1079,6 +1079,12 @@ SELECT
  COUNT(c1) OVER(GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
  FROM aggregate_test_100
 
+query error
+SELECT row_number() OVER (ORDER BY 10 / x)
+FROM (VALUES (0), (1)) AS t(x);
+----
+DataFusion error: Arrow error: Divide by zero error
+
 
 #fn test_window_row_number_aggregate
 query III

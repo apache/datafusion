@@ -51,6 +51,40 @@ SELECT substr('alphabet', 3, 20)
 ----
 phabet
 
+# start_pos and length accept any integer type, e.g. UInt64 from cardinality
+# https://github.com/apache/datafusion/issues/28327
+query T
+SELECT substr(NULL, cardinality(NULL))
+----
+NULL
+
+query TTTTTTTT
+SELECT
+    substr('alphabet', arrow_cast(3, 'UInt64')),
+    substr('alphabet', 3, arrow_cast(2, 'UInt64')),
+    substr('alphabet', arrow_cast(3, 'UInt32')),
+    substr('alphabet', arrow_cast(3, 'UInt16')),
+    substr('alphabet', arrow_cast(3, 'UInt8')),
+    substr('alphabet', arrow_cast(3, 'Int16')),
+    substr('alphabet', arrow_cast(3, 'Int8')),
+    substr('alphabet', cardinality([1, 2, 3]))
+----
+phabet ph phabet phabet phabet phabet phabet phabet
+
+# non-constant UInt64, negative narrow signed start, typed unsigned NULL
+query TTT
+SELECT
+    substr('alphabet', cardinality(arr)),
+    substr('alphabet', arrow_cast(-1, 'Int8'), 4),
+    substr('alphabet', arrow_cast(NULL, 'UInt64'))
+FROM (VALUES ([1, 2, 3])) AS t(arr)
+----
+phabet al NULL
+
+# a UInt64 start beyond Int64 range is a cast error, not a silent wrap
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),
