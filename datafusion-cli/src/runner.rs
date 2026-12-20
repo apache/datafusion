@@ -18,6 +18,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::SessionContext;
 
 /// SQL input and output settings for a [`CliSession`].
+#[non_exhaustive]
 pub struct CliSessionOptions {
     /// SQL commands to run after the SQL files.
     pub commands: Vec<String>,
@@ -85,9 +86,10 @@ impl CliSessionOptions {
 ///     cli.run().await
 /// }
 /// ```
+#[non_exhaustive]
 pub struct CliSession {
-    ctx: SessionContext,
-    options: CliSessionOptions,
+    pub ctx: SessionContext,
+    pub options: CliSessionOptions,
 }
 
 impl CliSession {
