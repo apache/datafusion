@@ -1748,22 +1748,24 @@ EXPLAIN SELECT s['value'] FROM (
 ) t;
 ----
 logical_plan
-01)Projection: get_field(t.s, Utf8("value"))
+01)Projection: t.__datafusion_extracted_1 AS t.s[value]
 02)--SubqueryAlias: t
 03)----Union
-04)------Projection: simple_struct.s
+04)------Projection: __datafusion_extracted_1
 05)--------Filter: simple_struct.id <= Int64(3)
-06)----------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id <= Int64(3)]
-07)------Projection: simple_struct.s
-08)--------Filter: simple_struct.id > Int64(3)
-09)----------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id > Int64(3)]
+06)----------Projection: simple_struct.id, get_field(simple_struct.s, Utf8("value")) AS __datafusion_extracted_1
+07)------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id <= Int64(3)]
+08)------Projection: __datafusion_extracted_1
+09)--------Filter: simple_struct.id > Int64(3)
+10)----------Projection: simple_struct.id, get_field(simple_struct.s, Utf8("value")) AS __datafusion_extracted_1
+11)------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id > Int64(3)]
 physical_plan
-01)ProjectionExec: expr=[get_field(s@0, value) as t.s[value]]
+01)ProjectionExec: expr=[__datafusion_extracted_1@0 as t.s[value]]
 02)--UnionExec
-03)----FilterExec: id@0 <= 3, projection=[s@1]
-04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, s], file_type=parquet, predicate=id@0 <= 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_min@0 <= 3, required_guarantees=[]
-05)----FilterExec: id@0 > 3, projection=[s@1]
-06)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, s], file_type=parquet, predicate=id@0 > 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 > 3, required_guarantees=[]
+03)----FilterExec: id@0 <= 3, projection=[__datafusion_extracted_1@1]
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_extracted_1], file_type=parquet, predicate=id@0 <= 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_min@0 <= 3, required_guarantees=[]
+05)----FilterExec: id@0 > 3, projection=[__datafusion_extracted_1@1]
+06)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_extracted_1], file_type=parquet, predicate=id@0 > 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 > 3, required_guarantees=[]
 
 # Verify correctness
 query I
@@ -1789,24 +1791,27 @@ EXPLAIN SELECT s['value'], s['label'] FROM (
 ----
 logical_plan
 01)Sort: t.s[value] ASC NULLS LAST
-02)--Projection: get_field(t.s, Utf8("value")), get_field(t.s, Utf8("label"))
+02)--Projection: t.__datafusion_extracted_1 AS t.s[value], t.__datafusion_extracted_2 AS t.s[label]
 03)----SubqueryAlias: t
 04)------Union
-05)--------Projection: simple_struct.s
+05)--------Projection: __datafusion_extracted_1, __datafusion_extracted_2
 06)----------Filter: simple_struct.id <= Int64(3)
-07)------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id <= Int64(3)]
-08)--------Projection: simple_struct.s
-09)----------Filter: simple_struct.id > Int64(3)
-10)------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id > Int64(3)]
+07)------------Projection: simple_struct.id, get_field(simple_struct.s, Utf8("value")) AS __datafusion_extracted_1, get_field(simple_struct.s, Utf8("label")) AS __datafusion_extracted_2
+08)--------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id <= Int64(3)]
+09)--------Projection: __datafusion_extracted_1, __datafusion_extracted_2
+10)----------Filter: simple_struct.id > Int64(3)
+11)------------Projection: simple_struct.id, get_field(simple_struct.s, Utf8("value")) AS __datafusion_extracted_1, get_field(simple_struct.s, Utf8("label")) AS __datafusion_extracted_2
+12)--------------TableScan: simple_struct projection=[id, s], partial_filters=[simple_struct.id > Int64(3)]
 physical_plan
 01)SortPreservingMergeExec: [t.s[value]@0 ASC NULLS LAST]
-02)--SortExec: expr=[t.s[value]@0 ASC NULLS LAST], preserve_partitioning=[true]
-03)----ProjectionExec: expr=[get_field(s@0, value) as t.s[value], get_field(s@0, label) as t.s[label]]
-04)------UnionExec
-05)--------FilterExec: id@0 <= 3, projection=[s@1]
-06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, s], file_type=parquet, predicate=id@0 <= 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_min@0 <= 3, required_guarantees=[]
-07)--------FilterExec: id@0 > 3, projection=[s@1]
-08)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, s], file_type=parquet, predicate=id@0 > 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 > 3, required_guarantees=[]
+02)--ProjectionExec: expr=[__datafusion_extracted_1@0 as t.s[value], __datafusion_extracted_2@1 as t.s[label]]
+03)----UnionExec
+04)------SortExec: expr=[__datafusion_extracted_1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------FilterExec: id@0 <= 3, projection=[__datafusion_extracted_1@1, __datafusion_extracted_2@2]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_extracted_1, get_field(s@1, label) as __datafusion_extracted_2], file_type=parquet, predicate=id@0 <= 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_min@0 <= 3, required_guarantees=[]
+07)------SortExec: expr=[__datafusion_extracted_1@0 ASC NULLS LAST], preserve_partitioning=[false]
+08)--------FilterExec: id@0 > 3, projection=[__datafusion_extracted_1@1, __datafusion_extracted_2@2]
+09)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/simple.parquet]]}, projection=[id, get_field(s@1, value) as __datafusion_extracted_1, get_field(s@1, label) as __datafusion_extracted_2], file_type=parquet, predicate=id@0 > 3, pruning_predicate=id_null_count@1 != row_count@2 AND id_max@0 > 3, required_guarantees=[]
 
 # Verify correctness
 query IT
@@ -3073,3 +3078,97 @@ DROP TABLE leaf_split;
 
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
+
+#####################
+# Section 19: Deterministic regression tests for ScanExpressionPushdown
+# (#25414, #25446, #25412, #25447)
+#####################
+
+# #25414: computed column reusing an input column name
+statement ok
+CREATE TABLE t_25414(a INT, s STRUCT<b VARCHAR>) AS VALUES (1, {b: 'x'});
+
+query IT
+SELECT a, s['b'] FROM (SELECT -a AS a, s FROM t_25414 WHERE a > 0);
+----
+-1 x
+
+query IT
+SELECT a, s['b'] FROM (SELECT -a AS a, s FROM t_25414 LIMIT 10);
+----
+-1 x
+
+query IT
+SELECT a, s['b'] FROM (SELECT a * 10 AS a, s FROM t_25414 LIMIT 10);
+----
+10 x
+
+statement ok
+DROP TABLE t_25414;
+
+# #25446: swapped / renamed column aliases under leaf expression pushdown
+statement ok
+CREATE TABLE t_25446(a INT, b INT, s STRUCT<x VARCHAR>) AS VALUES (1, 10, {x: 'p'}), (2, 20, {x: 'q'});
+
+query IIT
+SELECT b, a, s['x'] FROM (SELECT t.a AS b, t.b AS a, s FROM t_25446 t) WHERE a > 0 ORDER BY b;
+----
+1 10 p
+2 20 q
+
+query IIT
+SELECT b, a, s['x'] FROM (SELECT t.a AS b, t.b AS a, s FROM t_25446 t) ORDER BY b LIMIT 10;
+----
+1 10 p
+2 20 q
+
+query IIT
+SELECT a, c, s['x'] FROM (SELECT t.b AS a, t.a AS c, s FROM t_25446 t) WHERE a > 0 ORDER BY c;
+----
+10 1 p
+20 2 q
+
+query III
+SELECT a, c, count(s['x']) FROM (SELECT t.b AS a, t.a AS c, s FROM t_25446 t) GROUP BY a, c ORDER BY c;
+----
+10 1 1
+20 2 1
+
+statement ok
+DROP TABLE t_25446;
+
+# #25412: UNION ALL with empty branch eliminated above CTE alias
+statement ok
+CREATE TABLE t_25412(v INT, s STRUCT<a INT>, env VARCHAR) AS VALUES (1, {a: 10}, 'prod'), (2, {a: 20}, 'dev');
+
+query TI
+WITH samples AS (SELECT v, s, env FROM t_25412),
+     expanded AS (SELECT v, s, env FROM samples UNION ALL SELECT v, s, env FROM samples WHERE 1 = 2)
+SELECT env, sum(s['a']) FROM expanded GROUP BY env ORDER BY env;
+----
+dev 20
+prod 10
+
+statement ok
+DROP TABLE t_25412;
+
+# #25447: identical leaf expression in Filter and Projection is computed once
+statement ok
+CREATE TABLE t_25447(v INT, s STRUCT<a INT, b INT>) AS VALUES (1, {a: 10, b: 1}), (2, {a: 20, b: 2});
+
+query TT
+EXPLAIN SELECT s['a'] FROM (SELECT s, v FROM t_25447 WHERE v > 0) WHERE s['a'] > 0;
+----
+logical_plan
+01)Projection: __datafusion_extracted_1 AS t_25447.s[a]
+02)--Filter: t_25447.v > Int32(0) AND __datafusion_extracted_1 > Int32(0)
+03)----Projection: t_25447.v, get_field(t_25447.s, Utf8("a")) AS __datafusion_extracted_1
+04)------TableScan: t_25447 projection=[v, s]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_extracted_1@0 as t_25447.s[a]]
+02)--FilterExec: v@0 > 0 AND __datafusion_extracted_1@1 > 0, projection=[__datafusion_extracted_1@1]
+03)----ProjectionExec: expr=[v@0 as v, get_field(s@1, a) as __datafusion_extracted_1]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE t_25447;
