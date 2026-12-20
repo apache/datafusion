@@ -699,7 +699,7 @@ See [#28408] for details.
 
 `SessionStateBuilder::scalar_functions()`, `higher_order_functions()`,
 `aggregate_functions()` and `window_functions()` now return
-`&mut Option<HashMap<String, Arc<_>>>` instead of `&mut Option<Vec<Arc<_>>>` ([#28495]).
+`&mut Option<HashMap<String, Arc<_>>>` instead of `&mut Option<Vec<Arc<_>>>` ([#28533]).
 The map has an entry for the name and for each alias of a function, so code that
 iterates over the values can see a function more than once. The `with_*_functions`
 setters still take a `Vec`.
@@ -720,7 +720,7 @@ let mut state = SessionStateBuilder::new_from_existing(state).build();
 state.register_udf(udf)?;
 ```
 
-[#28495]: https://github.com/apache/datafusion/pull/28495
+[#28533]: https://github.com/apache/datafusion/pull/28533
 
 ## Past Upgrade Guides
 
