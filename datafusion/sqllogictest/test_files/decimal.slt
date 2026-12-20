@@ -1465,3 +1465,63 @@ SELECT arrow_cast(0.5, 'Decimal256(76, 70)') > 0,
        arrow_cast(0.5, 'Decimal256(76, 70)') > 5;
 ----
 true false false
+
+# Regression for https://github.com/apache/datafusion/issues/28053: a float
+# literal compared with a decimal is coerced to the decimal written by its
+# shortest representation, not to the binary value of the float scaled to 15
+# decimal places (`1234567.889999999795200` for `1234567.89`).
+
+statement ok
+CREATE TABLE prices(price DECIMAL(10, 2)) AS VALUES
+  ('1234567.89'), ('99999999.99'), ('123456.78');
+
+query R
+SELECT price FROM prices WHERE price = 1234567.89;
+----
+1234567.89
+
+query R
+SELECT price FROM prices WHERE price IN (1.20, 99999999.99);
+----
+99999999.99
+
+query R
+SELECT price FROM prices WHERE 1234567.89 = price;
+----
+1234567.89
+
+query R
+SELECT price FROM prices WHERE price BETWEEN 1234567.89 AND 99999999.99 ORDER BY price;
+----
+1234567.89
+99999999.99
+
+query T
+SELECT CASE price WHEN 1234567.89 THEN 'match' ELSE 'no match' END FROM prices ORDER BY price;
+----
+no match
+match
+no match
+
+# More fractional digits than the column's scale: the cast stays on the column
+query R
+SELECT price FROM prices WHERE price < 1234567.891 ORDER BY price;
+----
+123456.78
+1234567.89
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT price FROM prices WHERE price = 1234567.89;
+----
+logical_plan
+01)Filter: prices.price = Decimal128(1234567.89,10,2)
+02)--TableScan: prices projection=[price]
+
+statement ok
+RESET datafusion.explain.logical_plan_only;
+
+statement ok
+DROP TABLE prices;
