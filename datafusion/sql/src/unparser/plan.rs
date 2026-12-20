@@ -760,6 +760,9 @@ impl Unparser<'_> {
         })?;
         let rebase = |e: Expr, inner_bound: &HashSet<TableReference>| {
             e.transform(|e| match e {
+                // Qualifiers are compared exactly, as in `bound`: the SQL
+                // planner writes them in full. See
+                // https://github.com/apache/datafusion/issues/28507
                 Expr::OuterReferenceColumn(field, column)
                     if column.relation.as_ref().is_some_and(|q| !bound.contains(q))
                         && scope.schema.has_column(&column) =>
@@ -815,7 +818,7 @@ impl Unparser<'_> {
         expr.apply(|e| {
             if let Expr::Column(column) = e
                 && duplicates.contains(&column.name)
-                && scope.schema.has_column(column)
+                && scope.schema.is_column_from_schema(column)
             {
                 return not_impl_err!(
                     "Unsupported reference to {column}: its name is ambiguous in derived relation {}",
@@ -989,12 +992,22 @@ impl Unparser<'_> {
             }
             // Outer clauses refer to the aggregate's columns by name. The order
             // is that of the SELECT list in the Aggregate arm.
+            // Naming an expression after an input column, as in
+            // `CAST(a AS ...) AS a`, would change what an inner `ORDER BY a`
+            // refers to.
             if below_limit
                 && let LogicalPlan::Projection(projection) = input
-                && projection
-                    .expr
-                    .iter()
-                    .all(|e| matches!(e, Expr::Column(_) | Expr::Alias(_)))
+                && projection.expr.iter().zip(projection.schema.fields()).all(
+                    |(e, field)| {
+                        matches!(e, Expr::Column(_) | Expr::Alias(_))
+                            || projection
+                                .input
+                                .schema()
+                                .fields()
+                                .iter()
+                                .all(|f| f.name() != field.name())
+                    },
+                )
             {
                 derived_builder.projection_names(
                     projection
@@ -2369,13 +2382,10 @@ impl Unparser<'_> {
                         }
                         let mut input_query = Some(QueryBuilder::default());
                         let body = self.select_to_sql_expr(input, &mut input_query)?;
-                        // `a UNION (b UNION ALL c)` needs the grouping.
-                        let mixed = i > 0
-                            && matches!(
-                                &body,
-                                SetExpr::SetOperation { set_quantifier: inner, .. }
-                                    if *inner != set_quantifier
-                            );
+                        // `a UNION (b UNION ALL c)` and
+                        // `a UNION ALL (b UNION c UNION ALL d)` need the grouping.
+                        let mixed =
+                            i > 0 && has_other_set_quantifier(&body, set_quantifier);
                         match input_query.filter(|q| mixed || q.has_query_clauses()) {
                             Some(mut input_query) => {
                                 input_query.body(Box::new(body));
@@ -3619,6 +3629,24 @@ impl Unparser<'_> {
         };
 
         (on_filter, vec![])
+    }
+}
+
+/// Whether an unparenthesized set operation in `body` uses a quantifier other
+/// than `quantifier`, so `body` must be grouped as an operand of it.
+fn has_other_set_quantifier(body: &SetExpr, quantifier: ast::SetQuantifier) -> bool {
+    match body {
+        SetExpr::SetOperation {
+            set_quantifier,
+            left,
+            right,
+            ..
+        } => {
+            *set_quantifier != quantifier
+                || has_other_set_quantifier(left, quantifier)
+                || has_other_set_quantifier(right, quantifier)
+        }
+        _ => false,
     }
 }
 

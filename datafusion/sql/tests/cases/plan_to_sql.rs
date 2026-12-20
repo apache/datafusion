@@ -4605,6 +4605,44 @@ fn test_unparse_stacked_limits_duplicate_names() -> Result<()> {
     Ok(())
 }
 
+/// A reference with a partial qualifier, `ra.a` for `public.ra.a`, to a
+/// duplicated name is an error as well.
+#[test]
+fn test_unparse_stacked_limits_duplicate_names_partial_qualifier() -> Result<()> {
+    let l = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let ra = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+    ]);
+    let plan = table_scan(Some("l"), &l, None)?
+        .join(
+            table_scan(Some("public.ra"), &ra, None)?.build()?,
+            datafusion_expr::JoinType::Left,
+            (vec!["l.a"], vec!["public.ra.a"]),
+            None,
+        )?
+        .limit(0, Some(3))?
+        .filter(col("ra.a").gt(col("ra.c")))?
+        .limit(0, Some(5))?
+        .build()?;
+    let unparsers = [
+        Unparser::default(),
+        Unparser::new(&UnparserPostgreSqlDialect {}),
+    ];
+    let sqls = unparsers
+        .iter()
+        .map(|unparser| unparse_or_error(unparser, &plan))
+        .collect::<Vec<_>>();
+    assert_snapshot!(sqls.join("\n"), @r#"
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+        This feature is not implemented: Unsupported reference to ra.a: its name is ambiguous in derived relation derived_limit
+    "#);
+    Ok(())
+}
+
 #[test]
 fn test_unparse_stacked_limits_qualify() -> Result<()> {
     let schema = Schema::new(vec![
@@ -4919,6 +4957,44 @@ fn test_unparse_stacked_limits_projected_aggregate_with_alias() -> Result<()> {
         .build()?;
     let sql = Unparser::new(&UnparserPostgreSqlDialect {}).plan_to_sql(&plan)?;
     assert_snapshot!(sql, @r#"SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", "t"."a", 7 AS "k" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5"#);
+    Ok(())
+}
+
+/// Unaliased expressions below a stacked Limit are named too, unless the
+/// name is that of an input column, which an inner `ORDER BY` could refer to.
+#[test]
+fn test_unparse_stacked_limits_projected_unaliased_expr() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let aggregated = table_scan(Some("t"), &schema, None)?
+        .aggregate(vec![col("t.a")], vec![sum(col("t.b"))])?
+        .project(vec![
+            col("sum(t.b)"),
+            cast(col("t.a"), DataType::Int64),
+            lit(7),
+        ])?
+        .limit(0, Some(4))?
+        .sort(vec![col("sum(t.b)").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let renamed = table_scan(Some("t"), &schema, None)?
+        .project(vec![col("t.a").alias("a"), col("t.b")])?
+        .project(vec![cast(col("a"), DataType::Int64), col("t.b")])?
+        .limit(0, Some(4))?
+        .sort(vec![col("t.b").sort(true, true)])?
+        .limit(0, Some(5))?
+        .build()?;
+    let unparser = Unparser::new(&UnparserPostgreSqlDialect {});
+    let sqls = [aggregated, renamed]
+        .iter()
+        .map(|plan| unparse_or_error(&unparser, plan))
+        .collect::<Vec<_>>();
+    assert_snapshot!(sqls.join("\n"), @r#"
+        SELECT * FROM (SELECT sum("t"."b") AS "sum(t.b)", CAST("t"."a" AS BIGINT) AS "t.a", 7 AS "Int32(7)" FROM "t" GROUP BY "t"."a" LIMIT 4) AS "derived_limit" ORDER BY "sum(t.b)" ASC NULLS FIRST LIMIT 5
+        SELECT * FROM (SELECT CAST("a" AS BIGINT), "derived_projection"."b" FROM (SELECT "t"."a" AS "a", "t"."b" FROM "t") AS "derived_projection" LIMIT 4) AS "derived_limit" ORDER BY "derived_limit"."b" ASC NULLS FIRST LIMIT 5
+    "#);
     Ok(())
 }
 

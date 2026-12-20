@@ -1202,6 +1202,10 @@ async fn unparse_nested_union_grouping() -> Result<()> {
             "select a from l union all (select a from l union select a from l)",
             6,
         ),
+        (
+            "select a from l union all ((select a from l union select a from l) union all select a from l)",
+            9,
+        ),
     ] {
         let plan = ctx.sql(sql).await?.into_unoptimized_plan();
         let unparsed = plan_to_sql(&plan)?.to_string();
