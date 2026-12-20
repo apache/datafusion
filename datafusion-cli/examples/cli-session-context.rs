@@ -16,9 +16,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_cli::{
-    CliArgs, CliSession,
-    cli_context::CliSessionContext,
-    exec::{exec_from_commands, exec_from_files, exec_from_repl},
+    CliArgs, CliSession, cli_context::CliSessionContext, exec::exec_from_cli_options,
 };
 use object_store::ObjectStore;
 
@@ -64,22 +62,8 @@ impl CliSessionContext for MyUnionerContext {
 #[tokio::main]
 /// Runs the example.
 pub async fn main() {
-    let CliSession {
-        ctx, mut options, ..
-    } = CliArgs::parse().into_session().unwrap();
+    let CliSession { ctx, options, .. } = CliArgs::parse().into_session().unwrap();
     let my_ctx = MyUnionerContext { ctx };
 
-    if !options.commands.is_empty() {
-        exec_from_commands(&my_ctx, options.commands, &options.print_options)
-            .await
-            .unwrap();
-    } else if !options.files.is_empty() {
-        exec_from_files(&my_ctx, options.files, &options.print_options)
-            .await
-            .unwrap();
-    } else {
-        exec_from_repl(&my_ctx, &mut options.print_options)
-            .await
-            .unwrap();
-    }
+    exec_from_cli_options(&my_ctx, options).await.unwrap();
 }
