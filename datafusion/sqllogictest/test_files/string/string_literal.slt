@@ -85,6 +85,9 @@ phabet al NULL
 query error Can't cast value 18446744073709551615 to type Int64
 SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
 
+query error Function 'substr' requires Int64, but received Float64
+SELECT substr('alphabet', 1.5)
+
 query TT
 select
     substr(arrow_cast('alphabet', 'LargeUtf8'), 3, 20),
