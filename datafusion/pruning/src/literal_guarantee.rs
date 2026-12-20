@@ -131,7 +131,7 @@ impl<K: Clone> LiteralGuarantee<K> {
         expr: &Arc<dyn PhysicalExpr>,
         resolver: &impl StatisticsResolver<Key = K>,
     ) -> Vec<Self> {
-        let resolve: Resolve<K> = &|expr| resolver.resolve(expr);
+        let resolve: Resolve<K> = &|expr| resolver.key(expr);
         // split conjunction: <expr> AND <expr> AND ...
         split_conjunction(expr)
             .into_iter()
@@ -723,9 +723,21 @@ mod test {
         type Key = String;
         type Stat = crate::StandardStatistic<String>;
 
-        fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+        fn resolve(
+            &self,
+            _expr: &Arc<dyn PhysicalExpr>,
+            _ctx: &mut crate::ResolveContext<'_, Self::Stat>,
+        ) -> Option<crate::Resolved> {
+            None
+        }
+
+        fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
             expr.is::<datafusion_physical_expr::expressions::NegativeExpr>()
                 .then(|| expr.to_string())
+        }
+
+        fn standard(&self, stat: crate::StandardStatistic<String>) -> Option<Self::Stat> {
+            Some(stat)
         }
     }
 

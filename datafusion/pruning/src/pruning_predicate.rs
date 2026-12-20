@@ -27,7 +27,7 @@ use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
 use crate::{
-    ColumnResolver, PredicateRewrite, StandardStatistic, StatisticsProvider,
+    ColumnResolver, ResolveContext, Resolved, StandardStatistic, StatisticsProvider,
     StatisticsResolver,
 };
 use crate::{Guarantee, LiteralGuarantee};
@@ -593,14 +593,12 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         let literal_guarantees =
             LiteralGuarantee::analyze_with_resolver(&predicate, &self.resolver)
                 .into_iter()
-                .map(|g| {
-                    (
-                        R::Stat::from(StandardStatistic::Contained(
-                            g.key,
-                            Arc::new(g.literals),
-                        )),
-                        g.guarantee,
-                    )
+                .filter_map(|g| {
+                    let stat = self.resolver.standard(StandardStatistic::Contained(
+                        g.key,
+                        Arc::new(g.literals),
+                    ))?;
+                    Some((stat, g.guarantee))
                 })
                 .collect();
 
@@ -663,7 +661,9 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         if !inverse.can_be_inverted_for_full_match {
             return Ok(None);
         }
-        inverse.keep_containers_with_nulls(&resolver)?;
+        if !inverse.keep_containers_with_nulls(&resolver)? {
+            return Ok(None);
+        }
         Ok(Some(inverse))
     }
 }
@@ -887,24 +887,30 @@ impl<S> PruningPredicate<S> {
 
     /// Changes this predicate to keep every container that can hold a NULL in
     /// a column, or another expression, that the predicate reads.
+    ///
+    /// Returns `false` if the predicate reads a statistic whose input has no
+    /// key: a statistic that a resolver registered itself, or an operand
+    /// that [`StatisticsResolver::key`] does not name. The NULL rows of such
+    /// an input are unknown, so no inverse is sound.
     fn keep_containers_with_nulls<R: StatisticsResolver<Stat = S>>(
         &mut self,
         resolver: &R,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
-        S: PartialEq + From<StandardStatistic<R::Key>>,
+        S: PartialEq,
     {
         let mut inputs: Vec<(Arc<dyn PhysicalExpr>, R::Key)> = vec![];
         for statistic in self.required_columns.iter() {
             let Some(expr) = &statistic.expr else {
-                continue;
+                return Ok(false);
             };
             if inputs.iter().any(|(seen, _)| seen == expr) {
                 continue;
             }
-            if let Some(key) = resolver.resolve(expr) {
-                inputs.push((Arc::clone(expr), key));
-            }
+            let Some(key) = resolver.key(expr) else {
+                return Ok(false);
+            };
+            inputs.push((Arc::clone(expr), key));
         }
         for (expr, key) in inputs {
             let (name, nullable) = match expr.downcast_ref::<phys_expr::Column>() {
@@ -920,10 +926,15 @@ impl<S> PruningPredicate<S> {
                 continue;
             }
             let null_count_field = Field::new(name, DataType::UInt64, true);
-            let null_count = self.required_columns.null_count_column_expr(
-                (&expr, &key),
+            let Some(stat) = resolver.standard(StandardStatistic::NullCount(key)) else {
+                return Ok(false);
+            };
+            let null_count = self.required_columns.insert_stat_column(
+                stat,
+                &expr,
                 &expr,
                 &null_count_field,
+                &StatisticsType::NullCount,
             )?;
             // A missing null count makes this term NULL, which keeps the
             // container.
@@ -941,7 +952,7 @@ impl<S> PruningPredicate<S> {
         // A literal guarantee prunes a container on its own, before the
         // null count terms can keep it.
         self.literal_guarantees.clear();
-        Ok(())
+        Ok(true)
     }
 
     pub fn required_columns(&self) -> &RequiredColumns<S> {
@@ -1183,7 +1194,29 @@ impl<S> RequiredColumns<S> {
                 StandardStatistic::Contained(key.clone(), Arc::clone(values))
             }
         };
-        let stat = S::from(standard);
+        self.insert_stat_column(
+            S::from(standard),
+            stats_expr,
+            column_expr,
+            field,
+            stat_type,
+        )
+    }
+
+    /// Returns `column_expr` with `stats_expr` replaced by the column of
+    /// `stat`, and adds that column if it is new. `stats_expr` is the operand
+    /// that `stat` describes.
+    fn insert_stat_column(
+        &mut self,
+        stat: S,
+        stats_expr: &Arc<dyn PhysicalExpr>,
+        column_expr: &Arc<dyn PhysicalExpr>,
+        field: &Field,
+        stat_type: &StatisticsType,
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        S: PartialEq,
+    {
         let (idx, need_to_insert) = match self.find_stat_column(&stat) {
             Some(idx) => (idx, false),
             None => (self.columns.len(), true),
@@ -1433,7 +1466,7 @@ struct PruningExpressionBuilder<'a, K, S> {
 impl<'a, K: Clone, S: PartialEq + From<StandardStatistic<K>>>
     PruningExpressionBuilder<'a, K, S>
 {
-    fn try_new<R: StatisticsResolver<Key = K, Stat = S>>(
+    fn try_new<R: OperandKeys<Key = K, Stat = S>>(
         left: &'a Arc<dyn PhysicalExpr>,
         right: &'a Arc<dyn PhysicalExpr>,
         left_columns: StatisticsExprCount<K>,
@@ -1750,7 +1783,7 @@ fn reverse_operator(op: Operator) -> Result<Operator> {
 /// expression in terms of the min and max that will evaluate to true
 /// if the column may contain values, and false if definitely does not
 /// contain values
-fn build_single_column_expr<R: StatisticsResolver>(
+fn build_single_column_expr<R: OperandKeys>(
     column: StatisticsExpr<'_, R::Key>,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -1806,7 +1839,7 @@ fn build_single_column_expr<R: StatisticsResolver>(
 /// introduce any (see `CastExpr::is_bigger_cast`), the null count of the cast
 /// equals that of its input, so the helper looks through the cast to the
 /// expression beneath.
-fn build_is_null_column_expr<R: StatisticsResolver>(
+fn build_is_null_column_expr<R: OperandKeys>(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -1884,7 +1917,7 @@ impl CompactInListDomain {
 /// Statistics expressions for `column`: its min, its max, and "not every row is
 /// NULL". Appends to `required_columns`, rolling the appends back if any part
 /// cannot be built, since [`RequiredColumns::stat_column_expr`] only appends.
-fn min_max_non_null_exprs<R: StatisticsResolver>(
+fn min_max_non_null_exprs<R: OperandKeys>(
     column: StatisticsExpr<'_, R::Key>,
     column_expr: &Arc<dyn PhysicalExpr>,
     field: &Field,
@@ -1914,7 +1947,7 @@ fn min_max_non_null_exprs<R: StatisticsResolver>(
 /// build side pushed down as an opaque hash-table lookup): tests container
 /// min/max stats against the build side's key-range bitmap, which is fixed size
 /// and built once with the join's hash table.
-fn build_hash_lookup_pruning_expr<R: StatisticsResolver>(
+fn build_hash_lookup_pruning_expr<R: OperandKeys>(
     lookup: &HashTableLookupExpr,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -1967,7 +2000,7 @@ fn build_hash_lookup_pruning_expr<R: StatisticsResolver>(
 /// A NULL list member makes `NOT IN` and an all-NULL `IN` list never TRUE. For
 /// other `IN` lists, NULL does not change which rows can make the predicate TRUE,
 /// but prevents inversion from proving that a container is fully matched.
-fn build_compact_in_list_expr<R: StatisticsResolver>(
+fn build_compact_in_list_expr<R: OperandKeys>(
     in_list: &phys_expr::InListExpr,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -2162,19 +2195,11 @@ struct PredicateBuildContext<'a, R> {
     resolver: &'a R,
 }
 
-impl<R: StatisticsResolver> PredicateBuildContext<'_, R> {
+impl<R: OperandKeys> PredicateBuildContext<'_, R> {
     /// Returns the key of `expr` if the predicate reads the statistics of
     /// `expr` as a whole.
     fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<R::Key> {
-        self.resolver.resolve(expr)
-    }
-
-    fn resolve_predicate(
-        &self,
-        expr: &Arc<dyn PhysicalExpr>,
-        required_columns: &mut RequiredColumns<R::Stat>,
-    ) -> Option<PredicateRewrite> {
-        self.resolver.resolve_predicate(expr, required_columns)
+        self.resolver.key(expr)
     }
 
     /// Returns a field with the type of the values of the statistics
@@ -2207,7 +2232,332 @@ impl<R: StatisticsResolver> PredicateBuildContext<'_, R> {
 /// pruning. Large literal lists of supported ordered types use a compact
 /// representation for both `IN` and `NOT IN`; unsupported lists use per-value
 /// checks. Longer lists fall back to `unhandled_hook`.
+/// Combines the pruning expressions of the children of `AND` or `OR`, and
+/// folds a constant child.
+fn combine_and_or(
+    left_expr: Arc<dyn PhysicalExpr>,
+    op: Operator,
+    right_expr: Arc<dyn PhysicalExpr>,
+) -> Arc<dyn PhysicalExpr> {
+    match (&left_expr, op, &right_expr) {
+        (left, Operator::And, right)
+            if is_always_false(left) || is_always_false(right) =>
+        {
+            Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(false))))
+        }
+        (left, Operator::And, _) if is_always_true(left) => right_expr,
+        (_, Operator::And, right) if is_always_true(right) => left_expr,
+        (left, Operator::Or, right) if is_always_true(left) || is_always_true(right) => {
+            Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(true))))
+        }
+        (left, Operator::Or, _) if is_always_false(left) => right_expr,
+        (_, Operator::Or, right) if is_always_false(right) => left_expr,
+        _ => Arc::new(phys_expr::BinaryExpr::new(left_expr, op, right_expr)),
+    }
+}
+
+/// Translates a predicate into a pruning expression that is FALSE only if no
+/// row of a container can pass the predicate.
+///
+/// This function owns the boolean structure: `AND`, `OR`, `NOT` and boolean
+/// `CASE`. It asks the resolver about every other node. An unknown node
+/// becomes the result of `unhandled_hook` (normally `true`) at its own depth.
+///
+/// ```text
+/// NOT x:  resolver.resolve(NOT x)        -> may_match
+///         else resolver.resolve(x)       -> NOT all_match(x), if all_match is Some
+///         else                           -> unknown
+/// leaf:   resolver.resolve(leaf)         -> may_match, else unknown
+/// ```
 fn build_predicate_expression<R: StatisticsResolver>(
+    expr: &Arc<dyn PhysicalExpr>,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Stat>,
+    properties: &mut PruningExpressionProperties,
+) -> Arc<dyn PhysicalExpr> {
+    if is_always_false(expr) {
+        // The hook would turn `false` into `true`.
+        return Arc::clone(expr);
+    }
+    if let Some(binary) = expr.downcast_ref::<phys_expr::BinaryExpr>()
+        && matches!(binary.op(), Operator::And | Operator::Or)
+    {
+        let left =
+            build_predicate_expression(binary.left(), ctx, required_columns, properties);
+        let right =
+            build_predicate_expression(binary.right(), ctx, required_columns, properties);
+        return combine_and_or(left, *binary.op(), right);
+    }
+    // A partitioned hash join hides its per-partition filters under a `CASE` on
+    // the repartition hash. A row takes exactly one branch, so a container may
+    // match only if some branch may.
+    if let Some(case) = expr.downcast_ref::<phys_expr::CaseExpr>() {
+        // Only a Boolean `CASE` with an `ELSE` is a predicate that the builder
+        // can split. Without an `ELSE`, unmatched rows are UNKNOWN.
+        if !matches!(case.data_type(ctx.schema), Ok(DataType::Boolean))
+            || case.else_expr().is_none()
+        {
+            return ctx.unhandled_hook.handle(expr);
+        }
+        return case
+            .when_then_expr()
+            .iter()
+            .map(|(_, then)| then)
+            .chain(case.else_expr())
+            .map(|branch| {
+                build_predicate_expression(branch, ctx, required_columns, properties)
+            })
+            .reduce(|acc, branch| {
+                Arc::new(phys_expr::BinaryExpr::new(acc, Operator::Or, branch)) as _
+            })
+            .unwrap_or_else(|| ctx.unhandled_hook.handle(expr));
+    }
+    if let Some(resolved) = resolve_leaf(expr, ctx, required_columns, properties) {
+        return resolved.may_match;
+    }
+    if let Some(not) = expr.downcast_ref::<phys_expr::NotExpr>() {
+        // Roll back the statistics of the child if it has no `all_match`, so
+        // an unused child does not add columns to the statistics batch.
+        let appended = required_columns.columns.len();
+        let filter_semantics_only = properties.has_filter_semantics_only;
+        match resolve_leaf(not.arg(), ctx, required_columns, properties) {
+            Some(Resolved {
+                all_match: Some(all_match),
+                ..
+            }) => return Arc::new(phys_expr::NotExpr::new(all_match)),
+            _ => {
+                required_columns.columns.truncate(appended);
+                properties.has_filter_semantics_only = filter_semantics_only;
+            }
+        }
+    }
+    ctx.unhandled_hook.handle(expr)
+}
+
+/// Asks the resolver about one leaf.
+fn resolve_leaf<R: StatisticsResolver>(
+    expr: &Arc<dyn PhysicalExpr>,
+    ctx: &PredicateBuildContext<'_, R>,
+    required_columns: &mut RequiredColumns<R::Stat>,
+    properties: &mut PruningExpressionProperties,
+) -> Option<Resolved> {
+    let mut resolve_ctx = ResolveContext {
+        schema: ctx.schema,
+        max_in_list_size: ctx.max_in_list_size,
+        unhandled_hook: ctx.unhandled_hook,
+        stats: required_columns,
+        filter_semantics_only: &mut properties.has_filter_semantics_only,
+    };
+    ctx.resolver.resolve(expr, &mut resolve_ctx)
+}
+
+/// Gives the standard helpers the key of an operand.
+pub(crate) trait OperandKeys {
+    type Key: Clone;
+    type Stat: PartialEq + From<StandardStatistic<Self::Key>>;
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key>;
+}
+
+/// [`OperandKeys`] from a function that a resolver passes to [`standard`].
+struct KeyFn<'a, K, S> {
+    keys: &'a dyn Fn(&Arc<dyn PhysicalExpr>) -> Option<K>,
+    stat: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<K: Clone, S: PartialEq + From<StandardStatistic<K>>> OperandKeys
+    for KeyFn<'_, K, S>
+{
+    type Key = K;
+    type Stat = S;
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<K> {
+        (self.keys)(expr)
+    }
+}
+
+/// The built-in leaf rewrites: comparisons, casts, `LIKE`, `IN` lists,
+/// `IS [NOT] NULL`, boolean operands, and hash-join lookups.
+///
+/// Each helper takes `keys`, which gives the key of an operand that has
+/// standard statistics ([`StandardStatistic::Min`], `Max`, `NullCount`). The
+/// resolver decides the keys, so the same expression can have statistics as
+/// the operand of one leaf and not of another leaf.
+pub mod standard {
+    use super::*;
+
+    /// The type of the `keys` argument of the standard helpers.
+    pub type Keys<'a, K> = &'a dyn Fn(&Arc<dyn PhysicalExpr>) -> Option<K>;
+
+    fn build<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
+        expr: &Arc<dyn PhysicalExpr>,
+        keys: Keys<'_, K>,
+        ctx: &mut ResolveContext<'_, S>,
+    ) -> Arc<dyn PhysicalExpr> {
+        let resolver = KeyFn {
+            keys,
+            stat: std::marker::PhantomData,
+        };
+        let build_ctx = PredicateBuildContext {
+            schema: ctx.schema,
+            unhandled_hook: ctx.unhandled_hook,
+            max_in_list_size: ctx.max_in_list_size,
+            resolver: &resolver,
+        };
+        let mut properties = PruningExpressionProperties::default();
+        let may_match =
+            build_standard_expression(expr, &build_ctx, ctx.stats, &mut properties);
+        if properties.has_filter_semantics_only {
+            ctx.set_filter_semantics_only();
+        }
+        may_match
+    }
+
+    /// Rewrites any leaf that the built-in rewrite knows. This is what
+    /// [`ColumnResolver`] does for every leaf.
+    ///
+    /// Returns `None` for `NOT x` when `x` has no key: the builder then tries
+    /// `all_match` of `x`. A known leaf kind whose operands have no
+    /// statistics returns [`ResolveContext::unknown`].
+    pub fn resolve<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
+        expr: &Arc<dyn PhysicalExpr>,
+        keys: Keys<'_, K>,
+        ctx: &mut ResolveContext<'_, S>,
+    ) -> Option<Resolved> {
+        if let Some(not) = expr.downcast_ref::<phys_expr::NotExpr>()
+            && keys(not.arg()).is_none()
+        {
+            return None;
+        }
+        Some(Resolved::may_match(build(expr, keys, ctx)))
+    }
+
+    /// Rewrites `expr IS NULL` (`negated = false`) or `expr IS NOT NULL`
+    /// (`negated = true`) with the null count of `expr`.
+    ///
+    /// Returns `None` if `expr` has no key. `all_match` of `IS NULL` is
+    /// `null_count = row_count`, and of `IS NOT NULL` is `null_count = 0`.
+    pub fn is_null<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
+        expr: &Arc<dyn PhysicalExpr>,
+        negated: bool,
+        keys: Keys<'_, K>,
+        ctx: &mut ResolveContext<'_, S>,
+    ) -> Option<Resolved> {
+        let key = keys(expr)?;
+        let field = Field::new(expr.to_string(), DataType::UInt64, true);
+        let null_count = ctx
+            .stats
+            .null_count_column_expr((expr, &key), expr, &field)
+            .ok()?;
+        let row_count = ctx
+            .stats
+            .row_count_column_expr((expr, &key), expr, &field)
+            .ok()?;
+        let zero = phys_expr::lit(ScalarValue::UInt64(Some(0)));
+        let (may_match, all_match) = if negated {
+            (
+                binary_expr(
+                    Arc::clone(&null_count),
+                    Operator::NotEq,
+                    Arc::clone(&row_count),
+                ),
+                binary_expr(null_count, Operator::Eq, zero),
+            )
+        } else {
+            (
+                binary_expr(Arc::clone(&null_count), Operator::Gt, zero),
+                binary_expr(null_count, Operator::Eq, row_count),
+            )
+        };
+        Some(Resolved {
+            may_match,
+            all_match: Some(all_match),
+        })
+    }
+
+    /// Rewrites a comparison `left op right` where one side reads one keyed
+    /// operand and the other side is constant. `op` is `=`, `!=`, `<`, `<=`,
+    /// `>`, `>=`, `IS [NOT] DISTINCT FROM`, or `[NOT] LIKE`.
+    pub fn compare<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
+        left: &Arc<dyn PhysicalExpr>,
+        op: Operator,
+        right: &Arc<dyn PhysicalExpr>,
+        keys: Keys<'_, K>,
+        ctx: &mut ResolveContext<'_, S>,
+    ) -> Option<Resolved> {
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::BinaryExpr::new(
+            Arc::clone(left),
+            op,
+            Arc::clone(right),
+        ));
+        let resolver = KeyFn {
+            keys,
+            stat: std::marker::PhantomData,
+        };
+        let build_ctx = PredicateBuildContext {
+            schema: ctx.schema,
+            unhandled_hook: ctx.unhandled_hook,
+            max_in_list_size: ctx.max_in_list_size,
+            resolver: &resolver,
+        };
+        let left_columns = StatisticsExprCount::from_expression(left, &build_ctx);
+        let right_columns = StatisticsExprCount::from_expression(right, &build_ctx);
+        let appended = ctx.stats.columns.len();
+        let built = PruningExpressionBuilder::try_new(
+            left,
+            right,
+            left_columns,
+            right_columns,
+            op,
+            &build_ctx,
+            ctx.stats,
+        )
+        .and_then(|mut builder| build_statistics_expr(&mut builder));
+        match built {
+            Ok(may_match) => Some(Resolved::may_match(may_match)),
+            Err(e) => {
+                debug!("Error building pruning expression for {expr}: {e}");
+                ctx.stats.columns.truncate(appended);
+                None
+            }
+        }
+    }
+}
+
+/// Helpers for value containment checks, such as Bloom filters.
+pub mod bloom {
+    use super::*;
+
+    /// Registers [`StandardStatistic::Contained`] for `key` and `values`, and
+    /// returns the Boolean column that holds the check. `expr` is the operand
+    /// that `key` names.
+    ///
+    /// Place the result last in an `AND`, so `BinaryExpr` evaluates it only
+    /// for the containers that the cheaper terms keep. A
+    /// [`StandardStatistic::Contained`] column is computed for every
+    /// container before the predicate runs. To get the short circuit, return
+    /// a source-defined expression instead, such as a function over a
+    /// registered column of serialized filters.
+    pub fn contained<K: Clone, S: PartialEq + From<StandardStatistic<K>>>(
+        expr: &Arc<dyn PhysicalExpr>,
+        key: &K,
+        values: HashSet<ScalarValue>,
+        ctx: &mut ResolveContext<'_, S>,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        ctx.stats.contained_column_expr((expr, key), values).ok()
+    }
+
+    /// Returns `may_match AND contained`, with the containment check last.
+    pub fn and_contained(
+        may_match: Arc<dyn PhysicalExpr>,
+        contained: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn PhysicalExpr> {
+        match contained {
+            Some(contained) => combine_and_or(may_match, Operator::And, contained),
+            None => may_match,
+        }
+    }
+}
+
+fn build_standard_expression<R: OperandKeys>(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -2218,31 +2568,10 @@ fn build_predicate_expression<R: StatisticsResolver>(
         // Because it will transfer false to true.
         return Arc::clone(expr);
     }
-    if let Some(rewrite) = ctx.resolve_predicate(expr, required_columns) {
-        properties.has_filter_semantics_only = true;
-        return match rewrite {
-            PredicateRewrite::Replace(custom) => custom,
-            PredicateRewrite::And(custom) => {
-                let built_in = build_builtin_predicate_expression(
-                    expr,
-                    ctx,
-                    required_columns,
-                    properties,
-                );
-                if is_always_true(&built_in) {
-                    custom
-                } else if is_always_false(&built_in) {
-                    built_in
-                } else {
-                    and_expr(built_in, custom)
-                }
-            }
-        };
-    }
     build_builtin_predicate_expression(expr, ctx, required_columns, properties)
 }
 
-fn build_builtin_predicate_expression<R: StatisticsResolver>(
+fn build_builtin_predicate_expression<R: OperandKeys>(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &PredicateBuildContext<'_, R>,
     required_columns: &mut RequiredColumns<R::Stat>,
@@ -2317,7 +2646,7 @@ fn build_builtin_predicate_expression<R: StatisticsResolver>(
                 })
                 .reduce(|a, b| Arc::new(phys_expr::BinaryExpr::new(a, re_op, b)) as _)
                 .unwrap();
-            return build_predicate_expression(
+            return build_standard_expression(
                 &change_expr,
                 ctx,
                 required_columns,
@@ -2352,7 +2681,7 @@ fn build_builtin_predicate_expression<R: StatisticsResolver>(
             .map(|(_, then)| then)
             .chain(case.else_expr())
             .map(|branch| {
-                build_predicate_expression(branch, ctx, required_columns, properties)
+                build_standard_expression(branch, ctx, required_columns, properties)
             })
             .reduce(|acc, branch| {
                 Arc::new(phys_expr::BinaryExpr::new(acc, Operator::Or, branch)) as _
@@ -2389,29 +2718,10 @@ fn build_builtin_predicate_expression<R: StatisticsResolver>(
 
     if op == Operator::And || op == Operator::Or {
         let left_expr =
-            build_predicate_expression(&left, ctx, required_columns, properties);
+            build_standard_expression(&left, ctx, required_columns, properties);
         let right_expr =
-            build_predicate_expression(&right, ctx, required_columns, properties);
-        // simplify boolean expression if applicable
-        let expr = match (&left_expr, op, &right_expr) {
-            (left, Operator::And, right)
-                if is_always_false(left) || is_always_false(right) =>
-            {
-                Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(false))))
-            }
-            (left, Operator::And, _) if is_always_true(left) => right_expr,
-            (_, Operator::And, right) if is_always_true(right) => left_expr,
-            (left, Operator::Or, right)
-                if is_always_true(left) || is_always_true(right) =>
-            {
-                Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(true))))
-            }
-            (left, Operator::Or, _) if is_always_false(left) => right_expr,
-            (_, Operator::Or, right) if is_always_false(right) => left_expr,
-
-            _ => Arc::new(phys_expr::BinaryExpr::new(left_expr, op, right_expr)),
-        };
-        return expr;
+            build_standard_expression(&right, ctx, required_columns, properties);
+        return combine_and_or(left_expr, op, right_expr);
     }
 
     let left_columns = StatisticsExprCount::from_expression(&left, ctx);
@@ -2458,7 +2768,7 @@ enum StatisticsExprCount<K> {
 
 impl<K> StatisticsExprCount<K> {
     /// Count the number of distinct statistics expressions in an expression
-    fn from_expression<R: StatisticsResolver<Key = K>>(
+    fn from_expression<R: OperandKeys<Key = K>>(
         expr: &Arc<dyn PhysicalExpr>,
         ctx: &PredicateBuildContext<'_, R>,
     ) -> Self {
@@ -8330,23 +8640,24 @@ mod tests {
             type Key = Column;
             type Stat = TrigramStat;
 
-            fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
-                ColumnResolver.resolve(expr)
-            }
-
-            fn resolve_predicate(
+            fn resolve(
                 &self,
                 expr: &Arc<dyn PhysicalExpr>,
-                required_columns: &mut RequiredColumns<TrigramStat>,
-            ) -> Option<PredicateRewrite> {
-                let like = expr.downcast_ref::<phys_expr::LikeExpr>()?;
+                ctx: &mut ResolveContext<'_, TrigramStat>,
+            ) -> Option<Resolved> {
+                let built_in = standard::resolve(expr, &ColumnResolver::column_key, ctx)?;
+                let Some(like) = expr.downcast_ref::<phys_expr::LikeExpr>() else {
+                    return Some(built_in);
+                };
                 if like.negated() || like.case_insensitive() {
-                    return None;
+                    return Some(built_in);
                 }
-                let col = self.resolve(like.expr())?;
+                let Some(col) = ColumnResolver::column_key(like.expr()) else {
+                    return Some(built_in);
+                };
                 let pattern = extract_string_literal(like.pattern())?.to_string();
                 let stat_name = format!("{}_trigram", col.name);
-                let col_expr = required_columns.register(
+                let trigram = ctx.register(
                     TrigramStat::Trigram {
                         column: col,
                         pattern,
@@ -8354,7 +8665,18 @@ mod tests {
                     stat_name,
                     DataType::Boolean,
                 );
-                Some(PredicateRewrite::And(col_expr))
+                Some(Resolved::may_match(bloom::and_contained(
+                    built_in.may_match,
+                    Some(trigram),
+                )))
+            }
+
+            fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
+                ColumnResolver::column_key(expr)
+            }
+
+            fn standard(&self, stat: StandardStatistic<Column>) -> Option<Self::Stat> {
+                Some(stat.into())
             }
         }
 

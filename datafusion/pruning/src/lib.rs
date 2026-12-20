@@ -11,7 +11,7 @@
 //! |-------------------|-----------------------------|------------------------------------------------------------------|
 //! | Pruning predicate | [`PruningPredicate`]        | The predicate, rewritten to read statistics instead of values    |
 //! | Statistics key    | The type parameter `K`      | Names the statistics of one expression of the predicate          |
-//! | Resolver          | [`StatisticsResolver`]      | Decides which expressions have statistics, and gives each a key  |
+//! | Resolver          | [`StatisticsResolver`]      | Rewrites each leaf of the predicate in terms of statistics       |
 //! | Statistics source | [`PruningStatistics`]       | Returns the statistics of a key, one value for each container    |
 //!
 //! A statistics key is the link between the predicate and the source. The
@@ -25,7 +25,7 @@
 //!  predicate      s['a'] > 15                          PruningPredicate::prune(&source)
 //!                     |                                         |
 //!                     v                                         v
-//!  resolver       resolve(s['a']) = Some(key)          source.max_values(&key)
+//!  resolver       resolve(s['a'] > 15) reads key       source.max_values(&key)
 //!                     |                                         |
 //!                     v                                         v
 //!  pruning        s['a']_max > 15                      [20, 9, 31]      one maximum for
@@ -64,7 +64,9 @@
 //! 3. Implement [`PruningStatistics<K>`](PruningStatistics) for the source,
 //!    and give it to [`PruningPredicate::prune`].
 //!
-//! See [`StatisticsResolver`] for the contract of a resolver.
+//! See [`StatisticsResolver`] for the contract of a resolver. A resolver
+//! rewrites leaves with the helpers in [`standard`] and [`bloom`], or with
+//! statistics that it registers itself.
 
 #![cfg_attr(test, allow(clippy::needless_pass_by_value))]
 
@@ -81,9 +83,10 @@ pub use file_pruner::FilePruner;
 pub use literal_guarantee::{Guarantee, LiteralGuarantee};
 pub use pruning_predicate::{
     MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,
-    PruningStatistics, RequiredColumns, UnhandledPredicateHook, build_pruning_predicate,
+    PruningStatistics, RequiredColumns, UnhandledPredicateHook, bloom,
+    build_pruning_predicate, standard,
 };
 pub use statistics_source::{
-    ColumnResolver, PredicateRewrite, StandardStatistic, StatisticsProvider,
+    ColumnResolver, ResolveContext, Resolved, StandardStatistic, StatisticsProvider,
     StatisticsResolver,
 };

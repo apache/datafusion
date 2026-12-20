@@ -12,7 +12,9 @@ use datafusion_common::{Column, ScalarValue};
 use datafusion_physical_expr::expressions as phys_expr;
 use datafusion_physical_plan::PhysicalExpr;
 
-use crate::RequiredColumns;
+use arrow::datatypes::{DataType, SchemaRef};
+
+use crate::{RequiredColumns, UnhandledPredicateHook};
 
 /// A standard container-level statistic requested by [`PruningPredicate`](crate::PruningPredicate)
 /// from a [`PruningStatistics`] source.
@@ -77,65 +79,139 @@ impl<K, T: PruningStatistics<K> + ?Sized> StatisticsProvider<StandardStatistic<K
     }
 }
 
-/// How a custom predicate rewrite from [`StatisticsResolver::resolve_predicate`]
-/// combines with the built-in pruning rewrite for that node.
+/// The answer of a [`StatisticsResolver`] for one leaf of a predicate.
+///
+/// Both expressions read the statistics batch. They reference statistics that
+/// the resolver registered with [`ResolveContext::register`] or with the
+/// helpers in [`standard`](crate::standard) and [`bloom`](crate::bloom).
+///
+/// | Field       | TRUE or NULL for a container                | FALSE for a container                 |
+/// |-------------|---------------------------------------------|---------------------------------------|
+/// | `may_match` | some row may satisfy the leaf               | no row satisfies the leaf             |
+/// | `all_match` | every row satisfies the leaf (TRUE only)    | some row may not satisfy the leaf     |
+///
+/// The builder uses `all_match` for `NOT leaf`: `NOT leaf` may match unless
+/// every row satisfies `leaf`. If `all_match` is `None`, the builder treats
+/// `NOT leaf` as unknown and keeps every container.
 #[derive(Debug, Clone)]
-pub enum PredicateRewrite {
-    /// Replace the pruning expression for this node and skip the built-in rewrite.
-    Replace(Arc<dyn PhysicalExpr>),
-    /// Combine this pruning expression with the built-in rewrite using `AND`.
-    And(Arc<dyn PhysicalExpr>),
+pub struct Resolved {
+    /// FALSE only if no row of the container satisfies the leaf.
+    pub may_match: Arc<dyn PhysicalExpr>,
+    /// TRUE only if every row of the container satisfies the leaf.
+    pub all_match: Option<Arc<dyn PhysicalExpr>>,
 }
 
-/// Decides which expressions of a predicate have statistics, and names the
-/// statistics of each one with a key.
+impl Resolved {
+    /// A leaf that the resolver can only prune positively.
+    pub fn may_match(may_match: Arc<dyn PhysicalExpr>) -> Self {
+        Self {
+            may_match,
+            all_match: None,
+        }
+    }
+}
+
+/// What a [`StatisticsResolver`] gets for one leaf: the statistics registry
+/// and the settings of the build.
+pub struct ResolveContext<'a, S> {
+    pub(crate) schema: &'a SchemaRef,
+    pub(crate) max_in_list_size: usize,
+    pub(crate) unhandled_hook: &'a Arc<dyn UnhandledPredicateHook>,
+    pub(crate) stats: &'a mut RequiredColumns<S>,
+    pub(crate) filter_semantics_only: &'a mut bool,
+}
+
+impl<S> ResolveContext<'_, S> {
+    /// The schema of the predicate.
+    pub fn schema(&self) -> &SchemaRef {
+        self.schema
+    }
+
+    /// The statistics that the predicate reads so far.
+    pub fn stats(&mut self) -> &mut RequiredColumns<S> {
+        self.stats
+    }
+
+    /// Registers a statistic and returns the column that holds it in the
+    /// statistics batch. See [`RequiredColumns::register`].
+    pub fn register(
+        &mut self,
+        stat: S,
+        name: impl Into<String>,
+        data_type: DataType,
+    ) -> Arc<dyn PhysicalExpr>
+    where
+        S: PartialEq,
+    {
+        self.stats.register(stat, name, data_type)
+    }
+
+    /// Returns the expression for a part of a leaf that has no statistics.
+    /// It is `true` unless a [`PredicateRewriter`](crate::PredicateRewriter)
+    /// sets another hook.
+    pub fn unknown(&self, expr: &Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+        self.unhandled_hook.handle(expr)
+    }
+
+    /// Marks the predicate as unable to prove a full match by inversion.
+    /// Call this when `may_match` relies on the filter semantics that a NULL
+    /// row does not pass.
+    pub fn set_filter_semantics_only(&mut self) {
+        *self.filter_semantics_only = true;
+    }
+}
+
+/// Rewrites the leaves of a predicate in terms of container statistics.
 ///
-/// See the [crate documentation](crate) for how a key, a resolver and a
-/// statistics source work together.
+/// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) keeps the
+/// `AND`, `OR`, `NOT` and boolean `CASE` structure of the predicate. It asks
+/// the resolver about every other node, and about each `NOT` node before it
+/// uses `all_match` of the child. A leaf with no answer is unknown, and the
+/// builder replaces it with `true` at that depth.
 ///
-/// [`PruningPredicateBuilder`](crate::PruningPredicateBuilder) calls
-/// [`Self::resolve`] while it builds a
-/// [`PruningPredicate`](crate::PruningPredicate). The predicate stores each
-/// key, and passes it back to the [`PruningStatistics`] when it
-/// prunes. So the source does not inspect expressions.
+/// A resolver composes the helpers of [`standard`](crate::standard) and
+/// [`bloom`](crate::bloom), or registers its own statistics. So the same
+/// function can be a predicate in one leaf, and the operand of `IS NULL` in
+/// another leaf, with different statistics.
 ///
-/// | Resolver           | Key        | Expressions with statistics |
-/// |--------------------|------------|-----------------------------|
-/// | [`ColumnResolver`] | [`Column`] | Columns                     |
-/// | Your own           | Your own   | What `resolve` accepts      |
-///
-/// The builder asks about an expression before it asks about the children of
-/// that expression. So the outermost resolved expression wins, and the
-/// predicate does not look inside it.
-///
-/// A resolver decides for columns too. The predicate cannot use a comparison
-/// that reads a column without a key.
+/// | Resolver           | Leaves                                        |
+/// |--------------------|-----------------------------------------------|
+/// | [`ColumnResolver`] | [`standard::resolve`](crate::standard::resolve) with column keys |
+/// | Your own           | What `resolve` accepts                        |
 pub trait StatisticsResolver {
-    /// Names the statistics of one expression.
+    /// Names the statistics of one operand for the standard statistics.
     type Key: Clone + Debug + PartialEq;
 
     /// The statistic descriptor stored in [`PruningPredicate<Self::Stat>`](crate::PruningPredicate)
     /// and passed back to [`StatisticsProvider<Self::Stat>`] during pruning.
-    type Stat: Clone + Debug + PartialEq + From<StandardStatistic<Self::Key>>;
+    type Stat: Clone + Debug + PartialEq;
 
-    /// Returns the key of `expr` if the statistics source has statistics
-    /// for the values of `expr`.
-    ///
-    /// The statistics must describe exactly the values of `expr`. The
-    /// predicate treats `expr` like a column.
-    ///
-    /// The builder calls this for many nodes of the predicate, so it must be
-    /// cheap to reject an expression. The source may still return `None` for
-    /// a key, and then nothing is pruned for it.
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key>;
-
-    /// Optional hook to rewrite a boolean predicate node using source-defined
-    /// statistics registered in `required_columns`.
-    fn resolve_predicate(
+    /// Rewrites one leaf of the predicate, or returns `None` if the leaf is
+    /// unknown.
+    fn resolve(
         &self,
-        _expr: &Arc<dyn PhysicalExpr>,
-        _required_columns: &mut RequiredColumns<Self::Stat>,
-    ) -> Option<PredicateRewrite> {
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &mut ResolveContext<'_, Self::Stat>,
+    ) -> Option<Resolved>;
+
+    /// Returns the key of an operand whose standard statistics exist.
+    ///
+    /// The builder does not use this to rewrite leaves. It uses it only for
+    /// [`PruningPredicate::literal_guarantees`](crate::PruningPredicate::literal_guarantees)
+    /// and for the NULL terms of
+    /// [`PruningPredicateBuilder::try_build_inverse`](crate::PruningPredicateBuilder::try_build_inverse).
+    /// The default has no keys: no literal guarantees, and no inverse for a
+    /// predicate that reads standard statistics.
+    fn key(&self, _expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
+        None
+    }
+
+    /// Returns the descriptor of a standard statistic of an operand that
+    /// [`Self::key`] names, or `None` if this resolver has no such statistic.
+    ///
+    /// The builder calls this only for the same two cases as [`Self::key`].
+    /// The default has no standard statistics.
+    fn standard(&self, _stat: StandardStatistic<Self::Key>) -> Option<Self::Stat> {
         None
     }
 }
@@ -144,34 +220,57 @@ impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
     type Key = R::Key;
     type Stat = R::Stat;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
-        (**self).resolve(expr)
-    }
-
-    fn resolve_predicate(
+    fn resolve(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
-        required_columns: &mut RequiredColumns<Self::Stat>,
-    ) -> Option<PredicateRewrite> {
-        (**self).resolve_predicate(expr, required_columns)
+        ctx: &mut ResolveContext<'_, Self::Stat>,
+    ) -> Option<Resolved> {
+        (**self).resolve(expr, ctx)
+    }
+
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
+        (**self).key(expr)
+    }
+
+    fn standard(&self, stat: StandardStatistic<Self::Key>) -> Option<Self::Stat> {
+        (**self).standard(stat)
     }
 }
 
 /// The default [`StatisticsResolver`]: every column has statistics, and no
-/// other expression has.
+/// other expression has. Each leaf uses [`standard::resolve`](crate::standard::resolve).
 ///
 /// The key is the [`Column`] that [`PruningStatistics`] takes. It holds
 /// the name of the column, and no relation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnResolver;
 
+impl ColumnResolver {
+    /// The column key of `expr`, if `expr` is a column.
+    pub fn column_key(expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
+        expr.downcast_ref::<phys_expr::Column>()
+            .map(|column| Column::from_name(column.name()))
+    }
+}
+
 impl StatisticsResolver for ColumnResolver {
     type Key = Column;
     type Stat = StandardStatistic<Column>;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
-        expr.downcast_ref::<phys_expr::Column>()
-            .map(|column| Column::from_name(column.name()))
+    fn resolve(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &mut ResolveContext<'_, Self::Stat>,
+    ) -> Option<Resolved> {
+        crate::standard::resolve(expr, &Self::column_key, ctx)
+    }
+
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
+        Self::column_key(expr)
+    }
+
+    fn standard(&self, stat: StandardStatistic<Column>) -> Option<Self::Stat> {
+        Some(stat)
     }
 }
 
@@ -243,10 +342,22 @@ mod tests {
         type Key = Sum;
         type Stat = StandardStatistic<Sum>;
 
-        fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Sum> {
+        fn resolve(
+            &self,
+            expr: &Arc<dyn PhysicalExpr>,
+            ctx: &mut ResolveContext<'_, Self::Stat>,
+        ) -> Option<Resolved> {
+            crate::standard::resolve(expr, &|e| self.key(e), ctx)
+        }
+
+        fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Sum> {
             expr.downcast_ref::<phys_expr::BinaryExpr>()
                 .is_some_and(|binary| *binary.op() == Operator::Plus)
                 .then_some(Sum)
+        }
+
+        fn standard(&self, stat: StandardStatistic<Sum>) -> Option<Self::Stat> {
+            Some(stat)
         }
     }
 
@@ -502,7 +613,7 @@ mod tests {
     #[test]
     fn column_key_is_the_default() {
         // The key holds the name of the column only
-        let a = ColumnResolver.resolve(&col("a", 7)).unwrap();
+        let a = ColumnResolver.key(&col("a", 7)).unwrap();
         assert_eq!(a, Column::from_name("a"));
 
         read_column_a(&ColumnStats);
@@ -530,8 +641,8 @@ mod tests {
 
     #[test]
     fn column_resolver_resolves_only_columns() {
-        assert!(ColumnResolver.resolve(&sum()).is_none());
-        assert!(ColumnResolver.resolve(&lit(1)).is_none());
+        assert!(ColumnResolver.key(&sum()).is_none());
+        assert!(ColumnResolver.key(&lit(1)).is_none());
     }
 
     #[test]

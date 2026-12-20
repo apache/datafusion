@@ -47,7 +47,9 @@ use arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use datafusion_pruning::{StandardStatistic, StatisticsResolver};
+use datafusion_pruning::{
+    ResolveContext, Resolved, StandardStatistic, StatisticsResolver, standard,
+};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::parquet_column;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
@@ -133,7 +135,15 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
     type Key = ParquetStatisticsKey;
     type Stat = StandardStatistic<ParquetStatisticsKey>;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ParquetStatisticsKey> {
+    fn resolve(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &mut ResolveContext<'_, Self::Stat>,
+    ) -> Option<Resolved> {
+        standard::resolve(expr, &|e| self.key(e), ctx)
+    }
+
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ParquetStatisticsKey> {
         let (column, path, field) = statistics_field(self.arrow_schema, expr)?;
         let leaf = if path.is_empty() {
             // `None` for a column of a nested type: it has no single leaf.
@@ -146,6 +156,13 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
             leaf,
             leaf_path: self.parquet_schema.column(leaf).path().clone(),
         })
+    }
+
+    fn standard(
+        &self,
+        stat: StandardStatistic<ParquetStatisticsKey>,
+    ) -> Option<Self::Stat> {
+        Some(stat)
     }
 }
 
@@ -175,7 +192,15 @@ impl StatisticsResolver for ArrowStatisticsResolver<'_> {
     type Key = String;
     type Stat = StandardStatistic<String>;
 
-    fn resolve(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+    fn resolve(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &mut ResolveContext<'_, Self::Stat>,
+    ) -> Option<Resolved> {
+        standard::resolve(expr, &|e| self.key(e), ctx)
+    }
+
+    fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
         let (column, path, _) = statistics_field(self.arrow_schema, expr)?;
         let mut name = column.name().to_string();
         for field in path {
@@ -184,6 +209,10 @@ impl StatisticsResolver for ArrowStatisticsResolver<'_> {
             name.push(']');
         }
         Some(name)
+    }
+
+    fn standard(&self, stat: StandardStatistic<String>) -> Option<Self::Stat> {
+        Some(stat)
     }
 }
 
@@ -300,8 +329,8 @@ mod tests {
         let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema).unwrap();
         let expr = logical2physical(expr, &arrow_schema);
         let parquet =
-            ParquetStatisticsResolver::new(&arrow_schema, &parquet_schema).resolve(&expr);
-        let arrow = ArrowStatisticsResolver::new(&arrow_schema).resolve(&expr);
+            ParquetStatisticsResolver::new(&arrow_schema, &parquet_schema).key(&expr);
+        let arrow = ArrowStatisticsResolver::new(&arrow_schema).key(&expr);
         Resolved {
             parquet: parquet.map(|key| {
                 let converter = key.statistics_converter(&parquet_schema);
@@ -341,7 +370,7 @@ mod tests {
         let resolver = ParquetStatisticsResolver::new(&arrow_schema, &parquet_schema);
         let resolve = |expr: Expr| {
             resolver
-                .resolve(&logical2physical(&expr, &arrow_schema))
+                .key(&logical2physical(&expr, &arrow_schema))
                 .unwrap()
         };
         // Each expression is built two times.

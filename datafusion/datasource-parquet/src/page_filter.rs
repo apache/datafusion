@@ -989,7 +989,7 @@ mod tests {
         let resolver = ParquetStatisticsResolver::new(&schema, reader.parquet_schema());
         let key = |name: &str, index: usize| {
             let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
-            resolver.resolve(&column).unwrap()
+            resolver.key(&column).unwrap()
         };
         let (a, b) = (key("a", 0), key("b", 1));
         let converter = a.statistics_converter(reader.parquet_schema()).unwrap();
