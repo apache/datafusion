@@ -878,7 +878,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             args,
             move |s| {
                 string_to_timestamp_nanos_with_timezone(tz.as_ref(), s)
-                    .map(|n| n / factor)
+                    .map(|n| n.div_euclid(factor))
             },
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
@@ -888,7 +888,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             move |s, format| {
                 string_to_timestamp_nanos_formatted_with_timezone(tz.as_ref(), s, format)
             },
-            |n| n / factor,
+            |n| n.div_euclid(factor),
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
@@ -1911,5 +1911,80 @@ mod tests {
         // scale 3: internal value 1500 represents 1.5 seconds
         let nanos = decimal_to_nanoseconds(1500, 3).unwrap();
         assert_eq!(nanos, 1_500_000_000);
+    }
+
+    #[test]
+    fn test_to_timestamp_pre_1970_sub_unit_truncation() -> Result<()> {
+        struct Case<'a> {
+            func: fn(&[ColumnarValue]) -> Result<ColumnarValue>,
+            inputs: &'a [&'a str],
+            expected: &'a [&'a str],
+            fmt: Option<&'a str>,
+        }
+        let cases = [
+            Case {
+                func: to_timestamp_seconds,
+                inputs: &[
+                    "1960-06-15T12:30:45.1",
+                    "1969-12-31T23:59:59.5",
+                    "2020-06-15T12:30:45.9",
+                ],
+                expected: &[
+                    "1960-06-15T12:30:45",
+                    "1969-12-31T23:59:59",
+                    "2020-06-15T12:30:45",
+                ],
+                fmt: None,
+            },
+            Case {
+                func: to_timestamp_seconds,
+                inputs: &["1960-06-15 12:30:45.9"],
+                expected: &["1960-06-15T12:30:45"],
+                fmt: Some("%Y-%m-%d %H:%M:%S%.f"),
+            },
+            Case {
+                func: to_timestamp_millis,
+                inputs: &["1960-06-15T12:30:45.1239"],
+                expected: &["1960-06-15T12:30:45.123"],
+                fmt: None,
+            },
+            Case {
+                func: to_timestamp_micros,
+                inputs: &["1960-06-15T12:30:45.1234569"],
+                expected: &["1960-06-15T12:30:45.123456"],
+                fmt: None,
+            },
+        ];
+
+        for Case {
+            func,
+            inputs,
+            expected,
+            fmt,
+        } in cases
+        {
+            let input_arr = Arc::new(StringArray::from(inputs.to_vec())) as ArrayRef;
+            let expected_arr = Arc::new(StringArray::from(expected.to_vec())) as ArrayRef;
+            let expected_ts = to_timestamp_nanos(&[ColumnarValue::Array(expected_arr)])?;
+            let actual_ts = match fmt {
+                Some(f) => func(&[
+                    ColumnarValue::Array(input_arr),
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some(f.to_string()))),
+                ])?,
+                None => func(&[ColumnarValue::Array(input_arr)])?,
+            };
+
+            let (ColumnarValue::Array(actual_arr), ColumnarValue::Array(expected_ts_arr)) =
+                (actual_ts, expected_ts)
+            else {
+                panic!("expected array outputs");
+            };
+
+            let actual_nanos =
+                arrow::compute::cast(actual_arr.as_ref(), expected_ts_arr.data_type())?;
+            assert_eq!(actual_nanos.as_ref(), expected_ts_arr.as_ref());
+        }
+
+        Ok(())
     }
 }
