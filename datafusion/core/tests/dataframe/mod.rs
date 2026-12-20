@@ -51,7 +51,7 @@ use datafusion::error::Result;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility};
-use datafusion::prelude::{CsvReadOptions, JoinType, ParquetReadOptions, array_col};
+use datafusion::prelude::{CsvReadOptions, JoinType, ParquetReadOptions};
 use datafusion::test_util::{
     parquet_test_data, populate_csv_partitions, register_aggregate_csv, test_table,
     test_table_with_cache_factory, test_table_with_name,
@@ -7817,7 +7817,7 @@ async fn test_dataframe_macro_does_not_shadow_caller_items() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_dataframe_with_column_array_col() -> Result<()> {
+async fn test_with_array_column() -> Result<()> {
     let df = dataframe!("id" => [1_i32, 2, 3])?;
 
     let bools: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
@@ -7840,19 +7840,19 @@ async fn test_dataframe_with_column_array_col() -> Result<()> {
         Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
 
     let df = df
-        .with_column("bool", array_col(bools))?
-        .with_column("i8", array_col(i8s))?
-        .with_column("i16", array_col(i16s))?
-        .with_column("i32", array_col(i32s))?
-        .with_column("i64", array_col(i64s))?
-        .with_column("u8", array_col(u8s))?
-        .with_column("u16", array_col(u16s))?
-        .with_column("u32", array_col(u32s))?
-        .with_column("u64", array_col(u64s))?
-        .with_column("f16", array_col(f16s))?
-        .with_column("f32", array_col(f32s))?
-        .with_column("f64", array_col(f64s))?
-        .with_column("str", array_col(strings))?;
+        .with_array_column("bool", bools)?
+        .with_array_column("i8", i8s)?
+        .with_array_column("i16", i16s)?
+        .with_array_column("i32", i32s)?
+        .with_array_column("i64", i64s)?
+        .with_array_column("u8", u8s)?
+        .with_array_column("u16", u16s)?
+        .with_array_column("u32", u32s)?
+        .with_array_column("u64", u64s)?
+        .with_array_column("f16", f16s)?
+        .with_array_column("f32", f32s)?
+        .with_array_column("f64", f64s)?
+        .with_array_column("str", strings)?;
 
     let expected_types = [
         ("id", DataType::Int32),
@@ -7897,12 +7897,12 @@ async fn test_dataframe_with_column_array_col() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_dataframe_with_column_array_col_then_filter() -> Result<()> {
+async fn test_with_array_column_then_filter() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
     let new_col: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar", "baz"]));
 
     let df = df
-        .with_column("new_col", array_col(new_col))?
+        .with_array_column("new_col", new_col)?
         .filter(col("id").gt(lit(1)))?;
 
     assert_eq!(
@@ -7925,10 +7925,10 @@ async fn test_dataframe_with_column_array_col_then_filter() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_column_array_col_replaces_existing_column() -> Result<()> {
+async fn test_with_array_column_replaces_existing_column() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3], "data" => [42, 43, 44])?;
     let new_id: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    let df = df.with_column("id", array_col(new_id))?;
+    let df = df.with_array_column("id", new_id)?;
 
     // Same position, new type, other columns untouched.
     assert_eq!(
@@ -7951,13 +7951,13 @@ async fn test_with_column_array_col_replaces_existing_column() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_column_array_col_replaces_array_column() -> Result<()> {
+async fn test_with_array_column_replaces_array_column() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let first: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     let second: ArrayRef = Arc::new(Int32Array::from(vec![11, 21, 31]));
     let df = df
-        .with_column("extra", array_col(first))?
-        .with_column("extra", array_col(second))?;
+        .with_array_column("extra", first)?
+        .with_array_column("extra", second)?;
 
     assert_eq!(df.schema().fields().len(), 2);
     assert_batches_eq!(
@@ -7976,28 +7976,28 @@ async fn test_with_column_array_col_replaces_array_column() -> Result<()> {
 }
 
 #[test]
-fn test_with_column_array_col_ambiguous_name() -> Result<()> {
+fn test_with_array_column_ambiguous_name() -> Result<()> {
     let left = dataframe!("id" => [1, 2, 3])?.alias("l")?;
     let right = dataframe!("id" => [1, 2, 3])?.alias("r")?;
     let joined = left.join(right, JoinType::Inner, &["id"], &["id"], None)?;
     let a: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
-    let err = joined.with_column("id", array_col(a)).unwrap_err();
+    let err = joined.with_array_column("id", a).unwrap_err();
     assert_contains!(err.to_string(), "ambiguous");
     Ok(())
 }
 
 #[tokio::test]
-async fn test_dataframe_with_column_array_col_length_mismatch() -> Result<()> {
+async fn test_with_array_column_length_mismatch() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let too_short: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-    let df = df.with_column("extra", array_col(too_short))?;
+    let df = df.with_array_column("extra", too_short)?;
     let err = df.collect().await.unwrap_err();
     assert!(err.to_string().contains("rows"));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_with_column_array_col_row_order_multi_partition() -> Result<()> {
+async fn test_with_array_column_row_order_multi_partition() -> Result<()> {
     const ROWS: i32 = 32_000;
     // Pin parallelism so the test does not depend on the CI machine's core count.
     let config = SessionConfig::new()
@@ -8012,7 +8012,7 @@ async fn test_with_column_array_col_row_order_multi_partition() -> Result<()> {
         let df = ctx
             .read_batches(batches.clone())? // ONE MemTable partition...
             .filter(col("id").gt_eq(lit(0)))? // ...that the optimizer splits into 8
-            .with_column("tag", array_col(tag))?;
+            .with_array_column("tag", tag)?;
 
         let mismatched = df.filter(col("id").not_eq(col("tag")))?.count().await?;
         assert_eq!(
@@ -8024,7 +8024,7 @@ async fn test_with_column_array_col_row_order_multi_partition() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_with_column_array_col_reads_partitions_in_order() -> Result<()> {
+async fn test_with_array_column_reads_partitions_in_order() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
     // 4 partitions x 2 batches x 3 rows, ids 0..24 laid out partition-major:
     // partition 0 = [0,1,2],[3,4,5]; partition 1 = [6,7,8],[9,10,11]; ...
@@ -8046,7 +8046,7 @@ async fn test_with_column_array_col_reads_partitions_in_order() -> Result<()> {
     let tag: ArrayRef = Arc::new(Int32Array::from_iter_values((0..24).map(|i| i * 100)));
     let df = ctx
         .read_table(Arc::new(table))?
-        .with_column("tag", array_col(tag))?;
+        .with_array_column("tag", tag)?;
 
     let batches = df.collect().await?;
     let ids = column_values(&batches, "id");
@@ -8058,7 +8058,7 @@ async fn test_with_column_array_col_reads_partitions_in_order() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_column_array_col_across_batch_boundaries() -> Result<()> {
+async fn test_with_array_column_across_batch_boundaries() -> Result<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(7));
     let df = ctx
         .read_batches(id_batches(100, 13)?)? // 13-row input batches, 7-row output batches
@@ -8066,7 +8066,7 @@ async fn test_with_column_array_col_across_batch_boundaries() -> Result<()> {
 
     let expected: Vec<i32> = (0..100).filter(|i| i % 3 == 0).collect();
     let tag: ArrayRef = Arc::new(Int32Array::from(expected.clone()));
-    let batches = df.with_column("tag", array_col(tag))?.collect().await?;
+    let batches = df.with_array_column("tag", tag)?.collect().await?;
 
     assert_eq!(column_values(&batches, "id"), expected);
     assert_eq!(column_values(&batches, "tag"), expected);
@@ -8074,7 +8074,7 @@ async fn test_with_column_array_col_across_batch_boundaries() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_with_column_array_col_after_sort() -> Result<()> {
+async fn test_with_array_column_after_sort() -> Result<()> {
     const ROWS: i32 = 10_000;
     let ctx =
         SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
@@ -8083,7 +8083,7 @@ async fn test_with_column_array_col_after_sort() -> Result<()> {
     let df = ctx
         .read_batches(id_batches(ROWS, 500)?)?
         .sort(vec![col("id").sort(false, false)])?
-        .with_column("tag", array_col(tag))?;
+        .with_array_column("tag", tag)?;
 
     let mismatched = df
         .filter((col("id") + col("tag")).not_eq(lit(ROWS - 1)))?
@@ -8094,14 +8094,14 @@ async fn test_with_column_array_col_after_sort() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_column_array_col_physical_plan() -> Result<()> {
+async fn test_with_array_column_physical_plan() -> Result<()> {
     let ctx =
         SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
     let tag: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1_000));
     let df = ctx
         .read_batches(id_batches(1_000, 100)?)?
         .filter(col("id").gt_eq(lit(0)))?
-        .with_column("tag", array_col(tag))?;
+        .with_array_column("tag", tag)?;
 
     let plan = df.create_physical_plan().await?;
     let displayed = displayable(plan.as_ref()).indent(true).to_string();
@@ -8117,69 +8117,16 @@ async fn test_with_column_array_col_physical_plan() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_array_col_rejected_in_select() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3])?;
-    let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let err = df.select(vec![array_col(a).alias("x")]).unwrap_err();
-    assert_contains!(
-        err.to_string(),
-        "can only be used as the expression passed to DataFrame::with_column"
-    );
-    Ok(())
-}
-
-#[test]
-fn test_array_col_rejected_in_expression() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3])?;
-    let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let err = df.with_column("x", array_col(a) + lit(1)).unwrap_err();
-    assert_contains!(
-        err.to_string(),
-        "can only be used as the expression passed to DataFrame::with_column"
-    );
-    Ok(())
-}
-
 #[tokio::test]
-async fn test_array_col_rejected_in_filter_at_execution() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3])?;
-    let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    // `is_null` does not type-check its argument, so the builder accepts this;
-    // the planner rejects it before anything runs.
-    let err = df
-        .filter(array_col(a).is_null())?
-        .collect()
-        .await
-        .unwrap_err();
-    assert_contains!(
-        err.to_string(),
-        "can only be used as the expression passed to DataFrame::with_column"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_array_col_with_alias() -> Result<()> {
-    let df = dataframe!("id" => [1, 2, 3])?;
-    let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
-    // The alias is unwrapped; the column takes the name given to with_column.
-    let df = df.with_column("extra", array_col(a).alias("ignored"))?;
-    assert!(df.schema().field_with_unqualified_name("extra").is_ok());
-    assert!(df.schema().field_with_unqualified_name("ignored").is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_with_column_array_col_consecutive_calls_collapse() -> Result<()> {
+async fn test_with_array_column_consecutive_calls_collapse() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     let b: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "z"]));
     let c: ArrayRef = Arc::new(Int32Array::from(vec![7, 8, 9]));
     let df = df
-        .with_column("a", array_col(a))?
-        .with_column("b", array_col(b))?
-        .with_column("id", array_col(c))?; // replaces an input column
+        .with_array_column("a", a)?
+        .with_array_column("b", b)?
+        .with_array_column("id", c)?; // replaces an input column
 
     // One operator for all three columns, not one per call.
     let plan = df.clone().create_physical_plan().await?;
@@ -8206,15 +8153,15 @@ async fn test_with_column_array_col_consecutive_calls_collapse() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_with_column_array_col_does_not_collapse_across_filter() -> Result<()> {
+async fn test_with_array_column_does_not_collapse_across_filter() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     // `b` is aligned with the filtered rows, so it must stay above the filter.
     let b: ArrayRef = Arc::new(Int32Array::from(vec![200, 300]));
     let df = df
-        .with_column("a", array_col(a))?
+        .with_array_column("a", a)?
         .filter(col("id").gt(lit(1)))?
-        .with_column("b", array_col(b))?;
+        .with_array_column("b", b)?;
 
     let plan = df.clone().create_physical_plan().await?;
     let displayed = displayable(plan.as_ref()).indent(true).to_string();
@@ -8235,14 +8182,14 @@ async fn test_with_column_array_col_does_not_collapse_across_filter() -> Result<
 }
 
 #[test]
-fn test_with_column_array_col_arrays_of_different_length() -> Result<()> {
+fn test_with_array_column_arrays_of_different_length() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let a: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
     let b: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
     // Caught when the column is added, not when the DataFrame is executed.
     let err = df
-        .with_column("a", array_col(a))?
-        .with_column("b", array_col(b))
+        .with_array_column("a", a)?
+        .with_array_column("b", b)
         .unwrap_err();
     assert_contains!(
         err.to_string(),
@@ -8252,16 +8199,16 @@ fn test_with_column_array_col_arrays_of_different_length() -> Result<()> {
 }
 
 #[test]
-fn test_with_column_array_col_nullability() -> Result<()> {
+fn test_with_array_column_nullability() -> Result<()> {
     let df = dataframe!("id" => [1, 2, 3])?;
     let no_nulls: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let with_nulls: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
     let all_null: ArrayRef = Arc::new(NullArray::new(3));
 
     let df = df
-        .with_column("a", array_col(no_nulls))?
-        .with_column("b", array_col(with_nulls))?
-        .with_column("c", array_col(all_null))?;
+        .with_array_column("a", no_nulls)?
+        .with_array_column("b", with_nulls)?
+        .with_array_column("c", all_null)?;
 
     let schema = df.schema();
     assert!(!schema.field_with_unqualified_name("a")?.is_nullable());

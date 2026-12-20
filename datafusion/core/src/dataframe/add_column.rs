@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Implementation of [`array_col`]: attaching pre-materialized Arrow arrays
-//! as [`DataFrame`] columns without executing the plan.
+//! Implementation of [`DataFrame::with_array_column`]: attaching
+//! pre-materialized Arrow arrays as [`DataFrame`] columns without executing
+//! the plan.
 
 use super::DataFrame;
 use crate::datasource::{TableProvider, provider_as_source, source_as_provider};
@@ -20,36 +21,82 @@ use crate::physical_plan::{
 };
 
 use arrow::array::{Array, ArrayRef, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_catalog::Session;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    ScalarValue, exec_err, internal_datafusion_err, internal_err, plan_err,
-    project_schema,
+    exec_err, internal_datafusion_err, internal_err, plan_err, project_schema,
 };
-use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    UNNAMED_TABLE, Volatility,
-};
+use datafusion_expr::UNNAMED_TABLE;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use std::fmt::{self, Formatter};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 impl DataFrame {
-    /// Lazy implementation behind [`array_col`]: wraps the current plan in an
-    /// [`AddColumnProvider`] that zips `array` onto the rows at execution time.
-    /// See [`array_col`] for the contract.
-    pub(super) fn with_array_column(
-        self,
-        name: &str,
-        array: ArrayRef,
-    ) -> Result<DataFrame> {
+    /// Add or replace a column from a pre-materialized Arrow array.
+    ///
+    /// Unlike [`Self::with_column`] with [`lit`], which repeats one value on
+    /// every row, the array is zipped onto the rows positionally: element `i`
+    /// of the array becomes the value of row `i`. The DataFrame is not
+    /// executed by this call; the array is attached when the result is
+    /// executed.
+    ///
+    /// [`lit`]: datafusion_expr::lit
+    ///
+    /// # Rules
+    ///
+    /// * If a column with that name already exists it is replaced in place,
+    ///   as with [`Self::with_column`]; otherwise the column is appended.
+    /// * The new field is nullable only if the array may contain nulls
+    ///   (`Array::is_nullable`).
+    /// * The array must have exactly as many elements as the DataFrame
+    ///   produces rows; a mismatch is an error at execution time. Consecutive
+    ///   `with_array_column` calls are planned as one operator, so their
+    ///   arrays must also agree with each other, which is checked when the
+    ///   column is added.
+    /// * Rows are paired in the order the input DataFrame produces them when
+    ///   executed as a single partition: in-memory sources (`from_arrays`,
+    ///   `read_batch`, `read_batches`) keep insertion order, and `filter`,
+    ///   `select`, `sort` and `limit` preserve it. A multi-partition
+    ///   `MemTable` is read partition by partition. Inputs without an
+    ///   inherent row order — joins, aggregations, multi-file scans — should
+    ///   be sorted first. The input is executed with a single partition;
+    ///   operations after `with_array_column` are parallelized as usual.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow::array::{ArrayRef, Int32Array};
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::assert_batches_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let df = dataframe!("id" => [1, 2, 3], "name" => ["foo", "bar", "baz"])?;
+    ///
+    /// let extra: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    /// let df = df.with_array_column("extra", extra)?;
+    ///
+    /// let expected = vec![
+    ///     "+----+------+-------+",
+    ///     "| id | name | extra |",
+    ///     "+----+------+-------+",
+    ///     "| 1  | foo  | 10    |",
+    ///     "| 2  | bar  | 20    |",
+    ///     "| 3  | baz  | 30    |",
+    ///     "+----+------+-------+",
+    /// ];
+    /// # assert_batches_eq!(expected, &df.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_array_column(self, name: &str, array: ArrayRef) -> Result<DataFrame> {
         let (state, plan) = self.into_parts();
-        // Consecutive `array_col` calls extend the existing provider instead of
-        // nesting one sub-plan per column.
+        // Consecutive calls extend the existing provider instead of nesting
+        // one sub-plan per column.
         let (input, mut columns) = match add_column_provider(&plan) {
             Some((input, columns)) => (input, columns),
             None => (plan, Vec::new()),
@@ -60,148 +107,6 @@ impl DataFrame {
             LogicalPlanBuilder::scan(UNNAMED_TABLE, provider_as_source(provider), None)?
                 .build()?;
         Ok(DataFrame::new(state, plan))
-    }
-}
-
-/// Create an [`Expr`] that attaches an Arrow [`ArrayRef`] as a DataFrame column.
-///
-/// Pass the result to [`DataFrame::with_column`]. Unlike [`lit`], which repeats
-/// one value on every row, the array is zipped onto the rows positionally:
-/// element `i` of the array becomes the value of row `i`.
-///
-/// [`lit`]: datafusion_expr::lit
-///
-/// # Rules
-///
-/// * `array_col` is only valid as the expression passed to `with_column`,
-///   optionally wrapped in an alias. Using it anywhere else — in `select`,
-///   `filter`, or combined with other expressions — is rejected during
-///   planning: by the builder where the expression's type is needed, otherwise
-///   when the DataFrame is executed. It is never evaluated. To transform the
-///   values, add the column first and then use a second `with_column` call on
-///   the new column.
-/// * If a column with that name already exists it is replaced in place, as
-///   with any other `with_column` call; otherwise the column is appended.
-/// * The new field is nullable only if the array may contain nulls
-///   (`Array::is_nullable`).
-/// * The array must have exactly as many elements as the DataFrame produces
-///   rows; a mismatch is an error at execution time. Consecutive `array_col`
-///   calls are planned as one operator, so their arrays must also agree with
-///   each other, which is checked when the column is added.
-/// * Rows are paired in the order the input DataFrame produces them when
-///   executed as a single partition: in-memory sources (`from_columns`,
-///   `read_batch`, `read_batches`) keep insertion order, and `filter`,
-///   `select`, `sort` and `limit` preserve it. A multi-partition `MemTable`
-///   is read partition by partition. Inputs without an inherent row order —
-///   joins, aggregations, multi-file scans — should be sorted first. The
-///   input is executed with a single partition; operations after
-///   `with_column` are parallelized as usual.
-///
-/// # Example
-///
-/// ```
-/// use std::sync::Arc;
-/// use arrow::array::{ArrayRef, Int32Array, StringArray};
-/// use datafusion::prelude::*;
-/// # use datafusion::error::Result;
-/// # use datafusion_common::assert_batches_sorted_eq;
-/// # #[tokio::main]
-/// # async fn main() -> Result<()> {
-/// let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-/// let name: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar", "baz"]));
-/// let df = DataFrame::from_columns([("id", id), ("name", name)])?;
-///
-/// let extra: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
-/// let df = df.with_column("extra", array_col(extra))?;
-///
-/// let expected = vec![
-///     "+----+------+-------+",
-///     "| id | name | extra |",
-///     "+----+------+-------+",
-///     "| 1  | foo  | 10    |",
-///     "| 2  | bar  | 20    |",
-///     "| 3  | baz  | 30    |",
-///     "+----+------+-------+",
-/// ];
-/// # assert_batches_sorted_eq!(expected, &df.collect().await?);
-/// # Ok(())
-/// # }
-/// ```
-pub fn array_col(array: ArrayRef) -> Expr {
-    ScalarUDF::new_from_impl(ArrayCol::new(array)).call(vec![])
-}
-
-/// Marker UDF used by [`array_col`]. [`DataFrame::with_column`] intercepts this
-/// expression and zips the array onto existing rows. Evaluating it as a normal
-/// scalar function is not supported.
-#[derive(Debug)]
-struct ArrayCol {
-    array: ArrayRef,
-    signature: Signature,
-}
-
-impl ArrayCol {
-    fn new(array: ArrayRef) -> Self {
-        Self {
-            array,
-            signature: Signature::nullary(Volatility::Volatile),
-        }
-    }
-}
-
-impl PartialEq for ArrayCol {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.array, &other.array)
-    }
-}
-
-impl Eq for ArrayCol {}
-
-impl Hash for ArrayCol {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.array.data_type().hash(state);
-        self.array.len().hash(state);
-        Arc::as_ptr(&self.array).cast::<()>().hash(state);
-    }
-}
-
-impl ScalarUDFImpl for ArrayCol {
-    fn name(&self) -> &str {
-        "array_col"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        plan_err!(
-            "array_col() can only be used as the expression passed to DataFrame::with_column. \
-             To transform the values, add the column first and use a second with_column call"
-        )
-    }
-
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        internal_err!("array_col() was not intercepted by DataFrame::with_column")
-    }
-
-    fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
-        false
-    }
-}
-
-/// Extract the array from an [`array_col`] expression, unwrapping aliases.
-pub(super) fn take_array_col(mut expr: &Expr) -> Option<ArrayRef> {
-    while let Expr::Alias(alias) = expr {
-        expr = alias.expr.as_ref();
-    }
-    match expr {
-        Expr::ScalarFunction(func) if func.args.is_empty() => func
-            .func
-            .inner()
-            .downcast_ref::<ArrayCol>()
-            .map(|array_col| Arc::clone(&array_col.array)),
-        _ => None,
     }
 }
 
@@ -222,7 +127,8 @@ fn add_column_provider(
     Some((provider.input.clone(), provider.added_columns()))
 }
 
-/// A column attached by [`array_col`] and where it goes in the output.
+/// A column attached by [`DataFrame::with_array_column`] and where it goes in
+/// the output.
 #[derive(Debug, Clone)]
 struct AddedColumn {
     name: String,
