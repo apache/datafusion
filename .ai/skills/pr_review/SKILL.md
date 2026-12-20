@@ -33,3 +33,7 @@ git diff $(git merge-base HEAD $UPSTREAM/main)
 
 Work through each area from the
 [PR review guide](../../../docs/source/contributor-guide/pr_review.md).
+
+Search DataFusion and its dependencies for code that could replace or simplify
+new helpers or algorithms, including private helpers. Check that the existing
+code supports the required behavior before recommending it.

@@ -89,6 +89,9 @@ and [Review the Performance](docs/source/contributor-guide/pr_review.md#review-t
 
 ## Code Guidelines
 
+Before writing a new helper or algorithm, search DataFusion and its dependencies
+for existing code you can reuse or extend. This includes private helpers.
+
 - A PR merges as one squashed commit titled with the PR title, so it should do only what that title says. Put unrelated renames, reformatting, refactors, and drive-by fixes in a
   separate PR.
 - Default to no comment. Comment only what the code cannot say: invariants, non-obvious constraints, and why
