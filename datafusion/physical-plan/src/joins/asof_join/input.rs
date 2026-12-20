@@ -145,8 +145,16 @@ impl BroadcastRightInput {
         // Keep the reservation alive even at EOF, when the cursor can still
         // match the last right row. Each partition advances independently.
         let mut next_batch = 0;
+        let mut yielded = false;
         let replay = stream::poll_fn(move |cx| {
             let right = ready!(input.get(cx))?;
+            // The partition that completes the input wakes the others. Yield
+            // before joining so a partition queued on this worker can run.
+            if !yielded {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let batch = right.batches.get(next_batch).cloned();
             next_batch += 1;
             Poll::Ready(batch.map(Ok))
