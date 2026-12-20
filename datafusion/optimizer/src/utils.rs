@@ -11,7 +11,7 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
@@ -304,8 +304,7 @@ fn evaluate_expr_with_null_column<'a>(
 /// the dummy column in `evaluate_expr_with_null_column`, and `Null` against a
 /// timestamp is short-circuited by `null_coercion` before the aware/naive rule.
 fn coerce(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    let mut expr_rewrite = TypeCoercionRewriter::new(schema);
-    expr.rewrite(&mut expr_rewrite).data()
+    TypeCoercionRewriter::new(schema).coerce_expr(expr)
 }
 
 #[cfg(test)]
