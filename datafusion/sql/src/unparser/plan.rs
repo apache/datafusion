@@ -91,8 +91,7 @@ pub fn plan_to_sql(plan: &LogicalPlan) -> Result<ast::Statement> {
 
 /// Aggregate-expression scope for one rendered SELECT block.
 ///
-/// When an aggregate's input is itself emitted as a derived subquery (a
-/// projection sits between the aggregate and its relation), the input columns
+/// When an aggregate's input is emitted as a derived subquery, its columns
 /// are only reachable by that derived table's output names. Base-table
 /// qualifiers like `t.col` name a relation that is out of scope above the
 /// boundary, so emitting them produces SQL a strict engine rejects.
@@ -103,9 +102,8 @@ pub fn plan_to_sql(plan: &LogicalPlan) -> Result<ast::Statement> {
 /// how earlier fixes left some clauses correct and others not).
 struct UnparserAggScope<'a> {
     agg: &'a Aggregate,
-    /// `agg.input` renders as a derived projection, so out-of-scope qualifiers
-    /// must be stripped from expressions in this scope.
     input_is_derived_projection: bool,
+    input_is_derived_scan: bool,
 }
 
 impl<'a> UnparserAggScope<'a> {
@@ -113,9 +111,49 @@ impl<'a> UnparserAggScope<'a> {
         Self {
             agg,
             input_is_derived_projection: Unparser::contains_projection_before_relation(
-                agg.input.as_ref(),
+                &agg.input,
             ),
+            input_is_derived_scan: Self::has_derived_scan(&agg.input)
+                && agg.group_expr.iter().chain(&agg.aggr_expr).any(|expr| {
+                    expr.column_refs().iter().any(|column| {
+                        column.relation.is_some()
+                            && agg.input.schema().index_of_column(column).is_ok()
+                    })
+                }),
         }
+    }
+
+    /// LIMIT and DISTINCT over one scan produce a derived table whose output
+    /// names are unambiguous. Do not look through joins or nested LIMITs:
+    /// dropping qualifiers there can bind the wrong column or make an
+    /// incorrectly ordered DISTINCT/LIMIT executable (#28508).
+    fn has_derived_scan(plan: &LogicalPlan) -> bool {
+        // A predicate above the derived table is rendered in the outer SELECT.
+        let plan = match plan {
+            LogicalPlan::Filter(filter) => filter.input.as_ref(),
+            plan => plan,
+        };
+        let input = match plan {
+            // Scan pushdown is expanded into a Limit during unparsing.
+            LogicalPlan::TableScan(scan) => {
+                return scan.fetch.is_some() || scan.skip.is_some();
+            }
+            LogicalPlan::Limit(limit) => limit.input.as_ref(),
+            LogicalPlan::Distinct(Distinct::All(input)) => input.as_ref(),
+            _ => return false,
+        };
+        // At most one modifier in the inner SELECT. In particular, do not
+        // assume that arbitrary stacks of predicates or sorts can be folded.
+        let scan = match input {
+            LogicalPlan::Filter(filter) => filter.input.as_ref(),
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => sort.input.as_ref(),
+            LogicalPlan::Distinct(Distinct::All(input)) => input.as_ref(),
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            plan => plan,
+        };
+        matches!(scan, LogicalPlan::TableScan(scan)
+            if scan.skip.is_none() && scan.fetch.is_none() && scan.filters.is_empty()
+                && scan.projection.is_none())
     }
 
     /// Prepare a projected column or predicate that still references the
@@ -127,9 +165,28 @@ impl<'a> UnparserAggScope<'a> {
 
     /// Normalize an expression that is already in aggregate form (group / aggr
     /// exprs, or an unprojected sort expr): strip the qualifiers that fall out
-    /// of scope once the input is a derived projection. No-op otherwise.
+    /// of scope once the input is a derived table. No-op otherwise.
     fn normalize(&self, expr: Expr) -> Result<Expr> {
-        if self.input_is_derived_projection {
+        if self.input_is_derived_scan {
+            // ORDER BY can prefer an output alias to an identically named
+            // input column. Removing the qualifier in that case can silently
+            // change what gets sorted (and dialects differ in other clauses).
+            for column in expr.column_refs() {
+                if column.relation.is_some()
+                    && self.agg.input.schema().index_of_column(column).is_ok()
+                    && self.agg.group_expr.iter().chain(&self.agg.aggr_expr).any(|output| {
+                        matches!(output, Expr::Alias(alias) if alias.name.eq_ignore_ascii_case(&column.name)
+                            && !matches!(alias.expr.as_ref(), Expr::Column(source) if source == column))
+                    })
+                {
+                    return not_impl_err!(
+                        "Cannot unparse aggregate over a derived input: output alias shadows input column {}",
+                        column.name
+                    );
+                }
+            }
+        }
+        if self.input_is_derived_scan || self.input_is_derived_projection {
             Unparser::strip_column_qualifiers_for_schema(
                 expr,
                 self.agg.input.schema().as_ref(),
@@ -139,6 +196,49 @@ impl<'a> UnparserAggScope<'a> {
         }
     }
 
+    /// Do not unproject an intervening projection's alias as a different
+    /// output of the aggregate (for example, sorting a group key renamed to
+    /// the aggregate's COUNT alias would sort by COUNT instead).
+    fn check_projection_binding(
+        &self,
+        expr: &Expr,
+        mut input: &LogicalPlan,
+    ) -> Result<()> {
+        if !self.input_is_derived_scan {
+            return Ok(());
+        }
+        let projection = loop {
+            input = match input {
+                LogicalPlan::Projection(projection) => break projection,
+                LogicalPlan::Filter(filter) => &filter.input,
+                LogicalPlan::Sort(sort) => &sort.input,
+                LogicalPlan::Limit(limit) => &limit.input,
+                LogicalPlan::Repartition(repartition) => &repartition.input,
+                _ => return Ok(()),
+            };
+        };
+        for column in expr.column_refs() {
+            // A qualified group key is also at risk: it becomes unqualified
+            // during normalization below.
+            for (index, field) in self.agg.schema.fields().iter().enumerate() {
+                if field.name().eq_ignore_ascii_case(&column.name)
+                    && projection.expr.iter().any(|expr| {
+                        matches!(expr, Expr::Alias(alias)
+                            if alias.name.eq_ignore_ascii_case(&column.name)
+                            && !matches!(alias.expr.as_ref(), Expr::Column(source)
+                                if self.agg.schema.index_of_column(source).ok() == Some(index)))
+                    })
+                {
+                    return not_impl_err!(
+                        "Cannot unparse aggregate over a derived input: projection shadows aggregate output {}",
+                        column.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Unproject a sort expression onto this aggregate, then normalize it so
     /// ORDER BY uses the same scope as the other clauses.
     fn prepare_sort_expr(
@@ -146,6 +246,7 @@ impl<'a> UnparserAggScope<'a> {
         sort_expr: SortExpr,
         input: &LogicalPlan,
     ) -> Result<SortExpr> {
+        self.check_projection_binding(&sort_expr.expr, input)?;
         let mut sort_expr = unproject_sort_expr(sort_expr, Some(self.agg), input)?;
         sort_expr.expr = self.normalize(sort_expr.expr)?;
         Ok(sort_expr)
@@ -1243,16 +1344,19 @@ impl Unparser<'_> {
                     let mut unprojected =
                         unproject_window_exprs(filter.predicate.clone(), window)?;
                     if let Some(agg) = agg {
-                        unprojected =
-                            UnparserAggScope::new(agg).prepare(unprojected, None)?;
+                        let scope = UnparserAggScope::new(agg);
+                        scope.check_projection_binding(&unprojected, &filter.input)?;
+                        unprojected = scope.prepare(unprojected, None)?;
                     }
                     unprojected =
                         self.rebase_derived_input_expr(unprojected, derived_input_scope)?;
                     let filter_expr = self.expr_to_sql(&unprojected)?;
                     select.qualify(Some(filter_expr));
                 } else if let Some(agg) = agg {
-                    let mut unprojected = UnparserAggScope::new(agg)
-                        .prepare(filter.predicate.clone(), None)?;
+                    let scope = UnparserAggScope::new(agg);
+                    scope.check_projection_binding(&filter.predicate, &filter.input)?;
+                    let mut unprojected =
+                        scope.prepare(filter.predicate.clone(), None)?;
                     unprojected =
                         self.rebase_derived_input_expr(unprojected, derived_input_scope)?;
                     let filter_expr = self.expr_to_sql(&unprojected)?;
@@ -1387,10 +1491,15 @@ impl Unparser<'_> {
                     let unparser_agg_scope = UnparserAggScope::new(agg);
                     // The query returns aggregate and group expressions. If that weren't the case,
                     // the aggregate would have been placed inside a projection, making the check above^ false
-                    let exprs: Vec<_> = agg
-                        .aggr_expr
+                    // Logical Aggregate outputs group fields before aggregate fields.
+                    let (first, second) = if unparser_agg_scope.input_is_derived_scan {
+                        (&agg.group_expr, &agg.aggr_expr)
+                    } else {
+                        (&agg.aggr_expr, &agg.group_expr)
+                    };
+                    let exprs: Vec<_> = first
                         .iter()
-                        .chain(agg.group_expr.iter())
+                        .chain(second.iter())
                         .cloned()
                         .map(|expr| {
                             self.select_item_to_sql(&unparser_agg_scope.normalize(expr)?)
