@@ -593,14 +593,12 @@ impl<'a, R: StatisticsResolver> PruningPredicateBuilder<'a, R> {
         let literal_guarantees =
             LiteralGuarantee::analyze_with_resolver(&predicate, &self.resolver)
                 .into_iter()
-                .map(|g| {
-                    (
-                        R::Stat::from(StandardStatistic::Contained(
-                            g.key,
-                            Arc::new(g.literals),
-                        )),
-                        g.guarantee,
-                    )
+                .filter_map(|g| {
+                    let stat = self.resolver.standard(StandardStatistic::Contained(
+                        g.key,
+                        Arc::new(g.literals),
+                    ))?;
+                    Some((stat, g.guarantee))
                 })
                 .collect();
 
@@ -899,7 +897,7 @@ impl<S> PruningPredicate<S> {
         resolver: &R,
     ) -> Result<bool>
     where
-        S: PartialEq + From<StandardStatistic<R::Key>>,
+        S: PartialEq,
     {
         let mut inputs: Vec<(Arc<dyn PhysicalExpr>, R::Key)> = vec![];
         for statistic in self.required_columns.iter() {
@@ -928,10 +926,15 @@ impl<S> PruningPredicate<S> {
                 continue;
             }
             let null_count_field = Field::new(name, DataType::UInt64, true);
-            let null_count = self.required_columns.null_count_column_expr(
-                (&expr, &key),
+            let Some(stat) = resolver.standard(StandardStatistic::NullCount(key)) else {
+                return Ok(false);
+            };
+            let null_count = self.required_columns.insert_stat_column(
+                stat,
+                &expr,
                 &expr,
                 &null_count_field,
+                &StatisticsType::NullCount,
             )?;
             // A missing null count makes this term NULL, which keeps the
             // container.
@@ -1191,7 +1194,29 @@ impl<S> RequiredColumns<S> {
                 StandardStatistic::Contained(key.clone(), Arc::clone(values))
             }
         };
-        let stat = S::from(standard);
+        self.insert_stat_column(
+            S::from(standard),
+            stats_expr,
+            column_expr,
+            field,
+            stat_type,
+        )
+    }
+
+    /// Returns `column_expr` with `stats_expr` replaced by the column of
+    /// `stat`, and adds that column if it is new. `stats_expr` is the operand
+    /// that `stat` describes.
+    fn insert_stat_column(
+        &mut self,
+        stat: S,
+        stats_expr: &Arc<dyn PhysicalExpr>,
+        column_expr: &Arc<dyn PhysicalExpr>,
+        field: &Field,
+        stat_type: &StatisticsType,
+    ) -> Result<Arc<dyn PhysicalExpr>>
+    where
+        S: PartialEq,
+    {
         let (idx, need_to_insert) = match self.find_stat_column(&stat) {
             Some(idx) => (idx, false),
             None => (self.columns.len(), true),
@@ -8648,6 +8673,10 @@ mod tests {
 
             fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
                 ColumnResolver::column_key(expr)
+            }
+
+            fn standard(&self, stat: StandardStatistic<Column>) -> Option<Self::Stat> {
+                Some(stat.into())
             }
         }
 

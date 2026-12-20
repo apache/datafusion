@@ -184,7 +184,7 @@ pub trait StatisticsResolver {
 
     /// The statistic descriptor stored in [`PruningPredicate<Self::Stat>`](crate::PruningPredicate)
     /// and passed back to [`StatisticsProvider<Self::Stat>`] during pruning.
-    type Stat: Clone + Debug + PartialEq + From<StandardStatistic<Self::Key>>;
+    type Stat: Clone + Debug + PartialEq;
 
     /// Rewrites one leaf of the predicate, or returns `None` if the leaf is
     /// unknown.
@@ -205,6 +205,15 @@ pub trait StatisticsResolver {
     fn key(&self, _expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
         None
     }
+
+    /// Returns the descriptor of a standard statistic of an operand that
+    /// [`Self::key`] names, or `None` if this resolver has no such statistic.
+    ///
+    /// The builder calls this only for the same two cases as [`Self::key`].
+    /// The default has no standard statistics.
+    fn standard(&self, _stat: StandardStatistic<Self::Key>) -> Option<Self::Stat> {
+        None
+    }
 }
 
 impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
@@ -221,6 +230,10 @@ impl<R: StatisticsResolver + ?Sized> StatisticsResolver for &R {
 
     fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Self::Key> {
         (**self).key(expr)
+    }
+
+    fn standard(&self, stat: StandardStatistic<Self::Key>) -> Option<Self::Stat> {
+        (**self).standard(stat)
     }
 }
 
@@ -254,6 +267,10 @@ impl StatisticsResolver for ColumnResolver {
 
     fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
         Self::column_key(expr)
+    }
+
+    fn standard(&self, stat: StandardStatistic<Column>) -> Option<Self::Stat> {
+        Some(stat)
     }
 }
 
@@ -337,6 +354,10 @@ mod tests {
             expr.downcast_ref::<phys_expr::BinaryExpr>()
                 .is_some_and(|binary| *binary.op() == Operator::Plus)
                 .then_some(Sum)
+        }
+
+        fn standard(&self, stat: StandardStatistic<Sum>) -> Option<Self::Stat> {
+            Some(stat)
         }
     }
 

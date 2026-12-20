@@ -181,6 +181,10 @@ impl StatisticsResolver for JsonResolver {
     fn key(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Column> {
         ColumnResolver::column_key(expr)
     }
+
+    fn standard(&self, stat: StandardStatistic<Column>) -> Option<Self::Stat> {
+        Some(stat.into())
+    }
 }
 
 struct JsonStats {

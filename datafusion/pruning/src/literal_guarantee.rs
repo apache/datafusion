@@ -735,6 +735,10 @@ mod test {
             expr.is::<datafusion_physical_expr::expressions::NegativeExpr>()
                 .then(|| expr.to_string())
         }
+
+        fn standard(&self, stat: crate::StandardStatistic<String>) -> Option<Self::Stat> {
+            Some(stat)
+        }
     }
 
     #[test]

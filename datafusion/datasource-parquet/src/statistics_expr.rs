@@ -157,6 +157,13 @@ impl StatisticsResolver for ParquetStatisticsResolver<'_> {
             leaf_path: self.parquet_schema.column(leaf).path().clone(),
         })
     }
+
+    fn standard(
+        &self,
+        stat: StandardStatistic<ParquetStatisticsKey>,
+    ) -> Option<Self::Stat> {
+        Some(stat)
+    }
 }
 
 /// Resolves the expressions that can have statistics in a file with an Arrow
@@ -202,6 +209,10 @@ impl StatisticsResolver for ArrowStatisticsResolver<'_> {
             name.push(']');
         }
         Some(name)
+    }
+
+    fn standard(&self, stat: StandardStatistic<String>) -> Option<Self::Stat> {
+        Some(stat)
     }
 }
 
