@@ -563,6 +563,7 @@ impl ExecutionPlan for ProjectionExec {
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
         let child = self.input();
         let mut child_order = Vec::with_capacity(order.len());
+        let mut removed_cast = false;
 
         // Check and transform sort expressions
         for sort_expr in order {
@@ -589,6 +590,7 @@ impl ExecutionPlan for ProjectionExec {
                         && cast.expr().is::<Column>()
                         && cast.is_bigger_cast(&cast.expr().data_type(&child.schema())?)
                     {
+                        removed_cast = true;
                         Ok(Transformed::yes(Arc::clone(cast.expr())))
                     } else {
                         can_pushdown = false;
@@ -614,6 +616,15 @@ impl ExecutionPlan for ProjectionExec {
             SortOrderPushdownResult::Exact { inner } => {
                 let new_exec =
                     replace_children_if_necessary(Arc::new(self.clone()), vec![inner])?;
+                // A merge relies on the projection's ordering. A nullable cast
+                // can make null placement matter even for a non-nullable input.
+                if removed_cast
+                    && !new_exec
+                        .equivalence_properties()
+                        .ordering_satisfy(order.iter().cloned())?
+                {
+                    return Ok(SortOrderPushdownResult::Unsupported);
+                }
                 Ok(SortOrderPushdownResult::Exact { inner: new_exec })
             }
             SortOrderPushdownResult::Inexact { inner } => {
