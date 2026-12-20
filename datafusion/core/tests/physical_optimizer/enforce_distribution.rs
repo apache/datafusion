@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::physical_optimizer::test_utils::{
     RequirementsTestExec, TestStreamPartition, bounded_window_exec_with_can_repartition,
     check_integrity, coalesce_partitions_exec, parquet_exec_with_sort,
-    parquet_exec_with_stats, repartition_exec, schema, sort_exec,
+    parquet_exec_with_stats, repartition_exec, schema, sort_exec, sort_exec_with_fetch,
     sort_exec_with_preserve_partitioning, sort_merge_join_exec,
-    sort_preserving_merge_exec, union_exec,
+    sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch, union_exec,
 };
 
 use arrow::array::{
@@ -7581,6 +7581,117 @@ fn limit_does_not_keep_a_merge_it_does_not_depend_on() -> Result<()> {
         GlobalLimitExec: skip=0, fetch=10
           CoalescePartitionsExec
             DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// Both sides of a partitioned join below an offset keep their partitions when
+/// file scans can be split: splitting the scan on the other side would add a
+/// hash repartition above the merge.
+#[test]
+fn offset_keeps_a_file_scan_beside_its_merge() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let on = vec![(col("a", &schema())?, col("a", &schema())?)];
+    let join = hash_join_exec(parquet_exec(), merge, &on, &JoinType::Inner);
+    let offset = Arc::new(GlobalLimitExec::new(join, 6, None));
+    let plan = sort_exec(ordered_by("c", false)?, offset);
+
+    let mut config = test_suite_default_config_options();
+    config.execution.target_partitions = 2;
+    config.optimizer.repartition_file_scans = true;
+    config.optimizer.repartition_file_min_size = 1;
+    let plan = EnsureRequirements::new().optimize(plan, &config)?;
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(true), @r"
+    SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
+      GlobalLimitExec: skip=6, fetch=None
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+          SortPreservingMergeExec: [c@2 DESC]
+            DataSourceExec: file_groups={2 groups: [[x:0..100], [y:0..100]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// A window whose input is not partitioned by its key still gets a hash
+/// repartition below a limit that depends on a merge.
+#[test]
+fn local_limit_does_not_keep_partitions_a_window_cannot_use() -> Result<()> {
+    let merge = sort_preserving_merge_exec(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+    );
+    let repartition = Arc::new(RepartitionExec::try_new(
+        merge,
+        Partitioning::RoundRobinBatch(4),
+    )?);
+    let window = bounded_window_exec_with_can_repartition(
+        "a",
+        ordered_by("c", true)?,
+        &[col("c", &schema())?],
+        repartition,
+        true,
+    );
+    let plan = Arc::new(LocalLimitExec::new(window, 2));
+
+    insta::assert_snapshot!(ensure_requirements_once(plan)?, @r#"
+    LocalLimitExec: fetch=2
+      BoundedWindowAggExec: wdw=[count: Field { "count": Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        SortExec: expr=[c@2 ASC NULLS LAST], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([c@2], 10), input_partitions=4
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+              SortPreservingMergeExec: [c@2 DESC]
+                DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    "#);
+    Ok(())
+}
+
+/// A sort with a fetch does not read its input by position, so a filter
+/// between it and a merge is still split into more partitions.
+#[test]
+fn sort_with_a_fetch_still_splits_a_filter_above_a_merge() -> Result<()> {
+    let plan = sort_exec_with_fetch(
+        ordered_by("a", false)?,
+        Some(3),
+        filter_exec(sort_preserving_merge_exec_with_fetch(
+            ordered_by("c", true)?,
+            parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+            6,
+        )),
+    );
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    SortPreservingMergeExec: [a@0 ASC], fetch=3
+      SortExec: TopK(fetch=3), expr=[a@0 ASC], preserve_partitioning=[true]
+        FilterExec: c@2 = 0
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
+            SortPreservingMergeExec: [c@2 DESC], fetch=6
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
+    ");
+    Ok(())
+}
+
+/// A merge gives a limit its order whatever the partitions below it, so a
+/// filter below that merge is still split into more partitions.
+#[test]
+fn local_limit_still_splits_a_filter_below_its_merge() -> Result<()> {
+    let inner = sort_preserving_merge_exec_with_fetch(
+        ordered_by("c", true)?,
+        parquet_exec_multiple_sorted(vec![ordered_by("c", true)?]),
+        6,
+    );
+    let merge = sort_preserving_merge_exec(ordered_by("c", true)?, filter_exec(inner));
+    let plan = Arc::new(LocalLimitExec::new(merge, 2));
+
+    insta::assert_snapshot!(ensure_requirements_twice(plan)?, @r"
+    LocalLimitExec: fetch=2
+      SortPreservingMergeExec: [c@2 DESC]
+        FilterExec: c@2 = 0
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
+            SortPreservingMergeExec: [c@2 DESC], fetch=6
+              DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], output_ordering=[c@2 DESC], file_type=parquet
     ");
     Ok(())
 }

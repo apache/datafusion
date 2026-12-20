@@ -1884,7 +1884,6 @@ pub fn ensure_distribution_with_stats(
     let keep_partitions = marked_children.contains(&true);
     for (status, &marked) in repartition_status_flags.iter_mut().zip(&marked_children) {
         if marked || (keep_partitions && is_partitioned_join) {
-            status.roundrobin_beneficial = false;
             status.roundrobin_beneficial_stats = false;
         }
     }
