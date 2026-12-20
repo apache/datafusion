@@ -5195,13 +5195,12 @@ fn test_empty_relation_produce_no_rows_adversarial() -> Result<()> {
         produce_one_row: false,
         schema: Arc::new(dup_schema),
     });
-    let dup_stmt = plan_to_sql(&dup_empty)?;
-    assert_eq!(
-        dup_stmt.to_string(),
-        "SELECT CAST(NULL AS INTEGER) AS a, CAST(NULL AS INTEGER) AS a WHERE false"
+    let dup_err = plan_to_sql(&dup_empty).unwrap_err();
+    assert!(matches!(dup_err, DataFusionError::NotImplemented(_)));
+    assert_contains!(
+        dup_err.to_string(),
+        "Unsupported EmptyRelation with duplicate column names and produce_one_row=false"
     );
-    let dup_replanned = sql_to_rel.sql_statement_to_plan(dup_stmt);
-    assert!(dup_replanned.is_err());
 
     // 2b. Supported Arrow types round-trip with identical DataType
     let typed_fields = vec![
