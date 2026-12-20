@@ -42,6 +42,10 @@ pub trait Dialect: Send + Sync {
     /// The unbounded `LIMIT` expression to emit when an `OFFSET` has no limit.
     /// Dialects that allow a standalone `OFFSET` return `None`.
     ///
+    /// If this returns `Some`, the unparser may return `DataFusionError::NotImplemented`
+    /// when it cannot preserve the scope of the `OFFSET`. For example, moving an
+    /// `OFFSET` past a filter can change which rows the query returns.
+    ///
     /// ```
     /// use datafusion_sql::unparser::dialect::{Dialect, SqliteDialect};
     /// assert_eq!(SqliteDialect {}.unbounded_limit().unwrap().to_string(), "-1");
@@ -644,6 +648,11 @@ impl Dialect for DuckDBDialect {
     }
 }
 
+/// MySQL uses `LIMIT 18446744073709551615` for an `OFFSET` without a limit.
+/// MySQL 8.0 [rejects `LIMIT` in an `IN` subquery][restrictions] (error 1235),
+/// even when the unparser supplies this limit.
+///
+/// [restrictions]: https://dev.mysql.com/doc/refman/8.0/en/subquery-restrictions.html
 pub struct MySqlDialect {}
 
 impl Dialect for MySqlDialect {
