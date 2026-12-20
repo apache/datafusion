@@ -1852,4 +1852,36 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn mixed_branch_union_all_falls_back_cleanly() -> Result<()> {
+        // Branch 1 passes through a scan column `a`; branch 2 computes `a + 1 AS a`.
+        // Because branch 2 has no direct scan origin for `a`, leaf_udf(u.a) above
+        // the Union must stay in place without error.
+        let b1 = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("a")])?
+            .build()?;
+        let b2 = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![(col("a") + lit(1u32)).alias("a")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(b1)
+            .union(b2)?
+            .alias("u")?
+            .project(vec![leaf_udf_expr(col("u.a"))])?
+            .build()?;
+
+        let optimized = optimize(plan)?;
+        insta::assert_snapshot!(
+            format!("{optimized}"),
+            @r"
+        Projection: leaf_udf(u.a)
+          SubqueryAlias: u
+            Union
+              TableScan: test projection=[a]
+              Projection: test.a + UInt32(1) AS a
+                TableScan: test projection=[a]
+        "
+        );
+        Ok(())
+    }
 }
