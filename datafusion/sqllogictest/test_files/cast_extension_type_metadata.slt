@@ -32,6 +32,21 @@ FROM (
 ----
 00010203040506070809000102030506 arrow.uuid
 
+# A VALUES list accepts a bare storage value next to an extension-typed value;
+# the column takes the extension metadata from the other rows.
+query T?
+SELECT
+    arrow_metadata(column1, 'ARROW:extension:name'),
+    column1
+FROM (
+    VALUES
+        (CAST(X'00010203040506070809000102030506' AS UUID)),
+        (arrow_cast(X'00010203040506070809000102030507', 'FixedSizeBinary(16)'))
+) AS t(column1);
+----
+arrow.uuid 00010203040506070809000102030506
+arrow.uuid 00010203040506070809000102030507
+
 # TRY_CAST to extension type should also preserve extension metadata
 query ?T
 SELECT
