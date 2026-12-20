@@ -18,7 +18,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::test_util::batches_to_string;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{ColumnStatistics, JoinType, ScalarValue, stats::Precision};
 use datafusion_common::{JoinSide, NullEquality};
 use datafusion_common::{Result, Statistics};
@@ -2542,10 +2542,10 @@ async fn join_selection_after_enforcement_keeps_group_layout_for_partitioned_par
 
     let optimized = JoinSelection::new().optimize(Arc::clone(&parent), &config)?;
     check_plan_tree_sanity(&optimized, &config.optimizer)?;
-    let cross = optimized.children()[1]
-        .downcast_ref::<CrossJoinExec>()
-        .unwrap();
-    assert_eq!(cross.right().schema().field(0).name(), "k");
+    assert!(optimized.exists(|node| {
+        Ok(node.is::<CrossJoinExec>()
+            && matches!(node.output_partitioning(), Partitioning::Grouped(_)))
+    })?);
 
     let ctx = SessionContext::new();
     let expected = collect(parent, ctx.task_ctx()).await?;

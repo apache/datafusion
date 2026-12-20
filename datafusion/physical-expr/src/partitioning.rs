@@ -13,7 +13,9 @@ use crate::{
 use arrow::datatypes::Schema;
 pub use datafusion_common::SplitPoint;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Result, ScalarValue, plan_err, validate_range_split_points};
+use datafusion_common::{
+    HashSet, Result, ScalarValue, plan_err, validate_range_split_points,
+};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::format_physical_expr_list;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -143,9 +145,9 @@ impl Display for Partitioning {
             Partitioning::Range(range) => write!(f, "{range}"),
             Partitioning::Grouped(grouped) => write!(
                 f,
-                "Grouped({}, {:?}, {})",
+                "Grouped({}, {}, groups={})",
+                format_physical_expr_list(grouped.keys()),
                 grouped.scheme(),
-                grouped.group_ids(),
                 grouped.partition_count()
             ),
             Partitioning::UnknownPartitioning(size) => {
@@ -180,13 +182,12 @@ impl GroupedPartitioning {
         group_ids: Vec<Vec<u8>>,
     ) -> Result<Self> {
         if keys.is_empty() || scheme.is_empty() || group_ids.is_empty() {
-            return datafusion_common::plan_err!(
+            return plan_err!(
                 "Grouped partitioning requires keys, a semantic scheme, and groups"
             );
         }
-        let unique: std::collections::HashSet<_> = group_ids.iter().collect();
-        if unique.len() != group_ids.len() {
-            return datafusion_common::plan_err!("Grouped partition IDs must be unique");
+        if group_ids.iter().collect::<HashSet<_>>().len() != group_ids.len() {
+            return plan_err!("Grouped partition IDs must be unique");
         }
         Ok(Self {
             keys,
@@ -224,7 +225,7 @@ impl GroupedPartitioning {
     /// Each replacement must preserve the original key value at its position.
     pub fn with_keys(&self, keys: Vec<Arc<dyn PhysicalExpr>>) -> Result<Self> {
         if keys.len() != self.keys.len() {
-            return datafusion_common::plan_err!("Grouped key remapping changed arity");
+            return plan_err!("Grouped key remapping changed arity");
         }
         Ok(Self {
             keys,
@@ -1197,13 +1198,8 @@ impl Partitioning {
                 Partitioning::UnknownPartitioning(partition_count(*n)?)
             }
             protobuf::partitioning::PartitionMethod::Grouped(grouped) => {
-                let keys = grouped
-                    .keys
-                    .iter()
-                    .map(|key| ctx.decode(key))
-                    .collect::<Result<Vec<_>>>()?;
                 Partitioning::Grouped(GroupedPartitioning::try_new(
-                    keys,
+                    ctx.decode_children_expressions(&grouped.keys)?,
                     grouped.scheme.clone(),
                     grouped.group_ids.clone(),
                 )?)
