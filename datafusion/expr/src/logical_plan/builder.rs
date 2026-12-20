@@ -49,6 +49,7 @@ use datafusion_common::{
     get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
     plan_err,
 };
+use datafusion_expr_common::casts::is_lossless_decimal_cast;
 use datafusion_expr_common::type_coercion::binary::{
     type_union_coercion, type_union_resolution,
 };
@@ -130,40 +131,8 @@ fn recursive_type_can_be_coerced(from: &DataType, into: &DataType) -> bool {
         )
         | (DataType::Int64 | DataType::UInt64, DataType::Float64) => false,
         (from, into) if from.is_decimal() && into.is_floating() => false,
-        (from, into) if into.is_decimal() => {
-            if from.is_floating() {
-                return false;
-            }
-            let Some((into_precision, into_scale)) = decimal_precision_scale(into) else {
-                return false;
-            };
-            let from_precision_scale = match from {
-                DataType::Int8 | DataType::UInt8 => Some((3, 0)),
-                DataType::Int16 | DataType::UInt16 => Some((5, 0)),
-                DataType::Int32 | DataType::UInt32 => Some((10, 0)),
-                DataType::Int64 => Some((19, 0)),
-                DataType::UInt64 => Some((20, 0)),
-                _ => decimal_precision_scale(from),
-            };
-            let Some((from_precision, from_scale)) = from_precision_scale else {
-                return false;
-            };
-            into_scale >= from_scale
-                && into_precision - into_scale >= from_precision - from_scale
-        }
+        (from, into) if into.is_decimal() => is_lossless_decimal_cast(from, into),
         _ => true,
-    }
-}
-
-fn decimal_precision_scale(data_type: &DataType) -> Option<(i16, i16)> {
-    match data_type {
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => {
-            Some((*precision as i16, *scale as i16))
-        }
-        _ => None,
     }
 }
 
@@ -762,8 +731,10 @@ impl LogicalPlanBuilder {
             .map(Self::new)
     }
 
-    /// Apply a projection, aliasing non-Column/non-Alias expressions to
-    /// match the field names from the provided schema.
+    /// Apply a projection, aliasing non-Column expressions and colliding
+    /// aliases to match the field names from the provided schema. Unique
+    /// aliases are preserved so downstream clauses (`GROUP BY`, `HAVING`,
+    /// `QUALIFY`, `DISTINCT ON`, `ORDER BY`) can still resolve them.
     pub fn project_with_validation_and_schema(
         self,
         expr: impl IntoIterator<Item = impl Into<SelectExpr>>,
@@ -1444,7 +1415,10 @@ impl LogicalPlanBuilder {
         })))
     }
 
-    /// Apply a join with using constraint, which duplicates all join columns in output schema.
+    /// Apply a join with a `USING` constraint.
+    ///
+    /// See [join output schema](JoinType#output-schema) for how join keys are
+    /// retained.
     pub fn join_using(
         self,
         right: LogicalPlan,
@@ -1928,8 +1902,7 @@ fn mark_field(schema: &DFSchema) -> (Option<TableReference>, Arc<Field>) {
     )
 }
 
-/// Creates a schema for a join operation.
-/// The fields from the left side are first
+/// Builds the [output schema of a logical join](JoinType#output-schema).
 pub fn build_join_schema(
     left: &DFSchema,
     right: &DFSchema,
@@ -2030,10 +2003,8 @@ pub fn build_join_schema(
     dfschema.with_functional_dependencies(func_dependencies)
 }
 
-/// Creates the schema for a left-preserving ASOF join.
-///
-/// Both `ON` and `USING` preserve all qualified input fields. SQL wildcard
-/// expansion handles the unqualified `USING` key as a single column.
+/// Builds the ASOF [output schema](JoinType#output-schema) using [`JoinType::Left`]
+/// and preserves the functional dependencies of the left input.
 pub fn build_asof_join_schema(left: &DFSchema, right: &DFSchema) -> Result<DFSchema> {
     // ASOF emits exactly one output row for each left row. Unlike a general
     // left join, it cannot duplicate left rows, so left dependencies retain
@@ -2281,12 +2252,66 @@ fn project_with_validation(
         );
     }
 
-    // When inside a set expression, alias non-Column/non-Alias expressions
-    // to match the left side's field names, avoiding duplicate name errors.
+    // When inside a set expression, disambiguate duplicate output names against
+    // the left side's schema while preserving unique user aliases so clauses
+    // like GROUP BY / HAVING / QUALIFY / DISTINCT ON can still resolve them.
     if let Some(schema) = &schema {
-        for (expr, field) in projected_expr.iter_mut().zip(schema.fields()) {
-            if !matches!(expr, Expr::Column(_) | Expr::Alias(_)) {
-                *expr = std::mem::take(expr).alias(field.name());
+        let output_name = |expr: &Expr| match expr {
+            Expr::Column(c) => c.name.clone(),
+            Expr::Alias(a) => a.name.clone(),
+            _ => expr.schema_name().to_string(),
+        };
+        let mut name_counts: HashMap<String, usize> =
+            HashMap::with_capacity(projected_expr.len());
+        for expr in &projected_expr {
+            *name_counts.entry(output_name(expr)).or_default() += 1;
+        }
+        let mut reserved: HashSet<String> = projected_expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::Column(c) => Some(c.name.clone()),
+                Expr::Alias(a) if name_counts[&a.name] == 1 => Some(a.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let next_unique_name =
+            |base: &str, idx: usize, reserved: &mut HashSet<String>| {
+                let candidate = if !reserved.contains(base) {
+                    base.to_string()
+                } else {
+                    let mut name = format!("{base}_{idx}");
+                    while reserved.contains(&name) {
+                        name.push('_');
+                    }
+                    name
+                };
+                reserved.insert(candidate.clone());
+                candidate
+            };
+
+        for (i, (expr, field)) in
+            projected_expr.iter_mut().zip(schema.fields()).enumerate()
+        {
+            match expr {
+                Expr::Column(_) => {}
+                Expr::Alias(alias) => {
+                    if name_counts[&alias.name] > 1 {
+                        alias.name = next_unique_name(field.name(), i, &mut reserved);
+                    }
+                }
+                _ => {
+                    let current = output_name(expr);
+                    let is_dup = name_counts[&current] > 1;
+                    if !reserved.contains(field.name())
+                        || is_dup
+                        || reserved.contains(&current)
+                    {
+                        let name = next_unique_name(field.name(), i, &mut reserved);
+                        *expr = std::mem::take(expr).alias(name);
+                    } else {
+                        reserved.insert(current);
+                    }
+                }
             }
         }
     }
@@ -2461,7 +2486,6 @@ pub fn wrap_projection_for_join_if_necessary(
             .into_iter()
             .map(Expr::Column)
             .collect::<Vec<_>>();
-        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // Expr contains Arc with interior mutability but is intentionally used as hash key
         let join_key_items = alias_join_keys
             .iter()

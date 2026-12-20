@@ -11,14 +11,15 @@ use arrow::array::{Array, RecordBatch, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::TableReference;
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    ColumnarValue, DistinctHandling, Expr, WriteOp, logical_plan::LogicalPlan,
+    ColumnarValue, DistinctHandling, Expr, GroupingSet, WriteOp,
+    logical_plan::LogicalPlan,
 };
 use datafusion_physical_expr::create_physical_expr;
 use log::{debug, trace};
@@ -44,6 +45,19 @@ pub(crate) fn is_repeatable(expr: &Expr) -> bool {
                 ))
         })
         .expect("expression traversal is infallible")
+}
+
+/// A global aggregate or an empty grouping set produces a grand total even on empty input.
+pub(crate) fn aggregate_emits_on_empty_input(group_expr: &[Expr]) -> bool {
+    match group_expr.first() {
+        None | Some(Expr::GroupingSet(GroupingSet::Rollup(_) | GroupingSet::Cube(_))) => {
+            true
+        }
+        Some(Expr::GroupingSet(GroupingSet::GroupingSets(groups))) => {
+            groups.iter().any(Vec::is_empty)
+        }
+        _ => false,
+    }
 }
 
 /// Whether an aggregate can safely ignore repeated input rows. This holds when
@@ -290,8 +304,7 @@ fn evaluate_expr_with_null_column<'a>(
 /// the dummy column in `evaluate_expr_with_null_column`, and `Null` against a
 /// timestamp is short-circuited by `null_coercion` before the aware/naive rule.
 fn coerce(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    let mut expr_rewrite = TypeCoercionRewriter::new(schema);
-    expr.rewrite(&mut expr_rewrite).data()
+    TypeCoercionRewriter::new(schema).coerce_expr(expr)
 }
 
 #[cfg(test)]

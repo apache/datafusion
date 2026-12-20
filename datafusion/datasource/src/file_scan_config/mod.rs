@@ -9,8 +9,8 @@ pub(crate) mod sort_pushdown;
 
 /// Shared `FileScanConfig` <-> proto conversion, gated on the `proto` feature.
 /// Attaches inherent `try_to_proto` / `try_from_proto` /
-/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`] used by every
-/// file source's `try_to_proto` hook.
+/// `parse_table_schema_from_proto` helpers to [`FileScanConfig`], which every
+/// file scan uses.
 #[cfg(feature = "proto")]
 mod proto;
 
@@ -26,8 +26,8 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, SplitPoint, Statistics,
-    internal_datafusion_err, internal_err,
+    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
@@ -198,15 +198,16 @@ pub struct FileScanConfig {
     /// Expression adapter used to adapt filters and projections that are pushed down into the scan
     /// from the logical schema to the physical schema of the file.
     pub expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
-    /// Statistics for the entire table (file schema + partition columns).
+    /// Statistics for the entire table (file schema + partition columns), before
+    /// projection or filtering.
     /// See [`FileScanConfigBuilder::with_statistics`] for more details.
     ///
     /// The effective statistics are computed on-demand via
     /// [`ProjectionExprs::project_statistics`].
     ///
-    /// Note that this field is pub(crate) because accessing it directly from outside
-    /// would be incorrect if there are filters being applied, thus this should be accessed
-    /// via [`FileScanConfig::statistics`].
+    /// Retained for serialization and conservative bounds used by ordering inference.
+    /// Use [`FileScanConfig::statistics`] for filter-adjusted statistics; these raw
+    /// values may no longer be exact for the scan output.
     pub(crate) statistics: Statistics,
     /// Declared physical output partitioning for this scan.
     ///
@@ -343,24 +344,6 @@ impl FileScanConfigBuilder {
     /// Return the table schema
     pub fn table_schema(&self) -> &SchemaRef {
         self.file_source.table_schema().table_schema()
-    }
-
-    /// Set the columns on which to project the data. Indexes that are higher than the
-    /// number of columns of `file_schema` refer to `table_partition_cols`.
-    ///
-    /// # Deprecated
-    /// Use [`Self::with_projection_indices`] instead. This method will be removed in a future release.
-    #[deprecated(since = "51.0.0", note = "Use with_projection_indices instead")]
-    pub fn with_projection(self, indices: Option<Vec<usize>>) -> Self {
-        match self.clone().with_projection_indices(indices) {
-            Ok(builder) => builder,
-            Err(e) => {
-                warn!(
-                    "Failed to push down projection in FileScanConfigBuilder::with_projection: {e}"
-                );
-                self
-            }
-        }
     }
 
     /// Set the columns on which to project the data using column indices.
@@ -621,7 +604,7 @@ pub fn output_partitioning_from_partition_fields(
 /// [`FileGroup::group_by_partition_values_with_split_points`], each column sorted with
 /// `SortOptions::default()` to match how the groups were cut. Returns `None` when there
 /// are no partition columns or one is missing from `schema`, and errors when
-/// `split_points` are not strictly ordered. Split point values must have the partition
+/// `split_points` decrease in that ordering. Split point values must have the partition
 /// column types in `schema`.
 pub fn output_range_partitioning_from_split_points(
     schema: &Schema,
@@ -760,6 +743,9 @@ impl DataSource for FileScanConfig {
             .unwrap_or_else(|| context.session_config().batch_size());
 
         let source = self.file_source.with_batch_size(batch_size);
+        let source = source
+            .with_memory_pool(context.memory_pool())
+            .unwrap_or(source);
 
         let morselizer = source.create_morselizer(object_store, self, partition)?;
 
@@ -949,6 +935,34 @@ impl DataSource for FileScanConfig {
             self.validated_output_ordering(),
         )
         .with_constraints(self.constraints.clone());
+        // Filters only remove rows. A custom adapter can change their values.
+        if self
+            .expr_adapter_factory
+            .as_ref()
+            .is_none_or(|factory| factory.is_equivalent_to_default())
+        {
+            let col_stats = &self.statistics.column_statistics;
+            let projected_stats = self
+                .file_source
+                .exact_filter()
+                .is_none()
+                .then(|| self.file_source.projection())
+                .flatten()
+                .map(|p| p.column_indices())
+                .filter(|indices| indices.len() < col_stats.len())
+                .map(|indices| {
+                    let mut stats =
+                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
+                    for idx in indices {
+                        if let Some(stat) = col_stats.get(idx) {
+                            stats[idx] = stat.clone();
+                        }
+                    }
+                    stats
+                });
+            eq_properties = eq_properties
+                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
+        }
 
         // Only a filter that the source applies exactly gives valid equivalences.
         // A filter that is used only for pruning lets non-matching rows through.
@@ -1141,6 +1155,8 @@ impl DataSource for FileScanConfig {
     ///   │     (natural ordering satisfies request)
     ///   │     → rebuild_with_source: sort files by stats, verify non-overlapping
     ///   │     → SortExec removed, fetch (LIMIT) pushed to DataSourceExec
+    ///   │     → if the ordering cannot be kept, continue as for Inexact
+    ///   │       with the original source
     ///   │
     ///   ├─► FileSource returns Inexact
     ///   │     (e.g. column_in_file_schema: opener will reorder RGs at runtime)
@@ -1173,54 +1189,19 @@ impl DataSource for FileScanConfig {
                 // rebuild_with_source keeps output_ordering only when all groups
                 // are non-overlapping. If output_ordering was cleared, files
                 // overlap despite within-file ordering → downgrade to Inexact.
-                if config.output_ordering.is_empty() {
-                    Ok(SortOrderPushdownResult::Inexact {
-                        inner: Arc::new(config),
-                    })
-                } else {
-                    Ok(SortOrderPushdownResult::Exact {
-                        inner: Arc::new(config),
-                    })
-                }
-            }
-            SortOrderPushdownResult::Inexact { inner } => {
-                let mut config = self.rebuild_with_source(inner, false, order)?;
-                // `rebuild_with_source` reorders files by stats; if the
-                // post-sort files are non-overlapping AND the request now
-                // validates against the new file groups, `output_ordering`
-                // is preserved and we can upgrade back to Exact. This
-                // restores the sort-elimination behaviour that lived in
-                // the `Unsupported` → `try_sort_file_groups_by_statistics`
-                // path before #21956 routed `column_in_file_schema` cases
-                // here.
-                if config.output_ordering.is_empty() {
-                    return Ok(SortOrderPushdownResult::Inexact {
+                if !config.output_ordering.is_empty() {
+                    return Ok(SortOrderPushdownResult::Exact {
                         inner: Arc::new(config),
                     });
                 }
-                // Upgrading to Exact: the post-sort file groups are
-                // non-overlapping and each file's declared ordering
-                // re-validates, so reading the files in their natural
-                // (declared-sorted) order already yields the requested
-                // ordering — exactly like the `Unsupported` → Exact path,
-                // which reads files in natural order too.
-                //
-                // Drop the runtime row-group reorder hints the Inexact
-                // source carried (`sort_order_for_reorder` /
-                // `reverse_row_groups`) by restoring the original,
-                // hint-free source. With the `SortExec` removed those
-                // hints are not just redundant but unsafe: for a DESC
-                // request the opener sorts row groups ASC-by-min and then
-                // reverses them, which reorders two row groups within a
-                // single file that share the same `min` incorrectly
-                // (e.g. a file `[10,8,8,8]` whose row groups are
-                // `[10,8]` and `[8,8]` would stream as `8,8,10,8`).
-                // The `SortExec` used to mask this; once it is gone the
-                // reordered stream is the final, wrong answer.
-                config.file_source = Arc::clone(&self.file_source);
-                Ok(SortOrderPushdownResult::Exact {
-                    inner: Arc::new(config),
-                })
+                // An exact source may read rows back to front, which only pays
+                // off when the scan replaces the sort. With the sort kept, fall
+                // back to the source as it was, so no buffering is left under
+                // it.
+                self.inexact_pushdown(Arc::clone(&self.file_source), order)
+            }
+            SortOrderPushdownResult::Inexact { inner } => {
+                self.inexact_pushdown(inner, order)
             }
             SortOrderPushdownResult::Unsupported => {
                 self.try_sort_file_groups_by_statistics(order)
@@ -1258,16 +1239,25 @@ impl DataSource for FileScanConfig {
         Some(Arc::new(SharedWorkSource::from_config(self)) as Arc<dyn Any + Send + Sync>)
     }
 
-    /// Serialize this file scan by delegating to the concrete
-    /// [`FileSource`]'s
-    /// [`try_to_proto`](crate::file::FileSource::try_to_proto) hook, passing
-    /// `self` as the shared spine it needs to emit the base config.
+    /// Encode the shared base config alongside the concrete [`FileSource`]'s
+    /// [`FileSourceNode`](datafusion_proto_models::protobuf::FileSourceNode).
     #[cfg(feature = "proto")]
-    fn try_to_proto(
+    fn try_to_proto_source(
         &self,
         ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
-    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
-        self.file_source().try_to_proto(self, ctx)
+    ) -> Result<Option<datafusion_proto_models::protobuf::DataSourceNode>> {
+        use datafusion_proto_models::protobuf;
+        let Some(source) = self.file_source().try_to_proto_file_source(ctx)? else {
+            return Ok(None);
+        };
+        Ok(Some(protobuf::DataSourceNode {
+            source_type: Some(protobuf::data_source_node::SourceType::File(
+                protobuf::FileScanNode {
+                    base: Some(FileScanConfig::try_to_proto(self, ctx)?),
+                    source: Some(source),
+                },
+            )),
+        }))
     }
 }
 
@@ -1727,7 +1717,9 @@ mod tests {
     #[cfg(feature = "proto")]
     use datafusion_physical_plan::proto::{ExecutionPlanEncode, ExecutionPlanEncodeCtx};
     #[cfg(feature = "proto")]
-    use datafusion_proto_models::protobuf::{PhysicalExprNode, PhysicalPlanNode};
+    use datafusion_proto_models::protobuf::{
+        FileSourceNode, PhysicalExprNode, PhysicalPlanNode,
+    };
     use futures::FutureExt as _;
     use futures::StreamExt as _;
     use futures::stream;
@@ -1844,12 +1836,26 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         }
 
-        fn try_to_proto(
+        fn try_to_proto_file_source(
             &self,
-            _base: &FileScanConfig,
             _ctx: &ExecutionPlanEncodeCtx<'_>,
-        ) -> Result<Option<PhysicalPlanNode>> {
-            Ok(Some(PhysicalPlanNode::default()))
+        ) -> Result<Option<FileSourceNode>> {
+            Ok(Some(proto_hook_source_node()))
+        }
+    }
+
+    #[cfg(feature = "proto")]
+    fn proto_hook_source_node() -> FileSourceNode {
+        use datafusion_proto_models::protobuf;
+        FileSourceNode {
+            file_source_type: Some(
+                protobuf::file_source_node::FileSourceType::Extension(
+                    protobuf::ExtensionFileSourceNode {
+                        name: "proto_hook_source".to_string(),
+                        payload: vec![7],
+                    },
+                ),
+            ),
         }
     }
 
@@ -1898,7 +1904,19 @@ mod tests {
         let encoder = UnusedPlanEncoder;
         let ctx = ExecutionPlanEncodeCtx::new(&encoder);
 
-        assert_eq!(exec.try_to_proto(&ctx)?, Some(PhysicalPlanNode::default()));
+        use datafusion_proto_models::protobuf;
+        let Some(protobuf::physical_plan_node::PhysicalPlanType::DataSource(node)) =
+            exec.try_to_proto(&ctx)?.unwrap().physical_plan_type
+        else {
+            panic!("expected a DataSource node");
+        };
+        let Some(protobuf::data_source_node::SourceType::File(scan)) =
+            node.source.unwrap().source_type
+        else {
+            panic!("expected a file scan");
+        };
+        assert_eq!(scan.source, Some(proto_hook_source_node()));
+        assert_eq!(scan.base.unwrap().schema, Some(schema.as_ref().try_into()?));
         Ok(())
     }
 
@@ -2450,6 +2468,74 @@ mod tests {
             FileCompressionType::UNCOMPRESSED
         );
         assert_eq!(config.output_ordering.len(), 1);
+    }
+
+    #[test]
+    fn ordering_inference_respects_expression_adapters() -> Result<()> {
+        use datafusion_physical_expr::expressions::lit;
+        use datafusion_physical_expr_adapter::{
+            DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        };
+
+        #[derive(Debug)]
+        struct CustomAdapterFactory;
+
+        impl PhysicalExprAdapterFactory for CustomAdapterFactory {
+            fn create(
+                &self,
+                logical_file_schema: SchemaRef,
+                physical_file_schema: SchemaRef,
+            ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+                DefaultPhysicalExprAdapterFactory
+                    .create(logical_file_schema, physical_file_schema)
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let a = col("a", &schema)?;
+        let ordering = [PhysicalSortExpr::new_default(Arc::clone(&a))];
+        let required = [PhysicalSortExpr::new_default(Arc::new(BinaryExpr::new(
+            a,
+            Operator::Plus,
+            lit(1_i64),
+        )))];
+        let statistics = Statistics {
+            column_statistics: vec![
+                ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(ScalarValue::from(1_i64)))
+                    .with_max_value(Precision::Exact(ScalarValue::from(3_i64))),
+            ],
+            ..Statistics::new_unknown(&schema)
+        };
+        let default_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(DefaultPhysicalExprAdapterFactory);
+        let custom_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(CustomAdapterFactory);
+        for (factory, expected) in [
+            (None, true),
+            (Some(default_factory), true),
+            (Some(custom_factory), false),
+        ] {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(MockSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "test.parquet".to_owned(),
+                1024,
+            )])])
+            .with_output_ordering(vec![ordering.clone().into()])
+            .with_statistics(statistics.clone())
+            .with_expr_adapter(factory)
+            .build();
+            assert_eq!(
+                config.eq_properties().ordering_satisfy(required.clone())?,
+                expected,
+                "adapter: {:?}",
+                config.expr_adapter_factory,
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -3260,7 +3346,10 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("strictly ordered"), "{err}");
+        assert!(
+            err.to_string().contains("split points must be ordered"),
+            "{err}"
+        );
 
         // Test multiple partition columns
         let multiple_partition_cols = vec![
@@ -3548,6 +3637,8 @@ mod tests {
     struct ExactSortPushdownSource {
         metrics: ExecutionPlanMetricsSet,
         table_schema: TableSchema,
+        /// Whether this is the source returned by `try_pushdown_sort`.
+        pushed: bool,
     }
 
     impl ExactSortPushdownSource {
@@ -3555,6 +3646,7 @@ mod tests {
             Self {
                 metrics: ExecutionPlanMetricsSet::new(),
                 table_schema,
+                pushed: false,
             }
         }
     }
@@ -3582,7 +3674,11 @@ mod tests {
         }
 
         fn file_type(&self) -> &str {
-            "mock_exact"
+            if self.pushed {
+                "mock_exact_pushed"
+            } else {
+                "mock_exact"
+            }
         }
 
         fn try_pushdown_sort(
@@ -3590,8 +3686,10 @@ mod tests {
             _order: &[PhysicalSortExpr],
             _eq_properties: &EquivalenceProperties,
         ) -> Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+            let mut pushed = self.clone();
+            pushed.pushed = true;
             Ok(SortOrderPushdownResult::Exact {
-                inner: Arc::new(self.clone()) as Arc<dyn FileSource>,
+                inner: Arc::new(pushed) as Arc<dyn FileSource>,
             })
         }
 
@@ -3731,6 +3829,139 @@ mod tests {
             .downcast_ref::<FileScanConfig>()
             .expect("Expected FileScanConfig");
         assert!(!pushed_config.output_ordering.is_empty());
+        Ok(())
+    }
+
+    /// A source that is `Exact` for the reverse of the declared ordering
+    /// (it reads every file back to front): the files of each group are
+    /// reversed and the scan declares the reversed ordering.
+    #[test]
+    fn sort_pushdown_exact_reverse_reverses_files_and_ordering() -> Result<()> {
+        let file_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+        let table_schema = TableSchema::from(&file_schema);
+        let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
+        let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let file_groups = vec![FileGroup::new(vec![
+            make_file_with_stats("file1", 0.0, 9.0),
+            make_file_with_stats("file2", 10.0, 19.0),
+            make_file_with_stats("file3", 20.0, 30.0),
+        ])];
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+                .with_file_groups(file_groups)
+                .with_output_ordering(vec![
+                    LexOrdering::new(vec![sort_expr.clone()]).unwrap(),
+                ])
+                .build();
+
+        let reversed = sort_expr.reverse();
+        let result = config.try_pushdown_sort(std::slice::from_ref(&reversed))?;
+
+        let SortOrderPushdownResult::Exact { inner } = result else {
+            panic!("Expected Exact result, got {result:?}");
+        };
+        let pushed_config = inner
+            .downcast_ref::<FileScanConfig>()
+            .expect("Expected FileScanConfig");
+        let names: Vec<_> = pushed_config.file_groups[0]
+            .files()
+            .iter()
+            .map(|f| f.object_meta.location.as_ref())
+            .collect();
+        assert_eq!(names, ["file3", "file2", "file1"]);
+        assert_eq!(
+            pushed_config.output_ordering,
+            vec![LexOrdering::new(vec![reversed]).unwrap()]
+        );
+        Ok(())
+    }
+
+    /// Reading overlapping files back to front does not give an ordered
+    /// stream, so an `Exact` reverse claim is downgraded to `Inexact`.
+    #[test]
+    fn sort_pushdown_exact_reverse_overlapping_downgraded_to_inexact() -> Result<()> {
+        let file_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+        let table_schema = TableSchema::from(&file_schema);
+        let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
+        let sort_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let file_groups = vec![FileGroup::new(vec![
+            make_file_with_stats("file1", 0.0, 15.0),
+            make_file_with_stats("file2", 10.0, 19.0),
+        ])];
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+                .with_file_groups(file_groups)
+                .with_output_ordering(vec![
+                    LexOrdering::new(vec![sort_expr.clone()]).unwrap(),
+                ])
+                .build();
+
+        let result = config.try_pushdown_sort(&[sort_expr.reverse()])?;
+
+        let SortOrderPushdownResult::Inexact { inner } = result else {
+            panic!("Expected Inexact result, got {result:?}");
+        };
+        let pushed_config = inner
+            .downcast_ref::<FileScanConfig>()
+            .expect("Expected FileScanConfig");
+        assert!(pushed_config.output_ordering.is_empty());
+        // The sort stays, so the scan keeps the source it had rather than the
+        // one that would read every file back to front under it.
+        assert_eq!(pushed_config.file_source.file_type(), "mock_exact");
+        Ok(())
+    }
+
+    /// A source can be `Exact` for a request that only equivalence reasoning
+    /// recognises as the reverse of the declared ordering, here
+    /// `a DESC NULLS LAST` on a non-nullable `a` declared `a ASC NULLS LAST`.
+    /// The scan reverses its files and orderings for it just as for a literal
+    /// reverse.
+    #[test]
+    fn sort_pushdown_exact_reverse_by_equivalence() -> Result<()> {
+        let file_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
+        let table_schema = TableSchema::from(&file_schema);
+        let file_source = Arc::new(ExactSortPushdownSource::new(table_schema));
+        let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let asc_nulls_last = PhysicalSortExpr::new(
+            Arc::clone(&column),
+            arrow::compute::SortOptions::new(false, false),
+        );
+        let file_groups = vec![FileGroup::new(vec![
+            make_file_with_stats("file1", 0.0, 9.0),
+            make_file_with_stats("file2", 10.0, 19.0),
+        ])];
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+                .with_file_groups(file_groups)
+                .with_output_ordering(vec![
+                    LexOrdering::new(vec![asc_nulls_last.clone()]).unwrap(),
+                ])
+                .build();
+        let desc_nulls_last =
+            PhysicalSortExpr::new(column, arrow::compute::SortOptions::new(true, false));
+
+        let result = config.try_pushdown_sort(&[desc_nulls_last])?;
+
+        let SortOrderPushdownResult::Exact { inner } = result else {
+            panic!("Expected Exact result, got {result:?}");
+        };
+        let pushed_config = inner
+            .downcast_ref::<FileScanConfig>()
+            .expect("Expected FileScanConfig");
+        let names: Vec<_> = pushed_config.file_groups[0]
+            .files()
+            .iter()
+            .map(|f| f.object_meta.location.as_ref())
+            .collect();
+        assert_eq!(names, ["file2", "file1"]);
+        assert_eq!(
+            pushed_config.output_ordering,
+            vec![LexOrdering::new(vec![asc_nulls_last.reverse()]).unwrap()]
+        );
+        assert_eq!(pushed_config.file_source.file_type(), "mock_exact_pushed");
         Ok(())
     }
 

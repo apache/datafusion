@@ -23,6 +23,10 @@ For a deeper background on optimizer architecture and rule types and predicates,
 [Using Ordering for Better Plans in Apache DataFusion], and
 [Dynamic Filters: Passing Information Between Operators During Execution for 25x Faster Queries].
 
+The physical optimizer's reasoning about sort orders, equivalent expressions,
+and constants is implemented by [`EquivalenceProperties`], whose documentation
+explains the details.
+
 [`optimizerrule`]: https://docs.rs/datafusion/latest/datafusion/optimizer/trait.OptimizerRule.html
 [`physicaloptimizerrule`]: https://docs.rs/datafusion/latest/datafusion/physical_optimizer/trait.PhysicalOptimizerRule.html
 [optimizing sql (and dataframes) in datafusion, part 1]: https://datafusion.apache.org/blog/2025/06/15/optimizing-sql-dataframes-part-one
@@ -32,6 +36,7 @@ For a deeper background on optimizer architecture and rule types and predicates,
 [`analyzer`]: https://docs.rs/datafusion/latest/datafusion/optimizer/struct.Analyzer.html#built-in-analyzer-rules
 [`optimizer`]: https://docs.rs/datafusion/latest/datafusion/optimizer/struct.Optimizer.html#built-in-optimizer-rules
 [`physicaloptimizer`]: https://docs.rs/datafusion/latest/datafusion/physical_optimizer/optimizer/struct.PhysicalOptimizer.html#built-in-physical-optimizer-rules
+[`equivalenceproperties`]: https://docs.rs/datafusion/latest/datafusion/physical_expr/struct.EquivalenceProperties.html
 [`logicalplan`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.LogicalPlan.html
 
 ## Running the Optimizer
@@ -159,7 +164,7 @@ Do not let two rules compete. Give one rule precedence, make the competing rule 
 
 There are two such decisions today:
 
-- `PushDownFilter` yields to a _pure extraction projection_. A pure extraction projection is a projection whose expressions are only `__datafusion_extracted_N` aliases and pass-through columns. `ExtractLeafExpressions` creates it, and `PushDownLeafProjections` moves it towards the leaves. `PushDownFilter` does not move a filter below such a projection, so the projection stays next to the scan. A Parquet scan then merges the projection into the file projection and reads only the struct leaf. The filter loses nothing, because `PushDownFilter` records the predicate in `TableScan::filters` in the pass that runs before the extraction projection exists. See [issue #14540](https://github.com/apache/datafusion/issues/14540).
+- `PushDownFilter` yields to a _pure extraction projection_. A pure extraction projection is a projection whose expressions are only `__datafusion_extracted_N` aliases and pass-through columns. `ExtractLeafExpressions` creates it, and `PushDownLeafProjections` moves it towards the leaves. `PushDownFilter` does not move a filter below such a projection, so the projection stays next to the scan. A Parquet scan then merges the projection into the file projection and reads only the struct leaf. The filter loses nothing, because its predicates still reach `TableScan::filters`. Usually `PushDownFilter` records them in the pass that runs before the extraction projection exists. A filter that reaches the projection later, for example when a rewrite puts a filter on an optimized plan and optimizes it again, does not move, but `PushDownFilter` offers its pass-through predicates to the scan directly below the projection. See [issue #14540](https://github.com/apache/datafusion/issues/14540).
 - `PushDownLeafProjections` yields to `OptimizeProjections`. When the extraction projection cannot move below the input of a projection, for example a `TableScan` or an `Aggregate`, `PushDownLeafProjections` leaves the projection unchanged. A split in place would give a recovery projection over an extraction projection on the same input, which `OptimizeProjections` merges back. The source absorbs the leaf expressions of the original projection just as well. See [PR #26085](https://github.com/apache/datafusion/pull/26085).
 
 ### Expression Naming

@@ -1,0 +1,8 @@
+# external_aggr Q2 at 32M. Output size is 100% of lineitem: every row is its own group.
+
+template sql_benchmarks/external_aggr/external_aggr.benchmark.template
+QPAD=08
+QUERY=SELECT count(*) FROM (SELECT DISTINCT l_orderkey, l_suppkey FROM lineitem)
+EXPECTED=6000000
+LIMIT=${EXTERNAL_AGGR_LIMIT:-32M}
+POOL=${EXTERNAL_AGGR_POOL:-fair}

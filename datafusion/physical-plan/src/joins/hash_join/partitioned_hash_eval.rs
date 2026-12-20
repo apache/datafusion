@@ -4,10 +4,11 @@
 
 //! Hash computation and hash table lookup expressions for dynamic filtering
 
-use std::{fmt::Display, hash::Hash, sync::Arc};
+use std::{fmt::Display, hash::Hash, ops::Range, sync::Arc};
 
 use arrow::{
-    array::{ArrayRef, BooleanArray, BooleanBufferBuilder, UInt64Array},
+    array::{ArrayRef, BooleanArray, BooleanBufferBuilder, UInt32Array, UInt64Array},
+    compute::take_arrays,
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
@@ -18,6 +19,7 @@ use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
 
+use crate::joins::join_index::ReservedJoinIndex;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::joins::{Map, ReservedMap};
 use crate::repartition::RangeExpr;
@@ -57,9 +59,8 @@ impl SeededRandomState {
 /// This expression computes the hash of join key columns using a specific RandomState.
 /// It returns a UInt64Array containing the hash values.
 ///
-/// This is used for:
-/// - Computing routing hashes (with RepartitionExec's 0,0,0,0 seeds)
-/// - Computing lookup hashes (with HashJoin's 'J','O','I','N' seeds)
+/// The hash join does not build this expression. It exists so that
+/// `datafusion-proto` can still decode serialized plans that contain it.
 pub struct HashExpr {
     /// Columns to hash
     on_columns: Vec<PhysicalExprRef>,
@@ -258,7 +259,61 @@ impl HashExpr {
     }
 }
 
-/// Physical expression that checks join keys in a [`Map`] (hash table or array map).
+pub(crate) enum MembershipProbe<'a> {
+    Hashes(&'a [u64]),
+    Keys(&'a [ArrayRef]),
+}
+
+/// Batched membership backed by an immutable build and its memory reservation.
+/// The caller supplies hashes or keys according to `uses_hashes`.
+pub(crate) trait JoinMembership: Send + Sync {
+    fn uses_hashes(&self) -> bool;
+    fn contains(&self, probe: MembershipProbe<'_>) -> Result<BooleanArray>;
+    /// Stable identity of the underlying build, even across ownership wrappers.
+    fn identity(&self) -> *const ();
+}
+
+impl JoinMembership for ReservedMap {
+    fn uses_hashes(&self) -> bool {
+        matches!(&**self, Map::HashMap(_))
+    }
+
+    fn contains(&self, probe: MembershipProbe<'_>) -> Result<BooleanArray> {
+        match (&**self, probe) {
+            (Map::HashMap(map), MembershipProbe::Hashes(hashes)) => {
+                Ok(map.contain_hashes(hashes))
+            }
+            (Map::ArrayMap(map), MembershipProbe::Keys(keys)) => map.contain_keys(keys),
+            _ => internal_err!("Membership probe type does not match the build map"),
+        }
+    }
+
+    fn identity(&self) -> *const () {
+        std::ptr::from_ref::<Map>(self).cast()
+    }
+}
+
+impl JoinMembership for ReservedJoinIndex {
+    fn uses_hashes(&self) -> bool {
+        !self.is_dense()
+    }
+
+    fn contains(&self, probe: MembershipProbe<'_>) -> Result<BooleanArray> {
+        match probe {
+            MembershipProbe::Hashes(hashes) if self.uses_hashes() => {
+                Ok(self.contain_hashes(hashes))
+            }
+            MembershipProbe::Keys(keys) if !self.uses_hashes() => self.contain_keys(keys),
+            _ => internal_err!("Membership probe type does not match the join index"),
+        }
+    }
+
+    fn identity(&self) -> *const () {
+        std::ptr::from_ref(self).cast()
+    }
+}
+
+/// Physical expression that checks join keys against immutable build-side membership.
 ///
 /// Returns a [`BooleanArray`] indicating if join keys (from `on_columns`) exist in the map.
 // TODO: rename to MapLookupExpr
@@ -279,14 +334,15 @@ pub struct HashTableLookupExpr {
 #[derive(Clone)]
 enum Lookup {
     /// One map holding every build key, probed directly with no routing.
-    Single(Arc<ReservedMap>),
-    /// One hash table per build partition of a `Partitioned` join, `None` where
-    /// the partition is empty. A key is only ever built into the partition its
-    /// key routes to, so each probe row is looked up in that partition's table
-    /// alone: no `CASE` over per-partition filters, and no merged table.
+    Single(Arc<dyn JoinMembership>),
+    /// One map (a hash table or an array map) per build partition of a
+    /// `Partitioned` join, `None` where the partition is empty. A key is only
+    /// ever built into the partition its key routes to, so each probe row is
+    /// looked up in that partition's map alone: no `CASE` over per-partition
+    /// filters, and no merged map.
     Routed {
         router: PartitionRouter,
-        maps: Arc<[Option<Arc<ReservedMap>>]>,
+        maps: Arc<[Option<Arc<dyn JoinMembership>>]>,
     },
 }
 
@@ -351,9 +407,9 @@ impl HashTableLookupExpr {
     /// * `pruning_bitmap` - key-range summary covering every partition's keys
     ///   for pruning only, or `None`
     ///
-    /// A single non-empty map is probed directly without routing, so it may be
-    /// any [`Map`] and `router` is ignored. Otherwise `router` is required and
-    /// every map must be a [`Map::HashMap`].
+    /// When `maps` has exactly one entry, that map is probed directly without
+    /// routing and `router` is ignored. Otherwise `router` is required, even if
+    /// only one entry is non-empty.
     ///
     /// # Public Only for Internal Use:
     /// `datafusion-proto` tests require this constructor, but it is not part of
@@ -369,7 +425,11 @@ impl HashTableLookupExpr {
     ) -> Result<Self> {
         let maps = maps
             .into_iter()
-            .map(|map| map.map(ReservedMap::unreserved).map(Arc::new))
+            .map(|map| {
+                map.map(|map| {
+                    Arc::new(ReservedMap::unreserved(map)) as Arc<dyn JoinMembership>
+                })
+            })
             .collect();
         Self::new_reserved(
             on_columns,
@@ -387,7 +447,7 @@ impl HashTableLookupExpr {
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
         router: Option<PartitionRouter>,
-        maps: Vec<Option<Arc<ReservedMap>>>,
+        maps: Vec<Option<Arc<dyn JoinMembership>>>,
         description: String,
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Result<Self> {
@@ -399,20 +459,10 @@ impl HashTableLookupExpr {
                     "a lookup over anything but one non-empty map needs a partition router"
                 );
             }
-            (Some(router), _) => {
-                if maps.iter().flatten().any(|map| {
-                    let map: &Map = map;
-                    !matches!(map, Map::HashMap(_))
-                }) {
-                    return internal_err!(
-                        "routed lookups only support hash table partitions"
-                    );
-                }
-                Lookup::Routed {
-                    router,
-                    maps: maps.into(),
-                }
-            }
+            (Some(router), _) => Lookup::Routed {
+                router,
+                maps: maps.into(),
+            },
         };
         Ok(Self {
             on_columns,
@@ -428,61 +478,98 @@ impl HashTableLookupExpr {
         self.pruning_bitmap.as_ref()
     }
 
-    /// Membership of each row of `keys` in the hash table of its routed partition.
+    /// Membership of each row of `keys` in the map of its routed partition.
     fn evaluate_routed(
         &self,
         keys: &[ArrayRef],
         router: &PartitionRouter,
-        maps: &[Option<Arc<ReservedMap>>],
+        maps: &[Option<Arc<dyn JoinMembership>>],
     ) -> Result<BooleanArray> {
         let num_rows = keys[0].len();
         let mut partition_ids = Vec::with_capacity(num_rows);
         router.route(keys, maps.len(), &mut partition_ids)?;
 
-        with_hashes(keys, self.random_state.random_state(), |hashes| {
-            // Counting sort of the rows by partition, so each table is probed
-            // once per batch over a contiguous run of its rows' hashes.
-            let mut starts = vec![0usize; maps.len() + 1];
-            for &id in &partition_ids {
-                starts[id as usize + 1] += 1;
-            }
-            for i in 0..maps.len() {
-                starts[i + 1] += starts[i];
-            }
-            let mut next = starts.clone();
-            let mut rows = vec![0u32; num_rows];
-            let mut sorted_hashes = vec![0u64; num_rows];
-            for (row, (&id, &hash)) in partition_ids.iter().zip(hashes).enumerate() {
-                let slot = &mut next[id as usize];
-                rows[*slot] = row as u32;
-                sorted_hashes[*slot] = hash;
-                *slot += 1;
-            }
+        let (starts, rows) = sort_rows_by_partition(&partition_ids, maps.len());
+        let maps: Vec<Option<&dyn JoinMembership>> =
+            maps.iter().map(Option::as_deref).collect();
+        let probe_values = |map: &dyn JoinMembership, run: Range<usize>| {
+            let indices = UInt32Array::from(rows[run].to_vec());
+            let keys = take_arrays(keys, &indices, None)?;
+            map.contains(MembershipProbe::Keys(&keys))
+        };
 
-            let mut matched = BooleanBufferBuilder::new(num_rows);
-            matched.append_n(num_rows, false);
-            for (partition, map) in maps.iter().enumerate() {
-                // An empty partition holds no key, so its rows stay unmatched.
-                let Some(map) = map else { continue };
-                let map: &Map = map;
-                let Map::HashMap(map) = map else {
-                    return internal_err!(
-                        "routed lookups only support hash table partitions"
-                    );
-                };
-                let run = starts[partition]..starts[partition + 1];
-                if run.is_empty() {
-                    continue;
+        // Value-keyed maps do not need a second hash computation after routing.
+        if maps.iter().flatten().all(|map| !map.uses_hashes()) {
+            return probe_runs(&maps, &starts, &rows, probe_values);
+        }
+
+        with_hashes(keys, self.random_state.random_state(), |hashes| {
+            let sorted_hashes: Vec<u64> =
+                rows.iter().map(|&row| hashes[row as usize]).collect();
+            probe_runs(&maps, &starts, &rows, |map, run| {
+                if map.uses_hashes() {
+                    map.contains(MembershipProbe::Hashes(&sorted_hashes[run]))
+                } else {
+                    probe_values(map, run)
                 }
-                let hits = map.contain_hashes(&sorted_hashes[run.clone()]);
-                for hit in hits.values().set_indices() {
-                    matched.set_bit(rows[run.start + hit] as usize, true);
-                }
-            }
-            Ok(BooleanArray::new(matched.finish(), None))
+            })
         })
     }
 }
+
+/// Counting sort of the row indices by partition, so each table is probed once
+/// per batch over a contiguous run of its rows.
+///
+/// Returns `(starts, rows)`. The rows of partition `p` are
+/// `rows[starts[p]..starts[p + 1]]`.
+fn sort_rows_by_partition(
+    partition_ids: &[u64],
+    num_partitions: usize,
+) -> (Vec<usize>, Vec<u32>) {
+    let mut starts = vec![0usize; num_partitions + 1];
+    for &id in partition_ids {
+        starts[id as usize + 1] += 1;
+    }
+    for i in 0..num_partitions {
+        starts[i + 1] += starts[i];
+    }
+    let mut next = starts.clone();
+    let mut rows = vec![0u32; partition_ids.len()];
+    for (row, &id) in partition_ids.iter().enumerate() {
+        let slot = &mut next[id as usize];
+        rows[*slot] = row as u32;
+        *slot += 1;
+    }
+    (starts, rows)
+}
+
+/// Probes each partition's map over its run of sorted rows and scatters the
+/// hits back to the original row order.
+///
+/// `probe` returns one membership bit per row of the run it receives.
+fn probe_runs<M: Copy>(
+    maps: &[Option<M>],
+    starts: &[usize],
+    rows: &[u32],
+    mut probe: impl FnMut(M, Range<usize>) -> Result<BooleanArray>,
+) -> Result<BooleanArray> {
+    let mut matched = BooleanBufferBuilder::new(rows.len());
+    matched.append_n(rows.len(), false);
+    for (partition, map) in maps.iter().enumerate() {
+        // An empty partition holds no key, so its rows stay unmatched.
+        let Some(map) = *map else { continue };
+        let run = starts[partition]..starts[partition + 1];
+        if run.is_empty() {
+            continue;
+        }
+        let hits = probe(map, run.clone())?;
+        for hit in hits.values().set_indices() {
+            matched.set_bit(rows[run.start + hit] as usize, true);
+        }
+    }
+    Ok(BooleanArray::new(matched.finish(), None))
+}
+
 impl std::fmt::Debug for HashTableLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let cols = self
@@ -538,7 +625,7 @@ impl Lookup {
     /// created together with its maps, so the maps identify it as well.
     fn identity(&self) -> *const () {
         match self {
-            Lookup::Single(map) => std::ptr::from_ref::<Map>(map).cast(),
+            Lookup::Single(map) => map.identity(),
             Lookup::Routed { maps, .. } => Arc::as_ptr(maps).cast(),
         }
     }
@@ -580,29 +667,21 @@ impl PhysicalExpr for HashTableLookupExpr {
         // Evaluate columns
         let join_keys = evaluate_columns(&self.on_columns, batch)?;
 
-        match &self.lookup {
+        let array = match &self.lookup {
             Lookup::Single(map) => {
-                let map: &Map = map;
-                match map {
-                    Map::HashMap(map) => with_hashes(
-                        &join_keys,
-                        self.random_state.random_state(),
-                        |hashes| {
-                            let array = map.contain_hashes(hashes);
-                            Ok(ColumnarValue::Array(Arc::new(array)))
-                        },
-                    ),
-                    Map::ArrayMap(map) => {
-                        let array = map.contain_keys(&join_keys)?;
-                        Ok(ColumnarValue::Array(Arc::new(array)))
-                    }
+                if map.uses_hashes() {
+                    with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
+                        map.contains(MembershipProbe::Hashes(hashes))
+                    })
+                } else {
+                    map.contains(MembershipProbe::Keys(&join_keys))
                 }
             }
             Lookup::Routed { router, maps } => {
-                let array = self.evaluate_routed(&join_keys, router, maps)?;
-                Ok(ColumnarValue::Array(Arc::new(array)))
+                self.evaluate_routed(&join_keys, router, maps)
             }
-        }
+        }?;
+        Ok(ColumnarValue::Array(Arc::new(array)))
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(
@@ -625,8 +704,8 @@ impl PhysicalExpr for HashTableLookupExpr {
             pruning_bitmap: _,
         } = self;
 
-        // HashTableLookupExpr holds a runtime Arc<Map> (the build-side hash
-        // table) that cannot be serialized, so it is replaced with lit(true).
+        // HashTableLookupExpr holds runtime build-side membership tables that
+        // cannot be serialized, so it is replaced with lit(true).
         //
         // Dynamic filtering is a performance optimisation only — replacing the
         // lookup with lit(true) preserves correctness by allowing all rows
@@ -668,7 +747,9 @@ fn evaluate_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joins::array_map::ArrayMap;
     use crate::joins::join_hash_map::JoinHashMapU32;
+    use arrow::array::AsArray;
     use datafusion_common::ScalarValue;
     use datafusion_physical_expr::expressions::Column;
     use std::collections::hash_map::DefaultHasher;
@@ -1140,7 +1221,7 @@ mod tests {
         )]));
         let batch = RecordBatch::try_new(schema, vec![Arc::clone(probe)])?;
         let matched = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
-        Ok(arrow::array::AsArray::as_boolean(&matched).clone())
+        Ok(matched.as_boolean().clone())
     }
 
     /// A hash table of `keys`, hashed with `random_state` as the build side
@@ -1152,6 +1233,115 @@ mod tests {
         let mut map = JoinHashMapU32::with_capacity(keys.len());
         map.update_from_iter(Box::new(hashes.iter().enumerate()), 0);
         Ok(Arc::new(Map::HashMap(Box::new(map))))
+    }
+
+    /// An array map of `keys`, as a dense build side gets.
+    fn array_map(keys: &ArrayRef) -> Result<Arc<Map>> {
+        let values = keys.as_primitive::<arrow::datatypes::Int32Type>();
+        let key = |value: Option<i32>| {
+            ArrayMap::key_to_u64(&ScalarValue::Int32(value)).expect("Int32 key")
+        };
+        let min = key(arrow::compute::min(values));
+        let max = key(arrow::compute::max(values));
+        Ok(Arc::new(Map::ArrayMap(ArrayMap::try_new(keys, min, max)?)))
+    }
+
+    #[rstest::rstest]
+    #[case::array_map(false, false)]
+    #[case::dense_index(true, false)]
+    #[cfg_attr(not(feature = "force_hash_collisions"), case::mixed_index(true, true))]
+    fn routed_lookup_dense_and_mixed_maps(
+        #[case] use_index: bool,
+        #[case] mixed: bool,
+    ) -> Result<()> {
+        use crate::joins::join_index::{JoinIndexMap, ReservedJoinIndex};
+        use crate::repartition::{BatchPartitioner, REPARTITION_RANDOM_STATE};
+        use datafusion_common::NullEquality;
+        use datafusion_execution::memory_pool::{
+            MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        };
+
+        let column: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "a",
+            DataType::Int32,
+            false,
+        )]));
+        let build: ArrayRef =
+            Arc::new(arrow::array::Int32Array::from(vec![1, 2, 3, 5, 8, 13, 21]));
+        let num_partitions = 4;
+        let mut maps = vec![None; num_partitions];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let random_state = SeededRandomState::with_seed(1);
+        let mut index_layouts = [false; 2];
+        BatchPartitioner::new_hash_partitioner(
+            vec![Arc::clone(&column)],
+            num_partitions,
+            crate::metrics::Time::new(),
+        )?
+        .partition(
+            RecordBatch::try_new(schema, vec![build])?,
+            |partition, batch| {
+                let values = batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int32Type>();
+                let min = arrow::compute::min(values).expect("nonempty partition") as u64;
+                let max = arrow::compute::max(values).expect("nonempty partition") as u64;
+                let reservation =
+                    MemoryConsumer::new("routed lookup test").register(&pool);
+                let map: Arc<dyn JoinMembership> = if use_index {
+                    let dense = !mixed || partition % 2 == 0;
+                    index_layouts[usize::from(dense)] = true;
+                    let index = JoinIndexMap::try_new(
+                        batch.columns(),
+                        random_state.random_state(),
+                        NullEquality::NullEqualsNothing,
+                        dense.then_some((min, max)),
+                        batch.num_rows(),
+                        &reservation,
+                    )?;
+                    Arc::new(ReservedJoinIndex::new(index, reservation))
+                } else {
+                    reservation.try_grow(ArrayMap::estimate_memory_size(
+                        min,
+                        max,
+                        batch.num_rows(),
+                    ))?;
+                    let map =
+                        Map::ArrayMap(ArrayMap::try_new(batch.column(0), min, max)?);
+                    Arc::new(ReservedMap::new(map, reservation))
+                };
+                maps[partition] = Some(map);
+                Ok(())
+            },
+        )?;
+        if mixed {
+            assert_eq!(index_layouts, [true, true]);
+        }
+        let routed = HashTableLookupExpr::new_reserved(
+            vec![column],
+            random_state,
+            Some(PartitionRouter::Hash(REPARTITION_RANDOM_STATE)),
+            maps,
+            "routed".to_string(),
+            None,
+        )?;
+
+        let probe: ArrayRef = Arc::new(arrow::array::Int32Array::from(vec![
+            Some(0),
+            Some(1),
+            None,
+            Some(4),
+            Some(5),
+            Some(13),
+            Some(20),
+            Some(21),
+        ]));
+        assert_eq!(
+            lookup(&routed, &probe)?,
+            BooleanArray::from(vec![false, true, false, false, true, true, false, true])
+        );
+        Ok(())
     }
 
     /// One randomly generated scenario, see [`routed_lookup_fuzz`].
@@ -1195,7 +1385,16 @@ mod tests {
         .partition(
             RecordBatch::try_new(schema, vec![Arc::clone(&build)])?,
             |partition, batch| {
-                maps[partition] = Some(hash_table(batch.column(0), &random_state)?);
+                // Half the partitions build an array map, as dense keys would. Under
+                // forced collisions a hash table matches every key, so an array
+                // map would disagree with the single-table reference below.
+                let dense =
+                    cfg!(not(feature = "force_hash_collisions")) && rng.random_bool(0.5);
+                maps[partition] = Some(if dense {
+                    array_map(batch.column(0))?
+                } else {
+                    hash_table(batch.column(0), &random_state)?
+                });
                 Ok(())
             },
         )?;
