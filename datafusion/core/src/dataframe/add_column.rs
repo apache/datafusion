@@ -10,7 +10,6 @@ use super::DataFrame;
 use crate::datasource::{TableProvider, provider_as_source, source_as_provider};
 use crate::error::Result;
 use crate::execution::context::{SessionState, TaskContext};
-use crate::execution::session_state::SessionStateBuilder;
 use crate::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType};
 use crate::physical_expr::EquivalenceProperties;
 use crate::physical_plan::{
@@ -261,11 +260,15 @@ impl TableProvider for AddColumnProvider {
             .ok_or_else(|| {
                 internal_datafusion_err!("AddColumnProvider requires a SessionState")
             })?;
-        let config = state.config().clone().with_target_partitions(1);
-        let single_partition_state =
-            SessionStateBuilder::new_from_existing(state.clone())
-                .with_config(config)
-                .build();
+        // Clone the state and change only this option. Rebuilding it through
+        // `SessionStateBuilder` would register a fresh default catalog in the
+        // catalog list the clone shares with the session.
+        let mut single_partition_state = state.clone();
+        single_partition_state
+            .config_mut()
+            .options_mut()
+            .execution
+            .target_partitions = 1;
         let input = single_partition_state
             .create_physical_plan(&self.input)
             .await?;

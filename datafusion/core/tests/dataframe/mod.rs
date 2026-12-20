@@ -8218,6 +8218,25 @@ fn test_with_array_column_nullability() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_with_array_column_keeps_registered_tables() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", id_batches(3, 3)?.remove(0))?;
+    let tags: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+
+    let batches = ctx
+        .table("t")
+        .await?
+        .with_array_column("tag", tags)?
+        .collect()
+        .await?;
+    assert_eq!(column_values(&batches, "tag"), vec![10, 20, 30]);
+
+    // Planning the input sub-plan must not touch the session's catalog.
+    assert_eq!(ctx.table("t").await?.count().await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_copy_schema() -> Result<()> {
     let tmp_dir = TempDir::new()?;
 
