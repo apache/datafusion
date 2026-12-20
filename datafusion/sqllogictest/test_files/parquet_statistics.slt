@@ -48,7 +48,7 @@ EXPLAIN SELECT * FROM test_table WHERE column1 = 1;
 physical_plan
 01)FilterExec: column1@0 = 1, statistics=[Rows=Inexact(1), Bytes=Inexact(8), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(1)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(8))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@2 != row_count@3 AND column1_min@0 <= 1 AND 1 <= column1_max@1, required_guarantees=[column1 in (1)], statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@3 != row_count@4 AND column1_min@0 <= 1 AND 1 <= column1_max@1 AND column1_contained@2, required_guarantees=[column1 in (1)], statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
 
 # cleanup
 statement ok
@@ -73,7 +73,7 @@ EXPLAIN SELECT * FROM test_table WHERE column1 = 1;
 physical_plan
 01)FilterExec: column1@0 = 1, statistics=[Rows=Inexact(1), Bytes=Inexact(8), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(1)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(8))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@2 != row_count@3 AND column1_min@0 <= 1 AND 1 <= column1_max@1, required_guarantees=[column1 in (1)], statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@3 != row_count@4 AND column1_min@0 <= 1 AND 1 <= column1_max@1 AND column1_contained@2, required_guarantees=[column1 in (1)], statistics=[Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(24))]]
 
 # cleanup
 statement ok
@@ -98,7 +98,7 @@ EXPLAIN SELECT * FROM test_table WHERE column1 = 1;
 physical_plan
 01)FilterExec: column1@0 = 1, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(1)) Null=Exact(0) Distinct=Inexact(1))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:)]]
-03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/1.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@2 != row_count@3 AND column1_min@0 <= 1 AND 1 <= column1_max@1, required_guarantees=[column1 in (1)], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:)]]
+03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/test_table/1.parquet]]}, projection=[column1], file_type=parquet, predicate=column1@0 = 1, pruning_predicate=column1_null_count@3 != row_count@4 AND column1_min@0 <= 1 AND 1 <= column1_max@1 AND column1_contained@2, required_guarantees=[column1 in (1)], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:)]]
 
 # cleanup
 statement ok
@@ -141,7 +141,7 @@ EXPLAIN SELECT i8 FROM typed_table WHERE i8 = 2;
 physical_plan
 01)FilterExec: i8@0 = 2, statistics=[Rows=Inexact(1), Bytes=Inexact(1), [(Col[0]: Min=Exact(Int8(2)) Max=Exact(Int8(2)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(1))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(5), Bytes=Inexact(5), [(Col[0]: Min=Inexact(Int8(1)) Max=Inexact(Int8(5)) Null=Inexact(0) ScanBytes=Inexact(5))]]
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[i8], file_type=parquet, predicate=i8@0 = 2, pruning_predicate=i8_null_count@2 != row_count@3 AND i8_min@0 <= 2 AND 2 <= i8_max@1, required_guarantees=[i8 in (2)], statistics=[Rows=Inexact(5), Bytes=Inexact(5), [(Col[0]: Min=Inexact(Int8(1)) Max=Inexact(Int8(5)) Null=Inexact(0) ScanBytes=Inexact(5))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[i8], file_type=parquet, predicate=i8@0 = 2, pruning_predicate=i8_null_count@3 != row_count@4 AND i8_min@0 <= 2 AND 2 <= i8_max@1 AND i8_contained@2, required_guarantees=[i8 in (2)], statistics=[Rows=Inexact(5), Bytes=Inexact(5), [(Col[0]: Min=Inexact(Int8(1)) Max=Inexact(Int8(5)) Null=Inexact(0) ScanBytes=Inexact(5))]]
 
 # Int64 equality
 query TT
@@ -150,7 +150,7 @@ EXPLAIN SELECT i64 FROM typed_table WHERE i64 = 2;
 physical_plan
 01)FilterExec: i64@0 = 2, statistics=[Rows=Inexact(1), Bytes=Inexact(8), [(Col[0]: Min=Exact(Int64(2)) Max=Exact(Int64(2)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(8))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[i64], file_type=parquet, predicate=i64@1 = 2, pruning_predicate=i64_null_count@2 != row_count@3 AND i64_min@0 <= 2 AND 2 <= i64_max@1, required_guarantees=[i64 in (2)], statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[i64], file_type=parquet, predicate=i64@1 = 2, pruning_predicate=i64_null_count@3 != row_count@4 AND i64_min@0 <= 2 AND 2 <= i64_max@1 AND i64_contained@2, required_guarantees=[i64 in (2)], statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
 
 # Float32 equality
 query TT
@@ -168,7 +168,7 @@ EXPLAIN SELECT f64 FROM typed_table WHERE 2.5 = f64;
 physical_plan
 01)FilterExec: f64@0 = 2.5, statistics=[Rows=Inexact(1), Bytes=Inexact(1), [(Col[0]: Min=Exact(Float64(2.5)) Max=Exact(Float64(2.5)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(1))]]
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Float64(1.5)) Max=Inexact(Float64(5.5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[f64], file_type=parquet, predicate=f64@3 = 2.5, pruning_predicate=f64_null_count@2 != row_count@3 AND f64_min@0 <= 2.5 AND 2.5 <= f64_max@1, required_guarantees=[f64 in (2.5)], statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Float64(1.5)) Max=Inexact(Float64(5.5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/typed_table.parquet]]}, projection=[f64], file_type=parquet, predicate=f64@3 = 2.5, pruning_predicate=f64_null_count@3 != row_count@4 AND f64_min@0 <= 2.5 AND 2.5 <= f64_max@1 AND f64_contained@2, required_guarantees=[f64 in (2.5)], statistics=[Rows=Inexact(5), Bytes=Inexact(40), [(Col[0]: Min=Inexact(Float64(1.5)) Max=Inexact(Float64(5.5)) Null=Inexact(0) ScanBytes=Inexact(40))]]
 
 statement ok
 DROP TABLE typed_table;
@@ -518,14 +518,14 @@ EXPLAIN SELECT size FROM part WHERE size = 15;
 ----
 physical_plan
 01)FilterExec: size@0 = 15, statistics=[Rows=Inexact(20), Bytes=Inexact(80), [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(80))]]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size], file_type=parquet, predicate=size@0 = 15, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Inexact(4000), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size], file_type=parquet, predicate=size@0 = 15, pruning_predicate=size_null_count@3 != row_count@4 AND size_min@0 <= 15 AND 15 <= size_max@1 AND size_contained@2, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Inexact(4000), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000))]]
 
 query TT
 EXPLAIN SELECT size FROM part WHERE size = 15 AND kind LIKE '%BRASS%';
 ----
 physical_plan
 01)FilterExec: size@0 = 15 AND kind@1 LIKE %BRASS%, projection=[size@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Exact(Int32(15)) Max=Exact(Int32(15)) Null=Exact(0) Distinct=Inexact(1) ScanBytes=Inexact(16))]]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@2 != row_count@3 AND size_min@0 <= 15 AND 15 <= size_max@1, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/part.parquet]]}, projection=[size, kind], file_type=parquet, predicate=size@0 = 15 AND kind@1 LIKE %BRASS%, pruning_predicate=size_null_count@3 != row_count@4 AND size_min@0 <= 15 AND 15 <= size_max@1 AND size_contained@2, required_guarantees=[size in (15)], statistics=[Rows=Inexact(1000), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(50)) Null=Inexact(0) ScanBytes=Inexact(4000)),(Col[1]: Min=Inexact(Utf8View("POLISHED BRASS")) Max=Inexact(Utf8View("STEEL")) Null=Inexact(0) ScanBytes=Inexact(80))]]
 
 statement ok
 DROP TABLE part;
