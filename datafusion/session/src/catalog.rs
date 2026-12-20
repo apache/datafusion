@@ -6,6 +6,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::schema::CreateOutcome;
 pub use crate::schema::SchemaProvider;
 use crate::session::Session;
 use async_trait::async_trait;
@@ -151,25 +152,27 @@ pub trait CatalogProvider: Any + Debug + Sync + Send {
     /// missing schema.
     fn schema(&self, name: &str) -> Result<Option<Arc<dyn SchemaProvider>>>;
 
-    /// Creates the `name` schema for `CREATE SCHEMA`, and returns it.
+    /// Creates the `name` schema for `CREATE SCHEMA`.
     ///
     /// Override this in a catalog that stores its schemas elsewhere, such as a
-    /// remote catalog, to create the schema there. DataFusion checks that
-    /// `name` does not exist first, with [`Self::schema`], and handles
-    /// `IF NOT EXISTS`. Another client may create `name` in between, so return
-    /// an error if it exists.
+    /// remote catalog, to create the schema there. Later statements find it
+    /// only if [`Self::schema`] returns it.
     ///
-    /// The default returns `Ok(None)`: DataFusion then creates an in-memory
-    /// schema and adds it with [`Self::register_schema`]. DataFusion uses the
-    /// returned schema only to tell it from `None`, so later statements find
-    /// it only if [`Self::schema`] returns it.
+    /// DataFusion checks that `name` does not exist first, with
+    /// [`Self::schema`]. It can still exist: another client may have created it
+    /// in between, or [`Self::schema`] may answer from a list loaded earlier.
+    /// Return [`CreateOutcome::AlreadyExists`] then, and DataFusion handles
+    /// `IF NOT EXISTS`.
+    ///
+    /// The default returns [`CreateOutcome::NotHandled`]: DataFusion then
+    /// creates an in-memory schema and adds it with [`Self::register_schema`].
     async fn create_schema(
         &self,
         state: &dyn Session,
         name: &str,
-    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+    ) -> Result<CreateOutcome<()>> {
         let _ = (state, name);
-        Ok(None)
+        Ok(CreateOutcome::NotHandled)
     }
 
     /// Drops the `name` schema for `DROP SCHEMA`. Returns `Ok(false)` if it

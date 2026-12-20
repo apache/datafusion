@@ -7,7 +7,8 @@ use std::sync::{Arc, Weak};
 use crate::object_storage::{AwsOptions, GcpOptions, register_object_store};
 
 use datafusion::catalog::{
-    CatalogProvider, CatalogProviderList, SchemaProvider, Session, TableDefinition,
+    CatalogProvider, CatalogProviderList, CreateOutcome, SchemaProvider, Session,
+    TableDefinition,
 };
 
 use datafusion::common::plan_datafusion_err;
@@ -103,11 +104,8 @@ impl CatalogProvider for DynamicObjectStoreCatalogProvider {
         &self,
         state: &dyn Session,
         name: &str,
-    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
-        Ok(self.inner.create_schema(state, name).await?.map(|schema| {
-            let state = self.state.clone();
-            Arc::new(DynamicObjectStoreSchemaProvider::new(schema, state)) as _
-        }))
+    ) -> Result<CreateOutcome<()>> {
+        self.inner.create_schema(state, name).await
     }
 
     async fn drop_schema(
@@ -225,7 +223,7 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
         state: &dyn Session,
         name: &str,
         definition: &TableDefinition,
-    ) -> Result<Option<Arc<dyn TableProvider>>> {
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
         self.inner.create_table(state, name, definition).await
     }
 
@@ -293,9 +291,9 @@ mod tests {
             &self,
             _state: &dyn Session,
             name: &str,
-        ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        ) -> Result<CreateOutcome<()>> {
             self.calls.lock().push(format!("create_schema {name}"));
-            Ok(Some(self.recording_schema()))
+            Ok(CreateOutcome::Created(()))
         }
 
         async fn drop_schema(
@@ -330,11 +328,10 @@ mod tests {
             _state: &dyn Session,
             name: &str,
             definition: &TableDefinition,
-        ) -> Result<Option<Arc<dyn TableProvider>>> {
+        ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
             self.calls.lock().push(format!("create_table {name}"));
-            Ok(Some(Arc::new(EmptyTable::new(Arc::clone(
-                &definition.schema,
-            )))))
+            let table = EmptyTable::new(Arc::clone(&definition.schema));
+            Ok(CreateOutcome::Created(Arc::new(table)))
         }
 
         async fn drop_table(&self, _state: &dyn Session, name: &str) -> Result<bool> {

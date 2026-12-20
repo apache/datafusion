@@ -13,7 +13,8 @@ use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{
-    CatalogProvider, SchemaProvider, Session, TableDefinition, TableProvider,
+    CatalogProvider, CreateOutcome, SchemaProvider, Session, TableDefinition,
+    TableProvider,
 };
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::dml::InsertOp;
@@ -43,6 +44,11 @@ impl Calls {
     }
 }
 
+/// The name of a schema and of a table that exist in the remote catalog, but
+/// that lookups don't find, as if another client created them after DataFusion
+/// checked.
+const UNLISTED: &str = "unlisted";
+
 /// A catalog that, like a remote catalog service, creates and drops schemas
 /// itself. It does not support `register_schema`.
 #[derive(Debug, Default)]
@@ -65,16 +71,17 @@ impl CatalogProvider for RemoteCatalog {
         &self,
         _state: &dyn Session,
         name: &str,
-    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+    ) -> Result<CreateOutcome<()>> {
         self.calls.record(format!("create_schema {name}"));
+        if name == UNLISTED {
+            return Ok(CreateOutcome::AlreadyExists);
+        }
         let schema = Arc::new(RemoteSchema {
             entries: Entries::default(),
             calls: self.calls.clone(),
         });
-        self.schemas
-            .lock()
-            .insert(name.to_string(), Arc::clone(&schema));
-        Ok(Some(schema))
+        self.schemas.lock().insert(name.to_string(), schema);
+        Ok(CreateOutcome::Created(()))
     }
 
     async fn drop_schema(
@@ -141,8 +148,11 @@ impl SchemaProvider for RemoteSchema {
         _state: &dyn Session,
         name: &str,
         definition: &TableDefinition,
-    ) -> Result<Option<Arc<dyn TableProvider>>> {
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
         self.calls.record(format!("create_table {name}"));
+        if name == UNLISTED {
+            return Ok(CreateOutcome::AlreadyExists);
+        }
         let schema = Arc::clone(&definition.schema);
         let table = MemTable::try_new(Arc::clone(&schema), vec![vec![]])?
             .with_constraints(definition.constraints.clone())
@@ -150,7 +160,7 @@ impl SchemaProvider for RemoteSchema {
         self.entries
             .lock()
             .insert(name.to_string(), Arc::new(table));
-        Ok(Some(self.remote_table(name, schema)))
+        Ok(CreateOutcome::Created(self.remote_table(name, schema)))
     }
 
     async fn drop_table(&self, _state: &dyn Session, name: &str) -> Result<bool> {
@@ -275,6 +285,45 @@ async fn create_table_passes_its_definition_to_the_catalog() -> Result<()> {
     assert_eq!(table.constraints(), Some(&primary_key));
     assert_eq!(table.get_column_default("a"), None);
     assert_eq!(table.get_column_default("b"), Some(&lit(1.5)));
+    Ok(())
+}
+
+/// `IF NOT EXISTS` also applies to a schema that only the catalog knows exists.
+#[tokio::test]
+async fn create_schema_that_the_catalog_reports_as_existing() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+
+    let err = run(&ctx, "CREATE SCHEMA remote.unlisted")
+        .await
+        .unwrap_err();
+    run(&ctx, "CREATE SCHEMA IF NOT EXISTS remote.unlisted").await?;
+
+    assert_snapshot!(err.strip_backtrace(), @"Execution error: Schema 'unlisted' already exists");
+    assert_eq!(
+        calls.take(),
+        ["create_schema unlisted", "create_schema unlisted"]
+    );
+    Ok(())
+}
+
+/// DataFusion neither inserts rows into a table that the catalog reports as
+/// existing, nor drops it.
+#[tokio::test]
+async fn create_table_that_the_catalog_reports_as_existing() -> Result<()> {
+    let (ctx, calls) = remote_catalog_context();
+    run(&ctx, "CREATE SCHEMA remote.s").await?;
+    calls.take();
+
+    let sql = "CREATE TABLE remote.s.unlisted AS SELECT a FROM src";
+    let err = run(&ctx, sql).await.unwrap_err();
+    let sql = "CREATE TABLE IF NOT EXISTS remote.s.unlisted AS SELECT a FROM src";
+    run(&ctx, sql).await?;
+
+    assert_snapshot!(err.strip_backtrace(), @"Execution error: Table 'remote.s.unlisted' already exists");
+    assert_eq!(
+        calls.take(),
+        ["create_table unlisted", "create_table unlisted"]
+    );
     Ok(())
 }
 

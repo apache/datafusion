@@ -506,7 +506,7 @@ async fn create_table(
     state: &dyn Session,
     name: &str,
     definition: &TableDefinition,
-) -> Result<Option<Arc<dyn TableProvider>>> {
+) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
     self.inner.create_table(state, name, definition).await
 }
 

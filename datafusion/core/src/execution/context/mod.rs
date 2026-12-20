@@ -16,7 +16,7 @@ use crate::execution::session_state::SessionStateBuilder;
 use crate::{
     catalog::listing_schema::ListingSchemaProvider,
     catalog::{
-        CatalogProvider, CatalogProviderFactory, CatalogProviderList,
+        CatalogProvider, CatalogProviderFactory, CatalogProviderList, CreateOutcome,
         DynamicFileSchemaProvider, SchemaProvider, TableDefinition, TableProvider,
         TableProviderFactory,
     },
@@ -935,7 +935,7 @@ impl SessionContext {
             .create_table(&state, name.table(), &definition)
             .await?
         {
-            Some(table) => {
+            CreateOutcome::Created(table) => {
                 if !Self::is_empty_relation(&input)
                     && let Err(e) = Self::insert_rows(&state, table, input_exec).await
                 {
@@ -948,7 +948,7 @@ impl SessionContext {
                     return Err(e);
                 }
             }
-            None => {
+            CreateOutcome::NotHandled => {
                 let batches = collect_partitioned(input_exec, state.task_ctx()).await?;
                 let TableDefinition {
                     schema: table_schema,
@@ -960,6 +960,11 @@ impl SessionContext {
                     .with_constraints(constraints)
                     .with_column_defaults(column_defaults);
                 schema.register_table(name.table().to_owned(), Arc::new(table))?;
+            }
+            // The table exists although the check above didn't find it.
+            CreateOutcome::AlreadyExists if if_not_exists => {}
+            CreateOutcome::AlreadyExists => {
+                return exec_err!("Table '{name}' already exists");
             }
         }
         self.return_empty_dataframe()
@@ -1077,23 +1082,22 @@ impl SessionContext {
             }
             _ => return exec_err!("Unable to parse catalog from {schema_name}"),
         };
-        let schema = catalog.schema(schema_name)?;
 
-        match (if_not_exists, schema) {
-            (true, Some(_)) => self.return_empty_dataframe(),
-            (true, None) | (false, None) => {
-                if catalog
-                    .create_schema(&self.state(), schema_name)
-                    .await?
-                    .is_none()
-                {
+        // The catalog can know of a schema that `schema` doesn't find.
+        let exists = catalog.schema(schema_name)?.is_some()
+            || match catalog.create_schema(&self.state(), schema_name).await? {
+                CreateOutcome::Created(()) => false,
+                CreateOutcome::NotHandled => {
                     let schema = Arc::new(MemorySchemaProvider::new());
                     catalog.register_schema(schema_name, schema)?;
+                    false
                 }
-                self.return_empty_dataframe()
-            }
-            (false, Some(_)) => exec_err!("Schema '{schema_name}' already exists"),
+                CreateOutcome::AlreadyExists => true,
+            };
+        if exists && !if_not_exists {
+            return exec_err!("Schema '{schema_name}' already exists");
         }
+        self.return_empty_dataframe()
     }
 
     fn create_catalog(&self, cmd: CreateCatalog) -> Result<DataFrame> {

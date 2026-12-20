@@ -53,7 +53,8 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
         self.table(name).await.map(|o| o.map(|t| t.table_type()))
     }
 
-    /// Creates the `name` table for `CREATE TABLE`, and returns it.
+    /// Creates the `name` table for `CREATE TABLE`, and returns it in
+    /// [`CreateOutcome::Created`].
     ///
     /// Override this in a schema that owns its tables' storage, such as one
     /// backed by a remote catalog, to create the table there. DataFusion does
@@ -61,15 +62,17 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// [`Self::table`] returns it.
     ///
     /// DataFusion checks that `name` does not exist first, with
-    /// [`Self::table_type`], and handles `IF NOT EXISTS` and `OR REPLACE` (with
-    /// [`Self::drop_table`]). Another client may create `name` in between, so
-    /// return an error if it exists. For `CREATE TABLE ... AS`, DataFusion then
-    /// writes the query's rows to the returned table with
-    /// [`TableProvider::insert_into`], in the schema of `definition`. If that
-    /// fails, DataFusion drops the table again.
+    /// [`Self::table_type`], and drops it for `OR REPLACE`, with
+    /// [`Self::drop_table`]. It can still exist, for example if another client
+    /// created it in between. Return [`CreateOutcome::AlreadyExists`] then, not
+    /// the existing table, and DataFusion handles `IF NOT EXISTS`.
     ///
-    /// The default returns `Ok(None)`: DataFusion then creates an in-memory
-    /// table and adds it with [`Self::register_table`].
+    /// For `CREATE TABLE ... AS`, DataFusion then writes the query's rows to
+    /// the returned table with [`TableProvider::insert_into`], in the schema of
+    /// `definition`. If that fails, DataFusion drops the table again.
+    ///
+    /// The default returns [`CreateOutcome::NotHandled`]: DataFusion then
+    /// creates an in-memory table and adds it with [`Self::register_table`].
     ///
     /// `CREATE VIEW` and `CREATE EXTERNAL TABLE` don't call this method: they
     /// add the view or table with [`Self::register_table`], so a schema that
@@ -79,9 +82,9 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
         state: &dyn Session,
         name: &str,
         definition: &TableDefinition,
-    ) -> Result<Option<Arc<dyn TableProvider>>> {
+    ) -> Result<CreateOutcome<Arc<dyn TableProvider>>> {
         let _ = (state, name, definition);
-        Ok(None)
+        Ok(CreateOutcome::NotHandled)
     }
 
     /// Drops the `name` table or view, for `DROP TABLE`, `DROP VIEW` and
@@ -128,6 +131,22 @@ pub trait SchemaProvider: Any + Debug + Sync + Send {
     /// catalog that timed out), so callers do not mistake a failure for a
     /// missing table.
     fn table_exist(&self, name: &str) -> Result<bool>;
+}
+
+/// What [`SchemaProvider::create_table`] or [`CatalogProvider::create_schema`]
+/// did. `T` is what DataFusion needs from the new table or schema.
+///
+/// [`CatalogProvider::create_schema`]: super::CatalogProvider::create_schema
+#[derive(Debug, Clone)]
+pub enum CreateOutcome<T> {
+    /// The provider doesn't create tables or schemas itself, so DataFusion
+    /// creates an in-memory one and registers it with the provider.
+    NotHandled,
+    /// The provider created the table or schema.
+    Created(T),
+    /// The name already exists, and the provider changed nothing. DataFusion
+    /// does nothing for `IF NOT EXISTS`, and returns an error otherwise.
+    AlreadyExists,
 }
 
 /// The table that `CREATE TABLE` passes to [`SchemaProvider::create_table`].

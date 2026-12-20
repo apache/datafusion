@@ -3,4 +3,4 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 // Re-export from this module for backwards compatibility.
-pub use datafusion_session::{SchemaProvider, TableDefinition};
+pub use datafusion_session::{CreateOutcome, SchemaProvider, TableDefinition};

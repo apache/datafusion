@@ -5,8 +5,8 @@
 //! [`DynamicFileCatalog`] that creates tables from file paths
 
 use crate::{
-    CatalogProvider, CatalogProviderList, SchemaProvider, Session, TableDefinition,
-    TableProvider,
+    CatalogProvider, CatalogProviderList, CreateOutcome, SchemaProvider, Session,
+    TableDefinition, TableProvider,
 };
 use async_trait::async_trait;
 use std::fmt::Debug;
@@ -101,13 +101,8 @@ impl CatalogProvider for DynamicFileCatalogProvider {
         &self,
         state: &dyn Session,
         name: &str,
-    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
-        Ok(self.inner.create_schema(state, name).await?.map(|schema| {
-            Arc::new(DynamicFileSchemaProvider::new(
-                schema,
-                Arc::clone(&self.factory),
-            )) as _
-        }))
+    ) -> datafusion_common::Result<CreateOutcome<()>> {
+        self.inner.create_schema(state, name).await
     }
 
     async fn drop_schema(
@@ -184,7 +179,7 @@ impl SchemaProvider for DynamicFileSchemaProvider {
         state: &dyn Session,
         name: &str,
         definition: &TableDefinition,
-    ) -> datafusion_common::Result<Option<Arc<dyn TableProvider>>> {
+    ) -> datafusion_common::Result<CreateOutcome<Arc<dyn TableProvider>>> {
         self.inner.create_table(state, name, definition).await
     }
 
