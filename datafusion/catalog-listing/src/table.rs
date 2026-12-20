@@ -1010,8 +1010,18 @@ impl ListingTable {
             .map(|part_file| async {
                 let part_file = part_file?;
                 let (statistics, ordering) = if ctx.config().collect_statistics() {
-                    self.do_collect_statistics_and_ordering(ctx, store, &part_file)
-                        .await?
+                    let (mut statistics, ordering) = self
+                        .do_collect_statistics_and_ordering(ctx, store, &part_file)
+                        .await?;
+                    // A custom adapter can change column values, for example by
+                    // filling a missing column with a non-NULL default, so the
+                    // file's column statistics may not describe its output (#28279).
+                    // Cached entries are left untouched.
+                    if self.expr_adapter_factory.is_some() {
+                        Arc::make_mut(&mut statistics).column_statistics =
+                            Statistics::unknown_column(&self.file_schema);
+                    }
+                    (statistics, ordering)
                 } else {
                     (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
                 };

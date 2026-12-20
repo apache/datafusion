@@ -202,8 +202,13 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
 /// predicate and every projection expression with the returned adapter,
 /// even when the file schema matches the table schema.
 ///
-/// Partition columns, and columns whose file statistics prove a single
-/// non-null value, are replaced with literals before the adapter runs.
+/// Partition columns, and columns whose file statistics prove a single value,
+/// including all NULL, are replaced with literals before the adapter runs.
+///
+/// `ListingTable` therefore treats collected column statistics as unknown when
+/// a custom factory is set. A custom `TableProvider` that sets `PartitionedFile`
+/// statistics itself must do the same if its adapter changes values, for example
+/// by filling a missing column with a non-NULL default.
 pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
     /// Create a new instance of the physical expression adapter.
     fn create(
