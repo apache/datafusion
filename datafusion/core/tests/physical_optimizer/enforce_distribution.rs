@@ -1298,11 +1298,11 @@ fn check_range_join_key_alignment(
     plan: Arc<dyn ExecutionPlan>,
     check: impl Fn(&Arc<dyn ExecutionPlan>),
 ) -> Result<()> {
-    check_range_join_key_alignment_with_partitions(4, plan, check)
+    check_join_key_alignment_with_partitions(4, plan, check)
 }
 
 /// [`check_range_join_key_alignment`] with `target_partitions` target partitions.
-fn check_range_join_key_alignment_with_partitions(
+fn check_join_key_alignment_with_partitions(
     target_partitions: usize,
     plan: Arc<dyn ExecutionPlan>,
     check: impl Fn(&Arc<dyn ExecutionPlan>),
@@ -1325,6 +1325,40 @@ fn check_range_join_key_alignment_with_partitions(
             "plan changed on the second pass; top_down={top_down}"
         );
         check_plan_tree_sanity(&second, &config.config.optimizer)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_join_key_alignment_preserves_pairs() -> Result<()> {
+    use datafusion_physical_expr::GroupedPartitioning;
+
+    let a = col("a", &schema())?;
+    let b = col("b", &schema())?;
+    let scan = |keys| -> Result<Arc<dyn ExecutionPlan>> {
+        let layout = GroupedPartitioning::try_new(
+            keys,
+            "test:composite".into(),
+            vec![vec![0], vec![1]],
+        )?;
+        Ok(parquet_exec_with_output_partitioning(
+            Partitioning::Grouped(layout),
+        ))
+    };
+    let left = scan(vec![Arc::clone(&a), Arc::clone(&b)])?;
+    let right = scan(vec![Arc::clone(&b), Arc::clone(&a)])?;
+    // (b = a, a = b) must move together to match the two layouts.
+    let on = vec![(Arc::clone(&b), Arc::clone(&a)), (a, b)];
+    for join in [
+        hash_join_exec(Arc::clone(&left), Arc::clone(&right), &on, &JoinType::Inner),
+        sort_merge_join_exec(left, right, &on, &JoinType::Inner),
+    ] {
+        check_join_key_alignment_with_partitions(4, join, |plan| {
+            let shuffled = plan
+                .exists(|node| Ok(node.is::<RepartitionExec>()))
+                .unwrap();
+            assert!(!shuffled, "{}", displayable(plan.as_ref()).indent(false));
+        })?;
     }
     Ok(())
 }
@@ -1756,7 +1790,7 @@ fn range_join_key_alignment_skips_single_partition_range() -> Result<()> {
     ];
     let join = sort_merge_join_exec(left, right, &join_on, &JoinType::Inner);
 
-    check_range_join_key_alignment_with_partitions(1, join, |plan| {
+    check_join_key_alignment_with_partitions(1, join, |plan| {
         insta::allow_duplicates! {
             assert_plan!(
                 plan,
